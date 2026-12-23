@@ -15,7 +15,8 @@ as before.
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
 
 INCLUDE_KEY = "$include"
 MAX_INCLUDE_DEPTH = 8
@@ -31,18 +32,50 @@ def deep_merge(base: Any, override: Any) -> Any:
     return override
 
 
-def load_composed_yaml(path: str) -> Any:
+def _observe_aliases(
+    path: str, on_file: Callable[[str], None], root: Optional[str] = None,
+) -> None:
+    """Observe logical symlink components in addition to the canonical file."""
+    logical = Path(path)
+    for component in (logical, *logical.parents):
+        if str(component) == root:
+            break
+        if not component.is_symlink():
+            continue
+        if root is None:
+            parent = os.path.realpath(component.parent)
+        else:
+            from praisonaiagents.tools.path_safety import resolve_inside
+
+            try:
+                parent = resolve_inside(root, str(component.parent))
+            except ValueError:
+                continue
+        on_file(os.path.join(parent, component.name))
+
+
+def load_composed_yaml(path: str, *, on_file: Optional[Callable[[str], None]] = None) -> Any:
     """Load *path* and resolve its ``$include`` directives.
+
+    If supplied, *on_file* observes each source before it is read, including
+    a missing source that may be created after an unsuccessful reload.
 
     Raises:
         ValueError: An include escapes the config directory, is missing,
             is not a mapping, nests too deeply or forms a cycle.
     """
-    root = os.path.dirname(os.path.realpath(path))
-    return _load(os.path.realpath(path), root, [], 0)
+    if on_file is not None:
+        _observe_aliases(os.fspath(path), on_file)
+    resolved = os.path.realpath(path)
+    if on_file is not None:
+        on_file(resolved)
+    return _load(resolved, os.path.dirname(resolved), [], 0, on_file)
 
 
-def _load(path: str, root: str, stack: List[str], depth: int) -> Any:
+def _load(
+    path: str, root: str, stack: List[str], depth: int,
+    on_file: Optional[Callable[[str], None]],
+) -> Any:
     import yaml
 
     with open(path, "r", encoding="utf-8") as fh:
@@ -73,6 +106,9 @@ def _load(path: str, root: str, stack: List[str], depth: int) -> Any:
     for inc in includes:
         # Relative to the including file, but never outside the root config dir.
         candidate = inc if os.path.isabs(inc) else os.path.join(os.path.dirname(path), inc)
+        if on_file is not None:
+            logical = os.path.expanduser(os.path.expandvars(candidate))
+            _observe_aliases(logical, on_file, root)
         try:
             inc_path = resolve_inside(root, candidate)
         except ValueError:
@@ -81,9 +117,11 @@ def _load(path: str, root: str, stack: List[str], depth: int) -> Any:
             ) from None
         if inc_path in stack:
             raise ValueError(f"{INCLUDE_KEY} cycle: {' -> '.join(stack + [inc_path])}")
+        if on_file is not None:
+            on_file(inc_path)
         if not os.path.isfile(inc_path):
             raise ValueError(f"{INCLUDE_KEY} '{inc}' in {path} not found: {inc_path}")
-        included = _load(inc_path, root, stack, depth + 1)
+        included = _load(inc_path, root, stack, depth + 1, on_file)
         if included is None:
             continue
         if not isinstance(included, dict):
