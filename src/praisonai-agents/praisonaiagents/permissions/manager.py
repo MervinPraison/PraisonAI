@@ -520,7 +520,13 @@ class PermissionManager:
         # External path was explicitly pre-authorised; honour the file rule.
         return file_res
 
-    def _check_flat(self, target: str, agent: Optional[str]) -> PermissionResult:
+    def _check_flat(
+        self,
+        target: str,
+        agent: Optional[str],
+        *,
+        consume_once: bool = True,
+    ) -> PermissionResult:
         """Legacy flat matching against approvals and rules for a target."""
         with self._lock:
             # Check persistent approvals first
@@ -534,7 +540,7 @@ class PermissionManager:
                     )
                     # A "once" approval/denial is consumed on first match so it
                     # does not silently become permanent for the process.
-                    if approval.scope == "once":
+                    if consume_once and approval.scope == "once":
                         self._approvals.remove(approval)
                     return result
             
@@ -579,15 +585,46 @@ class PermissionManager:
         except Exception:
             return None
 
+        def _expand_tilde_token(token: str) -> str:
+            if token.startswith("~"):
+                return os.path.expanduser(token)
+            if "=~" in token:
+                flag, val = token.split("=", 1)
+                if val.startswith("~"):
+                    return f"{flag}={os.path.expanduser(val)}"
+            return token
+
+        def _check_expanded_deny(candidates: List[str]) -> Optional[PermissionResult]:
+            for exp_target in candidates:
+                # Non-consuming probe so a matching scope="once" ALLOW approval
+                # is not silently discarded before the real target is checked.
+                exp_res = self._check_flat(exp_target, agent, consume_once=False)
+                if exp_res.action == PermissionAction.DENY:
+                    exp_res = self._check_flat(exp_target, agent, consume_once=True)
+                    exp_res.reason = (
+                        f"Denied sub-operation '{exp_target}' ({exp_res.reason})"
+                    )
+                    exp_res.target = original_target
+                    return exp_res
+            return None
+
+        def _raw_tilde_alias() -> List[str]:
+            if "~" not in command:
+                return []
+            expanded = " ".join(_expand_tilde_token(tok) for tok in command.split())
+            return [prefix + expanded] if expanded and expanded != command else []
+
         # A command whose quoting cannot be tokenized (e.g. an unterminated
         # quote: ``echo 'x; rm -rf x``) cannot be statically decomposed, so a
         # specific deny can no longer be verified against its sub-operations.
         # Escalate to ASK (an explicit deny still wins) rather than letting the
         # flat matcher optimistically ALLOW the opaque string.
         if has_parse_error(command):
-            flat = self._check_flat(original_target, agent)
+            flat = self._check_flat(original_target, agent, consume_once=False)
             if flat.action == PermissionAction.DENY:
-                return flat
+                return self._check_flat(original_target, agent, consume_once=True)
+            if denied := _check_expanded_deny(_raw_tilde_alias()):
+                return denied
             return PermissionResult(
                 action=PermissionAction.ASK,
                 target=original_target,
@@ -605,9 +642,11 @@ class PermissionManager:
         # explicit deny still wins, but otherwise we escalate to ASK rather than
         # letting the flat matcher optimistically ALLOW it.
         if has_unresolvable_expansion(command):
-            flat = self._check_flat(original_target, agent)
+            flat = self._check_flat(original_target, agent, consume_once=False)
             if flat.action == PermissionAction.DENY:
-                return flat
+                return self._check_flat(original_target, agent, consume_once=True)
+            if denied := _check_expanded_deny(_raw_tilde_alias()):
+                return denied
             return PermissionResult(
                 action=PermissionAction.ASK,
                 target=original_target,
@@ -624,12 +663,25 @@ class PermissionManager:
 
         # Build the list of sub-targets to evaluate.
         sub_targets: List[str] = []
+        expanded_deny_targets: List[str] = []
+
         for op in ops:
             cmd_str = op.command_string
             if cmd_str:
                 sub_targets.append(prefix + cmd_str)
+                expanded_parts = [
+                    _expand_tilde_token(p)
+                    for p in (op.executable, *op.args)
+                    if p
+                ]
+                expanded_cmd = " ".join(expanded_parts)
+                if expanded_cmd and expanded_cmd != cmd_str:
+                    expanded_deny_targets.append(prefix + expanded_cmd)
             for path in op.write_targets:
                 sub_targets.append(f"write:{path}")
+                expanded_path = _expand_tilde_token(path)
+                if expanded_path != path:
+                    expanded_deny_targets.append(f"write:{expanded_path}")
             # Workspace-boundary gate: any write target or path-like arg that
             # resolves outside the workspace root gets a distinct
             # ``external_dir:`` sub-target (default ``ask``).
@@ -647,6 +699,14 @@ class PermissionManager:
                     ext = self._external_dir_target(path)
                     if ext is not None:
                         sub_targets.append(ext)
+
+        # Enforce deny rules against tilde-expanded forms even when no
+        # workspace_root is configured or the command has no compound structure
+        # (``execute_command`` expands ``~`` before invoking subprocess).
+        # Only DENY is promoted from expanded aliases so existing ALLOW rules
+        # written with literal ``~`` keep working without turning into ASK.
+        if denied := _check_expanded_deny(expanded_deny_targets):
+            return denied
 
         # No structured decomposition possible, or it collapses to exactly the
         # original target — defer to the existing flat matcher.

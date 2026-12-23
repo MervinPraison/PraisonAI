@@ -1093,3 +1093,107 @@ class TestShellCwdWorkspaceBoundary:
             )
             assert gate is None
 
+
+class TestShellDenyTildeExpansion:
+    """Regression tests for #7942: shell deny rules cannot be bypassed with ~."""
+
+    @staticmethod
+    def _set_controlled_home(tmp_path, monkeypatch) -> str:
+        home_dir = tmp_path / "controlled_home"
+        home_dir.mkdir(exist_ok=True)
+        home_str = str(home_dir)
+        monkeypatch.setenv("HOME", home_str)
+        monkeypatch.setenv("USERPROFILE", home_str)
+        return home_str
+
+    def test_tilde_path_denied_without_workspace_root(self, tmp_path, monkeypatch):
+        import types
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        home = self._set_controlled_home(tmp_path, monkeypatch)
+        pm = PermissionManager(storage_dir=str(tmp_path / "perm"))
+        pm.add_rule(
+            PermissionRule(
+                pattern=f"bash:cat {home}/.ssh/*",
+                action=PermissionAction.DENY,
+            )
+        )
+
+        res = pm.check("bash:cat ~/.ssh/id_rsa")
+        assert res.action == PermissionAction.DENY
+
+        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        gate = ToolExecutionMixin._check_permission_manager_deny(
+            agent, "execute_command", {"command": "cat ~/.ssh/id_rsa"}
+        )
+        assert gate is not None
+        assert gate.get("permission_denied") is True
+
+    def test_tilde_in_flag_value_denied(self, tmp_path, monkeypatch):
+        home = self._set_controlled_home(tmp_path, monkeypatch)
+        pm = PermissionManager(storage_dir=str(tmp_path / "perm"))
+        pm.add_rule(
+            PermissionRule(
+                pattern=f"bash:cat --file={home}/.ssh/*",
+                action=PermissionAction.DENY,
+            )
+        )
+
+        res = pm.check("bash:cat --file=~/.ssh/id_rsa")
+        assert res.action == PermissionAction.DENY
+
+    def test_tilde_in_redirect_write_target_denied(self, tmp_path, monkeypatch):
+        home = self._set_controlled_home(tmp_path, monkeypatch)
+        pm = PermissionManager(storage_dir=str(tmp_path / "perm"))
+        pm.add_rule(
+            PermissionRule(
+                pattern=f"write:{home}/.ssh/*",
+                action=PermissionAction.DENY,
+            )
+        )
+
+        res = pm.check("bash:echo key > ~/.ssh/authorized_keys")
+        assert res.action == PermissionAction.DENY
+
+    def test_literal_tilde_allow_rule_preserved(self, tmp_path, monkeypatch):
+        self._set_controlled_home(tmp_path, monkeypatch)
+        pm = PermissionManager(storage_dir=str(tmp_path / "perm"))
+        pm.add_rule(
+            PermissionRule(
+                pattern="bash:cat ~/notes/*",
+                action=PermissionAction.ALLOW,
+            )
+        )
+
+        res = pm.check("bash:cat ~/notes/todo.txt")
+        assert res.action == PermissionAction.ALLOW
+
+    def test_once_approval_not_consumed_by_expanded_alias_probe(self, tmp_path, monkeypatch):
+        self._set_controlled_home(tmp_path, monkeypatch)
+        pm = PermissionManager(storage_dir=str(tmp_path / "perm"))
+        pm.approve("bash:cat *", True, scope="once")
+
+        first = pm.check("bash:cat ~/notes/todo.txt")
+        assert first.action == PermissionAction.ALLOW
+
+        # Consumed once by the actual ALLOW above, so a second call asks again
+        second = pm.check("bash:cat ~/notes/todo.txt")
+        assert second.action == PermissionAction.ASK
+
+    def test_tilde_deny_applies_on_parse_error_and_expansion_paths(self, tmp_path, monkeypatch):
+        home = self._set_controlled_home(tmp_path, monkeypatch)
+        pm = PermissionManager(storage_dir=str(tmp_path / "perm"))
+        pm.add_rule(
+            PermissionRule(
+                pattern=f"bash:cat {home}/.ssh/*",
+                action=PermissionAction.DENY,
+            )
+        )
+
+        # Unbalanced quote path (has_parse_error)
+        res_parse_err = pm.check("bash:cat ~/.ssh/id_rsa 'unterminated")
+        assert res_parse_err.action == PermissionAction.DENY
+
+        # Shell expansion path (has_unresolvable_expansion)
+        res_expansion = pm.check("bash:cat ~/.ssh/id_rsa $EXTRA")
+        assert res_expansion.action == PermissionAction.DENY
