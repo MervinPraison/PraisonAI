@@ -119,19 +119,21 @@ def _paying_agent(**options):
 
 
 def _ask(agent, mode):
-    if mode == "sync":
-        return agent.chat("hi")
-    return asyncio.run(agent.achat("hi", stream=mode == "async-stream"))
+    stream = mode.endswith("-stream")
+    if mode.startswith("sync"):
+        return agent.chat("hi", stream=stream)
+    return asyncio.run(agent.achat("hi", stream=stream))
 
 
 # achat(stream=True) is left out where recovery needs the provider's error: the
 # streaming client logs that error and returns None, so nothing can act on it.
 MODES = pytest.mark.parametrize("mode", ["sync", "async"])
+ALL_MODES = pytest.mark.parametrize("mode", ["sync", "sync-stream", "async", "async-stream"])
 
 
 # --- a finished tool is never run again -----------------------------------------
 
-@pytest.mark.parametrize("mode", ["sync", "async", "async-stream"])
+@ALL_MODES
 @pytest.mark.parametrize("output", ["silent", "verbose"])
 def test_persistent_failure_after_a_tool_does_not_repeat_it(llm, mode, output):
     llm.answer = lambda n, body: 500 if _after_tool(body) else CALL_PAY
@@ -141,11 +143,22 @@ def test_persistent_failure_after_a_tool_does_not_repeat_it(llm, mode, output):
     assert _ask(agent, mode) is None
     assert paid == [1]
     assert isinstance(agent._last_error, LLMError)
-    if mode != "async-stream":
+    if not mode.endswith("-stream"):
         assert [e.context["error_category"] for e in seen] == ["overloaded"]
         assert agent._last_error is seen[0] and not seen[0].is_retryable
-    if output == "silent":
-        assert len(llm.bodies) == 5  # the tool round, then the next request 1 + 3 times
+    assert len(llm.bodies) == 5  # the tool round, then the next request 1 + 3 times
+
+
+@pytest.mark.parametrize("ask", [lambda a: a.chat("hi"), lambda a: a.run("hi", stream=True)], ids=["chat", "run"])
+@pytest.mark.parametrize("fault", [500, 400])
+def test_stream_output_does_not_repeat_a_finished_tool(llm, ask, fault):
+    llm.answer = lambda n, body: fault if _after_tool(body) else CALL_PAY
+    agent, paid = _paying_agent(output="stream")
+    seen = []
+    agent.on_error = seen.append
+    ask(agent)
+    assert paid == [1]
+    assert seen == [agent._last_error]
 
 
 def test_stream_failure_after_a_tool_does_not_repeat_it(llm):
@@ -156,16 +169,36 @@ def test_stream_failure_after_a_tool_does_not_repeat_it(llm):
     assert paid == [1]
 
 
-@pytest.mark.parametrize("mode", ["sync", "async", "async-stream"])
+@ALL_MODES
 @pytest.mark.parametrize("fault", [429, 503])
-def test_passing_failure_after_a_tool_still_recovers(llm, mode, fault):
+@pytest.mark.parametrize("output", ["silent", "verbose"])
+def test_passing_failure_after_a_tool_still_recovers(llm, mode, fault, output):
     llm.answer = lambda n, body: (fault if n in (2, 3) else "done") if _after_tool(body) else CALL_PAY
     hooks, retries = HookRegistry(), []
     hooks.register_function(HookEvent.ON_RETRY, lambda data: retries.append(data.retry_count))
-    agent, paid = _paying_agent(hooks=hooks)
+    agent, paid = _paying_agent(hooks=hooks, output=output)
     assert _ask(agent, mode) == "done"
     assert paid == [1]
     assert retries == [1, 2]
+
+
+@MODES
+def test_verbose_keeps_its_live_display(llm, monkeypatch, mode):
+    llm.answer = lambda n, body: "done" if _after_tool(body) else CALL_PAY
+    agent, _ = _paying_agent(output="verbose")
+    shown, draw = [], agent._display_generating
+    monkeypatch.setattr(agent, "_display_generating", lambda text, start: shown.append(text) or draw(text, start))
+    assert _ask(agent, mode) == "done"
+    assert "done" in shown
+    assert all(body["stream"] for body in llm.bodies)
+
+
+@MODES
+def test_verbose_still_works_when_the_server_rejects_streaming(llm, mode):
+    llm.answer = lambda n, body: 400 if body.get("stream") else "done" if _after_tool(body) else CALL_PAY
+    agent, paid = _paying_agent(output="verbose")
+    assert _ask(agent, mode) == "done"
+    assert paid == [1]
 
 
 def test_retry_false_sends_the_next_request_once(llm):
@@ -222,12 +255,19 @@ def test_second_fallback_is_reached(llm, mode):
 
 
 @MODES
-def test_all_models_down_ends(llm, mode):
+@pytest.mark.parametrize("retries, last_model_calls", [(1, 1), (3, 2), (4, 3)])
+def test_retries_and_fallbacks_share_one_budget(llm, mode, retries, last_model_calls):
     llm.answer = lambda n, body: 503
-    agent = _agent(model=_models("gpt-4o", "gpt-4.1"), retry={**FAST, "max_retries": 1})
+    agent = _agent(model=_models("gpt-4o", "gpt-4.1"), retry={**FAST, "max_retries": retries})
     assert _ask(agent, mode) is None
-    assert {b["model"] for b in llm.bodies} == {"gpt-4o-mini", "gpt-4o", "gpt-4.1"}
-    assert len(llm.bodies) <= 6
+    assert [b["model"] for b in llm.bodies] == ["gpt-4o-mini", "gpt-4o"] + ["gpt-4.1"] * last_model_calls
+
+
+@MODES
+def test_retry_after_a_fallback_stays_on_it(llm, mode):
+    llm.answer = lambda n, body: 503 if n < 3 else "done"
+    assert _ask(_agent(model=_models("gpt-4o")), mode) == "done"
+    assert [b["model"] for b in llm.bodies] == ["gpt-4o-mini", "gpt-4o", "gpt-4o"]
 
 
 @MODES

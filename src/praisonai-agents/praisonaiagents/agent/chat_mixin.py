@@ -1269,8 +1269,10 @@ class ChatMixin:
         
         return None
 
-    def _raise_if_stream_replay_unsafe(self, error: BaseException, tools) -> None:
+    def _raise_if_stream_replay_unsafe(self, error: BaseException, tools, tool_runs_at_start) -> None:
         """Re-raise ``error`` if falling back to non-streaming could re-run a tool."""
+        if self._turn_tool_count() != tool_runs_at_start:
+            raise error
         if not (tools or getattr(self, "tools", None)):
             return
         from ..llm.error_classifier import is_replay_unsafe_chain
@@ -3097,15 +3099,17 @@ class ChatMixin:
         return (" (Check that the model is available and base_url includes the API path, "
                 "usually /v1. For provider adapters such as Ollama, install praisonaiagents[llm].)")
 
-    def _prevent_endpoint_tool_replay(self, initial_count, error, classification=None):
+    def _prevent_endpoint_tool_replay(self, initial_count, error):
         """After a tool runs, retry only the next request, never the whole turn."""
         if initial_count is None or self._turn_tool_count() == initial_count:
             return
         from ..errors import LLMError
+        from ..llm.error_classifier import classify_llm_error
+        classification = classify_llm_error(error, provider="openai", model=self.llm)
         failure = LLMError(
             str(error) + self._endpoint_not_found_hint(error),
             model_name=self.llm, agent_id=self.name, is_retryable=False,
-            context=classification and {
+            context={
                 "session_id": getattr(self, "_session_id", "unknown"),
                 "error_category": classification.error_category,
                 "user_message": classification.user_message,
@@ -3130,11 +3134,7 @@ class ChatMixin:
         model = model or self.llm
         kwargs = {"usage_callback": lambda response: self._record_model_llm_usage(
             *self._extract_llm_usage(response, model=model), model=model
-        )}
-        # The client drops its live display when given a backoff, so a verbose
-        # agent without its own endpoint budget keeps the display instead.
-        if self._native_endpoint_retries() is not None or not getattr(self, "verbose", False):
-            kwargs["_followup_backoff"] = self._wait_for_followup
+        ), "_followup_backoff": self._wait_for_followup}
         # The native loop accounts for each OpenAI request, including fallbacks.
         rate_limiter = getattr(self, "_rate_limiter", None)
         if rate_limiter is not None:
@@ -3674,6 +3674,9 @@ class ChatMixin:
                     _recovery_state=_recovery_state,
                     _outer_accounting=True,
                 )
+                # The streaming client logs a failed request and returns None.
+                if streaming_response is None and self._turn_tool_count() != _tool_runs_at_start:
+                    raise RuntimeError("The model call returned no response; the log has the cause.")
             except ValueError as e:
                 if "Streaming is not supported" in str(e):
                     # Fallback: retry with non-streaming for sync adapters
@@ -3693,7 +3696,8 @@ class ChatMixin:
                 if isinstance(e, LLMError):
                     raise  # Re-raise LLMErrors immediately to avoid double retry
                 # Never replay a tool turn after a post-dispatch failure (#3860)
-                self._raise_if_stream_replay_unsafe(e, formatted_tools)
+                self._prevent_endpoint_tool_replay(_tool_runs_at_start, e)
+                self._raise_if_stream_replay_unsafe(e, formatted_tools, _tool_runs_at_start)
                 # For any other exception, fall back to non-streaming
                 logger.debug(f"{self.name}: Streaming attempt failed, falling back to non-streaming")
                 stream = False  # Set for the main execution below
@@ -3838,7 +3842,7 @@ class ChatMixin:
                 retry_depth=_retry_depth,
             )
             
-            self._prevent_endpoint_tool_replay(_tool_runs_at_start, e, classification)
+            self._prevent_endpoint_tool_replay(_tool_runs_at_start, e)
             # Execute recovery actions based on classification
             if classification.should_compress_context and self._can_restart_after_overflow(tools, _tool_runs_at_start):
                 try:
@@ -4073,7 +4077,7 @@ class ChatMixin:
             retry_depth=_retry_depth,
         )
         
-        self._prevent_endpoint_tool_replay(_tool_runs_at_start, exc, classification)
+        self._prevent_endpoint_tool_replay(_tool_runs_at_start, exc)
         # Execute recovery actions based on classification (async-compatible)
         if classification.should_compress_context and self._can_restart_after_overflow(tools, _tool_runs_at_start):
             try:
@@ -4177,6 +4181,10 @@ class ChatMixin:
             },
         )
         
+        # Where the retry loop continues: fallbacks spend its budget, as on sync.
+        error._resume = {"_retry_depth": _retry_depth + 1, "_fallback_index": _fallback_index,
+                         "_dispatcher": _dispatcher}
+
         # Call error hook if available for error interception
         if hasattr(self, 'on_error') and self.on_error:
             try:
@@ -4233,6 +4241,7 @@ class ChatMixin:
         """
         from ..llm import create_llm_dispatcher
         from ..llm.unified_adapters import LiteLLMAdapter
+        _tool_runs_at_start = self._turn_tool_count()
         
         # Get or create unified dispatcher
         if not hasattr(self, '_unified_dispatcher') or self._unified_dispatcher is None:
@@ -4306,7 +4315,7 @@ class ChatMixin:
                 raise
             except Exception as e:
                 # Never replay a tool turn after a post-dispatch failure (#3860)
-                self._raise_if_stream_replay_unsafe(e, tools)
+                self._raise_if_stream_replay_unsafe(e, tools, _tool_runs_at_start)
                 # For any other exception, fall back to non-streaming
                 logger.debug(f"Agent: Streaming attempt failed, falling back to non-streaming")
                 stream = False  # Set for the main execution below
@@ -8884,14 +8893,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         
         max_attempts = retry_config.max_retries + 1
         
-        for attempt in range(max_attempts):
+        attempt, resume = 0, {}
+        while True:
             try:
                 # Call the underlying unified chat completion directly to avoid infinite recursion
                 return await self._execute_unified_achat_completion(
                     messages, temperature, tools, stream, reasoning_steps,
                     task_name, task_description, task_id, response_format,
                     stream_callback=stream_callback, emit_events=emit_events,
-                    cancel_token=cancel_token,
+                    cancel_token=cancel_token, **resume,
                 )
             
             except Exception as e:
@@ -8902,9 +8912,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     raise  # Re-raise non-retryable errors immediately
                 
                 # If this is the last attempt, try the bounded final recovery
-                # tier before re-raising exactly as before. Every async attempt
-                # re-walks fallback_models inside _execute_unified_achat_completion,
-                # so reaching here means retries and fallbacks are both spent.
+                # tier before re-raising exactly as before. The first attempt walks
+                # fallback_models and later ones stay on the last model, so
+                # reaching here means retries and fallbacks are both spent.
+                resume = getattr(e, "_resume", {})
+                attempt = resume.get("_retry_depth", attempt + 1) - 1
                 if attempt >= max_attempts - 1:
                     recovered = await self._abounded_transient_recovery(
                         e,
@@ -8973,6 +8985,4 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                 if not await interruptible_sleep(delay, interrupt_fn=interrupt_fn):
                     raise RuntimeError("Agent interrupted during retry backoff")
-        
-        # This should never be reached, but just in case
-        raise RuntimeError("Async retry loop completed without returning or raising an exception")
+                attempt += 1

@@ -2712,10 +2712,9 @@ class OpenAIClient:
                 )
             else:
                 # Process as regular non-streaming response
-                # An explicit non-streaming request has its own request budget.
-                # A display fallback must not open a second retry loop.
-                if display_fn and console and not followup_backoff:
+                if display_fn and console:
                     # When verbose (display_fn provided), use streaming for better UX
+                    response_stream = None
                     try:
                         Live = _get_rich_live()
                         with Live(display_fn("", start_time), console=console, refresh_per_second=4, transient=True) as live:
@@ -2748,6 +2747,11 @@ class OpenAIClient:
                     except InterruptedError:
                         raise
                     except Exception as e:
+                        # The agent retries a failed request itself. Fall back only for a
+                        # display fault, a broken stream or a server that rejects streaming.
+                        if (followup_backoff and response_stream is None and isinstance(e, _get_openai().APIError)
+                                and getattr(e, "status_code", None) not in (400, 422)):
+                            raise
                         self.logger.error(f"Error in Live display for async non-streaming: {e}")
                         # Fallback to regular completion without display
                         final_response = await self.acreate_completion(
