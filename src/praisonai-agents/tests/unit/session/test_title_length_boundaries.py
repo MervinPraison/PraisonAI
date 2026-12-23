@@ -73,4 +73,4 @@ async def test_three_character_generated_title_keeps_readable_prefix(monkeypatch
             return "Python debugging"
 
     monkeypatch.setattr(llm_module, "LLM", LocalLLM)
-    assert await generate_title_async("Question", "Response", max_length=3) == "Pyt"
+    assert await generate_title_async("Question", "Response", llm_model="test", max_length=3) == "Pyt"
