@@ -10,6 +10,7 @@ import asyncio
 import threading
 from contextlib import contextmanager
 from functools import partial, wraps
+from io import StringIO
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Union, Literal, Callable, TYPE_CHECKING, Protocol
 
@@ -8744,6 +8745,105 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 stream_callback(StreamEvent(type=StreamEventType.DELTA_TEXT, timestamp=time.perf_counter(), content=text, is_reasoning=False))
         return text, tool_calls, resp
 
+    def _apply_responses_stream_event(
+        self,
+        event: Any,
+        state: Dict[str, Any],
+        stream_callback: Optional[Callable],
+        emit: bool,
+    ) -> str:
+        """Apply one Responses stream event to ``state`` for the sync and async paths.
+
+        ``state`` holds a ``text`` buffer, ``tools`` (``{output_index: {id, name, arguments}}``)
+        and ``final``. Returns the output-text delta the caller should surface, or "".
+        """
+        def field(obj, name, default=None):
+            return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
+
+        def emit_text(text, is_reasoning):
+            if emit and text:
+                from ..streaming.events import StreamEvent, StreamEventType
+                stream_callback(StreamEvent(
+                    type=StreamEventType.DELTA_TEXT,
+                    timestamp=time.perf_counter(),
+                    content=text,
+                    is_reasoning=is_reasoning,
+                ))
+
+        evt_type = field(event, "type", "")
+
+        if evt_type == "response.failed":
+            self._raise_responses_failure(field(field(event, "response"), "error"))
+        if evt_type == "error":
+            self._raise_responses_failure(event)
+
+        # ── Completed — capture the final response for usage accounting ──
+        if evt_type in ("response.completed", "response.incomplete"):
+            state["final"] = field(event, "response")
+            self._record_finish_reason(state["final"])
+
+        if evt_type == "response.refusal.delta":
+            refusal = field(event, "delta", "")
+            self._record_finish_reason({"choices": [{"message": {"refusal": refusal}}]})
+
+        pending = state["tools"]
+        if evt_type == "response.output_text.delta":
+            delta_text = field(event, "delta", "")
+            state["text"].write(delta_text)
+            emit_text(delta_text, False)
+            return delta_text or ""
+
+        if evt_type == "response.reasoning_summary_text.delta":
+            emit_text(field(event, "delta", ""), True)
+
+        elif evt_type == "response.function_call_arguments.delta":
+            idx = field(event, "output_index", 0)
+            delta_args = field(event, "delta", "")
+            if idx not in pending:
+                pending[idx] = {"id": field(event, "item_id", f"tool_{idx}"), "name": "", "arguments": ""}
+            pending[idx]["arguments"] += delta_args
+
+        # ── Output item done — finalise tool call metadata ──────
+        elif evt_type == "response.output_item.done":
+            if isinstance(event, dict):
+                item = event.get("item", {})
+            else:
+                item = getattr(event, "item", None) or {}
+            idx = field(event, "output_index", 0)
+
+            if field(item, "type", "") == "function_call":
+                if isinstance(item, dict):
+                    call_id = item.get("call_id", item.get("id", f"tool_{idx}"))
+                else:
+                    call_id = getattr(item, "call_id", None) or getattr(item, "id", f"tool_{idx}")
+                fn_name = field(item, "name", "")
+                fn_args = field(item, "arguments", "")
+
+                if idx in pending:
+                    pending[idx]["id"] = call_id
+                    pending[idx]["name"] = fn_name
+                    # Prefer the accumulated delta args if available, else use final
+                    if not pending[idx]["arguments"]:
+                        pending[idx]["arguments"] = fn_args
+                else:
+                    pending[idx] = {"id": call_id, "name": fn_name, "arguments": fn_args}
+        return ""
+
+    @staticmethod
+    def _responses_pending_to_tool_calls(pending_tools: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Build the tool_calls list in output_index order."""
+        return [
+            {
+                "id": pending_tools[idx]["id"],
+                "type": "function",
+                "function": {
+                    "name": pending_tools[idx]["name"],
+                    "arguments": pending_tools[idx]["arguments"],
+                },
+            }
+            for idx in sorted(pending_tools.keys())
+        ]
+
     def _responses_stream_events(
         self,
         params: Dict[str, Any],
@@ -8768,14 +8868,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         import litellm
 
         params["stream"] = True
-        response_text = ""
-        # tool_calls accumulator: {output_index: {"id":..., "name":..., "arguments":...}}
-        _pending_tools: Dict[int, Dict[str, Any]] = {}
+        # tools accumulator: {output_index: {"id":..., "name":..., "arguments":...}}
+        state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None}
         _emit = emit_events and stream_callback is not None
-        _final_response = None
-
-        if _emit:
-            from ..streaming.events import StreamEvent, StreamEventType
 
         def submit(**provider_params):
             self._acquire_responses_request_limits()
@@ -8786,114 +8881,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         try:
             response_stream = request.stream(submit, self._close_sync_stream) if request is not None else submit(**params)
             for event in response_stream:
-                # Access event type — handle both object and dict
-                if isinstance(event, dict):
-                    evt_type = event.get("type", "")
-                else:
-                    evt_type = getattr(event, "type", "")
-
-                if evt_type == "response.failed":
-                    failed_response = event.get("response") if isinstance(event, dict) else getattr(event, "response", None)
-                    error = failed_response.get("error") if isinstance(failed_response, dict) else getattr(failed_response, "error", None)
-                    self._raise_responses_failure(error)
-                if evt_type == "error":
-                    self._raise_responses_failure(event)
-
-                # ── Completed — capture the final response for usage accounting ──
-                if evt_type in ("response.completed", "response.incomplete"):
-                    _final_response = (event.get("response") if isinstance(event, dict)
-                                       else getattr(event, "response", None))
-                    self._record_finish_reason(_final_response)
-
-                if evt_type == "response.refusal.delta":
-                    refusal = event.get("delta", "") if isinstance(event, dict) else getattr(event, "delta", "")
-                    self._record_finish_reason({"choices": [{"message": {"refusal": refusal}}]})
-
-                # ── Text delta ──────────────────────────────────────────
-                if evt_type == "response.output_text.delta":
-                    delta_text = (event.get("delta", "") if isinstance(event, dict)
-                                  else getattr(event, "delta", ""))
-                    response_text += delta_text
-                    if _emit and delta_text:
-                        stream_callback(StreamEvent(
-                            type=StreamEventType.DELTA_TEXT,
-                            timestamp=time.perf_counter(),
-                            content=delta_text,
-                            is_reasoning=False,
-                        ))
-                    if delta_text:
-                        if on_text_delta is not None:
-                            on_text_delta()
-                        yield delta_text
-
-                # ── Reasoning delta ─────────────────────────────────────
-                elif evt_type == "response.reasoning_summary_text.delta":
-                    delta_text = (event.get("delta", "") if isinstance(event, dict)
-                                  else getattr(event, "delta", ""))
-                    if _emit and delta_text:
-                        stream_callback(StreamEvent(
-                            type=StreamEventType.DELTA_TEXT,
-                            timestamp=time.perf_counter(),
-                            content=delta_text,
-                            is_reasoning=True,
-                        ))
-
-                # ── Function call arguments delta ───────────────────────
-                elif evt_type == "response.function_call_arguments.delta":
-                    idx = (event.get("output_index", 0) if isinstance(event, dict)
-                           else getattr(event, "output_index", 0))
-                    delta_args = (event.get("delta", "") if isinstance(event, dict)
-                                  else getattr(event, "delta", ""))
-                    if idx not in _pending_tools:
-                        item_id = (event.get("item_id", f"tool_{idx}") if isinstance(event, dict)
-                                   else getattr(event, "item_id", f"tool_{idx}"))
-                        _pending_tools[idx] = {
-                            "id": item_id,
-                            "name": "",
-                            "arguments": "",
-                        }
-                    _pending_tools[idx]["arguments"] += delta_args
-
-                # ── Output item done — finalise tool call metadata ──────
-                elif evt_type == "response.output_item.done":
-                    if isinstance(event, dict):
-                        item = event.get("item", {})
-                        idx = event.get("output_index", 0)
-                    else:
-                        item = getattr(event, "item", None) or {}
-                        idx = getattr(event, "output_index", 0)
-
-                    if isinstance(item, dict):
-                        i_type = item.get("type", "")
-                    else:
-                        i_type = getattr(item, "type", "")
-
-                    if i_type == "function_call":
-                        if isinstance(item, dict):
-                            call_id = item.get("call_id", item.get("id", f"tool_{idx}"))
-                            fn_name = item.get("name", "")
-                            fn_args = item.get("arguments", "")
-                        else:
-                            call_id = getattr(item, "call_id", None) or getattr(item, "id", f"tool_{idx}")
-                            fn_name = getattr(item, "name", "")
-                            fn_args = getattr(item, "arguments", "")
-
-                        if idx in _pending_tools:
-                            _pending_tools[idx]["id"] = call_id
-                            _pending_tools[idx]["name"] = fn_name
-                            # Prefer the accumulated delta args if available, else use final
-                            if not _pending_tools[idx]["arguments"]:
-                                _pending_tools[idx]["arguments"] = fn_args
-                        else:
-                            _pending_tools[idx] = {
-                                "id": call_id,
-                                "name": fn_name,
-                                "arguments": fn_args,
-                            }
+                delta_text = self._apply_responses_stream_event(event, state, stream_callback, _emit)
+                if delta_text:
+                    if on_text_delta is not None:
+                        on_text_delta()
+                    yield delta_text
 
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
-            fb = None if response_text else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+            fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
             if fb is None:
                 raise
             text, calls, resp = self._emit_responses_fallback(self._call_responses_api_impl(**fb), stream_callback, _emit)
@@ -8906,21 +8902,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if response_stream is not None:
                 self._close_sync_stream(response_stream)
 
-        # ── Build tool_calls list in output_index order ─────────────
-        tool_calls: List[Dict[str, Any]] = []
-        for idx in sorted(_pending_tools.keys()):
-            tc = _pending_tools[idx]
-            tool_calls.append({
-                "id": tc["id"],
-                "type": "function",
-                "function": {
-                    "name": tc["name"],
-                    "arguments": tc["arguments"],
-                },
-            })
-
-        self._remember_responses_continuation(request, _final_response, response_text, tool_calls)
-        return response_text, tool_calls if tool_calls else None, _final_response
+        tool_calls = self._responses_pending_to_tool_calls(state["tools"])
+        response_text = state["text"].getvalue()
+        self._remember_responses_continuation(request, state["final"], response_text, tool_calls)
+        return response_text, tool_calls if tool_calls else None, state["final"]
 
     async def _stream_responses_api_async(self, params: Dict[str, Any], *args: Any, **kwargs: Any) -> tuple:
         """Async streamed ``litellm.aresponses()``, recorded on the replay trace."""
@@ -8953,13 +8938,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         import litellm
 
         params["stream"] = True
-        response_text = ""
-        _pending_tools: Dict[int, Dict[str, Any]] = {}
+        state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None}
         _emit = emit_events and stream_callback is not None
-        _final_response = None
-
-        if _emit:
-            from ..streaming.events import StreamEvent, StreamEventType
 
         async def submit(**provider_params):
             await self._acquire_responses_request_limits_async()
@@ -8970,95 +8950,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         try:
             response_stream = request.astream(submit, self._aclose_responses_stream) if request is not None else await submit(**params)
             async for event in response_stream:
-                if isinstance(event, dict):
-                    evt_type = event.get("type", "")
-                else:
-                    evt_type = getattr(event, "type", "")
-
-                if evt_type == "response.failed":
-                    failed_response = event.get("response") if isinstance(event, dict) else getattr(event, "response", None)
-                    error = failed_response.get("error") if isinstance(failed_response, dict) else getattr(failed_response, "error", None)
-                    self._raise_responses_failure(error)
-                if evt_type == "error":
-                    self._raise_responses_failure(event)
-
-                if evt_type in ("response.completed", "response.incomplete"):
-                    _final_response = (event.get("response") if isinstance(event, dict)
-                                       else getattr(event, "response", None))
-                    self._record_finish_reason(_final_response)
-
-                if evt_type == "response.refusal.delta":
-                    refusal = event.get("delta", "") if isinstance(event, dict) else getattr(event, "delta", "")
-                    self._record_finish_reason({"choices": [{"message": {"refusal": refusal}}]})
-
-                if evt_type == "response.output_text.delta":
-                    delta_text = (event.get("delta", "") if isinstance(event, dict)
-                                  else getattr(event, "delta", ""))
-                    response_text += delta_text
-                    if _emit and delta_text:
-                        stream_callback(StreamEvent(
-                            type=StreamEventType.DELTA_TEXT,
-                            timestamp=time.perf_counter(),
-                            content=delta_text,
-                            is_reasoning=False,
-                        ))
-
-                elif evt_type == "response.reasoning_summary_text.delta":
-                    delta_text = (event.get("delta", "") if isinstance(event, dict)
-                                  else getattr(event, "delta", ""))
-                    if _emit and delta_text:
-                        stream_callback(StreamEvent(
-                            type=StreamEventType.DELTA_TEXT,
-                            timestamp=time.perf_counter(),
-                            content=delta_text,
-                            is_reasoning=True,
-                        ))
-
-                elif evt_type == "response.function_call_arguments.delta":
-                    idx = (event.get("output_index", 0) if isinstance(event, dict)
-                           else getattr(event, "output_index", 0))
-                    delta_args = (event.get("delta", "") if isinstance(event, dict)
-                                  else getattr(event, "delta", ""))
-                    if idx not in _pending_tools:
-                        item_id = (event.get("item_id", f"tool_{idx}") if isinstance(event, dict)
-                                   else getattr(event, "item_id", f"tool_{idx}"))
-                        _pending_tools[idx] = {"id": item_id, "name": "", "arguments": ""}
-                    _pending_tools[idx]["arguments"] += delta_args
-
-                elif evt_type == "response.output_item.done":
-                    if isinstance(event, dict):
-                        item = event.get("item", {})
-                        idx = event.get("output_index", 0)
-                    else:
-                        item = getattr(event, "item", None) or {}
-                        idx = getattr(event, "output_index", 0)
-
-                    if isinstance(item, dict):
-                        i_type = item.get("type", "")
-                    else:
-                        i_type = getattr(item, "type", "")
-
-                    if i_type == "function_call":
-                        if isinstance(item, dict):
-                            call_id = item.get("call_id", item.get("id", f"tool_{idx}"))
-                            fn_name = item.get("name", "")
-                            fn_args = item.get("arguments", "")
-                        else:
-                            call_id = getattr(item, "call_id", None) or getattr(item, "id", f"tool_{idx}")
-                            fn_name = getattr(item, "name", "")
-                            fn_args = getattr(item, "arguments", "")
-
-                        if idx in _pending_tools:
-                            _pending_tools[idx]["id"] = call_id
-                            _pending_tools[idx]["name"] = fn_name
-                            if not _pending_tools[idx]["arguments"]:
-                                _pending_tools[idx]["arguments"] = fn_args
-                        else:
-                            _pending_tools[idx] = {"id": call_id, "name": fn_name, "arguments": fn_args}
+                self._apply_responses_stream_event(event, state, stream_callback, _emit)
 
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
-            fb = None if response_text else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+            fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
             if fb is None:
                 raise
             return self._emit_responses_fallback(
@@ -9070,17 +8966,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if response_stream is not None:
                 await self._aclose_responses_stream(response_stream)
 
-        tool_calls: List[Dict[str, Any]] = []
-        for idx in sorted(_pending_tools.keys()):
-            tc = _pending_tools[idx]
-            tool_calls.append({
-                "id": tc["id"],
-                "type": "function",
-                "function": {"name": tc["name"], "arguments": tc["arguments"]},
-            })
-
-        self._remember_responses_continuation(request, _final_response, response_text, tool_calls)
-        return response_text, tool_calls if tool_calls else None, _final_response
+        tool_calls = self._responses_pending_to_tool_calls(state["tools"])
+        response_text = state["text"].getvalue()
+        self._remember_responses_continuation(request, state["final"], response_text, tool_calls)
+        return response_text, tool_calls if tool_calls else None, state["final"]
 
     def _process_streaming_chunk(self, chunk) -> Optional[str]:
         """Extract content from a streaming chunk"""
