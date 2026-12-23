@@ -1,5 +1,8 @@
 """Task budget isolation from the existing hierarchical manager policy."""
 import asyncio
+import time
+from importlib import import_module
+from types import SimpleNamespace
 
 import pytest
 
@@ -55,18 +58,25 @@ def test_task_budget_keeps_real_manager_fallback_policy(
 
     monkeypatch.setattr(Process, "_create_llm_instance", lambda self: ManagerLLM())
 
-    def complete_manager(task_id):
-        manager = team.tasks[task_id]
-        assert manager.name == "manager_task"
-        manager.status = "completed"
-        manager.async_execution = mode == "async"
+    original_add_task = team.add_task
+
+    def add_task(task):
+        # The synthetic manager task is registered, not executed. Async mode
+        # still needs async_execution so ahierarchical uses get_response_async.
+        task_id = original_add_task(task)
+        if getattr(task, "name", None) == "manager_task":
+            task.async_execution = mode == "async"
+        return task_id
 
     async def async_sleep(delay):
         waits.append(delay)
 
-    monkeypatch.setattr(team, "run_task", complete_manager)
-    monkeypatch.setattr("praisonaiagents.process.process.time.sleep", waits.append)
-    monkeypatch.setattr("praisonaiagents.process.process.asyncio.sleep", async_sleep)
+    monkeypatch.setattr(team, "add_task", add_task)
+    # Record only manager backoffs. The rest of the test process may still
+    # have background model tasks using the real asyncio or time module.
+    manager_process = import_module("praisonaiagents.process.process")
+    monkeypatch.setattr(manager_process, "time", SimpleNamespace(**(vars(time) | {"sleep": waits.append})))
+    monkeypatch.setattr(manager_process, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": async_sleep})))
 
     def run():
         return team.start() if mode == "sync" else asyncio.run(team.astart())

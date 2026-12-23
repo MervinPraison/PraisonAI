@@ -30,6 +30,12 @@ def _availability_flag(name: str):
     _ensure_availability_flags()
     return getattr(_cli_main, name)
 
+
+def _sdk_default_model() -> str:
+    from praisonaiagents.llm.model_providers import DEFAULT_MODEL
+    return DEFAULT_MODEL
+
+
 def _rewrite_query(self, query: str, rewrite_tools: str = None, verbose: bool = False) -> str:
     """
     Rewrite query using QueryRewriterAgent.
@@ -90,13 +96,14 @@ def _rewrite_query(self, query: str, rewrite_tools: str = None, verbose: bool = 
             getattr(getattr(self, 'args', None), 'llm', None)
             or os.environ.get("MODEL_NAME")
             or os.environ.get("OPENAI_MODEL_NAME")
-            or "gpt-4o-mini"
         )
-        rewriter = QueryRewriterAgent(
-            model=rewrite_model,
+        rewrite_kwargs = dict(
             verbose=verbose, 
             tools=rewrite_tools_list if rewrite_tools_list else None
         )
+        if rewrite_model:
+            rewrite_kwargs["model"] = rewrite_model
+        rewriter = QueryRewriterAgent(**rewrite_kwargs)
         result = rewriter.rewrite(query, strategy=RewriteStrategy.AUTO)
         rewritten = result.primary_query
         
@@ -186,13 +193,14 @@ def _expand_prompt(self, prompt: str, expand_tools: str = None, verbose: bool = 
             getattr(getattr(self, 'args', None), 'llm', None)
             or os.environ.get("MODEL_NAME")
             or os.environ.get("OPENAI_MODEL_NAME")
-            or "gpt-4o-mini"
         )
-        expander = PromptExpanderAgent(
-            model=expand_model,
+        expand_kwargs = dict(
             verbose=verbose, 
             tools=expand_tools_list if expand_tools_list else None
         )
+        if expand_model:
+            expand_kwargs["model"] = expand_model
+        expander = PromptExpanderAgent(**expand_kwargs)
         result = expander.expand(prompt, strategy=ExpandStrategy.AUTO)
         expanded = result.expanded_prompt
         
@@ -352,7 +360,7 @@ def _run_direct_prompt_via_adapter(self, prompt):
         adapter = adapter.resolve(config={})
 
     llm = getattr(getattr(self, "args", None), "llm", None)
-    config_list = getattr(self, "config_list", None) or [{"model": llm or "gpt-4o"}]
+    config_list = getattr(self, "config_list", None) or [{}]
     # Preserve the full first config entry so credentials/endpoint fields
     # (base_url, api_key, api_type, ...) that the adapter's _resolve_llm and the
     # AutoGen config_list depend on survive. Only the explicit --llm override
@@ -360,7 +368,8 @@ def _run_direct_prompt_via_adapter(self, prompt):
     llm_config = [dict(config_list[0])]
     if llm:
         llm_config[0]["model"] = llm
-    llm_config[0].setdefault("model", "gpt-4o")
+    elif "model" not in llm_config[0]:
+        llm_config[0]["model"] = _sdk_default_model()
 
     # Canonical one-shot config shape shared with the YAML path; the adapter's
     # spec builder turns this into agents/tasks with a proper expected_output.
@@ -899,7 +908,8 @@ def handle_direct_prompt(self, prompt):
                                 f"via the {integration.cli_command}_tool. Call the tool for coding/analysis tasks."
                             ),
                             tools=[integration.as_tool()],
-                            llm=responses_llm or agent_config.get('llm') or os.environ.get("MODEL_NAME", "gpt-4o-mini"),
+                            llm=(responses_llm or agent_config.get('llm') or
+                                 os.environ.get("MODEL_NAME", _sdk_default_model())),
                         )
                         result = manager.start(prompt)
                         ext_console.print(f"\n[bold green]Manager delegation result:[/bold green]")

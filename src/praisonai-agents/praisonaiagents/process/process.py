@@ -60,6 +60,9 @@ class Process:
         # managers in self.tasks. Excluding all of them (not just the current one)
         # from total_tasks / delegable ids keeps completion reachable across runs.
         self._synthetic_manager_task_ids: set = set()
+        # Set when hierarchical()/ahierarchical() builds the Manager agent so
+        # decision LLM calls can be attributed to that agent in token reports.
+        self._manager_agent = None
         
         # Resolve verbose from output= param (takes precedence) or legacy verbose= param
         if output is not None:
@@ -113,12 +116,28 @@ class Process:
         """Return the task whose name matches, or None. First-match, mirrors prior inline lookup."""
         return next((t for t in self.tasks.values() if t.name == name), None)
 
+    def _hierarchical_excluded_task_ids(self):
+        # A new Process may receive the same team's tasks after a prior run.
+        # Persist the marker on the placeholder rather than infer it by name.
+        return self._synthetic_manager_task_ids | {
+            task_id for task_id, task in self.tasks.items()
+            if getattr(task, "_synthetic_manager_task", False) is True
+        }
+
     def _create_llm_instance(self):
         """Create and return a configured LLM instance for manager tasks."""
         from ..llm import LLM
         if isinstance(self.manager_llm, dict):
-            return LLM(**{"temperature": 0.7, **self.manager_llm})
-        return LLM(model=self.manager_llm, temperature=0.7)
+            llm = LLM(**{"temperature": 0.7, **self.manager_llm})
+        else:
+            llm = LLM(model=self.manager_llm, temperature=0.7)
+        manager = getattr(self, "_manager_agent", None)
+        if manager is not None:
+            llm.set_current_agent(
+                getattr(manager, "display_name", None) or getattr(manager, "name", None),
+                agent_id=getattr(manager, "_approval_scope_id", None),
+            )
+        return llm
 
     def _process_validation_outcome(
         self, 
@@ -254,7 +273,7 @@ class Process:
             new_tasks = []
 
             if file_ext == ".csv":
-                with open(loop_task.input_file, "r", encoding="utf-8") as f:
+                with open(loop_task.input_file, "r", encoding="utf-8-sig") as f:
                     reader = csv.reader(f, quotechar='"', escapechar='\\')
                     previous_task = None
                     task_count = 0
@@ -320,7 +339,7 @@ class Process:
                     logger.info(f"Created {task_count} subtasks from CSV file for {loop_task.name}")
             else:
                 # Handle text files
-                with open(loop_task.input_file, "r", encoding="utf-8") as f:
+                with open(loop_task.input_file, "r", encoding="utf-8-sig") as f:
                     lines = f.read().splitlines()
                     previous_task = None
                     for i, line in enumerate(lines):
@@ -1099,10 +1118,14 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
             task = self.tasks[task_id]
             if task.status == "failed":
                 continue  # Skip failed tasks
-            # Check if any context dependency failed
+            # Check if any context dependency failed without opting into continue
             if hasattr(task, 'context') and task.context:
                 deps_failed = any(
                     self.tasks[dep.id].status == "failed"
+                    and not (
+                        getattr(self.tasks[dep.id], 'skip_on_failure', False)
+                        or getattr(self.tasks[dep.id], 'on_error', 'stop') == 'continue'
+                    )
                     for dep in task.context if hasattr(dep, 'id') and dep.id in self.tasks
                 )
                 # Honor per-task graceful-degradation flags: a task that opted
@@ -1129,6 +1152,7 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
             output={"verbose": self.verbose, "markdown": True},
             reflection=False
         )
+        self._manager_agent = manager_agent
 
         manager_task = Task(
             name="manager_task",
@@ -1136,6 +1160,7 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
             expected_output="All tasks completed successfully",
             agent=manager_agent
         )
+        manager_task._synthetic_manager_task = True
         manager_task_id = yield manager_task
         logger.info(f"Created manager task with ID {manager_task_id}")
         self._synthetic_manager_task_ids.add(manager_task_id)
@@ -1147,7 +1172,7 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
         # total_tasks forever and the loop could only exit via manager "stop" /
         # max iterations. Keyed by id (not name) so a user task named "manager_task"
         # stays delegable.
-        excluded_task_ids = self._synthetic_manager_task_ids
+        excluded_task_ids = self._hierarchical_excluded_task_ids()
 
         total_tasks = len([tid for tid in self.tasks if tid not in excluded_task_ids])
         # Seed completion accounting with tasks already completed before this run
@@ -1784,10 +1809,14 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
             task = self.tasks[task_id]
             if task.status == "failed":
                 continue  # Skip failed tasks
-            # Check if any context dependency failed
+            # Check if any context dependency failed without opting into continue
             if hasattr(task, 'context') and task.context:
                 deps_failed = any(
                     self.tasks[dep.id].status == "failed"
+                    and not (
+                        getattr(self.tasks[dep.id], 'skip_on_failure', False)
+                        or getattr(self.tasks[dep.id], 'on_error', 'stop') == 'continue'
+                    )
                     for dep in task.context if hasattr(dep, 'id') and dep.id in self.tasks
                 )
                 # Honor per-task graceful-degradation flags: a task that opted
@@ -1814,6 +1843,7 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
             output={"verbose": self.verbose, "markdown": True},
             reflection=False
         )
+        self._manager_agent = manager_agent
 
         manager_task = Task(
             name="manager_task",
@@ -1821,6 +1851,7 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
             expected_output="All tasks completed successfully",
             agent=manager_agent
         )
+        manager_task._synthetic_manager_task = True
         manager_task_id = yield manager_task
         logger.info(f"Created manager task with ID {manager_task_id}")
         self._synthetic_manager_task_ids.add(manager_task_id)
@@ -1832,7 +1863,7 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
         # total_tasks forever and the loop could only exit via manager "stop" /
         # max iterations. Keyed by id (not name) so a user task named "manager_task"
         # stays delegable.
-        excluded_task_ids = self._synthetic_manager_task_ids
+        excluded_task_ids = self._hierarchical_excluded_task_ids()
 
         total_tasks = len([tid for tid in self.tasks if tid not in excluded_task_ids])
         # Seed completion accounting with tasks already completed before this run

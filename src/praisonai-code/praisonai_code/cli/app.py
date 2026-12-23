@@ -225,8 +225,8 @@ _LAZY_COMMANDS: Dict[str, Tuple[str, str, str]] = {
     # Resident commands — see ``_*_RESIDENT_COMMANDS`` below. Their implementation
     # lives in a sibling package, so the entry carries that package's absolute
     # module path (the dispatcher imports exactly what is written here). The
-    # entry itself is what advertises the command in ``--help``; the resident
-    # sets only decide whether it is shown/served when that package is missing.
+    # entry itself is what advertises the command in ``--help``; when that
+    # package is missing the command is listed with an install hint instead.
     "bot": ("praisonai_bot.cli.commands.bot", "app", "Messaging bots with full agent capabilities"),
     "gateway": ("praisonai_bot.cli.commands.gateway", "app", "Multi-bot WebSocket gateway server"),
     "pairing": ("praisonai_bot.cli.commands.pairing", "app", "Manage bot user pairing"),
@@ -340,17 +340,40 @@ from praisonai_code._mcp_bridge import mcp_package_available
 from praisonai_code._deploy_bridge import deploy_package_available
 
 
-def _install_hint_command(name: str, package: str) -> click.Command:
+# Resident command set -> (availability probe in this module, package to install).
+# Probes are looked up by name at call time so tests can monkeypatch them here.
+_RESIDENT_OWNERS = (
+    (_WRAPPER_RESIDENT_COMMANDS, "wrapper_available", "praisonai"),
+    (_BOT_RESIDENT_COMMANDS, "bot_package_available", "praisonai-bot"),
+    (_TRAIN_RESIDENT_COMMANDS, "train_package_available", "praisonai-train"),
+    (_BROWSER_RESIDENT_COMMANDS, "browser_package_available", "praisonai-browser"),
+    (_MCP_RESIDENT_COMMANDS, "mcp_package_available", "praisonai-mcp"),
+    (_DEPLOY_RESIDENT_COMMANDS, "deploy_package_available", "praisonai-deploy"),
+)
+
+
+def _missing_package(name: str) -> Optional[str]:
+    """Package to install for resident command ``name``, or ``None`` if it is available."""
+    for names, probe, package in _RESIDENT_OWNERS:
+        if name in names and not globals()[probe]():
+            return package
+    return None
+
+
+def _install_hint_command(name: str, package: str, description: str = "") -> click.Command:
     """A stand-in for a command whose package is not installed: one line, exit 1."""
 
     def _hint() -> None:
         typer.echo(f"`praisonai {name}` needs {package}: pip install {package}", err=True)
         raise SystemExit(1)
 
+    hint = f"(needs: pip install {package})"
+    help_text = f"{description}  {hint}" if description else hint
     return click.Command(
         name,
         callback=_hint,
-        help=f"Requires {package} (pip install {package})",
+        help=help_text,
+        short_help=help_text,  # keep the hint in plain-click help, which truncates
         add_help_option=False,
         context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
     )
@@ -364,40 +387,22 @@ class LazyCommandGroup(TyperGroup):
         # Start with commands from parent (already registered commands)
         commands = set(super().list_commands(ctx))
         
-        # Add lazy-loaded commands. Wrapper-only commands are advertised only when
-        # the ``praisonai`` wrapper is installed, so a standalone ``praisonai-code``
-        # install does not surface commands it cannot resolve.
-        wrapper_ok = wrapper_available()
-        bot_ok = bot_package_available()
-        train_ok = train_package_available()
-        browser_ok = browser_package_available()
-        mcp_ok = mcp_package_available()
-        deploy_ok = deploy_package_available()
-        commands.update(
-            name for name in _LAZY_COMMANDS
-            if (wrapper_ok or name not in _WRAPPER_RESIDENT_COMMANDS)
-            and (bot_ok or name not in _BOT_RESIDENT_COMMANDS)
-            and (train_ok or name not in _TRAIN_RESIDENT_COMMANDS)
-            and (browser_ok or name not in _BROWSER_RESIDENT_COMMANDS)
-            and (mcp_ok or name not in _MCP_RESIDENT_COMMANDS)
-            and (deploy_ok or name not in _DEPLOY_RESIDENT_COMMANDS)
-        )
-        if deploy_ok:
-            commands.update(_DEPLOY_RESIDENT_COMMANDS)
+        # Advertise the full command set on every install footprint. A resident
+        # command whose package is missing resolves to an install-hint stub in
+        # ``get_command`` (metadata only, no import), so it shows in ``--help``
+        # with a ``pip install`` hint instead of vanishing.
+        commands.update(_LAZY_COMMANDS)
+        commands.update(_DEPLOY_RESIDENT_COMMANDS)
         commands.update(_SPECIAL_COMMANDS.keys())
-        
+
         # Add retrieval commands (these are registered via register_commands)
         commands.update(["index", "query", "search"])
-        
-        # ``app`` and ``standardise``/``standardize`` are wrapper-resident (C8.2):
-        # their real implementations live in ``praisonai.cli.commands.*`` and are
-        # only resolvable via the bridge when the wrapper is installed. Advertise
-        # them only when the wrapper is available so a standalone ``praisonai-code``
-        # install does not surface a command that ``get_command`` returns ``None``
-        # for.
-        if wrapper_ok:
+        commands.update(["standardise", "standardize"])
+
+        # ``app`` is wrapper-resident (C8.2); keep it advertised only with the
+        # wrapper, since its standalone fallback is a different command.
+        if wrapper_available():
             commands.add("app")
-            commands.update(["standardise", "standardize"])
         
         return sorted(list(commands))
     
@@ -429,9 +434,19 @@ class LazyCommandGroup(TyperGroup):
         if existing is not None:
             return existing
 
+        # Resident command whose package is not installed: serve a one-line
+        # install hint (listed in ``--help``, exit 1 when invoked) and never
+        # attempt the import.
+        if name in _LAZY_COMMANDS or name in _DEPLOY_RESIDENT_COMMANDS or name in ("standardise", "standardize"):
+            owner = "standardise" if name == "standardize" else name
+            package = _missing_package(owner)
+            if package is not None:
+                description = _LAZY_COMMANDS[name][2] if name in _LAZY_COMMANDS else ""
+                if name in _DEPLOY_RESIDENT_COMMANDS:
+                    description = "Deploy agents"
+                return _install_hint_command(name, package, description)
+
         if name in _DEPLOY_RESIDENT_COMMANDS:
-            if not deploy_package_available():
-                return None
             try:
                 module = importlib.import_module(f"praisonai_deploy.cli.commands.{name}")
                 sub_app = getattr(module, "app")
@@ -445,21 +460,6 @@ class LazyCommandGroup(TyperGroup):
         # Check regular lazy commands
         if name in _LAZY_COMMANDS:
             module_path, attr_name, _ = _LAZY_COMMANDS[name]
-            # Resident commands are implemented in a sibling package. Hide them
-            # (return ``None``, matching ``list_commands``) when that package is
-            # not installed, so a standalone install never tries the import.
-            if name in _BOT_RESIDENT_COMMANDS and not bot_package_available():
-                return None
-            if name in _TRAIN_RESIDENT_COMMANDS and not train_package_available():
-                return None
-            if name in _BROWSER_RESIDENT_COMMANDS and not browser_package_available():
-                return None
-            if name in _MCP_RESIDENT_COMMANDS and not mcp_package_available():
-                # Still hidden from --help, but typed by name it says what to
-                # install instead of "No such command".
-                return _install_hint_command(name, "praisonai-mcp")
-            if name in _WRAPPER_RESIDENT_COMMANDS and not wrapper_available():
-                return None
             try:
                 # The table is the single source of truth for where a command
                 # lives: resident entries carry an absolute path (``__package__``
@@ -492,8 +492,6 @@ class LazyCommandGroup(TyperGroup):
         
         # Handle standardise/standardize — impl in wrapper (C8.2)
         if name in ["standardise", "standardize"]:
-            if not wrapper_available():
-                return None
             return self._get_standardise_command()
         
         # Handle app command — impl in wrapper when installed (C8.2)

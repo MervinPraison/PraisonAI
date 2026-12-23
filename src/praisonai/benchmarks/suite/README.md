@@ -31,6 +31,25 @@ python src/praisonai/benchmarks/suite/bench.py run --profile standard --competit
 # Release run: more repeats, rigorous pyperf, container images
 python src/praisonai/benchmarks/suite/bench.py run --profile full
 
+# PRAISONAI_NATIVE fast path: B (today's path) vs C (same checkout, flag on), B/B noise repeat.
+# C runs only when named; a C run that imports the openai SDK is flagged in the compare.
+# PRAISONAI_NATIVE* set in your shell is ignored: only a target's own env (C) turns the path on.
+python src/praisonai/benchmarks/suite/bench.py run --profile native --out results/native
+python src/praisonai/benchmarks/suite/bench.py compare results/native/results.json results/native/results.json \
+    --baseline-id praisonaiagents-B --candidate-id praisonaiagents-C
+
+# How people really run it (opt-in): only OPENAI_API_KEY set, https, first tool task,
+# many agents at once, the one-shot command. B, C and their command lines (~30 min)
+python src/praisonai/benchmarks/suite/bench.py run --profile scenarios --out results/scenarios
+
+# This checkout and another one (e.g. a PR) in the same run: adds praisonaiagents-C@pr
+python src/praisonai/benchmarks/suite/bench.py run --profile scenarios --frameworks praisonaiagents-C \
+    --checkout pr=../PraisonAI-pr --wheels ~/.cache/praison-bench-wheels
+
+# Only some workloads, more agents, a slower model
+python src/praisonai/benchmarks/suite/bench.py run --profile scenarios --workloads many_async,many_threads \
+    --many-levels 10,1000 --delay-ms 500 --repeats 5
+
 # A subset (naming an id from competitors.json includes it)
 python src/praisonai/benchmarks/suite/bench.py run --frameworks praisonaiagents-B,openai-direct
 
@@ -104,6 +123,7 @@ laptop, and on Linux run `sudo python -m pyperf system tune` first.
 | `mockllm.py` | Asyncio OpenAI-compatible server: JSON and SSE, tool calls, request/token counters, captured bodies, a proxy sink that counts outbound attempts, optional relay to a real API |
 | `worker.py` | Runs inside each framework venv; one workload per process; psutil memory/CPU |
 | `adapters/ad_*.py` | Same small interface per framework: `do_import`, `make_agent`, `task`, optional `atask`, `chat`, `multistep`, `multiagent`, `UNSUPPORTED` |
+| `scenarios.py`, `helpers/localroute/` | Opt-in scenarios (see METRICS.md); local https and `api.openai.com` for unmodified programs |
 | `report.py` | Markdown report and regression comparison |
 | `node/worker.cjs`, `node/adapters/` | The Node twin of `worker.py` for the npm SDK, with the raw `openai` npm SDK as its floor |
 | `extras.py`, `rust/praisonai_harness` | Rust target and npm install/footprint |
@@ -136,6 +156,9 @@ framework at `BASE_URL` (set by the worker) and use `model="gpt-4o-mini"`.
 
 ## Limits
 
+- The scenarios were checked on Linux only. The command line needs a pseudo-terminal, and
+  the local `api.openai.com` a POSIX event loop; on Windows both are `n/a`. On macOS the
+  https and `api.openai.com` scenarios are `n/a`: the SDK does not load the test certificate there.
 - Startup and install times on shared CI runners are only comparable within
   one job. Compare A and B inside one run, not runs from different machines.
 - The Rust harness reads `/proc`, so Rust runtime metrics are Linux-only.

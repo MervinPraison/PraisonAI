@@ -425,6 +425,26 @@ class TestArrayParsing:
         assert "data.pdf" in result.sources
         assert "extra/" in result.sources
         assert result.embedder == "cohere"
+
+    def test_sources_with_config_does_not_mutate_caller_dict(self):
+        """Resolving must not pop 'sources' out of the caller's dict.
+
+        The same knowledge list is commonly reused across agents; mutating
+        it made every resolve after the first silently lose those sources.
+        """
+        from praisonaiagents.config.param_resolver import resolve
+
+        config = {"embedder": "cohere", "sources": ["extra/"]}
+        value = ["docs/", config]
+        for _ in range(2):
+            result = resolve(
+                value=value,
+                param_name="knowledge",
+                config_class=MockKnowledgeConfig,
+                array_mode="sources_with_config",
+            )
+            assert result.sources == ["docs/", "extra/"]
+        assert config == {"embedder": "cohere", "sources": ["extra/"]}
     
     def test_hooks_list_passthrough(self):
         """List of callables should be passed through."""

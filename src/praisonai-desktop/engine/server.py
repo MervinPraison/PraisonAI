@@ -9,6 +9,8 @@ reference apps converge on.
 
 import atexit
 import collections
+import contextvars
+import functools
 import hashlib
 import hmac
 import json
@@ -439,7 +441,7 @@ def _chat_path(cid: str) -> pathlib.Path:
 
 def load_chat(cid: str) -> dict:
     try:
-        chat = json.loads(_chat_path(cid).read_text())
+        chat = json.loads(_chat_path(cid).read_text(encoding="utf-8"))
         if not isinstance(chat, dict):
             # Valid JSON, wrong shape -- the app's own export is a list. Every
             # caller does chat.get(...), so a non-dict escapes as AttributeError
@@ -459,12 +461,26 @@ def load_chat(cid: str) -> dict:
 def save_chat(chat: dict) -> None:
     CHATS_DIR.mkdir(parents=True, exist_ok=True)
     path = _chat_path(chat["id"])
-    # Write-then-rename, so a crash mid-write cannot truncate an existing
-    # transcript -- the failure mode that turns "my history is gone" into a
-    # support ticket.
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(chat, indent=1))
-    _replace_with_retry(tmp, path)
+    # Write-then-rename with a unique temp name, so a crash mid-write or
+    # concurrent saves cannot truncate an existing transcript -- the failure
+    # mode that turns "my history is gone" into a support ticket.
+    tmp = (
+        path.parent
+        / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(6)}.tmp"
+    )
+    try:
+        tmp.write_text(json.dumps(chat, indent=1), encoding="utf-8")
+        _replace_with_retry(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _chat_updated_key(item: dict) -> float:
+    try:
+        return float(item.get("updated") or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def list_chats() -> list:
@@ -473,15 +489,16 @@ def list_chats() -> list:
     out = []
     for f in CHATS_DIR.glob("*.json"):
         try:
-            c = json.loads(f.read_text())
+            c = json.loads(f.read_text(encoding="utf-8"))
             if not isinstance(c, dict):
                 # Valid JSON, wrong shape -- the app's own export is a list.
                 raise ValueError("not a chat object")
+            msgs = c.get("messages")
             out.append({
                 "id": c.get("id", f.stem),
                 "title": c.get("title") or "New chat",
                 "updated": c.get("updated", 0),
-                "count": len(c.get("messages", [])),
+                "count": len(msgs) if isinstance(msgs, list) else 0,
                 "project": c.get("project", ""),
             })
         except (OSError, ValueError):
@@ -489,7 +506,7 @@ def list_chats() -> list:
             # recoverable; one silently omitted looks like data loss.
             out.append({"id": f.stem, "title": "(unreadable)", "updated": 0,
                         "count": 0, "corrupt": True})
-    return sorted(out, key=lambda c: c["updated"], reverse=True)
+    return sorted(out, key=_chat_updated_key, reverse=True)
 
 
 def _search_chats(query: str) -> list:
@@ -622,57 +639,175 @@ def _forget(run_id: str) -> None:
         _cancelled.discard(run_id)
 
 
-# Tool events are not carried on the token stream, so we subscribe to the
-# library's public display-callback hook instead of patching it. The callback
-# fires on the worker thread running the turn, so events are parked in a
-# thread-local queue and drained by the SSE loop that owns the socket -- writing
-# to the response from a callback thread would interleave frames.
+# Tool events are not carried on the token stream, so we subscribe to both
+# agent.stream_emitter (live) and the library's public display-callback hook
+# (fallback). Worker threads launched via copy_context inherit ContextVars so
+# approval gates and live tool events reach the active SSE stream safely.
 # Bounded ring: enough to explain the last few turns, small enough that it can
 # never become the memory leak it exists to help diagnose.
 _LOG = collections.deque(maxlen=400)
+_LOG_LOCK = threading.Lock()
+_LOG_MAX_BYTES = 2 * 1024 * 1024
 
 
 def log(line: str) -> None:
     _LOG.append(f"{time.strftime('%H:%M:%S')}  {line}")
+    try:
+        log_path = pathlib.Path(DATA_DIR) / "engine.log"
+        stamped = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {line}\n"
+        with _LOG_LOCK:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                if log_path.exists() and log_path.stat().st_size >= _LOG_MAX_BYTES:
+                    _replace_with_retry(log_path, log_path.with_suffix(".log.1"))
+            except OSError:
+                pass
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(stamped)
+    except Exception:  # noqa: BLE001 - logging must never crash the engine
+        pass
 
 
+_current_emitter = contextvars.ContextVar("_current_emitter", default=None)
+_current_tool_queue = contextvars.ContextVar("_current_tool_queue", default=None)
+_current_live_tools = contextvars.ContextVar("_current_live_tools", default=None)
+_current_capture_id = contextvars.ContextVar("_current_capture_id", default=None)
 _tool_events = threading.local()
 
 
+def _get_emitter():
+    fn = _current_emitter.get()
+    if fn is not None:
+        return fn
+    return getattr(_tool_events, "emit", None)
+
+
 def _set_emitter(fn):
-    """The tool runs on the thread that owns the socket, so a gate can write its
-    own frame. Queueing it instead would deadlock: the drain loop that would
-    send it is downstream of the blocking call.
+    """Bind the active SSE emitter to the current context (inherited by worker
+    threads created with copy_context) and thread-local fallback.
 
     Must be cleared when the turn ends. ThreadingHTTPServer reuses threads, so a
     leftover emitter belongs to a previous request's closed socket -- the next
     turn on that thread then writes into it and dies silently.
     """
+    _current_emitter.set(fn)
     _tool_events.emit = fn
 
 
+def _clear_emitter():
+    _set_emitter(None)
+
+
 def _emit_now(event, payload):
-    fn = getattr(_tool_events, "emit", None)
+    fn = _get_emitter()
     if fn is not None:
         fn(event, payload)
 
 
 def _tool_queue():
-    q = getattr(_tool_events, "q", None)
+    q = _current_tool_queue.get()
     if q is None:
-        q = _tool_events.q = []
+        q = getattr(_tool_events, "q", None)
+        if q is None:
+            q = []
+        _current_tool_queue.set(q)
+        _tool_events.q = q
     return q
+
+
+def _reset_tool_queue(queue=None):
+    q = [] if queue is None else queue
+    _current_tool_queue.set(q)
+    _tool_events.q = q
+    return q
+
+
+_TOOL_ERROR_PREFIXES = (
+    "The user declined this tool call.",
+    "No such file:",
+    "Not a directory:",
+    "No workspace folder is open",
+    "Fetch failed:",
+    "Web search failed:",
+    "File too large",
+    "Only http and https URLs are supported.",
+    "Cannot read file:",
+    "Cannot list directory:",
+    "Binary file:",
+    "Web search is disabled",
+    "URL fetch is disabled",
+    "Web search is not configured.",
+    "Path escapes open workspace folder:",
+)
+
+_RE_CALLING_FUNC = re.compile(r"^Calling function:\s*([^\s(:]+)")
+_RE_FUNC_RETURNED = re.compile(r"^Function\s+([^\s(:]+)\s+returned:\s*(.*)", re.S)
+
+
+def _tool_output_is_error(output: str) -> bool:
+    s = (output or "").strip()
+    if not s:
+        return False
+    if s.startswith('"') and s.endswith('"'):
+        try:
+            decoded = json.loads(s)
+            if isinstance(decoded, str):
+                s = decoded.strip()
+        except ValueError:
+            pass
+    return any(s.startswith(prefix) for prefix in _TOOL_ERROR_PREFIXES)
+
+
+def _normalize_tool_args(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+        return {"raw": raw}
+    return {}
 
 
 def _on_tool_call(message=None, console=None, tool_name=None, tool_input=None,
                   tool_output=None, elapsed_time=None, success=True, **_):
     """Called by praisonaiagents when a tool completes."""
-    _tool_queue().append({
-        "call_id": f"c_{len(_tool_queue())}_{tool_name or 'tool'}",
-        "name": tool_name or "tool",
-        "args": tool_input or {},
-        "output": "" if tool_output is None else str(tool_output),
-        "ok": bool(success),
+    live_state = _current_live_tools.get()
+    if live_state and live_state.get("seen"):
+        return
+    msg = "" if message is None else str(message).strip()
+    # Ignore pre-call "Calling function: ..." notices when there is no output
+    # yet so we do not emit a duplicate tool card before the result arrives.
+    if tool_output is None and _RE_CALLING_FUNC.match(msg):
+        return
+    name = tool_name
+    output = "" if tool_output is None else str(tool_output)
+    if not name and msg:
+        m_ret = _RE_FUNC_RETURNED.match(msg)
+        if m_ret:
+            name = m_ret.group(1)
+            if tool_output is None:
+                output = m_ret.group(2)
+        else:
+            m_call = _RE_CALLING_FUNC.match(msg)
+            if m_call:
+                name = m_call.group(1)
+    elif tool_output is None and msg:
+        m_ret = _RE_FUNC_RETURNED.match(msg)
+        if m_ret:
+            output = m_ret.group(2)
+    name = name or "tool"
+    ok = bool(success) and not _tool_output_is_error(output)
+    q = _tool_queue()
+    q.append({
+        "call_id": f"c_{len(q)}_{name}",
+        "name": name,
+        "args": _normalize_tool_args(tool_input),
+        "output": output,
+        "ok": ok,
         "seconds": round(elapsed_time, 2) if isinstance(elapsed_time, (int, float)) else None,
     })
 
@@ -713,7 +848,7 @@ def _builtin_tools():
             return True
         if mode == "smart" and name in _low_risk:
             return True
-        if getattr(_tool_events, "emit", None) is None:
+        if _get_emitter() is None:
             # No stream to ask on. Blocking here would hang the turn for the
             # full timeout with nobody able to answer, so refuse instead --
             # a declined tool is recoverable, a frozen turn is not.
@@ -728,38 +863,96 @@ def _builtin_tools():
                   {"approval_id": aid, "call_id": cid, "name": name, "args": args})
         return _await_decision(aid) == "allow"
 
+    def _resolve_workspace_relative(ws_root: str, raw: str):
+        import pathlib as _p
+
+        try:
+            return workspace_resolve(ws_root, raw)
+        except ImportError:
+            root_resolved = _p.Path(ws_root).resolve()
+            candidate = (root_resolved / raw).resolve()
+            candidate.relative_to(root_resolved)
+            return candidate
+
     def read_file(path: str) -> str:
         """Read a UTF-8 text file and return its contents.
 
         Args:
-            path: Absolute or ~-relative path to the file.
+            path: Path to the file (relative to the open workspace folder, or an absolute / ~-relative path).
         """
         import pathlib as _p
 
-        if not _gate("read_file", {"path": path}):
+        raw = str(path or "").strip()
+        if not raw:
+            return "No such file: (empty path)"
+        expanded = _p.Path(raw).expanduser()
+        if expanded.is_absolute():
+            f = expanded
+        else:
+            ws_root = _open_workspace_root()
+            if not ws_root:
+                return ("No workspace folder is open. Ask the user to open a folder "
+                        "in the Workspace pane or provide an absolute path.")
+            try:
+                f = _resolve_workspace_relative(ws_root, raw)
+            except ValueError:
+                return f"Path escapes open workspace folder: {raw}"
+        if not _gate("read_file", {"path": str(f)}):
             return "The user declined this tool call."
-        f = _p.Path(path).expanduser()
-        if not f.is_file():
-            return f"No such file: {f}"
-        if f.stat().st_size > 200_000:
-            return f"File too large ({f.stat().st_size} bytes); read a smaller file."
-        return read_text_file(f)
+        try:
+            if not f.is_file():
+                return f"No such file: {f}"
+            size = f.stat().st_size
+            if size > 200_000:
+                return f"File too large ({size} bytes); read a smaller file."
+            with f.open("rb") as fh:
+                head = fh.read(4096)
+            if b"\x00" in head:
+                return f"Binary file: {f} cannot be read as text."
+            return read_text_file(f)
+        except OSError as exc:
+            return f"Cannot read file: {f}: {exc}"
 
     def list_directory(path: str = ".") -> str:
         """List the entries in a directory.
 
         Args:
-            path: Directory to list.
+            path: Directory to list (defaults to the open workspace folder; relative paths resolve inside it).
         """
         import pathlib as _p
 
-        if not _gate("list_directory", {"path": path}):
+        raw = str(path if path is not None else ".").strip() or "."
+        expanded = _p.Path(raw).expanduser()
+        if expanded.is_absolute():
+            d = expanded
+        else:
+            ws_root = _open_workspace_root()
+            if not ws_root:
+                return ("No workspace folder is open. Ask the user to open a folder "
+                        "in the Workspace pane or provide an absolute path.")
+            try:
+                d = _resolve_workspace_relative(ws_root, raw)
+            except ValueError:
+                return f"Path escapes open workspace folder: {raw}"
+        if not _gate("list_directory", {"path": str(d)}):
             return "The user declined this tool call."
-        d = _p.Path(path).expanduser()
-        if not d.is_dir():
-            return f"Not a directory: {d}"
-        entries = sorted(d.iterdir(), key=lambda e: (not e.is_dir(), e.name))[:200]
-        return "\n".join(("d " if e.is_dir() else "f ") + e.name for e in entries) or "(empty)"
+        try:
+            if not d.is_dir():
+                return f"Not a directory: {d}"
+            raw_entries = list(d.iterdir())
+        except OSError as exc:
+            return f"Cannot list directory: {d}: {exc}"
+        items = []
+        for e in raw_entries:
+            try:
+                is_dir = e.is_dir()
+            except OSError:
+                is_dir = False
+            items.append((is_dir, e.name))
+        items.sort(key=lambda item: (not item[0], item[1]))
+        items = items[:200]
+        body = "\n".join(("d " if is_dir else "f ") + name for is_dir, name in items) or "(empty)"
+        return f"{d}:\n{body}"
 
     def web_search(query: str) -> str:
         """Search the web and return the top results.
@@ -1006,7 +1199,7 @@ def start_connector_auth(name: str) -> dict:
             _set_connector_state(name, auth="error",
                                  auth_error=(str(exc) or type(exc).__name__)[:300])
             outcome = "error"
-        _LOG.append(f"[connectors] auth {name}: {outcome}")
+        log(f"[connectors] auth {name}: {outcome}")
 
     threading.Thread(target=run, daemon=True, name=f"mcp-auth-{name}").start()
     return snapshot
@@ -1168,6 +1361,13 @@ def _workspace_root() -> str:
     if not root or not os.path.isdir(root):
         raise LookupError("no workspace folder is open")
     return os.path.realpath(root)
+
+
+def _open_workspace_root() -> str:
+    try:
+        return _workspace_root()
+    except LookupError:
+        return ""
 
 
 def workspace_resolve(root: str, rel: str) -> pathlib.Path:
@@ -2108,44 +2308,492 @@ def _active_computer_session_tools():
     return (None, "", None)
 
 
+_CHAT_GUIDE_LOCK = threading.Lock()
+_CHAT_GUIDE_COMPUTER_TOOLS = None
+_CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = None
+_CHAT_GUIDE_COMPUTER_TOOLS_REV = 0
+_CHAT_GUIDE_GEN = 0
+
+_CHAT_GUIDE_ALLOWED_STATES = frozenset({"idle", "stopped"})
+_CHAT_GUIDE_ALLOWED_TARGETS = frozenset({"host"})
+_CHAT_GUIDE_SAFE_TOOL_NAMES = frozenset(
+    {"observe_screen_visual", "observe_screen", "guide_highlight"}
+)
+
+
+def _evict_chat_guide_agents() -> None:
+    """Remove all cached chat-guide fallback agents without holding _CHAT_GUIDE_LOCK."""
+    with _agent_lock:
+        for k in [k for k in _agents if "\x00chat_guide" in k]:
+            _agents.pop(k, None)
+
+
+def _close_chat_guide_driver(tools_obj) -> None:
+    """Best-effort close ONLY the underlying driver of a retired ComputerTools instance.
+
+    Never call ``tools_obj.close()`` because ``ComputerTools.close()`` aliases
+    ``stop_computer_session()`` which releases OS modifiers and clears overlays.
+    """
+    if tools_obj is None:
+        return
+    driver = getattr(tools_obj, "driver", None)
+    close_fn = getattr(driver, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).debug(
+                "chat guide retired driver close failed: %s", exc
+            )
+
+
+def _mark_chat_guide_overlay_closed() -> None:
+    """Reset cached Guide overlay ``_is_open`` so future highlights re-open native canvases."""
+    with _CHAT_GUIDE_LOCK:
+        cached = _CHAT_GUIDE_COMPUTER_TOOLS
+    if cached is None:
+        return
+    seen = set()
+    for overlay in (
+        getattr(cached, "overlay", None),
+        getattr(getattr(cached, "engine", None), "overlay", None),
+    ):
+        if overlay is None or id(overlay) in seen:
+            continue
+        seen.add(id(overlay))
+        if hasattr(overlay, "_is_open"):
+            try:
+                overlay._is_open = False
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug(
+                    "chat guide overlay _is_open reset failed: %s", exc
+                )
+
+
+def _reset_chat_guide_computer_tools() -> None:
+    """Drop the cached idle Guide ComputerTools instance and any chat-guide agents."""
+    global _CHAT_GUIDE_COMPUTER_TOOLS, _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY, _CHAT_GUIDE_GEN
+    with _CHAT_GUIDE_LOCK:
+        old = _CHAT_GUIDE_COMPUTER_TOOLS
+        _CHAT_GUIDE_COMPUTER_TOOLS = None
+        _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = None
+        _CHAT_GUIDE_GEN += 1
+    _close_chat_guide_driver(old)
+    _evict_chat_guide_agents()
+
+
+def _has_non_empty_app_scope(raw_scope) -> bool:
+    if raw_scope is None:
+        return False
+    if isinstance(raw_scope, str):
+        return bool(raw_scope.strip())
+    if isinstance(raw_scope, (list, tuple, set)):
+        return any(
+            (isinstance(a, str) and bool(a.strip())) or (not isinstance(a, str) and a is not None)
+            for a in raw_scope
+        )
+    return True
+
+
+def _is_allowed_chat_guide_target(raw_target) -> bool:
+    """Return True only when execution_target is host (or unset in legacy configs)."""
+    if raw_target is None:
+        return True
+    if not isinstance(raw_target, str):
+        return False
+    return raw_target.strip().lower() in _CHAT_GUIDE_ALLOWED_TARGETS
+
+
+def _chat_guide_fallback_allowed() -> bool:
+    """Return True only when Computer session policy allows idle host Guide fallback.
+
+    Allowlist-only, fail-closed policy:
+    - Live Computer manager (if present) or persisted ``computer_config.json``
+      must explicitly report state in ``("idle", "stopped")``, an empty
+      ``app_scope``, and a ``"host"`` ``execution_target`` (never ``"docker"``
+      or ``"lume"`` isolated targets).
+    - All other states (``"paused"``, ``"starting"``, ``"stopping"``, ``"error"``,
+      ``"running"`` with ``active_tools is None``, or unknown/unreadable state)
+      are denied.
+    - When no live manager exists and ``computer_config.json`` does not exist
+      yet (fresh install), idle unscoped host fallback is allowed.
+    """
+    comp_mod = sys.modules.get("computer")
+    if comp_mod is not None:
+        try:
+            key = str(pathlib.Path(DATA_DIR).resolve())
+            mgr = comp_mod._MANAGERS.get(key)
+            if mgr is not None:
+                info = None
+                get_session = getattr(mgr, "get_session", None)
+                status_fn = getattr(mgr, "status", None) or getattr(mgr, "get_status", None)
+                if callable(get_session):
+                    info = get_session()
+                elif callable(status_fn):
+                    info = status_fn()
+                if not isinstance(info, dict):
+                    return False
+                state = str(info.get("state") or "").strip().lower()
+                if state not in _CHAT_GUIDE_ALLOWED_STATES:
+                    return False
+                if _has_non_empty_app_scope(info.get("app_scope")):
+                    return False
+                if not _is_allowed_chat_guide_target(info.get("execution_target")):
+                    return False
+                return True
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).debug(
+                "chat guide fallback policy check failed: %s", exc
+            )
+            return False
+    cfg_path = DATA_DIR / "computer_config.json"
+    try:
+        if not cfg_path.exists() and not cfg_path.is_symlink():
+            return True
+        if not cfg_path.is_file():
+            return False
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
+        sess = data.get("session")
+        if not isinstance(sess, dict):
+            return False
+        state = str(sess.get("state") or "").strip().lower()
+        if state not in _CHAT_GUIDE_ALLOWED_STATES:
+            return False
+        if _has_non_empty_app_scope(sess.get("app_scope")):
+            return False
+        if not _is_allowed_chat_guide_target(sess.get("execution_target")):
+            return False
+        return True
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).debug(
+            "chat guide fallback config read failed: %s", exc
+        )
+        return False
+
+
+def _chat_guide_computer_tools(local_only: bool = False):
+    """Guide-mode Computer tools for Chat when no Computer session is running.
+
+    Mutating Drive actions stay blocked by the Computer mode ceiling; Chat can
+    still observe / guide / annotate without requiring the user to Start a
+    session first. When a live session exists, prefer ``active_tools`` instead.
+    Transient creation errors are never permanently cached, and toggling
+    ``local_only`` invalidates the cached instance and evicts stale chat-guide
+    agents.
+    """
+    global _CHAT_GUIDE_COMPUTER_TOOLS
+    global _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY
+    global _CHAT_GUIDE_COMPUTER_TOOLS_REV
+    global _CHAT_GUIDE_GEN
+
+    want_local_only = bool(local_only)
+    evict_agents = False
+    old_to_close = None
+    with _CHAT_GUIDE_LOCK:
+        cached = _CHAT_GUIDE_COMPUTER_TOOLS
+        cached_local_only = _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY
+        if (
+            cached is not None
+            and cached_local_only == want_local_only
+            and not getattr(cached, "stopped", False)
+        ):
+            return cached
+
+        # Reset stale instance when local_only changed or instance was stopped.
+        if cached is not None or (
+            cached_local_only is not None and cached_local_only != want_local_only
+        ):
+            old_to_close = cached
+            _CHAT_GUIDE_COMPUTER_TOOLS = None
+            _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = None
+            _CHAT_GUIDE_GEN += 1
+            evict_agents = True
+        gen = _CHAT_GUIDE_GEN
+
+    if old_to_close is not None:
+        _close_chat_guide_driver(old_to_close)
+    if evict_agents:
+        _evict_chat_guide_agents()
+
+    try:
+        _computer = _import_computer_module()
+        create = getattr(_computer, "_create_computer_tools", None)
+        if not callable(create):
+            return None
+        tools_obj = create(mode="guide", local_only=want_local_only)
+        if tools_obj is None:
+            return None
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger(__name__).debug(
+            "chat guide computer tools creation failed: %s", exc
+        )
+        return None
+
+    evict_after = False
+    replaced_old = None
+    discard_new = None
+    result_obj = tools_obj
+    with _CHAT_GUIDE_LOCK:
+        cached = _CHAT_GUIDE_COMPUTER_TOOLS
+        if (
+            cached is not None
+            and _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY == want_local_only
+            and not getattr(cached, "stopped", False)
+        ):
+            discard_new = tools_obj
+            result_obj = cached
+        elif _CHAT_GUIDE_GEN != gen:
+            # Reset (e.g. bridge rebind) or local_only flip occurred during
+            # unlocked construction; discard this pre-invalidation instance.
+            discard_new = tools_obj
+            result_obj = None
+        else:
+            if cached is not None:
+                replaced_old = cached
+                evict_after = True
+            _CHAT_GUIDE_COMPUTER_TOOLS_REV += 1
+            try:
+                tools_obj._praison_tools_rev = f"chat-guide-{_CHAT_GUIDE_COMPUTER_TOOLS_REV}"
+                tools_obj._praison_guide_gen = gen
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug(
+                    "chat guide tools rev tag skipped: %s", exc
+                )
+            _CHAT_GUIDE_COMPUTER_TOOLS = tools_obj
+            _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = want_local_only
+
+    if discard_new is not None:
+        _close_chat_guide_driver(discard_new)
+    if replaced_old is not None:
+        _close_chat_guide_driver(replaced_old)
+    if evict_after:
+        _evict_chat_guide_agents()
+    return result_obj
+
+
+def _tool_callable_name(tool) -> str:
+    return str(getattr(tool, "__name__", None) or getattr(tool, "name", None) or "")
+
+
+def _chat_guide_fallback_block_reason(*, expected_local_only: bool, bound_gen=None):
+    """Re-verify live Computer policy before and after executing a Chat-Guide fallback tool.
+
+    Guards against mid-turn or mid-call policy changes (bridge rebind/reset,
+    App Scope added, execution_target switched to Docker/Lume, session paused
+    or started, or Local-Only Privacy Lock toggled).
+    """
+    if bound_gen is not None:
+        with _CHAT_GUIDE_LOCK:
+            current_gen = _CHAT_GUIDE_GEN
+        if current_gen != bound_gen:
+            return {
+                "ok": False,
+                "paused": True,
+                "reason": "chat_guide_retired",
+                "error": (
+                    "Idle Chat screen fallback was retired (bridge rebound or reset); "
+                    "refusing stale screen fallback call. Retry on the next message."
+                ),
+            }
+    _sid, _mode, active_tools = _active_computer_session_tools()
+    if active_tools is not None:
+        return {
+            "ok": False,
+            "paused": True,
+            "reason": "computer_session_active",
+            "error": (
+                "A Computer session is now active; idle Chat screen fallback is "
+                "disabled for this turn. Retry on the next message to use the live session."
+            ),
+        }
+    if not _chat_guide_fallback_allowed():
+        return {
+            "ok": False,
+            "paused": True,
+            "reason": "computer_policy_changed",
+            "error": (
+                "Idle Chat screen fallback is blocked by current Computer policy "
+                "(App Scope, non-host execution target, or non-idle session state). "
+                "Start or configure the Computer session in the Computer tab."
+            ),
+        }
+    if bool(_computer_local_only_active()) != bool(expected_local_only):
+        return {
+            "ok": False,
+            "paused": True,
+            "reason": "local_only_policy_changed",
+            "error": (
+                "Computer Local-Only Privacy Lock changed during this turn; "
+                "refusing stale screen fallback call. Retry on the next message."
+            ),
+        }
+    return None
+
+
+def _wrap_chat_guide_fallback_tool(tool, *, expected_local_only: bool, bound_gen=None):
+    """Wrap an idle Chat-Guide fallback callable to re-check policy before and after every call."""
+    if bound_gen is None:
+        with _CHAT_GUIDE_LOCK:
+            bound_gen = _CHAT_GUIDE_GEN
+    assigned = tuple(a for a in functools.WRAPPER_ASSIGNMENTS if hasattr(tool, a))
+
+    @functools.wraps(tool, assigned=assigned)
+    def _guarded_chat_guide_tool(*args, **kwargs):
+        blocked = _chat_guide_fallback_block_reason(
+            expected_local_only=expected_local_only,
+            bound_gen=bound_gen,
+        )
+        if blocked is not None:
+            return blocked
+        result = tool(*args, **kwargs)
+        blocked_after = _chat_guide_fallback_block_reason(
+            expected_local_only=expected_local_only,
+            bound_gen=bound_gen,
+        )
+        if blocked_after is not None:
+            return blocked_after
+        return result
+
+    if hasattr(tool, "name") and not hasattr(_guarded_chat_guide_tool, "name"):
+        _guarded_chat_guide_tool.name = tool.name
+    return _guarded_chat_guide_tool
+
+
+def _extend_agent_tools_with_computer(
+    agent_tools: list,
+    comp_tools,
+    *,
+    guide_fallback_only: bool = False,
+    fallback_local_only=None,
+) -> int:
+    if comp_tools is None:
+        return 0
+    raw_tools = []
+    get_tools_fn = getattr(comp_tools, "get_tools", None)
+    if callable(get_tools_fn):
+        try:
+            raw_tools = list(get_tools_fn(visual=True))
+        except TypeError:
+            raw_tools = list(get_tools_fn())
+    elif callable(getattr(comp_tools, "as_tools", None)):
+        raw_tools = list(comp_tools.as_tools())
+
+    if guide_fallback_only:
+        # Expose only read-only/Guide-safe observation & annotation tools on the
+        # idle Chat fallback — never stop_computer_session (which fires OS
+        # release_all_modifiers and poisons the shared singleton) or Drive tools.
+        # Wrap every fallback callable so mid-turn policy changes (App Scope,
+        # Docker/Lume target, pause, start, or local_only flip) take effect
+        # before any screen capture or annotation runs.
+        expected_lo = (
+            bool(getattr(comp_tools, "local_only", False))
+            if fallback_local_only is None
+            else bool(fallback_local_only)
+        )
+        bound_gen = getattr(comp_tools, "_praison_guide_gen", None)
+        raw_tools = [
+            _wrap_chat_guide_fallback_tool(
+                t,
+                expected_local_only=expected_lo,
+                bound_gen=bound_gen,
+            )
+            for t in raw_tools
+            if _tool_callable_name(t) in _CHAT_GUIDE_SAFE_TOOL_NAMES
+        ]
+
+    agent_tools.extend(raw_tools)
+    return len(raw_tools)
+
+
+_COMPUTER_CHAT_INSTRUCTIONS = (
+    "You have Desktop Computer Use tools (observe / guide / annotate; actions "
+    "respect Guide/Review/Drive mode ceilings). Prefer observe_screen_visual, "
+    "observe_screen, and guide_highlight for on-screen help. Mutating clicks or "
+    "typing require an appropriate Computer session mode (Review/Drive) and "
+    "remain blocked in Guide. If a computer tool fails because no session is "
+    "running for Drive, tell the user to open the Computer tab, pick Drive, "
+    "and Start."
+)
+
+
 def _get_agent(session_id: str = "default", tools: bool = True):
     """One agent per session, built lazily: importing the engine costs more than
     binding a socket, and the window should be interactive before that is paid."""
     comp_sid, comp_mode, comp_tools = _active_computer_session_tools()
     local_only = _computer_local_only_active()
-    with _agent_lock:
-        if not tools:
-            key = session_id + "\x00notools"
-        elif comp_tools is not None and comp_sid:
+
+    chat_guide_fallback = False
+    if not tools:
+        key = session_id + "\x00notools"
+    elif comp_tools is not None and comp_sid:
+        comp_rev = getattr(comp_tools, "_praison_tools_rev", id(comp_tools))
+        key = (
+            f"{session_id}\x00comp:{comp_sid}:{comp_mode}:{comp_rev}"
+            + ("\x00local_only" if local_only else "")
+        )
+    else:
+        comp_tools = None
+        comp_sid = None
+        comp_mode = ""
+        # Preserve pre-seeded stubs (e.g. server._agents[session_id] = StubAgent(...))
+        # when no Computer session is running, without touching ComputerTools or
+        # importing praisonaiagents.
+        plain_key = session_id + ("\x00local_only" if local_only else "")
+        with _agent_lock:
+            if plain_key in _agents:
+                return _agents[plain_key]
+
+        # When Chat tools are on and no Computer session is live, attach
+        # Guide-safe read-only/annotation tools unless Computer policy denies fallback.
+        if _chat_guide_fallback_allowed():
+            fallback = _chat_guide_computer_tools(local_only=local_only)
+            if fallback is not None:
+                comp_tools = fallback
+                comp_mode = "guide"
+                comp_sid = "chat-guide"
+                chat_guide_fallback = True
+
+        if comp_tools is not None and comp_sid:
             comp_rev = getattr(comp_tools, "_praison_tools_rev", id(comp_tools))
             key = (
                 f"{session_id}\x00comp:{comp_sid}:{comp_mode}:{comp_rev}"
                 + ("\x00local_only" if local_only else "")
+                + ("\x00chat_guide" if chat_guide_fallback else "")
             )
         else:
-            key = session_id + ("\x00local_only" if local_only else "")
+            comp_tools = None
+            chat_guide_fallback = False
+            key = f"{session_id}\x00nocomp" + ("\x00local_only" if local_only else "")
+
+    with _agent_lock:
         if key not in _agents:
             from praisonaiagents import Agent
 
             cfg = load_settings()
             agent_tools = None
+            instructions = cfg["system_prompt"] or None
             if tools:
                 agent_tools = list(_builtin_tools())
                 if comp_tools is not None:
-                    get_tools_fn = getattr(comp_tools, "get_tools", None)
-                    if callable(get_tools_fn):
-                        try:
-                            agent_tools.extend(get_tools_fn(visual=True))
-                        except TypeError:
-                            agent_tools.extend(get_tools_fn())
-                    elif callable(getattr(comp_tools, "as_tools", None)):
-                        agent_tools.extend(comp_tools.as_tools())
+                    added = _extend_agent_tools_with_computer(
+                        agent_tools,
+                        comp_tools,
+                        guide_fallback_only=chat_guide_fallback,
+                        fallback_local_only=local_only,
+                    )
+                    if added:
+                        if instructions:
+                            instructions = f"{instructions}\n\n{_COMPUTER_CHAT_INSTRUCTIONS}"
+                        else:
+                            instructions = _COMPUTER_CHAT_INSTRUCTIONS
             _agents[key] = Agent(
                 name="PraisonAI",
                 role="Assistant",
                 goal="Answer the user clearly and concisely.",
-                instructions=cfg["system_prompt"] or None,
-                llm=cfg["model"],
+                instructions=instructions,
+                model=cfg["model"],
                 tools=agent_tools,
             )
         return _agents[key]
@@ -2287,8 +2935,35 @@ def _active(msg: dict) -> str:
     return versions[i]
 
 
+_MAX_PERSISTED_TOOL_OUTPUT = 20_000
+
+
+def _normalize_persisted_tools(tools: "list | None") -> list:
+    if not tools:
+        return []
+    out = []
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        raw_out = "" if t.get("output") is None else str(t.get("output"))
+        if len(raw_out) > _MAX_PERSISTED_TOOL_OUTPUT:
+            raw_out = "... [truncated]\n" + raw_out[-_MAX_PERSISTED_TOOL_OUTPUT:]
+        out.append({
+            "call_id": str(t.get("call_id") or ""),
+            "name": str(t.get("name") or "tool"),
+            "args": t.get("args") if isinstance(t.get("args"), dict) else {},
+            "ok": bool(t.get("ok", True)),
+            "output": raw_out,
+            "seconds": t.get("seconds"),
+        })
+    return out
+
+
 def _persist(chat_id: str, prompt: str, reply: list,
-             regenerate_of: "int | None" = None) -> "int | None":
+             regenerate_of: "int | None" = None,
+             reasoning: str = "",
+             tools: "list | None" = None,
+             usage: "dict | None" = None) -> "int | None":
     """Append one exchange and return the index the user message landed at.
 
     The index has to come from here because the client cannot compute it: a
@@ -2304,6 +2979,16 @@ def _persist(chat_id: str, prompt: str, reply: list,
         chat = load_chat(chat_id)
         chat["id"] = chat_id
         text = "".join(reply)
+        norm_tools = _normalize_persisted_tools(tools)
+        norm_usage = (
+            {
+                "chars": usage.get("chars"),
+                "seconds": usage.get("seconds"),
+                "ttft": usage.get("ttft"),
+            }
+            if isinstance(usage, dict)
+            else None
+        )
 
         # Regenerating keeps the previous answer as a prior version rather than
         # discarding it. Without this the only way to compare two answers is to
@@ -2319,6 +3004,16 @@ def _persist(chat_id: str, prompt: str, reply: list,
                 target["versions"] = versions
                 target["active"] = len(versions) - 1
                 target["content"] = text        # readers that predate versions
+                if reasoning:
+                    target["reasoning"] = reasoning
+                else:
+                    target.pop("reasoning", None)
+                if norm_tools:
+                    target["tools"] = norm_tools
+                else:
+                    target.pop("tools", None)
+                if norm_usage is not None:
+                    target["usage"] = norm_usage
                 chat["updated"] = int(time.time())
                 save_chat(chat)
                 return regenerate_of
@@ -2326,8 +3021,15 @@ def _persist(chat_id: str, prompt: str, reply: list,
             # rather than silently writing nothing.
 
         user_index = len(chat["messages"])
+        assistant_msg = {"role": "assistant", "content": text}
+        if reasoning:
+            assistant_msg["reasoning"] = reasoning
+        if norm_tools:
+            assistant_msg["tools"] = norm_tools
+        if norm_usage is not None:
+            assistant_msg["usage"] = norm_usage
         chat["messages"].append({"role": "user", "content": prompt})
-        chat["messages"].append({"role": "assistant", "content": text})
+        chat["messages"].append(assistant_msg)
         if load_settings().get("auto_title", True) and chat.get("title") in (
             None, "", "New chat"
         ):
@@ -2623,7 +3325,7 @@ class Handler(BaseHTTPRequestHandler):
             from studio import StudioManager
 
             def _log(msg: str) -> None:
-                _LOG.append(f"[studio] {msg}")
+                log(f"[studio] {msg}")
 
             _STUDIO = StudioManager(DATA_DIR, log_fn=_log)
         return _STUDIO
@@ -2631,14 +3333,40 @@ class Handler(BaseHTTPRequestHandler):
     def _computer_dispatch(self, method: str, route: str) -> None:
         """Lazily dispatch /computer/* routes to engine/computer.py."""
         _computer = _import_computer_module()
-        _computer.dispatch(
-            self,
-            method,
-            route,
-            data_dir=DATA_DIR,
-            log_fn=log,
-            settings_fn=resolve_desktop_model_config,
+        clean_route = route.rstrip("/")
+        is_session_mutation = (
+            clean_route == "/computer/session"
+            and method in ("POST", "PUT", "PATCH", "DELETE")
         )
+        had_inst_json = "_json" in self.__dict__
+        orig_json = self._json
+        if is_session_mutation:
+            _evict_chat_guide_agents()
+            _mark_chat_guide_overlay_closed()
+
+            def _evict_before_json(*args, **kwargs):
+                _evict_chat_guide_agents()
+                _mark_chat_guide_overlay_closed()
+                return orig_json(*args, **kwargs)
+
+            self._json = _evict_before_json
+        try:
+            _computer.dispatch(
+                self,
+                method,
+                route,
+                data_dir=DATA_DIR,
+                log_fn=log,
+                settings_fn=resolve_desktop_model_config,
+            )
+        finally:
+            if is_session_mutation:
+                if had_inst_json:
+                    self._json = orig_json
+                else:
+                    self.__dict__.pop("_json", None)
+                _evict_chat_guide_agents()
+                _mark_chat_guide_overlay_closed()
 
     def _studio_dispatch(self, method: str, route: str) -> None:
         """Route /studio/* to StudioManager."""
@@ -3164,11 +3892,16 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             _set_bridge_env_pair(socket_path.strip(), computer_token.strip())
+            _reset_chat_guide_computer_tools()
             try:
                 _computer = _import_computer_module()
                 _computer.rebind_bridge(DATA_DIR)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug(
+                    "computer bridge rebind failed: %s", exc
+                )
+            finally:
+                _reset_chat_guide_computer_tools()
             log("rebound computer bridge endpoint")
             self._json({"ok": True})
             return
@@ -3616,8 +4349,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "JSON object body required"}, 400)
                 return
             session = reset_body.get("session", "default")
-            with _agent_lock:
-                _agents.pop(session, None)
+            if isinstance(session, str):
+                with _agent_lock:
+                    _agents.pop(session, None)
+                    prefix = session + "\x00"
+                    for k in [k for k in _agents if k.startswith(prefix)]:
+                        _agents.pop(k, None)
             body = json.dumps({"ok": True}).encode()
             self.send_response(200)
             self._cors()
@@ -3676,8 +4413,11 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001 - a missing chat simply has no project
             proj = ""
         proj_text = project_instructions(proj)
+        ws_root = _open_workspace_root()
+        if ws_root:
+            turn_prompt = f"[Open workspace folder: {ws_root}]\n\n{turn_prompt}"
         if proj_text:
-            turn_prompt = f"{proj_text}\n\n{prompt}"
+            turn_prompt = f"{proj_text}\n\n{turn_prompt}"
 
         self.send_response(200)
         self._cors()
@@ -3687,11 +4427,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
         msg_id = f"m_{int(time.time()*1000):x}"
+        emit_lock = threading.Lock()
 
         def emit(event, data=None):
             payload = {"msg_id": msg_id, **(data or {})}
-            self.wfile.write(f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode())
-            self.wfile.flush()
+            frame = f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
+            with emit_lock:
+                self.wfile.write(frame)
+                self.wfile.flush()
 
         if run_id:
             with _cancel_lock:
@@ -3701,19 +4444,139 @@ class Handler(BaseHTTPRequestHandler):
         first_token_at = None
         chars = 0
         reply = []
+        reasoning_parts = []
+        turn_tools = []
+        turn_tools_lock = threading.Lock()
         tool_started = {}
+        chunk_tool_args = {}
+        live_tool_started = {}
+        live_tool_args = {}
+        live_drafted = set()
+        live_tool_state = {"seen": False, "count": 0}
         # praisonaiagents logs provider failures and falls back rather than
-        # raising, so a 401 reaches us as an empty stream. Capture the log line
-        # so the user is told "invalid API key" instead of "no output".
+        # raising, so a 401 reaches us as an empty stream. Scope capture via
+        # ContextVar so executor worker threads (copy_context_to_callable) are
+        # captured while concurrent requests remain isolated.
+        capture_id = run_id or secrets.token_urlsafe(8)
+        _cap_token = _current_capture_id.set(capture_id)
         captured = []
 
         class _Capture(logging.Handler):
             def emit(self, record):
-                if record.levelno >= logging.ERROR:
-                    captured.append(record.getMessage())
+                if _current_capture_id.get() != capture_id:
+                    return
+                if record.levelno >= logging.WARNING:
+                    msg = record.getMessage()
+                    log(f"{record.levelname} [{record.name}] {msg}")
+                    if record.levelno >= logging.ERROR:
+                        captured.append(msg)
 
         _cap = _Capture()
         logging.getLogger().addHandler(_cap)
+        emitter_obj = None
+        stream_cb_attached = False
+        _live_tools_token = None
+
+        def _on_stream_event(ev):
+            if run_id and _is_cancelled(run_id):
+                return
+            raw_type = getattr(ev, "type", None)
+            ev_name = getattr(raw_type, "name", None) or (
+                str(raw_type).upper() if raw_type is not None else ""
+            )
+            if ev_name == "DELTA_TEXT" and getattr(ev, "is_reasoning", False):
+                text = getattr(ev, "content", None) or ""
+                if text:
+                    with turn_tools_lock:
+                        reasoning_parts.append(text)
+                    if cfg_now.get("show_reasoning", True):
+                        _emit_now("reasoning", {"text": text})
+                return
+            if ev_name == "DELTA_TOOL_CALL":
+                tc = getattr(ev, "tool_call", None) or {}
+                if isinstance(tc, dict):
+                    name = tc.get("name") or ""
+                    if name:
+                        draft_key = tc.get("id") or (tc.get("index"), name)
+                        with turn_tools_lock:
+                            already = draft_key in live_drafted
+                            if not already:
+                                live_drafted.add(draft_key)
+                        if not already:
+                            _emit_now("tool_drafting", {"name": name})
+                return
+            if ev_name == "TOOL_CALL_START":
+                tc = getattr(ev, "tool_call", None) or {}
+                if not isinstance(tc, dict):
+                    tc = {}
+                name = tc.get("name") or "tool"
+                args = _normalize_tool_args(
+                    tc.get("arguments") if "arguments" in tc else tc.get("args")
+                )
+                with turn_tools_lock:
+                    live_tool_state["seen"] = True
+                    cid = str(
+                        tc.get("id")
+                        or tc.get("call_id")
+                        or f"c_{len(live_tool_started)}_{name}"
+                    )
+                    live_tool_started[cid] = time.perf_counter()
+                    live_tool_args[cid] = args
+                _emit_now("tool_call", {"call_id": cid, "name": name, "args": args})
+                return
+            if ev_name == "TOOL_CALL_RESULT":
+                tc = getattr(ev, "tool_call", None) or {}
+                if not isinstance(tc, dict):
+                    tc = {}
+                name = tc.get("name") or "tool"
+                raw_cid = tc.get("id") or tc.get("call_id")
+                raw_out = tc.get("result")
+                if raw_out is None:
+                    raw_out = tc.get("output")
+                if raw_out is None:
+                    raw_out = getattr(ev, "content", None)
+                output = "" if raw_out is None else str(raw_out)
+                ev_error = getattr(ev, "error", None)
+                if ev_error and not output:
+                    output = str(ev_error)
+                meta = getattr(ev, "metadata", None) or {}
+                with turn_tools_lock:
+                    live_tool_state["seen"] = True
+                    live_tool_state["count"] += 1
+                    cid = str(raw_cid or f"c_{live_tool_state['count']}_{name}")
+                    began = live_tool_started.pop(cid, None)
+                    args = live_tool_args.pop(cid, None)
+                    if args is None:
+                        args = _normalize_tool_args(
+                            tc.get("arguments") if "arguments" in tc else tc.get("args")
+                        )
+                seconds = None
+                if isinstance(meta, dict) and isinstance(meta.get("duration_ms"), (int, float)):
+                    seconds = round(meta["duration_ms"] / 1000.0, 2)
+                elif began is not None:
+                    seconds = round(time.perf_counter() - began, 2)
+                explicit_ok = tc.get("ok", True) if "ok" in tc else True
+                ok = bool(explicit_ok) and not ev_error and not _tool_output_is_error(output)
+                record = {
+                    "call_id": cid,
+                    "name": name,
+                    "args": args,
+                    "ok": ok,
+                    "output": output,
+                    "seconds": seconds,
+                }
+                with turn_tools_lock:
+                    turn_tools.append(record)
+                log(f"tool {name} ok={ok} {seconds}s")
+                _emit_now("tool_result", {
+                    "call_id": cid,
+                    "name": name,
+                    "ok": ok,
+                    "output": output,
+                    "seconds": seconds,
+                })
+                return
+
         try:
             log(f"turn start chat={chat_id} run={run_id or '-'}")
             if _computer_local_only_active():
@@ -3760,7 +4623,8 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             _set_emitter(emit)
             _ensure_callbacks()
-            _tool_queue().clear()
+            _reset_tool_queue()
+            _live_tools_token = _current_live_tools.set(live_tool_state)
             _apply_env(load_settings())
             agent = _get_agent(session, tools=tools_on)
             # Before the turn, not at construction: the agent is cached per
@@ -3780,6 +4644,15 @@ class Handler(BaseHTTPRequestHandler):
                 while q:
                     ev = q.pop(0)
                     shown += 1
+                    with turn_tools_lock:
+                        turn_tools.append({
+                            "call_id": ev["call_id"],
+                            "name": ev["name"],
+                            "args": ev.get("args") if isinstance(ev.get("args"), dict) else {},
+                            "ok": bool(ev.get("ok", True)),
+                            "output": "" if ev.get("output") is None else str(ev.get("output")),
+                            "seconds": ev.get("seconds"),
+                        })
                     _emit_drafting(ev["name"])
                     emit("tool_call", {"call_id": ev["call_id"], "name": ev["name"],
                                        "args": ev["args"]})
@@ -3800,6 +4673,15 @@ class Handler(BaseHTTPRequestHandler):
             # effective while changing nothing.
             _fw = (load_settings().get("framework") or DEFAULT_FRAMEWORK).strip()
             _framework_turn = bool(_fw) and _fw != DEFAULT_FRAMEWORK
+            if not _framework_turn:
+                emitter_obj = getattr(agent, "stream_emitter", None)
+                if (
+                    emitter_obj is not None
+                    and callable(getattr(emitter_obj, "add_callback", None))
+                    and callable(getattr(emitter_obj, "remove_callback", None))
+                ):
+                    emitter_obj.add_callback(_on_stream_event)
+                    stream_cb_attached = True
             if _framework_turn:
                 whole = run_with_framework(turn_prompt, load_settings())
                 if whole:
@@ -3836,15 +4718,34 @@ class Handler(BaseHTTPRequestHandler):
                     reply.append(text)
                     emit("delta", frame)
                 elif event == "reasoning":
+                    rtext = frame.get("text") or ""
+                    if rtext:
+                        with turn_tools_lock:
+                            reasoning_parts.append(rtext)
                     if cfg_now.get("show_reasoning", True):
                         emit("reasoning", frame)
                 elif event == "tool_call":
                     tool_started[frame["call_id"]] = time.perf_counter()
+                    chunk_tool_args[frame["call_id"]] = frame.get("args") or {}
                     emit("tool_call", frame)
                 elif event == "tool_result":
                     began = tool_started.pop(frame["call_id"], None)
+                    cargs = chunk_tool_args.pop(frame["call_id"], {})
                     if began is not None:
                         frame["seconds"] = round(time.perf_counter() - began, 2)
+                    frame["ok"] = bool(frame.get("ok", True)) and not _tool_output_is_error(
+                        frame.get("output") or ""
+                    )
+                    tools_shown += 1
+                    with turn_tools_lock:
+                        turn_tools.append({
+                            "call_id": frame.get("call_id") or "",
+                            "name": frame.get("name") or "tool",
+                            "args": cargs if isinstance(cargs, dict) else {},
+                            "ok": frame["ok"],
+                            "output": frame.get("output") or "",
+                            "seconds": frame.get("seconds"),
+                        })
                     emit("tool_result", frame)
                 else:
                     emit(event, frame)
@@ -3854,6 +4755,7 @@ class Handler(BaseHTTPRequestHandler):
                 # and then died showed neither the answer nor the tools -- the
                 # work happened and left no trace.
                 tools_shown += _drain_tools()
+                total_tools_shown = tools_shown + live_tool_state["count"]
                 if not streamed:
                     # A stream that yielded nothing is a failure, not an empty
                     # answer -- and the cause is usually in the logs, not here.
@@ -3866,28 +4768,40 @@ class Handler(BaseHTTPRequestHandler):
                     elif captured:
                         emit("error", {"kind": "internal",
                                        "message": captured[-1][:300]})
-                    elif tools_shown:
+                    elif total_tools_shown:
                         # Not the same failure as "nothing happened". The tools
                         # ran and their results are on screen; what is missing
                         # is the model's answer about them. Saying "no output"
                         # here described the turn to the user as a dead end
                         # when most of it had in fact succeeded.
                         emit("error", {"kind": "no_answer", "message":
-                             f"{tools_shown} tool call(s) ran, but the model "
+                             f"{total_tools_shown} tool call(s) ran, but the model "
                              "sent no answer afterwards. Their results are above."})
                     else:
                         emit("error", {"message": "the engine produced no output",
                                        "kind": "empty"})
                 else:
                     elapsed = time.perf_counter() - started
-                    user_index = _persist(chat_id, prompt, reply, regenerate_of)
+                    usage_obj = {
+                        "chars": chars,
+                        "seconds": round(elapsed, 2),
+                        "ttft": (round(first_token_at - started, 2)
+                                 if first_token_at else None),
+                    }
+                    with turn_tools_lock:
+                        reasoning_text = "".join(reasoning_parts)
+                        persisted_tools = list(turn_tools)
+                    user_index = _persist(
+                        chat_id,
+                        prompt,
+                        reply,
+                        regenerate_of,
+                        reasoning=reasoning_text,
+                        tools=persisted_tools,
+                        usage=usage_obj,
+                    )
                     if cfg_now.get("show_stats", True):
-                        emit("usage", {
-                            "chars": chars,
-                            "seconds": round(elapsed, 2),
-                            "ttft": (round(first_token_at - started, 2)
-                                     if first_token_at else None),
-                        })
+                        emit("usage", usage_obj)
                     vinfo = version_info(chat_id, user_index)
                     emit("end", {"user_index": user_index,
                                  "assistant_index": None if user_index is None
@@ -3903,11 +4817,25 @@ class Handler(BaseHTTPRequestHandler):
             log(f"ERROR {name}: {exc}")
             emit("error", {"message": f"{name}: {exc}", "kind": kind})
         finally:
+            if stream_cb_attached and emitter_obj is not None:
+                try:
+                    emitter_obj.remove_callback(_on_stream_event)
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 logging.getLogger().removeHandler(_cap)
             except Exception:  # noqa: BLE001
                 pass
-            _set_emitter(None)
+            try:
+                _current_capture_id.reset(_cap_token)
+            except Exception:  # noqa: BLE001
+                _current_capture_id.set(None)
+            if _live_tools_token is not None:
+                try:
+                    _current_live_tools.reset(_live_tools_token)
+                except Exception:  # noqa: BLE001
+                    _current_live_tools.set(None)
+            _clear_emitter()
             _tool_queue().clear()
             if run_id:
                 with _cancel_lock:

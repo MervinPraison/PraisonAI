@@ -6,6 +6,7 @@ Provides citations, streaming, and async support.
 """
 
 from praisonaiagents._logging import get_logger
+import re
 import time
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
@@ -596,9 +597,9 @@ class RAG:
             else:
                 # Fallback to non-streaming
                 answer = self._generate(prompt, self.config.system_prompt)
-                # Simulate streaming by yielding words
-                for word in answer.split():
-                    yield word + " "
+                # Simulate streaming while preserving newlines and indentation
+                for token in re.findall(r'\S+\s*|\s+', str(answer)):
+                    yield token
         except Exception as e:
             logger.error(f"Streaming failed: {e}")
             yield f"Error: {e}"

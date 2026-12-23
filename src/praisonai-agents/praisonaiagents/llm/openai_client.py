@@ -9,6 +9,7 @@ import os
 import base64
 import logging
 import mimetypes
+import re
 from praisonaiagents._logging import get_logger
 from ._helpers import (
     _RequestLimitCancelled, _StreamToolCalls, _captured_tool_turns,
@@ -33,6 +34,36 @@ from ..tools.call_executor import _durable_iteration_kwargs
 from .model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
+
+
+def _responses_error_should_fallback(error: Exception) -> bool:
+    """Return False when Chat Completions cannot recover from a Responses error.
+
+    Authentication failures (401/403, invalid API key) fail the same way on
+    both OpenAI APIs. Falling back only doubles the error and hides the cause.
+    Compatibility and availability failures may still fall back.
+    """
+    from .error_classifier import _extract_status_code
+
+    status_code = _extract_status_code(error)
+    if status_code in (401, 403) or getattr(error, "code", None) == "invalid_api_key":
+        return False
+    if status_code not in (None, 400):
+        return True
+
+    # A 400 may carry an explicit provider credential error. Isolated digits
+    # in a request ID or other diagnostic text do not describe an HTTP status.
+    message = str(error)
+    if status_code is None and re.match(
+        r"(?:Error code:\s*|HTTP(?: status)?\s+)(?:401|403)\b", message, re.IGNORECASE
+    ):
+        return False
+    return not re.search(
+        r"\b(?:invalid_api_key|(?:invalid|incorrect) api key|authentication failed|unauthorized)\b",
+        message,
+        re.IGNORECASE,
+    )
+
 
 # Graceful "wrap-up" instruction injected when the step budget is nearly
 # exhausted, so the model produces a coherent final answer instead of being
@@ -146,6 +177,29 @@ def _get_openai_classes():
     """Get OpenAI and AsyncOpenAI classes lazily."""
     openai = _get_openai()
     return openai.OpenAI, openai.AsyncOpenAI
+
+
+_SDK_CLASS_GETTERS = (_get_openai, _get_openai_classes)
+
+
+def _native_flag():
+    """True when PRAISONAI_NATIVE turns the fast path on (unset: no import)."""
+    if not os.environ.get("PRAISONAI_NATIVE"):
+        return False
+    from ._fast_client import native_flag_on
+    return native_flag_on()
+
+
+def _fast_or_sdk(owner, build, is_async):
+    """The opt-in fast client (PRAISONAI_NATIVE=1 with a transport), else ``build()``."""
+    if not _native_flag():
+        return build()
+    from . import _fast_client
+    transport = _fast_client.get_llm_transport()
+    if transport is None or (_get_openai, _get_openai_classes) != _SDK_CLASS_GETTERS:
+        return build()  # flag off, no transport, or a test replaced the SDK classes
+    cls = _fast_client.AsyncFastOpenAIClient if is_async else _fast_client.FastOpenAIClient
+    return cls(owner.api_key, owner.base_url, owner.max_retries, getattr(owner, "timeout", None), build)
 
 
 from ..agent.tool_execution import (
@@ -385,17 +439,19 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
         key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS
     )
     if has_reasoning_params or bool(params.get("tools")) or "reasoning_effort" in params:
-        from .model_capabilities import is_gpt6_luna_model, is_reasoning_model
+        from .model_capabilities import (
+            _normalize_gpt6_reasoning_effort,
+            is_gpt6_luna_model,
+            is_reasoning_model,
+        )
+        effort = params.get("reasoning_effort")
+        if isinstance(effort, str):
+            effort = _normalize_gpt6_reasoning_effort(effort, model)
+            if effort is None:
+                params.pop("reasoning_effort")
+            else:
+                params["reasoning_effort"] = effort
         if is_gpt6_luna_model(model):
-            effort = params.get("reasoning_effort")
-            if isinstance(effort, str):
-                effort_lower = effort.strip().lower()
-                if effort_lower == "off":
-                    params["reasoning_effort"] = "none"
-                    effort = "none"
-                elif effort_lower == "minimal":
-                    params["reasoning_effort"] = "low"
-                    effort = "low"
             has_non_default_sampling = (
                 ("temperature" in params and params["temperature"] != 1.0)
                 or ("top_p" in params and params["top_p"] is not None and params["top_p"] != 1.0)
@@ -807,13 +863,16 @@ class OpenAIClient:
         """
         check_model_request(getattr(self, "model", None), "openai.chat.completions")
         if self._sync_client is None:
-            OpenAI, _ = _get_openai_classes()
             client_kwargs = {"api_key": self.api_key, "base_url": self.base_url}
             if self.max_retries is not None:
                 client_kwargs["max_retries"] = self.max_retries
             if getattr(self, "timeout", None) is not None:
                 client_kwargs["timeout"] = self.timeout
-            self._sync_client = OpenAI(**client_kwargs)
+
+            def build():
+                OpenAI, _ = _get_openai_classes()
+                return OpenAI(**client_kwargs)
+            self._sync_client = _fast_or_sdk(self, build, is_async=False)
         return self._sync_client
     
     @property
@@ -851,7 +910,6 @@ class OpenAIClient:
             ):
                 self._async_client = None
             if self._async_client is None:
-                _, AsyncOpenAI = _get_openai_classes()
                 client_kwargs = {"api_key": self.api_key, "base_url": self.base_url}
                 if self.max_retries is not None:
                     client_kwargs["max_retries"] = self.max_retries
@@ -864,9 +922,11 @@ class OpenAIClient:
                 # dropped above, that is the *new* loop, so the orphan task
                 # fails with "Event loop is closed" and is logged as
                 # "Task exception was never retrieved".
-                from openai import DefaultAsyncHttpxClient
-                client_kwargs["http_client"] = DefaultAsyncHttpxClient()
-                self._async_client = AsyncOpenAI(**client_kwargs)
+                def build():
+                    _, AsyncOpenAI = _get_openai_classes()
+                    from openai import DefaultAsyncHttpxClient
+                    return AsyncOpenAI(**client_kwargs, http_client=DefaultAsyncHttpxClient())
+                self._async_client = _fast_or_sdk(self, build, is_async=True)
                 self._async_client_loop = running_loop
                 self._async_client_owned = True
             elif (
@@ -1276,15 +1336,11 @@ class OpenAIClient:
         # Chat Completions takes ``reasoning_effort``; the Responses API takes
         # the same level as ``reasoning: {"effort": ...}``.
         reasoning_effort = kwargs.get("reasoning_effort")
+        if isinstance(reasoning_effort, str):
+            from .model_capabilities import _normalize_gpt6_reasoning_effort
+
+            reasoning_effort = _normalize_gpt6_reasoning_effort(reasoning_effort, model)
         if reasoning_effort:
-            if isinstance(reasoning_effort, str):
-                from .model_capabilities import is_gpt6_luna_model
-                if is_gpt6_luna_model(model):
-                    effort_lower = reasoning_effort.strip().lower()
-                    if effort_lower == "off":
-                        reasoning_effort = "none"
-                    elif effort_lower == "minimal":
-                        reasoning_effort = "low"
             params["reasoning"] = {"effort": reasoning_effort}
 
         # Chat Completions takes ``response_format``; the Responses API takes it
@@ -2305,6 +2361,12 @@ class OpenAIClient:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
                 if status == "failed":
                     raise
+                if not _responses_error_should_fallback(e):
+                    self.logger.error(
+                        "Responses API authentication failed: %s",
+                        redact_outbound(str(e)),
+                    )
+                    raise
                 self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions
 
@@ -2376,6 +2438,12 @@ class OpenAIClient:
             except Exception as e:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
                 if status == "failed":
+                    raise
+                if not _responses_error_should_fallback(e):
+                    self.logger.error(
+                        "Responses API authentication failed: %s",
+                        redact_outbound(str(e)),
+                    )
                     raise
                 self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions
@@ -2817,31 +2885,30 @@ class OpenAIClient:
                 _specs = [(n, a, t) for _, n, a, t, e in _parsed if e is None]
 
                 async def _arun_tool(name, args, tcid, _iteration=iteration_count):
-                    # Always trigger callback for tool call tracking (even when verbose=False)
-                    _get_display_tool_call()(f"Calling function: {name}", console=console if verbose else None)
-                    if verbose and console:
-                        console.print(f"[dim]Arguments:[/dim] {args}")
                     # Execute the tool (async) - pass tool_call_id for event correlation.
                     # Capture failures and report them back to the model instead of
                     # aborting the whole run (safe-by-default, matching the streaming
                     # path chat_completion_with_tools_stream).
                     _kw = _durable_iteration_kwargs(execute_tool_fn, _iteration)
+                    _t0 = time.perf_counter()
                     try:
                         if asyncio.iscoroutinefunction(execute_tool_fn):
-                            return await execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
-                        # Run sync function in executor (preserve ContextVars e.g. SessionContext)
-                        from ..trace.context_events import copy_context_to_callable
-                        return await asyncio.get_running_loop().run_in_executor(
-                            None,
-                            copy_context_to_callable(
-                                lambda: execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
-                            ),
-                        )
+                            _res = await execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
+                        else:
+                            # Run sync function in executor (preserve ContextVars e.g. SessionContext)
+                            from ..trace.context_events import copy_context_to_callable
+                            _res = await asyncio.get_running_loop().run_in_executor(
+                                None,
+                                copy_context_to_callable(
+                                    lambda: execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
+                                ),
+                            )
+                        return _res, time.perf_counter() - _t0, True
                     except ToolExecutionError:
                         raise
                     except Exception as tool_error:
                         logger.warning(f"Tool '{name}' failed: {tool_error}")
-                        return {"error": str(tool_error)}
+                        return {"error": str(tool_error)}, time.perf_counter() - _t0, False
 
                 if _native_batch_parallel_ok(parallel_tool_calls, _specs):
                     _sem = asyncio.Semaphore(_NATIVE_PARALLEL_TOOL_WORKERS)
@@ -2874,13 +2941,28 @@ class OpenAIClient:
                     
                     # Always trigger callback for tool call tracking (even when verbose=False)
                     display_tool_call_fn = _get_display_tool_call()
-                    tool_result = (
+                    _raw_outcome = (
                         next(_results) if _results is not None
                         else await _arun_tool(function_name, arguments, _tool_call_id)
                     )
-                    if isinstance(tool_result, ToolExecutionError):
-                        _batch_error = _batch_error or tool_result
+                    if isinstance(_raw_outcome, ToolExecutionError):
+                        _batch_error = _batch_error or _raw_outcome
                         continue
+                    if isinstance(_raw_outcome, BaseException):
+                        logger.warning(f"Tool '{function_name}' failed: {_raw_outcome}")
+                        tool_result, _tool_elapsed, _tool_success = (
+                            {"error": str(_raw_outcome)},
+                            0.0,
+                            False,
+                        )
+                    else:
+                        tool_result, _tool_elapsed, _tool_success = _raw_outcome
+                    if (
+                        _tool_success
+                        and isinstance(tool_result, dict)
+                        and tool_result.get("error") is not None
+                    ):
+                        _tool_success = False
 
                     # Parity with the LiteLLM loop: register a deferred handle so
                     # its eventual background value is re-injected, not lost.
@@ -2902,8 +2984,17 @@ class OpenAIClient:
                         else:
                             results_str = json.dumps({"result": str(tool_result)})
                     
-                    # Trigger callback with result
-                    display_tool_call_fn(f"Function {function_name} returned: {results_str[:200]}{'...' if len(results_str) > 200 else ''}", console=console if verbose else None)
+                    # Trigger single structured callback with result, timing, and status
+                    _output_preview = f"{results_str[:200]}{'...' if len(results_str) > 200 else ''}"
+                    display_tool_call_fn(
+                        f"Function {function_name} returned: {_output_preview}",
+                        console=console if verbose else None,
+                        tool_name=function_name,
+                        tool_input=arguments if isinstance(arguments, dict) else None,
+                        tool_output=_output_preview,
+                        elapsed_time=_tool_elapsed,
+                        success=_tool_success,
+                    )
                     
                     _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
                     _tool_result_for_mm = (
@@ -3130,13 +3221,14 @@ class OpenAIClient:
                         
                         # Always trigger callback for tool call tracking (even when verbose=False)
                         display_tool_call_fn = _get_display_tool_call()
-                        display_tool_call_fn(f"Calling function: {function_name}", console=None)
                         
                         if verbose:
                             yield f"\n[Calling function: {function_name}]"
                         
                         # Execute the tool with error handling (pass tool_call_id for event correlation)
                         _tool_call_id = tool_call.id if hasattr(tool_call, 'id') else tool_call.get('id')
+                        _tool_t0 = time.perf_counter()
+                        _tool_success = True
                         try:
                             tool_result = execute_tool_fn(
                                 function_name,
@@ -3155,9 +3247,17 @@ class OpenAIClient:
                         except ToolExecutionError:
                             raise
                         except Exception as e:
+                            _tool_success = False
                             tool_result = {"error": str(e)}
                             if verbose:
                                 yield f"\n[Function error: {str(e)}]"
+                        _tool_elapsed = time.perf_counter() - _tool_t0
+                        if (
+                            _tool_success
+                            and isinstance(tool_result, dict)
+                            and tool_result.get("error") is not None
+                        ):
+                            _tool_success = False
                         # Serialize the result separately from execution so a tool
                         # that SUCCEEDS but returns a non-JSON-serializable value
                         # (such as bytes or a custom object) is not
@@ -3178,8 +3278,17 @@ class OpenAIClient:
                             else:
                                 results_str = json.dumps({"result": str(tool_result)})
                         
-                        # Trigger callback with result
-                        display_tool_call_fn(f"Function {function_name} returned: {results_str[:200]}{'...' if len(results_str) > 200 else ''}", console=None)
+                        # Trigger single structured callback with result, timing, and status
+                        _output_preview = f"{results_str[:200]}{'...' if len(results_str) > 200 else ''}"
+                        display_tool_call_fn(
+                            f"Function {function_name} returned: {_output_preview}",
+                            console=None,
+                            tool_name=function_name,
+                            tool_input=arguments if isinstance(arguments, dict) else None,
+                            tool_output=_output_preview,
+                            elapsed_time=_tool_elapsed,
+                            success=_tool_success,
+                        )
                         
                         if verbose:
                             yield f"\n[Function result: {results_str}]"
@@ -3335,7 +3444,8 @@ def get_openai_client(api_key: Optional[str] = None, base_url: Optional[str] = N
                 normalized_max_retries = int(_env_retries)
             except (TypeError, ValueError):
                 normalized_max_retries = None
-    current_params = (normalized_api_key, normalized_base_url, normalized_max_retries, _env_timeout())
+    current_params = (normalized_api_key, normalized_base_url, normalized_max_retries, _env_timeout(),
+                      _native_flag())
     
     # Thread-safe client creation
     with _global_client_lock:

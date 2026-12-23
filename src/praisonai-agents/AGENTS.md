@@ -213,7 +213,7 @@ C6 is the **sign-off step** after C0–C5 file moves: no further moves, only reg
 | Install target | Agentic CLI (`run`, `chat`, `code`, …) | Bot/gateway (`bot`, `gateway`, `pairing`, …) |
 |----------------|----------------------------------------|---------------------------------------------|
 | `pip install praisonai` | Yes (via `praisonai-code` dep + shims) | Yes |
-| `pip install praisonai-code` only | Yes — agentic hot path (`run`, `chat`, `code`, warm runtime) without wrapper import | No — wrapper-only commands hidden when `praisonai` absent |
+| `pip install praisonai-code` only | Yes — agentic hot path (`run`, `chat`, `code`, warm runtime) without wrapper import | Requires `praisonai-bot`. Help shows install hints for unavailable package commands. |
 
 **C7 (hot path complete):** Core agentic CLI imports no longer require the `praisonai`
 wrapper at module level. Remaining lazy wrapper imports (~211, regression-gated) are optional commands

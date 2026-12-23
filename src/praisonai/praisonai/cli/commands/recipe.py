@@ -95,53 +95,34 @@ def recipe_run(
         praisonai recipe run ai-wordpress-post-generator --save --verbose
         praisonai recipe run ai-topic-gatherer --save --name my-test-run --var topic="AI"
     """
-    from praisonai_code.cli.main import PraisonAI
-    import sys
-    
-    argv = ['recipe', 'run', name]
+    args = ['run', name]
     if model:
-        argv.extend(['--model', model])
-    
-    # Pass --var directly to the recipe handler (features/recipe.py)
-    # Don't convert to --workflow-var as that gets consumed by main.py's parser
+        args.extend(['--model', model])
     if var:
-        for v in var:
-            argv.extend(['--var', v])
-    
-    # Forward all flags to the recipe handler
+        for value in var:
+            args.extend(['--var', value])
     if save:
-        argv.append('--save')
+        args.append('--save')
     if trace_name:
-        argv.extend(['--name', trace_name])
+        args.extend(['--name', trace_name])
     if verbose:
-        argv.append('--verbose')
+        args.append('--verbose')
     if output:
-        argv.extend(['--output', output])
+        args.extend(['--output', output])
     if debug:
-        argv.append('--debug')
+        args.append('--debug')
     if profile:
-        argv.append('--profile')
+        args.append('--profile')
     if deep_profile:
-        argv.append('--deep-profile')
+        args.append('--deep-profile')
     if dry_run:
-        argv.append('--dry-run')
+        args.append('--dry-run')
     if force:
-        argv.append('--force')
+        args.append('--force')
     if json_output:
-        argv.append('--json')
-    
-    original_argv = sys.argv
-    sys.argv = ['praisonai'] + argv
-    
-    try:
-        praison = PraisonAI()
-        praison.main()
-    except SystemExit:
-        pass
-    finally:
-        sys.argv = original_argv
+        args.append('--json')
 
-
+    _run_recipe_handler(args)
 
 
 @app.command("runs")
@@ -366,21 +347,7 @@ def recipe_install(
     source: str = typer.Argument(..., help="Recipe source (path or URL)"),
 ):
     """Install a recipe."""
-    from praisonai_code.cli.main import PraisonAI
-    import sys
-    
-    argv = ['recipe', 'install', source]
-    
-    original_argv = sys.argv
-    sys.argv = ['praisonai'] + argv
-    
-    try:
-        praison = PraisonAI()
-        praison.main()
-    except SystemExit:
-        pass
-    finally:
-        sys.argv = original_argv
+    _run_recipe_handler(['install', source])
 
 
 @app.command("judge")

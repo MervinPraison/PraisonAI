@@ -1205,7 +1205,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:629",
+        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:634",
         "resolved_class": "Agent"
       },
       "ts_only": [
@@ -1817,7 +1817,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4425",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4938",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -2754,7 +2754,7 @@
           "PraisonAIAgents",
           "Agents"
         ],
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:903",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:921",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -2892,7 +2892,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:2789",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:2962",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -3369,13 +3369,13 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/knowledge/indexing.py:328",
+        "location": "src/praisonai-agents/praisonaiagents/knowledge/indexing.py:392",
         "resolved_class": "FileTracker"
       },
       "ts_only": [],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/knowledge/indexing.ts:552",
+        "location": "src/praisonai-ts/src/knowledge/indexing.ts:627",
         "resolved_class": "FileTracker"
       }
     },
@@ -3806,7 +3806,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:423",
+        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:429",
         "resolved_class": "Handoff"
       },
       "ts_only": [

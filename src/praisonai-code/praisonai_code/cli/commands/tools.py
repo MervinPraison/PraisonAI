@@ -139,6 +139,24 @@ def _discover_single_server(handler, server) -> Optional[Dict[str, str]]:
             )
 
 
+@app.command("doctor")
+def tools_doctor(
+    json_output: bool = typer.Option(False, "--json", help="Render diagnostics as JSON"),
+):
+    """Diagnose tool availability and dependencies."""
+    from praisonai_code._wrapper_bridge import import_wrapper_module
+
+    try:
+        tools_feature = import_wrapper_module("praisonai.cli.features.tools")
+    except ImportError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+
+    args = ["--json"] if json_output else []
+    if not tools_feature.ToolsHandler().action_doctor(args):
+        raise typer.Exit(1)
+
+
 @app.command("list")
 def tools_list(
     source: Optional[str] = typer.Option(

@@ -389,22 +389,27 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         """
         if not model or self._llm_explicit or self._panel_descriptor is not None:
             return
+        # Resolve the adopted model as if it had been supplied at construction.
+        # A provider-prefixed process default does not pin the custom route
+        # when the container selects a bare model.
+        options = self._llm_option_kwargs.copy()
+        if self.reasoning_effort is None:
+            options.pop("reasoning_effort", None)
+        else:
+            options["reasoning_effort"] = self.reasoning_effort
+        has_failover = getattr(self, "_failover_manager", None) is not None
+        resolved = resolve_agent_llm_init_params(
+            model, self._openai_base_url, self._openai_api_key, self.auth,
+            options, self._get_default_model, has_failover=has_failover,
+        )
+        model, params = resolved or (model, None)
+        if params is None and (self.auth or has_failover):
+            params = provider_llm_params(model, self._openai_api_key, self.auth, options)
         self.llm = model
+        self._llm_init_params = params
+        self._using_custom_llm = params is not None
         self._llm_instance = None
-        # A used agent caches a dispatcher (chat_mixin) bound to the old model --
-        # the OpenAI path bakes model= into it, the custom path wraps the old
-        # llm_instance. Drop it so the next chat rebuilds against the new model.
-        if getattr(self, '_unified_dispatcher', None) is not None:
-            self._unified_dispatcher = None
-        if self._llm_init_params is not None:
-            # base_url path: keep the connection settings, swap the model.
-            self._llm_init_params = {**self._llm_init_params, 'model': model}
-        elif isinstance(model, str) and "/" in model:
-            params = {'model': model, **self._llm_option_kwargs}
-            if self.api_key:
-                params['api_key'] = self.api_key
-            self._llm_init_params = params
-            self._using_custom_llm = True
+        self._unified_dispatcher = None
 
     def _wire_deferred_history_callback(self):
         """Point the LLM instance's deferred re-injection at the Agent's own history.
@@ -2711,6 +2716,32 @@ Your Role: {self.role}
                 clone._plugin_tool_owners = current_owners
         return clone
 
+    def _clone_for_bound_channel(self, session_id: str, *, session_store_factory=None) -> "Agent":
+        """Clone a local Agent for a gateway conversation with an assigned ID."""
+        if self.backend is not None or self._runtime_config is not None:
+            raise ValueError("Agent backend does not support a bound channel session")
+        if self._message_steering is not None or self._policy is not None:
+            raise ValueError("Agent turn configuration does not support a bound channel session")
+        memory = self._memory_instance
+        if memory is not None and self._memory_config is None:
+            raise ValueError("Live agent memory does not support a bound channel session")
+
+        from copy import deepcopy
+
+        clone = self.clone_for_channel()
+        if clone is self or clone._rules_manager_initialized or clone.__hook_runner is not None:
+            raise ValueError("Agent did not create a fresh channel clone")
+        if clone._db is not self._db or (memory is not None and clone._memory_instance is memory):
+            raise ValueError("Agent clone did not preserve configured memory isolation")
+        clone._hooks_registry_param = self._hooks_registry_param
+        clone._rules_enabled = self._rules_enabled
+        clone._rules_config = deepcopy(self._rules_config)
+        clone._reasoning_effort = self._reasoning_effort
+        clone._bind_channel_session(session_id)
+        if session_store_factory is not None and clone._db is None:
+            clone._session_store = session_store_factory()
+        return clone
+
     @property
     def _telemetry(self):
         """Lazy-loaded telemetry instance for performance."""
@@ -3037,7 +3068,7 @@ Your Role: {self.role}
         
         # Lazy import to avoid overhead when not used
         try:
-            from ..context import ContextManager, ManagerConfig
+            from ..context import ContextConfig, ContextManager
         except ImportError:
             # Context module not available
             self._context_manager = None
@@ -3052,38 +3083,15 @@ Your Role: {self.role}
                 session_cache=self._session_dedup_cache,  # Share session cache from workflow
                 llm_summarize_fn=self._create_llm_summarize_fn(),  # Auto-wire LLM summarization
             )
-        elif isinstance(self._context_param, ManagerConfig):
-            # Use provided ManagerConfig
+        elif isinstance(self._context_param, ContextConfig):
+            manager_config = self._manager_config_from_context_config(self._context_param)
             self._context_manager = ContextManager(
                 model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
-                config=self._context_param,
+                config=manager_config,
                 agent_name=self.name or "Agent",
-                session_cache=self._session_dedup_cache,  # Share session cache from workflow
-                llm_summarize_fn=self._create_llm_summarize_fn() if self._context_param.llm_summarize else None,
+                session_cache=self._session_dedup_cache,
+                llm_summarize_fn=self._create_llm_summarize_fn() if manager_config.llm_summarize else None,
             )
-        elif hasattr(self._context_param, 'auto_compact') and hasattr(self._context_param, 'tool_output_max'):
-            # ContextConfig from YAML - convert to ManagerConfig
-            try:
-                from ..context.models import ContextConfig as _ContextConfig
-                if isinstance(self._context_param, _ContextConfig):
-                    # Build ManagerConfig from ContextConfig fields
-                    manager_config = self._manager_config_from_context_config(self._context_param)
-                    # Check if llm_summarize is enabled in ContextConfig
-                    llm_summarize_enabled = getattr(self._context_param, 'llm_summarize', False)
-                    if llm_summarize_enabled:
-                        manager_config.llm_summarize = True
-                    self._context_manager = ContextManager(
-                        model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
-                        config=manager_config,
-                        agent_name=self.name or "Agent",
-                        session_cache=self._session_dedup_cache,  # Share session cache from workflow
-                        llm_summarize_fn=self._create_llm_summarize_fn() if llm_summarize_enabled else None,
-                    )
-                else:
-                    self._context_manager = None
-            except Exception as e:
-                logger.debug(f"ContextConfig conversion failed: {e}")
-                self._context_manager = None
         elif hasattr(self._context_param, 'process'):
             # Already a ContextManager instance
             self._context_manager = self._context_param
@@ -3095,8 +3103,7 @@ Your Role: {self.role}
             if preset_config is not None:
                 # Convert preset to ContextConfig, then to ManagerConfig
                 try:
-                    from ..context.models import ContextConfig as _ContextConfig
-                    context_config = _ContextConfig(**preset_config)
+                    context_config = ContextConfig(**preset_config)
                     manager_config = self._manager_config_from_context_config(context_config)
                     self._context_manager = ContextManager(
                         model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
@@ -3114,17 +3121,17 @@ Your Role: {self.role}
         elif isinstance(self._context_param, dict):
             # Dict config: convert to ContextConfig, then to ManagerConfig
             try:
-                from ..context.models import ContextConfig as _ContextConfig
-                context_config = _ContextConfig(**self._context_param)
+                context_config = ContextConfig(**self._context_param)
                 manager_config = self._manager_config_from_context_config(context_config)
-                llm_summarize_enabled = self._context_param.get('llm_summarize', False)
                 self._context_manager = ContextManager(
                     model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                     config=manager_config,
                     agent_name=self.name or "Agent",
                     session_cache=self._session_dedup_cache,
-                    llm_summarize_fn=self._create_llm_summarize_fn() if llm_summarize_enabled else None,
+                    llm_summarize_fn=self._create_llm_summarize_fn() if manager_config.llm_summarize else None,
                 )
+            except ValueError:
+                raise
             except Exception as e:
                 logger.debug(f"Context dict conversion failed: {e}")
                 self._context_manager = None
@@ -3145,17 +3152,19 @@ Your Role: {self.role}
         self._context_manager_initialized = True
 
     def _manager_config_from_context_config(self, cc: Any) -> Any:
-        """Build a ManagerConfig from a ContextConfig (single source of truth)."""
-        from ..context import ManagerConfig
-        return ManagerConfig(
-            auto_compact=cc.auto_compact,
-            compact_threshold=cc.compact_threshold,
-            strategy=cc.strategy,
-            output_reserve=cc.output_reserve,
-            default_tool_output_max=cc.tool_output_max,  # Map field name
-            protected_tools=list(cc.protected_tools),
-            keep_recent_turns=cc.keep_recent_turns,
-            monitor_enabled=cc.monitor.enabled if cc.monitor else False,
+        """Copy the agent's context configuration before resolving manager aliases."""
+        from copy import deepcopy
+        from dataclasses import replace
+
+        from ..context.models import ContextConfig
+
+        output_max = cc.default_tool_output_max
+        if output_max == ContextConfig.default_tool_output_max:
+            output_max = cc.tool_output_max
+        return replace(
+            deepcopy(cc),
+            default_tool_output_max=output_max,
+            monitor_enabled=bool(cc.monitor_enabled or getattr(cc.monitor, "enabled", False)),
         )
 
     def _create_llm_summarize_fn(self) -> Optional[Callable]:
@@ -5430,9 +5439,10 @@ Summary:"""
             action: Type of operation ("add", "replace", "remove")
             **kwargs: Additional arguments for the memory method
         """
-        if not self._memory_instance:
+        # Eval attempt copies (run_trials) read memory but never write it.
+        if not self._memory_instance or getattr(self, "_memory_read_only", False):
             return
-        
+
         # Validate memory_type
         supported_types = ["short_term", "long_term", "entity", "episodic"]
         if memory_type not in supported_types:

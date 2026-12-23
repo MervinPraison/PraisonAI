@@ -326,7 +326,6 @@ def test_model_router_includes_gpt6_luna_and_router_agent_initializes_fallback(m
     import types
 
     from praisonaiagents.agent.router_agent import RouterAgent
-    from praisonaiagents.llm import TokenUsage
 
     monkeypatch.delenv("OPENAI_MODEL_NAME", raising=False)
 
@@ -337,26 +336,38 @@ def test_model_router_includes_gpt6_luna_and_router_agent_initializes_fallback(m
     assert luna_profile.cost_per_1k_tokens == 0.0003
     assert {"text", "vision", "function-calling"}.issubset(set(luna_profile.capabilities))
 
-    # Even when models omits the fallback model, RouterAgent initializes both its
-    # LLM instance and usage stats entry so fallback retries succeed.
-    agent = RouterAgent(instructions="route", models=["claude-sonnet-5-5"])
+    # RouterAgent connects its configured fallback_model into Agent's fallback
+    # chain and lazily initializes per-model backends, recovering via execute().
+    agent = RouterAgent(
+        instructions="route",
+        models=["claude-sonnet-5-5"],
+        fallback_model=DEFAULT_MODEL,
+        rules=False,
+        output="silent",
+    )
     assert agent.fallback_model == DEFAULT_MODEL
-    assert DEFAULT_MODEL in agent._llm_instances
+    assert DEFAULT_MODEL in agent.fallback_models
     assert DEFAULT_MODEL in agent.model_usage_stats
 
     def _failing_response(**kwargs):
-        raise RuntimeError("primary failed")
+        raise RuntimeError("503 Service Unavailable")
 
     def _fallback_response(**kwargs):
-        return ("fallback ok", TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15))
+        agent._record_model_llm_usage(3, 1, 0.0, model=DEFAULT_MODEL)
+        return "fallback ok"
 
-    agent._llm_instances["claude-sonnet-5-5"] = types.SimpleNamespace(get_response=_failing_response)
-    agent._llm_instances[DEFAULT_MODEL] = types.SimpleNamespace(get_response=_fallback_response)
+    agent._llm_instances["claude-sonnet-5-5"] = types.SimpleNamespace(
+        model="claude-sonnet-5-5",
+        get_response=_failing_response,
+    )
+    agent._llm_instances[DEFAULT_MODEL] = types.SimpleNamespace(
+        model=DEFAULT_MODEL,
+        get_response=_fallback_response,
+    )
 
-    result = agent._execute_with_model("claude-sonnet-5-5", "hello")
+    result = agent.execute("hello")
     assert result == "fallback ok"
     assert agent.model_usage_stats[DEFAULT_MODEL]["calls"] == 1
-    assert agent.model_usage_stats[DEFAULT_MODEL]["tokens"] == 15
 
 
 def test_code_agent_normalizes_completion_kwargs_for_gpt6_luna(monkeypatch):

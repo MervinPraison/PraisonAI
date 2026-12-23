@@ -12,6 +12,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
+from praisonai_bot.bots._config_compose import load_composed_yaml
+
 
 @dataclass
 class ShellReadinessResult:
@@ -24,19 +26,15 @@ class ShellReadinessResult:
 
 def load_channels_mapping(config_path: str) -> dict:
     """Load the ``channels`` mapping from a gateway/bot YAML file."""
-    import yaml
 
-    with open(config_path) as f:
-        cfg = yaml.safe_load(f) or {}
+    cfg = load_composed_yaml(config_path) or {}
     return cfg.get("channels") or {}
 
 
 def resolve_gateway_endpoint(config_path: str) -> Tuple[str, int]:
     """Resolve ``(host, port)`` from config and ``GATEWAY_PORT`` env."""
-    import yaml
 
-    with open(config_path) as f:
-        cfg = yaml.safe_load(f) or {}
+    cfg = load_composed_yaml(config_path) or {}
     gateway_cfg = cfg.get("gateway") or {}
     host = str(gateway_cfg.get("host") or "127.0.0.1")
     raw_port = gateway_cfg.get("port")
@@ -159,14 +157,12 @@ async def probe_channels_from_config(
 
 def run_shell_readiness_check(config_path: str) -> ShellReadinessResult:
     """Offline validation of ``allow_shell`` wiring (no LLM, no network)."""
-    import yaml
     from praisonaiagents import Agent
     from praisonaiagents.approval import get_approval_registry
     from praisonaiagents.bots.config import BotConfig
     from praisonai_bot.bots._defaults import apply_bot_smart_defaults, enable_shell_tools
 
-    with open(config_path) as f:
-        cfg = yaml.safe_load(f) or {}
+    cfg = load_composed_yaml(config_path) or {}
 
     channels = cfg.get("channels") or {}
     agents_cfg = cfg.get("agents") or {}
@@ -244,14 +240,12 @@ async def run_turn_test(
     session default applies; preflight callers pass a short bound so a stalled
     provider fails fast instead of hanging on the 5-minute interactive default.
     """
-    import yaml
     from praisonaiagents import Agent
     from praisonaiagents.bots.config import BotConfig
     from praisonai_bot.bots._defaults import apply_bot_smart_defaults, enable_shell_tools
     from praisonai_bot.bots._session import BotSessionManager
 
-    with open(config_path) as f:
-        cfg = yaml.safe_load(f) or {}
+    cfg = load_composed_yaml(config_path) or {}
 
     channels = cfg.get("channels") or {}
     if channel_name not in channels:
@@ -326,11 +320,9 @@ def resolve_verify_turn(config_path: str) -> Tuple[bool, str]:
     path proves a real agent reply at startup; operators can opt out for
     constrained/offline environments via ``verify_turn: false``.
     """
-    import yaml
 
     try:
-        with open(config_path) as f:
-            cfg = yaml.safe_load(f) or {}
+        cfg = load_composed_yaml(config_path) or {}
     except OSError:
         return True, "ping"
     pre = ((cfg.get("gateway") or {}).get("preflight") or {})
@@ -348,11 +340,9 @@ def resolve_strict_preflight(config_path: str) -> bool:
     (parked in ``ChannelState.CREDENTIAL_UNAVAILABLE`` by the runtime) while
     every healthy channel keeps serving (#4862).
     """
-    import yaml
 
     try:
-        with open(config_path) as f:
-            cfg = yaml.safe_load(f) or {}
+        cfg = load_composed_yaml(config_path) or {}
     except OSError:
         return False
     pre = ((cfg.get("gateway") or {}).get("preflight") or {})
@@ -414,11 +404,9 @@ async def verify_turn_preflight(
 
 def _resolve_verify_turn_timeout(config_path: str) -> float:
     """Resolve ``gateway.preflight.verify_turn_timeout`` (seconds)."""
-    import yaml
 
     try:
-        with open(config_path) as f:
-            cfg = yaml.safe_load(f) or {}
+        cfg = load_composed_yaml(config_path) or {}
     except OSError:
         return VERIFY_TURN_TIMEOUT_DEFAULT
     pre = ((cfg.get("gateway") or {}).get("preflight") or {})

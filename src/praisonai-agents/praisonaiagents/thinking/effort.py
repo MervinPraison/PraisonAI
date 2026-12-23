@@ -133,13 +133,11 @@ def resolve_reasoning_params(effort: Any, model: str) -> Dict[str, Any]:
             return {"chat_template_kwargs": {"enable_thinking": True, "low_effort": True}}
         return {"chat_template_kwargs": {"enable_thinking": True}}
 
-    from ..llm.model_capabilities import is_gpt6_luna_model
-    is_luna = is_gpt6_luna_model(model)
+    from ..llm.model_capabilities import _normalize_gpt6_reasoning_effort
 
     if level == "off":
-        if is_luna:
-            return {"reasoning_effort": "none"}
-        return {}
+        native_effort = _normalize_gpt6_reasoning_effort(level, model)
+        return {"reasoning_effort": native_effort} if native_effort == "none" else {}
 
     # Anthropic / Gemini expose an extended-thinking token budget. Checked first
     # because these families can also match the generic reasoning-model
@@ -155,11 +153,8 @@ def resolve_reasoning_params(effort: Any, model: str) -> Dict[str, Any]:
 
     # OpenAI o-series / GPT-5 / GPT-6 / xAI reasoning models take native reasoning_effort.
     if _is_native_effort_model(model):
-        if is_luna and level == "minimal":
-            # GPT-6 Luna rejects "minimal" with HTTP 400; map to "low".
-            return {"reasoning_effort": "low"}
         if level in _NATIVE_EFFORT:
-            return {"reasoning_effort": level}
+            return {"reasoning_effort": _normalize_gpt6_reasoning_effort(level, model)}
         return {}
 
     # No known reasoning control for this model: silently ignore.

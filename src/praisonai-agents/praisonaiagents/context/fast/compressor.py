@@ -108,7 +108,8 @@ class TruncateCompressor:
         if middle_budget <= 0:
             # Not enough room, just truncate at char level
             half = available_chars // 2
-            return text[:half] + self.config.truncation_marker + text[-half:]
+            tail = text[-half:] if half else ""
+            return text[:available_chars - half] + self.config.truncation_marker + tail
         
         # Take some middle content
         middle_lines = lines[self.config.preserve_start_lines:-self.config.preserve_end_lines] if self.config.preserve_end_lines > 0 else lines[self.config.preserve_start_lines:]
@@ -188,10 +189,15 @@ class SmartCompressor:
         # Select lines until we hit token budget
         max_chars = int(max_tokens * self.config.chars_per_token)
         selected_indices = set()
-        current_chars = len(self.config.truncation_marker)
+        current_chars = 0
+        gap = "..."
         
         for idx, line, score in sorted_by_score:
-            line_chars = len(line) + 1  # +1 for newline
+            line_chars = len(line)
+            if selected_indices:
+                # A new run adds one gap. Joining two runs removes one.
+                neighbors = (idx - 1 in selected_indices) + (idx + 1 in selected_indices)
+                line_chars += 1 + (1 - neighbors) * (len(gap) + 1)
             if current_chars + line_chars <= max_chars:
                 selected_indices.add(idx)
                 current_chars += line_chars
@@ -203,7 +209,7 @@ class SmartCompressor:
         for i in range(len(lines)):
             if i in selected_indices:
                 if last_included >= 0 and i - last_included > 1:
-                    result_lines.append("...")
+                    result_lines.append(gap)
                 result_lines.append(lines[i])
                 last_included = i
         

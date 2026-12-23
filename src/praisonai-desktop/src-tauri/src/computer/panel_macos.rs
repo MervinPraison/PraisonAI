@@ -98,6 +98,28 @@ pub const fn should_drop_local_overlay_event(
         && should_drop_synthetic_panel_event(is_mouse_or_key, cg_event_user_data)
 }
 
+/// Pure predicate deciding whether closing/answering `ConfirmPill` should restore
+/// activation to the application that was frontmost before the pill appeared.
+///
+/// Returns `Some(prev_pid)` ONLY when:
+/// 1. Our own process (`self_pid`) is currently frontmost (because clicking the
+///    `ConfirmPill` window activated PraisonAI), AND
+/// 2. `previous_pid` is a valid distinct external application (`prev_pid > 0 && prev_pid != self_pid`).
+///
+/// If the user explicitly switched to a different third-party app while ConfirmPill was open,
+/// `current_frontmost_pid != Some(self_pid)` so this returns `None` and never overrides
+/// the post-confirmation TOCTOU drift check.
+pub const fn should_restore_previous_app(
+    current_frontmost_pid: Option<u32>,
+    self_pid: u32,
+    previous_pid: Option<u32>,
+) -> Option<u32> {
+    match (current_frontmost_pid, previous_pid) {
+        (Some(cur), Some(prev)) if cur == self_pid && prev > 0 && prev != self_pid => Some(prev),
+        _ => None,
+    }
+}
+
 /// Pure notch inset helper from macOS `NSScreen` metrics (`safeAreaInsets.top` and
 /// top menu-bar inset derived from `frame` vs `visibleFrame`).
 pub fn compute_macos_notch_inset(safe_area_top: f64, visible_top_inset: f64) -> f64 {
@@ -677,6 +699,73 @@ mod imp {
             .unwrap_or_else(|_| MacosEscapeMonitorGuard::inactive())
     }
 
+    /// Snapshot the currently frontmost external application's PID on macOS before showing
+    /// `ConfirmPill`. Returns `None` if PraisonAI itself is already frontmost.
+    pub fn capture_previous_non_self_frontmost_pid() -> Option<u32> {
+        let self_pid = std::process::id();
+        praisonai_computer_core::macos::frontmost_app_macos()
+            .pid
+            .filter(|&pid| pid > 0 && pid != self_pid)
+    }
+
+    /// If clicking `ConfirmPill` activated PraisonAI (`frontmost == self_pid`), ask macOS
+    /// AppKit to transfer activation back to `previous_pid` without blocking the main thread.
+    ///
+    /// On macOS 14+, cooperates with `NSApplication.yieldActivationToApplication:` before
+    /// activating the target `NSRunningApplication`, with `activateWithOptions` as fallback.
+    /// Returns `Some(prev_pid)` when restoration was requested so background bridge threads
+    /// can briefly wait for AppKit to complete the handoff before TOCTOU drift recheck.
+    pub fn request_restore_previous_app_if_self_active(previous_pid: Option<u32>) -> Option<u32> {
+        let self_pid = std::process::id();
+        let current_pid = praisonai_computer_core::macos::frontmost_app_macos().pid;
+        let target_pid = should_restore_previous_app(current_pid, self_pid, previous_pid)?;
+        let cls = objc2::runtime::AnyClass::get(c"NSRunningApplication")?;
+        let target_app: Option<objc2::rc::Retained<AnyObject>> = unsafe {
+            msg_send![cls, runningApplicationWithProcessIdentifier: target_pid as libc::pid_t]
+        };
+        let target_app = target_app?;
+        // macOS 14+ cooperative activation: yield from our active NSApplication first when supported.
+        if let Some(app_cls) = objc2::runtime::AnyClass::get(c"NSApplication") {
+            let ns_app: Option<objc2::rc::Retained<AnyObject>> =
+                unsafe { msg_send![app_cls, sharedApplication] };
+            if let Some(ns_app) = ns_app {
+                let responds_yield: Bool = unsafe {
+                    msg_send![&*ns_app, respondsToSelector: sel!(yieldActivationToApplication:)]
+                };
+                if responds_yield.as_bool() {
+                    let _: () =
+                        unsafe { msg_send![&*ns_app, yieldActivationToApplication: &*target_app] };
+                }
+            }
+        }
+        // Activate target application (NSApplicationActivateIgnoringOtherApps = 2 on <= macOS 13;
+        // cooperative activation after yieldActivationToApplication: on macOS 14+).
+        let activated: Bool = unsafe { msg_send![&*target_app, activateWithOptions: 2usize] };
+        if activated.as_bool() {
+            Some(target_pid)
+        } else {
+            None
+        }
+    }
+
+    /// Poll `NSWorkspace.sharedWorkspace.frontmostApplication` on a background thread until
+    /// `expected_pid` becomes frontmost (or `timeout` elapses). Never call on the main thread.
+    pub fn wait_for_frontmost_pid(expected_pid: u32, timeout: std::time::Duration) -> bool {
+        if expected_pid == 0 || MainThreadMarker::new().is_some() {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if praisonai_computer_core::macos::frontmost_app_macos().pid == Some(expected_pid) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+
     /// Query the native macOS `NSWindow.windowNumber` for a Tauri window (used for
     /// `CGEvent` field-92 own-HUD preemption exemption and anti-self-click registration).
     pub fn macos_window_number<R: Runtime>(window: &tauri::WebviewWindow<R>) -> Option<i64> {
@@ -777,6 +866,18 @@ mod imp {
         0.0
     }
 
+    pub fn capture_previous_non_self_frontmost_pid() -> Option<u32> {
+        None
+    }
+
+    pub fn request_restore_previous_app_if_self_active(_previous_pid: Option<u32>) -> Option<u32> {
+        None
+    }
+
+    pub fn wait_for_frontmost_pid(_expected_pid: u32, _timeout: std::time::Duration) -> bool {
+        false
+    }
+
     pub fn macos_window_number<R: Runtime>(_window: &tauri::WebviewWindow<R>) -> Option<i64> {
         None
     }
@@ -798,9 +899,11 @@ mod imp {
 }
 
 pub use imp::{
-    configure_macos_overlay_panel, configure_macos_overlay_window, macos_notch_top_inset,
-    macos_notch_top_inset_for_app, macos_window_number, show_overlay_without_activating,
-    start_macos_escape_monitor, start_macos_escape_monitor_for_app, unregister_overlay_window,
+    capture_previous_non_self_frontmost_pid, configure_macos_overlay_panel,
+    configure_macos_overlay_window, macos_notch_top_inset, macos_notch_top_inset_for_app,
+    macos_window_number, request_restore_previous_app_if_self_active,
+    show_overlay_without_activating, start_macos_escape_monitor,
+    start_macos_escape_monitor_for_app, unregister_overlay_window, wait_for_frontmost_pid,
     MacosEscapeMonitorGuard,
 };
 
@@ -920,6 +1023,21 @@ mod tests {
         }));
         assert_eq!(attempts, 2);
         assert_eq!(*slot.lock().unwrap(), Some(42));
+    }
+
+    #[test]
+    fn should_restore_previous_app_only_when_self_is_active_and_previous_is_external() {
+        // Clicking ConfirmPill activated PraisonAI (pid 100) while Terminal (pid 200) was active.
+        assert_eq!(should_restore_previous_app(Some(100), 100, Some(200)), Some(200));
+        // User switched to a third-party app (pid 300): NEVER override TOCTOU drift check.
+        assert_eq!(should_restore_previous_app(Some(300), 100, Some(200)), None);
+        // Terminal stayed frontmost (e.g. voice or Esc without focus steal): no-op.
+        assert_eq!(should_restore_previous_app(Some(200), 100, Some(200)), None);
+        // PraisonAI was already frontmost before ConfirmPill opened: no external app to restore.
+        assert_eq!(should_restore_previous_app(Some(100), 100, Some(100)), None);
+        assert_eq!(should_restore_previous_app(Some(100), 100, None), None);
+        assert_eq!(should_restore_previous_app(Some(100), 100, Some(0)), None);
+        assert_eq!(should_restore_previous_app(None, 100, Some(200)), None);
     }
 
     #[test]

@@ -41,6 +41,45 @@ def test_non_ascii_truncation_within_budget_with_labels():
     assert aggregator._estimate_tokens(result.context) <= 200
 
 
+def test_labelled_context_that_nearly_fills_budget_stays_within_budget():
+    # Regression: the full-fit path ignored the "**memory**:\n" label tokens,
+    # so a context estimated at 198 tokens was returned labelled at 201
+    # tokens against a 200-token budget, with tokens_used under-reporting it.
+    aggregator = ContextAggregator(max_tokens=200, include_source_labels=True)
+    aggregator.register_source("memory", lambda q: "word " * 159)
+
+    result = _run(aggregator.aggregate("query"))
+
+    assert aggregator._estimate_tokens(result.context) <= 200
+    assert result.tokens_used == aggregator._estimate_tokens(result.context)
+    assert result.sources_used == ["memory"]
+
+
+def test_multiple_labelled_sources_stay_within_budget():
+    aggregator = ContextAggregator(max_tokens=300, include_source_labels=True)
+    aggregator.register_source("a", lambda q: "word " * 127, priority=1)
+    aggregator.register_source("b", lambda q: "term " * 127, priority=2)
+
+    result = _run(aggregator.aggregate("query"))
+
+    assert aggregator._estimate_tokens(result.context) <= 300
+    assert result.tokens_used == aggregator._estimate_tokens(result.context)
+
+
+def test_mixed_labels_separators_and_truncated_context_use_exact_counts():
+    aggregator = ContextAggregator(max_tokens=250, separator=" 界 ")
+    aggregator.register_source("a字", lambda q: "alpha" * 20, priority=1)
+    aggregator.register_source("b", lambda q: "beta界" * 100, priority=2)
+    aggregator.register_source("c", lambda q: "unused", priority=3)
+
+    result = _run(aggregator.aggregate("query"))
+
+    assert result.context.startswith("**a字**:\n" + "alpha" * 20 + " 界 **b**:\n")
+    assert result.context.endswith("...")
+    assert result.sources_used == ["a字", "b"]
+    assert result.tokens_used == aggregator._estimate_tokens(result.context) == 250
+
+
 def test_truncate_to_tokens_helper():
     aggregator = ContextAggregator()
     cjk_text = "\u4f60\u597d" * 100

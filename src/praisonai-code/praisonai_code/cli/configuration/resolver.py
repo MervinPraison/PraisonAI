@@ -153,6 +153,10 @@ KNOWN_TOP_LEVEL_KEYS = {
     "keybindings",
     # Git commit attribution ({style, include_model}); read by git_attribution.
     "attribution",
+    # Schedule store (~/.praisonai/config.yaml); praisonaiagents.scheduler.config_store
+    "schedules",
+    "scheduler",
+    "job_state",
 }
 
 # Reserved keys in the plugins section; any other key is a per-plugin option map.

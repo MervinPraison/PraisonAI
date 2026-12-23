@@ -76,13 +76,110 @@ def test_openai_client_error_logs_redact_key(monkeypatch, caplog):
     )
     monkeypatch.setattr(OpenAIClient, "_use_responses_api", lambda self, model: True)
 
-    caplog.set_level(logging.WARNING)
+    caplog.set_level(logging.ERROR)
     with pytest.raises(RuntimeError):
         client.create_completion(
             messages=[{"role": "user", "content": "ping"}], model="gpt-4o-mini"
         )
 
     logged = "\n".join(r.getMessage() for r in caplog.records)
-    assert "Responses API failed" in logged
-    assert "Error creating completion" in logged
+    # 401 / invalid_api_key must not fall through to Chat Completions.
+    assert "Responses API authentication failed" in logged
+    assert "falling back to Chat Completions" not in logged
+    assert "Error creating completion" not in logged
     _assert_no_key(logged)
+
+
+def test_responses_auth_error_does_not_call_chat_completions(monkeypatch):
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    calls = {"responses": 0, "chat": 0}
+
+    def _raise_auth(**kwargs):
+        calls["responses"] += 1
+        raise RuntimeError(_BODY)
+
+    def _chat(**kwargs):
+        calls["chat"] += 1
+        raise AssertionError("chat completions must not run after an auth failure")
+
+    client = OpenAIClient(api_key="sk-not-a-real-key")
+    client._sync_client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_chat)),
+        responses=types.SimpleNamespace(create=_raise_auth),
+    )
+    monkeypatch.setattr(OpenAIClient, "_use_responses_api", lambda self, model: True)
+
+    with pytest.raises(RuntimeError):
+        client.create_completion(
+            messages=[{"role": "user", "content": "ping"}], model="gpt-4o-mini"
+        )
+
+    assert calls["responses"] == 1
+    assert calls["chat"] == 0
+
+
+@pytest.mark.parametrize("status_code, detail", [
+    (None, "Responses API is not supported for this model"),
+    (400, "Unsupported parameter (request ID req_1401)"),
+])
+def test_responses_compat_error_still_falls_back(monkeypatch, status_code, detail):
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    calls = {"responses": 0, "chat": 0}
+
+    def _raise_compat(**kwargs):
+        calls["responses"] += 1
+        error = RuntimeError(detail)
+        error.status_code = status_code
+        raise error
+
+    def _chat(**kwargs):
+        calls["chat"] += 1
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="ok"))]
+        )
+
+    client = OpenAIClient(api_key="sk-not-a-real-key")
+    client._sync_client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_chat)),
+        responses=types.SimpleNamespace(create=_raise_compat),
+    )
+    monkeypatch.setattr(OpenAIClient, "_use_responses_api", lambda self, model: True)
+
+    result = client.create_completion(
+        messages=[{"role": "user", "content": "ping"}], model="gpt-4o-mini"
+    )
+    assert calls["responses"] == 1
+    assert calls["chat"] == 1
+    assert result.choices[0].message.content == "ok"
+
+
+@pytest.mark.asyncio
+async def test_async_responses_auth_error_does_not_call_chat_completions(monkeypatch):
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    calls = {"responses": 0, "chat": 0}
+
+    async def _raise_auth(**kwargs):
+        calls["responses"] += 1
+        raise RuntimeError(_BODY)
+
+    async def _chat(**kwargs):
+        calls["chat"] += 1
+        raise AssertionError("chat completions must not run after an auth failure")
+
+    client = OpenAIClient(api_key="sk-not-a-real-key")
+    client._async_client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_chat)),
+        responses=types.SimpleNamespace(create=_raise_auth),
+    )
+    monkeypatch.setattr(OpenAIClient, "_use_responses_api", lambda self, model: True)
+
+    with pytest.raises(RuntimeError):
+        await client.acreate_completion(
+            messages=[{"role": "user", "content": "ping"}], model="gpt-4o-mini"
+        )
+
+    assert calls["responses"] == 1
+    assert calls["chat"] == 0

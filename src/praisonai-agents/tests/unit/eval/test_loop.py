@@ -438,8 +438,8 @@ class TestEvaluationLoopAsync:
         from praisonaiagents.eval.results import EvaluationLoopResult
         
         agent = MagicMock()
-        agent.chat_async = AsyncMock(return_value="Output")
-        
+        agent.achat = AsyncMock(return_value="Output")
+
         judge = MagicMock()
         judge_result = MagicMock(score=9.0, reasoning="Good", suggestions=[])
         judge.run_async = AsyncMock(return_value=judge_result)

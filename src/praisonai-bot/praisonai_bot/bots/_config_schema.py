@@ -1240,6 +1240,9 @@ class GatewayConfigSchema(BaseModel):
     # in ``normalize_and_validate`` via ``GatewayServerSchema``/``HookSchema``
     # so a misspelled or mistyped server knob is rejected at load time with a
     # friendly, field-named error instead of being silently dropped (#3050).
+    # Display defaults shared by the gateway and standalone plugin channels.
+    display: Optional[Dict[str, Any]] = None
+
     gateway: Optional[Dict[str, Any]] = None
     hooks: Optional[List[Dict[str, Any]]] = None
 
@@ -1854,6 +1857,8 @@ def gateway_config_json_schema() -> Dict[str, Any]:
       that the runtime silently ignores is surfaced while authoring. Channel
       configs keep ``additionalProperties`` open for plugin-declared keys.
     """
+    from ._config_compose import INCLUDE_KEY
+
     base = GatewayConfigSchema.model_json_schema()
     defs = base.setdefault("$defs", {})
 
@@ -1923,6 +1928,14 @@ def gateway_config_json_schema() -> Dict[str, Any]:
             ),
         },
     )
+    props[INCLUDE_KEY] = {
+        "title": "Configuration Includes",
+        "description": "YAML files relative to this file, composed in order before applying its overrides.",
+        "anyOf": [
+            {"type": "string"},
+            {"type": "array", "items": {"type": "string"}},
+        ],
+    }
     base.setdefault("additionalProperties", False)
 
     schema: Dict[str, Any] = {
@@ -2019,9 +2032,10 @@ def load_and_validate_gateway_yaml(path: str, apply_env_substitution: bool = Tru
     load_env_file = import_code_module("praisonai_code.cli.utils.env_utils").load_env_file
     load_env_file()
     
-    with open(path) as f:
-        raw = yaml.safe_load(f) or {}
-    
+    from praisonai_bot.bots._config_compose import load_composed_yaml
+
+    raw = load_composed_yaml(path) or {}
+
     return validate_gateway_config(raw, apply_env_substitution)
 
 

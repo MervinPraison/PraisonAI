@@ -44,6 +44,7 @@ def run_workflow(
 
     try:
         from praisonaiagents import Agent, AgentFlow
+        from praisonaiagents.llm.model_providers import DEFAULT_MODEL
 
         flow_steps = []
         for i, step in enumerate(steps):
@@ -52,7 +53,7 @@ def run_workflow(
                     Agent(
                         name=f"step_{i + 1}",
                         instructions=step,
-                        llm=config.get("model", "gpt-4o-mini"),
+                        llm=config.get("model", DEFAULT_MODEL),
                     )
                 )
             else:

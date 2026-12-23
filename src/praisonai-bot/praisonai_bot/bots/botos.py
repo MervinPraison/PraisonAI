@@ -797,41 +797,35 @@ class BotOS:
                         logger.warning(f"BotOS: schedule job {job.name} failed: {e}")
                     finally:
                         self._running_schedules -= 1
-                    # A cancelled run skips completion so the store can
-                    # recover the abandoned lease after expiry.
-                    if atomic_claim:
-                        try:
-                            runner.complete_run(job.id, owner_id)
-                            # complete_run clears the lease on disk; also
-                            # clear it in-memory so the mark_run ->
-                            # store.update(job) below does not re-write the
-                            # stale lease and block crash-recovery for
-                            # sub-lease-interval jobs.
-                            job._lease_until = 0.0
-                            job._lease_owner = None
-                        except Exception as e:
-                            logger.warning(
-                                f"BotOS: failed to release lease for job "
-                                f"{job.name}: {e}"
-                            )
                     _duration = _time.time() - _start
-                    # Provider-quota hold: park a job past a 429/quota reset
-                    # window so this loop stops re-firing and re-failing every
-                    # tick against a benched provider — the same core decision
-                    # the gateway executor applies (issue #5386). A success
-                    # clears any prior park (the window reopened); the hold is
-                    # written by the mark_run below.
-                    self._apply_schedule_quota_hold(
-                        job, succeeded=_status == "succeeded", error=_exc,
-                    )
-                    runner.mark_run(
-                        job,
-                        status=_status,
-                        result=_result,
-                        error=_error,
-                        duration=_duration,
-                        delivered=_delivered,
-                    )
+                    try:
+                        # Apply quota changes as part of the recorded outcome.
+                        self._apply_schedule_quota_hold(
+                            job, succeeded=_status == "succeeded", error=_exc,
+                        )
+                        runner.mark_run(
+                            job,
+                            status=_status,
+                            result=_result,
+                            error=_error,
+                            duration=_duration,
+                            delivered=_delivered,
+                        )
+                    finally:
+                        # Cancelled execution skips here so the store can
+                        # recover the abandoned reservation after expiry.
+                        if atomic_claim:
+                            try:
+                                complete = getattr(runner, "complete_claim", None)
+                                if callable(complete):
+                                    complete(job, owner_id)
+                                else:
+                                    runner.complete_run(job.id, owner_id)
+                            except Exception as e:
+                                logger.warning(
+                                    f"BotOS: failed to release lease for job "
+                                    f"{job.name}: {e}"
+                                )
                     # Keep the append pending without holding the run's lease
                     # or waiting for unrelated jobs in the same tick.
                     for followup in followups:
@@ -1846,13 +1840,14 @@ class BotOS:
         import os
         import re
 
-        try:
-            import yaml
-        except ImportError:
-            raise ImportError("PyYAML required: pip install pyyaml")
+        from ._config_compose import load_composed_yaml
 
-        with open(path, "r") as f:
-            raw = yaml.safe_load(f)
+        try:
+            raw = load_composed_yaml(path)
+        except ImportError as exc:
+            if exc.name != "yaml":
+                raise
+            raise ImportError("PyYAML required: pip install pyyaml") from exc
 
         if not raw or not isinstance(raw, dict):
             raise ValueError(f"Invalid BotOS config: {path}")
