@@ -17,7 +17,10 @@ Usage::
 from __future__ import annotations
 
 import re
-from typing import List
+from typing import List, Tuple
+
+# A code fence line: the backticks, then the language hint (empty on a close).
+_FENCE_LINE = re.compile(r"\s*(`{3,})([^`]*)$")
 
 
 def _calculate_length(text: str, unit: str = "codepoints") -> int:
@@ -69,16 +72,12 @@ def chunk_message(
     if _calculate_length(text, length_unit) <= max_length:
         return [text]
 
-    # Split into paragraphs (double newline)
-    paragraphs = re.split(r"\n\n", text)
-
     chunks: List[str] = []
     current = ""
 
-    for para in paragraphs:
-        candidate = (current + "\n\n" + para) if current else para
+    for separator, para in _split_blocks(text, preserve_fences):
+        candidate = (current + separator + para) if current else para
 
-        # Check if this paragraph is inside a fence span
         # If the candidate is small enough, accumulate
         if _calculate_length(candidate, length_unit) <= max_length:
             current = candidate
@@ -105,6 +104,45 @@ def chunk_message(
         chunks.append(current.strip())
 
     return chunks if chunks else [""]
+
+
+def _split_blocks(text: str, preserve_fences: bool) -> List[Tuple[str, str]]:
+    """Split *text* into ``(separator, block)`` pairs.
+
+    A block is a paragraph or, when *preserve_fences* is True, a whole code
+    fence including any blank lines inside it. ``separator`` holds the newlines
+    between the previous block and this one.
+    """
+    blocks: List[Tuple[str, str]] = []
+    lines: List[str] = []
+    separator = ""
+    fence = ""  # Backticks that opened the current fence, "" outside one.
+
+    for line in text.split("\n"):
+        marker = _FENCE_LINE.match(line) if preserve_fences and not fence else None
+        opens = marker is not None
+        if lines and (opens or (not line and not fence)):
+            blocks.append((separator, "\n".join(lines)))
+            lines, separator = [], "\n"
+        if not line and not fence:
+            separator += "\n"
+            continue
+        lines.append(line)
+        if opens:
+            fence = marker.group(1)
+        elif fence and _closes_fence(line, fence):
+            blocks.append((separator, "\n".join(lines)))
+            lines, separator, fence = [], "\n", ""
+
+    if lines:
+        blocks.append((separator, "\n".join(lines)))
+    return blocks
+
+
+def _closes_fence(line: str, fence: str) -> bool:
+    """True if *line* closes a fence opened with the backticks in *fence*."""
+    marker = _FENCE_LINE.match(line)
+    return bool(marker and len(marker.group(1)) >= len(fence) and not marker.group(2).strip())
 
 
 def enforce_hard_cap(
@@ -143,29 +181,47 @@ def _split_fence_block(
     """Hard-split an over-cap code fence, re-balancing ``` on each piece.
 
     Only ever called on a *pure* fence block (see ``_is_pure_fence_block``):
-    a single opening fence, an optional trailing close, and no interior fence
-    markers. Wrapping the body in a fresh fence per piece is therefore safe and
+    a single opening fence, an optional trailing close, and no close in between.
+    Wrapping the body in a fresh fence per piece is therefore safe and
     never turns prose into code (Issue #4319).
     """
-    stripped = text.strip()
-    lines = stripped.split("\n")
+    lines = text.strip().split("\n")
     # Opening fence line carries the optional language hint (e.g. ```python).
-    fence_open = lines[0] if lines and lines[0].startswith("```") else "```"
-    fence_lang = fence_open[3:].strip()
-    reopen = "```" + fence_lang if fence_lang else "```"
+    opener = _FENCE_LINE.match(lines[0])
+    fence = opener.group(1) if opener else "```"
+    reopen = fence + (opener.group(2).strip() if opener else "")
+
+    # Reserve room for the wrapping fences on each emitted piece.
+    inner_cap = max_length - _calculate_length(f"{reopen}\n\n{fence}", length_unit)
+    if inner_cap < 1:
+        # The opening line alone fills the cap, so it cannot be repeated.
+        return _split_long_paragraph(text, max_length, length_unit)
 
     # Body excludes the opening fence and a trailing closing fence if present.
     body_lines = lines[1:]
-    if body_lines and body_lines[-1].strip() == "```":
+    if body_lines and _closes_fence(body_lines[-1], fence):
         body_lines = body_lines[:-1]
     body = "\n".join(body_lines)
 
-    # Reserve room for the wrapping fences on each emitted piece.
-    wrapper = _calculate_length(reopen + "\n" + "\n```", length_unit)
-    inner_cap = max(1, max_length - wrapper)
+    pieces = _split_lines(body, inner_cap, length_unit)
+    return [f"{reopen}\n{piece}\n{fence}" for piece in pieces if piece]
 
-    pieces = _split_long_paragraph(body, inner_cap, length_unit)
-    return [f"{reopen}\n{piece}\n```" for piece in pieces if piece]
+
+def _split_lines(text: str, max_length: int, length_unit: str = "codepoints") -> List[str]:
+    """Split at line ends, so code keeps its newlines and indentation."""
+    chunks: List[str] = []
+    current: List[str] = []
+    for line in text.split("\n"):
+        if current and _calculate_length("\n".join([*current, line]), length_unit) > max_length:
+            chunks.append("\n".join(current))
+            current = []
+        if _calculate_length(line, length_unit) > max_length:
+            chunks.extend(_hard_split(line, max_length, length_unit))
+        else:
+            current.append(line)
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
 
 
 def _is_fence_block(text: str) -> bool:
@@ -177,33 +233,17 @@ def _is_fence_block(text: str) -> bool:
 def _is_pure_fence_block(text: str) -> bool:
     """True only for a single, self-contained code fence.
 
-    A pure fence opens with ``` on its first line and contains no further fence
-    markers except an optional closing ``` on the last line. Mixed content —
+    A pure fence opens on its first line and is closed on its last line or not
+    at all. Shorter or labelled fence lines inside it are code. Mixed content —
     a closed fence followed by prose, or multiple fences — is NOT pure: wrapping
     it in a fresh fence would render prose as code and corrupt the reply. Such
     chunks are hard-split as plain text instead (Issue #4319).
     """
-    stripped = text.strip()
-    if not stripped.startswith("```"):
+    lines = text.strip().split("\n")
+    opener = _FENCE_LINE.match(lines[0])
+    if not opener:
         return False
-
-    lines = stripped.split("\n")
-    # Count lines that are exactly a fence marker (``` optionally + language).
-    fence_marker_lines = [
-        i for i, line in enumerate(lines) if line.strip().startswith("```")
-    ]
-
-    # Opening fence must be the first line.
-    if not fence_marker_lines or fence_marker_lines[0] != 0:
-        return False
-
-    # Allowed: just the opener (unterminated fence), or opener + a closing
-    # marker on the final line. Anything else means interior/extra fences.
-    if len(fence_marker_lines) == 1:
-        return True
-    if len(fence_marker_lines) == 2 and fence_marker_lines[1] == len(lines) - 1:
-        return True
-    return False
+    return not any(_closes_fence(line, opener.group(1)) for line in lines[1:-1])
 
 
 def _split_long_paragraph(text: str, max_length: int, length_unit: str = "codepoints") -> List[str]:
