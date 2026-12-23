@@ -128,7 +128,7 @@ class ScheduleRunner:
         # here is reported, not raised: one bad write must not stop the loop.
         try:
             if not job.should_retire(job.last_run_at):
-                self._store.update(job)
+                self._write_run_state(job)
             elif status != "failed":
                 self._store.remove(job.id)
             else:
@@ -140,9 +140,21 @@ class ScheduleRunner:
                 job._retiring = 0
                 job.run_count = max(0, job.run_count - 1)
                 job.last_run_at = None
-                self._store.update(job)
+                self._write_run_state(job)
         except OSError as e:
             logger.error("Failed to persist run state for job %r: %s", job.id, e)
+
+    def _write_run_state(self, job: ScheduleJob) -> None:
+        """Save a run's outcome without undoing edits made while it ran.
+
+        Uses the store's ``record_run_state`` when available; third-party
+        stores without it keep the previous whole-object ``update``.
+        """
+        record = getattr(self._store, "record_run_state", None)
+        if callable(record):
+            record(job)
+        else:
+            self._store.update(job)
 
     # ── job-to-job context chaining ───────────────────────────────────
 

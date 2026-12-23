@@ -193,10 +193,13 @@ class ScheduleLoop:
             for job in due:
                 try:
                     self._on_trigger(job)
-                    # Update last_run_at so the job won't re-fire
-                    # until the next interval elapses.
-                    job.last_run_at = time.time()
-                    self._store.update(job)
+                    # Update last_run_at so the job won't re-fire until the
+                    # next interval elapses — unless the trigger already
+                    # recorded this run through ``mark_run`` (which clears
+                    # ``_run_counted``), so its outcome is not overwritten.
+                    if getattr(job, "_run_counted", True):
+                        job.last_run_at = time.time()
+                        self._runner._write_run_state(job)
                     self._emit_hook(job)
                 except Exception:
                     logger.exception(

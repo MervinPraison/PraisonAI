@@ -89,6 +89,33 @@ class _ScheduleStoreQueries:
             job._lease_owner = None
             self._save()
 
+    def record_run_state(self, job: ScheduleJob) -> bool:
+        """Persist only the fields a run owns; never recreate or re-enable a job.
+
+        A run holds a stale copy of its job; writing it back whole would undo a
+        remove, pause or edit made while it ran. Returns ``False`` when the job
+        was removed meanwhile.
+        """
+        with self._lock, self._file_lock():
+            self._reload_locked()
+            current = self._jobs.get(job.id)
+            if current is None:
+                return False
+            current.run_count = job.run_count
+            current.hold_until = job.hold_until
+            current._retiring = getattr(job, "_retiring", 0)
+            if current.schedule == job.schedule:
+                # Otherwise it was re-timed mid-run; keep the new timing.
+                current.last_run_at = job.last_run_at
+            if not job.enabled:
+                current.enabled = False
+            save_or_rollback = getattr(self, "_save_or_rollback", None)
+            if callable(save_or_rollback):
+                save_or_rollback(job.id)
+            else:
+                self._save()
+            return True
+
     def get_history(
         self,
         job_id: Optional[str] = None,
