@@ -1704,6 +1704,15 @@ class ToolExecutionMixin:
             logger.debug(f"Tool truncation skipped: {e}")
         return result
 
+    @staticmethod
+    def _tool_args_refusal(function_name, verdict):
+        """The model-facing refusal for a ``ToolValidatorProtocol`` verdict, or None if valid."""
+        if verdict is None or getattr(verdict, 'valid', True):
+            return None
+        errors = "; ".join(getattr(verdict, 'errors', []) or ["validation failed"])
+        logger.warning(f"Tool {function_name} args rejected by validator: {errors}")
+        return f"Tool arguments rejected: {errors}"
+
     def _execute_tool_with_context(self, function_name, arguments, state, tool_call_id=None):
         """Execute tool within injection context, with optional output truncation.
         
@@ -1748,9 +1757,22 @@ class ToolExecutionMixin:
                 _event.agent_id = self.name
                 _stream_emitter.emit(_event)
         
+        def _emit_end(_result):
+            """Close the trace span and the stream lifecycle, also for a refused call."""
+            # Stringify only when tracing is on: the default emitter is a NoOp.
+            _duration_ms = (_time.time() - _tool_start_time) * 1000
+            if _trace_emitter.enabled:
+                _trace_emitter.tool_call_end(self.name, function_name, str(_result) if _result else None, _duration_ms)
+            if _stream_emitter is not None and _stream_emitter.has_callbacks:
+                for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
+                    _stream_emitter.emit(self._tool_stream_event(
+                        _event_type, function_name, arguments, tool_call_id, _result, _duration_ms,
+                    ))
+
         blocked_result = None
         try:
             # Check for steering messages before tool execution
+            _refusal = None
             if hasattr(self, '_check_steering_messages'):
                 try:
                     steering_msg = self._check_steering_messages()
@@ -1759,9 +1781,12 @@ class ToolExecutionMixin:
                         # (SteeringMixin formats HIGH/URGENT as "[URGENT USER GUIDANCE]" and INTERRUPT as "[INTERRUPT USER GUIDANCE]")
                         if "[URGENT USER GUIDANCE]" in steering_msg or "[INTERRUPT USER GUIDANCE]" in steering_msg:
                             logger.info(f"Tool {function_name} execution interrupted by high-priority steering")
-                            return f"Tool execution interrupted by user guidance: {steering_msg}"
+                            _refusal = f"Tool execution interrupted by user guidance: {steering_msg}"
                 except Exception as e:
                     logger.warning(f"Steering check failed, continuing with tool execution: {e}")
+            if _refusal is not None:
+                _emit_end(_refusal)
+                return _refusal
             
             # Trigger BEFORE_TOOL hook (only build the input if a hook is actually registered)
             from ..hooks import HookEvent, BeforeToolInput
@@ -1778,7 +1803,9 @@ class ToolExecutionMixin:
                 tool_hook_results = self._hook_runner.execute_sync(HookEvent.BEFORE_TOOL, before_tool_input, target=function_name)
                 if self._hook_runner.is_blocked(tool_hook_results):
                     logger.warning(f"Tool {function_name} execution blocked by BEFORE_TOOL hook")
-                    return f"Execution of {function_name} was blocked by security policy."
+                    _refusal = f"Execution of {function_name} was blocked by security policy."
+                    _emit_end(_refusal)
+                    return _refusal
                 
                 # Update arguments if modified by hooks
                 for res in tool_hook_results:
@@ -1869,16 +1896,17 @@ class ToolExecutionMixin:
             # Zero overhead when not set. Users wire via `agent._tool_validator = MyValidator()`.
             _validator = getattr(self, '_tool_validator', None)
             if _validator is not None:
+                from ..hooks.middleware import _resolve
                 try:
-                    _vres = _validator.validate_args(function_name, arguments)
-                    if _vres is not None and not getattr(_vres, 'valid', True):
-                        _errs = "; ".join(getattr(_vres, 'errors', []) or ["validation failed"])
-                        logger.warning(
-                            f"Tool {function_name} args rejected by validator: {_errs}"
-                        )
-                        return f"Tool arguments rejected: {_errs}"
+                    _refusal = self._tool_args_refusal(
+                        function_name, _resolve(_validator.validate_args(function_name, arguments))
+                    )
                 except Exception as _ve:  # noqa: BLE001 — never break tool exec on validator bug
-                    logger.debug(f"Tool validator raised; skipping validation: {_ve}")
+                    logger.warning(f"Tool validator raised; skipping validation: {_ve}")
+                else:
+                    if _refusal is not None:
+                        _emit_end(_refusal)
+                        return _refusal
 
             # Check if loop guard blocked execution
             if blocked_result is not None:
@@ -2202,22 +2230,8 @@ class ToolExecutionMixin:
             if result and not _is_multimodal_result:
                 result = self._truncate_tool_result(function_name, result, tool_call_id)
             
-            # Emit tool call end event (truncation handled by context_events.py)
-            # Only stringify the result if the emitter is actually enabled; the
-            # default emitter is a disabled NoOp, so str(result) would otherwise
-            # re-serialise the whole structure for nothing on every tool call.
-            _duration_ms = (_time.time() - _tool_start_time) * 1000
-            if _trace_emitter.enabled:
-                _trace_emitter.tool_call_end(self.name, function_name, str(result) if result else None, _duration_ms)
-            
-            # Emit TOOL_CALL_RESULT to stream_emitter (for AIUI/AG-UI consumers)
-            # Zero overhead when no callbacks registered
-            if _stream_emitter is not None and _stream_emitter.has_callbacks:
-                for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
-                    _stream_emitter.emit(self._tool_stream_event(
-                        _event_type, function_name, arguments, tool_call_id, result, _duration_ms,
-                    ))
-            
+            _emit_end(result)
+
             # Trigger AFTER_TOOL hook
             from ..hooks import HookEvent, AfterToolInput
             
@@ -4808,7 +4822,7 @@ class ToolExecutionMixin:
         """Number of approval requests still waiting."""
         return len(self._pending_approvals)
     
-    def _handle_bridge_tool_call(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None) -> Any:
+    def _handle_bridge_tool_call(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, execute=None) -> Any:
         """
         Handle bridge tool calls (tool_search, tool_describe, tool_call).
         
@@ -4819,6 +4833,7 @@ class ToolExecutionMixin:
             function_name: Bridge tool name
             arguments: Arguments passed to bridge tool
             tool_call_id: Optional tool call ID
+            execute: Runs the unwrapped call (default ``execute_tool``; the async path passes its own)
             
         Returns:
             Result of bridge tool execution or unwrapped real tool call
@@ -4896,7 +4911,7 @@ class ToolExecutionMixin:
                     return f"Tool '{real_function_name}' is not available for execution"
                 
                 # Recursively execute the real tool (this will go through normal execution path)
-                return self.execute_tool(real_function_name, real_arguments, tool_call_id)
+                return (execute or self.execute_tool)(real_function_name, real_arguments, tool_call_id)
                 
             except ImportError:
                 return "Tool search module not available"

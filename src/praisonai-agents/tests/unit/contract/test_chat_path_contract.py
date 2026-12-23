@@ -33,7 +33,7 @@ ENDPOINT = {"openai_client": "/chat/completions", "litellm_chat": "/chat/complet
             "litellm_responses": "/responses"}
 
 REQUESTS = []  # (path, request body) for every call that reached the stub
-STATE = {"fail": False, "delay": 0.0, "filter_chunk": False, "tool_rounds": 1,
+STATE = {"fail": False, "delay": 0.0, "filter_chunk": False, "tool_rounds": 1, "tool_batch": 1,
          "ignore_tools": False, "reject_stream": False}
 _ERR = {"error": {"message": "Incorrect API key provided", "type": "invalid_request_error",
                   "code": "invalid_api_key"}}
@@ -47,21 +47,29 @@ def _tool_name(req):
     return tool.get("function", tool).get("name")
 
 
+def _next_calls(done):
+    """Ids of the calls the next reply asks for: ``tool_batch`` at a time, ``tool_rounds * tool_batch`` in all."""
+    total = STATE["tool_rounds"] * STATE["tool_batch"]
+    return range(done + 1, min(done + STATE["tool_batch"], total) + 1)
+
+
 def _chat_reply(req):
     done = sum(m.get("role") == "tool" for m in req.get("messages", []))
-    if (req.get("tools") or STATE["ignore_tools"]) and done < STATE["tool_rounds"]:
+    calls = _next_calls(done) if req.get("tools") or STATE["ignore_tools"] else ()
+    if calls:
         return {"role": "assistant", "content": None, "tool_calls": [{
-            "id": f"call_{done + 1}", "type": "function",
-            "function": {"name": _tool_name(req), "arguments": '{"query": "x"}'}}]}, "tool_calls"
+            "id": f"call_{n}", "type": "function",
+            "function": {"name": _tool_name(req), "arguments": '{"query": "x"}'}} for n in calls]}, "tool_calls"
     return {"role": "assistant", "content": "hello"}, "stop"
 
 
 def _responses_output(req):
     items = req.get("input") if isinstance(req.get("input"), list) else []
     done = sum(isinstance(i, dict) and i.get("type") == "function_call_output" for i in items)
-    if req.get("tools") and done < STATE["tool_rounds"]:
-        return [{"type": "function_call", "id": f"fc_{done + 1}", "call_id": f"call_{done + 1}", "name": _tool_name(req),
-                 "arguments": '{"query": "x"}', "status": "completed"}]
+    calls = _next_calls(done) if req.get("tools") else ()
+    if calls:
+        return [{"type": "function_call", "id": f"fc_{n}", "call_id": f"call_{n}", "name": _tool_name(req),
+                 "arguments": '{"query": "x"}', "status": "completed"} for n in calls]
     return [{"type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
              "content": [{"type": "output_text", "text": "hello", "annotations": []}]}]
 
@@ -115,7 +123,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage}))
         delta = dict(msg)
         if delta.get("tool_calls"):
-            delta["tool_calls"] = [dict(tc, index=0) for tc in delta["tool_calls"]]
+            delta["tool_calls"] = [dict(tc, index=i) for i, tc in enumerate(delta["tool_calls"])]
         chunk = {"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "gpt-4o-mini"}
         chunks = [
             dict(chunk, choices=[{"index": 0, "delta": delta, "finish_reason": None}]),
@@ -139,7 +147,7 @@ def stub(monkeypatch, tmp_path):
     monkeypatch.setattr(token_collector, "_token_collector", token_collector.TokenCollector())
     monkeypatch.chdir(tmp_path)
     REQUESTS.clear()
-    STATE.update(fail=False, delay=0.0, filter_chunk=False, tool_rounds=1,
+    STATE.update(fail=False, delay=0.0, filter_chunk=False, tool_rounds=1, tool_batch=1,
                  ignore_tools=False, reject_stream=False)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
