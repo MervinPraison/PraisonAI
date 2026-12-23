@@ -17,7 +17,8 @@ pytest.importorskip("litellm")
 
 
 def _python(script, tmp_path, **env):
-    env = {**os.environ, "PRAISONAI_HOME": str(tmp_path / "home"), "NO_PROXY": "127.0.0.1",
+    inherited = {k: v for k, v in os.environ.items() if k != "LITELLM_MODEL_COST_MAP_URL"}
+    env = {**inherited, "PRAISONAI_HOME": str(tmp_path / "home"), "NO_PROXY": "127.0.0.1",
            "LITELLM_LOCAL_MODEL_COST_MAP": "True", **env}
     done = subprocess.run([sys.executable, "-c", script], env=env, cwd=tmp_path,
                           capture_output=True, text=True, timeout=120)
