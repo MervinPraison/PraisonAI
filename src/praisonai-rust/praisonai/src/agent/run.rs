@@ -435,7 +435,8 @@ impl Engine {
     async fn run_tool(&self, tool: Arc<dyn Tool>, arguments: Value) -> Result<Value> {
         // A JoinSet aborts its task when dropped, i.e. on timeout or cancellation.
         let mut task = JoinSet::new();
-        task.spawn(as_tool::carry(async move { tool.execute(arguments).await }).in_current_span());
+        let work = as_tool::carry(async move { tool.execute(arguments).await });
+        task.spawn(crate::handoff::inherit_scope(work).in_current_span());
 
         let joined = match self.limits.timeout {
             Some(limit) => tokio::time::timeout(limit, task.join_next())

@@ -119,7 +119,7 @@ pub use config::{
     WebConfig,
     WebSearchProvider,
 };
-pub use error::{Error, LlmErrorKind, LlmFailure, Result};
+pub use error::{AgentFailure, Error, LlmErrorKind, LlmFailure, Result};
 pub use hooks::{
     Hook, HookDecision, HookEvent, HookInput, HookOutcome, HookRegistry, HookResult, HookRunner,
 };
@@ -136,12 +136,13 @@ pub use task::{OnError, Task, TaskBuilder, TaskConfig, TaskOutput, TaskStatus, T
 pub use tools::{validate_tool_name, FunctionTool, Tool, ToolDefinition, ToolRegistry, ToolResult};
 pub use workflows::{
     AgentFlow, AgentTeam, Loop, Parallel, Process, Repeat, Route, StepResult, WorkflowContext,
+    WorkflowRun,
 };
 
 // Handoff system
 pub use handoff::{
-    ContextPolicy, Handoff, HandoffChain, HandoffConfig, HandoffFilters, HandoffInputData,
-    HandoffResult,
+    BoundHandoff, ContextPolicy, Handoff, HandoffChain, HandoffConfig, HandoffFilters, HandoffInputData,
+    HandoffResult, HandoffTool,
 };
 
 // Context management
