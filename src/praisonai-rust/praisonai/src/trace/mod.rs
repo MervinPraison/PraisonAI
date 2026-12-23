@@ -779,7 +779,8 @@ fn redact_text(text: &str) -> String {
         .into_owned()
 }
 
-fn redact(value: &mut serde_json::Value) {
+/// Replace what looks secret in a value that is about to be shown or logged.
+pub(crate) fn redact(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::String(text) => *text = redact_text(text),
         serde_json::Value::Array(items) => items.iter_mut().for_each(redact),

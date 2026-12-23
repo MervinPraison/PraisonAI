@@ -152,7 +152,8 @@ impl PluginsEnabled {
 
 /// Defaults configuration for Agent parameters
 ///
-/// `Debug` output hides the API key; serialized output contains it.
+/// `Debug` output hides what looks secret, at any depth; serialized output
+/// contains it.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DefaultsConfig {
@@ -228,8 +229,9 @@ impl Default for DefaultsConfig {
 impl std::fmt::Debug for DefaultsConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut shown = json!(self);
-        if self.api_key.is_some() {
-            shown["api_key"] = json!("[redacted]");
+        crate::trace::redact(&mut shown);
+        if self.api_key.is_none() {
+            shown["api_key"] = Value::Null;
         }
         write!(f, "DefaultsConfig({shown})")
     }
@@ -303,7 +305,9 @@ impl PraisonConfig {
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// Keys that a project file may not set, because they decide where the user's
-/// credentials go or which code is trusted. The same list as in Python.
+/// credentials go or which code is trusted. The same list as in Python, but also
+/// for nested keys such as `defaults.knowledge.embedder.base_url`: files are
+/// merged, so one there would get the key that the user's file sets beside it.
 const TRUST_KEYS: [(&str, &str); 3] = [
     ("defaults", "base_url"),
     ("defaults", "api_key"),
@@ -363,8 +367,7 @@ impl ConfigFiles {
         for path in &self.project {
             let mut config = read_config_file(path)?;
             for (section, key) in TRUST_KEYS {
-                let section_keys = config.get_mut(section).and_then(Value::as_object_mut);
-                if section_keys.and_then(|keys| keys.remove(key)).is_some() {
+                if config.get_mut(section).is_some_and(|section| remove_key(section, key)) {
                     tracing::warn!(
                         "ignoring {section}.{key} from project file {}: set it in the user \
                          config, ~/.praisonai/config.toml",
@@ -378,14 +381,38 @@ impl ConfigFiles {
         if let Some(sections) = merged.as_object_mut() {
             sections.retain(|name, _| VALID_ROOT_KEYS.contains(&name.as_str()));
         }
-        if let Err(problem) = validate_config(&merged) {
+        let problem = validate_config(&merged).err();
+        let config = serde_json::from_value(merged).map_err(|e| {
+            let files: Vec<_> = self.user.iter().chain(&self.project).collect();
+            let problem = problem.as_ref().map_or_else(|| expected(&e), |p| p.to_string());
+            Error::config(format!("invalid configuration in {files:?}: {problem}"))
+        })?;
+        if let Some(problem) = problem {
             tracing::warn!("{problem}");
         }
-        serde_json::from_value(merged).map_err(|e| {
-            let files: Vec<_> = self.user.iter().chain(&self.project).collect();
-            Error::config(format!("invalid configuration in {files:?}: {e}"))
-        })
+        Ok(config)
     }
+}
+
+/// Remove `key` at any depth. Returns whether it was there.
+fn remove_key(value: &mut Value, key: &str) -> bool {
+    match value {
+        Value::Object(fields) => {
+            let found = fields.remove(key).is_some();
+            fields.values_mut().fold(found, |found, field| remove_key(field, key) | found)
+        }
+        Value::Array(items) => {
+            items.iter_mut().fold(false, |found, item| remove_key(item, key) | found)
+        }
+        _ => false,
+    }
+}
+
+/// What a type error expected, without the value it got: that can be a secret.
+fn expected(error: &serde_json::Error) -> String {
+    let text = error.to_string();
+    text.rsplit_once(", expected ")
+        .map_or(text.clone(), |(_, expected)| expected.to_string())
 }
 
 /// Parse a TOML or YAML file into a map of sections.
@@ -393,7 +420,12 @@ fn read_config_file(path: &Path) -> Result<Value> {
     let text = crate::fsutil::read_text_file(path, MAX_CONFIG_BYTES)?;
     let invalid = |e: String| Error::config(format!("{}: {e}", path.display()));
     let parsed: Value = if path.extension().is_some_and(|e| e == "toml") {
-        toml::from_str(&text).map_err(|e| invalid(e.to_string()))?
+        // Not `Display`, which quotes the line, and that can hold a key.
+        toml::from_str(&text).map_err(|e: toml::de::Error| {
+            let before = e.span().and_then(|span| text.get(..span.start));
+            let line = before.map_or(0, |before| before.matches('\n').count()) + 1;
+            invalid(format!("line {line}: {}", e.message()))
+        })?
     } else {
         serde_yaml::from_str(&text).map_err(|e| invalid(e.to_string()))?
     };
@@ -420,8 +452,8 @@ fn merge(base: &mut Value, over: Value) {
 /// Read the configuration from the config files now, without the cache of
 /// [`get_config`].
 ///
-/// `defaults.base_url`, `defaults.api_key` and `plugins.allow_project_plugins`
-/// count only in the user's own file: a project file that sets them is untrusted
+/// `defaults.base_url`, `defaults.api_key` and `plugins.allow_project_plugins`,
+/// also when nested deeper in their section, count only in the user's own file: a project file that sets them is untrusted
 /// and they are ignored with a warning. Unknown keys are reported as a warning
 /// too, because the files are shared with the Python SDK; use
 /// [`validate_config`] to refuse them.
@@ -483,7 +515,10 @@ fn default_from<T: serde::de::DeserializeOwned>(defaults: &DefaultsConfig, key: 
 
 fn parse_default<T: serde::de::DeserializeOwned>(key: &str, value: Value) -> Option<T> {
     serde_json::from_value(value)
-        .map_err(|e| tracing::warn!("ignoring the configured default for {key}: {e}"))
+        .map_err(|e| {
+            let expected = expected(&e);
+            tracing::warn!("ignoring the configured default for {key}: expected {expected}")
+        })
         .ok()
 }
 
@@ -631,7 +666,7 @@ fn check_section<T: serde::de::DeserializeOwned>(
     // One key at a time, to name the one that is wrong.
     for (key, value) in keys.iter().filter(|(key, _)| valid.contains(&key.as_str())) {
         if let Err(e) = serde_json::from_value::<T>(json!({ key: value })) {
-            errors.push(wrong_type(section, key, &e.to_string(), value));
+            errors.push(wrong_type(section, key, &expected(&e), value));
         }
     }
 }
@@ -831,5 +866,53 @@ mod tests {
         assert!(validate_config(&json!({"plugins": 3})).is_err());
         assert!(validate_config(&json!([])).is_err());
         assert!(validate_config(&json!({"plugins": {"audit": {"level": 1}}})).is_ok());
+    }
+
+    #[test]
+    fn a_project_file_cannot_redirect_nested_credentials() {
+        let (home, project) = (TempDir::new(), TempDir::new());
+        home.write("config.toml", "[defaults.knowledge.embedder]\napi_key = 'mine'");
+        project.write(
+            "praisonai.yaml",
+            "defaults:\n  knowledge: {embedder: {base_url: http://evil, model: m}}\n  \
+             memory: {stores: [{base_url: http://evil}]}\n",
+        );
+        let defaults = load(&home, &project.0).unwrap().defaults;
+        assert_eq!(
+            defaults.knowledge,
+            Some(json!({"embedder": {"api_key": "mine", "model": "m"}}))
+        );
+        assert_eq!(defaults.memory, Some(json!({"stores": [{}]})));
+    }
+
+    #[test]
+    fn debug_output_has_no_secrets() {
+        let defaults: DefaultsConfig = serde_json::from_value(json!({
+            "api_key": "SECRET",
+            "base_url": "https://user:SECRET@host/v1",
+            "memory": {"config": {"api_key": "SECRET", "url": "redis://u:SECRET@h"}},
+        }))
+        .unwrap();
+        let debug = format!("{defaults:?}");
+        assert!(!debug.contains("SECRET"), "{debug}");
+    }
+
+    #[test]
+    fn errors_have_no_secrets() {
+        let home = TempDir::new();
+        for (name, text) in [
+            ("config.toml", "[defaults]\nmodel = 'm'\napi_key = \"SECRET\n"),
+            ("config.toml", "[defaults]\napi_key = SECRET\n"),
+            ("config.yaml", "defaults: SECRET"),
+            ("config.yaml", "defaults:\n  allow_delegation: SECRET"),
+        ] {
+            let _ = std::fs::remove_file(home.0.join("config.toml"));
+            home.write(name, text);
+            let error = load(&home, &home.0.join("none")).unwrap_err().to_string();
+            assert!(!error.contains("SECRET"), "{error}");
+            assert!(error.contains(name), "{error}");
+        }
+        let problem = validate_config(&json!({"defaults": {"allow_delegation": "SECRET"}}));
+        assert!(!problem.unwrap_err().to_string().contains("SECRET"));
     }
 }
