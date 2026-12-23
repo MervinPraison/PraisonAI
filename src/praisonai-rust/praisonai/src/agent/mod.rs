@@ -27,6 +27,7 @@ mod run;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use as_tool::answer_for_model;
 pub use as_tool::{delegation_chain, AgentTool};
 pub use builder::{AgentBuilder, AgentConfig};
 pub use events::{AgentEvent, AgentEventStream, RunOutput, ToolCallRecord};

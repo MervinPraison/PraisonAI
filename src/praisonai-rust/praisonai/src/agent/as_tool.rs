@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use super::run::is_cut;
-use super::Agent;
+use super::{Agent, RunOutput};
 use crate::error::{Error, Result};
 use crate::tools::Tool;
 
@@ -113,12 +113,18 @@ impl Tool for AgentTool {
             .execute(prompt)
             .await
             .map_err(|error| error.with_context(format!("agent '{}'", self.agent.name())))?;
-        let mut answer = output.content;
-        if is_cut(output.finish_reason.as_deref()) {
-            answer.push_str("\n[this answer was cut off before it was complete]");
-        }
-        Ok(Value::String(answer))
+        Ok(Value::String(answer_for_model(output)))
     }
+}
+
+/// An agent's answer as another agent's model reads it: a part must not look
+/// like the whole.
+pub(crate) fn answer_for_model(output: RunOutput) -> String {
+    let mut answer = output.content;
+    if is_cut(output.finish_reason.as_deref()) {
+        answer.push_str("\n[this answer was cut off before it was complete]");
+    }
+    answer
 }
 
 impl Agent {

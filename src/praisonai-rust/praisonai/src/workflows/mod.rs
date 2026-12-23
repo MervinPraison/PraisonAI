@@ -24,7 +24,7 @@
 
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
@@ -33,6 +33,7 @@ use crate::agent::Agent;
 use crate::display;
 use crate::error::{AgentFailure, Error, Result};
 use crate::handoff::{self, ContextPolicy, Handoff, HandoffConfig};
+use crate::sync::catch_panic;
 use crate::task::Task;
 
 /// Most agents running at once, unless set. The same as an agent's own limit
@@ -174,17 +175,24 @@ impl Runner {
 
     /// Run one agent without recording it.
     async fn ask(&self, agent: &Agent, prompt: &str) -> Result<String> {
-        if self.verbose {
-            display::display_generating(agent.name(), "started");
-        }
+        self.report(|| display::display_generating(agent.name(), "started"));
         let outcome = handoff::run_contained(agent, prompt).await;
+        let outcome = outcome.map(|output| output.content);
+        self.report(|| match &outcome {
+            Ok(output) => display::display_interaction(agent.name(), output, None),
+            Err(error) => display::display_error(Some(agent.name()), &error.to_string()),
+        });
+        outcome
+    }
+
+    /// Display something if verbose. A bug in a display callback must not cost
+    /// the run and what its agents did so far.
+    fn report(&self, show: impl FnOnce()) {
         if self.verbose {
-            match &outcome {
-                Ok(output) => display::display_interaction(agent.name(), output, None),
-                Err(error) => display::display_error(Some(agent.name()), &error.to_string()),
+            if let Err(error) = catch_panic(show) {
+                tracing::error!(%error, "display callback failed");
             }
         }
-        outcome
     }
 
     fn record(
@@ -407,18 +415,20 @@ impl AgentTeam {
             .context_policy(ContextPolicy::None)
             .timeout_seconds(0.0)
             .max_concurrent(0);
-        let mut names = HashSet::new();
+        let mut names = HashMap::new();
         let mut tools = Vec::new();
         for worker in &self.agents {
-            if !names.insert(worker.name()) {
+            let tool_name = handoff::agent_tool_name("delegate_to_", worker.name());
+            if let Some(other) = names.insert(tool_name.clone(), worker.name()) {
                 return Err(Error::config(format!(
-                    "two agents are named {:?}; the manager could not tell them apart",
+                    "two agents are named {other:?} and {:?}; the manager could not tell them \
+                     apart",
                     worker.name()
                 )));
             }
             let role = display::clean_display_content(worker.instructions(), MAX_ROLE_CHARS);
             let delegation = Handoff::new(worker.name())
-                .tool_name(handoff::agent_tool_name("delegate_to_", worker.name()))
+                .tool_name(tool_name)
                 .tool_description(format!(
                     "Delegate a task to {}, whose instructions are: {role}",
                     worker.name()
@@ -1158,5 +1168,25 @@ mod tests {
         assert_eq!(last_prompt(&llm), "Explain Rust");
         assert_eq!(run.context.get("task").unwrap(), "Explain Rust");
         assert_eq!(run.context.get("a_output").unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn workers_whose_tool_names_clash_are_refused() {
+        // Distinct names, but both tools would be `delegate_to_data_team`, and
+        // the second would silently replace the first.
+        let llm = mock(&[]);
+        let team = AgentTeam::new()
+            .agent(agent("Data Team", &llm))
+            .agent(agent("data-team", &llm))
+            .process(Process::Hierarchical)
+            .manager(agent("boss", &llm))
+            .build();
+        let error = team.start("go").await.unwrap_err().to_string();
+        assert!(
+            error.contains("Data Team") && error.contains("data-team"),
+            "{error}"
+        );
+        assert!(llm.requests().is_empty());
+        assert_eq!(team.manager.as_ref().unwrap().tool_count().await, 0);
     }
 }

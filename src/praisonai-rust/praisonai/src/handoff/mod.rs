@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use futures::FutureExt;
 use tokio::sync::Semaphore;
 
-use crate::agent::{delegation_chain, Agent};
+use crate::agent::{answer_for_model, delegation_chain, Agent, RunOutput};
 use crate::context::estimate_messages_tokens;
 use crate::error::{Error, Result};
 use crate::parity::HandoffError;
@@ -102,7 +102,8 @@ pub struct HandoffConfig {
     #[serde(default = "default_timeout")]
     pub timeout_seconds: f64,
 
-    /// Maximum concurrent handoffs (0 = unlimited)
+    /// Maximum concurrent handoffs (0 = unlimited). A handoff nested in one
+    /// that already has a slot uses that one, since the outer one only waits.
     #[serde(default = "default_max_concurrent")]
     pub max_concurrent: usize,
 
@@ -814,6 +815,8 @@ struct Scope {
     chain: Arc<HandoffChain>,
     /// Where the handoffs of this agent are recorded, if anybody asked.
     log: Option<Arc<Mutex<Vec<HandoffResult>>>>,
+    /// The `max_concurrent` limits in which this run already has a slot.
+    held: Vec<Arc<Semaphore>>,
 }
 
 tokio::task_local! {
@@ -850,8 +853,8 @@ pub(crate) async fn record_handoffs<F: Future>(future: F) -> (F::Output, Vec<Han
 
 /// Run an agent for a workflow or handoff: a panic, for example in a custom
 /// provider, becomes an error instead of ending the other agents too.
-pub(crate) async fn run_contained(agent: &Agent, prompt: &str) -> Result<String> {
-    AssertUnwindSafe(agent.chat(prompt))
+pub(crate) async fn run_contained(agent: &Agent, prompt: &str) -> Result<RunOutput> {
+    AssertUnwindSafe(agent.execute(prompt))
         .catch_unwind()
         .await
         .unwrap_or_else(|_| Err(Error::agent(format!("agent {:?} panicked", agent.name()))))
@@ -919,12 +922,16 @@ impl BoundHandoff {
     /// [`Error::Handoff`] for a cycle, too many handoffs in a row or a timeout.
     /// An error of the target keeps its type, with context added.
     pub async fn execute(&self, source: &Agent, task: &str) -> Result<HandoffResult> {
+        Ok(self.hand_off(source, task).await?.0)
+    }
+
+    async fn hand_off(&self, source: &Agent, task: &str) -> Result<(HandoffResult, RunOutput)> {
         let scope = Scope::current();
         let started = Instant::now();
-        let outcome = self.run(source, task, &scope.chain).await;
+        let outcome = self.run(source, task, &scope).await;
 
         let result = match &outcome {
-            Ok(response) => HandoffResult::success(response),
+            Ok(output) => HandoffResult::success(&output.content),
             Err(error) => HandoffResult::failure(error.to_string()),
         }
         .with_source(source.name())
@@ -936,10 +943,11 @@ impl BoundHandoff {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(result.clone());
         }
-        outcome.map(|_| result)
+        outcome.map(|output| (result, output))
     }
 
-    async fn run(&self, source: &Agent, task: &str, chain: &HandoffChain) -> Result<String> {
+    async fn run(&self, source: &Agent, task: &str, outer: &Scope) -> Result<RunOutput> {
+        let chain = &outer.chain;
         self.handoff.check_safety(source.name(), chain)?;
         // `chain` knows only handoffs. The target may also be running because it
         // called an agent as a tool.
@@ -952,9 +960,16 @@ impl BoundHandoff {
         let chain = Arc::new(chain.extended(source.name()));
         let prompt = self.prompt(source, task, &chain).await?;
 
-        let scope = Scope { chain, log: None };
+        // Waiting for a slot that this very run holds would never end.
+        let is_held = |slots: &&Arc<Semaphore>| outer.held.iter().any(|h| Arc::ptr_eq(h, slots));
+        let slots = self.slots.as_ref().filter(|slots| !is_held(slots));
+        let scope = Scope {
+            chain,
+            log: None,
+            held: outer.held.iter().chain(slots).cloned().collect(),
+        };
         let work = SCOPE.scope(scope, async {
-            let _slot = match &self.slots {
+            let _slot = match slots {
                 Some(slots) => Some(
                     slots
                         .acquire()
@@ -1122,8 +1137,8 @@ impl Tool for HandoffTool {
             .source
             .upgrade()
             .ok_or_else(|| Error::handoff("the agent that owns this tool no longer exists"))?;
-        let result = self.handoff.execute(&source, task).await?;
-        Ok(result.response.into())
+        let (_, output) = self.handoff.hand_off(&source, task).await?;
+        Ok(answer_for_model(output).into())
     }
 }
 
@@ -1713,5 +1728,65 @@ pub(crate) mod tests {
             selected(full.max_context_tokens(300), &messages),
             ["rules", "call", "result", "next"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_nested_handoff_does_not_wait_for_a_slot_its_own_run_holds() {
+        // Without cycle detection `a` and `b` may go back and forth. The second
+        // a -> b would otherwise wait for the first, which waits for it.
+        let (a_llm, b_llm) = (mock(&["", "", "a done"]), mock(&["", "", "b done"]));
+        for _ in 0..2 {
+            a_llm.add_tool_calls(transfer("b", "x"));
+        }
+        b_llm.add_tool_calls(transfer("a", "y"));
+        let (a, b) = (agent("a", &a_llm), agent("b", &b_llm));
+        let config = HandoffConfig::new()
+            .detect_cycles(false)
+            .max_concurrent(1)
+            .timeout_seconds(0.0);
+        connect(&a, &b, config.clone()).await;
+        connect(&b, &a, config).await;
+
+        let run = tokio::time::timeout(Duration::from_secs(5), a.chat("go"));
+        run.await.expect("deadlock").unwrap();
+        assert_eq!(b_llm.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_model_is_told_that_an_answer_was_cut_off() {
+        struct Cut;
+        #[async_trait::async_trait]
+        impl LlmProvider for Cut {
+            async fn chat(
+                &self,
+                messages: &[Message],
+                tools: Option<&[ToolDefinition]>,
+            ) -> Result<LlmResponse> {
+                let mut reply = MockLlmProvider::with_response("half an ans")
+                    .chat(messages, tools)
+                    .await?;
+                reply.finish_reason = Some("length".to_string());
+                Ok(reply)
+            }
+            async fn chat_stream(
+                &self,
+                _: &[Message],
+                _: Option<&[ToolDefinition]>,
+            ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>>
+            {
+                Err(Error::unsupported("not used here"))
+            }
+            fn model(&self) -> &str {
+                "cut"
+            }
+        }
+        let target = Agent::new().name("b").llm_provider(Arc::new(Cut));
+        let handoff = Handoff::new("b").bind(Arc::new(target.build().unwrap()));
+        let source = agent("a", &mock(&[]));
+        let tool = handoff.unwrap().to_tool(&source).unwrap();
+        let answer = tool.execute(json!({"task": "x"})).await.unwrap();
+        let answer = answer.as_str().unwrap();
+        assert!(answer.starts_with("half an ans"), "{answer}");
+        assert!(answer.contains("cut off"), "{answer}");
     }
 }
