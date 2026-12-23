@@ -358,7 +358,8 @@ mod tests {
         };
         failed(good.clone(), " ", "/tmp/x.mp3").await;
         failed(good.clone(), "hi", "").await;
-        failed(good.clone(), "hi", "/tmp").await;
+        let directory = env!("CARGO_MANIFEST_DIR"); // one that exists on every platform
+        failed(good.clone(), "hi", directory).await;
         for speed in [f32::NAN, 0.0, 5.0] {
             let mut agent = good.clone();
             agent.config.speed = speed;

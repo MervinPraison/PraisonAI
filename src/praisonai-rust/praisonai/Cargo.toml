@@ -3,6 +3,7 @@ name = "praisonai"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "Core library for PraisonAI - Agent, Tools, Workflows"

@@ -44,7 +44,7 @@ The model is `gpt-6-luna` unless set with `.model("...")`.
 - **Sessions**: conversations saved to disk, in the format of the Python SDK
 
 Some modules hold only types that mirror the Python SDK. Functions there return
-`Error::Unsupported` instead of an invented result. [PARITY.md](PARITY.md)
+`Error::Unsupported` instead of an invented result. [PARITY.md](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-rust/PARITY.md)
 compares exported names, not behaviour.
 
 ## Running an agent
@@ -258,6 +258,10 @@ async fn main() -> praisonai::Result<()> {
 }
 ```
 
+A server process gets `PATH`, `HOME` and a few more variables, but not your API
+keys or proxy settings. Add what it needs with `TransportConfig::stdio(..).env(..)`
+and `.transport(..)`, or pass everything on with `SecurityConfig::allow_env`.
+
 ## Several agents
 
 ```rust,no_run
@@ -276,7 +280,7 @@ async fn main() -> praisonai::Result<()> {
 ```
 
 `AgentFlow` adds routes, loops and repeats:
-[examples/workflow_patterns.rs](examples/workflow_patterns.rs).
+[examples/workflow_patterns.rs](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-rust/examples/workflow_patterns.rs).
 
 ## CLI
 
