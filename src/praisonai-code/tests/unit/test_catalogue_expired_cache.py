@@ -153,7 +153,9 @@ def test_credential_check_imports_no_litellm(tmp_path, cache):
         _write(folder, text="{" if cache == "corrupt" else None)
     before = sorted((p.name, p.read_bytes()) for p in folder.iterdir())
     env = {k: v for k, v in os.environ.items() if not k.endswith(("_API_KEY", "MODEL_NAME"))}
-    env.update(PRAISONAI_HOME=str(tmp_path / "home"), OPENAI_API_KEY="k")
+    # The child runs elsewhere, so relative entries must not send it to another copy.
+    path = os.pathsep.join(os.path.abspath(p) for p in sys.path)
+    env.update(PRAISONAI_HOME=str(tmp_path / "home"), OPENAI_API_KEY="k", PYTHONPATH=path)
     done = subprocess.run([sys.executable, "-c", """
 import sys
 from praisonai_code.llm.credentials import ensure_configured_or_onboard
