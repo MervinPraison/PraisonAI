@@ -7,10 +7,12 @@ with doom loop detection.
 
 import fnmatch
 import json
+import posixpath
 import re
 from praisonaiagents._logging import get_logger
 import os
 import threading
+from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional
 
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval
@@ -36,6 +38,41 @@ def is_secret_path(path: "str | os.PathLike[str]") -> bool:
     if any(fnmatch.fnmatch(basename, p) for p in PermissionManager._SECRET_ALLOW_PATTERNS):
         return False
     return any(fnmatch.fnmatch(basename, p) for p in PermissionManager._SECRET_PATTERNS)
+
+
+# The part of a word before its path: ``--file=``, ``if=`` or ``-o`` in ``-o/x``.
+_PATH_PREFIX_RE = re.compile(r"-{0,2}[\w-]+=|-[A-Za-z](?=/)")
+
+
+def _resolve_shell_words(words: List[str], env: Dict[str, str]) -> List[str]:
+    """Spell the words of a command the way ``execute_command`` resolves them."""
+    resolved = [_resolve_shell_word(w, env) for w in words]
+    # ``./tool`` is a local file, while ``tool`` is looked up on PATH.
+    if resolved and "/" in words[0] and "/" not in resolved[0]:
+        resolved[0] = f"./{resolved[0]}"
+    return resolved
+
+
+def _resolve_shell_word(word: str, env: Dict[str, str]) -> str:
+    """Expand variables and ``~``, then collapse ``//``, ``/./`` and ``/../``.
+
+    A trailing slash is kept. URLs and quoted sentences are left alone.
+    """
+    from ..tools.shell_tools import _expand_arg
+
+    word = _expand_arg(word, env)
+    match = _PATH_PREFIX_RE.match(word)
+    prefix = match.group() if match else ""
+    path = os.path.expanduser(word[len(prefix):])
+    is_text = " " in path and not path.startswith(("/", "./", "../"))
+    if "/" in path and "://" not in path and not is_text:
+        clean = posixpath.normpath(path)
+        if clean.startswith("//"):  # normpath keeps exactly two leading slashes
+            clean = clean[1:]
+        if path.endswith(("/", "/.")) and clean != "/":
+            clean += "/"
+        path = clean
+    return prefix + path
 
 
 class PermissionManager:
@@ -427,6 +464,9 @@ class PermissionManager:
         )
         if prefix is not None:
             command = target[len(prefix):]
+            resolved = self._check_resolved_paths(prefix, command, agent)
+            if resolved is not None:
+                return resolved
             structured = self._check_shell_command(prefix, command, agent)
             if structured is not None:
                 return structured
@@ -520,13 +560,7 @@ class PermissionManager:
         # External path was explicitly pre-authorised; honour the file rule.
         return file_res
 
-    def _check_flat(
-        self,
-        target: str,
-        agent: Optional[str],
-        *,
-        consume_once: bool = True,
-    ) -> PermissionResult:
+    def _check_flat(self, target: str, agent: Optional[str]) -> PermissionResult:
         """Legacy flat matching against approvals and rules for a target."""
         with self._lock:
             # Check persistent approvals first
@@ -540,7 +574,7 @@ class PermissionManager:
                     )
                     # A "once" approval/denial is consumed on first match so it
                     # does not silently become permanent for the process.
-                    if consume_once and approval.scope == "once":
+                    if approval.scope == "once":
                         self._approvals.remove(approval)
                     return result
             
@@ -564,6 +598,115 @@ class PermissionManager:
             reason="No matching rule, requires approval",
         )
 
+    def _check_resolved_paths(
+        self, prefix: str, command: str, agent: Optional[str]
+    ) -> Optional[PermissionResult]:
+        """Return a deny that applies once the command's paths are resolved.
+
+        ``execute_command`` expands variables and ``~`` before it runs, so
+        ``~/x``, ``$HOME/x`` and the full path name the same file. Rules may be
+        written with ``~`` or a variable too. Only a deny is reported: allow
+        and ask keep matching the command as written, and a higher-priority
+        allow for the same path still wins.
+        """
+        from ..tools.shell_tools import _build_subprocess_env, _expand_arg
+        from .command_parser import has_unresolvable_expansion, parse_command
+
+        env = _build_subprocess_env()
+        # Path arguments are only judged against the workspace here when a
+        # variable hides them from _check_shell_command.
+        check_boundary = self.workspace_root is not None and has_unresolvable_expansion(command)
+
+        def matches(entry: Any, *args: Any) -> bool:
+            if entry.matches(*args):
+                return True
+            if getattr(entry, "is_regex", False) or not re.search(r"[/~$%]", entry.pattern):
+                return False
+            kind, colon, rest = entry.pattern.partition(":")
+            words, globs = [], []
+            for word in rest.split(" "):
+                # Resolve only the folders before the first wildcard, so that
+                # ``./*`` never turns into a match-everything ``*``.
+                word = _expand_arg(word, env)
+                glob = re.search(r"[*?[]", word)
+                cut = word.rfind("/", 0, glob.start()) + 1 if glob else len(word)
+                words.append(word[:cut])
+                globs.append(word[cut:])
+            words = [w + g for w, g in zip(_resolve_shell_words(words, env), globs)]
+            pattern = kind + colon + " ".join(words)
+            return pattern != entry.pattern and replace(entry, pattern=pattern).matches(*args)
+
+        def denied(target: str, written: str) -> Optional[PermissionResult]:
+            # Same precedence as _check_flat: approvals, then rules by priority.
+            for entry in [*self._approvals, *self._rules]:
+                is_rule = isinstance(entry, PermissionRule)
+                if is_rule and entry.agent_name and agent and entry.agent_name != agent:
+                    continue
+                args = (target,) if is_rule else (target, agent)
+                if not matches(entry, *args):
+                    continue
+                denies = entry.action == PermissionAction.DENY if is_rule else not entry.approved
+                if not denies or (target == written and entry.matches(*args)):
+                    return None  # allowed, or already decided as written
+                if not is_rule and entry.scope == "once":
+                    self._approvals.remove(entry)
+                why = (
+                    entry.description or f"Matched rule: {entry.pattern}"
+                    if is_rule else "Persistent approval: denied"
+                )
+                return PermissionResult(
+                    action=PermissionAction.DENY,
+                    rule=entry if is_rule else None,
+                    target=prefix + command,
+                    reason=f"Denied sub-operation '{target}' ({why})",
+                    approved=None if is_rule else False,
+                )
+            return None
+
+        with self._lock:
+            for op in parse_command(command):
+                executable, *args = _resolve_shell_words([op.executable, *op.args], env)
+                resolved = replace(
+                    op,
+                    executable=executable,
+                    args=args,
+                    write_targets=[_resolve_shell_word(p, env) for p in op.write_targets],
+                )
+                targets = [(prefix + resolved.command_string, prefix + op.command_string)]
+                targets += [
+                    (f"write:{p}", f"write:{w}")
+                    for p, w in zip(resolved.write_targets, op.write_targets)
+                ]
+                if check_boundary:
+                    for path in self._boundary_paths(resolved):
+                        # Not a path: a list such as $PATH, or the separator
+                        # in ``awk -F/``.
+                        if (f"{os.pathsep}/" in path and not os.path.exists(path)) or (
+                            path == "/" and "/" not in resolved.args
+                        ):
+                            continue
+                        ext = self._external_dir_target(path)
+                        if ext is not None:
+                            targets.append((ext, ""))
+                for target, written in targets:
+                    if (res := denied(target, written)) is not None:
+                        return res
+        return None
+
+    @staticmethod
+    def _boundary_paths(op: Any) -> List[str]:
+        """Return the paths in *op* that must stay inside the workspace."""
+        paths = list(op.write_targets) + op.path_args
+        # An executable referenced by path (``/tmp/tool``, ``../tool``)
+        # runs code outside the workspace; a bare name (``rm``) is
+        # PATH-resolved and must not trigger a boundary prompt.
+        if op.executable and (
+            op.executable.startswith(("/", "~", "./", "../", "$"))
+            or "/" in op.executable
+        ):
+            paths.append(op.executable)
+        return paths
+
     def _check_shell_command(
         self, prefix: str, command: str, agent: Optional[str]
     ) -> Optional[PermissionResult]:
@@ -585,46 +728,15 @@ class PermissionManager:
         except Exception:
             return None
 
-        def _expand_tilde_token(token: str) -> str:
-            if token.startswith("~"):
-                return os.path.expanduser(token)
-            if "=~" in token:
-                flag, val = token.split("=", 1)
-                if val.startswith("~"):
-                    return f"{flag}={os.path.expanduser(val)}"
-            return token
-
-        def _check_expanded_deny(candidates: List[str]) -> Optional[PermissionResult]:
-            for exp_target in candidates:
-                # Non-consuming probe so a matching scope="once" ALLOW approval
-                # is not silently discarded before the real target is checked.
-                exp_res = self._check_flat(exp_target, agent, consume_once=False)
-                if exp_res.action == PermissionAction.DENY:
-                    exp_res = self._check_flat(exp_target, agent, consume_once=True)
-                    exp_res.reason = (
-                        f"Denied sub-operation '{exp_target}' ({exp_res.reason})"
-                    )
-                    exp_res.target = original_target
-                    return exp_res
-            return None
-
-        def _raw_tilde_alias() -> List[str]:
-            if "~" not in command:
-                return []
-            expanded = " ".join(_expand_tilde_token(tok) for tok in command.split())
-            return [prefix + expanded] if expanded and expanded != command else []
-
         # A command whose quoting cannot be tokenized (e.g. an unterminated
         # quote: ``echo 'x; rm -rf x``) cannot be statically decomposed, so a
         # specific deny can no longer be verified against its sub-operations.
         # Escalate to ASK (an explicit deny still wins) rather than letting the
         # flat matcher optimistically ALLOW the opaque string.
         if has_parse_error(command):
-            flat = self._check_flat(original_target, agent, consume_once=False)
+            flat = self._check_flat(original_target, agent)
             if flat.action == PermissionAction.DENY:
-                return self._check_flat(original_target, agent, consume_once=True)
-            if denied := _check_expanded_deny(_raw_tilde_alias()):
-                return denied
+                return flat
             return PermissionResult(
                 action=PermissionAction.ASK,
                 target=original_target,
@@ -642,11 +754,9 @@ class PermissionManager:
         # explicit deny still wins, but otherwise we escalate to ASK rather than
         # letting the flat matcher optimistically ALLOW it.
         if has_unresolvable_expansion(command):
-            flat = self._check_flat(original_target, agent, consume_once=False)
+            flat = self._check_flat(original_target, agent)
             if flat.action == PermissionAction.DENY:
-                return self._check_flat(original_target, agent, consume_once=True)
-            if denied := _check_expanded_deny(_raw_tilde_alias()):
-                return denied
+                return flat
             return PermissionResult(
                 action=PermissionAction.ASK,
                 target=original_target,
@@ -663,50 +773,20 @@ class PermissionManager:
 
         # Build the list of sub-targets to evaluate.
         sub_targets: List[str] = []
-        expanded_deny_targets: List[str] = []
-
         for op in ops:
             cmd_str = op.command_string
             if cmd_str:
                 sub_targets.append(prefix + cmd_str)
-                expanded_parts = [
-                    _expand_tilde_token(p)
-                    for p in (op.executable, *op.args)
-                    if p
-                ]
-                expanded_cmd = " ".join(expanded_parts)
-                if expanded_cmd and expanded_cmd != cmd_str:
-                    expanded_deny_targets.append(prefix + expanded_cmd)
             for path in op.write_targets:
                 sub_targets.append(f"write:{path}")
-                expanded_path = _expand_tilde_token(path)
-                if expanded_path != path:
-                    expanded_deny_targets.append(f"write:{expanded_path}")
             # Workspace-boundary gate: any write target or path-like arg that
             # resolves outside the workspace root gets a distinct
             # ``external_dir:`` sub-target (default ``ask``).
             if self.workspace_root is not None:
-                boundary_paths = list(op.write_targets) + op.path_args
-                # An executable referenced by path (``/tmp/tool``, ``../tool``)
-                # runs code outside the workspace; a bare name (``rm``) is
-                # PATH-resolved and must not trigger a boundary prompt.
-                if op.executable and (
-                    op.executable.startswith(("/", "~", "./", "../", "$"))
-                    or "/" in op.executable
-                ):
-                    boundary_paths.append(op.executable)
-                for path in boundary_paths:
+                for path in self._boundary_paths(op):
                     ext = self._external_dir_target(path)
                     if ext is not None:
                         sub_targets.append(ext)
-
-        # Enforce deny rules against tilde-expanded forms even when no
-        # workspace_root is configured or the command has no compound structure
-        # (``execute_command`` expands ``~`` before invoking subprocess).
-        # Only DENY is promoted from expanded aliases so existing ALLOW rules
-        # written with literal ``~`` keep working without turning into ASK.
-        if denied := _check_expanded_deny(expanded_deny_targets):
-            return denied
 
         # No structured decomposition possible, or it collapses to exactly the
         # original target — defer to the existing flat matcher.

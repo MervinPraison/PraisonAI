@@ -3383,60 +3383,34 @@ class ToolExecutionMixin:
                 scoped_target = build_permission_target(function_name, normalized_args)
                 if scoped_target and scoped_target != function_name:
                     targets.append(scoped_target)
-                # Issue #7943: shell tools accept a model-chosen ``cwd``.
-                # Match ``_cast_arguments`` (case-insensitive, last-key-wins)
-                # and ``ShellTools.execute_command`` resolution (``expanduser``,
-                # ``_expandvars`` with scrubbed ``process_env``, process cwd
-                # base for relative paths, and ``~`` fallback for missing dirs),
-                # then evaluate a directory-scoped boundary target
-                # (``external_dir:<resolved_cwd>/*``) so an explicit ALLOW on
-                # that directory is not rejected via its parent.
-                if isinstance(normalized_args, dict):
-                    from ..approval.utils import _SHELL_TOOLS
-                    if function_name in _SHELL_TOOLS:
-                        raw_cwd = None
-                        raw_env = None
-                        for k, v in normalized_args.items():
-                            if isinstance(k, str):
-                                kl = k.lower()
-                                if kl == "cwd":
-                                    raw_cwd = v
-                                elif kl == "env":
-                                    raw_env = v
-                        if isinstance(raw_cwd, str) and raw_cwd:
-                            check_boundary = getattr(manager, "check_path_boundary", None)
-                            if callable(check_boundary):
-                                from ..permissions.rules import PermissionAction
-                                from ..tools.shell_tools import (
-                                    _build_subprocess_env,
-                                    _expandvars,
-                                )
-                                env_arg = raw_env if isinstance(raw_env, dict) else None
-                                process_env = _build_subprocess_env(env_arg)
-                                expanded_cwd = _expandvars(
-                                    os.path.expanduser(raw_cwd), process_env
-                                )
-                                abs_cwd = os.path.abspath(expanded_cwd)
-                                if not os.path.isdir(abs_cwd):
-                                    home = os.path.expanduser("~")
-                                    effective_cwd = (
-                                        os.path.abspath(home)
-                                        if os.path.isdir(home)
-                                        else os.getcwd()
-                                    )
-                                else:
-                                    effective_cwd = abs_cwd
-                                boundary_res = check_boundary(
-                                    os.path.join(effective_cwd, "_"), agent_name
-                                )
-                                if (
-                                    boundary_res is not None
-                                    and boundary_res.action == PermissionAction.DENY
-                                ):
-                                    return {
-                                        "error": f"Tool '{function_name}' blocked by permission policy",
-                                        "permission_denied": True,
-                                    }
+                if function_name == "execute_command" and isinstance(normalized_args, dict):
+                    # Judge the call ``ShellTools.execute_command`` will run:
+                    # names fold case and the last one wins, as in
+                    # ``_cast_arguments``; quotes, ``env`` and ``cwd`` resolve
+                    # through the executor's own helpers. ``acp_execute_command``
+                    # is not included: it resolves and contains cwd itself.
+                    from ..tools import shell_tools
+                    call = {k.lower(): v for k, v in normalized_args.items() if isinstance(k, str)}
+                    env = _coerce_value(call.get("env"), typing.Dict[str, str])
+                    env = env if isinstance(env, dict) else {}
+                    command, cwd = call.get("command"), call.get("cwd")
+                    if isinstance(command, str):
+                        command = shell_tools._strip_command_quotes(command)
+                        command = f"bash:{shell_tools._expandvars(command, env).strip()}"
+                        if command not in targets:
+                            targets.append(command)
+                    if cwd and isinstance(cwd, str):
+                        cwd = shell_tools._resolve_cwd(cwd, shell_tools._build_subprocess_env(env))
+                        # A name inside the directory, so the target is
+                        # ``external_dir:<cwd>/*`` and not its parent.
+                        boundary = manager.check_path_boundary(
+                            os.path.join(os.path.abspath(cwd), "_"), agent_name
+                        )
+                        if boundary is not None and boundary.is_denied:
+                            return {
+                                "error": f"Tool '{function_name}' blocked by permission policy",
+                                "permission_denied": True,
+                            }
             except Exception as e:  # noqa: BLE001
                 logger.debug(
                     "could not build argument-scoped permission target for %s: %s",
