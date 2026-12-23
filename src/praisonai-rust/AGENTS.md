@@ -595,6 +595,7 @@ impl LlmProvider for MyProvider {
             tool_calls: Vec::new(),
             finish_reason: Some("stop".to_string()),
             usage: None,
+            ..Default::default()
         })
     }
     async fn chat_stream(

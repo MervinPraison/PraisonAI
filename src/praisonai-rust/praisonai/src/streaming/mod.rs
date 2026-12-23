@@ -1089,6 +1089,7 @@ mod tests {
             tool_calls: vec![ToolCall::new("c", "echo", "{}")],
             finish_reason: Some("tool_calls".into()),
             usage: None,
+            ..Default::default()
         }));
         assert_eq!(
             types(&end),

@@ -850,6 +850,7 @@ impl praisonai::LlmProvider for Busy {
             tool_calls: vec![],
             finish_reason: Some("stop".into()),
             usage: None,
+            ..Default::default()
         };
         match last.role {
             Role::Tool => reply.content = "ok".into(),

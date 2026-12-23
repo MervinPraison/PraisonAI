@@ -146,6 +146,18 @@ pub enum Error {
     #[error("Agent error: Max iterations ({}) exceeded", .0.iterations)]
     MaxIterations(Box<crate::agent::RunOutput>),
 
+    /// An agent run failed after at least one of its tools had started, so
+    /// running the prompt again can repeat their effects. `run` says what was
+    /// done. [`Error::llm_failure`] still gives the reason of a failed call.
+    #[error("{source} (tools had already run)")]
+    RunInterrupted {
+        /// Why the run failed.
+        #[source]
+        source: Box<Error>,
+        /// What it had done by then. See [`Error::partial_run`].
+        run: Box<crate::agent::RunOutput>,
+    },
+
     /// Tool execution errors
     #[error("Tool error: {0}")]
     Tool(String),
@@ -262,25 +274,38 @@ impl Error {
         match self {
             Self::AgentFailures(f) => Self::only_agent_failure(f)?.llm_failure(),
             Self::LlmFailure(failure) => Some(failure),
-            Self::WithContext { source, .. } => source.llm_failure(),
+            Self::WithContext { source, .. } | Self::RunInterrupted { source, .. } => {
+                source.llm_failure()
+            }
             _ => None,
         }
     }
 
-    /// What an agent run had done when it hit its iteration limit, looking
-    /// through added context and through a workflow in which one agent failed.
+    /// What an agent run had done when it hit its iteration limit, or when it
+    /// failed after tools had started, looking through added context and through a workflow in which one agent failed.
     pub fn partial_run(&self) -> Option<&crate::agent::RunOutput> {
         match self {
             Self::AgentFailures(f) => Self::only_agent_failure(f)?.partial_run(),
-            Self::MaxIterations(output) => Some(output),
+            Self::MaxIterations(run) | Self::RunInterrupted { run, .. } => Some(run),
             Self::WithContext { source, .. } => source.partial_run(),
             _ => None,
         }
     }
 
-    /// Whether repeating the same model call can succeed.
+    /// Whether an agent run started tools before it failed. Repeating the
+    /// prompt can then repeat what they did.
+    pub fn has_effects(&self) -> bool {
+        match self {
+            Self::AgentFailures(failures) => failures.iter().any(|f| f.error.has_effects()),
+            Self::WithContext { source, .. } => source.has_effects(),
+            _ => (self.partial_run()).is_some_and(|run| run.tool_calls.iter().any(|c| c.started)),
+        }
+    }
+
+    /// Whether repeating the same model call can succeed. Never true for a run
+    /// that [had effects](Self::has_effects).
     pub fn is_retryable(&self) -> bool {
-        self.llm_failure().is_some_and(|f| f.kind.is_retryable())
+        !self.has_effects() && self.llm_failure().is_some_and(|f| f.kind.is_retryable())
     }
 
     /// Create an IO error from a string message

@@ -70,6 +70,10 @@ pub struct SessionMessage {
     /// The call a "tool" message answers
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// The model's reasoning behind this message. See
+    /// [`Message::reasoning_content`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 /// Assistant messages that only call tools may be stored with `content: null`.
@@ -94,6 +98,7 @@ impl SessionMessage {
             metadata: HashMap::new(),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
 
@@ -137,6 +142,7 @@ impl From<&SessionMessage> for Message {
             tool_call_id: stored.tool_call_id.clone(),
             // Providers reject an empty list.
             tool_calls: stored.tool_calls.clone().filter(|calls| !calls.is_empty()),
+            reasoning_content: stored.reasoning_content.clone(),
         }
     }
 }
@@ -146,6 +152,7 @@ impl From<&Message> for SessionMessage {
         Self {
             tool_calls: message.tool_calls.clone(),
             tool_call_id: message.tool_call_id.clone(),
+            reasoning_content: message.reasoning_content.clone(),
             ..Self::new(message.role.to_string(), message.content.clone())
         }
     }

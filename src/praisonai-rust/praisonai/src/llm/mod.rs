@@ -80,6 +80,10 @@ pub struct Message {
     /// Tool calls made by the assistant
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
+    /// The model's reasoning behind an assistant message, returned to the
+    /// provider unchanged. DeepSeek rejects a conversation with tools without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 impl Message {
@@ -90,6 +94,7 @@ impl Message {
             content: content.into(),
             tool_call_id: None,
             tool_calls: None,
+            reasoning_content: None,
         }
     }
 
@@ -100,6 +105,7 @@ impl Message {
             content: content.into(),
             tool_call_id: None,
             tool_calls: None,
+            reasoning_content: None,
         }
     }
 
@@ -110,6 +116,7 @@ impl Message {
             content: content.into(),
             tool_call_id: None,
             tool_calls: None,
+            reasoning_content: None,
         }
     }
 
@@ -120,6 +127,7 @@ impl Message {
             content: content.into(),
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: None,
+            reasoning_content: None,
         }
     }
 }
@@ -179,7 +187,9 @@ impl ToolCall {
 }
 
 /// LLM response
-#[derive(Debug, Clone)]
+///
+/// Build it with `..Default::default()`, so that new fields do not break you.
+#[derive(Debug, Clone, Default)]
 pub struct LlmResponse {
     /// The response content
     pub content: String,
@@ -189,6 +199,9 @@ pub struct LlmResponse {
     pub finish_reason: Option<String>,
     /// Usage statistics
     pub usage: Option<Usage>,
+    /// The model's reasoning, if the provider sends it as `reasoning_content`.
+    /// See [`Message::reasoning_content`].
+    pub reasoning_content: Option<String>,
 }
 
 /// Token usage statistics

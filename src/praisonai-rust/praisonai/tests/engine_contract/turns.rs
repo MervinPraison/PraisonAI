@@ -97,6 +97,35 @@ async fn a_tool_round_trip_on_the_wire() {
     }
 }
 
+/// DeepSeek refuses a conversation with tools that lacks the reasoning of any
+/// earlier assistant message.
+#[tokio::test]
+async fn reasoning_is_sent_back_with_the_message_it_belongs_to() {
+    for mode in MODES {
+        let asked = json!({
+            "role": "assistant", "content": "", "reasoning_content": "look first",
+            "tool_calls": [call("call_1", "lookup", X)],
+        });
+        let answered =
+            json!({"role": "assistant", "content": "hello", "reasoning_content": "found"});
+        let server = Server::script([
+            Reply::message(asked, "tool_calls"),
+            Reply::message(answered, "stop"),
+            Reply::text("bye"),
+        ]);
+        let agent = agent(&server).tool(lookup()).build().unwrap();
+        turn(&agent, mode, "go").await.unwrap();
+        turn(&agent, mode, "again").await.unwrap();
+
+        let requests = server.requests();
+        assert_eq!(requests[1].messages()[2]["reasoning_content"], "look first");
+        let last = requests[2].messages();
+        assert_eq!(last[2]["reasoning_content"], "look first");
+        assert_eq!(last[4]["reasoning_content"], "found");
+        assert!(last[1].get("reasoning_content").is_none());
+    }
+}
+
 /// The tools finish in the opposite order, so the order of results is the order
 /// of the calls and not of completion.
 #[tokio::test]

@@ -97,7 +97,12 @@ async fn a_failure_after_a_tool_ran_does_not_run_it_again() {
             .tool(Arc::clone(&tool))
             .build()
             .unwrap();
-        assert_eq!(kind(turn(&agent, mode, "go").await), InvalidRequest);
+        let error = turn(&agent, mode, "go").await.unwrap_err();
+        // The caller learns what ran, before asking again and repeating it.
+        assert!(error.has_effects(), "{error}");
+        let run = error.partial_run().unwrap();
+        assert!(run.tool_calls.len() == 2 && run.tool_calls.iter().all(|c| c.started));
+        assert_eq!(kind(Err(error)), InvalidRequest);
         assert_eq!(tool.calls().len(), 2);
         assert_recovers(&server, &agent, mode).await;
     }

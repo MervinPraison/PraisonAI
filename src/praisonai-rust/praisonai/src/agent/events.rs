@@ -44,6 +44,9 @@ pub struct ToolCallRecord {
     /// The arguments used. Arguments that could not be parsed are kept as the
     /// raw string.
     pub arguments: Value,
+    /// Whether the tool was started. If so, it may have had effects even if
+    /// `result` is a failure.
+    pub started: bool,
     /// Tool name and outcome. A call that was not run is a failure that says why.
     pub result: ToolResult,
 }

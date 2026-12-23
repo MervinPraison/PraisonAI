@@ -341,8 +341,9 @@ impl Task {
     ///
     /// With [`OnError::Retry`] a failed attempt is repeated up to
     /// `max_retries` times, `retry_delay` seconds apart, unless the error says
-    /// that repeating cannot help (such as a rejected API key). Tools the agent
-    /// called in a failed attempt run again.
+    /// that repeating cannot help (such as a rejected API key). An attempt that
+    /// failed after a tool had started is not repeated either, as that could
+    /// repeat what the tool did.
     ///
     /// On success the status is `Completed`, on error it is `Failed`; the
     /// outcome is also kept in `result`. The output is written to `output_file`
@@ -438,6 +439,10 @@ impl Task {
     /// How long to wait before the next attempt, or `None` to give up.
     fn retry_wait(&self, error: &Error, delay: Duration) -> Option<Duration> {
         if self.config.on_error != OnError::Retry || !self.can_retry() {
+            return None;
+        }
+        if error.has_effects() {
+            // A second attempt would, say, pay or send again.
             return None;
         }
         let Some(failure) = error.llm_failure() else {
@@ -822,6 +827,64 @@ mod tests {
             task.execute(&agent).await.unwrap();
             assert!(task.is_completed());
             assert_eq!(task.retry_count, 0);
+        }
+
+        #[tokio::test]
+        async fn does_not_repeat_an_attempt_whose_tools_ran() {
+            let paid = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = Arc::clone(&paid);
+            let pay = crate::tools::FunctionTool::new(
+                "pay",
+                "Pay",
+                serde_json::json!({"type": "object", "properties": {}}),
+                move |_| {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { Ok(serde_json::json!("paid")) }
+                },
+            );
+            let provider = Arc::new(FailsSecondCall::default());
+            let agent = Agent::new()
+                .llm_provider(provider)
+                .tool(pay)
+                .build()
+                .unwrap();
+            let mut task = Task::new("x").on_error(OnError::Retry).build();
+            let error = task.execute(&agent).await.unwrap_err();
+            assert!(error.has_effects() && !error.is_retryable(), "{error}");
+            assert_eq!(paid.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        /// Asks for a payment, then fails in a way that is worth retrying.
+        #[derive(Default)]
+        struct FailsSecondCall(std::sync::atomic::AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl crate::llm::LlmProvider for FailsSecondCall {
+            async fn chat(
+                &self,
+                _: &[crate::llm::Message],
+                _: Option<&[crate::tools::ToolDefinition]>,
+            ) -> Result<crate::llm::LlmResponse> {
+                let calls = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if calls % 2 == 1 {
+                    return Err(LlmFailure::new(LlmErrorKind::Server, "busy").into());
+                }
+                Ok(crate::llm::LlmResponse {
+                    tool_calls: vec![crate::llm::ToolCall::new("1", "pay", "{}")],
+                    ..Default::default()
+                })
+            }
+            async fn chat_stream(
+                &self,
+                _: &[crate::llm::Message],
+                _: Option<&[crate::tools::ToolDefinition]>,
+            ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>>
+            {
+                Err(Error::unsupported("not used"))
+            }
+            fn model(&self) -> &str {
+                "m"
+            }
         }
 
         #[tokio::test]

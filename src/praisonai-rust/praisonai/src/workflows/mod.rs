@@ -1024,7 +1024,10 @@ mod tests {
         let run = team.execute("go").await;
 
         assert_eq!(agents_of(&run), [("worker", true), ("boss", false)]);
-        assert!(run.outcome.unwrap_err().is_retryable());
+        let error = run.outcome.unwrap_err();
+        assert!(error.llm_failure().unwrap().kind.is_retryable());
+        // Starting the team again would repeat the worker's work.
+        assert!(error.has_effects() && !error.is_retryable());
     }
 
     #[tokio::test]

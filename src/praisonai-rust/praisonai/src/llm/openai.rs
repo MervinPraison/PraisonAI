@@ -236,6 +236,9 @@ impl OpenAiProvider {
             body["model"] = model.into();
             // Another provider's, from before a switch. OpenAI refuses it.
             for message in body["messages"].as_array_mut().into_iter().flatten() {
+                if let Some(message) = message.as_object_mut() {
+                    message.remove("reasoning_content");
+                }
                 let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
                 for call in calls.into_iter().flatten().filter_map(Value::as_object_mut) {
                     call.remove("extra_content");
@@ -1201,13 +1204,16 @@ mod tests {
         call.extra_content = Some(json!({"google": {"thought_signature": "sig"}}));
         let mut asked = Message::assistant("");
         asked.tool_calls = Some(vec![call]);
+        asked.reasoning_content = Some("because".into());
         let sent = |base_url: &str| {
             let config = LlmConfig::new("m").api_key("k").base_url(base_url);
             let call = OpenAiProvider::new(config).prepare(&[asked.clone()], None);
             let body = call.unwrap().body;
-            body["messages"][0]["tool_calls"][0]
-                .get("extra_content")
-                .is_some()
+            let message = &body["messages"][0];
+            let reasoning = message.get("reasoning_content").is_some();
+            let extra = message["tool_calls"][0].get("extra_content").is_some();
+            assert_eq!(reasoning, extra);
+            extra
         };
         assert!(sent(
             "https://generativelanguage.googleapis.com/v1beta/openai"

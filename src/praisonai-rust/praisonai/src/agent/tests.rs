@@ -124,6 +124,7 @@ fn reply(content: &str, finish_reason: &str, calls: Vec<ToolCall>) -> LlmRespons
             completion_tokens: 5,
             total_tokens: 15,
         }),
+        ..Default::default()
     }
 }
 

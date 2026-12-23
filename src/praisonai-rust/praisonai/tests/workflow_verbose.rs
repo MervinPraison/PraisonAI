@@ -10,7 +10,10 @@ async fn a_verbose_team_reports_each_agent() {
     let log = Arc::clone(&seen);
     register_display_callback(DisplayType::Interaction, move |event| {
         let entry = (event.agent_name.clone(), event.content.clone());
-        log.lock().unwrap().push(entry);
+        // The tests here run at the same time and share the callbacks.
+        if entry.0.as_deref() == Some("writer") {
+            log.lock().unwrap().push(entry);
+        }
     });
 
     for (verbose, reported) in [(false, 0), (true, 1)] {

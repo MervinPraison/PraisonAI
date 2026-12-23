@@ -381,6 +381,9 @@ fn stream_body(message: &Value, finish: Value, usage: Value) -> Vec<Vec<u8>> {
     for piece in pieces(message["content"].as_str().unwrap_or_default()) {
         push(json!({"content": piece}), Value::Null);
     }
+    for piece in pieces(message["reasoning_content"].as_str().unwrap_or_default()) {
+        push(json!({"reasoning_content": piece}), Value::Null);
+    }
     if let Some(refusal) = message["refusal"].as_str() {
         push(json!({"refusal": refusal}), Value::Null);
     }

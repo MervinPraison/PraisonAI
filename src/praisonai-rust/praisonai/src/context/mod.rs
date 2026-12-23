@@ -388,11 +388,18 @@ fn estimate_message_value(msg: &serde_json::Value) -> usize {
         other => estimate_tokens_heuristic(&other.to_string()),
     };
     // Base overhead per message
-    4 + ["role", "name", "content", "tool_call_id", "tool_calls"]
-        .iter()
-        .filter_map(|field| msg.get(field))
-        .map(text)
-        .sum::<usize>()
+    4 + [
+        "role",
+        "name",
+        "content",
+        "tool_call_id",
+        "tool_calls",
+        "reasoning_content",
+    ]
+    .iter()
+    .filter_map(|field| msg.get(field))
+    .map(text)
+    .sum::<usize>()
 }
 
 /// Estimate tokens for messages.

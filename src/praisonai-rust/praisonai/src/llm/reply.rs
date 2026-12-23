@@ -35,6 +35,7 @@ pub(super) fn read_reply(body: &[u8], may_be_empty: bool) -> Result<LlmResponse,
     if let Some(message) = choice.get("message") {
         reply.content = text(message.get("content"));
         reply.refusal = text(message.get("refusal"));
+        reply.reasoning = text(message.get("reasoning_content"));
         for call in array(message.get("tool_calls")) {
             reply.calls.push(PartialCall::new(call));
         }
@@ -82,6 +83,7 @@ impl StreamedReply {
         }
         if let Some(delta) = choice.get("delta") {
             reply.refusal.push_str(&text(delta.get("refusal")));
+            (reply.reasoning).push_str(&text(delta.get("reasoning_content")));
             let new_text = text(delta.get("content"));
             if !new_text.is_empty() {
                 reply.content.push_str(&new_text);
@@ -112,6 +114,7 @@ impl StreamedReply {
 struct Reply {
     content: String,
     refusal: String,
+    reasoning: String,
     calls: Vec<PartialCall>,
     finish_reason: Option<String>,
     usage: Option<Usage>,
@@ -273,6 +276,7 @@ impl Reply {
                 .collect::<Result<_, _>>()?,
             finish_reason: self.finish_reason,
             usage: self.usage,
+            reasoning_content: Some(self.reasoning).filter(|text| !text.is_empty()),
         })
     }
 }

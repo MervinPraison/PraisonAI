@@ -120,8 +120,12 @@ impl Engine {
         let text = std::mem::take(&mut reply.content);
         reply.content = self
             .controls
-            .check_text(event, || self.about(event), text)
+            .check_text(event, || self.about(event), text.clone())
             .await?;
+        if reply.content != text {
+            // It may repeat what was taken out of the text.
+            reply.reasoning_content = None;
+        }
         Ok(())
     }
 
@@ -191,6 +195,19 @@ impl Engine {
     }
 }
 
+/// Say in the error of a failed run which tools already ran, so that nobody
+/// repeats the prompt, and with it their effects, unaware.
+fn with_effects(error: Error, output: RunOutput) -> Error {
+    if output.tool_calls.iter().any(|call| call.started) {
+        Error::RunInterrupted {
+            source: Box::new(error),
+            run: Box::new(output),
+        }
+    } else {
+        error
+    }
+}
+
 /// What to do with a final answer.
 enum Answer {
     Use(String),
@@ -209,20 +226,28 @@ impl Engine {
 
         let engine = Arc::clone(&self);
         as_tool::within(&engine.id, async move {
-            let outcome = Arc::clone(&self).drive(prompt, events).await;
-            if let Err(error) = &outcome {
-                self.on_error(error).await;
+            let mut output = RunOutput::default();
+            match Arc::clone(&self).drive(prompt, events, &mut output).await {
+                Ok(()) => Ok(output),
+                Err(error) => {
+                    let error = with_effects(error, output);
+                    self.on_error(&error).await;
+                    Err(error)
+                }
             }
-            outcome
         })
         .await
     }
 
-    async fn drive(self: Arc<Self>, prompt: String, events: Emitter) -> Result<RunOutput> {
-        let mut output = RunOutput::default();
-        let Some(prompt) = self.before_run(prompt, &mut output).await? else {
+    async fn drive(
+        self: Arc<Self>,
+        prompt: String,
+        events: Emitter,
+        output: &mut RunOutput,
+    ) -> Result<()> {
+        let Some(prompt) = self.before_run(prompt, output).await? else {
             emit_text(&events, &output.content).await;
-            return Ok(output);
+            return Ok(());
         };
 
         // Everything that is sent. The part from `turn` on is stored at the end,
@@ -256,9 +281,7 @@ impl Engine {
             self.after_model(&mut reply).await?;
 
             if reply.tool_calls.is_empty() {
-                let answer = self
-                    .before_answer(&reply.content, retries, &mut output)
-                    .await?;
+                let answer = self.before_answer(&reply.content, retries, output).await?;
                 match answer {
                     Answer::Use(content) => {
                         if held {
@@ -268,14 +291,19 @@ impl Engine {
                         // Providers reject an empty message, and once stored it
                         // would be part of every later request.
                         if !content.trim().is_empty() {
-                            messages.push(Message::assistant(content));
+                            // Reasoning may repeat what a check took out.
+                            let unchanged = content == reply.content;
+                            let mut answer = Message::assistant(content);
+                            answer.reasoning_content =
+                                reply.reasoning_content.filter(|_| unchanged);
+                            messages.push(answer);
                         }
                         let stored = (messages.into_iter().enumerate().skip(turn))
                             .filter(|(index, _)| !drafts.contains(index))
                             .map(|(_, message)| message)
                             .collect();
                         self.commit(stored).await?;
-                        return Ok(output);
+                        return Ok(());
                     }
                     Answer::Retry(error) => {
                         retries += 1;
@@ -322,6 +350,7 @@ impl Engine {
             }
             let mut answer = Message::assistant(reply.content);
             answer.tool_calls = Some(asked);
+            answer.reasoning_content = reply.reasoning_content;
             messages.push(answer);
             for (record, message) in settled {
                 output.tool_calls.push(record);
@@ -329,7 +358,7 @@ impl Engine {
             }
         }
 
-        Err(Error::MaxIterations(Box::new(output)))
+        Err(Error::MaxIterations(Box::new(std::mem::take(output))))
     }
 
     /// Get one model reply, passing its text on as it arrives if someone watches.
@@ -377,7 +406,9 @@ impl Engine {
         let mut arguments = parse_arguments(call.arguments())
             .unwrap_or_else(|_| Value::String(call.arguments().to_string()));
         let prepared = self.prepare_tool(&call, was_cut, &mut arguments, &mut notes);
-        let result = match prepared.await {
+        let prepared = prepared.await;
+        let started = prepared.is_ok();
+        let result = match prepared {
             Ok(tool) => {
                 events
                     .emit(|| AgentEvent::ToolStarted {
@@ -405,6 +436,7 @@ impl Engine {
         let record = ToolCallRecord {
             id: call.id,
             arguments,
+            started,
             result,
         };
         events
