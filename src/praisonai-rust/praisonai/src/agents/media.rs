@@ -412,7 +412,7 @@ mod tests {
         });
 
         let dir = temp_dir();
-        let file = dir.join("my \"private\" call.wav");
+        let file = dir.join("my private call.wav");
         std::fs::write(&file, "RIFFdata").unwrap();
         let mut agent = audio(&base_url);
         agent.model = "whisper-1".into();

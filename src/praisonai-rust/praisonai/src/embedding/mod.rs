@@ -947,6 +947,7 @@ mod tests {
         assert_eq!(error.llm_failure().unwrap().kind, LlmErrorKind::Timeout);
 
         drop(listener);
+        agent.config.timeout = 30; // Windows takes about 2 s to refuse a connection
         let error = agent.embed("a").await.unwrap_err();
         assert_eq!(error.llm_failure().unwrap().kind, LlmErrorKind::Connection);
 
