@@ -16,14 +16,23 @@
 //! ```
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::cmp::Ordering;
+use std::time::Duration;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
+
+/// Turns text into vectors. Implemented by [`EmbeddingAgent`]; implement it to
+/// plug a local model or another service into `knowledge`.
+#[async_trait]
+pub trait EmbeddingProvider: Send + Sync {
+    /// Embed every text. Returns exactly one vector per text, in input order.
+    async fn embed_texts(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
+}
 
 /// Configuration for embedding generation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct EmbeddingConfig {
     /// Number of dimensions for the embedding (model-dependent)
     pub dimensions: Option<usize>,
@@ -49,7 +58,38 @@ impl Default for EmbeddingConfig {
     }
 }
 
+/// Leaves out the API key and credentials in the URL, so that logging a config
+/// or an agent is safe.
+impl std::fmt::Debug for EmbeddingConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddingConfig")
+            .field("dimensions", &self.dimensions)
+            .field("encoding_format", &self.encoding_format)
+            .field("timeout", &self.timeout)
+            .field("api_base", &self.api_base.as_deref().map(without_credentials))
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
+}
+
 impl EmbeddingConfig {
+    /// Reject values that no request can succeed with.
+    fn validate(&self) -> Result<()> {
+        if !matches!(self.encoding_format.as_str(), "float" | "base64") {
+            return Err(Error::config(format!(
+                "encoding_format must be \"float\" or \"base64\", not {:?}",
+                self.encoding_format
+            )));
+        }
+        if self.dimensions == Some(0) {
+            return Err(Error::config("embedding dimensions must be at least 1"));
+        }
+        if self.timeout == 0 {
+            return Err(Error::config("embedding timeout must be at least 1 second"));
+        }
+        Ok(())
+    }
+
     /// Create a new EmbeddingConfig with defaults
     pub fn new() -> Self {
         Self::default()
@@ -133,7 +173,7 @@ pub struct EmbeddingUsage {
 pub struct SimilarityResult {
     /// The text that was compared
     pub text: String,
-    /// Similarity score (0.0 to 1.0)
+    /// Cosine similarity (-1.0 to 1.0)
     pub score: f32,
     /// Index in the original list
     pub index: usize,
@@ -159,8 +199,8 @@ impl EmbeddingAgentBuilder {
     pub fn new() -> Self {
         Self {
             name: "EmbeddingAgent".to_string(),
-            model: std::env::var("PRAISONAI_EMBEDDING_MODEL")
-                .unwrap_or_else(|_| "text-embedding-3-small".to_string()),
+            model: non_blank(std::env::var("PRAISONAI_EMBEDDING_MODEL").ok())
+                .unwrap_or_else(|| "text-embedding-3-small".to_string()),
             config: EmbeddingConfig::default(),
             verbose: true,
         }
@@ -202,14 +242,22 @@ impl EmbeddingAgentBuilder {
         self
     }
 
-    /// Build the EmbeddingAgent
+    /// Build the EmbeddingAgent. Fails on a configuration that cannot work.
     pub fn build(self) -> Result<EmbeddingAgent> {
-        Ok(EmbeddingAgent {
+        if self.model.trim().is_empty() {
+            return Err(Error::config("embedding model name is empty"));
+        }
+        self.config.validate()?;
+        Ok(self.into_agent())
+    }
+
+    fn into_agent(self) -> EmbeddingAgent {
+        EmbeddingAgent {
             name: self.name,
             model: self.model,
             config: self.config,
             verbose: self.verbose,
-        })
+        }
     }
 }
 
@@ -220,11 +268,10 @@ impl EmbeddingAgentBuilder {
 ///
 /// # Supported Providers
 ///
-/// - OpenAI: `text-embedding-3-small`, `text-embedding-3-large`, `text-embedding-ada-002`
-/// - Azure: `azure/text-embedding-3-small`
-/// - Cohere: `cohere/embed-english-v3.0`
-/// - Voyage: `voyage/voyage-3`
-/// - Mistral: `mistral/mistral-embed`
+/// Any endpoint that speaks the OpenAI embeddings API: OpenAI itself by
+/// default, or the one at `api_base` (or `OPENAI_BASE_URL`). The model name is
+/// sent as given, so names such as `cohere/embed-english-v3.0` need an
+/// `api_base` that points at a gateway which understands them.
 #[derive(Debug, Clone)]
 pub struct EmbeddingAgent {
     /// Agent name
@@ -268,110 +315,105 @@ impl EmbeddingAgent {
 
     /// Generate embeddings for multiple texts.
     ///
+    /// Long lists are sent as several requests, one after another.
+    ///
     /// # Arguments
     ///
     /// * `texts` - Slice of texts to embed
     ///
     /// # Returns
     ///
-    /// EmbeddingResult containing all embeddings
+    /// EmbeddingResult with exactly one vector per text, in input order.
+    ///
+    /// # Errors
+    ///
+    /// A failed request is reported as [`Error::LlmFailure`], so callers can
+    /// use [`Error::is_retryable`]. Nothing is retried here.
     pub async fn embed_batch(&self, texts: &[&str]) -> Result<EmbeddingResult> {
-        if texts.is_empty() {
-            return Ok(EmbeddingResult {
-                embeddings: vec![],
-                model: self.model.clone(),
-                usage: EmbeddingUsage::default(),
-            });
+        let mut embeddings = Vec::with_capacity(texts.len());
+        let mut usage = EmbeddingUsage::default();
+
+        if !texts.is_empty() {
+            // The fields are public, so `build` is not the only way in.
+            self.config.validate()?;
+            let api_key = non_blank(self.config.api_key.clone())
+                .or_else(|| non_blank(std::env::var("OPENAI_API_KEY").ok()))
+                .ok_or_else(|| Error::config("No API key provided for embeddings"))?;
+
+            for batch in split_batches(texts, MAX_BATCH_INPUTS, MAX_BATCH_BYTES) {
+                let (vectors, batch_usage) = self.request(batch, &api_key).await?;
+                embeddings.extend(vectors);
+                usage.prompt_tokens = usage.prompt_tokens.saturating_add(batch_usage.prompt_tokens);
+                usage.total_tokens = usage.total_tokens.saturating_add(batch_usage.total_tokens);
+            }
+            self.check_dimensions(&embeddings)?;
         }
-
-        // Get API key from config or environment
-        let api_key = self
-            .config
-            .api_key
-            .clone()
-            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-            .ok_or_else(|| Error::Config("No API key provided for embeddings".to_string()))?;
-
-        // Build API URL
-        let api_base = crate::llm::resolve_base_url(self.config.api_base.as_deref());
-        let url = format!("{}/embeddings", api_base);
-
-        // Build request body
-        let mut body = serde_json::json!({
-            "model": self.model,
-            "input": texts,
-        });
-
-        if let Some(dims) = self.config.dimensions {
-            body["dimensions"] = serde_json::json!(dims);
-        }
-
-        if self.config.encoding_format != "float" {
-            body["encoding_format"] = serde_json::json!(self.config.encoding_format);
-        }
-
-        // Make HTTP request
-        let response = crate::llm::shared_http_client()
-            .map_err(|e| Error::Embedding(format!("HTTP client setup failed: {}", e)))?
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", api_key))
-            .header("Content-Type", "application/json")
-            .timeout(std::time::Duration::from_secs(self.config.timeout))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| Error::Embedding(format!("HTTP request failed: {}", e)))?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(Error::Embedding(format!(
-                "API request failed ({}): {}",
-                status, text
-            )));
-        }
-
-        // Parse response
-        let response_json: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| Error::Embedding(format!("Failed to parse response: {}", e)))?;
-
-        // Extract embeddings
-        let data = response_json["data"]
-            .as_array()
-            .ok_or_else(|| Error::Embedding("Invalid response format".to_string()))?;
-
-        let embeddings: Vec<Vec<f32>> = data
-            .iter()
-            .map(|item| {
-                item["embedding"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_f64().map(|f| f as f32))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            })
-            .collect();
-
-        // Extract usage
-        let usage = EmbeddingUsage {
-            prompt_tokens: response_json["usage"]["prompt_tokens"]
-                .as_u64()
-                .unwrap_or(0) as u32,
-            total_tokens: response_json["usage"]["total_tokens"].as_u64().unwrap_or(0) as u32,
-        };
 
         Ok(EmbeddingResult {
             embeddings,
             model: self.model.clone(),
             usage,
         })
+    }
+
+    /// Send one request and return its vectors in input order.
+    async fn request(
+        &self,
+        texts: &[&str],
+        api_key: &str,
+    ) -> Result<(Vec<Vec<f32>>, EmbeddingUsage)> {
+        let api_base = crate::llm::resolve_base_url(self.config.api_base.as_deref());
+        let mut body = serde_json::json!({
+            "model": self.model,
+            "input": texts,
+        });
+        if let Some(dims) = self.config.dimensions {
+            body["dimensions"] = serde_json::json!(dims);
+        }
+        if self.config.encoding_format != "float" {
+            body["encoding_format"] = serde_json::json!(self.config.encoding_format);
+        }
+
+        let response = crate::llm::shared_http_client()?
+            .post(format!("{api_base}/embeddings"))
+            .bearer_auth(api_key)
+            .timeout(Duration::from_secs(self.config.timeout))
+            .json(&body)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        if !response.status().is_success() {
+            return Err(api_error(response, api_key).await);
+        }
+
+        let bytes = response.bytes().await.map_err(transport_error)?;
+        let reply: ApiReply = serde_json::from_slice(&bytes)
+            .map_err(|e| invalid_response(format!("unexpected reply: {e}")))?;
+        let tokens = |name: &str| {
+            let count = reply.usage[name].as_u64().unwrap_or(0);
+            u32::try_from(count).unwrap_or(u32::MAX)
+        };
+        let usage = EmbeddingUsage {
+            prompt_tokens: tokens("prompt_tokens"),
+            total_tokens: tokens("total_tokens"),
+        };
+        Ok((in_input_order(reply.data, texts.len())?, usage))
+    }
+
+    /// Vectors of different lengths cannot be compared with each other.
+    fn check_dimensions(&self, embeddings: &[Vec<f32>]) -> Result<()> {
+        let expected = self
+            .config
+            .dimensions
+            .or_else(|| embeddings.first().map(Vec::len))
+            .unwrap_or(0);
+        match embeddings.iter().find(|v| v.len() != expected) {
+            Some(vector) => Err(invalid_response(format!(
+                "expected {expected} dimensions, got {}",
+                vector.len()
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Calculate cosine similarity between two texts.
@@ -383,18 +425,15 @@ impl EmbeddingAgent {
     ///
     /// # Returns
     ///
-    /// Cosine similarity score (0.0 to 1.0)
+    /// Cosine similarity score (-1.0 to 1.0)
     pub async fn similarity(&self, text1: &str, text2: &str) -> Result<f32> {
         let result = self.embed_batch(&[text1, text2]).await?;
-        if result.embeddings.len() < 2 {
-            return Err(Error::Embedding(
+        match result.embeddings.as_slice() {
+            [a, b] => Ok(cosine_similarity(a, b)),
+            _ => Err(Error::Embedding(
                 "Not enough embeddings returned".to_string(),
-            ));
+            )),
         }
-        Ok(cosine_similarity(
-            &result.embeddings[0],
-            &result.embeddings[1],
-        ))
     }
 
     /// Find the most similar texts to a query.
@@ -414,7 +453,7 @@ impl EmbeddingAgent {
         candidates: &[&str],
         top_k: usize,
     ) -> Result<Vec<SimilarityResult>> {
-        if candidates.is_empty() {
+        if candidates.is_empty() || top_k == 0 {
             return Ok(vec![]);
         }
 
@@ -423,30 +462,21 @@ impl EmbeddingAgent {
         all_texts.extend(candidates);
 
         let result = self.embed_batch(&all_texts).await?;
-        if result.embeddings.is_empty() {
+        let Some((query_embedding, candidate_embeddings)) = result.embeddings.split_first() else {
             return Ok(vec![]);
-        }
+        };
 
-        let query_embedding = &result.embeddings[0];
-        let candidate_embeddings = &result.embeddings[1..];
-
-        // Calculate similarities
-        let mut scores: Vec<SimilarityResult> = candidate_embeddings
+        let mut scores: Vec<SimilarityResult> = candidates
             .iter()
+            .zip(candidate_embeddings)
             .enumerate()
-            .map(|(i, emb)| SimilarityResult {
-                text: candidates[i].to_string(),
-                score: cosine_similarity(query_embedding, emb),
-                index: i,
+            .map(|(index, (text, embedding))| SimilarityResult {
+                text: text.to_string(),
+                score: cosine_similarity(query_embedding, embedding),
+                index,
             })
             .collect();
-
-        // Sort by score descending
-        scores.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        scores.sort_by(|a, b| best_first(a.score, b.score));
 
         // Return top_k
         scores.truncate(top_k);
@@ -456,31 +486,241 @@ impl EmbeddingAgent {
 
 impl Default for EmbeddingAgent {
     fn default() -> Self {
-        Self::new()
-            .build()
-            .expect("Failed to build default EmbeddingAgent")
+        Self::new().into_agent()
     }
 }
 
-/// Calculate cosine similarity between two vectors.
+#[async_trait]
+impl EmbeddingProvider for EmbeddingAgent {
+    async fn embed_texts(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        Ok(self.embed_batch(texts).await?.embeddings)
+    }
+}
+
+/// Most inputs the API accepts in one request.
+const MAX_BATCH_INPUTS: usize = 2048;
+
+/// Most text to put in one request. The API limit is 300,000 tokens in all; at
+/// 2 bytes per token this keeps English, code and most other scripts below it.
+const MAX_BATCH_BYTES: usize = 600_000;
+
+/// Split `texts` into consecutive batches within both limits. A single text
+/// over `max_bytes` gets its own batch, for the API to judge.
+fn split_batches<'a, 'b>(
+    texts: &'a [&'b str],
+    max_inputs: usize,
+    max_bytes: usize,
+) -> Vec<&'a [&'b str]> {
+    let mut batches = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (i, text) in texts.iter().enumerate() {
+        if i > start && (i - start >= max_inputs || bytes + text.len() > max_bytes) {
+            batches.push(&texts[start..i]);
+            (start, bytes) = (i, 0);
+        }
+        bytes += text.len();
+    }
+    if start < texts.len() {
+        batches.push(&texts[start..]);
+    }
+    batches
+}
+
+#[derive(Deserialize)]
+struct ApiReply {
+    data: Vec<ApiEmbedding>,
+    #[serde(default)]
+    usage: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct ApiEmbedding {
+    index: Option<usize>,
+    #[serde(deserialize_with = "floats_or_base64")]
+    embedding: Vec<f32>,
+}
+
+/// Read a vector sent as a JSON array or, with `encoding_format: "base64"`, as
+/// base64 of little-endian `f32`s. A visitor rather than an untagged enum,
+/// which would first buffer every number of a large reply.
+fn floats_or_base64<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<f32>, D::Error> {
+    struct Floats;
+    impl<'de> serde::de::Visitor<'de> for Floats {
+        type Value = Vec<f32>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array of numbers or a base64 string")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut values = Vec::new();
+            while let Some(value) = seq.next_element()? {
+                values.push(value);
+            }
+            Ok(values)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, text: &str) -> std::result::Result<Self::Value, E> {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(E::custom)?;
+            let words = bytes.chunks_exact(4);
+            if !words.remainder().is_empty() {
+                return Err(E::custom("base64 vector is not a whole number of floats"));
+            }
+            Ok(words
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect())
+        }
+    }
+    deserializer.deserialize_any(Floats)
+}
+
+/// Put the vectors in the order of the inputs. The API numbers them, and the
+/// order of the list itself is not promised.
+fn in_input_order(data: Vec<ApiEmbedding>, expected: usize) -> Result<Vec<Vec<f32>>> {
+    if data.len() != expected {
+        return Err(invalid_response(format!(
+            "sent {expected} texts, got {} vectors",
+            data.len()
+        )));
+    }
+    let mut slots: Vec<Option<Vec<f32>>> = vec![None; expected];
+    for (position, item) in data.into_iter().enumerate() {
+        // Some compatible servers leave the number out.
+        let index = item.index.unwrap_or(position);
+        if item.embedding.is_empty() || item.embedding.iter().any(|v| !v.is_finite()) {
+            return Err(invalid_response(format!("vector {index} is empty or not finite")));
+        }
+        match slots.get_mut(index) {
+            Some(slot @ None) => *slot = Some(item.embedding),
+            _ => {
+                return Err(invalid_response(format!(
+                    "vector index {index} is repeated or out of range"
+                )))
+            }
+        }
+    }
+    // As many distinct slots were filled as there are slots.
+    Ok(slots.into_iter().flatten().collect())
+}
+
+fn non_blank(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.trim().is_empty())
+}
+
+/// A URL without its user name, password and query.
+fn without_credentials(url: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(url) else {
+        return "[invalid URL]".to_string();
+    };
+    // These fail only for URLs that cannot have a user name.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.to_string()
+}
+
+fn invalid_response(message: String) -> Error {
+    LlmFailure::new(LlmErrorKind::InvalidResponse, format!("embeddings: {message}")).into()
+}
+
+fn transport_error(error: reqwest::Error) -> Error {
+    // The URL can hold credentials.
+    let error = error.without_url();
+    let kind = if error.is_builder() {
+        // For example a base URL that is not a URL. Sending it again won't help.
+        return Error::config(format!("cannot build the embeddings request: {error}"));
+    } else if error.is_timeout() {
+        LlmErrorKind::Timeout
+    } else {
+        LlmErrorKind::Connection
+    };
+    LlmFailure::new(kind, format!("embeddings: {error}")).into()
+}
+
+/// Describe a non-2xx answer. The key is removed from the text, because some
+/// servers repeat it when they reject it.
+async fn api_error(response: reqwest::Response, api_key: &str) -> Error {
+    const MAX_DETAIL_CHARS: usize = 500;
+
+    let status = response.status().as_u16();
+    let header = |name: &str| {
+        let value = response.headers().get(name)?.to_str().ok()?;
+        Some(value.trim().to_string())
+    };
+    let retry_after = header("retry-after")
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_secs);
+    let request_id = header("x-request-id");
+
+    let text = response.text().await.unwrap_or_default();
+    let body: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let detail = body["error"]["message"].as_str().unwrap_or(&text);
+    let code = body["error"]["code"].as_str().map(str::to_string);
+
+    let kind = match (status, code.as_deref()) {
+        (_, Some("insufficient_quota")) => LlmErrorKind::QuotaExceeded,
+        (_, Some("context_length_exceeded")) => LlmErrorKind::ContextLength,
+        (401, _) => LlmErrorKind::Authentication,
+        (403, _) => LlmErrorKind::PermissionDenied,
+        (404, _) => LlmErrorKind::NotFound,
+        (429, _) => LlmErrorKind::RateLimited,
+        (408 | 409 | 500.., _) => LlmErrorKind::Server,
+        (400.., _) => LlmErrorKind::InvalidRequest,
+        _ => LlmErrorKind::InvalidResponse,
+    };
+    let detail: String = detail
+        .replace(api_key, "[redacted]")
+        .chars()
+        .take(MAX_DETAIL_CHARS)
+        .collect();
+    let mut failure = LlmFailure::new(kind, format!("embeddings: {detail}"));
+    failure.status = Some(status);
+    failure.code = code;
+    failure.retry_after = retry_after;
+    failure.request_id = request_id;
+    failure.into()
+}
+
+/// Calculate cosine similarity between two vectors (-1.0 to 1.0).
+///
+/// Returns 0.0 when there is no meaningful answer: different lengths, empty or
+/// all-zero vectors, or values that are not finite. The result is never NaN.
 pub fn cosine_similarity(vec1: &[f32], vec2: &[f32]) -> f32 {
-    if vec1.len() != vec2.len() || vec1.is_empty() {
+    if vec1.len() != vec2.len() {
         return 0.0;
     }
-
-    let dot_product: f32 = vec1.iter().zip(vec2.iter()).map(|(a, b)| a * b).sum();
-    let norm1: f32 = vec1.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let norm2: f32 = vec2.iter().map(|x| x * x).sum::<f32>().sqrt();
-
-    if norm1 == 0.0 || norm2 == 0.0 {
-        return 0.0;
+    // f64, because the square of a large f32 overflows f32.
+    let dot = |a: &[f32], b: &[f32]| -> f64 {
+        a.iter().zip(b).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum()
+    };
+    let similarity = dot(vec1, vec2) / (dot(vec1, vec1).sqrt() * dot(vec2, vec2).sqrt());
+    if similarity.is_finite() {
+        similarity.clamp(-1.0, 1.0) as f32
+    } else {
+        0.0
     }
+}
 
-    dot_product / (norm1 * norm2)
+/// Sort order for scores: highest first, NaN last. A total order, which
+/// `sort_by` needs: it may panic on `partial_cmp(..).unwrap_or(Equal)`.
+pub(crate) fn best_first(a: f32, b: f32) -> Ordering {
+    let key = |score: f32| if score.is_nan() { f32::NEG_INFINITY } else { score };
+    key(b).total_cmp(&key(a))
 }
 
 /// Get embedding dimensions for a model.
 pub fn get_dimensions(model: &str) -> Option<usize> {
+    let model = ["openai/", "azure/"]
+        .iter()
+        .find_map(|prefix| model.strip_prefix(prefix))
+        .unwrap_or(model);
     match model {
         "text-embedding-3-small" => Some(1536),
         "text-embedding-3-large" => Some(3072),
@@ -591,5 +831,225 @@ mod tests {
         assert_eq!(result.text, "test");
         assert_eq!(result.score, 0.95);
         assert_eq!(result.index, 0);
+    }
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answers each connection with the next reply and returns the request
+    /// bodies it received.
+    async fn mock_server(
+        replies: Vec<(&'static str, String)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for (head, body) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let received = loop {
+                    socket.read_buf(&mut request).await.unwrap();
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some((_, body)) = text.split_once("\r\n\r\n") {
+                        if let Ok(json) = serde_json::from_str(body) {
+                            break json;
+                        }
+                    }
+                };
+                bodies.push(received);
+                let reply = format!(
+                    "HTTP/1.1 {head}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+        (url, server)
+    }
+
+    fn agent(url: &str) -> EmbeddingAgent {
+        EmbeddingAgent::new()
+            .api_key("sk-secret")
+            .api_base(url)
+            .build()
+            .unwrap()
+    }
+
+    async fn embed_ab(agent: EmbeddingAgent, reply: &str) -> Result<EmbeddingResult> {
+        let (url, _server) = mock_server(vec![("200 OK", reply.to_string())]).await;
+        let agent = EmbeddingAgent {
+            config: agent.config.api_base(url),
+            ..agent
+        };
+        agent.embed_batch(&["a", "b"]).await
+    }
+
+    #[tokio::test]
+    async fn vectors_follow_the_index_not_the_list_order() {
+        let reply = r#"{"data":[{"index":1,"embedding":[2,2.5]},{"index":0,"embedding":[1,1]}],
+                        "usage":{"prompt_tokens":3,"total_tokens":4}}"#;
+        let result = embed_ab(agent(""), reply).await.unwrap();
+        assert_eq!(result.embeddings, [[1.0, 1.0], [2.0, 2.5]]);
+        assert_eq!((result.usage.prompt_tokens, result.usage.total_tokens), (3, 4));
+    }
+
+    #[tokio::test]
+    async fn base64_vectors_are_decoded() {
+        // 1.0 and -2.0, little-endian; the second item is plain numbers.
+        let reply = r#"{"data":[{"embedding":"AACAPwAAAMA="},{"embedding":[3,4]}]}"#;
+        let mut agent = agent("");
+        agent.config.encoding_format = "base64".into();
+        let result = embed_ab(agent, reply).await.unwrap();
+        assert_eq!(result.embeddings, [[1.0, -2.0], [3.0, 4.0]]);
+    }
+
+    #[tokio::test]
+    async fn unusable_replies_are_errors_not_short_or_empty_vectors() {
+        for reply in [
+            "not json",
+            r#"{"object":"list"}"#,
+            r#"{"data":[{"index":0,"embedding":[1]}]}"#,
+            r#"{"data":[{"index":0,"embedding":[1]},{"index":0,"embedding":[1]}]}"#,
+            r#"{"data":[{"index":0,"embedding":[1]},{"index":7,"embedding":[1]}]}"#,
+            r#"{"data":[{"index":0,"embedding":[1,2]},{"index":1,"embedding":[1,null]}]}"#,
+            r#"{"data":[{"index":0,"embedding":[1,2]},{"index":1,"embedding":[1]}]}"#,
+            r#"{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[1e300]}]}"#,
+            r#"{"data":[{"index":0,"embedding":[1]},{"index":1}]}"#,
+            r#"{"data":[{"index":0,"embedding":[]},{"index":1,"embedding":[]}]}"#,
+            r#"{"data":[{"index":0,"embedding":"AAA="},{"index":1,"embedding":[1]}]}"#,
+        ] {
+            let error = embed_ab(agent(""), reply).await.expect_err(reply);
+            let failure = error.llm_failure().expect(reply);
+            assert_eq!(failure.kind, LlmErrorKind::InvalidResponse, "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_must_have_the_requested_dimensions() {
+        let reply = r#"{"data":[{"embedding":[1,2]},{"embedding":[1,2]}]}"#;
+        let mut agent = agent("");
+        agent.config.dimensions = Some(3);
+        let error = embed_ab(agent, reply).await.unwrap_err();
+        assert!(error.to_string().contains("expected 3 dimensions, got 2"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn api_errors_are_typed_and_hide_the_key() {
+        let body = r#"{"error":{"message":"slow down, sk-secret","code":"rate_limit_exceeded"}}"#;
+        let head = "429 Too Many Requests\r\nretry-after: 7\r\nx-request-id: req_1";
+        let (url, _server) = mock_server(vec![(head, body.to_string())]).await;
+        let error = agent(&url).embed("a").await.unwrap_err();
+
+        assert!(error.is_retryable());
+        assert!(!error.to_string().contains("sk-secret"), "{error}");
+        let failure = error.llm_failure().unwrap();
+        assert_eq!(failure.kind, LlmErrorKind::RateLimited);
+        assert_eq!(failure.status, Some(429));
+        assert_eq!(failure.retry_after, Some(Duration::from_secs(7)));
+        assert_eq!(failure.request_id.as_deref(), Some("req_1"));
+
+        for (head, body, kind) in [
+            ("401 Unauthorized", "bad key", LlmErrorKind::Authentication),
+            ("400 Bad Request", "{}", LlmErrorKind::InvalidRequest),
+            ("503 Unavailable", "<html>", LlmErrorKind::Server),
+            (
+                "429 Too Many Requests",
+                r#"{"error":{"code":"insufficient_quota"}}"#,
+                LlmErrorKind::QuotaExceeded,
+            ),
+        ] {
+            let (url, _server) = mock_server(vec![(head, body.to_string())]).await;
+            let error = agent(&url).embed("a").await.unwrap_err();
+            assert_eq!(error.llm_failure().unwrap().kind, kind, "{head}");
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_and_closed_servers_are_retryable_failures() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut agent = agent(&url);
+        agent.config.timeout = 1;
+        let error = agent.embed("a").await.unwrap_err();
+        assert_eq!(error.llm_failure().unwrap().kind, LlmErrorKind::Timeout);
+
+        drop(listener);
+        let error = agent.embed("a").await.unwrap_err();
+        assert_eq!(error.llm_failure().unwrap().kind, LlmErrorKind::Connection);
+
+        agent.config.api_base = Some("not a url".into());
+        let error = agent.embed("a").await.unwrap_err();
+        assert!(matches!(error, Error::Config(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn long_lists_are_sent_in_batches_and_joined_in_order() {
+        let texts: Vec<String> = (0..MAX_BATCH_INPUTS + 1).map(|i| i.to_string()).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let reply = |range: std::ops::Range<usize>| {
+            let data: Vec<_> = range
+                .map(|i| serde_json::json!({ "embedding": [i as f32] }))
+                .collect();
+            let usage = serde_json::json!({ "prompt_tokens": 5, "total_tokens": 5 });
+            ("200 OK", serde_json::json!({ "data": data, "usage": usage }).to_string())
+        };
+        let last = MAX_BATCH_INPUTS;
+        let (url, server) = mock_server(vec![reply(0..last), reply(last..last + 1)]).await;
+        let result = agent(&url).embed_batch(&texts).await.unwrap();
+
+        assert_eq!(result.len(), texts.len());
+        assert_eq!(result.embeddings[last], [last as f32]);
+        assert_eq!(result.usage.total_tokens, 10);
+        let requests = server.await.unwrap();
+        assert_eq!(requests[0]["input"].as_array().unwrap().len(), MAX_BATCH_INPUTS);
+        assert_eq!(requests[1]["input"], serde_json::json!(["2048"]));
+    }
+
+    #[test]
+    fn batches_respect_the_byte_limit() {
+        let texts = ["aa", "bb", "cccccc", "d", ""];
+        let batches = split_batches(&texts, 10, 4);
+        let expected: [&[&str]; 3] = [&["aa", "bb"], &["cccccc"], &["d", ""]];
+        assert_eq!(batches, expected);
+        assert!(split_batches(&[], 10, 4).is_empty());
+    }
+
+    #[test]
+    fn debug_output_hides_the_key() {
+        let shown = format!(
+            "{:?} {:?}",
+            agent("http://me:sk-secret@host/v1?key=sk-secret"),
+            EmbeddingAgent::new().api_key("sk-secret")
+        );
+        assert!(!shown.contains("sk-secret"), "{shown}");
+        assert!(shown.contains("http://host/v1"), "{shown}");
+        assert!(shown.contains("[redacted]"));
+    }
+
+    #[test]
+    fn unusable_configuration_fails_at_build() {
+        let build = |config| EmbeddingAgent::new().config(config).build();
+        assert!(build(EmbeddingConfig::new().encoding_format("hex")).is_err());
+        assert!(build(EmbeddingConfig::new().dimensions(0)).is_err());
+        assert!(build(EmbeddingConfig::new().timeout(0)).is_err());
+        assert!(EmbeddingAgent::new().model(" ").build().is_err());
+    }
+
+    #[test]
+    fn cosine_similarity_is_always_finite() {
+        assert_eq!(cosine_similarity(&[1e30, 1e30], &[1e30, 1e30]), 1.0);
+        assert_eq!(cosine_similarity(&[1.0], &[-1.0]), -1.0);
+        assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 1.0]), 0.0);
+        assert_eq!(cosine_similarity(&[f32::NAN, 1.0], &[1.0, 1.0]), 0.0);
+        assert_eq!(cosine_similarity(&[f32::INFINITY, 1.0], &[1.0, 1.0]), 0.0);
+    }
+
+    #[test]
+    fn nan_scores_sort_last() {
+        let mut scores = [0.1, f32::NAN, 0.9, -1.0];
+        scores.sort_by(|a, b| best_first(*a, *b));
+        assert_eq!(scores[..3], [0.9, 0.1, -1.0]);
+        assert!(scores[3].is_nan());
     }
 }

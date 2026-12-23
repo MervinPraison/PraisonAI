@@ -27,6 +27,9 @@ anyhow = { workspace = true }
 # HTTP client
 reqwest = { workspace = true }
 
+# Embedding vectors sent as base64 (already in the tree through reqwest)
+base64 = "0.22"
+
 # Logging
 tracing = { workspace = true }
 
