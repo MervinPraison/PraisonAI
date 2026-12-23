@@ -19,6 +19,7 @@ import inspect
 import contextvars
 import concurrent.futures
 import threading
+import weakref
 import random
 from uuid import uuid4
 from typing import List, Optional, Any, Dict, Union, TYPE_CHECKING
@@ -137,6 +138,50 @@ _TOOL_POOL_MAX_WORKERS = 5
 # cannot be reclaimed, so without this cap leaked threads would grow with
 # concurrency instead of staying bounded (#5356).
 _MAX_SPILL_TOOL_THREADS = 8
+
+# Threads one event loop may use for sync tools called from async agents. Tools
+# mostly wait on I/O, so this is well above asyncio's default executor
+# (cpu + 4, at most 32); threads start on demand and are reused.
+_LOOP_TOOL_POOL_MAX_WORKERS = 64
+
+_loop_tool_pools: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_loop_tool_pools_lock = threading.Lock()
+
+
+def _loop_tool_pool():
+    """Return the running loop's thread pool for sync tools, creating it once.
+
+    Shared by all agents on the loop, so threads stay bounded however many
+    agents there are, and separate from the loop's default executor, so slow
+    tools cannot block the ``asyncio.to_thread`` calls other agents depend on.
+
+    One pool per loop, like asyncio's own default executor: a sync tool may run
+    a sub-agent on a new loop and wait for it, which would deadlock if both had
+    to share one full pool. A pool goes away with its loop.
+    """
+    loop = asyncio.get_running_loop()
+    with _loop_tool_pools_lock:
+        pool = _loop_tool_pools.get(loop)
+        if pool is None:
+            # A closed loop may linger until garbage collection; free its idle
+            # threads now so repeated asyncio.run() calls do not pile them up.
+            for old in [known for known in _loop_tool_pools if known.is_closed()]:
+                _loop_tool_pools.pop(old).shutdown(wait=False)
+            pool = _loop_tool_pools[loop] = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_LOOP_TOOL_POOL_MAX_WORKERS, thread_name_prefix="praisonai-tool",
+            )
+        return pool
+
+
+def _reset_loop_tool_pools_after_fork() -> None:
+    """A forked child has none of the parent's threads; start with no pools."""
+    global _loop_tool_pools, _loop_tool_pools_lock
+    _loop_tool_pools = weakref.WeakKeyDictionary()
+    _loop_tool_pools_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_loop_tool_pools_after_fork)
 
 # Sentinel returned as the "arguments" value when a tool call's argument string
 # cannot be parsed (e.g. truncated by max_tokens or a dropped connection).

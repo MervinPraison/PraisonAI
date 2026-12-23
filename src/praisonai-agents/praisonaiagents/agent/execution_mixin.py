@@ -2495,8 +2495,11 @@ Write the complete compiled report:"""
                     # pool (sync-path parity) instead of the shared default
                     # executor, so hung tools cannot starve asyncio.to_thread
                     # callers elsewhere in the process.
+                    # Without a timeout nothing is ever abandoned, so the call goes
+                    # to the loop's shared tool pool, which queues when full.
                     if not (tool_timeout and tool_timeout > 0) or not hasattr(self, "_submit_to_tool_pool"):
-                        return await asyncio.get_running_loop().run_in_executor(None, fn)
+                        from .tool_execution import _loop_tool_pool
+                        return await asyncio.get_running_loop().run_in_executor(_loop_tool_pool(), fn)
                     # spill=True: when every worker is busy the call runs at once
                     # on a counted overflow thread (executor is None) instead of
                     # queueing into its timeout; refused once that cap is hit.
