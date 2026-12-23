@@ -456,8 +456,10 @@ class ContextCompactor:
         """
         # Summarizing strategies tag their injected message with ``_compacted``.
         for msg in reversed(compacted):
-            if msg.get("_compacted") and isinstance(msg.get("content"), str):
-                return msg["content"]
+            if msg.get("_compacted"):
+                text = self._message_text(msg)
+                if text:
+                    return text
         # Naive ``_summarize`` injects an untagged system summary line.
         for msg in reversed(compacted):
             content = msg.get("content")
@@ -515,7 +517,7 @@ class ContextCompactor:
     def _older_segment(
         self, messages: List[Dict[str, Any]]
     ) -> Tuple[List[int], List[Dict[str, Any]], int]:
-        indices = [index for index, message in enumerate(messages) if message.get("role") != "system"]
+        indices = [index for index, message in enumerate(messages) if not self._is_internal(message)]
         other = [messages[index] for index in indices]
         cut = self._snap_to_pair_boundary(other, max(0, len(other) - self.preserve_recent))
         return indices, other, cut
@@ -714,8 +716,8 @@ class ContextCompactor:
         stay together, then trims oversized tool results to head + tail.
         Returns a new list; the input is not mutated.
         """
-        system = [m for m in messages if m.get("role") == "system"]
-        rest = [m for m in messages if m.get("role") != "system"]
+        system = [m for m in messages if self._is_internal(m)]
+        rest = [m for m in messages if not self._is_internal(m)]
         anchor = max(len(rest) - 1, 0)
         # Tool loops add their own user messages (media follow-ups, steering,
         # repair prompts) after tool results or other user messages. The turn
@@ -776,7 +778,7 @@ class ContextCompactor:
         other_messages = [
             message
             for message in messages
-            if not (self.preserve_system and message.get("role") == "system")
+            if not (self.preserve_system and self._is_internal(message))
         ]
         count_cut = max(0, len(other_messages) - self.preserve_recent)
 
@@ -806,7 +808,7 @@ class ContextCompactor:
         # older messages that budget-constrained truncation would drop.
         system_tokens = (
             self.count_total_tokens(
-                [m for m in messages if m.get("role") == "system"]
+                [m for m in messages if self._is_internal(m)]
             )
             if self.preserve_system
             else 0
@@ -829,91 +831,199 @@ class ContextCompactor:
         )
         return list(other_messages[:cut])
 
+    #: Roles that carry internal instructions rather than conversation.
+    #: ``developer`` is the provider-level twin of ``system`` (the LLM
+    #: clients fold both into the system prompt), so it gets the same
+    #: preservation and disclosure treatment everywhere.
+    _INTERNAL_ROLES = ("system", "developer")
+
+    #: Header lines this compactor (and the agent summarizer) put on
+    #: generated summaries. Recognition is by prefix because some
+    #: variants append detail inside the brackets (focus topic, counts).
+    _SUMMARY_HEADERS = (
+        "[Previous conversation summary",
+        "[Iterative conversation summary",
+        "[Compacted conversation history",
+    )
+
+    @classmethod
+    def _is_internal(cls, message: Dict[str, Any]) -> bool:
+        return message.get("role") in cls._INTERNAL_ROLES
+
+    @classmethod
+    def _message_text(cls, message: Dict[str, Any]) -> str:
+        """Plain text of a message, whatever shape its content has.
+
+        Multipart content contributes its text parts (captions, multipart
+        requests); non-text parts become placeholders so image/audio/file
+        payloads are never copied into a summary or a summarizer prompt.
+        """
+        return cls._part_text(message.get("content", ""))
+
+    @classmethod
+    def _part_text(cls, part: Any) -> str:
+        if isinstance(part, str):
+            return part
+        if part is None:
+            return ""
+        if isinstance(part, list):
+            return "\n".join(
+                text for text in (cls._part_text(p) for p in part) if text)
+        if isinstance(part, dict):
+            text = part.get("text") or part.get("refusal") \
+                or part.get("content")
+            if isinstance(text, (list, dict)):
+                return cls._part_text(text)
+            if text is not None and str(text):
+                return str(text)
+            if part.get("type") in ("image_url", "image"):
+                return "[inline image]"
+            if part.get("type"):
+                return f"[{part['type']}]"
+            return ""
+        return str(part)
+
     def _split_preserved_system(
         self, messages: List[Dict[str, Any]]
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """Split into (preserved system messages, remaining messages).
+        """Split into (preserved internal messages, remaining messages).
 
-        When ``preserve_system`` is False, system messages are ordinary
+        When ``preserve_system`` is False, internal messages are ordinary
         messages: they compete for the recent/budget window like any other
         turn instead of being always kept verbatim or always dropped,
         matching ``_truncate`` and ``preview_older_slice``.
         """
         if not self.preserve_system:
             return [], list(messages)
-        system = [m for m in messages if m.get("role") == "system"]
-        other = [m for m in messages if m.get("role") != "system"]
+        system = [m for m in messages if self._is_internal(m)]
+        other = [m for m in messages if not self._is_internal(m)]
         return system, other
 
-    @staticmethod
-    def _is_generated_summary(message: Dict[str, Any]) -> bool:
+    def _summary_body(self, text: str) -> Optional[str]:
+        """Summary text with framing stripped, or ``None`` if not a summary.
+
+        Synchronous summaries put the anti-injection ``compaction_prefix``
+        before the header, so recognition must strip the configured (or
+        default) prefix first — otherwise a summary restored from a store
+        that stripped the ``_compacted`` tag is mistaken for internal
+        system text and its facts are dropped on the next pass.
+        """
+        body = text
+        prefixes = {getattr(self.config, "compaction_prefix", None),
+                    COMPACTION_PREFIX}
+        for prefix in prefixes:
+            if prefix and body.startswith(prefix):
+                body = body[len(prefix):].lstrip("\n")
+                break
+        else:
+            # Framing from the same family under another configuration.
+            if body.startswith("[CONTEXT COMPACTION"):
+                _, sep, rest = body.partition("\n\n")
+                if sep:
+                    body = rest
+        for header in self._SUMMARY_HEADERS:
+            if body.startswith(header):
+                _, sep, rest = body.partition("]\n")
+                return rest if sep else ""
+        return None
+
+    def _is_generated_summary(self, message: Dict[str, Any]) -> bool:
         """True for a summary this compactor injected, not user system text.
 
         Generated summaries carry the system role, so role alone cannot
         tell conversation history apart from internal instructions. The
-        ``_compacted`` tag is authoritative; the content prefixes cover
+        ``_compacted`` tag is authoritative; the content headers cover
         history that round-tripped through a store that stripped the tag.
         """
         if message.get("_compacted"):
             return True
-        content = message.get("content")
-        if not isinstance(content, str):
+        return self._summary_body(self._message_text(message)) is not None
+
+    def _summary_matches_cache(self, message: Dict[str, Any]) -> bool:
+        """True if ``message`` is exactly the cached summary, framing aside.
+
+        Exactness matters: a substring test lets a short cached summary
+        (``"ok"``) match another conversation's summary, which then
+        drives the iterative slice against the wrong history and drops
+        that conversation's older facts.
+        """
+        if not self._previous_summary or not self._is_generated_summary(message):
             return False
-        return content.startswith((
-            "[Previous conversation summary]",
-            "[Iterative conversation summary]",
-            "[Compacted conversation history",
-            "[Iterative conversation summary -",
-        ))
+        text = self._message_text(message)
+        if text == self._previous_summary:
+            return True
+        body = self._summary_body(text)
+        if body is None:
+            return False
+        return body == self._previous_summary or \
+            body == self._summary_body(self._previous_summary)
 
     def _carried_summary_part(self, message: Dict[str, Any]) -> Optional[str]:
         """Full text to carry for a generated summary, else ``None``.
 
         Naive summary builders excerpt every message to ~150 chars; applied
         to a prior summary that silently amputates earlier facts. Carry it
-        whole instead, unless the iterative prepend already holds it.
+        whole instead.
         """
         if not self._is_generated_summary(message):
             return None
-        content = str(message.get("content", ""))
-        if (self._used_previous_summary and self._previous_summary
-                and self._previous_summary in content):
-            return ""
-        return content
+        return self._message_text(message)
 
     def _previous_summary_in(self, messages: List[Dict[str, Any]]) -> bool:
-        """True if a generated summary in ``messages`` holds the cached text.
+        """True if ``messages`` holds the cached summary itself.
 
-        Only generated summaries count: a short cached summary (``"ok"``)
-        appearing in ordinary conversation must not suppress carrying the
-        real summary forward, and a compactor reused on a different
-        conversation must not treat a coincidental substring as proof the
-        cached summary belongs to that history.
+        This binds the iterative cache to its own history: a compactor
+        reused on a different conversation must not prepend, re-emit, or
+        slice against the other conversation's summary.
         """
-        return bool(self._previous_summary) and any(
+        return any(self._summary_matches_cache(m) for m in messages)
+
+    def _cache_already_present(
+        self,
+        result: List[Dict[str, Any]],
+        recent: List[Dict[str, Any]],
+        carried_parts: List[str],
+    ) -> bool:
+        """True if prepending the cache would duplicate returned facts.
+
+        Substring is right here (unlike cache binding): a preserved
+        summary holding the cache plus extra facts, a copy in the recent
+        window, or a carried summary already holds the facts. An exact
+        copy in ``result`` does not count — the naive paths drop that
+        copy when they write the new summary, so the cache must be
+        prepended to survive.
+        """
+        if not self._previous_summary:
+            return False
+        if any(self._previous_summary in part for part in carried_parts):
+            return True
+        if any(self._is_generated_summary(m)
+               and self._previous_summary in self._message_text(m)
+               for m in recent):
+            return True
+        return any(
             self._is_generated_summary(m)
-            and self._previous_summary in str(m.get("content", ""))
-            for m in messages
+            and self._previous_summary in self._message_text(m)
+            and not self._summary_matches_cache(m)
+            for m in result
         )
 
     def _drop_superseded_summaries(
         self, result: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
-        """Remove preserved copies of the cached summary from ``result``.
+        """Remove preserved exact copies of the cached summary.
 
-        Called when a new summary that already carries the cached text is
-        written: keeping the old generated summary verbatim alongside it
+        Called when a new summary that already carries the cached text
+        is written: keeping the old copy verbatim alongside it
         duplicates (and, over repeated passes, nests) the same facts.
-        Only copies of the cached summary are dropped; other generated
-        summaries hold facts the new one may not carry.
+        Only exact copies go — a preserved summary holding the cache
+        plus extra facts must survive, because the new summary was
+        written from the cache alone (the prepend/hint is skipped when
+        such a copy is present).
         """
         if not self._previous_summary:
             return result
-        return [
-            m for m in result
-            if not (self._is_generated_summary(m)
-                    and self._previous_summary in str(m.get("content", "")))
-        ]
+        return [m for m in result if not self._summary_matches_cache(m)]
 
     def _naive_summary_parts(
         self,
@@ -925,11 +1035,11 @@ class ContextCompactor:
         """Split naive-summary input into (carried summaries, excerpts).
 
         Generated summaries are carried whole and kept separate so the
-        caller's excerpt cap can never slice them out. Non-generated
-        system text is skipped entirely: ``preserve_system=False`` stops
-        verbatim retention, it does not grant permission to excerpt
-        internal instructions into a generated summary that a later pass
-        would hand to the summarizer callback.
+        caller's excerpt cap can never slice them out. Internal
+        (system/developer) text is skipped entirely: ``preserve_system``
+        False stops verbatim retention, it does not grant permission to
+        excerpt internal instructions into a generated summary that a
+        later pass would hand to the summarizer callback.
         """
         carried_parts: List[str] = []
         excerpt_parts: List[str] = []
@@ -939,11 +1049,21 @@ class ContextCompactor:
                 if carried:
                     carried_parts.append(carried)
                 continue
-            if msg.get("role") == "system":
+            if self._is_internal(msg):
                 continue
             role = msg.get("role", "unknown")
-            content = msg.get("content", "")
-            if isinstance(content, str) and content:
+            content = self._message_text(msg)
+            if not content and msg.get("tool_calls"):
+                # A tool-calls-only turn has no content; its arguments
+                # are the facts the fallback would otherwise lose.
+                calls = []
+                for tc in msg["tool_calls"]:
+                    if isinstance(tc, dict):
+                        func = tc.get("function") or {}
+                        calls.append(
+                            f"{func.get('name', 'tool')}({func.get('arguments', '')})")
+                content = "; ".join(calls)
+            if content:
                 if focus_topic and focus_topic.lower() in content.lower():
                     excerpt_parts.append(
                         f"[{role}] *FOCUS*: {content[:200]}...")
@@ -951,6 +1071,13 @@ class ContextCompactor:
                     label = f"[{role}]:" if bracket_role else f"{role}:"
                     excerpt_parts.append(
                         f"{label} {content[:excerpt_len]}...")
+        # A summary carried inside a later, larger summary (or an exact
+        # duplicate copy) must not be carried twice.
+        carried_parts = [
+            part for i, part in enumerate(carried_parts)
+            if not any(part in other for j, other in enumerate(carried_parts)
+                       if j != i and (len(other) > len(part) or j < i))
+        ]
         return carried_parts, excerpt_parts
 
     def _truncate(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -962,7 +1089,7 @@ class ContextCompactor:
         other_msgs = []
         
         for msg in messages:
-            if self.preserve_system and msg.get("role") == "system":
+            if self.preserve_system and self._is_internal(msg):
                 system_msgs.append(msg)
             else:
                 other_msgs.append(msg)
@@ -992,7 +1119,7 @@ class ContextCompactor:
             # Find the oldest droppable (non-system when preserved) message.
             start = None
             for i, msg in enumerate(result):
-                if not (self.preserve_system and msg.get("role") == "system"):
+                if not (self.preserve_system and self._is_internal(msg)):
                     start = i
                     break
             if start is None:
@@ -1264,7 +1391,8 @@ class ContextCompactor:
             # Include previous summary if doing iterative summarization,
             # unless the recent window already retains it verbatim.
             if (self._used_previous_summary and self._previous_summary
-                    and not self._previous_summary_in(recent)):
+                    and not self._cache_already_present(
+                        result, recent, carried_parts)):
                 summary_parts.append(f"[Previous Summary]: {self._previous_summary}")
                 summary_parts.append("[New Activity]:")
             # Carried summaries sit outside the excerpt cap.
@@ -1340,7 +1468,8 @@ class ContextCompactor:
         carried_parts, excerpt_parts = self._naive_summary_parts(older, 150)
         summary_parts = []
         if (self._used_previous_summary and self._previous_summary
-                and not self._previous_summary_in(recent)):
+                and not self._cache_already_present(
+                    result, recent, carried_parts)):
             summary_parts.append(
                 f"[Previous Summary]: {self._previous_summary}")
         summary_parts.extend(carried_parts)
@@ -1428,12 +1557,10 @@ class ContextCompactor:
                 # skip its message copy so the prompt holds it once.
                 prompt_older = [
                     m for m in older
-                    if m.get("role") != "system" or (
+                    if not self._is_internal(m) or (
                         self._is_generated_summary(m)
                         and not (self._used_previous_summary
-                                 and self._previous_summary
-                                 and self._previous_summary
-                                 in str(m.get("content", ""))))
+                                 and self._summary_matches_cache(m)))
                 ]
                 # Format messages for summarization using protocol
                 if self.message_formatter:
@@ -1441,24 +1568,43 @@ class ContextCompactor:
                 else:
                     from ..context.tokens import _INLINE_IMAGE_TYPES
 
+                    # Non-text parts (images, audio, files) become
+                    # placeholders: their payloads must not be copied
+                    # into the summarizer prompt.
+                    def _sanitize_part(part):
+                        if isinstance(part, list):
+                            return [_sanitize_part(p) for p in part]
+                        if isinstance(part, dict):
+                            text = part.get("text") or part.get("refusal") \
+                                or part.get("content")
+                            if isinstance(text, str) and text:
+                                return {"type": "text", "text": text}
+                            if part.get("type") in _INLINE_IMAGE_TYPES:
+                                return {"type": "text", "text": "[inline image]"}
+                            if part.get("type"):
+                                return {"type": "text",
+                                        "text": f"[{part['type']}]"}
+                            return {"type": "text", "text": "[attachment]"}
+                        return part
+
                     summary_messages = []
                     for message in prompt_older:
                         content = message.get("content")
                         if isinstance(content, list):
-                            content = [
-                                {"type": "text", "text": "[inline image]"}
-                                if isinstance(part, dict) and part.get("type") in _INLINE_IMAGE_TYPES
-                                else part
-                                for part in content
-                            ]
-                            message = {**message, "content": content}
+                            message = {**message, "content": [
+                                _sanitize_part(part) for part in content]}
+                        elif isinstance(content, dict):
+                            message = {**message,
+                                       "content": [_sanitize_part(content)]}
                         summary_messages.append(message)
                     history_text = str(summary_messages)
                 
                 # Create summarization prompt that preserves important information
                 focus_hint = f" Focus especially on: {focus_topic}." if focus_topic else ""
                 iterative_hint = ""
-                if self._used_previous_summary and self._previous_summary:
+                if (self._used_previous_summary and self._previous_summary
+                        and not self._cache_already_present(
+                            result, recent, [])):
                     iterative_hint = f"\n\n[Previous Summary]: {self._previous_summary}\n[New Activity to Add]:"
                 
                 prompt = (

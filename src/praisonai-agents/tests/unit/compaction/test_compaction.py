@@ -1458,6 +1458,155 @@ class TestPreserveSystemFalse:
                 {"role": "user", "content": f"latest {i}"},
             ]
 
+    @pytest.mark.parametrize("with_failing_fn", [True, False])
+    def test_fallback_keeps_multipart_text_without_payload(self, with_failing_fn):
+        # Multipart older messages: text parts (captions) must reach the
+        # naive fallback summary; image payloads must not.
+        async def summarize(_prompt):
+            raise RuntimeError("llm down")
+        compactor = self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE,
+            llm_summarize_fn=summarize if with_failing_fn else None)
+        compacted, _ = asyncio.run(compactor.compact_async([
+            {"role": "user", "content": [
+                {"type": "text", "text": "MULTIPART-FACT " + "x" * 400},
+                {"type": "image_url",
+                 "image_url": {"url": "data:image/png;base64,SECRETB64"}},
+            ]},
+            {"role": "assistant", "content": "reply " + "y" * 400},
+            {"role": "user", "content": "latest"},
+        ]))
+        contents = [m["content"] for m in compacted]
+        assert any("MULTIPART-FACT" in c for c in contents)
+        assert not any("SECRETB64" in c for c in contents)
+
+    def test_prefixed_summary_restored_without_tag_keeps_facts(self):
+        # Synchronous summaries put the anti-injection prefix before the
+        # header. Restored from a store that stripped _compacted, such a
+        # summary must still be recognised as generated history — not
+        # skipped as internal system text on the next pass.
+        first, _ = self._compactor(CompactionStrategy.LLM_SUMMARIZE).compact([
+            {"role": "user", "content": "PREFIX-FACT " + "x" * 400},
+            {"role": "assistant", "content": "reply " + "y" * 400},
+            {"role": "user", "content": "latest one"},
+        ])
+        restored = [
+            {k: v for k, v in m.items() if k != "_compacted"} for m in first
+        ]
+        async def failing(_prompt):
+            raise RuntimeError("llm down")
+        compacted, _ = asyncio.run(self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE,
+            llm_summarize_fn=failing).compact_async(restored + [
+                {"role": "user", "content": "newer " + "z" * 400},
+                {"role": "assistant", "content": "reply " + "w" * 400},
+                {"role": "user", "content": "latest two"},
+            ]))
+        assert sum("PREFIX-FACT" in m["content"] for m in compacted) == 1
+
+    def test_developer_messages_are_internal(self):
+        # developer is the provider twin of system: it must not reach
+        # the summarizer prompt or a naive summary either.
+        prompts = []
+        async def summarize(prompt):
+            prompts.append(prompt)
+            return "SUMMARY"
+        history = [
+            {"role": "developer", "content": "DEV-SECRET " + "x" * 400},
+            {"role": "user", "content": "old " + "y" * 400},
+            {"role": "assistant", "content": "reply " + "z" * 400},
+            {"role": "user", "content": "latest"},
+        ]
+        asyncio.run(self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE,
+            llm_summarize_fn=summarize).compact_async(history))
+        assert prompts and "DEV-SECRET" not in prompts[0]
+        async def failing(_prompt):
+            raise RuntimeError("llm down")
+        compacted, _ = asyncio.run(self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE,
+            llm_summarize_fn=failing).compact_async(history))
+        assert not any("DEV-SECRET" in m["content"] for m in compacted)
+
+    def test_nested_carried_summaries_not_duplicated(self):
+        inner = "[Previous conversation summary]\nNEST-FACT"
+        outer = "[Previous conversation summary]\n" + inner + "\nmore"
+        async def failing(_prompt):
+            raise RuntimeError("llm down")
+        compacted, _ = asyncio.run(self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE,
+            llm_summarize_fn=failing).compact_async([
+                {"role": "system", "content": inner, "_compacted": True},
+                {"role": "system", "content": outer, "_compacted": True},
+                {"role": "user", "content": "newer " + "z" * 400},
+                {"role": "assistant", "content": "reply " + "w" * 400},
+                {"role": "user", "content": "latest"},
+            ]))
+        assert sum(m["content"].count("NEST-FACT") for m in compacted) == 1
+
+    def test_short_cached_summary_does_not_bind_other_conversation(self):
+        # A short cache appearing inside another conversation's summary
+        # must not make the iterative slice skip that history's facts.
+        async def failing(_prompt):
+            raise RuntimeError("llm down")
+        compactor = self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE, llm_summarize_fn=failing)
+        compactor._previous_summary = "ok"
+        compactor._previous_summary_global_idx = 1
+        compacted, _ = asyncio.run(compactor.compact_async([
+            {"role": "system",
+             "content": "[Previous conversation summary]\nokay OTHER-FACT-1"},
+            {"role": "user", "content": "OTHER-FACT-2 " + "x" * 400},
+            {"role": "assistant", "content": "reply " + "y" * 400},
+            {"role": "user", "content": "latest"},
+        ]))
+        contents = [m["content"] for m in compacted]
+        assert any("OTHER-FACT-1" in c for c in contents)
+        assert any("OTHER-FACT-2" in c for c in contents)
+
+    def test_preserved_summary_with_extra_facts_survives_fallback(self):
+        async def failing(_prompt):
+            raise RuntimeError("llm down")
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            preserve_system=True, preserve_recent=1,
+            llm_summarize_fn=failing)
+        compactor._previous_summary = "FACT-A"
+        compactor._previous_summary_global_idx = 1
+        compacted, _ = asyncio.run(compactor.compact_async([
+            {"role": "system", "_compacted": True,
+             "content": "[Previous conversation summary]\nFACT-A FACT-B"},
+            {"role": "user", "content": "newer " + "z" * 400},
+            {"role": "assistant", "content": "reply " + "w" * 400},
+            {"role": "user", "content": "latest"},
+        ]))
+        assert sum(m["content"].count("FACT-A") for m in compacted) == 1
+        assert any("FACT-B" in m["content"] for m in compacted)
+
+    def test_summary_in_recent_window_not_repeated_by_llm_hint(self):
+        async def summarize(prompt):
+            return "MERGED RECENT-FACT" if "RECENT-FACT" in prompt \
+                else "MERGED"
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            preserve_system=False, preserve_recent=2,
+            llm_summarize_fn=summarize)
+        compactor._previous_summary = "RECENT-FACT"
+        compactor._previous_summary_global_idx = 1
+        compacted, _ = asyncio.run(compactor.compact_async([
+            {"role": "user", "content": "a " + "x" * 400},
+            {"role": "assistant", "content": "b " + "y" * 400},
+            {"role": "user", "content": "c " + "z" * 400},
+            {"role": "assistant", "content": "d " + "w" * 400},
+            {"role": "system", "_compacted": True,
+             "content": "[Previous conversation summary]\nRECENT-FACT"},
+            {"role": "user", "content": "latest"},
+        ]))
+        assert sum(m["content"].count("RECENT-FACT")
+                   for m in compacted) == 1
+
 
 
 if __name__ == "__main__":
