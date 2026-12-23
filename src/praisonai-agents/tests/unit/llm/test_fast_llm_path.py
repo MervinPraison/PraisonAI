@@ -1655,6 +1655,40 @@ def test_sync_bridge_a_stalled_first_address_leaves_time_for_the_next(threaded, 
         server.close()
 
 
+def test_sync_bridge_a_slow_first_address_keeps_the_whole_deadline(threaded, monkeypatch):
+    """Starting the next address doesn't stop a slow first one: it may use the full timeout."""
+    native = threaded
+    server = _RawServer()
+    port = server.port
+    attempts = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        real_connect = loop.sock_connect
+
+        async def getaddrinfo(host, port_, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port_)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", port_))]
+
+        async def sock_connect(sock, address):
+            attempts.append(address[0])
+            if address[0] == "192.0.2.1":  # a black hole
+                await loop.create_future()
+            await asyncio.sleep(0.6)  # slower than the stagger delay and half the timeout
+            return await real_connect(sock, address)
+
+        monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
+        monkeypatch.setattr(loop, "sock_connect", sock_connect)
+        return await native.asend("POST", f"http://dual-stack.test:{port}/v1", {}, b"{}", (1.0, 5))
+
+    try:
+        status, _, _ = asyncio.run(run())
+        assert status == 200
+        assert attempts == ["127.0.0.1", "192.0.2.1"]  # the second was tried, the first still won
+    finally:
+        server.close()
+
+
 def test_sync_bridge_tls_handshake_shares_the_connect_deadline(threaded):
     """A server that accepts TCP but never answers TLS can't stretch the connect timeout."""
     from praisonaiagents.llm.protocols import LLMTransportError

@@ -30,6 +30,7 @@ from .protocols import LLMTransportError
 logger = get_logger(__name__)
 
 _MAX_REDIRECTS = 20  # httpx default
+_HAPPY_EYEBALLS_DELAY = 0.25  # seconds before the next address is tried, as in aiohttp and RFC 8305
 _KEEPALIVE_EXPIRY = 5.0  # httpx default, seconds
 _MAX_IDLE = 100  # openai's max_keepalive_connections
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -432,26 +433,47 @@ class FastTransport:
             raise LLMTransportError("connect_timeout", f"resolving {host} timed out") from e
         except OSError as e:
             raise LLMTransportError("connect", str(e)) from e
-        error = LLMTransportError("connect", f"no address for {host}")
-        for n, (family, kind, proto, _, address) in enumerate(infos):
+        # Happy eyeballs (RFC 8305), as aiohttp does: try the addresses in order, starting the
+        # next one every _HAPPY_EYEBALLS_DELAY without stopping those already running, so a
+        # dead address can't hold up the others and a slow working one keeps the full deadline.
+        async def attempt(family, kind, proto, address):
             sock = socket.socket(family, kind, proto)
             try:
                 sock.setblocking(False)
-                # Each address gets a fair share of what is left, so one that drops packets
-                # (say an unreachable IPv6 address) can't use up the time of those after it.
-                await asyncio.wait_for(loop.sock_connect(sock, address), left() / (len(infos) - n))
+                await loop.sock_connect(sock, address)
                 return sock
-            except (TimeoutError, asyncio.TimeoutError) as e:
-                sock.close()
-                error = LLMTransportError("connect_timeout", str(e) or "timed out")
-            except OSError as e:
-                sock.close()
-                error = LLMTransportError("connect", str(e))
             except BaseException:
                 sock.close()
                 raise
-            if left() <= 0:
-                break
+
+        queue, running, winner = list(infos), set(), None
+        error = LLMTransportError("connect", f"no address for {host}")
+        try:
+            while (queue or running) and winner is None and left() > 0:
+                if queue:
+                    family, kind, proto, _, address = queue.pop(0)
+                    running.add(asyncio.ensure_future(attempt(family, kind, proto, address)))
+                wait = min(_HAPPY_EYEBALLS_DELAY, left()) if queue else left()
+                done, running = await asyncio.wait(running, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    if task.exception() is None:
+                        if winner is None:
+                            winner = task.result()
+                        else:
+                            task.result().close()
+                    elif isinstance(task.exception(), OSError):
+                        error = LLMTransportError("connect", str(task.exception()))
+                    else:
+                        raise task.exception()
+        finally:
+            for task in running:
+                task.cancel()
+            if running:  # let them close their sockets now, not on some later turn of the loop
+                await asyncio.gather(*running, return_exceptions=True)
+        if winner is not None:
+            return winner
+        if running or left() <= 0:
+            raise LLMTransportError("connect_timeout", f"connecting to {host} timed out")
         raise error
 
     async def _asend_threaded_once(self, method, url, headers, body, timeout):
