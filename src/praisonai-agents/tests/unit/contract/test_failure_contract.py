@@ -9,8 +9,8 @@ no real waits). The assertions are engine-neutral:
 * a failure is never reported as success,
 * the next turn works and sends a valid history.
 
-Cells that fail today are strict xfails, listed in ``REPLAY_AND_LOOPS`` and
-``KNOWN``: whoever fixes one removes its entry.
+Cells that fail today are strict xfails, listed in ``KNOWN``: whoever fixes one
+removes its entry.
 """
 
 import asyncio
@@ -209,12 +209,6 @@ CASES = {  # name: (fault, outcome, how often the tool runs; None = agent withou
 }
 
 # Strict xfails, as (case, modes, routes): reason.
-REPLAY_AND_LOOPS = {
-    ("500_forever_after_tool", "chat achat", "native_chat native_responses"):
-        "the retry restarts the whole turn, so the finished tool runs 4 times",
-    ("context_error_forever", "achat", "native_chat native_responses"): "achat() retries for ever",
-    ("two_models_down", "achat", "native_chat native_responses"): "achat() never leaves the first fallback model",
-}
 KNOWN = {
     ("500_forever_after_tool", "stream", "litellm_chat"): "the error text is streamed as the answer",
     ("stream_cut", "stream", "native_chat native_responses"): "half an answer is reported as complete",
@@ -227,12 +221,11 @@ KNOWN = {
 
 
 def _cells():
-    known = {**REPLAY_AND_LOOPS, **KNOWN}
     for case in CASES:
         for mode in ["stream"] if case == "stream_cut" else MODES:
             for route in ROUTES:
                 marks = [pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)
-                         for (name, modes, routes), reason in known.items()
+                         for (name, modes, routes), reason in KNOWN.items()
                          if name == case and mode in modes.split() and route in routes.split()]
                 yield pytest.param(case, mode, route, marks=marks, id=f"{case}-{mode}-{route}")
 
