@@ -520,7 +520,13 @@ class PermissionManager:
         # External path was explicitly pre-authorised; honour the file rule.
         return file_res
 
-    def _check_flat(self, target: str, agent: Optional[str]) -> PermissionResult:
+    def _check_flat(
+        self,
+        target: str,
+        agent: Optional[str],
+        *,
+        consume_once: bool = True,
+    ) -> PermissionResult:
         """Legacy flat matching against approvals and rules for a target."""
         with self._lock:
             # Check persistent approvals first
@@ -534,7 +540,7 @@ class PermissionManager:
                     )
                     # A "once" approval/denial is consumed on first match so it
                     # does not silently become permanent for the process.
-                    if approval.scope == "once":
+                    if consume_once and approval.scope == "once":
                         self._approvals.remove(approval)
                     return result
             
@@ -579,15 +585,46 @@ class PermissionManager:
         except Exception:
             return None
 
+        def _expand_tilde_token(token: str) -> str:
+            if token.startswith("~"):
+                return os.path.expanduser(token)
+            if "=~" in token:
+                flag, val = token.split("=", 1)
+                if val.startswith("~"):
+                    return f"{flag}={os.path.expanduser(val)}"
+            return token
+
+        def _check_expanded_deny(candidates: List[str]) -> Optional[PermissionResult]:
+            for exp_target in candidates:
+                # Non-consuming probe so a matching scope="once" ALLOW approval
+                # is not silently discarded before the real target is checked.
+                exp_res = self._check_flat(exp_target, agent, consume_once=False)
+                if exp_res.action == PermissionAction.DENY:
+                    exp_res = self._check_flat(exp_target, agent, consume_once=True)
+                    exp_res.reason = (
+                        f"Denied sub-operation '{exp_target}' ({exp_res.reason})"
+                    )
+                    exp_res.target = original_target
+                    return exp_res
+            return None
+
+        def _raw_tilde_alias() -> List[str]:
+            if "~" not in command:
+                return []
+            expanded = " ".join(_expand_tilde_token(tok) for tok in command.split())
+            return [prefix + expanded] if expanded and expanded != command else []
+
         # A command whose quoting cannot be tokenized (e.g. an unterminated
         # quote: ``echo 'x; rm -rf x``) cannot be statically decomposed, so a
         # specific deny can no longer be verified against its sub-operations.
         # Escalate to ASK (an explicit deny still wins) rather than letting the
         # flat matcher optimistically ALLOW the opaque string.
         if has_parse_error(command):
-            flat = self._check_flat(original_target, agent)
+            flat = self._check_flat(original_target, agent, consume_once=False)
             if flat.action == PermissionAction.DENY:
-                return flat
+                return self._check_flat(original_target, agent, consume_once=True)
+            if denied := _check_expanded_deny(_raw_tilde_alias()):
+                return denied
             return PermissionResult(
                 action=PermissionAction.ASK,
                 target=original_target,
@@ -605,9 +642,11 @@ class PermissionManager:
         # explicit deny still wins, but otherwise we escalate to ASK rather than
         # letting the flat matcher optimistically ALLOW it.
         if has_unresolvable_expansion(command):
-            flat = self._check_flat(original_target, agent)
+            flat = self._check_flat(original_target, agent, consume_once=False)
             if flat.action == PermissionAction.DENY:
-                return flat
+                return self._check_flat(original_target, agent, consume_once=True)
+            if denied := _check_expanded_deny(_raw_tilde_alias()):
+                return denied
             return PermissionResult(
                 action=PermissionAction.ASK,
                 target=original_target,
@@ -625,15 +664,6 @@ class PermissionManager:
         # Build the list of sub-targets to evaluate.
         sub_targets: List[str] = []
         expanded_deny_targets: List[str] = []
-
-        def _expand_tilde_token(token: str) -> str:
-            if token.startswith("~"):
-                return os.path.expanduser(token)
-            if "=~" in token:
-                flag, val = token.split("=", 1)
-                if val.startswith("~"):
-                    return f"{flag}={os.path.expanduser(val)}"
-            return token
 
         for op in ops:
             cmd_str = op.command_string
@@ -675,14 +705,8 @@ class PermissionManager:
         # (``execute_command`` expands ``~`` before invoking subprocess).
         # Only DENY is promoted from expanded aliases so existing ALLOW rules
         # written with literal ``~`` keep working without turning into ASK.
-        for exp_target in expanded_deny_targets:
-            exp_res = self._check_flat(exp_target, agent)
-            if exp_res.action == PermissionAction.DENY:
-                exp_res.reason = (
-                    f"Denied sub-operation '{exp_target}' ({exp_res.reason})"
-                )
-                exp_res.target = original_target
-                return exp_res
+        if denied := _check_expanded_deny(expanded_deny_targets):
+            return denied
 
         # No structured decomposition possible, or it collapses to exactly the
         # original target — defer to the existing flat matcher.
