@@ -14,6 +14,7 @@ the machine.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import shutil
@@ -28,6 +29,8 @@ from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional
 
 from .catalog import ServerSpec
+
+logger = logging.getLogger(__name__)
 
 PROBE_CLIENT = "praisonai-connect"
 PROTOCOL = "2025-06-18"
@@ -107,11 +110,18 @@ def _stop_stdio(proc: subprocess.Popen, *, batch: bool) -> None:
             return
         except subprocess.TimeoutExpired:
             taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
-            with suppress(OSError, subprocess.TimeoutExpired):
-                subprocess.run(
+            try:
+                result = subprocess.run(
                     [str(taskkill), "/F", "/T", "/PID", str(proc.pid)],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     timeout=3, check=False,
+                )
+                result.check_returncode()
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.warning(
+                    "Windows MCP probe could not terminate the process tree for PID %s: %s",
+                    proc.pid,
+                    exc,
                 )
     if proc.poll() is None:
         with suppress(ProcessLookupError):

@@ -3,6 +3,8 @@ import subprocess
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from praisonai_mcp.connect import probe
 
 NPX_CMD = r"C:\Program Files\nodejs\npx.cmd"
@@ -69,14 +71,14 @@ def test_probe_rejects_ambiguous_batch_arguments_before_launch(monkeypatch, tmp_
     popen.assert_not_called()
 
 
-def test_batch_cleanup_tries_tree_after_stdin_eof(monkeypatch, tmp_path):
+def test_batch_cleanup_tries_tree_after_stdin_eof(monkeypatch, tmp_path, caplog):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("SystemRoot", str(tmp_path))
     proc = mock.Mock(pid=42)
     proc.wait.side_effect = [subprocess.TimeoutExpired("batch", 1), 0]
     proc.poll.side_effect = [None, 0]
-    run = mock.Mock()
+    run = mock.Mock(return_value=subprocess.CompletedProcess(["taskkill"], 0))
     monkeypatch.setattr(probe.subprocess, "run", run)
 
     probe._stop_stdio(proc, batch=True)
@@ -87,18 +89,35 @@ def test_batch_cleanup_tries_tree_after_stdin_eof(monkeypatch, tmp_path):
     assert args[1:] == ["/F", "/T", "/PID", "42"]
     proc.kill.assert_not_called()
     assert proc.wait.call_count == 2
+    assert not caplog.records
 
 
-def test_batch_cleanup_still_stops_parent_when_tree_command_fails(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "returncode, error",
+    [
+        (5, None),
+        (0, FileNotFoundError("taskkill not found")),
+        (0, subprocess.TimeoutExpired("taskkill", 3)),
+    ],
+    ids=["nonzero-exit", "launch-error", "timeout"],
+)
+def test_batch_cleanup_reports_failure_and_stops_wrapper(
+    monkeypatch, tmp_path, caplog, returncode, error
+):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     proc = mock.Mock(pid=42)
     proc.wait.side_effect = [subprocess.TimeoutExpired("batch", 1), 0]
     proc.poll.return_value = None
-    monkeypatch.setattr(probe.subprocess, "run", mock.Mock(side_effect=FileNotFoundError))
+    run = mock.Mock(
+        return_value=subprocess.CompletedProcess(["taskkill"], returncode),
+        side_effect=error,
+    )
+    monkeypatch.setattr(probe.subprocess, "run", run)
 
     probe._stop_stdio(proc, batch=True)
 
     proc.stdin.close.assert_called_once_with()
     proc.kill.assert_called_once_with()
     assert proc.wait.call_count == 2
+    assert "could not terminate the process tree for PID 42" in caplog.text
