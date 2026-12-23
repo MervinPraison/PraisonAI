@@ -6457,7 +6457,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if response is None and not (_cancel is not None and getattr(_cancel, "is_set", lambda: False)()):
                             from ..errors import LLMError
                             raise LLMError("The model call returned no response; the log has the cause.",
-                                           model_name=self.llm, agent_id=self.name)
+                                           model_name=self.llm, agent_id=self.name, is_retryable=None)  # not known
                         # Process response - mirror sync _chat_impl behavior (lines ~1544-1602)
                         if not response:
                             # Rollback chat history on response failure

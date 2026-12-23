@@ -469,3 +469,14 @@ def test_nested_run_failure_belongs_to_the_nested_run(llm):
     outer = _agent(tools=[pay])
     assert outer.run("hi", return_outcome=True).reason == "completed"
     assert [outcome.reason for outcome in seen] == ["failed"]
+
+
+def test_a_streaming_team_task_is_retried_after_a_transient_first_failure(llm):
+    from praisonaiagents import AgentTeam, Task
+    from praisonaiagents.config.feature_configs import MultiAgentOutputConfig
+    failures = iter([503])
+    llm.answer = lambda n, body: next(failures, None) or ("done" if _after_tool(body) else CALL_PAY)
+    agent, paid = _paying_agent(retry=False)
+    task = Task(name="bill", description="Pay the bill", agent=agent, async_execution=True, retry_delay=0)
+    result = asyncio.run(AgentTeam(agents=[agent], tasks=[task], output=MultiAgentOutputConfig(stream=True)).astart(return_dict=True))
+    assert (paid, result["task_errors"], str(task.result)) == ([1], {}, "done")
