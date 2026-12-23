@@ -216,8 +216,9 @@ def _split_fence_block(
     body = "\n".join(body_lines)
 
     pieces = [p for p in _split_lines(body, inner_cap, length_unit) if p.strip()]
+    pieces = pieces or [""]  # An all-blank block still gives one piece to send.
     blocks = [f"{reopen}\n{piece}\n{fence}" for piece in pieces]
-    if marker and blocks:
+    if marker:
         blocks[0] = f"{marker}{reopen}\n{pieces[0]}\n{' ' * len(marker)}{fence}"
     return blocks
 

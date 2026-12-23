@@ -246,6 +246,30 @@ class TestEnforceHardCap:
             next_line = following.split("\n", 1)[0]
             assert _calculate_length(f"{piece}\n{next_line}", unit) > 40
 
+    @pytest.mark.parametrize("opening", ["```", "- ```"])
+    def test_over_cap_blank_block_still_gives_one_piece(self, opening):
+        """Callers send or edit the first piece, so there is always one."""
+        result = self._cap([f"{opening}\n" + "\n" * 100 + "```"], 20)
+        assert len(result) == 1
+        assert result[0].startswith(f"{opening}\n") and len(result[0]) <= 20
+
+    def test_long_code_block_is_split_in_one_pass(self, monkeypatch):
+        """Each line is measured a fixed number of times, however long the block."""
+        from praisonai_bot.bots import _chunk
+
+        measured = 0
+        real = _chunk._calculate_length
+
+        def counting(text, unit="codepoints"):
+            nonlocal measured
+            measured += len(text)
+            return real(text, unit)
+
+        monkeypatch.setattr(_chunk, "_calculate_length", counting)
+        text = "```\n" + "x\n" * 5000 + "```"
+        assert len(self._cap([text], 9000)) == 2
+        assert measured < 5 * len(text)
+
     def test_over_cap_line_starting_with_backticks_is_not_lost(self):
         """Backticks with the whole text on the same line are split as text."""
         text = "```" + "x = 1; " * 60 + "```"
