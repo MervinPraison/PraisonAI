@@ -268,7 +268,7 @@ pub use embedding::{
 
 // Failover system
 pub use failover::{
-    AuthProfile, FailoverConfig, FailoverManager, FailoverStatus, ProviderStatus,
+    AuthProfile, FailoverConfig, FailoverManager, FailoverProvider, FailoverStatus, ProviderStatus,
 };
 
 // Gateway system

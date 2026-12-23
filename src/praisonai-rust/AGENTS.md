@@ -110,7 +110,9 @@ Simpler than competitors • Type-safe • Zero-cost abstractions • Blazing fa
 |--------|-------|---------|
 | `agent/` | ~530 | Agent struct, AgentBuilder, execution loop |
 | `tools/` | ~250 | Tool trait, ToolRegistry, ToolResult, FunctionTool |
-| `llm/` | ~520 | LlmProvider trait, OpenAiProvider, Message, Role |
+| `llm/` | ~3,300 | LlmProvider trait, OpenAiProvider, Message, Role; the HTTP transport, also used by `embedding/` |
+| `failover/` | ~1,750 | FailoverProvider: several models or keys behind one LlmProvider |
+| `sse.rs` | ~220 | Event-stream parser for `llm/` and `mcp/` |
 | `memory/` | ~270 | Memory trait, InMemoryAdapter, conversation history |
 | `workflows/` | ~460 | AgentTeam, AgentFlow, Route, Parallel, Loop, Repeat |
 | `knowledge/` | ~1,100 | Knowledge types |
