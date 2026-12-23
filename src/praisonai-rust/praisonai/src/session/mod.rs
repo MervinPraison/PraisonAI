@@ -1079,6 +1079,26 @@ mod tests {
         assert_eq!(saved["messages"].as_array().unwrap().len(), 3);
     }
 
+    /// Python tells messages apart by their timestamps, so a file that passes
+    /// through here keeps every digit. Needs serde_json's `float_roundtrip`.
+    #[test]
+    fn numbers_written_by_python_keep_their_last_digit() {
+        let dir = TestDir::new();
+        let time = "1778931478.3817239";
+        dir.put(
+            "s.json",
+            &format!(
+                r#"{{"session_id":"s","created_at":"2025","updated_at":"2025","other":{time},
+                    "messages":[{{"role":"user","content":"hi","timestamp":{time}}}]}}"#
+            ),
+        );
+        let mut session = Session::load_from("s", dir.store()).unwrap();
+        session.add_user_message("more").unwrap();
+
+        let saved = fs::read_to_string(dir.0.join("s.json")).unwrap();
+        assert_eq!(saved.matches(time).count(), 2, "{saved}");
+    }
+
     #[test]
     fn a_damaged_file_is_never_overwritten() {
         let dir = TestDir::new();
