@@ -148,7 +148,7 @@ _loop_tool_pools: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _loop_tool_pools_lock = threading.Lock()
 
 
-def _loop_tool_pool():
+def _loop_tool_pool(kind: str = "tool"):
     """Return the running loop's thread pool for sync tools, creating it once.
 
     Shared by all agents on the loop, so threads stay bounded however many
@@ -158,19 +158,26 @@ def _loop_tool_pool():
     One pool per loop, like asyncio's own default executor: a sync tool may run
     a sub-agent on a new loop and wait for it, which would deadlock if both had
     to share one full pool. A pool goes away with its loop.
+
+    ``kind="hook"`` is a second pool for tool middleware chains. A chain blocks
+    its thread until the tool finishes, so it must not take threads from the
+    tool pool or the default executor, both of which the tool needs.
     """
     loop = asyncio.get_running_loop()
     with _loop_tool_pools_lock:
-        pool = _loop_tool_pools.get(loop)
-        if pool is None:
+        pools = _loop_tool_pools.get(loop)
+        if pools is None:
             # A closed loop may linger until garbage collection; free its idle
             # threads now so repeated asyncio.run() calls do not pile them up.
             for old in [known for known in _loop_tool_pools if known.is_closed()]:
-                _loop_tool_pools.pop(old).shutdown(wait=False)
-            pool = _loop_tool_pools[loop] = concurrent.futures.ThreadPoolExecutor(
-                max_workers=_LOOP_TOOL_POOL_MAX_WORKERS, thread_name_prefix="praisonai-tool",
+                for pool in _loop_tool_pools.pop(old).values():
+                    pool.shutdown(wait=False)
+            pools = _loop_tool_pools[loop] = {}
+        if kind not in pools:
+            pools[kind] = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_LOOP_TOOL_POOL_MAX_WORKERS, thread_name_prefix=f"praisonai-{kind}",
             )
-        return pool
+        return pools[kind]
 
 
 def _reset_loop_tool_pools_after_fork() -> None:

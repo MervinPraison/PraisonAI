@@ -48,6 +48,33 @@ def test_many_agents_run_sync_tools_at_once_and_leave_to_thread_free():
     assert asyncio.run(asyncio.wait_for(main(), 30)) == ["ok"] * count
 
 
+def test_tool_hooks_do_not_deadlock_when_the_default_executor_is_small():
+    """A hook chain holds a thread while its tool runs, and the tool's policy
+    check needs the default executor: they must not share one."""
+    from praisonaiagents.hooks import before_tool
+
+    @before_tool
+    def passthrough(request):
+        return request
+
+    def quick(n: int = 0) -> str:
+        """quick"""
+        return "ok"
+
+    async def main():
+        await _one_worker_default_executor()
+        agents = [Agent(name=f"h{i}", instructions="x", tools=[quick], llm="gpt-4o-mini", hooks=[passthrough])
+                  for i in range(12)]
+        calls = [asyncio.create_task(a.execute_tool_async("quick", {})) for a in agents]
+        _, stuck = await asyncio.wait(calls, timeout=10)
+        for call in stuck:
+            call.cancel()
+        assert not stuck, f"{len(stuck)} of {len(calls)} hooked calls never finished"
+        return [call.result() for call in calls]
+
+    assert asyncio.run(main()) == ["ok"] * 12
+
+
 def test_threads_are_bounded_and_extra_calls_wait_instead_of_failing(monkeypatch):
     monkeypatch.setattr(tool_execution, "_LOOP_TOOL_POOL_MAX_WORKERS", 4)
     names = set()

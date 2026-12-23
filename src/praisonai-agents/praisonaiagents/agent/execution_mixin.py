@@ -2021,9 +2021,12 @@ Write the complete compiled report:"""
         # run_in_executor does not copy ContextVars (unlike asyncio.to_thread);
         # run the chain in a copy of the caller's context so hooked async tools
         # still see session identity, cancel state and the handoff chain.
+        # The chain blocks its thread until the tool is done, and the tool needs
+        # the default executor (policy checks), so it gets a pool of its own.
         import contextvars
+        from .tool_execution import _loop_tool_pool
         try:
-            response = await loop.run_in_executor(None, contextvars.copy_context().run, _run_chain)
+            response = await loop.run_in_executor(_loop_tool_pool("hook"), contextvars.copy_context().run, _run_chain)
         except asyncio.CancelledError:
             with pending_lock:
                 cancelled = True
