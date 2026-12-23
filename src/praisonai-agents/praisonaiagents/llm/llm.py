@@ -10,6 +10,7 @@ import asyncio
 import threading
 from contextlib import contextmanager
 from functools import partial, wraps
+from io import StringIO
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Union, Literal, Callable, TYPE_CHECKING, Protocol
 
@@ -8753,7 +8754,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
     ) -> str:
         """Apply one Responses stream event to ``state`` for the sync and async paths.
 
-        ``state`` holds ``text``, ``tools`` (``{output_index: {id, name, arguments}}``)
+        ``state`` holds a ``text`` buffer, ``tools`` (``{output_index: {id, name, arguments}}``)
         and ``final``. Returns the output-text delta the caller should surface, or "".
         """
         def field(obj, name, default=None):
@@ -8788,7 +8789,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         pending = state["tools"]
         if evt_type == "response.output_text.delta":
             delta_text = field(event, "delta", "")
-            state["text"] += delta_text
+            state["text"].write(delta_text)
             emit_text(delta_text, False)
             return delta_text or ""
 
@@ -8868,7 +8869,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         params["stream"] = True
         # tools accumulator: {output_index: {"id":..., "name":..., "arguments":...}}
-        state: Dict[str, Any] = {"text": "", "tools": {}, "final": None}
+        state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None}
         _emit = emit_events and stream_callback is not None
 
         def submit(**provider_params):
@@ -8888,7 +8889,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
-            fb = None if state["text"] else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+            fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
             if fb is None:
                 raise
             text, calls, resp = self._emit_responses_fallback(self._call_responses_api_impl(**fb), stream_callback, _emit)
@@ -8902,8 +8903,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._close_sync_stream(response_stream)
 
         tool_calls = self._responses_pending_to_tool_calls(state["tools"])
-        self._remember_responses_continuation(request, state["final"], state["text"], tool_calls)
-        return state["text"], tool_calls if tool_calls else None, state["final"]
+        response_text = state["text"].getvalue()
+        self._remember_responses_continuation(request, state["final"], response_text, tool_calls)
+        return response_text, tool_calls if tool_calls else None, state["final"]
 
     async def _stream_responses_api_async(self, params: Dict[str, Any], *args: Any, **kwargs: Any) -> tuple:
         """Async streamed ``litellm.aresponses()``, recorded on the replay trace."""
@@ -8936,7 +8938,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         import litellm
 
         params["stream"] = True
-        state: Dict[str, Any] = {"text": "", "tools": {}, "final": None}
+        state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None}
         _emit = emit_events and stream_callback is not None
 
         async def submit(**provider_params):
@@ -8952,7 +8954,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
-            fb = None if state["text"] else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+            fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
             if fb is None:
                 raise
             return self._emit_responses_fallback(
@@ -8965,8 +8967,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 await self._aclose_responses_stream(response_stream)
 
         tool_calls = self._responses_pending_to_tool_calls(state["tools"])
-        self._remember_responses_continuation(request, state["final"], state["text"], tool_calls)
-        return state["text"], tool_calls if tool_calls else None, state["final"]
+        response_text = state["text"].getvalue()
+        self._remember_responses_continuation(request, state["final"], response_text, tool_calls)
+        return response_text, tool_calls if tool_calls else None, state["final"]
 
     def _process_streaming_chunk(self, chunk) -> Optional[str]:
         """Extract content from a streaming chunk"""
