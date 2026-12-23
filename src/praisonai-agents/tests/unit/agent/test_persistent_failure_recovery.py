@@ -201,6 +201,25 @@ def test_verbose_still_works_when_the_server_rejects_streaming(llm, mode):
     assert paid == [1]
 
 
+def test_post_tool_request_uses_only_the_default_sdk_retry_budget(llm, monkeypatch):
+    from openai._base_client import AsyncAPIClient
+    from openai._constants import DEFAULT_MAX_RETRIES
+
+    monkeypatch.delenv("OPENAI_MAX_RETRIES")
+
+    async def no_sdk_wait(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(AsyncAPIClient, "_sleep_for_retry", no_sdk_wait)
+    llm.answer = lambda n, body: 500 if _after_tool(body) else CALL_PAY
+    agent, paid = _paying_agent()
+
+    assert agent._native_endpoint_retries() is None
+    assert _ask(agent, "async") is None
+    assert paid == [1]
+    assert len(llm.bodies) - 1 == DEFAULT_MAX_RETRIES + 1
+
+
 def test_retry_false_sends_the_next_request_once(llm):
     llm.answer = lambda n, body: 500 if _after_tool(body) else CALL_PAY
     agent, paid = _paying_agent(retry=False)

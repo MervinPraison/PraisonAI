@@ -3043,7 +3043,9 @@ class OpenAIClient:
                     # Budget spent: ask the model to answer from the results so far.
                     kwargs["tool_choice"] = "none"
 
-                if followup_backoff:
+                # Either the SDK or the agent owns retrying the next request.
+                # Stacking both budgets retries the same follow-up too many times.
+                if followup_backoff and self.max_retries == 0:
                     kwargs["_wrap_create"] = _wrap_followup
                 iteration_count += 1
                 if iteration_count >= max_iterations:
