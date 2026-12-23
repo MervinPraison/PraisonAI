@@ -48,6 +48,8 @@ pub struct AgentBuilder {
     name: Option<String>,
     instructions: Option<String>,
     llm_config: LlmConfig,
+    provider: Option<Arc<dyn LlmProvider>>,
+    memory: Option<Memory>,
     tools: Vec<Box<dyn Tool>>,
     memory_config: MemoryConfig,
     config: AgentConfig,
@@ -60,6 +62,8 @@ impl AgentBuilder {
             name: None,
             instructions: None,
             llm_config: LlmConfig::default(),
+            provider: None,
+            memory: None,
             tools: Vec::new(),
             memory_config: MemoryConfig::default(),
             config: AgentConfig::default(),
@@ -87,6 +91,21 @@ impl AgentBuilder {
     /// Alias for model() - matches Python SDK
     pub fn llm(self, model: impl Into<String>) -> Self {
         self.model(model)
+    }
+
+    /// Use this LLM provider instead of the built-in OpenAI-compatible one.
+    ///
+    /// The provider brings its own model and connection settings, so
+    /// `model`, `api_key`, `base_url` and the sampling options are not used.
+    pub fn llm_provider(mut self, provider: Arc<dyn LlmProvider>) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+
+    /// Use this memory instead of the built-in in-process one.
+    pub fn with_memory(mut self, memory: Memory) -> Self {
+        self.memory = Some(memory);
+        self
     }
 
     /// Set the API key
@@ -172,7 +191,9 @@ impl AgentBuilder {
             .unwrap_or_else(|| "You are a helpful AI assistant.".to_string());
 
         // Create LLM provider
-        let llm: Arc<dyn LlmProvider> = Arc::new(OpenAiProvider::new(self.llm_config));
+        let llm = self
+            .provider
+            .unwrap_or_else(|| Arc::new(OpenAiProvider::new(self.llm_config)));
 
         // Create tool registry
         let mut tool_registry = ToolRegistry::new();
@@ -183,7 +204,9 @@ impl AgentBuilder {
         }
 
         // Create memory
-        let memory = Memory::in_memory(self.memory_config);
+        let memory = self
+            .memory
+            .unwrap_or_else(|| Memory::in_memory(self.memory_config));
 
         Ok(Agent::from_builder(
             name,

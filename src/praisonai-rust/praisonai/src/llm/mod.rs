@@ -5,8 +5,9 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::tools::ToolDefinition;
 
 /// Message role in a conversation
@@ -321,6 +322,32 @@ impl LlmConfig {
     }
 }
 
+/// One step of a streamed model reply.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum LlmEvent {
+    /// More answer text.
+    TextDelta(String),
+    /// The model started or extended a tool call. `id` and `name` arrive once,
+    /// `arguments` in fragments that are not valid JSON on their own.
+    ToolCallDelta {
+        /// Position of the call within the reply.
+        index: usize,
+        /// Call ID, when this fragment carries it.
+        id: Option<String>,
+        /// Tool name, when this fragment carries it.
+        name: Option<String>,
+        /// Next piece of the arguments JSON.
+        arguments: String,
+    },
+    /// The whole reply. Always the last event of a successful stream; a stream
+    /// that ends without it was cut and must be treated as failed.
+    Completed(LlmResponse),
+}
+
+/// Stream returned by [`LlmProvider::chat_events`].
+pub type LlmEventStream = futures::stream::BoxStream<'static, Result<LlmEvent>>;
+
 /// Trait for LLM providers
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
@@ -337,6 +364,24 @@ pub trait LlmProvider: Send + Sync {
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
     ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>>;
+
+    /// Stream a reply as typed events, including tool calls and usage.
+    ///
+    /// The default makes one [`chat`](Self::chat) call and reports it as a
+    /// single text delta plus `Completed`, so every provider can be streamed.
+    async fn chat_events(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> Result<LlmEventStream> {
+        let response = self.chat(messages, tools).await?;
+        let mut events = Vec::with_capacity(2);
+        if !response.content.is_empty() {
+            events.push(Ok(LlmEvent::TextDelta(response.content.clone())));
+        }
+        events.push(Ok(LlmEvent::Completed(response)));
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
 
     /// Get the model name
     fn model(&self) -> &str;
@@ -525,10 +570,16 @@ impl LlmProvider for OpenAiProvider {
 }
 
 /// Mock LLM provider for testing (no API calls)
+///
+/// Replies are returned in the order they were added. Text and tool calls
+/// queued separately are paired up: the first text goes with the first tool
+/// calls. Once the queues are empty it answers `"Mock response"`.
 pub struct MockLlmProvider {
     model: String,
-    responses: std::sync::Mutex<Vec<String>>,
-    tool_calls: std::sync::Mutex<Vec<Vec<ToolCall>>>,
+    responses: std::sync::Mutex<VecDeque<String>>,
+    tool_calls: std::sync::Mutex<VecDeque<Vec<ToolCall>>>,
+    errors: std::sync::Mutex<VecDeque<Error>>,
+    requests: std::sync::Mutex<Vec<Vec<Message>>>,
 }
 
 impl MockLlmProvider {
@@ -536,19 +587,32 @@ impl MockLlmProvider {
     pub fn new() -> Self {
         Self {
             model: "mock-model".to_string(),
-            responses: std::sync::Mutex::new(vec![]),
-            tool_calls: std::sync::Mutex::new(vec![]),
+            responses: Default::default(),
+            tool_calls: Default::default(),
+            errors: Default::default(),
+            requests: Default::default(),
         }
     }
 
     /// Add a response to return (FIFO queue)
     pub fn add_response(&self, response: impl Into<String>) {
-        self.responses.lock().unwrap().push(response.into());
+        lock(&self.responses).push_back(response.into());
     }
 
     /// Add tool calls to return with next response
     pub fn add_tool_calls(&self, calls: Vec<ToolCall>) {
-        self.tool_calls.lock().unwrap().push(calls);
+        lock(&self.tool_calls).push_back(calls);
+    }
+
+    /// Fail the next call with this error. Queued errors are returned before
+    /// any queued response.
+    pub fn add_error(&self, error: Error) {
+        lock(&self.errors).push_back(error);
+    }
+
+    /// The messages of every call received so far, oldest first.
+    pub fn requests(&self) -> Vec<Vec<Message>> {
+        lock(&self.requests).clone()
     }
 
     /// Create with a single response
@@ -557,6 +621,11 @@ impl MockLlmProvider {
         provider.add_response(response);
         provider
     }
+}
+
+/// Lock a mutex, ignoring poisoning: the queues stay usable after a panic.
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Default for MockLlmProvider {
@@ -569,22 +638,32 @@ impl Default for MockLlmProvider {
 impl LlmProvider for MockLlmProvider {
     async fn chat(
         &self,
-        _messages: &[Message],
+        messages: &[Message],
         _tools: Option<&[ToolDefinition]>,
     ) -> Result<LlmResponse> {
-        let content = self
-            .responses
-            .lock()
-            .unwrap()
-            .pop()
-            .unwrap_or_else(|| "Mock response".to_string());
+        lock(&self.requests).push(messages.to_vec());
+        if let Some(error) = lock(&self.errors).pop_front() {
+            return Err(error);
+        }
 
-        let tool_calls = self.tool_calls.lock().unwrap().pop().unwrap_or_default();
+        let tool_calls = lock(&self.tool_calls).pop_front().unwrap_or_default();
+        let content = lock(&self.responses).pop_front().unwrap_or_else(|| {
+            if tool_calls.is_empty() {
+                "Mock response".to_string()
+            } else {
+                String::new()
+            }
+        });
+        let finish_reason = if tool_calls.is_empty() {
+            "stop"
+        } else {
+            "tool_calls"
+        };
 
         Ok(LlmResponse {
             content,
             tool_calls,
-            finish_reason: Some("stop".to_string()),
+            finish_reason: Some(finish_reason.to_string()),
             usage: Some(Usage {
                 prompt_tokens: 10,
                 completion_tokens: 20,
@@ -595,10 +674,11 @@ impl LlmProvider for MockLlmProvider {
 
     async fn chat_stream(
         &self,
-        _messages: &[Message],
-        _tools: Option<&[ToolDefinition]>,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
     ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>> {
-        Err(crate::error::Error::llm("Streaming not supported in mock"))
+        let response = self.chat(messages, tools).await?;
+        Ok(Box::new(futures::stream::iter([Ok(response.content)])))
     }
 
     fn model(&self) -> &str {
@@ -781,6 +861,35 @@ mod tests {
             .unwrap();
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.tool_calls[0].name(), "search");
+    }
+
+    #[tokio::test]
+    async fn mock_replies_in_the_order_added() {
+        let provider = MockLlmProvider::new();
+        provider.add_error(Error::llm("down"));
+        provider.add_response("one");
+        provider.add_response("two");
+
+        assert!(provider.chat(&[Message::user("a")], None).await.is_err());
+        for expected in ["one", "two", "Mock response"] {
+            let reply = provider.chat(&[Message::user("b")], None).await.unwrap();
+            assert_eq!(reply.content, expected);
+        }
+        assert_eq!(provider.requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn default_event_stream_ends_with_completed() {
+        use futures::StreamExt;
+        let provider = MockLlmProvider::with_response("hi");
+        let events: Vec<_> = provider
+            .chat_events(&[Message::user("x")], None)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(matches!(&events[0], Ok(LlmEvent::TextDelta(t)) if t == "hi"));
+        assert!(matches!(&events[1], Ok(LlmEvent::Completed(r)) if r.content == "hi"));
     }
 
     #[test]

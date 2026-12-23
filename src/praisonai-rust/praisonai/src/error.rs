@@ -2,13 +2,112 @@
 //!
 //! This module defines the error types used throughout the crate.
 
+use std::time::Duration;
+
 use thiserror::Error;
+
+/// Why a model call failed.
+///
+/// Callers branch on this instead of matching on message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LlmErrorKind {
+    /// Missing or rejected credentials (HTTP 401).
+    Authentication,
+    /// The key is valid but may not do this (HTTP 403).
+    PermissionDenied,
+    /// Unknown model or endpoint (HTTP 404).
+    NotFound,
+    /// The provider rejected the request itself (other HTTP 4xx).
+    InvalidRequest,
+    /// The conversation does not fit the model's context window.
+    ContextLength,
+    /// Too many requests (HTTP 429).
+    RateLimited,
+    /// The account has no quota left. Reported as 429, but waiting does not help.
+    QuotaExceeded,
+    /// Provider-side failure (HTTP 5xx, 408, 409).
+    Server,
+    /// No answer within the configured time.
+    Timeout,
+    /// The connection could not be opened or was cut.
+    Connection,
+    /// The provider answered with something that cannot be used.
+    InvalidResponse,
+    /// The provider's content filter stopped the answer.
+    ContentFilter,
+    /// The model refused to answer.
+    Refusal,
+}
+
+impl LlmErrorKind {
+    /// Whether sending the same request again can succeed.
+    pub fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited | Self::Server | Self::Timeout | Self::Connection
+        )
+    }
+}
+
+/// A failed model call, with what the provider said about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LlmFailure {
+    /// The reason, for programmatic handling.
+    pub kind: LlmErrorKind,
+    /// Human-readable detail.
+    pub message: String,
+    /// HTTP status, when there was a response.
+    pub status: Option<u16>,
+    /// The provider's own error code (e.g. `context_length_exceeded`).
+    pub code: Option<String>,
+    /// How long the provider asked callers to wait.
+    pub retry_after: Option<Duration>,
+    /// Provider request ID, for support tickets.
+    pub request_id: Option<String>,
+}
+
+impl LlmFailure {
+    /// Create a failure with only a kind and a message.
+    pub fn new(kind: LlmErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            status: None,
+            code: None,
+            retry_after: None,
+            request_id: None,
+        }
+    }
+}
+
+impl std::fmt::Display for LlmFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.kind)?;
+        if let Some(status) = self.status {
+            write!(f, " (HTTP {status})")?;
+        }
+        write!(f, ": {}", self.message)?;
+        if let Some(id) = &self.request_id {
+            write!(f, " [request {id}]")?;
+        }
+        Ok(())
+    }
+}
+
+impl From<LlmFailure> for Error {
+    fn from(failure: LlmFailure) -> Self {
+        Self::LlmFailure(Box::new(failure))
+    }
+}
 
 /// Result type alias using our Error type
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Main error type for PraisonAI Core
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Agent-related errors
     #[error("Agent error: {0}")]
@@ -21,6 +120,15 @@ pub enum Error {
     /// LLM provider errors
     #[error("LLM error: {0}")]
     Llm(String),
+
+    /// A failed model call with a typed reason. See [`Error::llm_failure`].
+    #[error("LLM error: {0}")]
+    LlmFailure(Box<LlmFailure>),
+
+    /// The feature exists in the API but has no working implementation.
+    /// Returned instead of an invented result.
+    #[error("Not supported: {0}")]
+    Unsupported(String),
 
     /// Memory errors
     #[error("Memory error: {0}")]
@@ -94,6 +202,25 @@ impl Error {
         Self::Config(msg.into())
     }
 
+    /// Create an "unsupported" error
+    pub fn unsupported(msg: impl Into<String>) -> Self {
+        Self::Unsupported(msg.into())
+    }
+
+    /// The typed model failure behind this error, looking through added context.
+    pub fn llm_failure(&self) -> Option<&LlmFailure> {
+        match self {
+            Self::LlmFailure(failure) => Some(failure),
+            Self::WithContext { source, .. } => source.llm_failure(),
+            _ => None,
+        }
+    }
+
+    /// Whether repeating the same model call can succeed.
+    pub fn is_retryable(&self) -> bool {
+        self.llm_failure().is_some_and(|f| f.kind.is_retryable())
+    }
+
     /// Create an IO error from a string message
     pub fn io(msg: impl Into<String>) -> Self {
         Self::Io(std::io::Error::other(msg.into()))
@@ -139,5 +266,17 @@ mod tests {
     fn test_error_with_context() {
         let err = Error::tool("failed to execute").with_context("search_web");
         assert!(err.to_string().contains("search_web"));
+    }
+
+    #[test]
+    fn typed_llm_failure_survives_added_context() {
+        let mut failure = LlmFailure::new(LlmErrorKind::RateLimited, "slow down");
+        failure.status = Some(429);
+        let err = Error::from(failure).with_context("agent writer");
+
+        assert!(err.is_retryable());
+        assert_eq!(err.llm_failure().unwrap().status, Some(429));
+        assert!(!Error::llm("anything").is_retryable());
+        assert!(!LlmErrorKind::QuotaExceeded.is_retryable());
     }
 }

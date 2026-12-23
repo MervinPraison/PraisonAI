@@ -114,10 +114,11 @@ pub use config::{
     WebConfig,
     WebSearchProvider,
 };
-pub use error::{Error, Result};
+pub use error::{Error, LlmErrorKind, LlmFailure, Result};
 pub use hooks::{HookDecision, HookEvent, HookInput, HookRegistry, HookResult, HookRunner};
 pub use llm::{
-    LlmConfig, LlmProvider, LlmResponse, Message, MockLlmProvider, Role, ToolCall, Usage,
+    LlmConfig, LlmEvent, LlmEventStream, LlmProvider, LlmResponse, Message, MockLlmProvider,
+    OpenAiProvider, Role, ToolCall, Usage,
 };
 pub use memory::{ConversationHistory, Memory, MemoryAdapter};
 pub use session::{

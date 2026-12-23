@@ -269,6 +269,19 @@ mod tests {
         assert_eq!(agent.instructions(), "Be helpful");
     }
 
+    #[tokio::test]
+    async fn chat_uses_the_injected_provider() {
+        let provider = Arc::new(crate::llm::MockLlmProvider::with_response("hello"));
+        let agent = Agent::new()
+            .llm_provider(provider.clone())
+            .build()
+            .unwrap();
+
+        assert_eq!(agent.chat("hi").await.unwrap(), "hello");
+        assert_eq!(agent.model(), "mock-model");
+        assert_eq!(provider.requests().len(), 1);
+    }
+
     #[test]
     fn test_default_agent() {
         let agent = Agent::default();
