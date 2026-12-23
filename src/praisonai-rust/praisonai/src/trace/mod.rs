@@ -232,7 +232,7 @@ pub struct TraceContext {
     start_time: Instant,
     /// All spans
     spans: Vec<Span>,
-    /// Current span stack
+    /// Current span stack, with the IDs of open spans that were not kept
     span_stack: Vec<String>,
     /// Spans that were not kept
     dropped_spans: usize,
@@ -267,7 +267,8 @@ impl TraceContext {
     /// [`get_span_mut`](Self::get_span_mut).
     ///
     /// A trace keeps 10,000 spans. After that, the returned ID belongs to no
-    /// span, and `dropped_spans` in the JSON counts it.
+    /// span, and `dropped_spans` in the JSON counts it. Until such a span ends,
+    /// events and attributes for the current span are dropped too.
     pub fn start_span(&mut self, name: impl Into<String>, kind: SpanKind) -> String {
         let mut span = Span::new(&self.id, name, kind, self.elapsed());
         
@@ -279,6 +280,11 @@ impl TraceContext {
         let span_id = span.id.clone();
         if self.spans.len() >= MAX_SPANS {
             self.dropped_spans += 1;
+            // It is the current span all the same, or its data would go to its
+            // parent. Bounded, for callers that never end their spans.
+            if self.span_stack.len() < 2 * MAX_SPANS {
+                self.span_stack.push(span_id.clone());
+            }
             return span_id;
         }
         self.spans.push(span);
@@ -1199,6 +1205,11 @@ mod tests {
         assert_eq!(trace.span_count(), MAX_SPANS);
         assert_eq!(trace.to_json()["dropped_spans"], 2);
 
+        for _ in 0..3 * MAX_SPANS {
+            trace.start_span("never ended", SpanKind::Internal);
+        }
+        assert_eq!(trace.span_stack.len(), 2 * MAX_SPANS);
+
         for max in [0, 1, 3] {
             let mut sink = ContextListSink::new().with_max_events(max);
             for i in 0..10 {
@@ -1214,21 +1225,41 @@ mod tests {
     }
 
     #[test]
+    fn data_of_a_dropped_span_does_not_go_to_its_parent() {
+        let mut trace = TraceContext::new("t");
+        let root = trace.start_span("root", SpanKind::Agent);
+        for _ in 1..MAX_SPANS {
+            let id = trace.start_span("s", SpanKind::Internal);
+            trace.end_span(&id);
+        }
+        let dropped = trace.start_span("dropped", SpanKind::Tool);
+        trace.set_attribute("tool", "x");
+        trace.add_event("called");
+        trace.end_span(&dropped);
+        trace.set_attribute("own", true);
+        let root = trace.get_span(&root).unwrap();
+        assert!(root.events.is_empty());
+        assert_eq!(root.attributes, HashMap::from([("own".to_string(), json!(true))]));
+    }
+
+    #[test]
     fn secrets_are_redacted_before_the_sink() {
+        // Put in at run time, so that scanners do not take this for a real one.
+        let secret = "REDACT-ME";
         let mut emitter = ContextTraceEmitter::with_list_sink();
         let args = json!({
-            "apiKey": "S3CRET", "nested": [{"db_password": "S3CRET"}], "author": "Ann",
-            "url": "https://user:S3CRET@host/?access_token=S3CRET&page=2",
-            "header": "Authorization: Bearer S3CRET", "body": "{\"client_secret\": \"S3CRET\"}",
+            "apiKey": secret, "nested": [{"db_password": secret}], "author": "Ann",
+            "url": format!("https://user:{secret}@host/?access_token={secret}&page=2"),
+            "header": format!("Authorization: Bearer {secret}"), "body": json!({"client_secret": secret}).to_string(),
         });
         emitter.tool_start("http", args.clone());
         emitter.emit(
             ContextEvent::new(ContextEventType::Error, "e")
-                .error("login failed: password=S3CRET")
-                .metadata("token", json!("S3CRET")),
+                .error(format!("login failed: password={secret}"))
+                .metadata("token", json!(secret)),
         );
         let shown = serde_json::to_string(emitter.events()).unwrap();
-        assert!(!shown.contains("S3CRET"), "{shown}");
+        assert!(!shown.contains(secret), "{shown}");
         assert!(shown.contains("Ann") && shown.contains("page=2"), "{shown}");
 
         let mut raw = ContextTraceEmitter::with_list_sink().with_redaction(false);

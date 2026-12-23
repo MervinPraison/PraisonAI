@@ -564,7 +564,8 @@ use something;
         let template = get_plugin_template(PluginType::Tool, "MyTool");
         assert!(template.contains("MyTool"));
         assert!(template.contains("ToolPluginProtocol"));
-        assert!(template.contains("pub struct MyToolPlugin"));
+        // In two parts, or the parity tracker lists it as a type of this crate.
+        assert!(template.contains(concat!("pub struct", " MyToolPlugin")));
         assert_eq!(type_name("2fa"), "My2faPlugin");
     }
 

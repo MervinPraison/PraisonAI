@@ -974,17 +974,20 @@ impl QueryRewriterAgent {
                 false => Ok(queries),
             }
         };
-        let one = || text::unquoted(&answer).to_string();
+        let one = || match text::unquoted(&answer) {
+            "" => Err(text::unusable("the model returned an empty query")),
+            query => Ok(query.to_string()),
+        };
         let result = match strategy {
             Hyde => RewriteResult::new(query, vec![expanded], strategy)
                 .with_hypothetical_document(answer.as_str()),
-            StepBack => RewriteResult::new(query, vec![expanded, one()], strategy)
-                .with_step_back_question(one()),
+            StepBack => RewriteResult::new(query, vec![expanded, one()?], strategy)
+                .with_step_back_question(one()?),
             SubQueries => {
                 RewriteResult::new(query, vec![expanded], strategy).with_sub_queries(list()?)
             }
             MultiQuery => RewriteResult::new(query, list()?, strategy),
-            Basic | Contextual | Auto => RewriteResult::new(query, vec![one()], strategy),
+            Basic | Contextual | Auto => RewriteResult::new(query, vec![one()?], strategy),
         };
         let result = match context {
             Some(context) => result.with_metadata("context", context),
@@ -1312,6 +1315,12 @@ mod tests {
         for useless in ["", "[]"] {
             let (result, _) = rewrite(RewriteStrategy::MultiQuery, useless, None).await;
             assert!(result.unwrap_err().llm_failure().is_some());
+        }
+        for strategy in [RewriteStrategy::Basic, RewriteStrategy::StepBack] {
+            for useless in ["\"\"", "' '", "“”"] {
+                let (result, _) = rewrite(strategy, useless, None).await;
+                assert!(result.unwrap_err().llm_failure().is_some(), "{strategy:?} {useless}");
+            }
         }
     }
 

@@ -227,6 +227,11 @@ fn sources_with_config(arr: &[Value]) -> Option<ResolvedValue> {
     Some(ResolvedValue::Dict(config))
 }
 
+/// Two names of one setting: in a preset, and in the config that it is for.
+/// A config with both cannot be read, so an override replaces either.
+const SAME_SETTING: [(&str, &str); 2] =
+    [("max_iter", "max_iterations"), ("provider", "search_provider")];
+
 /// `[preset]` or `[preset, {overrides}]`
 fn preset_with_overrides(arr: &[Value], options: &ResolveOptions) -> Option<ResolvedValue> {
     match arr {
@@ -237,6 +242,13 @@ fn preset_with_overrides(arr: &[Value], options: &ResolveOptions) -> Option<Reso
                 Value::Object(config) => config,
                 _ => return None,
             };
+            for (key, other) in SAME_SETTING {
+                if overrides.contains_key(key) {
+                    config.remove(other);
+                } else if overrides.contains_key(other) {
+                    config.remove(key);
+                }
+            }
             config.extend(overrides.clone());
             Some(ResolvedValue::Dict(config.into_iter().collect()))
         }
@@ -542,6 +554,24 @@ mod tests {
         assert_eq!(execution.max_iterations, 5);
         let web: WebConfig = read(resolve_web(&json!("tavily")));
         assert_eq!(web.search_provider, WebSearchProvider::Tavily);
+    }
+
+    /// Reading the config used to fail with "duplicate field".
+    #[test]
+    fn an_override_replaces_the_preset_under_either_name() {
+        use crate::config::{ExecutionConfig, WebConfig, WebSearchProvider};
+        for name in ["max_iter", "max_iterations"] {
+            let value = resolve_execution(&json!(["fast", {name: 7}])).to_json();
+            assert_eq!(value["timeout_secs"], 60, "the rest of the preset stays");
+            let execution: ExecutionConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(execution.max_iterations, 7, "{name}");
+        }
+        for name in ["provider", "search_provider"] {
+            let value = resolve_web(&json!(["tavily", {name: "bing"}])).to_json();
+            let web: WebConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(web.search_provider, WebSearchProvider::Bing, "{name}");
+            assert_eq!(web.max_results, 10);
+        }
     }
 
     #[test]

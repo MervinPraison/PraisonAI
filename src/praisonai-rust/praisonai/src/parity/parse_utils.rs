@@ -231,15 +231,56 @@ pub fn clean_whitespace(text: &str) -> String {
 ///
 /// `None` if there is none. What is returned always parses.
 pub fn extract_json(text: &str) -> Option<&str> {
-    // Text full of unclosed brackets would otherwise take quadratic time.
-    const MAX_ATTEMPTS: usize = 1000;
-    text.match_indices(['{', '[']).take(MAX_ATTEMPTS).find_map(|(start, _)| {
+    // Where a value starts that is known to be broken. Without this, text full
+    // of unclosed brackets would take quadratic time.
+    let mut broken = HashSet::new();
+    text.match_indices(['{', '[']).find_map(|(start, _)| {
+        if broken.contains(&start) {
+            return None;
+        }
         let rest = &text[start..];
         let mut values =
             serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
-        values.next()?.ok()?;
-        Some(&rest[..values.byte_offset()])
+        match values.next()? {
+            Ok(_) => Some(&rest[..values.byte_offset()]),
+            Err(error) => {
+                // What is still open at the error is broken by it too.
+                let read = read_until(rest, &error);
+                broken.extend(open_brackets(read).into_iter().map(|open| start + open));
+                None
+            }
+        }
     })
+}
+
+/// What was read when `error` was found. The last byte can be the wrong one.
+fn read_until<'a>(json: &'a str, error: &serde_json::Error) -> &'a [u8] {
+    let lines_before: usize =
+        json.split_inclusive('\n').take(error.line().saturating_sub(1)).map(str::len).sum();
+    &json.as_bytes()[..(lines_before + error.column()).min(json.len())]
+}
+
+/// Where the arrays and objects start that are not closed at the end of `json`.
+/// One that starts with the last byte is left out: it may be what is wrong with
+/// the others, and fine itself.
+fn open_brackets(json: &[u8]) -> Vec<usize> {
+    let mut open = Vec::new();
+    let (mut in_string, mut escaped) = (false, false);
+    for (position, byte) in json.iter().enumerate() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => in_string = !in_string,
+            _ if in_string => {}
+            b'{' | b'[' => open.push(position),
+            b'}' | b']' => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    open.retain(|position| position + 1 < json.len());
+    open
 }
 
 // =============================================================================
@@ -397,6 +438,30 @@ mod tests {
             Some("[1, 2, 3]")
         );
         assert_eq!(extract_json("no json here"), None);
+    }
+
+    /// The search used to stop after 1,000 brackets.
+    #[test]
+    fn json_after_many_unclosed_brackets_is_found() {
+        let found = "{\"answer\":42}";
+        for noise in ["[", "{", "{\"a\":[", "[\"", "[\"[\",\n", "[1,\n{\"é\": \"\\\"[\"}, "] {
+            // Trying each bracket up to the end would take minutes.
+            let text = noise.repeat(100_000);
+            assert!(extract_json(&(text + "\n" + found)).is_some(), "{noise}");
+        }
+        for noise in ["[", "{", "{\"a\":["] {
+            assert_eq!(extract_json(&(noise.repeat(1_000) + found)), Some(found), "{noise}");
+        }
+    }
+
+    #[test]
+    fn a_broken_value_does_not_hide_what_is_in_or_after_it() {
+        // Closed before the error, right at the error, and inside a string.
+        assert_eq!(extract_json("[[1], [2] x"), Some("[1]"));
+        assert_eq!(extract_json("{\"a\" [1]"), Some("[1]"));
+        assert_eq!(extract_json("{[1]"), Some("[1]"));
+        assert_eq!(extract_json("[\"so: {\"answer\":42}"), Some("{\"answer\":42}"));
+        assert_eq!(extract_json("[\n\"é\",\n{\"a\"\n[1]"), Some("[1]"));
     }
 
     #[test]

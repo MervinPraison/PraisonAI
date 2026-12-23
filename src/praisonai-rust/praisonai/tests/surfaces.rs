@@ -411,18 +411,57 @@ fn plugin_templates_are_safe_and_typed() {
 
 // --- telemetry, handoff -----------------------------------------------------
 
+/// Every variable that switches telemetry off.
+const OPT_OUTS: [&str; 4] = [
+    "DO_NOT_TRACK",
+    "PRAISONAI_TELEMETRY_DISABLED",
+    "PRAISONAI_DISABLE_TELEMETRY",
+    "PRAISONAI_PERFORMANCE_DISABLED",
+];
+
+/// Set in the process that [`runs_alone`] starts, to the opt-out it was given.
+const ALONE: &str = "SURFACES_TEST_ALONE";
+
+/// Run one test of this file in its own process, with no opt-out except the
+/// given one, whatever the environment of this process says.
+fn runs_alone(test: &str, opt_out: &str) {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", test]).env(ALONE, opt_out);
+    for name in OPT_OUTS {
+        child.env_remove(name);
+    }
+    if !opt_out.is_empty() {
+        child.env(opt_out, "1");
+    }
+    let output = child.output().unwrap();
+    let shown = String::from_utf8_lossy(&output.stdout);
+    // A name that matches no test succeeds too.
+    assert!(output.status.success() && shown.contains("1 passed"), "{opt_out}: {shown}");
+}
+
 #[test]
 fn an_opt_out_beats_enable_telemetry() {
-    let _guard = globals();
+    let Ok(opt_out) = std::env::var(ALONE) else {
+        for opt_out in OPT_OUTS.into_iter().chain([""]) {
+            runs_alone("an_opt_out_beats_enable_telemetry", opt_out);
+        }
+        return;
+    };
     telemetry_funcs::enable_telemetry();
-    assert!(telemetry_funcs::is_telemetry_enabled());
-    for name in ["PRAISONAI_TELEMETRY_DISABLED", "PRAISONAI_DISABLE_TELEMETRY", "DO_NOT_TRACK"] {
-        std::env::set_var(name, "1");
-        telemetry_funcs::enable_telemetry();
-        let enabled = telemetry_funcs::is_telemetry_enabled();
-        std::env::remove_var(name);
-        assert!(!enabled, "{name}");
+    assert_eq!(telemetry_funcs::is_telemetry_enabled(), opt_out.is_empty());
+}
+
+/// Alone, so that nothing else has made the global instance.
+#[test]
+fn telemetry_cleanup_does_not_need_the_global_instance() {
+    if std::env::var(ALONE).is_err() {
+        return runs_alone("telemetry_cleanup_does_not_need_the_global_instance", "");
     }
+    let recorded = || praisonai::telemetry::get_collector().events().len();
+    telemetry_funcs::MinimalTelemetry::new().track_error("io", "x");
+    assert_eq!(recorded(), 1);
+    telemetry_funcs::cleanup_telemetry_resources();
+    assert_eq!(recorded(), 0);
 }
 
 #[test]

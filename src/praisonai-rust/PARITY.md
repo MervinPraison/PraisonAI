@@ -1,6 +1,6 @@
 # Rust Feature Parity Tracker
 
-> **Python Features:** 433 | **Rust Features:** 727 | **Parity:** 66.3%
+> **Python Features:** 433 | **Rust Features:** 726 | **Parity:** 66.3%
 
 > [!IMPORTANT]
 > **What this measures:** whether a matching *exported symbol name* exists in the
@@ -15,7 +15,7 @@
 | Metric | Count |
 |--------|-------|
 | Python Core Features | 433 |
-| Rust Features | 727 |
+| Rust Features | 726 |
 | **Actual Gap Count** | **146** |
 | Language Limitations (N/A) | 4 |
 | **Parity** | **66.3%** |
@@ -327,7 +327,6 @@
 - ✅ `MultiAgentOutputConfig`
 - ✅ `MultiAgentOutputPreset`
 - ✅ `MultiAgentPlanningConfig`
-- ✅ `MyToolPlugin`
 - ✅ `NO_CONTEXT_ANSWER`
 - ✅ `OCRAgent`
 - ✅ `OCRAgentBuilder`

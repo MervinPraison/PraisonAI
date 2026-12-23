@@ -9,9 +9,9 @@
 //! Events stay in this process: they go to [`crate::telemetry::get_collector`],
 //! which keeps the newest ones in memory. Nothing is sent anywhere.
 //!
-//! `PRAISONAI_TELEMETRY_DISABLED`, `PRAISONAI_DISABLE_TELEMETRY` or
-//! `DO_NOT_TRACK` set to `1`, `true` or `yes` switch telemetry off, and
-//! [`enable_telemetry`] cannot override them.
+//! Environment variables can switch telemetry off, see
+//! [`crate::telemetry::is_opted_out`], and [`enable_telemetry`] cannot override
+//! them.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -265,9 +265,8 @@ pub fn is_performance_mode() -> bool {
 
 /// Drop the recorded events
 pub fn cleanup_telemetry_resources() {
-    if let Some(telemetry) = TELEMETRY_INSTANCE.get() {
-        telemetry.cleanup();
-    }
+    // Not through the global instance: any other one records there too.
+    get_collector().clear();
     tracing::info!("Telemetry resources cleaned up");
 }
 
@@ -343,9 +342,28 @@ mod tests {
         LOCK.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// [`globals`] for a test that needs telemetry on. If the environment turns
+    /// it off, `None`, after the test passed in a process without those
+    /// variables.
+    fn telemetry_on(test: &str) -> Option<MutexGuard<'static, ()>> {
+        if !is_opted_out() {
+            return Some(globals());
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", &format!("parity::telemetry_funcs::tests::{test}")]);
+        for name in crate::telemetry::OPT_OUT_VARS {
+            child.env_remove(name);
+        }
+        let output = child.output().unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout);
+        // A name that matches no test succeeds too.
+        assert!(output.status.success() && shown.contains("1 passed"), "{shown}");
+        None
+    }
+
     #[test]
     fn events_reach_the_collector_unless_disabled() {
-        let _guard = globals();
+        let Some(_guard) = telemetry_on("events_reach_the_collector_unless_disabled") else { return };
         let mut telemetry = MinimalTelemetry::with_session_id("events_reach");
         let recorded = || -> Vec<TelemetryEvent> {
             let mut events = get_collector().events();
@@ -373,7 +391,7 @@ mod tests {
 
     #[test]
     fn a_context_is_tracked_once() {
-        let _guard = globals();
+        let Some(_guard) = telemetry_on("a_context_is_tracked_once") else { return };
         TelemetryContext::new("tracked_once").complete();
         drop(TelemetryContext::new("tracked_once"));
         let mut events = get_collector().events();
@@ -384,7 +402,7 @@ mod tests {
 
     #[test]
     fn test_minimal_telemetry_creation() {
-        let _guard = globals();
+        let Some(_guard) = telemetry_on("test_minimal_telemetry_creation") else { return };
         let telemetry = MinimalTelemetry::new();
         assert!(telemetry.is_enabled());
         assert!(!telemetry.session_id().is_empty());
@@ -392,7 +410,7 @@ mod tests {
 
     #[test]
     fn test_telemetry_enable_disable() {
-        let _guard = globals();
+        let Some(_guard) = telemetry_on("test_telemetry_enable_disable") else { return };
         let mut telemetry = MinimalTelemetry::new();
         assert!(telemetry.is_enabled());
 
@@ -431,7 +449,7 @@ mod tests {
 
     #[test]
     fn test_global_telemetry_functions() {
-        let _guard = globals();
+        let Some(_guard) = telemetry_on("test_global_telemetry_functions") else { return };
         // Test enable/disable
         enable_telemetry();
         assert!(is_telemetry_enabled());

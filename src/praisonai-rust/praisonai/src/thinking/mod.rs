@@ -448,15 +448,17 @@ impl ThinkingTracker {
             return;
         };
         let time_seconds = if time_seconds.is_finite() { time_seconds.max(0.0) } else { 0.0 };
-        self.total_tokens_used = self
-            .total_tokens_used
-            .saturating_sub(usage.tokens_used)
-            .saturating_add(tokens_used);
         self.total_time_seconds += time_seconds - usage.time_seconds;
-
-        usage.tokens_used = tokens_used;
+        let earlier_tokens = std::mem::replace(&mut usage.tokens_used, tokens_used);
         usage.time_seconds = time_seconds;
         usage.ended_at = Some(Instant::now());
+
+        self.total_tokens_used = if self.total_tokens_used == usize::MAX {
+            // The total stopped at its limit, so nothing can be subtracted from it.
+            self.sessions.iter().fold(0, |total, s| total.saturating_add(s.tokens_used))
+        } else {
+            self.total_tokens_used.saturating_sub(earlier_tokens).saturating_add(tokens_used)
+        };
     }
 
     /// Get the number of sessions.
@@ -691,5 +693,7 @@ mod tests {
         let other = tracker.start_session(1_000, None, 0.5);
         tracker.end_session(other, usize::MAX, 1.0);
         assert_eq!(tracker.total_tokens_used, usize::MAX);
+        tracker.end_session(other, 0, 1.0);
+        assert_eq!(tracker.total_tokens_used, 300, "the other session still counts");
     }
 }

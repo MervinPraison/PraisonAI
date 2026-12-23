@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use crate::sync::{read, write};
 
 /// Environment variables that turn telemetry off. Same as the Python SDK.
-const OPT_OUT_VARS: [&str; 4] = [
+pub(crate) const OPT_OUT_VARS: [&str; 4] = [
     "DO_NOT_TRACK",
     "PRAISONAI_TELEMETRY_DISABLED",
     "PRAISONAI_DISABLE_TELEMETRY",

@@ -671,19 +671,21 @@ impl From<SearchResultItem> for ContextChunk {
 /// first one is too long it is truncated instead, so the best match is used.
 fn fit_chunks(chunks: Vec<ContextChunk>, max_tokens: usize) -> Vec<ContextChunk> {
     let mut fitting: Vec<ContextChunk> = Vec::new();
-    let mut left = max_tokens;
     for mut chunk in chunks {
-        let label = estimate_tokens(&format!("\n\n[{}] ", fitting.len() + 1));
         if fitting.is_empty() {
-            chunk.content = truncate_context(&chunk.content, left.saturating_sub(label));
-            if chunk.content.trim_end_matches('.').is_empty() {
-                return fitting;
+            let label = numbered(1, "");
+            let cut = truncate_context(&numbered(1, &chunk.content), max_tokens);
+            match cut.strip_prefix(&label) {
+                Some(content) if !content.trim_end_matches('.').is_empty() => {
+                    chunk.content = content.to_string();
+                }
+                _ => return fitting,
             }
         }
-        let cost = label + estimate_tokens(&chunk.content);
-        if cost <= left {
-            left -= cost;
-            fitting.push(chunk);
+        fitting.push(chunk);
+        // Counted as a whole: the parts, each rounded up, can add up to more.
+        if estimate_tokens(&build_context(&fitting)) > max_tokens {
+            fitting.pop();
         }
     }
     fitting
@@ -758,9 +760,14 @@ pub fn build_context(chunks: &[ContextChunk]) -> String {
     chunks
         .iter()
         .enumerate()
-        .map(|(i, chunk)| format!("[{}] {}", i + 1, chunk.content))
+        .map(|(i, chunk)| numbered(i + 1, &chunk.content))
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// One chunk as it appears in the context.
+fn numbered(number: usize, content: &str) -> String {
+    format!("[{number}] {content}")
 }
 
 /// Truncate context to fit token limit. The result, with the "..." that marks
@@ -1129,7 +1136,7 @@ mod tests {
             RAGConfig::new().strategy(RetrievalStrategy::MultiQuery),
             RAGConfig::new().strategy(RetrievalStrategy::Hybrid), // the retriever is not
             RAGConfig::new().top_k(0),
-            RAGConfig::new().max_context_tokens(2),
+            RAGConfig::new().max_context_tokens(1),
         ];
         let mut pipelines: Vec<RAG> = configs
             .into_iter()
@@ -1150,13 +1157,24 @@ mod tests {
             let chunks = texts.iter().map(|t| ContextChunk::new(t.as_str(), "s", 1.0)).collect();
             let context = build_context(&fit_chunks(chunks, budget));
             assert!(estimate_tokens(&context) <= budget, "{budget}: {context}");
-            // 2 tokens for "[1] ", and 3 for one character with "...".
-            assert_eq!(context.is_empty(), budget < 5, "{budget}: {context}");
+            // "[1] 日..." is the shortest and costs 4 tokens.
+            assert_eq!(context.is_empty(), budget < 4, "{budget}: {context}");
         }
         // The long second chunk is skipped and the numbers stay consecutive.
         let chunks = texts.iter().skip(1).rev().map(|t| ContextChunk::new(t.as_str(), "s", 1.0));
         let context = build_context(&fit_chunks(chunks.collect(), 10));
         assert_eq!(context, "[1] tiny\n\n[2] short");
+    }
+
+    #[test]
+    fn a_context_that_costs_the_whole_budget_fits() {
+        for texts in [&["a"][..], &["tiny", "short"], &["a", "b", "c", "d"]] {
+            let chunks: Vec<_> = texts.iter().map(|t| ContextChunk::new(*t, "s", 1.0)).collect();
+            let whole = build_context(&chunks);
+            let budget = estimate_tokens(&whole);
+            assert_eq!(build_context(&fit_chunks(chunks.clone(), budget)), whole);
+            assert_ne!(build_context(&fit_chunks(chunks, budget - 1)), whole);
+        }
     }
 
     #[test]

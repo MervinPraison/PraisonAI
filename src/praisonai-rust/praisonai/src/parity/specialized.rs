@@ -607,16 +607,36 @@ impl AutoRagAgent {
     ///
     /// With an `embedding_model` this is an error inside an async runtime.
     pub fn index(&mut self) -> std::result::Result<(), String> {
-        let calls_api = self.config.embedding_model.is_some();
-        wait(calls_api, "AutoRagAgent::aindex", self.aindex()).map_err(|e| e.to_string())
+        let indexed = if self.config.embedding_model.is_some() {
+            crate::blocking::block_on("AutoRagAgent::aindex", self.aindex())
+        } else {
+            self.empty_knowledge()
+                .and_then(|knowledge| add_files(knowledge, &self.sources))
+                .map(|knowledge| self.knowledge = Some(Arc::new(knowledge)))
+        };
+        indexed.map_err(|e| e.to_string())
     }
 
     /// Read all sources, and embed them if there is an `embedding_model`.
+    /// Needs a tokio runtime, whose other tasks go on while files are read.
     ///
     /// # Errors
     ///
     /// Fails if a source cannot be read, naming it, and nothing is indexed then.
     pub async fn aindex(&mut self) -> Result<()> {
+        let (knowledge, sources) = (self.empty_knowledge()?, self.sources.clone());
+        let mut knowledge = tokio::task::spawn_blocking(move || add_files(knowledge, &sources))
+            .await
+            .map_err(|e| Error::io(format!("reading the sources stopped: {e}")))??;
+        if self.config.embedding_model.is_some() {
+            knowledge.index().await?;
+        }
+        self.knowledge = Some(Arc::new(knowledge));
+        Ok(())
+    }
+
+    /// Forget the index, and set up a new one without documents.
+    fn empty_knowledge(&mut self) -> Result<Knowledge> {
         self.knowledge = None;
         if self.sources.is_empty() {
             return Err(Error::config("there are no sources to index"));
@@ -644,15 +664,7 @@ impl AutoRagAgent {
             let embedder = EmbeddingAgent::new().model(model).build()?;
             builder = builder.embedding_provider(Arc::new(embedder));
         }
-        let mut knowledge = builder.build()?;
-        for source in &self.sources {
-            knowledge.add_file(source)?;
-        }
-        if self.config.embedding_model.is_some() {
-            knowledge.index().await?;
-        }
-        self.knowledge = Some(Arc::new(knowledge));
-        Ok(())
+        builder.build()
     }
 
     /// Like [`aquery`](Self::aquery), waiting for the result.
@@ -695,6 +707,14 @@ impl AutoRagAgent {
     pub fn sources(&self) -> &[String] {
         &self.sources
     }
+}
+
+/// Read files into `knowledge`. This blocks the thread.
+fn add_files(mut knowledge: Knowledge, sources: &[String]) -> Result<Knowledge> {
+    for source in sources {
+        knowledge.add_file(source)?;
+    }
+    Ok(knowledge)
 }
 
 /// Wait for a future. Only one that calls an API needs a runtime; the others
@@ -969,6 +989,27 @@ mod tests {
         futures::executor::block_on(async {
             agent.index().unwrap();
             assert_eq!(agent.query("ferry").unwrap().len(), 1);
+        });
+    }
+
+    /// The only thread for blocking work is busy until another task runs, so
+    /// this ends only if `aindex` reads there and lets that task run.
+    #[test]
+    fn auto_rag_reads_files_without_stopping_other_tasks() {
+        let dir = crate::fsutil::TempDir::new();
+        let mut agent = AutoRagAgent::new(AutoRagConfig::default());
+        agent.add_source(dir.write("a.txt", "The ferry leaves at nine.").display().to_string());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (free, busy) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || busy.recv());
+            let other = tokio::spawn(async move { free.send(()) });
+            agent.aindex().await.unwrap();
+            assert!(other.is_finished(), "aindex kept the thread to itself");
+            assert_eq!(agent.aquery("ferry").await.unwrap().len(), 1);
         });
     }
 

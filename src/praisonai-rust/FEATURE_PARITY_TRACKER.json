@@ -6,7 +6,7 @@
   "status": "IN_PROGRESS",
   "summary": {
     "pythonCoreFeatures": 433,
-    "rustFeatures": 727,
+    "rustFeatures": 726,
     "gapCount": 150,
     "parityPercentage": 65.4
   },
@@ -755,7 +755,6 @@
       "MultiAgentOutputConfig",
       "MultiAgentOutputPreset",
       "MultiAgentPlanningConfig",
-      "MyToolPlugin",
       "NO_CONTEXT_ANSWER",
       "OCRAgent",
       "OCRAgentBuilder",
@@ -1942,7 +1941,6 @@
       "parity": [],
       "planning": [],
       "plugins": [
-        "MyToolPlugin",
         "PluginRegistry",
         "disable_plugins",
         "enable_plugins",
