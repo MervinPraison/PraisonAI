@@ -132,8 +132,9 @@ def _crawl_with_crawl4ai(urls: List[str]) -> List[Dict[str, Any]]:
         if loop.is_running():
             # If we're already in an async context, create a new task
             import concurrent.futures
+            from ..trace.context_events import copy_context_to_callable
             with concurrent.futures.ThreadPoolExecutor() as executor:
-                future = executor.submit(asyncio.run, _crawl_async())
+                future = executor.submit(copy_context_to_callable(asyncio.run), _crawl_async())
                 return future.result()
         else:
             return loop.run_until_complete(_crawl_async())

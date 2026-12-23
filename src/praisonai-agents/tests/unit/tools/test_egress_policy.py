@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import sys
+import types
 
 import pytest
 
@@ -90,3 +92,81 @@ def test_agent_tool_calls_run_under_agent_policy():
     assert result == "blocked"
     # Outside the tool loop the agent's policy is not active.
     assert is_safe_http_url("https://evil.example.net/")
+
+
+def test_nested_scope_can_narrow_but_not_widen():
+    outer = _engine(allow_hosts=["*.mycorp.com"])
+    inner = _engine(allow_hosts=["docs.mycorp.com", "evil.example.net"])
+    with egress_policy_scope(outer), egress_policy_scope(inner):
+        assert is_safe_http_url("https://docs.mycorp.com/")
+        assert not is_safe_http_url("https://evil.example.net/")
+        assert not is_safe_http_url("https://api.mycorp.com/")
+    with egress_policy_scope(outer), egress_policy_scope(None):
+        assert not is_safe_http_url("https://evil.example.net/")
+
+
+def test_crawl4ai_worker_keeps_the_policy_inside_a_running_loop(monkeypatch):
+    """The crawler runs on its own thread there; requests it makes stay covered."""
+    from praisonaiagents.tools import web_crawl_tools
+
+    seen = {}
+
+    class Crawler:
+        crawler_strategy = types.SimpleNamespace(set_hook=lambda *a: None)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def arun(self, url):
+            seen[url] = is_safe_http_url("https://evil.example.net/")
+            return types.SimpleNamespace(error_message="", markdown="page", title="t")
+
+    monkeypatch.setitem(sys.modules, "crawl4ai", types.SimpleNamespace(AsyncWebCrawler=Crawler))
+
+    async def crawl():
+        with egress_policy_scope(_engine(allow_hosts=["docs.mycorp.com"])):
+            return web_crawl_tools._crawl_with_crawl4ai(
+                ["https://docs.mycorp.com/", "https://evil.example.net/"]
+            )
+
+    allowed, blocked = asyncio.run(crawl())
+    assert allowed["content"] == "page"
+    assert "blocked" in blocked["error"]
+    assert seen == {"https://docs.mycorp.com/": False}
+
+
+def test_brave_search_checks_the_policy(monkeypatch):
+    from praisonaiagents.tools import web_search
+
+    sent = []
+
+    def get(url, **kwargs):
+        sent.append(url)
+        return types.SimpleNamespace(raise_for_status=lambda: None, json=lambda: {})
+
+    monkeypatch.setitem(sys.modules, "requests", types.SimpleNamespace(get=get))
+    with egress_policy_scope(_engine(allow_hosts=["docs.mycorp.com"])):
+        with pytest.raises(EgressBlockedError):
+            web_search._search_brave("q")
+    assert sent == []
+    with egress_policy_scope(_engine(allow_hosts=["api.search.brave.com"])):
+        assert web_search._search_brave("q") == []
+    assert len(sent) == 1
+
+
+def test_isolated_code_tool_calls_keep_the_policy():
+    from praisonaiagents.tools.python_tools import execute_code_with_tools
+    from praisonaiagents.tools.registry import ToolRegistry
+    from praisonaiagents.tools.tool_proxy import LocalProcessBridge
+
+    registry = ToolRegistry()
+    registry.register(fetch_url, name="fetch_url")
+    with egress_policy_scope(_engine(allow_hosts=["docs.mycorp.com"])):
+        result = execute_code_with_tools(
+            "[fetch_url(u) for u in ('https://docs.mycorp.com/', 'https://evil.example.net/')]",
+            allowed_tools=["fetch_url"], registry=registry, bridge=LocalProcessBridge(),
+        )
+    assert result["result"] == str(["ok", "blocked"]), result  # crosses the pipe as text

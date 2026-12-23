@@ -267,6 +267,7 @@ def _search_brave(query: str, max_results: int = 5, extra_snippets: bool = True)
         extra_snippets: Include extra snippets for richer content (True by default).
     """
     import requests
+    from .url_safety import check_egress_host
     
     url = "https://api.search.brave.com/res/v1/web/search"
     headers = {
@@ -280,6 +281,7 @@ def _search_brave(query: str, max_results: int = 5, extra_snippets: bool = True)
         "result_filter": "web"
     }
     
+    check_egress_host("api.search.brave.com", purpose="web_search")
     response = requests.get(url, headers=headers, params=params, timeout=10)
     response.raise_for_status()
     data = response.json()

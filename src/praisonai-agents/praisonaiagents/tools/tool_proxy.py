@@ -541,11 +541,16 @@ def _pump_bridge(process, allowed, registry, timeout, max_output_size, policy_ho
     import json
     import threading
 
+    from .url_safety import _egress_policies
+
     outcome: Dict[str, Any] = {}
     captured_stdout: list = []
     policy_error: list = []
+    egress_policies = _egress_policies.get()
 
     def _drive():
+        # Tool calls run on this thread, under the caller's egress policy.
+        _egress_policies.set(egress_policies)
         # Reads the child's stdout and services tool-call requests. Runs in its
         # own thread so the parent can enforce the wall-clock timeout by killing
         # the child. Do NOT use process.communicate() here: it would consume the

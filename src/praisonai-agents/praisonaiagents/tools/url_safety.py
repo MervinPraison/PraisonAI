@@ -96,7 +96,8 @@ class EgressBlockedError(UnsafeURLError):
     """An outbound host was refused by the active network egress policy."""
 
 
-_egress_policy: contextvars.ContextVar = contextvars.ContextVar("praisonai_egress_policy", default=None)
+# Engines in force, outermost first. Each one must allow the host.
+_egress_policies: contextvars.ContextVar = contextvars.ContextVar("praisonai_egress_policies", default=())
 
 
 def _governs_network(engine) -> bool:
@@ -117,35 +118,43 @@ def _governs_network(engine) -> bool:
 def egress_policy_scope(engine):
     """Enforce ``engine.check_network`` on every URL checked in this context.
 
-    The agent tool loop enters this with ``agent.policy``; build the
-    policy with ``create_network_policy(allow_hosts=[...], deny_hosts=[...])``.
-    Engines without ``net:`` rules leave egress unchanged.
+    The agent tool loop enters this with ``agent.policy``::
+
+        engine = PolicyEngine()
+        engine.add_policy(create_network_policy(allow_hosts=["api.example.com"]))
+        agent.policy = engine
+
+    Scopes nest: an agent called from another agent's tool can narrow the outer
+    policy but not widen it. Engines without ``net:`` rules leave egress
+    unchanged.
+
+    Covers tools that check URLs through this module, and Brave search. Not
+    covered: search and crawl provider libraries (Tavily, Exa, You.com,
+    DuckDuckGo), MCP connections, shell commands and model calls.
     """
     if engine is None or not _governs_network(engine):
         yield
         return
-    token = _egress_policy.set(engine)
+    token = _egress_policies.set((*_egress_policies.get(), engine))
     try:
         yield
     finally:
-        _egress_policy.reset(token)
+        _egress_policies.reset(token)
 
 
 def check_egress_host(host: str, *, purpose: str = "http") -> None:
-    """Raise :class:`EgressBlockedError` if the active egress policy denies *host*."""
-    engine = _egress_policy.get()
-    if engine is None:
-        return
-    try:
-        verdict = engine.check_network(host, {"purpose": purpose})
-    except Exception as exc:  # fail closed: the operator opted into enforcement
-        raise EgressBlockedError(f"Egress to {host!r} blocked: policy check failed ({exc})") from None
-    if not getattr(verdict, "allowed", False):
-        reason = getattr(verdict, "reason", None) or "denied by egress policy"
-        raise EgressBlockedError(
-            f"Egress to {host!r} blocked: {reason}. To allow it, add the host to "
-            f"create_network_policy(allow_hosts=[...]) on the agent's policy."
-        )
+    """Raise :class:`EgressBlockedError` if an active egress policy denies *host*."""
+    for engine in _egress_policies.get():
+        try:
+            verdict = engine.check_network(host, {"purpose": purpose})
+        except Exception as exc:  # fail closed: the operator opted into enforcement
+            raise EgressBlockedError(f"Egress to {host!r} blocked: policy check failed ({exc})") from None
+        if not getattr(verdict, "allowed", False):
+            reason = getattr(verdict, "reason", None) or "denied by egress policy"
+            raise EgressBlockedError(
+                f"Egress to {host!r} blocked: {reason}. To allow it, add the host to "
+                f"create_network_policy(allow_hosts=[...]) on the agent's policy."
+            )
 
 
 def _pin(url: str, allowlist: FrozenSet[str], allow_local: Optional[bool]):
