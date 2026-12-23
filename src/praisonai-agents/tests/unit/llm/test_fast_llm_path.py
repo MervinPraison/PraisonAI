@@ -916,6 +916,32 @@ def test_replaced_sdk_parts_are_noticed_and_forgotten(monkeypatch, target, name,
     assert not _fast_client._sdk_patched()
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("target", ["httpx.Client.send", "openai.resources.chat.completions.Completions.create"])
+def test_code_replaced_inside_a_function_is_noticed_and_forgotten(monkeypatch, target, wrapped):
+    """``function.__code__ = ...`` changes what runs while the class keeps the same attributes."""
+    import inspect
+    import openai  # noqa: F401 - the check looks at loaded modules
+    if target.startswith("httpx."):
+        module, cls = _http_module("httpx"), "Client"
+    else:
+        module, cls = importlib.import_module("openai.resources.chat.completions"), "Completions"
+    function = vars(getattr(module, cls))[target.rpartition(".")[2]]
+    if wrapped:  # create is a decorated function: change the one inside
+        function = inspect.unwrap(function)
+    assert not _fast_client._sdk_patched()
+    code = function.__code__
+    free = ", ".join(code.co_freevars) or "()"
+    scope = {}
+    exec("def outer():\n " + "".join(f"{v} = " for v in code.co_freevars) + "None\n"
+         f" def traced(*args, **kwargs):\n  {free}\n return traced\n", scope)
+    monkeypatch.setattr(function, "__code__", scope["outer"]().__code__)
+    assert _fast_client._sdk_patched()
+    assert _fast_client._sdk_patched()  # and stays noticed
+    monkeypatch.setattr(function, "__code__", code)
+    assert not _fast_client._sdk_patched()
+
+
 @pytest.mark.parametrize("hooked", ["openai", "json"])
 def test_pending_import_hook_on_the_sdk_keeps_the_sdk_route(tmp_path, hooked):
     """ddtrace and wrapt patch openai when it is first imported: the SDK route must import it."""
