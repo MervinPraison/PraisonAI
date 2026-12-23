@@ -79,12 +79,15 @@ def _start(*calls):
 
 
 def _run_async(main):
-    """asyncio.run with a time limit that arms no timer on the turns' own tasks."""
+    """asyncio.run with a time limit that the turns cannot see, so they count as unlimited."""
 
     async def limited():
-        done, _ = await asyncio.wait({asyncio.ensure_future(main())}, timeout=LIMIT)
-        assert done, "turns are waiting for each other"
-        return done.pop().result()
+        task, ended = asyncio.ensure_future(main()), asyncio.Event()
+        task.add_done_callback(lambda _: ended.set())
+        asyncio.get_running_loop().call_later(LIMIT, ended.set)
+        await ended.wait()
+        assert task.done(), "turns are waiting for each other"
+        return task.result()
 
     return asyncio.run(limited())
 
@@ -606,6 +609,82 @@ def test_an_async_timeout_in_the_same_task_never_closes_a_cycle(timed, a_first):
             return await a.achat()
 
         assert await asyncio.gather(a.achat(give_up_on_b), b.achat(b_calls_a)) == ["a went on", "a"]
+
+    _run_async(main)
+
+
+async def _limit_wait_for(turn):
+    return await asyncio.wait_for(turn(), 0.2)
+
+
+async def _limit_wait_for_task(turn):
+    return await asyncio.wait_for(asyncio.create_task(turn()), 0.2)
+
+
+async def _limit_wait_then_cancel(turn):
+    """What agent.astart(timeout=) does."""
+    task = asyncio.ensure_future(turn())
+    done, _ = await asyncio.wait({task}, timeout=0.2)
+    if not done:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise asyncio.TimeoutError
+    return task.result()
+
+
+async def _limit_call_later(turn):
+    asyncio.get_running_loop().call_later(0.2, asyncio.current_task().cancel)
+    try:
+        return await turn()
+    except asyncio.CancelledError:
+        raise asyncio.TimeoutError
+
+
+async def _limit_around_gather(turn):
+    async def both():
+        return await asyncio.gather(turn(), asyncio.sleep(0))
+
+    return await asyncio.wait_for(both(), 0.2)
+
+
+async def _limit_around_task_group(turn):
+    if not hasattr(asyncio, "TaskGroup"):
+        pytest.skip("asyncio.TaskGroup needs Python 3.11")
+
+    async def group():
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(turn())
+
+    await asyncio.wait_for(group(), 0.2)
+
+
+@pytest.mark.parametrize("limited", [
+    _limit_wait_for, _limit_wait_for_task, _limit_wait_then_cancel,
+    _limit_call_later, _limit_around_gather, _limit_around_task_group,
+])
+@pytest.mark.parametrize("a_first", [True, False], ids=["limited-turn-waits-first", "limited-turn-waits-last"])
+def test_a_time_limit_around_the_whole_turn_never_closes_a_cycle(limited, a_first):
+    """a's turn runs out of time, so b gets its answer: refusing either call would be wrong."""
+    async def main():
+        a, b, a_busy, b_busy = Bot("a"), Bot("b"), asyncio.Event(), asyncio.Event()
+
+        async def a_calls_b():
+            a_busy.set()
+            await b_busy.wait()
+            await asyncio.sleep(0 if a_first else 0.02)
+            return await b.achat()
+
+        async def b_calls_a():
+            b_busy.set()
+            await a_busy.wait()
+            await asyncio.sleep(0.02 if a_first else 0)
+            return await a.achat()
+
+        async def a_turn():
+            with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                await limited(lambda: a.achat(a_calls_b))
+
+        assert await asyncio.gather(a_turn(), b.achat(b_calls_a)) == [None, "a"]
 
     _run_async(main)
 

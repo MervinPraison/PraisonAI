@@ -7,7 +7,8 @@ closed (close() or GC), maybe on another thread: so a plain Lock, not an RLock.
 
 A nested call that would close a cycle of waiting turns raises AgentTurnDeadlockError,
 if every wait in it is certain: made in the turn's own thread or asyncio task, or in a
-worker started through awaited(), with no timer to end it. All other calls just queue.
+worker started through awaited(), with no time limit to end it when it begins. All other
+calls just queue.
 """
 
 import asyncio
@@ -53,17 +54,43 @@ def _place():
         return threading.current_thread()
 
 
+def _futures(call, args=()):
+    """The futures and tasks that an asyncio callback acts on."""
+    held = [*args, call, getattr(call, "__self__", None), *getattr(call, "args", ())]
+    for cell in getattr(call, "__closure__", None) or ():
+        try:
+            held.append(cell.cell_contents)
+        except ValueError:  # not set yet
+            pass
+    # asyncio.timeout(), anyio's CancelScope and TaskGroup keep their task in an attribute
+    held += [getattr(o, name, None) for o in held for name in ("_task", "_host_task", "_parent_task")]
+    return [o for o in held if asyncio.isfuture(o)]
+
+
+def _has_time_limit(task, timers):
+    """Whether a pending timer acts on ``task`` or on anything that waits for it."""
+    timed = {f for t in timers for f in _futures(getattr(t, "_callback", None), getattr(t, "_args", None) or ())}
+    todo, seen = [task], set()
+    while todo:
+        future = todo.pop()
+        if future in timed:
+            return True
+        if future not in seen:
+            seen.add(future)
+            for callback, *_ in getattr(future, "_callbacks", None) or ():
+                todo += _futures(callback)
+    return False
+
+
 def _blocked_turn():
     """The enclosing turn if it surely cannot go on until this call returns, else None."""
     turn, place = _turn.get(), _place()
     if turn is None or turn.place is not place:
         return None
     if not isinstance(place, threading.Thread):
-        # Not certain if a timer may cancel the task (asyncio, anyio), or uvloop hides its timers.
+        # Not certain if a time limit may cancel the task, or uvloop hides its timers.
         timers = getattr(place.get_loop(), "_scheduled", None)
-        owners = [getattr(timer._callback, "__self__", None) for timer in timers or ()]
-        tasks = [getattr(o, name, None) for o in owners for name in ("_task", "_host_task")]
-        if timers is None or any(place is task for task in tasks):
+        if timers is None or _has_time_limit(place, timers):
             return None
     return turn
 
