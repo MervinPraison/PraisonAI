@@ -115,7 +115,7 @@ Simpler than competitors • Type-safe • Zero-cost abstractions • Blazing fa
 | `workflows/` | ~460 | AgentTeam, AgentFlow, Route, Parallel, Loop, Repeat |
 | `knowledge/` | ~1,100 | Knowledge types |
 | `rag/` | ~830 | RAG types |
-| `mcp/` | ~820 | MCP transport and security config |
+| `mcp/` | ~2,750 | MCP client (stdio, Streamable HTTP) and stdio server |
 | `guardrails/` | ~770 | Guardrails |
 | `session/` | ~630 | Sessions |
 | `hooks/` | ~610 | Hooks |

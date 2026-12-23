@@ -171,7 +171,8 @@ pub use rag::{
 // MCP integration
 pub use mcp::{
     ConnectionStatus, MCPBuilder, MCPCall, MCPCallResult, MCPConfig, MCPContent, MCPPrompt,
-    MCPResource, MCPServer, MCPTool, SecurityConfig, TransportConfig, TransportType, MCP,
+    MCPRemoteTool, MCPResource, MCPServer, MCPTool, SecurityConfig, TransportConfig,
+    TransportType, MCP,
 };
 
 // Protocol system
