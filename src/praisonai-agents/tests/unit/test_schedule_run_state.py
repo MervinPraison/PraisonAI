@@ -239,3 +239,24 @@ def test_loop_accepts_slotted_jobs_from_custom_store():
 
     assert callbacks == [job]
     assert job.last_run_at is not None
+
+
+
+def test_editor_snapshot_cannot_restore_an_older_reservation(open_store):
+    first = open_store()
+    first.add(_job())
+    now = time.time()
+    old = first.claim_due(now, "first", lease_seconds=1)[0]
+    editor = open_store()
+    edited = editor.get(old.id)
+    second = open_store()
+    newest = second.claim_due(now + 2, "second", lease_seconds=10)[0]
+
+    edited.message = "new reminder"
+    editor.update(edited)
+    ScheduleRunner(first).mark_run(old)
+
+    current = open_store().get(old.id)
+    assert current.message == "new reminder"
+    assert current._lease_until == newest._lease_until
+    assert current.run_count == newest.run_count

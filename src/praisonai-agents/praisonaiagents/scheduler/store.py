@@ -112,6 +112,23 @@ class _ScheduleStoreQueries:
         snapshot._claimed_hold = job.hold_until
         return snapshot
 
+    def _preserve_claim_state(self, job: ScheduleJob) -> None:
+        current = self._jobs.get(job.id)
+        if current is None or (current._lease_owner, current._lease_until) == (
+            getattr(job, "_lease_owner", None), getattr(job, "_lease_until", 0.0)
+        ):
+            return
+
+        # An operator may have loaded this job before a different runner
+        # claimed or completed it. Keep the new reservation and its accounting.
+        job._lease_owner = current._lease_owner
+        job._lease_until = current._lease_until
+        job._retiring = current._retiring
+        job.run_count = current.run_count
+        if job.schedule == current.schedule:
+            job.last_run_at = current.last_run_at
+            job.hold_until = current.hold_until
+
     def record_run_state(self, job: ScheduleJob) -> bool:
         """Persist the outcome of a run without overwriting a newer claim or edit."""
         return self._record_run_state(job, retire=False)
@@ -225,11 +242,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
             # for this job (written by a concurrent ``claim_due``) so a plain
             # ``update`` from a stale in-memory copy cannot silently drop it.
             self._reload_locked()
-            existing = self._jobs.get(job.id)
-            if existing is not None:
-                if not getattr(job, "_lease_until", 0.0):
-                    job._lease_until = getattr(existing, "_lease_until", 0.0) or 0.0
-                    job._lease_owner = getattr(existing, "_lease_owner", None)
+            self._preserve_claim_state(job)
             self._jobs[job.id] = job
             self._save_or_rollback(job.id)
 
