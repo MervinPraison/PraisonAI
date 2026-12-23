@@ -135,6 +135,42 @@ def test_lazy_models_can_be_pickled_subclassed_and_patched():
     assert main.TaskOutput is original
 
 
+@pytest.mark.parametrize("module, name", [("main", "TaskOutput"), ("main", "ReflectionOutput"), ("main", "BaseModel"),
+                                          ("llm.openai_client", "BaseModel")])
+def test_lazy_names_resolve_while_another_thread_holds_the_lazy_import_lock(tmp_path, module, name):
+    """agents/agents.py imports main.TaskOutput while it is itself being imported. A thread in
+    ``praisonaiagents.AgentTeam`` holds the shared lock and waits for that import: no deadlock."""
+    assert _run(tmp_path, f"""
+        import importlib, threading
+        from praisonaiagents._lazy import _cache_lock
+        module = importlib.import_module("praisonaiagents.{module}")
+        thread = threading.Thread(target=getattr, args=(module, {name!r}), daemon=True)
+        with _cache_lock:
+            thread.start()
+            thread.join(30)
+            print("deadlock" if thread.is_alive() else "resolved")
+    """) == "resolved"
+
+
+def test_type_checkers_still_see_the_real_names():
+    """The package is py.typed: a module ``__getattr__`` visible to mypy/pyright turns every typo into ``Any``."""
+    import ast
+    from praisonaiagents import main
+    for module, names in ((main, {"TaskOutput", "ReflectionOutput", "BaseModel", "ConfigDict"}),
+                          (openai_client, {"BaseModel", "ConfigDict"})):
+        with open(module.__file__, encoding="utf-8") as source:
+            body = ast.parse(source.read()).body
+        seen = set()
+        for node in body:
+            typing_only = isinstance(node, ast.If) and getattr(node.test, "id", None) == "TYPE_CHECKING"
+            for statement in node.body if typing_only else [node]:
+                if isinstance(statement, (ast.Import, ast.ImportFrom)):
+                    seen |= {alias.asname or alias.name for alias in statement.names}
+                elif isinstance(statement, ast.Assign):
+                    seen |= {target.id for target in statement.targets if isinstance(target, ast.Name)}
+        assert names <= seen and "__getattr__" not in seen
+
+
 def test_client_type_hints_still_resolve_to_basemodel():
     from pydantic import BaseModel
     client = openai_client.OpenAIClient

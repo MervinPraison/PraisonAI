@@ -40,13 +40,13 @@ logger = logging.getLogger(__name__)
 # large share of that task's first answer.
 if TYPE_CHECKING:
     import pydantic as _pydantic
-else:
+    from pydantic import BaseModel, ConfigDict
+else:  # Hidden from type checkers: a visible __getattr__ makes them accept any name.
     _pydantic = LazyModule("pydantic")
-
-__getattr__ = create_lazy_getattr({
-    'BaseModel': ('pydantic', 'BaseModel'),
-    'ConfigDict': ('pydantic', 'ConfigDict'),
-}, __name__)
+    __getattr__ = create_lazy_getattr({
+        'BaseModel': ('pydantic', 'BaseModel'),
+        'ConfigDict': ('pydantic', 'ConfigDict'),
+    }, __name__, lock=False)
 
 
 def _loaded_base_model():

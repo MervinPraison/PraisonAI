@@ -757,10 +757,12 @@ def clean_triple_backticks(text: str) -> str:
 # Resolved on first use: a plain text task needs none of these, and pydantic is
 # a large share of its first answer. Code in this module must import them itself.
 if TYPE_CHECKING:
+    from pydantic import BaseModel, ConfigDict
     from .output.models import ReflectionOutput, TaskOutput
-__getattr__ = create_lazy_getattr({
-    'TaskOutput': ('praisonaiagents.output.models', 'TaskOutput'),
-    'ReflectionOutput': ('praisonaiagents.output.models', 'ReflectionOutput'),
-    'BaseModel': ('pydantic', 'BaseModel'),
-    'ConfigDict': ('pydantic', 'ConfigDict'),
-}, __name__)
+else:  # Hidden from type checkers: a visible __getattr__ makes them accept any name.
+    __getattr__ = create_lazy_getattr({
+        'TaskOutput': ('praisonaiagents.output.models', 'TaskOutput'),
+        'ReflectionOutput': ('praisonaiagents.output.models', 'ReflectionOutput'),
+        'BaseModel': ('pydantic', 'BaseModel'),
+        'ConfigDict': ('pydantic', 'ConfigDict'),
+    }, __name__, lock=False)
