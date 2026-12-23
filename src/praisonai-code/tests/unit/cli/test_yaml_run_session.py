@@ -72,3 +72,16 @@ def test_cli_session_overrides_yaml(tmp_path):
     )
     assert session == "cli-id"
     assert create is False
+
+
+@pytest.mark.parametrize("key", ["require_existing_session", "create_session"])
+@pytest.mark.parametrize("value", ["tru", 2, []])
+def test_invalid_booleans_raise(key, value):
+    with pytest.raises(ValueError, match=key):
+        yrs.parse_yaml_run_session({"session_id": "job", key: value})
+
+
+def test_numeric_boolean_preserves_strict_resume():
+    spec = yrs.parse_yaml_run_session({"session_id": "job", "require_existing_session": 1})
+    assert spec.require_existing_session
+    assert yrs.resolve_create_session(spec) is False

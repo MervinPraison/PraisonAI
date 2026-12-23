@@ -1809,11 +1809,7 @@ def run_main(
     # into the normal resume path (as if --session <id> had been passed). It is
     # a no-op when a session is already specified via --session/--continue, and
     # degrades silently in --json/non-TTY so scripts and CI are unaffected.
-    if create_session and (not session or fork or no_save):
-        output.print_error("--create-session requires --session and cannot be used with --fork or --no-save")
-        raise typer.Exit(1)
-
-    if pick and not session and not continue_session:
+    if pick and not session and not continue_session and not create_session:
         import sys as _sys
 
         if not output.is_json_mode and _sys.stdin.isatty() and _sys.stdout.isatty():
@@ -1830,6 +1826,26 @@ def run_main(
                 # printed the reason ("No sessions found" / "Cancelled").
                 raise typer.Exit(1)
 
+    is_yaml_target = bool(target and _is_yaml_file(target))
+    if is_yaml_target and not (agent or command or fork):
+        from ..state.yaml_run_session import apply_yaml_session_defaults
+
+        try:
+            session, create_session = apply_yaml_session_defaults(
+                target,
+                cli_session=session,
+                cli_create_session=create_session,
+                cli_continue=continue_session,
+                cli_no_save=no_save,
+            )
+        except ValueError as exc:
+            output.print_error(str(exc))
+            raise typer.Exit(1) from exc
+
+    if create_session and (not session or fork or no_save):
+        output.print_error("--create-session requires --session and cannot be used with --fork or --no-save")
+        raise typer.Exit(1)
+
     if fork and not session:
         output.print_error("--fork requires --session to specify which session to fork from")
         raise typer.Exit(1)
@@ -1837,8 +1853,6 @@ def run_main(
     if continue_session and session:
         output.print_error("Cannot use both --continue and --session together")
         raise typer.Exit(1)
-
-    is_yaml_target = bool(target and _is_yaml_file(target))
 
     def report_model_info(message):
         if is_yaml_target and _yaml_json_stdout(output_mode, output):
@@ -2206,18 +2220,7 @@ def run_main(
     
     # Check if target is a file or prompt (case-insensitive extension, shared
     # with the stdin-ingestion gate above so both decisions stay consistent).
-    is_file = _is_yaml_file(target)
-
-    if is_file:
-        import os as _os_yaml_session
-        from ..state.yaml_run_session import apply_yaml_session_defaults
-
-        session, create_session = apply_yaml_session_defaults(
-            _os_yaml_session.path.abspath(target),
-            cli_session=session,
-            cli_create_session=create_session,
-            cli_continue=continue_session,
-        )
+    is_file = is_yaml_target
 
     # Only the direct-prompt path forwards to the warm runtime, so reject
     # --attach on file execution rather than letting it run with no observable

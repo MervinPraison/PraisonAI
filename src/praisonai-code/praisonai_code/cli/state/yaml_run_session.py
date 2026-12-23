@@ -26,18 +26,20 @@ class YamlRunSession:
     require_existing_session: bool = False
 
 
-def _coerce_bool(value: Any) -> Optional[bool]:
+def _coerce_bool(value: Any, key: str) -> Optional[bool]:
     if value is None:
         return None
     if isinstance(value, bool):
         return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
     if isinstance(value, str):
         lowered = value.strip().lower()
         if lowered in ("true", "yes", "1", "on"):
             return True
         if lowered in ("false", "no", "0", "off"):
             return False
-    return None
+    raise ValueError(f"YAML {key} must be a boolean.")
 
 
 def parse_yaml_run_session(config: Dict[str, Any]) -> YamlRunSession:
@@ -59,8 +61,8 @@ def parse_yaml_run_session(config: Dict[str, Any]) -> YamlRunSession:
         session_id = str(session_id)
     session_id = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
 
-    create_session = _coerce_bool(block.get("create_session"))
-    require_existing = _coerce_bool(block.get("require_existing_session")) is True
+    create_session = _coerce_bool(block.get("create_session"), "create_session")
+    require_existing = _coerce_bool(block.get("require_existing_session"), "require_existing_session") is True
 
     return YamlRunSession(
         session_id=session_id,
@@ -117,6 +119,7 @@ def apply_yaml_session_defaults(
     cli_session: Optional[str],
     cli_create_session: bool,
     cli_continue: bool,
+    cli_no_save: bool = False,
 ) -> Tuple[Optional[str], bool]:
     """Merge CLI session flags with YAML declarations (CLI wins when set)."""
     if cli_session is not None or cli_continue:
@@ -126,4 +129,5 @@ def apply_yaml_session_defaults(
     if not spec.session_id:
         return cli_session, cli_create_session
 
-    return spec.session_id, resolve_create_session(spec)
+    create = cli_create_session or (not cli_no_save and resolve_create_session(spec))
+    return spec.session_id, create

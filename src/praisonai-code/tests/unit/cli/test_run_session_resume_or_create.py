@@ -94,6 +94,65 @@ def test_invalid_create_session_combinations_fail_before_running(env, flags):
     assert not env.captured
 
 
+@pytest.mark.parametrize(
+    ("extra_flags", "yaml_controls", "expected_create", "expected_model"),
+    [
+        ([], "", True, "recorded-model"),
+        (["--model", "explicit-model"], "", True, "explicit-model"),
+        (["--create-session"], "require_existing_session: true\n", True, "recorded-model"),
+        (["--no-save"], "", False, "recorded-model"),
+    ],
+)
+def test_yaml_session_uses_normal_cli_resolution(
+    env, monkeypatch, tmp_path, extra_flags, yaml_controls, expected_create, expected_model
+):
+    agents = tmp_path / "agents.yaml"
+    agents.write_text("session_id: job\n" + yaml_controls, encoding="utf-8")
+    seen_models = []
+    execution = {}
+
+    def check_credentials(*, model, **kwargs):
+        seen_models.append(model)
+        return model or "default-model"
+
+    monkeypatch.setattr(
+        "praisonai_code.llm.credentials.ensure_configured_or_onboard", check_credentials
+    )
+    monkeypatch.setattr(
+        "praisonai_code.cli.state.project_sessions.find_session_model",
+        lambda session_id: "recorded-model" if session_id == "job" else None,
+    )
+    monkeypatch.setattr(
+        run_cmd, "_run_from_file", lambda *args, **kwargs: execution.update(kwargs)
+    )
+    result = CliRunner().invoke(
+        run_cmd.app, ["--no-checkpoint", *extra_flags, str(agents)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen_models == [expected_model]
+    assert execution["model"] == expected_model
+    assert execution["session"] == "job"
+    assert execution["create_session"] is expected_create
+
+
+def test_yaml_invalid_session_control_stops_before_credentials(env, monkeypatch, tmp_path):
+    agents = tmp_path / "agents.yaml"
+    agents.write_text("session_id: job\nrequire_existing_session: tru\n", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(
+        "praisonai_code.llm.credentials.ensure_configured_or_onboard",
+        lambda **kwargs: calls.append("credentials") or "default-model",
+    )
+    monkeypatch.setattr(run_cmd, "_run_from_file", lambda *a, **k: calls.append("execute"))
+
+    result = CliRunner().invoke(run_cmd.app, ["--no-checkpoint", str(agents)])
+
+    assert result.exit_code != 0, result.output
+    assert "require_existing_session" in result.output
+    assert not calls
+
+
 def test_yaml_declarative_session_id_full_cli_path(monkeypatch, tmp_path):
     """E2E: ``praisonai run agents.yaml`` with only YAML ``session_id`` (no CLI flags)."""
     pytest.importorskip("praisonai")
