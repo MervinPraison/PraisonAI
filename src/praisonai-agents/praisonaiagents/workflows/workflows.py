@@ -442,16 +442,38 @@ def _nested_failure(pattern_result: dict) -> Optional[str]:
     return "; ".join(dict.fromkeys(reasons)) or None
 
 
-def _nested_output(pattern_result: dict) -> Any:
-    """Output of a nested loop/parallel, or None when it failed with none at all.
+def _has_value(output: Any) -> bool:
+    """Whether ``output`` is something to pass on. 0, False, [] and {} are."""
+    return output is not None and not (isinstance(output, str) and output == "")
 
-    Joining only missing outputs gives text such as "None\nNone", which the
-    enclosing pattern would take for a real answer.
+
+def _join_outputs(outputs: List[Any], separator: str, failed: bool) -> Optional[str]:
+    """Combined text of a loop/parallel, or None when it failed with no output.
+
+    None keeps "nothing usable" explicit; joining missing outputs would give
+    text the next step takes for a real answer.
     """
-    steps = pattern_result.get("steps") or []
-    if pattern_result.get("failed") and all(r.get("output") is None for r in steps):
+    if failed and not any(_has_value(o) for o in outputs):
         return None
-    return pattern_result.get("output", "")
+    return separator.join(str(o) for o in outputs)
+
+
+def _nested_result(name: str, result: dict, all_variables: dict) -> dict:
+    """Step result for a pattern run inside another pattern.
+
+    ``stop`` halts the enclosing workflow, not just the pattern.
+    ``no_output_stop`` says that stop came only from a model call that yielded
+    nothing, the one kind a ``partial_ok`` Parallel may contain.
+    """
+    return {
+        "step": name,
+        "output": result.get("output", ""),
+        "stop": result.get("stop", False),
+        "no_output_stop": result.get("no_output_stop", False),
+        "failed": result.get("failed", False),
+        "failure": _nested_failure(result),
+        "variables": result.get("variables", all_variables),
+    }
 
 
 def _substitute_action_variables(
@@ -477,7 +499,7 @@ def _substitute_action_variables(
     """
     for key, value in all_variables.items():
         action = action.replace(f"{{{{{key}}}}}", str(value))
-    if previous_output:
+    if _has_value(previous_output):
         if "{{previous_output}}" in action:
             action = action.replace("{{previous_output}}", str(previous_output))
         elif append_context:
@@ -597,6 +619,9 @@ class Parallel:
     branch. Under "partial_ok" the later steps still run with the other branches'
     outputs, and the run reports "failed" with the branch's error in ``steps``. If
     no branch produced anything, the workflow stops there.
+    A nested pattern holding a failed step is a failed branch too: "partial_ok"
+    keeps whatever output it has, "fail_fast" and "fail_all" raise. A handler's
+    ``stop_workflow=True`` always stops the workflow.
 
     max_workers: how many branches run at once. None (default) means at most
     DEFAULT_MAX_PARALLEL_WORKERS (3); pass a higher number to run more.
@@ -3548,103 +3573,47 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             loop_result = self._execute_loop(
                 step, previous_output, input, all_variables, model, verbose, stream, depth=depth+1, _replay_index=index
             )
-            return {
-                "step": f"loop_{index}",
-                "output": _nested_output(loop_result),
-                # Propagate a nested stop request so an on_error="stop" step
-                # inside the loop halts the enclosing workflow, not just the loop.
-                "stop": loop_result.get("stop", False),
-                "failed": loop_result.get("failed", False),
-                "failure": _nested_failure(loop_result),
-                "variables": loop_result.get("variables", all_variables)
-            }
+            return _nested_result(f"loop_{index}", loop_result, all_variables)
         
         if isinstance(step, Parallel):
             parallel_result = self._execute_parallel(
                 step, previous_output, input, all_variables, model, verbose, stream, depth=depth+1, _replay_index=index
             )
-            return {
-                "step": f"parallel_{index}",
-                "output": _nested_output(parallel_result),
-                # Propagate a nested stop request so an on_error="stop" step
-                # inside the parallel block halts the enclosing workflow.
-                "stop": parallel_result.get("stop", False),
-                "failed": parallel_result.get("failed", False),
-                "failure": _nested_failure(parallel_result),
-                "variables": parallel_result.get("variables", all_variables)
-            }
+            return _nested_result(f"parallel_{index}", parallel_result, all_variables)
         
         if isinstance(step, Route):
             route_result = self._execute_route(
                 step, previous_output, input, all_variables, model, verbose, stream, depth=depth+1, _replay_index=index
             )
-            return {
-                "step": f"route_{index}",
-                "output": route_result.get("output", ""),
-                "stop": route_result.get("stop", False),
-                "failed": route_result.get("failed", False),
-                "failure": _nested_failure(route_result),
-                "variables": route_result.get("variables", all_variables)
-            }
+            return _nested_result(f"route_{index}", route_result, all_variables)
         
         if isinstance(step, Repeat):
             repeat_result = self._execute_repeat(
                 step, previous_output, input, all_variables, model, verbose, stream, depth=depth+1, _replay_index=index
             )
-            return {
-                "step": f"repeat_{index}",
-                "output": repeat_result.get("output", ""),
-                "stop": repeat_result.get("stop", False),
-                "failed": repeat_result.get("failed", False),
-                "failure": _nested_failure(repeat_result),
-                "variables": repeat_result.get("variables", all_variables)
-            }
+            return _nested_result(f"repeat_{index}", repeat_result, all_variables)
         
         if isinstance(step, Discussion):
             discussion_result = self._execute_discussion(
                 step, previous_output, input, all_variables, model, verbose, stream, depth=depth+1, _replay_index=index
             )
-            return {
-                "step": f"discussion_{index}",
-                "output": discussion_result.get("output", ""),
-                # Propagate a nested stop request so a speaker with
-                # on_error="stop" halts the enclosing workflow, not just the
-                # discussion, and so a nested Discussion is not stringified into
-                # a Task action by _normalize_single_step.
-                "stop": discussion_result.get("stop", False),
-                "failed": discussion_result.get("failed", False),
-                "failure": _nested_failure(discussion_result),
-                "variables": discussion_result.get("variables", all_variables)
-            }
+            return _nested_result(f"discussion_{index}", discussion_result, all_variables)
         
         if isinstance(step, If):
             if_result = self._execute_if(
                 step, previous_output, input, all_variables, model, verbose, stream, depth=depth+1, _replay_index=index
             )
-            return {
-                "step": f"if_{index}",
-                "output": if_result.get("output", ""),
-                "stop": if_result.get("stop", False),
-                "failed": if_result.get("failed", False),
-                "failure": _nested_failure(if_result),
-                "variables": if_result.get("variables", all_variables)
-            }
+            return _nested_result(f"if_{index}", if_result, all_variables)
         
         # Handle Include steps (for include inside loop)
         if isinstance(step, Include):
             include_result = self._execute_include(
                 step, previous_output, input, all_variables, model, verbose, stream, _replay_index=index
             )
-            # Return in the expected format for single step
-            combined_output = include_result.get("output", "")
-            return {
-                "step": f"include:{step.recipe or getattr(step.workflow, 'name', None) or 'workflow'}",
-                "output": combined_output,
-                "stop": include_result.get("stop", False),
-                "failed": include_result.get("failed", False),
-                "failure": _nested_failure(include_result),
-                "variables": include_result.get("variables", all_variables)
-            }
+            return _nested_result(
+                f"include:{step.recipe or getattr(step.workflow, 'name', None) or 'workflow'}",
+                include_result, all_variables,
+            )
         
         normalized = self._normalize_single_step(step, index, position)
 
@@ -3765,6 +3734,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                     "step": normalized.name,
                     "output": output if output is not None or produced_nothing else previous_output,
                     "stop": True,
+                    "no_output_stop": produced_nothing,
                     "failed": True,
                     "error": str(step_error),
                     "variables": all_variables
@@ -3958,6 +3928,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         
         # Execute matched route steps
         route_stopped = False
+        no_output_stop = False
         route_failed = False
         for idx, step in enumerate(matched_route):
             step_result = self._execute_single_step_internal(
@@ -3973,9 +3944,10 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             route_failed = route_failed or step_result.get("failed", False)
             if step_result.get("stop"):
                 route_stopped = True
+                no_output_stop = step_result.get("no_output_stop", False)
                 break
         
-        return {"steps": results, "output": output, "variables": all_variables, "stop": route_stopped, "failed": route_failed}
+        return {"steps": results, "output": output, "variables": all_variables, "stop": route_stopped, "no_output_stop": no_output_stop, "failed": route_failed}
     
     def _llm_summarize_for_parallel(
         self,
@@ -4287,7 +4259,7 @@ CONCISE SUMMARY:"""
         failed = {}      # idx -> {"error": e, "delta": {...} | None, "stop": bool}
         parallel_stopped = False
         parallel_failed = False
-        contained_stop = False  # partial_ok kept a no-output branch from halting
+        contained_stop = False  # partial_ok kept a branch with no output from halting
 
         # Branch threads cannot be killed: the stop scope (set on exit) makes any
         # agent turn still running after timeout/fail_fast/caller exit stop at
@@ -4322,7 +4294,7 @@ CONCISE SUMMARY:"""
                     try:
                         return self._execute_single_step_internal(
                             step, opt_prev, input, branch_vars, model, False, idx, stream, depth=depth+1,
-                            position=_branch_prompt_position(step, 1 if opt_prev else 0),
+                            position=_branch_prompt_position(step, 1 if _has_value(opt_prev) else 0),
                         )
                     finally:
                         _BRANCH_AGENTS.reset(token)
@@ -4359,6 +4331,7 @@ CONCISE SUMMARY:"""
                         # it (e.g. a pattern-level error). Treat like a branch failure.
                         branch_error = e
                         step_result = None
+                        contained_stop = True
                     else:
                         # A nested step that failed now surfaces its error via the
                         # result dict instead of raising (so on_error can be honored),
@@ -4366,15 +4339,19 @@ CONCISE SUMMARY:"""
                         # Parallel on_failure modes still fire instead of silently
                         # treating the exception text as a real branch output.
                         branch_error = step_result.get("error")
+                        # A failed pattern may still hold usable output, which
+                        # partial_ok keeps; the strict modes count it as failed.
+                        if (branch_error is None and step_result.get("failed")
+                                and parallel_step.on_failure != "partial_ok"):
+                            branch_error = step_result.get("failure") or f"{step_result['step']} failed"
 
                     branch_stop = bool(step_result and step_result.get("stop"))
                     # partial_ok means "continue with partial results": a model
                     # call that yielded nothing fails its branch and the run, but
                     # must not keep the good branches from the next step. A step
                     # that raised still halts through its own on_error="stop".
-                    if branch_stop and parallel_step.on_failure == "partial_ok" and (
-                        (branch_error or step_result.get("failure")) == _NO_OUTPUT_ERROR
-                    ):
+                    if (branch_stop and parallel_step.on_failure == "partial_ok"
+                            and step_result.get("no_output_stop")):
                         branch_stop = False
                         contained_stop = True
 
@@ -4473,8 +4450,10 @@ CONCISE SUMMARY:"""
                     parallel_stopped = True
 
         # With no branch output at all there is no partial result to continue with.
-        if contained_stop and all(o is None for o in outputs):
-            parallel_stopped = True
+        no_output_stop = (
+            contained_stop and not parallel_stopped and not any(_has_value(o) for o in outputs)
+        )
+        parallel_stopped = parallel_stopped or no_output_stop
 
         # Check if we should fail after all branches completed
         if errors and parallel_step.on_failure == "fail_all":
@@ -4490,13 +4469,15 @@ CONCISE SUMMARY:"""
         self._merge_branch_variables(all_variables, branch_deltas)
 
         # Combine outputs
-        combined_output = "\n---\n".join(str(o) for o in outputs if o is not None)
+        combined_output = _join_outputs(
+            [o for o in outputs if o is not None], "\n---\n", parallel_failed
+        )
         all_variables["parallel_outputs"] = outputs
         
         if verbose:
             print(f"✅ Parallel complete: {len(outputs)} results")
         
-        return {"steps": results, "output": combined_output, "variables": all_variables, "stop": parallel_stopped, "failed": parallel_failed}
+        return {"steps": results, "output": combined_output, "variables": all_variables, "stop": parallel_stopped, "no_output_stop": no_output_stop, "failed": parallel_failed}
     
     @_replay_pattern("loop")
     def _execute_loop(
@@ -4524,6 +4505,7 @@ CONCISE SUMMARY:"""
         # Tracks whether any iteration requested a workflow stop (on_error="stop")
         # so the signal can propagate to the enclosing workflow, not just this loop.
         loop_stopped = False
+        no_output_stop = False
         loop_failed = False
         
         # Get items from variable, CSV, or file
@@ -4615,6 +4597,7 @@ CONCISE SUMMARY:"""
                     iteration_output = opt_prev
                     iteration_results = []
                     iteration_stopped = False
+                    iteration_no_output = False
                     iteration_failure = None
                     for step_idx, step in enumerate(steps_to_run):
                         step_result = self._execute_single_step_internal(
@@ -4635,6 +4618,7 @@ CONCISE SUMMARY:"""
                             iteration_failure = step_result
                         if step_result.get("stop"):
                             iteration_stopped = True
+                            iteration_no_output = step_result.get("no_output_stop", False)
                             break
                     
                     # Return final output (last step's output). Surface the stop
@@ -4644,6 +4628,7 @@ CONCISE SUMMARY:"""
                         "output": iteration_output,
                         "steps": iteration_results,
                         "stop": iteration_stopped,
+                        "no_output_stop": iteration_no_output,
                         "failed": iteration_failure is not None,
                         "failure": iteration_failure,
                         # Only what this iteration actually wrote, so untouched
@@ -4666,6 +4651,7 @@ CONCISE SUMMARY:"""
                 
                 # Collect results in order
                 indexed_results = []
+                raised = False
                 for future in concurrent.futures.as_completed(future_to_idx):
                     idx = future_to_idx[future]
                     try:
@@ -4676,7 +4662,7 @@ CONCISE SUMMARY:"""
                     except Exception as e:
                         logger.error(f"Parallel loop iteration {idx} failed: {e}")
                         self.status = "failed"
-                        loop_failed = True
+                        loop_failed = raised = True
                         indexed_results.append((idx, {
                             "step": f"loop_{idx}", "output": None, "failure": {"error": str(e)},
                         }))
@@ -4684,6 +4670,7 @@ CONCISE SUMMARY:"""
                 # Sort by index to maintain order
                 indexed_results.sort(key=lambda x: x[0])
                 
+                stop_causes = []  # per stopped item: was it only a missing output?
                 iteration_deltas = []  # [(iteration_idx, {var: value}), ...] in item order
                 for idx, step_result in indexed_results:
                     results.append(_nested_record(
@@ -4693,7 +4680,14 @@ CONCISE SUMMARY:"""
                     iteration_deltas.append((idx, step_result.get("variable_delta") or {}))
                     loop_failed = loop_failed or step_result.get("failed", False)
                     if step_result.get("stop"):
-                        loop_stopped = True
+                        stop_causes.append(step_result["no_output_stop"])
+
+                # An item that raised lets the others finish, but when no item
+                # produced anything there is nothing to continue with.
+                if not stop_causes and raised and not any(_has_value(o) for o in outputs):
+                    stop_causes.append(True)
+                loop_stopped = bool(stop_causes)
+                no_output_stop = loop_stopped and all(stop_causes)
 
             # Merge each iteration's writes back into the shared scope. Without
             # this every output_variable set inside the loop body was written to a
@@ -4763,6 +4757,7 @@ CONCISE SUMMARY:"""
                     # Keep one agent's runtime state while isolating each item's history.
                     iteration_output = previous_output
                     iteration_stopped = False
+                    iteration_no_output = False
                     iteration_failure = None
                     history_scope = (
                         _isolate_agent_histories(loop_agents, _BRANCH_AGENTS.get())
@@ -4783,6 +4778,7 @@ CONCISE SUMMARY:"""
                                 iteration_failure = step_result
                             if step_result.get("stop"):
                                 iteration_stopped = True
+                                iteration_no_output = step_result.get("no_output_stop", False)
                                 break
                     results.append(_nested_record(f"loop_{idx}", iteration_output, iteration_failure))
                     outputs.append(iteration_output)
@@ -4792,6 +4788,7 @@ CONCISE SUMMARY:"""
                     # workflow (on_error="stop") must not silently keep looping.
                     if iteration_stopped:
                         loop_stopped = True
+                        no_output_stop = iteration_no_output
                         break
             finally:
                 self._restore_loop_scope(
@@ -4801,7 +4798,11 @@ CONCISE SUMMARY:"""
         output_var_name = loop_step.output_variable or "loop_outputs"
         all_variables[output_var_name] = outputs
         all_variables["loop_outputs"] = outputs  # Also keep for backward compatibility
-        combined_output = "\n".join(str(o) for o in outputs) if outputs else ""
+        # A failed item's missing output stays in loop_outputs, not in the text.
+        combined_output = _join_outputs(
+            [o for o, r in zip(outputs, results) if o is not None or r.get("status") != "failed"],
+            "\n", loop_failed,
+        )
         
         # Validate outputs and warn about issues
         none_count = sum(1 for o in outputs if o is None)
@@ -4833,7 +4834,7 @@ CONCISE SUMMARY:"""
         if verbose:
             print(f"📦 Loop stored {len(outputs)} results in variable: '{output_var_name}'")
         
-        return {"steps": results, "output": combined_output, "variables": all_variables, "stop": loop_stopped, "failed": loop_failed}
+        return {"steps": results, "output": combined_output, "variables": all_variables, "stop": loop_stopped, "no_output_stop": no_output_stop, "failed": loop_failed}
     
     def _parse_list_from_string(self, text: str) -> List[Any]:
         """
@@ -4926,6 +4927,7 @@ CONCISE SUMMARY:"""
         transcript = []
         stopped = False
         discussion_stopped = False
+        no_output_stop = False
         discussion_failed = False
 
         if verbose:
@@ -4971,6 +4973,7 @@ CONCISE SUMMARY:"""
                 if step_result.get("stop"):
                     stopped = True
                     discussion_stopped = True
+                    no_output_stop = step_result.get("no_output_stop", False)
                     break
 
                 if discussion.until:
@@ -5000,6 +5003,7 @@ CONCISE SUMMARY:"""
             "output": output,
             "variables": {"discussion_transcript": "\n".join(transcript)},
             "stop": discussion_stopped,
+            "no_output_stop": no_output_stop,
             "failed": discussion_failed,
         }
 
@@ -5019,6 +5023,7 @@ CONCISE SUMMARY:"""
         results = []
         output = previous_output
         repeat_stopped = False
+        no_output_stop = False
         repeat_failed = False
         
         if verbose:
@@ -5055,6 +5060,7 @@ CONCISE SUMMARY:"""
                 repeat_failed = repeat_failed or step_result.get("failed", False)
                 if step_result.get("stop"):
                     repeat_stopped = True
+                    no_output_stop = step_result.get("no_output_stop", False)
                     break
             if len(steps) == 1 and last_name is not None:
                 results.append(_nested_record(f"{last_name}_{iteration}", output, failure))
@@ -5083,7 +5089,7 @@ CONCISE SUMMARY:"""
                     ) from exc
         
         all_variables["repeat_iterations"] = iteration + 1 if repeat_step.max_iterations > 0 else 0
-        return {"steps": results, "output": output, "variables": all_variables, "stop": repeat_stopped, "failed": repeat_failed}
+        return {"steps": results, "output": output, "variables": all_variables, "stop": repeat_stopped, "no_output_stop": no_output_stop, "failed": repeat_failed}
     
     @_replay_pattern("if")
     def _execute_if(
@@ -5128,6 +5134,7 @@ CONCISE SUMMARY:"""
         
         # Execute the selected branch
         if_stopped = False
+        no_output_stop = False
         if_failed = False
         for idx, step in enumerate(steps_to_execute):
             step_result = self._execute_single_step_internal(
@@ -5143,9 +5150,10 @@ CONCISE SUMMARY:"""
             if_failed = if_failed or step_result.get("failed", False)
             if step_result.get("stop"):
                 if_stopped = True
+                no_output_stop = step_result.get("no_output_stop", False)
                 break
         
-        return {"steps": results, "output": output, "variables": all_variables, "stop": if_stopped, "failed": if_failed}
+        return {"steps": results, "output": output, "variables": all_variables, "stop": if_stopped, "no_output_stop": no_output_stop, "failed": if_failed}
     
     def _evaluate_condition(
         self,
@@ -5379,15 +5387,15 @@ CONCISE SUMMARY:"""
                 return value.model_dump_json()
             return json.dumps(value)
 
-        recipe_input = include_step.input or previous_output or input
+        recipe_input = include_step.input or (previous_output if _has_value(previous_output) else input)
 
-        if recipe_input:
+        if _has_value(recipe_input):
             recipe_input = as_text(recipe_input)
             for key, value in all_variables.items():
-                if key == "previous_output" and previous_output:
+                if key == "previous_output" and _has_value(previous_output):
                     continue
                 recipe_input = recipe_input.replace(f"{{{{{key}}}}}", str(value))
-            if previous_output and "{{previous_output}}" in recipe_input:
+            if _has_value(previous_output) and "{{previous_output}}" in recipe_input:
                 recipe_input = recipe_input.replace("{{previous_output}}", as_text(previous_output))
             recipe_input = recipe_input.replace("{{input}}", input)
         return recipe_input

@@ -6,11 +6,15 @@
    its branch number: the input, plus the previous output when there is one.
 """
 
+import json
+import threading
+import time
+
 import pytest
 
 from praisonaiagents import StepResult, Workflow
 from praisonaiagents.task.task import Task
-from praisonaiagents.workflows import YAMLWorkflowParser, loop, parallel, repeat, route, when
+from praisonaiagents.workflows import YAMLWorkflowParser, include, loop, parallel, repeat, route, when
 from praisonaiagents.workflows.workflows import Discussion, WorkflowStepError
 
 
@@ -73,6 +77,107 @@ def test_strict_modes_raise_for_a_branch_with_no_output(mode):
         _run(parallel([_Agent("bad", ok=False), _Agent("good")], on_failure=mode))
     assert exc.value.errors[0]["step"] == 0
     assert "produced no output" in exc.value.errors[0]["error"]
+
+
+@pytest.mark.parametrize("mode", ["fail_all", "fail_fast"])
+@pytest.mark.parametrize("wrap", [
+    lambda a: route({"default": [a]}),
+    lambda a: when("1 == 1", then_steps=[a]),
+    lambda a: repeat(a, max_iterations=2),
+    lambda a: loop(a, over="items"),
+    lambda a: loop(a, over="items", parallel=True),
+    lambda a: parallel([a, _Agent("peer")]),
+    lambda a: Discussion([a], rounds=1),
+    lambda a: include(workflow=Workflow(steps=[a])),
+], ids=["route", "when", "repeat", "loop", "parallel_loop", "parallel", "discussion", "include"])
+def test_strict_modes_raise_for_a_failed_pattern_branch(wrap, mode):
+    after = _Agent("after")
+    with pytest.raises(WorkflowStepError) as exc:
+        _run(parallel([_Agent("good"), wrap(_Agent("bad", ok=False))], on_failure=mode),
+             after, items=["x", "y"])
+    assert exc.value.errors[0]["step"] == 1
+    assert "produced no output" in exc.value.errors[0]["error"]
+    assert after.prompts == []
+
+
+def test_fail_fast_does_not_wait_for_siblings_of_a_failed_pattern():
+    release = threading.Event()
+    slow = Task(name="slow", handler=lambda ctx: StepResult(output=str(release.wait(20))), max_retries=0)
+    begin = time.monotonic()
+    try:
+        with pytest.raises(WorkflowStepError):
+            _run(parallel([slow, route({"default": [_Agent("bad", ok=False)]})], on_failure="fail_fast"))
+        assert time.monotonic() - begin < 10
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("block", [
+    lambda: parallel([parallel([_Agent("bad", ok=False)], on_failure="fail_all")]),
+    lambda: loop(parallel([_Agent("bad", ok=False)], on_failure="fail_all"), over="items", parallel=True),
+    lambda: parallel([loop(_Agent("unused"), over="none"), _Agent("bad", ok=False)]),
+], ids=["nested_raises", "every_item_raises", "sibling_ran_nothing"])
+def test_nothing_usable_stops_the_flow(block):
+    after = _Agent("after")
+    assert _run(block(), after, items=["x", "y"], none=[])["status"] == "failed"
+    assert after.prompts == []
+
+
+def test_a_failed_loop_item_is_not_joined_as_text():
+    replies = iter(["one", None])
+    flaky, after = _Agent("flaky"), _Agent("after")
+    flaky.chat = lambda prompt, **kw: next(replies)
+    result = _run(parallel([loop(flaky, over="items"), _Agent("good")]), after, items=[1, 2])
+    assert after.prompts == ["one\n---\ngood-out"]
+    assert result["variables"]["parallel_outputs"] == ["one", "good-out"]
+
+
+def test_every_item_failing_under_continue_is_not_fed_on_as_text():
+    after = _Agent("after")
+    task = Task(name="t", agent=_Agent("bad", ok=False), action="go", on_error="continue")
+    result = _run(loop(task, over="items"), after, items=[1, 2])
+    assert result["status"] == "failed"
+    assert after.prompts == ["INPUT"], "as after a plain step that continued with no output"
+
+
+def _halt():
+    return Task(name="halt", max_retries=0,
+                handler=lambda ctx: StepResult(output="done", stop_workflow=True))
+
+
+def _bad_continue():
+    return Task(name="bad", agent=_Agent("bad", ok=False), action="go", on_error="continue")
+
+
+def _bad_first_item():
+    """Item 0 has no output; item 1 asks to stop the workflow."""
+    return loop(when("{{loop_index}} == 0", then_steps=[_Agent("bad", ok=False)], else_steps=[_halt()]),
+                over="items", parallel=True)
+
+
+@pytest.mark.parametrize("branch", [
+    lambda: route({"default": [_bad_continue(), _halt()]}),
+    lambda: when("1 == 1", then_steps=[_bad_continue(), _halt()]),
+    lambda: repeat([_bad_continue(), _halt()], max_iterations=1),
+    lambda: loop(steps=[_bad_continue(), _halt()], over="items"),
+    lambda: parallel([_Agent("bad", ok=False), _halt()]),
+    _bad_first_item,
+], ids=["route", "when", "repeat", "loop", "parallel", "parallel_loop"])
+def test_an_explicit_stop_survives_a_failure_in_the_same_branch(branch):
+    after = _Agent("after")
+    _run(parallel([branch(), _Agent("good")]), after, items=["x", "y"])
+    assert after.prompts == []
+
+
+def test_a_no_output_stop_is_contained_whatever_failed_before_it():
+    """The reverse: an earlier, tolerated error must not make the stop final."""
+    def boom(ctx):
+        raise RuntimeError("boom")
+
+    after = _Agent("after")
+    tolerated = Task(name="boom", handler=boom, max_retries=0, on_error="continue")
+    _run(parallel([route({"default": [tolerated, _Agent("bad", ok=False)]}), _Agent("good")]), after)
+    assert after.prompts == ["good-out"]
 
 
 def test_a_handler_branch_with_no_output_still_completes():
@@ -187,6 +292,21 @@ def test_no_agent_is_sent_the_bare_placeholder_after_an_empty_step():
     agent = _Agent("a")
     _run(Task(name="quiet", handler=lambda ctx: StepResult(output=""), max_retries=0), agent)
     assert agent.prompts == ["INPUT"]
+
+
+def _returns(value):
+    return Task(name="value", handler=lambda ctx: StepResult(output=value), max_retries=0)
+
+
+@pytest.mark.parametrize("value", [0, False, [], {}], ids=repr)
+def test_a_falsy_output_reaches_the_next_agent(value):
+    plain, nested, included = _Agent("a"), _Agent("b"), _Agent("c")
+    _run(_returns(value), plain)
+    _run(_returns(value), parallel([nested]))
+    _run(_returns(value), include(workflow=Workflow(steps=[included])))
+    assert plain.prompts == [str(value)]
+    assert included.prompts == [json.dumps(value)]
+    assert nested.prompts == [f"INPUT\n\nContext from previous step:\n{value}"]
 
 
 _YAML = """
