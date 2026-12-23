@@ -1865,6 +1865,30 @@ def test_sync_bridge_pool_is_shared_with_sync_send(threaded):
         server.close()
 
 
+def test_sync_bridge_works_out_the_route_once_per_request(threaded, monkeypatch):
+    """The worker uses the route its socket was connected for instead of working it out again."""
+    native = threaded
+    server = _RawServer()
+    routes, real = [], native._route_key
+
+    def route_key(parts):
+        routes.append(real(parts))
+        return routes[-1]
+
+    monkeypatch.setattr(native, "_route_key", route_key)
+
+    async def run():
+        for n in (1, 2):  # a new connection, then a pooled one
+            assert (await native.asend("POST", server.url, {}, b'{"n": %d}' % n, (5, 5)))[0] == 200
+            assert len(routes) == n
+
+    try:
+        asyncio.run(run())
+        assert server.count("connections") == 1
+    finally:
+        server.close()
+
+
 def test_sync_bridge_connect_errors_map_to_transport_kinds(threaded, monkeypatch):
     from praisonaiagents.llm.protocols import LLMTransportError
     native = threaded
