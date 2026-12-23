@@ -178,10 +178,28 @@ fn bare(text: &str) -> std::result::Result<Operand<'_>, String> {
              or `in`, and put quotes around text"
         ));
     }
+    // Else `{{flag}} != true and false` would compare with the text "true and
+    // false", and be true.
+    if joins_conditions(text) {
+        return Err(format!(
+            "`{text}` is not one value; a condition is a single comparison, without `and`, `or` \
+             or parentheses. Put quotes around text"
+        ));
+    }
     if text.contains("{{") {
         return Err(format!("`{text}` mixes text and a placeholder"));
     }
     Ok(Operand::Bare(text))
+}
+
+/// Whether an unquoted operand is an attempt at boolean logic. A single word is
+/// not: `OR` can be a value.
+fn joins_conditions(text: &str) -> bool {
+    let is_joiner = |word: &str| ["and", "or"].iter().any(|j| word.eq_ignore_ascii_case(j));
+    text.starts_with('(')
+        || text.contains("&&")
+        || text.contains("||")
+        || (text.contains(char::is_whitespace) && text.split_whitespace().any(is_joiner))
 }
 
 fn find_operator(text: &str) -> Option<usize> {
@@ -304,7 +322,8 @@ fn equal(left: &Value, right: &Value) -> bool {
     }
 }
 
-/// Text ignores case, as in the Python SDK. A list is searched for an item.
+/// Text ignores case, as in the Python SDK. A list is searched for an item that
+/// is [`equal`], case included.
 fn contains(whole: &Value, part: &Value) -> Result<bool> {
     let text = |value: &Value| match value {
         Value::String(text) => Some(text.to_lowercase()),

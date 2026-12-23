@@ -91,7 +91,8 @@ pub trait RoutingConditionProtocol: ConditionProtocol {
 /// | Form | Example |
 /// |---|---|
 /// | comparison: `==` `!=` `<` `<=` `>` `>=` | `score > 80`, `status == 'approved'` |
-/// | text or list search, ignoring case | `'error' in message`, `tags contains 'new'` |
+/// | text search, ignoring case | `'error' in message` |
+/// | list search for an item that is `==` | `tags contains 'new'` |
 /// | boolean variable | `is_valid` |
 /// | nested value | `user.age >= 18` |
 /// | Python SDK syntax | `{{status}} == approved`, `{{message}}` |
@@ -100,7 +101,8 @@ pub trait RoutingConditionProtocol: ConditionProtocol {
 ///   escapes; use the other kind of quote inside it.
 /// - `<`, `<=`, `>` and `>=` compare as numbers when both sides are numbers or
 ///   text that is a number, else as text. `==` compares two texts as text.
-/// - `and`, `or` and parentheses are not supported, and are an error.
+/// - `and`, `or` and parentheses are not supported, and are an error. Text that
+///   has them needs quotes: `{{title}} == 'terms and conditions'`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExpressionCondition {
     /// The expression to evaluate
@@ -470,6 +472,12 @@ mod tests {
             ("error not in {{text}}", "`not`"),
             ("{{text}} not in {{list}}", "expected an operator"),
             ("'x' in {{a.b}}", "`a.b`"),
+            ("{{b}} != true and false", "without `and`"),
+            ("{{b}} != false OR true", "without `and`"),
+            ("{{b}} != true && false", "without `and`"),
+            ("{{b}} != true||false", "without `and`"),
+            ("{{b}} != (true)", "parentheses"),
+            ("true and false == {{b}}", "without `and`"),
         ] {
             let error = try_evaluate_condition(expression, &ctx)
                 .unwrap_err()
@@ -479,7 +487,10 @@ mod tests {
             assert!(!evaluate_condition(expression, &ctx), "{expression}");
         }
         assert!(ExpressionCondition::new("later > 1").validate().is_ok());
-        assert!(ExpressionCondition::new("later >").validate().is_err());
+        for expression in ["later >", "{{flag}} != true and false", "a and b"] {
+            let condition = ExpressionCondition::new(expression);
+            assert!(condition.validate().is_err(), "{expression}");
+        }
     }
 
     #[test]
@@ -493,6 +504,9 @@ mod tests {
             ("no", serde_json::json!("False")),
             ("zero", serde_json::json!(0)),
             ("begin", serde_json::json!("é")),
+            ("title", serde_json::json!("terms and conditions")),
+            ("state", serde_json::json!("OR")),
+            ("place", serde_json::json!("Portland Oregon")),
         ]);
         for expression in [
             "'error' in message",
@@ -507,6 +521,9 @@ mod tests {
             "{{message}}",
             "begin == 'é'",
             "'é'==begin",
+            "{{title}} == 'terms and conditions'",
+            "{{state}} == OR",
+            "{{place}} == Portland Oregon",
         ] {
             assert!(
                 try_evaluate_condition(expression, &ctx).unwrap(),
@@ -516,6 +533,7 @@ mod tests {
         for expression in [
             "'warning' in message",
             "'ne' in tags",
+            "tags contains 'NEW'",
             "{{empty}}",
             "{{no}}",
             "{{zero}}",

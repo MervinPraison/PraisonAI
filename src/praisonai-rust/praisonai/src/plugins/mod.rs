@@ -55,7 +55,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::error::{Error, Result};
 use crate::hooks::{HookDefinition, HookEvent, HookInput, HookRegistry, HookResult};
@@ -241,11 +241,17 @@ pub trait Plugin: Send + Sync {
     }
 
     /// Initialize the plugin
+    ///
+    /// Must not lock the shared manager: the caller of
+    /// [`PluginManager::enable`] holds that lock.
     fn init(&mut self) -> Result<()> {
         Ok(())
     }
 
     /// Shutdown the plugin
+    ///
+    /// Must not lock the shared manager: the caller of
+    /// [`PluginManager::disable`] can hold that lock.
     fn shutdown(&mut self) -> Result<()> {
         Ok(())
     }
@@ -253,8 +259,8 @@ pub trait Plugin: Send + Sync {
     /// Execute hook
     ///
     /// Returns the data for the next plugin, or `None` to leave it unchanged.
-    /// An error on a before/after hook stops the operation. Must not enable or
-    /// disable the plugin itself: that waits for this call to end.
+    /// An error on a before/after hook stops the operation. May use the shared
+    /// manager, also to disable this plugin: it shuts down after this call.
     fn execute(
         &self,
         _hook: PluginHook,
@@ -326,19 +332,145 @@ impl Plugin for FunctionPlugin {
 
 type SharedPlugin = Arc<RwLock<Box<dyn Plugin>>>;
 
-/// A plugin as the manager keeps it.
+/// A plugin as the manager keeps it. Shared, so that plugins can run while the
+/// manager is not locked.
 struct Entry {
-    name: String,
-    hooks: Vec<PluginHook>,
-    enabled: bool,
+    /// As it was at registration.
+    info: PluginInfo,
     plugin: SharedPlugin,
+    /// Never locked while plugin code runs.
+    state: Mutex<State>,
+}
+
+struct State {
+    phase: Phase,
+    /// Calls of `execute` that have not returned.
+    running: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Off,
+    On,
+    /// Disabled while calls were running; the last of them shuts it down.
+    Draining,
+    /// Its `shutdown` is running.
+    Stopping,
+}
+
+impl Entry {
+    fn new(plugin: impl Plugin + 'static) -> Self {
+        Self {
+            info: plugin.info(),
+            plugin: Arc::new(RwLock::new(Box::new(plugin))),
+            state: Mutex::new(State {
+                phase: Phase::Off,
+                running: 0,
+            }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.state().phase == Phase::On
+    }
+
+    /// Only the manager calls this, and it is borrowed mutably, so there is
+    /// never a second start at the same time.
+    fn start(&self) -> Result<()> {
+        {
+            let mut state = self.state();
+            match state.phase {
+                Phase::Off => {}
+                Phase::On => return Ok(()),
+                // It was not shut down yet, so it needs no new start.
+                Phase::Draining => {
+                    state.phase = Phase::On;
+                    return Ok(());
+                }
+                // Waiting could deadlock: the caller can hold the manager lock.
+                Phase::Stopping => {
+                    return Err(Error::agent(format!(
+                        "plugin '{}' is still shutting down",
+                        self.info.name
+                    )))
+                }
+            }
+        }
+        let mut plugin = write(&self.plugin);
+        guard(&self.info.name, || plugin.init())?;
+        self.state().phase = Phase::On;
+        Ok(())
+    }
+
+    /// Never waits for running calls: one of them may be waiting for the
+    /// manager lock, which the caller can hold.
+    fn stop(&self) -> Result<()> {
+        {
+            let mut state = self.state();
+            if state.phase != Phase::On {
+                return Ok(());
+            }
+            if state.running > 0 {
+                state.phase = Phase::Draining;
+                return Ok(());
+            }
+            state.phase = Phase::Stopping;
+        }
+        self.shut_down()
+    }
+
+    /// Finish what `Phase::Stopping` announced.
+    fn shut_down(&self) -> Result<()> {
+        let result = {
+            let mut plugin = write(&self.plugin);
+            guard(&self.info.name, || plugin.shutdown())
+        };
+        self.state().phase = Phase::Off;
+        result
+    }
+
+    /// Run the plugin, unless it was disabled after the chain was put together.
+    fn run(&self, hook: PluginHook, data: &Value) -> Result<Option<Value>> {
+        {
+            let mut state = self.state();
+            if state.phase != Phase::On {
+                return Ok(None);
+            }
+            state.running += 1;
+        }
+        let result = guard(&self.info.name, || {
+            let plugin = read(&self.plugin);
+            if plugin.handles(hook) {
+                plugin.execute(hook, data.clone())
+            } else {
+                Ok(None)
+            }
+        });
+        let shut_down = {
+            let mut state = self.state();
+            state.running -= 1;
+            let last = state.running == 0 && state.phase == Phase::Draining;
+            if last {
+                state.phase = Phase::Stopping;
+            }
+            last
+        };
+        if shut_down {
+            log_failure(&self.info.name, self.shut_down());
+        }
+        result
+    }
 }
 
 /// Manages plugin registration and execution.
 ///
 /// Plugins run in the order they were registered.
 pub struct PluginManager {
-    entries: Vec<Entry>,
+    entries: Vec<Arc<Entry>>,
 }
 
 impl Default for PluginManager {
@@ -355,8 +487,13 @@ impl PluginManager {
         }
     }
 
-    fn entry(&self, name: &str) -> Option<&Entry> {
-        self.entries.iter().find(|entry| entry.name == name)
+    fn entry(&self, name: &str) -> Option<&Arc<Entry>> {
+        self.entries.iter().find(|entry| entry.info.name == name)
+    }
+
+    fn known(&self, name: &str) -> Result<&Arc<Entry>> {
+        self.entry(name)
+            .ok_or_else(|| Error::config(format!("no plugin named '{name}' is registered")))
     }
 
     /// Register a plugin. It does nothing until it is enabled.
@@ -364,18 +501,13 @@ impl PluginManager {
     /// A plugin with the same name is stopped and replaced, with a warning in
     /// the log. Use [`try_register`](Self::try_register) to refuse that.
     pub fn register(&mut self, plugin: impl Plugin + 'static) {
-        let PluginInfo { name, hooks, .. } = plugin.info();
-        if self.entry(&name).is_some() {
+        let new = Arc::new(Entry::new(plugin));
+        let name = &new.info.name;
+        if self.entry(name).is_some() {
             tracing::warn!(plugin = %name, "replacing a plugin with the same name");
-            self.disable(&name);
+            self.disable(name);
         }
-        let new = Entry {
-            name,
-            hooks,
-            enabled: false,
-            plugin: Arc::new(RwLock::new(Box::new(plugin))),
-        };
-        match self.entries.iter_mut().find(|e| e.name == new.name) {
+        match self.entries.iter_mut().find(|e| e.info.name == *name) {
             Some(old) => *old = new,
             None => self.entries.push(new),
         }
@@ -405,8 +537,11 @@ impl PluginManager {
     }
 
     /// Start a plugin and enable it. Does nothing if it is enabled already.
+    ///
+    /// A plugin that was disabled during a call and has not shut down yet just
+    /// goes on. While its shutdown runs, this is an error; try again later.
     pub fn try_enable(&mut self, name: &str) -> Result<()> {
-        self.switch(name, true)
+        self.known(name)?.start()
     }
 
     /// Disable a plugin
@@ -420,30 +555,16 @@ impl PluginManager {
 
     /// Disable a plugin and shut it down. Does nothing if it is not enabled. It
     /// is disabled even if this returns an error from its shutdown.
+    ///
+    /// No new call starts after this. If one is still running, this does not
+    /// wait: the plugin shuts down after it, and an error from that is logged.
     pub fn try_disable(&mut self, name: &str) -> Result<()> {
-        self.switch(name, false)
-    }
-
-    fn switch(&mut self, name: &str, on: bool) -> Result<()> {
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.name == name)
-            .ok_or_else(|| Error::config(format!("no plugin named '{name}' is registered")))?;
-        if entry.enabled == on {
-            return Ok(());
-        }
-        // Off before the shutdown, on only after a successful start.
-        entry.enabled = false;
-        let mut plugin = write(&entry.plugin);
-        guard(name, || if on { plugin.init() } else { plugin.shutdown() })?;
-        entry.enabled = on;
-        Ok(())
+        self.known(name)?.stop()
     }
 
     /// Check if a plugin is enabled
     pub fn is_enabled(&self, name: &str) -> bool {
-        self.entry(name).is_some_and(|entry| entry.enabled)
+        self.entry(name).is_some_and(|entry| entry.is_enabled())
     }
 
     /// List all plugins
@@ -451,14 +572,22 @@ impl PluginManager {
         self.entries
             .iter()
             .map(|entry| {
-                let mut info = read(&entry.plugin).info();
-                info.enabled = entry.enabled;
+                // A plugin that is busy with a change of its own must not
+                // hold up everyone who needs the manager.
+                let mut info = match entry.plugin.try_read() {
+                    Ok(plugin) => plugin.info(),
+                    Err(_) => entry.info.clone(),
+                };
+                info.enabled = entry.is_enabled();
                 info
             })
             .collect()
     }
 
     /// Get plugin by name
+    ///
+    /// Do not lock a shared manager while you hold the plugin's lock: enabling
+    /// and disabling take the two in the other order.
     pub fn get(&self, name: &str) -> Option<Arc<RwLock<Box<dyn Plugin>>>> {
         self.entry(name).map(|entry| Arc::clone(&entry.plugin))
     }
@@ -469,6 +598,7 @@ impl PluginManager {
     /// hook ([`PluginHook::is_interception`]) the first plugin that fails or
     /// panics ends the chain with an error, and the operation must not go
     /// ahead. On the other hooks a failure is logged and the chain goes on.
+    /// A plugin that is disabled before its turn is skipped.
     pub fn execute_hook(
         &self,
         hook: PluginHook,
@@ -479,11 +609,11 @@ impl PluginManager {
 
     /// The enabled plugins on a hook. Shared, so that they can run after the
     /// lock on a shared manager is released.
-    fn active(&self, hook: PluginHook) -> Vec<(String, SharedPlugin)> {
+    fn active(&self, hook: PluginHook) -> Vec<Arc<Entry>> {
         self.entries
             .iter()
-            .filter(|entry| entry.enabled && entry.hooks.contains(&hook))
-            .map(|entry| (entry.name.clone(), Arc::clone(&entry.plugin)))
+            .filter(|entry| entry.info.hooks.contains(&hook) && entry.is_enabled())
+            .cloned()
             .collect()
     }
 
@@ -491,7 +621,7 @@ impl PluginManager {
     pub fn get_hook_plugins(&self, hook: PluginHook) -> Vec<String> {
         self.active(hook)
             .into_iter()
-            .map(|(name, _)| name)
+            .map(|entry| entry.info.name.clone())
             .collect()
     }
 
@@ -507,7 +637,7 @@ impl PluginManager {
 
     /// Count enabled plugins
     pub fn enabled_count(&self) -> usize {
-        self.entries.iter().filter(|entry| entry.enabled).count()
+        self.entries.iter().filter(|e| e.is_enabled()).count()
     }
 }
 
@@ -525,26 +655,15 @@ fn log_failure(name: &str, result: Result<()>) -> bool {
         .is_ok()
 }
 
-fn run_chain(
-    plugins: Vec<(String, SharedPlugin)>,
-    hook: PluginHook,
-    mut data: Value,
-) -> Result<Value> {
-    for (name, plugin) in plugins {
-        let result = guard(&name, || {
-            let plugin = read(&plugin);
-            if plugin.handles(hook) {
-                plugin.execute(hook, data.clone())
-            } else {
-                Ok(None)
-            }
-        });
+fn run_chain(plugins: Vec<Arc<Entry>>, hook: PluginHook, mut data: Value) -> Result<Value> {
+    for entry in plugins {
+        let result = entry.run(hook, &data);
         match result {
             Ok(Some(changed)) => data = changed,
             Ok(None) => {}
             Err(error) if hook.is_interception() => return Err(error),
             Err(error) => {
-                tracing::warn!(plugin = %name, ?hook, %error, "plugin failed; going on");
+                tracing::warn!(plugin = %entry.info.name, ?hook, %error, "plugin failed; going on");
             }
         }
     }
@@ -573,8 +692,8 @@ where
         let names: Vec<_> = read(manager)
             .entries
             .iter()
-            .filter(|entry| entry.hooks.contains(&hook))
-            .map(|entry| entry.name.clone())
+            .filter(|entry| entry.info.hooks.contains(&hook))
+            .map(|entry| entry.info.name.clone())
             .collect();
         if names.is_empty() {
             continue;
@@ -604,7 +723,7 @@ where
 /// Run plugins on a hook input, and say what they changed in the terms of
 /// [`HookResult::modified_input`].
 fn run_as_hook(
-    plugins: Vec<(String, SharedPlugin)>,
+    plugins: Vec<Arc<Entry>>,
     hook: PluginHook,
     event: HookEvent,
     input: &HookInput,
@@ -698,7 +817,11 @@ fn for_each_plugin(names: Option<Vec<&str>>, change: fn(&mut PluginManager, &str
     let mut manager = write(get_plugin_manager());
     let names: Vec<String> = match names {
         Some(names) => names.into_iter().map(String::from).collect(),
-        None => manager.entries.iter().map(|e| e.name.clone()).collect(),
+        None => manager
+            .entries
+            .iter()
+            .map(|e| e.info.name.clone())
+            .collect(),
     };
     for name in names {
         change(&mut manager, &name);
@@ -1003,6 +1126,146 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(same.message.as_deref(), Some("m"));
+    }
+
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const SOON: Duration = Duration::from_secs(10);
+
+    /// Runs `on_execute`, and reports its start and its shutdown.
+    struct Reporting<F> {
+        name: &'static str,
+        on_execute: F,
+        events: mpsc::Sender<&'static str>,
+    }
+
+    impl<F: Fn() + Send + Sync> Plugin for Reporting<F> {
+        fn info(&self) -> PluginInfo {
+            PluginInfo::new(self.name).hook(PluginHook::BeforeTool)
+        }
+        fn init(&mut self) -> Result<()> {
+            self.events.send("init").unwrap();
+            Ok(())
+        }
+        fn shutdown(&mut self) -> Result<()> {
+            self.events.send("shutdown").unwrap();
+            Ok(())
+        }
+        fn execute(&self, _: PluginHook, _: Value) -> Result<Option<Value>> {
+            (self.on_execute)();
+            self.events.send("executed").unwrap();
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn disabling_a_running_plugin_that_reads_the_manager_does_not_deadlock() {
+        let manager = Arc::new(RwLock::new(PluginManager::new()));
+        let (events, seen) = mpsc::channel();
+        let (inside, is_inside) = mpsc::channel();
+        let (locked, is_locked) = mpsc::channel();
+        let is_locked = Mutex::new(is_locked);
+        let shared = manager.clone();
+        write(&manager).register(Reporting {
+            name: "p",
+            on_execute: move || {
+                inside.send(()).unwrap();
+                is_locked.lock().unwrap().recv_timeout(SOON).unwrap();
+                // Waits until the other thread is done with the manager.
+                assert!(!read(&shared).is_enabled("p"));
+            },
+            events,
+        });
+        write(&manager).try_enable("p").unwrap();
+
+        // Neither thread is joined: a deadlock must fail the test, not hang it.
+        let (done, is_done) = mpsc::channel();
+        let (plugins, runner_done) = (read(&manager).active(PluginHook::BeforeTool), done.clone());
+        std::thread::spawn(move || {
+            run_chain(plugins, PluginHook::BeforeTool, json!({})).unwrap();
+            runner_done.send("runner").unwrap();
+        });
+        std::thread::spawn(move || {
+            is_inside.recv_timeout(SOON).unwrap();
+            let mut manager = write(&manager);
+            locked.send(()).unwrap();
+            manager.try_disable("p").unwrap();
+            assert!(!manager.is_enabled("p"));
+            assert_eq!(manager.list_plugins().len(), 1);
+            done.send("switcher").unwrap();
+        });
+        for _ in 0..2 {
+            is_done.recv_timeout(SOON).expect("deadlock");
+        }
+        let seen: Vec<_> = seen.try_iter().collect();
+        assert_eq!(seen, ["init", "executed", "shutdown"]);
+    }
+
+    #[test]
+    fn a_plugin_disabled_before_its_turn_is_not_run() {
+        let manager = Arc::new(RwLock::new(PluginManager::new()));
+        let shared = manager.clone();
+        write(&manager).register(FunctionPlugin::new(
+            "a",
+            vec![PluginHook::BeforeTool],
+            move |_, _| {
+                write(&shared).try_disable("b")?;
+                Ok(None)
+            },
+        ));
+        let (events, seen) = mpsc::channel();
+        write(&manager).register(Reporting {
+            name: "b",
+            on_execute: || {},
+            events,
+        });
+        enable_all(&manager);
+        let plugins = read(&manager).active(PluginHook::BeforeTool);
+        assert_eq!(plugins.len(), 2);
+        run_chain(plugins, PluginHook::BeforeTool, json!({})).unwrap();
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), ["init", "shutdown"]);
+    }
+
+    fn enable_all(manager: &RwLock<PluginManager>) {
+        let mut manager = write(manager);
+        for info in manager.list_plugins() {
+            manager.try_enable(&info.name).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_plugin_can_switch_itself_off_and_on() {
+        for (back_on, expected) in [
+            (false, vec!["init", "executed", "shutdown"]),
+            (true, vec!["init", "executed"]),
+        ] {
+            let manager = Arc::new(RwLock::new(PluginManager::new()));
+            let shared = manager.clone();
+            let (events, seen) = mpsc::channel();
+            write(&manager).register(Reporting {
+                name: "p",
+                on_execute: move || {
+                    let mut manager = write(&shared);
+                    manager.try_disable("p").unwrap();
+                    assert!(!manager.is_enabled("p"));
+                    if back_on {
+                        manager.try_enable("p").unwrap();
+                    }
+                },
+                events,
+            });
+            enable_all(&manager);
+            let plugins = read(&manager).active(PluginHook::BeforeTool);
+            let (done, is_done) = mpsc::channel();
+            std::thread::spawn(move || {
+                run_chain(plugins, PluginHook::BeforeTool, json!({})).unwrap();
+                done.send(()).unwrap();
+            });
+            is_done.recv_timeout(SOON).expect("deadlock");
+            assert_eq!(read(&manager).is_enabled("p"), back_on);
+            assert_eq!(seen.try_iter().collect::<Vec<_>>(), expected);
+        }
     }
 
     #[test]

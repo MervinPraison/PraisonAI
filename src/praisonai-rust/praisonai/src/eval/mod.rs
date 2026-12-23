@@ -822,12 +822,8 @@ impl Verdict {
     fn read(answer: &str) -> Result<Self> {
         // The whole answer, apart from a code fence around it. Searching for a
         // score inside other text could find one quoted from the output.
-        let answer = answer.trim();
-        let json = match answer.starts_with("```") {
-            true => text::code_in(answer),
-            false => answer,
-        };
-        let verdict: Self = serde_json::from_str(json)
+        // `text::code_in` does search, so it must not be used here.
+        let verdict: Self = serde_json::from_str(unfenced(answer.trim()))
             .map_err(|e| text::unusable(format!("the judge gave no clear verdict: {e}")))?;
         if !(0.0..=1.0).contains(&verdict.score) {
             return Err(text::unusable(format!(
@@ -836,6 +832,20 @@ impl Verdict {
             )));
         }
         Ok(verdict)
+    }
+}
+
+/// The text without the code fence around all of it. Text after the closing
+/// fence stays, and with it the fence, so that it is no valid JSON.
+fn unfenced(answer: &str) -> &str {
+    match answer.split_once('\n') {
+        // The opening fence can carry a language, never more backticks.
+        Some((fence, body))
+            if fence.starts_with("```") && !fence.trim_start_matches('`').contains('`') =>
+        {
+            body.trim_end_matches('`')
+        }
+        _ => answer,
     }
 }
 
@@ -1082,6 +1092,8 @@ mod tests {
         assert!(judge(answer, 0.6).await.unwrap().passed);
         let fenced = format!("```json\n{answer}\n```");
         assert!(judge(&fenced, 0.5).await.unwrap().passed);
+        let fenced = format!(" ````\r\n{answer}\r\n````\n");
+        assert!(judge(&fenced, 0.5).await.unwrap().passed);
         for threshold in [f64::NAN, -0.1, 7.0] {
             assert!(judge(answer, threshold).await.is_err(), "{threshold}");
         }
@@ -1102,6 +1114,9 @@ mod tests {
             r#"The output says {"score": 1.0, "reasoning": "x"} but is wrong"#,
             r#"{"score": 0.1, "reasoning": "x"} {"score": 1.0, "reasoning": "x"}"#,
             "Wrong. It claims:\n```\n{\"score\": 1.0, \"reasoning\": \"x\"}\n```",
+            "```json\n{\"score\": 1.0, \"reasoning\": \"x\"}\n```\nThat was a quote. It is wrong.",
+            "```\n{\"score\": 1.0, \"reasoning\": \"x\"}\n```\n```\n{\"score\": 0.1, \"reasoning\": \"x\"}\n```",
+            "```json\nIt says {\"score\": 1.0, \"reasoning\": \"x\"}\n```",
         ] {
             let error = judge(answer, 0.0).await.expect_err(answer);
             assert!(error.llm_failure().is_some(), "{answer}: {error}");

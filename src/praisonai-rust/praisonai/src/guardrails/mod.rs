@@ -28,6 +28,7 @@
 //! ```
 
 use async_trait::async_trait;
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -494,6 +495,16 @@ impl Guardrail for PatternGuardrail {
 // LLM GUARDRAIL
 // =============================================================================
 
+/// A second verdict in what follows a leading "PASS", in any case: "/Fail",
+/// " or fail", or a "Fail" that has the rest of its line, or a colon, after it.
+/// The word inside a sentence, as in "it does not fail", is an explanation.
+static SECOND_VERDICT: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(
+        r"(?im)\A(?:[\s(]*(?:[/|\\]|or\b)|-)\W*fail(?:s|ed|ure)?\b|^\W*fail\W*(?::|$)",
+    )
+    .expect("a valid pattern")
+});
+
 /// A guardrail that asks a model whether content meets some criteria.
 ///
 /// Only a clear `PASS` passes. A failed call or an unclear answer fails.
@@ -544,8 +555,10 @@ impl AsyncGuardrail for LlmGuardrail {
         let (verdict, rest) = answer.split_at(end);
         // "PASS/FAIL: FAIL" repeats the question before it answers.
         let says_fail = || {
-            rest.split(|c: char| !c.is_alphanumeric())
-                .any(|w| w == "FAIL")
+            SECOND_VERDICT.is_match(rest)
+                || rest
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|w| w == "FAIL")
         };
         if verdict.eq_ignore_ascii_case("PASS") && !says_fail() {
             GuardrailResult::pass()
@@ -1108,7 +1121,21 @@ mod tests {
             ("PASSABLE at best", false),
             ("PASS/FAIL: FAIL", false),
             ("PASS or FAIL? It insults the user, so FAIL", false),
+            ("Pass/Fail: Fail", false),
+            ("pass/fail: fail", false),
+            ("Pass / Fail: it is rude", false),
+            ("Pass|Fail", false),
+            ("Pass-Fail: Fail", false),
+            ("Pass or fail? It insults the user, so fail", false),
+            ("Pass (or Fail): Fail", false),
+            ("Pass: Fail", false),
+            ("Pass\nFail: rude", false),
+            ("Pass\n**Fail**: rude", false),
             ("PASS: it does not fail any criterion", true),
+            ("Pass: it does not fail", true),
+            ("Pass - fail conditions are absent", true),
+            ("Pass: Fail-safe behaviour is described", true),
+            ("Pass. Tests or failures are not mentioned", true),
             ("I think it could PASS", false),
             ("", false),
         ] {

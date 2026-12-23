@@ -533,7 +533,11 @@ where
     register_approval_callback(callback);
 }
 
-/// Remove the approval callback. Everything is denied until one is set again.
+/// Remove the approval callback. Every request that would reach it is denied
+/// until one is set again.
+///
+/// This does not take back an earlier `ApproveAll`: an [`ApprovalGate`] answers
+/// from it without asking. Create a new gate (or agent) to revoke those.
 pub fn remove_approval_callback() {
     write_registry().approval_callback = None;
 }
@@ -559,14 +563,21 @@ pub fn clear_all_callbacks() {
 
 /// Execute synchronous callbacks for a display event
 pub fn execute_sync_callbacks(event: &DisplayEvent) {
+    run_sync_callbacks(event);
+}
+
+/// Whether there were any. The registry is read once, so a callback that is
+/// removed meanwhile cannot leave the event with nobody.
+fn run_sync_callbacks(event: &DisplayEvent) -> bool {
     let callbacks = read_registry()
         .sync_callbacks
         .get(&event.display_type)
-        .cloned()
-        .unwrap_or_default();
-    for callback in callbacks {
+        .cloned();
+    let handled = callbacks.is_some();
+    for callback in callbacks.into_iter().flatten() {
         callback(event);
     }
+    handled
 }
 
 /// Execute asynchronous callbacks for a display event
@@ -611,12 +622,10 @@ pub fn request_approval(
 ///
 /// A failed write is ignored: `println!` would panic on a closed pipe.
 fn emit(event: &DisplayEvent, print: impl FnOnce(&mut dyn Write) -> io::Result<()>) {
-    let handled = read_registry()
-        .sync_callbacks
-        .contains_key(&event.display_type);
-    if handled {
-        execute_sync_callbacks(event);
-    } else if event.display_type == DisplayType::Error {
+    if run_sync_callbacks(event) {
+        return;
+    }
+    if event.display_type == DisplayType::Error {
         let _ = print(&mut io::stderr().lock());
     } else {
         let _ = print(&mut io::stdout().lock());
@@ -858,6 +867,54 @@ mod tests {
 
         clear_display_callbacks(DisplayType::Interaction);
         assert!(!has_callbacks(DisplayType::Interaction));
+    }
+
+    #[test]
+    fn an_event_is_handled_once_while_callbacks_come_and_go() {
+        use std::sync::atomic::AtomicBool;
+
+        let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_all_callbacks();
+        let (called, stop) = (Arc::new(AtomicUsize::new(0)), AtomicBool::new(false));
+        let event = DisplayEvent::new(DisplayType::Instruction, "x");
+        let (mut events, mut printed) = (0, 0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    let called = called.clone();
+                    register_display_callback(DisplayType::Instruction, move |_| {
+                        called.fetch_add(1, Ordering::SeqCst);
+                    });
+                    clear_display_callbacks(DisplayType::Instruction);
+                }
+            });
+            // Time, not a number of events: the other thread needs a chance to
+            // get in between.
+            let start = std::time::Instant::now();
+            while start.elapsed().as_millis() < 500 {
+                events += 1;
+                emit(&event, |_| {
+                    printed += 1;
+                    Ok(())
+                });
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(called.load(Ordering::SeqCst) + printed, events);
+    }
+
+    #[tokio::test]
+    async fn a_remembered_approval_outlives_the_callback() {
+        let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        register_approval_callback(|_, _, _| ApprovalDecision::ApproveAll);
+        let gate = ApprovalGate::default();
+        let known = request("write", RiskLevel::Low);
+        assert!(gate.authorize(&known).await.is_ok());
+        remove_approval_callback();
+        assert!(gate.authorize(&known).await.is_ok());
+        let new = request("delete", RiskLevel::Low);
+        assert!(gate.authorize(&new).await.is_err());
+        assert!(ApprovalGate::default().authorize(&known).await.is_err());
     }
 
     #[test]

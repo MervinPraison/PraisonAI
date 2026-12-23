@@ -480,10 +480,18 @@ impl PolicyEngine {
 
     /// Check content, and return it with every redaction applied.
     pub fn check_and_redact(&self, content: &str) -> (PolicyResult, String) {
+        let (result, text, _) = self.evaluate(content);
+        (result, text)
+    }
+
+    /// Also names the first rule that redacted something, which a more severe
+    /// action hides from the result.
+    fn evaluate(&self, content: &str) -> (PolicyResult, String, Option<&str>) {
+        let mut redacted_by = None;
         let mut text = content.to_string();
         let mut worst = PolicyResult::pass();
         if !self.enabled {
-            return (worst, text);
+            return (worst, text, redacted_by);
         }
 
         // A priority may have been changed through `get_rule_mut`.
@@ -494,6 +502,7 @@ impl PolicyEngine {
             let mut result = entry.apply(&text);
             if let Some(redacted) = result.modified_content.take() {
                 text = redacted;
+                redacted_by.get_or_insert(entry.rule.name.as_str());
             }
             worst.raise_to(result);
             if worst.action == PolicyAction::Block {
@@ -503,7 +512,7 @@ impl PolicyEngine {
         if worst.action == PolicyAction::Redact {
             worst.modified_content = Some(text.clone());
         }
-        (worst, text)
+        (worst, text, redacted_by)
     }
 
     /// Check every string, number and object key inside a JSON value, and
@@ -511,7 +520,7 @@ impl PolicyEngine {
     ///
     /// Each is checked on its own, so a pattern cannot span two fields. A key
     /// cannot be redacted without changing the structure, so a `Redact` match
-    /// on a key blocks.
+    /// on a key blocks, also when another rule only asks for approval.
     pub fn check_value(&self, value: &serde_json::Value) -> (PolicyResult, serde_json::Value) {
         let mut value = value.clone();
         let mut worst = PolicyResult::pass();
@@ -541,13 +550,12 @@ impl PolicyEngine {
             }
             Value::Object(fields) => {
                 for (key, field) in fields {
-                    let mut result = self.check(key);
-                    if result.action == PolicyAction::Redact {
-                        result.action = PolicyAction::Block;
-                        result.passed = false;
-                        result.message = Some("a field name cannot be redacted".to_string());
-                    }
+                    let (result, _, redacted_by) = self.evaluate(key);
                     worst.raise_to(result);
+                    if let Some(rule) = redacted_by {
+                        let reason = "a field name cannot be redacted";
+                        worst.raise_to(PolicyResult::block(rule, reason));
+                    }
                     self.check_json(field, worst);
                 }
             }
@@ -865,6 +873,34 @@ mod tests {
 
         let (result, _) = engine.check_value(&serde_json::json!({"1234567890123456": 1}));
         assert!(!result.passed);
+    }
+
+    #[test]
+    fn a_key_that_needs_redaction_blocks_even_if_another_rule_asks() {
+        // The order of the rules must not matter.
+        for priority in [-1, 1] {
+            let mut engine = PolicyEngine::new();
+            engine.add_rule(ssn_rule());
+            engine.add_rule(
+                PolicyRule::new("prod")
+                    .keyword("production")
+                    .action(PolicyAction::RequireApproval)
+                    .priority(priority),
+            );
+            let check = |key: &str| {
+                let value = serde_json::json!({ "a": [{ key: 1 }] });
+                engine.check_value(&value).0
+            };
+            let result = check("production 123-45-6789");
+            assert_eq!(result.action, PolicyAction::Block);
+            assert!(!result.passed);
+            assert_eq!(result.triggered_rule.as_deref(), Some("no-ssn"));
+            assert!(!result.reason().contains("6789"));
+
+            assert_eq!(check("production").action, PolicyAction::RequireApproval);
+            assert_eq!(check("123-45-6789").action, PolicyAction::Block);
+            assert!(check("name").passed);
+        }
     }
 
     #[tokio::test]
