@@ -30,6 +30,199 @@ class _FakeChannelBot:
         self.kwargs = kwargs
 
 
+class _StreamingChannelBot(_FakeChannelBot):
+    streaming_config = None
+
+    def configure_streaming(self, config):
+        self.streaming_config = config
+
+
+@pytest.fixture(autouse=True)
+def isolate_gateway_state(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from praisonai_bot.bots import _registry
+    from praisonai_bot.gateway import pairing
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setattr(pairing, "_DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
+    monkeypatch.setattr(_registry.BotPlatformRegistry, "_discover_channel_entry_points", lambda self: None)
+    monkeypatch.setattr(_registry.BotPlatformRegistry, "_discover_channel_files", lambda self: None)
+    registry = _registry.BotPlatformRegistry()
+    monkeypatch.setattr(_registry, "_default_registry", registry)
+    monkeypatch.setattr(_registry, "_bot_registry", registry)
+
+
+@pytest.mark.parametrize("entry", ["gateway", "bot"])
+@pytest.mark.parametrize(
+    "display_channel, tier, options, expected",
+    [
+        ("display_test", "edit", None, "draft"),
+        ("display_test", "work", None, "progress"),
+        ("display_test", "noedit", None, "off"),
+        ("display_test", "batch", None, "off"),
+        ("display_test", "edit", {"mode": "off"}, "off"),
+        ("display_test", "edit", {"min_interval": 2.5}, "draft"),
+        ("display_test", None, None, None),
+        ("display_test", "invalid", None, "off"),
+        ("teams", "work", None, "progress"),
+        ("mattermost", "work", None, "progress"),
+        ("teams", "work", {"mode": "off"}, "off"),
+    ],
+)
+def test_display_tier_configures_channel_streaming(entry, display_channel, tier, options, expected):
+    from praisonai_bot.bots.bot import Bot
+
+    class Descriptor:
+        config_fields = []
+        system_prompt_hint = ""
+
+    descriptor = Descriptor()
+    if tier is not None:
+        descriptor.display_tier = tier
+    register_platform(display_channel, _StreamingChannelBot, descriptor=descriptor)
+    channel_options = {"streaming": options} if options is not None else {}
+
+    if entry == "gateway":
+        gateway = _gateway_with_agent()
+        config = {
+            "auto_enable_from_env": False,
+            "agents": {"default": {"instructions": "Help the user."}},
+            "channels": {display_channel: {"token": "test-token", **channel_options}},
+        }
+        channel = gateway.load_gateway_config(config)["channels"][display_channel]
+        adapter = gateway._create_bot(
+            display_channel, "test-token", gateway._agents["default"], BotConfig(), channel,
+        )
+    else:
+        adapter = Bot(
+            display_channel, token="test-token", config=BotConfig(), **channel_options,
+        )._build_adapter()
+
+    assert isinstance(adapter, _StreamingChannelBot)
+    if expected is None:
+        assert adapter.streaming_config is None
+    else:
+        assert adapter.streaming_config is not None
+        assert adapter.streaming_config.mode.value == expected
+        if options and "min_interval" in options:
+            assert adapter.streaming_config.min_interval == options["min_interval"]
+
+
+@pytest.mark.parametrize("tier", ["edit", "work"])
+@pytest.mark.parametrize(
+    "display, streaming, expected",
+    [
+        ({"streaming": "off"}, None, "off"),
+        ({"streaming": "progress", "platforms": {"DISPLAY_TEST": {"streaming": "off"}}}, None, "off"),
+        ({"streaming": "off"}, {"mode": "draft"}, "draft"),
+        ({"streaming": "progress"}, {"mode": "off"}, "off"),
+    ],
+)
+def test_gateway_applies_display_overrides_to_a_registered_channel(tier, display, streaming, expected):
+    class Descriptor:
+        config_fields = []
+        system_prompt_hint = ""
+        display_tier = tier
+
+    register_platform("display_test", _StreamingChannelBot, descriptor=Descriptor())
+    gateway = _gateway_with_agent()
+    channel = {"platform": "display_test", "token": "test-token"}
+    if streaming is not None:
+        channel["streaming"] = streaming
+    loaded = gateway.load_gateway_config(
+        {
+            "auto_enable_from_env": False,
+            "agents": {"default": {"instructions": "Help the user."}},
+            "channels": {"support": channel},
+            "display": display,
+        }
+    )
+    adapter = gateway._create_bot(
+        "display_test", "test-token", gateway._agents["default"], BotConfig(),
+        loaded["channels"]["support"],
+    )
+    assert adapter.streaming_config.mode.value == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("progress_style", ["line", "feed"])
+@pytest.mark.parametrize("tool_progress", ["off", "inline"])
+@pytest.mark.parametrize("explicit_mode", [False, True])
+async def test_gateway_progress_honors_tool_visibility(progress_style, tool_progress, explicit_mode):
+    from types import SimpleNamespace
+
+    from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+    from praisonai_bot.bots._streaming import DraftStreamer
+
+    messages = []
+
+    class EditingAdapter(_StreamingChannelBot):
+        capabilities = {"live_edit": True}
+
+        async def send_message(self, channel_id, content):
+            messages.append(content)
+            return {"message_id": "draft"}
+
+        async def edit_message(self, channel_id, message_id, content):
+            messages.append(content)
+
+    register_platform(
+        "display_test", EditingAdapter,
+        descriptor=SimpleNamespace(config_fields=[], system_prompt_hint="", display_tier="edit"),
+    )
+    streaming = {"progress_style": progress_style, "min_interval": 0.1}
+    if explicit_mode:
+        streaming["mode"] = "progress"
+    gateway = _gateway_with_agent()
+    loaded = gateway.load_gateway_config({
+        "auto_enable_from_env": False,
+        "agents": {"default": {"instructions": "Help the user."}},
+        "channels": {"display_test": {"token": "test-token", "streaming": streaming}},
+        "display": {
+            "streaming": "progress",
+            "tool_progress": "inline",
+            "platforms": {"display_test": {"tool_progress": tool_progress}},
+        },
+    })
+    adapter = gateway._create_bot(
+        "display_test", "test-token", gateway._agents["default"], BotConfig(),
+        loaded["channels"]["display_test"],
+    )
+    streamer = DraftStreamer(adapter, "test-chat", adapter.streaming_config)
+    await streamer.start()
+    tool_call = {"id": "order", "name": "lookup_order"}
+    await streamer.on_event(StreamEvent(type=StreamEventType.TOOL_CALL_START, tool_call=tool_call))
+    if streamer._update_task is not None:
+        await streamer._update_task
+    await streamer.finalize("Order found.")
+
+    assert "Thinking" in messages[0]
+    assert messages[-1] == "Order found."
+    assert any("lookup_order" in message for message in messages) == (tool_progress == "inline")
+
+
+def test_display_tier_is_optional_with_an_older_core(monkeypatch):
+    from praisonaiagents.bots import config
+    from praisonai_bot.bots.bot import Bot
+
+    def old_resolver(platform, display):
+        return config.DisplayPolicy()
+
+    monkeypatch.setattr(config, "resolve_display_policy", old_resolver)
+
+    class Descriptor:
+        config_fields = []
+        system_prompt_hint = ""
+        display_tier = "edit"
+
+    register_platform("display_test", _StreamingChannelBot, descriptor=Descriptor())
+    adapter = Bot("display_test", token="test-token", config=BotConfig())._build_adapter()
+    assert adapter.streaming_config is None
+
+
 def test_registered_plugin_channel_is_launched_generically():
     """A ``register_platform``-registered channel is constructed by _create_bot."""
     register_platform("irc_test_3578", _FakeChannelBot)

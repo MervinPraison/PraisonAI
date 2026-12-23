@@ -142,6 +142,19 @@ def run_coroutine_on_thread_loop(coro: Awaitable[T], timeout: Optional[float] = 
     return runner.run(wrapped, context=contextvars.copy_context())
 
 
+def _sync_caller_alone() -> bool:
+    """True inside :func:`run_coroutine_on_thread_loop` while the calling coroutine is
+    the loop's only task, i.e. one sync caller waiting for one result."""
+    runner = getattr(_thread_loop, "runner", None)
+    if runner is None or getattr(_thread_loop, "pid", None) != os.getpid():
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+        return runner.get_loop() is loop and len(asyncio.all_tasks(loop)) == 1
+    except RuntimeError:  # no running loop, or a closed runner
+        return False
+
+
 def is_async_context() -> bool:
     """
     Check if we are currently in an async context (event loop is running).
