@@ -290,3 +290,49 @@ async fn argument_errors_name_the_parameter() {
         .unwrap_err();
     assert!(error.to_string().contains("`value`"), "{error}");
 }
+
+/// Expansion must not depend on how many parameters there are.
+#[allow(clippy::too_many_arguments)]
+#[tool]
+#[rustfmt::skip]
+fn many(
+    a0: u8, a1: u8, a2: u8, a3: u8, a4: u8, a5: u8, a6: u8, a7: u8, a8: u8, a9: u8,
+    b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8, b8: u8, b9: u8,
+    c0: u8, c1: u8, c2: u8, c3: u8, c4: u8, c5: u8, c6: u8, c7: u8, c8: u8, c9: u8,
+    d0: u8, d1: u8, d2: u8, d3: u8, d4: u8, d5: u8, d6: u8, d7: u8, d8: u8, d9: u8,
+) {
+    let _ = (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+    let _ = (b0, b1, b2, b3, b4, b5, b6, b7, b8, b9);
+    let _ = (c0, c1, c2, c3, c4, c5, c6, c7, c8, c9);
+    let _ = (d0, d1, d2, d3, d4, d5, d6, d7, d8, d9);
+}
+
+/// Hygiene: names in the user's scope that the expansion must not pick up.
+mod shadowing {
+    #![deny(missing_docs, unused_qualifications)]
+    #![allow(dead_code, non_camel_case_types)]
+    pub struct Vec;
+    pub struct String;
+    pub struct Value;
+    pub struct Error;
+    pub fn required() {}
+    pub fn optional() {}
+
+    #[praisonai::tool]
+    pub fn output(name: &str, ty: Option<&[u8]>, support: bool) -> usize {
+        name.len() + ty.map_or(0, <[u8]>::len) + usize::from(support)
+    }
+}
+
+#[tokio::test]
+async fn shadowed_names_do_not_reach_the_expansion() {
+    let args = json!({"name": "ab", "ty": [1], "support": true});
+    assert_eq!(shadowing::OutputTool.execute(args).await.unwrap(), 4);
+    assert_eq!(
+        ManyTool.parameters_schema()["required"]
+            .as_array()
+            .unwrap()
+            .len(),
+        40
+    );
+}

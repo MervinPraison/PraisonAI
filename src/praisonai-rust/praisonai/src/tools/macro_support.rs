@@ -17,6 +17,14 @@ use crate::error::{Error, Result};
 pub use async_trait::async_trait;
 pub use serde_json;
 
+/// The parameter schema of a tool, from the schema of each parameter.
+pub fn object_schema<const N: usize>(properties: [(&str, Value); N], required: &[&str]) -> Value {
+    let properties: Map<_, _> = (properties.into_iter())
+        .map(|(name, schema)| (name.to_string(), schema))
+        .collect();
+    serde_json::json!({"type": "object", "properties": properties, "required": required})
+}
+
 /// The arguments of a call as an object. `null` counts as "no arguments".
 pub fn arguments(args: Value) -> Result<Map<String, Value>> {
     match args {

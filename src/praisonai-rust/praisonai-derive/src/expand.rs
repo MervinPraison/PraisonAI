@@ -167,11 +167,12 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream
             }
 
             fn parameters_schema(&self) -> #support::serde_json::Value {
-                #support::serde_json::json!({
-                    "type": "object",
-                    "properties": { #(#keys: #schemas),* },
-                    "required": [#(#required),*]
-                })
+                // One `json!` per parameter: a single one for all of them hits the
+                // compiler's recursion limit at a few dozen.
+                #support::object_schema(
+                    [#((#keys, #support::serde_json::json!(#schemas))),*],
+                    &[#(#required),*],
+                )
             }
 
             async fn execute(
