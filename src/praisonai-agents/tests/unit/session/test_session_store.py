@@ -1622,8 +1622,10 @@ class TestCompactionCheckpoint:
         session.last_compaction = checkpoint
         temp_store._save_session(session)
         working = temp_store.get_working_history("s1")
-        assert [m["content"] for m in working].count("dev A") == 1
-        assert [m["content"] for m in working].count("dev B") == 1
+        # The recovered older row replays ahead of the referenced
+        # newer one, in embedded order -- appending it after the
+        # surviving reference would reverse their priority.
+        assert [m["content"] for m in working[:2]] == ["dev A", "dev B"]
 
         for role, text in [("user", "newer"), ("assistant", "reply"),
                            ("user", "latest")]:
@@ -1640,9 +1642,58 @@ class TestCompactionCheckpoint:
             retained_messages=[m for m in working
                                if m["role"] == "developer"])
         working = temp_store.get_working_history("s1")
-        assert [m["content"] for m in working].count("dev A") == 1
-        assert [m["content"] for m in working].count("dev B") == 1
+        assert [m["content"] for m in working[:2]] == ["dev A", "dev B"]
         assert working[-1]["content"] == "latest"
+
+    def test_recovered_developer_chunks_keep_embedded_order(
+            self, temp_store):
+        # References resolve only the second and fourth embedded
+        # developer rows: both recovered chunks replay in place,
+        # and the next checkpoint carries the chunks compaction
+        # kept (in order) while leaving a dropped chunk dropped.
+        from praisonaiagents.session.store import CompactionCheckpoint
+
+        for text in ["dev A", "dev B", "dev C", "dev D"]:
+            temp_store.add_message("s1", "developer", text)
+        for role, text in [("user", "old"), ("assistant", "older"),
+                           ("user", "last")]:
+            temp_store.add_message("s1", role, text)
+        original = temp_store.get_chat_history("s1")
+        _, view = temp_store._working_history_view("s1")
+        assert temp_store._write_compaction_checkpoint(
+            "s1", CompactionCheckpoint("recap"), original[:6], view,
+            view.checkpoint, retained_messages=original[:4])
+        session = temp_store._read_session_fresh("s1")
+        checkpoint = session.last_compaction
+        checkpoint._system_refs = [
+            session.messages[1]._checkpoint_key(),
+            session.messages[3]._checkpoint_key(),
+        ]
+        session.last_compaction = checkpoint
+        temp_store._save_session(session)
+        working = temp_store.get_working_history("s1")
+        assert [m["content"] for m in working[:4]] == [
+            "dev A", "dev B", "dev C", "dev D"]
+
+        for role, text in [("user", "newer"), ("assistant", "reply"),
+                           ("user", "latest")]:
+            temp_store.add_message("s1", role, text)
+        messages = working + [
+            {"role": "user", "content": "newer"},
+            {"role": "assistant", "content": "reply"},
+            {"role": "user", "content": "latest"},
+        ]
+        _, view = temp_store._working_history_view("s1")
+        assert temp_store._write_compaction_checkpoint(
+            "s1", CompactionCheckpoint("recap two"), messages[:-1], view,
+            view.checkpoint,
+            retained_messages=[m for m in working
+                               if m["role"] == "developer"
+                               and m["content"] != "dev C"])
+        working = temp_store.get_working_history("s1")
+        assert [m["content"] for m in working[:3]] == [
+            "dev A", "dev B", "dev D"]
+        assert "dev C" not in [m["content"] for m in working]
 
     def test_identical_tail_instruction_does_not_duplicate_replay(
             self, temp_store):

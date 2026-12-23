@@ -350,30 +350,68 @@ def _summary_covers_prior(summary: str, prior: str) -> bool:
         start = index + 1
 
 
-def _uncovered_embedded(embedded, known_texts):
-    """Embedded developer text not already replayed by reference.
+def _embedded_developer_sequence(embedded, known_texts):
+    """Developer texts in embedded order, as (text, known) pairs.
 
-    The embedded copy joins every retained developer row, while
-    references may resolve only some of them (an older writer
-    dropped them, trimming removed a referenced row). Strip the
-    segments already known so the remainder -- and only it -- is
-    recovered, without duplicating a row that replays by reference.
+    The embedded copy joins every retained developer row in the
+    order compaction kept them, while references may resolve only
+    some of them (an older writer dropped them, trimming removed
+    a referenced row). Segments matching a known (referenced or
+    retained) text are marked known; the segments between them
+    are recovered text no reference covers. Rebuilding from this
+    sequence -- rather than appending all recovered text after
+    the surviving references -- keeps an older recovered
+    instruction ahead of a newer referenced one, so replay (and
+    the next checkpoint) cannot reverse their priority. Known
+    texts absent from the embedded copy (rows retained since it
+    was written) follow it in their existing order.
     """
-    if not embedded:
-        return None
-    rest = embedded
-    for text in known_texts:
-        if not text:
+    remaining = [text for text in known_texts if text]
+    sequence = []
+    pos = 0
+    while embedded and pos < len(embedded):
+        match = None
+        for text in remaining:
+            end = pos + len(text)
+            if embedded.startswith(text, pos) and (
+                    end == len(embedded)
+                    or embedded.startswith("\n\n", end)):
+                if match is None or len(text) > len(match):
+                    match = text
+        if match is not None:
+            sequence.append((match, True))
+            remaining.remove(match)
+            pos += len(match) + 2
             continue
-        if rest == text:
-            return None
-        if rest.startswith(text + "\n\n"):
-            rest = rest[len(text) + 2:]
-        elif rest.endswith("\n\n" + text):
-            rest = rest[:-(len(text) + 2)]
-        elif "\n\n" + text + "\n\n" in rest:
-            rest = rest.replace("\n\n" + text + "\n\n", "\n\n", 1)
-    return rest or None
+        # Recovered text runs until the next segment a known
+        # text matches, so each recovered chunk keeps its place
+        # between the referenced rows around it.
+        end = len(embedded)
+        boundary = embedded.find("\n\n", pos)
+        while boundary >= 0 and end == len(embedded):
+            # A recovered text ending in newlines merges with the
+            # separator into a longer run; the next known segment
+            # may start partway through that run.
+            extra = 0
+            while True:
+                start = boundary + 2 + extra
+                if any(embedded.startswith(text, start) and (
+                        start + len(text) == len(embedded)
+                        or embedded.startswith("\n\n", start + len(text)))
+                       for text in remaining):
+                    end = boundary + extra
+                    break
+                if start < len(embedded) and embedded[start] == "\n":
+                    extra += 1
+                    continue
+                break
+            boundary = embedded.find("\n\n", boundary + 2)
+        if embedded[pos:end]:
+            sequence.append((embedded[pos:end], False))
+        pos = end + 2
+    sequence.extend((text, True) for text in remaining)
+    sequence.extend((text, True) for text in known_texts if not text)
+    return sequence
 
 
 @dataclass
@@ -655,11 +693,45 @@ class SessionData:
         # role's summary is recap text, never instructions.
         embedded = (_split_retained_developer(checkpoint.summary)[1]
                     if checkpoint.role == "system" else None)
-        recovered = _uncovered_embedded(
+        sequence = _embedded_developer_sequence(
             embedded,
             [row.content for row in systems if row.role == "developer"])
-        if recovered:
-            systems.append(SessionMessage(role="developer", content=recovered))
+        if any(not known for _, known in sequence):
+            # Rebuild the developer rows in embedded order:
+            # appending recovered text after the surviving
+            # references would replay an older recovered
+            # instruction behind a newer referenced one and
+            # reverse their priority. Non-developer rows keep
+            # their places; recovered chunks slot in ahead of
+            # the referenced row that followed them.
+            pool = [row for row in systems if row.role == "developer"]
+            rebuilt = []
+            seq_index = 0
+
+            def emit(text, known):
+                if known:
+                    for row in pool:
+                        if row.content == text:
+                            pool.remove(row)
+                            rebuilt.append(row)
+                            return
+                rebuilt.append(
+                    SessionMessage(role="developer", content=text))
+
+            for row in systems:
+                if row.role != "developer":
+                    rebuilt.append(row)
+                    continue
+                while seq_index < len(sequence) and not sequence[seq_index][1]:
+                    emit(*sequence[seq_index])
+                    seq_index += 1
+                if seq_index < len(sequence):
+                    emit(*sequence[seq_index])
+                    seq_index += 1
+            while seq_index < len(sequence):
+                emit(*sequence[seq_index])
+                seq_index += 1
+            systems = rebuilt
         tail = self.messages[index:]
         if max_messages and 1 + len(systems) + len(tail) > max_messages:
             budget = max(0, max_messages - 1)  # reserve the summary
@@ -2290,13 +2362,24 @@ class DefaultSessionStore:
         # dropped it, it stays dropped.
         embedded = (_split_retained_developer(restored.summary)[1]
                     if restored and restored.role == "system" else None)
-        recovered = _uncovered_embedded(embedded, developer_texts)
+        sequence = _embedded_developer_sequence(embedded, developer_texts)
+        recovered = [text for text, known in sequence if not known]
         if recovered:
-            candidates = ({"role": "developer", "content": recovered},
-                          {"role": "developer", "content": embedded})
             pool = retained_pool if retained_pool is not None else input_systems
-            if any(candidate in pool for candidate in candidates):
-                developer_texts.append(recovered)
+            # Replay materializes each recovered chunk as its own
+            # row; older replays joined them (or the whole
+            # embedded copy) into one. Any of those forms kept
+            # live carries its chunk(s) into this checkpoint, in
+            # embedded order -- appending them after the retained
+            # rows would persist the reversed priority.
+            joined = ({"role": "developer",
+                       "content": "\n\n".join(recovered)},
+                      {"role": "developer", "content": embedded})
+            whole = any(candidate in pool for candidate in joined)
+            developer_texts = [
+                text for text, known in sequence
+                if known or whole
+                or {"role": "developer", "content": text} in pool]
         if developer_texts and checkpoint.role == "system":
             combined = _embed_retained_developer(combined, developer_texts)
         else:
