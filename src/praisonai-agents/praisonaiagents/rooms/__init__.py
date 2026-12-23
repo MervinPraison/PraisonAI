@@ -31,7 +31,7 @@ from .protocols import (
     RoundRobinRoomPlanner,
     extract_mentions,
 )
-from .runtime import Room, RoomConfig
+from .runtime import Room, RoomConfig, RoomExecutionPolicy, bind_room_execution_policy
 
 __all__ = [
     "RoomEvent",
@@ -39,5 +39,7 @@ __all__ = [
     "RoundRobinRoomPlanner",
     "extract_mentions",
     "RoomConfig",
+    "RoomExecutionPolicy",
     "Room",
+    "bind_room_execution_policy",
 ]

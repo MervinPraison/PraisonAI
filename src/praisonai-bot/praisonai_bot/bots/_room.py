@@ -39,7 +39,9 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
-from praisonaiagents.rooms import Room, RoomConfig, RoomEvent, RoundRobinRoomPlanner, extract_mentions
+from praisonaiagents.rooms import (
+    Room, RoomConfig, RoomEvent, RoundRobinRoomPlanner, bind_room_execution_policy, extract_mentions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -322,14 +324,17 @@ class GatewayRoom:
             narrowed = allowed is not None and bool(saved_tools)
             if narrowed:
                 agent.tools = [t for t in saved_tools if id(t) in allowed]
+            policy = getattr(self.config, "execution_policy", None)
             try:
-                if blocking or not hasattr(agent, "achat"):
-                    # Sync path: already on an executor thread (see ``chat``),
-                    # so call ``agent.chat`` directly rather than binding the
-                    # member's async clients to a throwaway event loop.
-                    out = agent.chat(prompt, **_supported(agent.chat, opts))
-                else:
-                    out = await agent.achat(prompt, **_supported(agent.achat, opts))
+                # Room-wide limits on this member's own clone, for this turn only.
+                with bind_room_execution_policy(policy, agent):
+                    if blocking or not hasattr(agent, "achat"):
+                        # Sync path: already on an executor thread (see ``chat``),
+                        # so call ``agent.chat`` directly rather than binding the
+                        # member's async clients to a throwaway event loop.
+                        out = agent.chat(prompt, **_supported(agent.chat, opts))
+                    else:
+                        out = await agent.achat(prompt, **_supported(agent.achat, opts))
             finally:
                 if saved is not None:
                     agent.chat_history = saved

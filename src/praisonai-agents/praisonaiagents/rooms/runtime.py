@@ -18,20 +18,109 @@ the planner guarantees the identical schedule resumes.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import copy
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable, Dict, List, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Sequence
 
 from .protocols import RoomEvent, RoomTurnPlannerProtocol, RoundRobinRoomPlanner
 
-__all__ = ["RoomConfig", "Room"]
+__all__ = ["RoomConfig", "Room", "RoomExecutionPolicy", "bind_room_execution_policy"]
 
 logger = logging.getLogger(__name__)
 
 
 # An agent turn: given the rendered transcript, produce this speaker's reply.
 AgentReply = Callable[[str], Awaitable[str]]
+
+
+@dataclass(frozen=True)
+class RoomExecutionPolicy:
+    """Room-wide limits applied to every member turn (tighten-only).
+
+    Attributes:
+        max_iterations: Hard cap on tool-loop steps per member turn. The member
+            runs with the lower of this and its own budget.
+        tools: Tool names a member turn may call. Intersected with the member's
+            own allow list, so a room can narrow a member but never widen it.
+            Enforced where the agent offers and executes tools, not only by
+            filtering the tool list. ``None`` = no room restriction.
+    """
+
+    max_iterations: Optional[int] = None
+    tools: Optional[tuple] = None
+
+    def __post_init__(self) -> None:
+        cap = self.max_iterations
+        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
+            raise ValueError("execution_policy.max_iterations must be an integer >= 1")
+        if self.tools is not None:
+            if isinstance(self.tools, (str, bytes)) or not isinstance(self.tools, Sequence):
+                raise ValueError(
+                    "execution_policy.tools must be a list of tool names, e.g. tools: [web_search]"
+                )
+            object.__setattr__(self, "tools", tuple(str(t) for t in self.tools))
+
+    @classmethod
+    def from_dict(cls, data: Any) -> Optional["RoomExecutionPolicy"]:
+        """Build from a ``rooms.<name>.execution_policy`` mapping (``None`` passes through)."""
+        if data is None or isinstance(data, RoomExecutionPolicy):
+            return data
+        if not isinstance(data, Mapping):
+            raise ValueError("execution_policy must be a mapping")
+        unknown = sorted(set(data) - {"max_iterations", "tools"})
+        if unknown:
+            raise ValueError(
+                f"execution_policy: unknown keys {unknown}; expected max_iterations, tools"
+            )
+        return cls(max_iterations=data.get("max_iterations"), tools=data.get("tools"))
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "max_iterations": self.max_iterations,
+            "tools": None if self.tools is None else list(self.tools),
+        }
+
+
+@contextlib.contextmanager
+def bind_room_execution_policy(
+    policy: Optional[RoomExecutionPolicy], agent: Any
+) -> Iterator[None]:
+    """Apply ``policy`` to ``agent`` for one member turn, then restore it.
+
+    Uses the agent's own enforcement points: ``execution.max_steps`` (read by
+    both tool loops) and the ``_perm_allow`` set (checked when tools are
+    offered and when they run). Call it only on an agent the room owns for the
+    turn (for example a ``clone_for_channel()`` copy), not on a shared one.
+    """
+    if policy is None or agent is None:
+        yield
+        return
+    saved_execution = getattr(agent, "execution", None)
+    saved_allow = getattr(agent, "_perm_allow", None)
+    try:
+        if policy.max_iterations is not None:
+            if saved_execution is None:
+                raise TypeError(
+                    "room execution_policy.max_iterations needs an agent with an "
+                    "ExecutionConfig (agent.execution)"
+                )
+            resolver = getattr(saved_execution, "resolved_max_steps", None)
+            current = resolver() if callable(resolver) else getattr(saved_execution, "max_steps", None)
+            capped = copy.copy(saved_execution)
+            capped.max_steps = min(int(current), policy.max_iterations) if current is not None else policy.max_iterations
+            agent.execution = capped
+        if policy.tools is not None:
+            allowed = frozenset(policy.tools)
+            agent._perm_allow = allowed if saved_allow is None else frozenset(saved_allow) & allowed
+        yield
+    finally:
+        if policy.max_iterations is not None and saved_execution is not None:
+            agent.execution = saved_execution
+        if policy.tools is not None:
+            agent._perm_allow = saved_allow
 
 
 @dataclass
@@ -52,6 +141,9 @@ class RoomConfig:
         max_messages: Hard cap on messages per human-initiated activity.
         lead: Optional roster id that alone answers an unaddressed message and
             ``@``-mentions who else should reply (``None`` = everyone replies).
+        execution_policy: Optional :class:`RoomExecutionPolicy` applied to every
+            member turn (``None`` = members run under their own settings). A
+            mapping is accepted and converted.
     """
 
     name: str
@@ -60,10 +152,15 @@ class RoomConfig:
     max_rounds: int = 3
     max_messages: int = 20
     lead: Optional[str] = None
+    execution_policy: Optional[RoomExecutionPolicy] = None
 
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("RoomConfig.name must be a non-empty string")
+        try:
+            self.execution_policy = RoomExecutionPolicy.from_dict(self.execution_policy)
+        except ValueError as exc:
+            raise ValueError(f"RoomConfig {self.name!r}: {exc}") from None
         if self.lead is not None and self.lead not in self.roster:
             raise ValueError(
                 f"RoomConfig {self.name!r}: lead {self.lead!r} must be on the roster"
@@ -94,6 +191,9 @@ class RoomConfig:
             "max_rounds": self.max_rounds,
             "max_messages": self.max_messages,
             "lead": self.lead,
+            "execution_policy": (
+                None if self.execution_policy is None else self.execution_policy.to_dict()
+            ),
         }
 
     @classmethod
@@ -133,6 +233,7 @@ class RoomConfig:
             max_rounds=int(data.get("max_rounds", 3)),
             max_messages=int(data.get("max_messages", 20)),
             lead=None if data.get("lead") is None else str(data.get("lead")),
+            execution_policy=data.get("execution_policy"),
         )
 
 

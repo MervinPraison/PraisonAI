@@ -423,6 +423,43 @@ def test_build_rooms_rejects_bad_roster():
         build_rooms({"standup": {"agents": "researcher"}}, {})
 
 
+class PolicyAgent(FakeAgent):
+    """Records the room-applied limits each turn runs under."""
+
+    def __init__(self, name, mention=None):
+        super().__init__(name, mention)
+        self.execution = SimpleNamespace(max_steps=None, resolved_max_steps=lambda: 20)
+        self._perm_allow = None
+        self.limits = []
+
+    def chat(self, prompt, attachments=None, cancel_token=None):
+        self.limits.append((self.execution.max_steps, self._perm_allow))
+        return super().chat(prompt, attachments, cancel_token)
+
+    def clone_for_channel(self):
+        return PolicyAgent(self.name, self.mention)
+
+
+def test_room_execution_policy_applies_to_every_member_turn_from_yaml():
+    rooms = build_rooms(
+        {"standup": {"roster": ["researcher", "critic"],
+                     "execution_policy": {"max_iterations": 4, "tools": ["web_search"]}}},
+        {"researcher": PolicyAgent("researcher", mention="critic"), "critic": PolicyAgent("critic")},
+    )
+    room = rooms["room:standup"]
+    room.chat("plan the release")
+
+    for member in room.agents.values():
+        assert member.limits and all(lim == (4, frozenset({"web_search"})) for lim in member.limits)
+        # Restored after each turn.
+        assert member.execution.max_steps is None and member._perm_allow is None
+
+
+def test_build_rooms_rejects_unknown_execution_policy_key():
+    with pytest.raises(ValueError, match="execution_policy"):
+        build_rooms({"standup": {"roster": ["a"], "execution_policy": {"approval_mode": "manual"}}}, {})
+
+
 def test_room_through_session_manager_persists_transcript():
     from praisonai_bot.bots._session import BotSessionManager
 
