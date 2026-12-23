@@ -42,6 +42,18 @@ def _get_live():
     return _rich_live
 
 
+class _DisplayFunctions(dict):
+    """The display functions; ``ReflectionOutput`` joins on first lookup, as only
+    self-reflection needs it and it loads pydantic."""
+
+    def __missing__(self, name):
+        if name != 'ReflectionOutput':
+            raise KeyError(name)
+        from ..main import ReflectionOutput
+        self[name] = ReflectionOutput
+        return ReflectionOutput
+
+
 def _get_display_functions():
     """Lazy load display functions from main module (thread-safe)."""
     global _main_module
@@ -54,18 +66,16 @@ def _get_display_functions():
                     display_interaction,
                     display_generating,
                     display_self_reflection,
-                    ReflectionOutput,
                     adisplay_instruction,
                     execute_sync_callback
                 )
-                _main_module = {
+                _main_module = _DisplayFunctions({
                     'display_error': display_error,
                     'display_instruction': display_instruction,
                     'display_interaction': display_interaction,
                     'display_generating': display_generating,
                     'display_self_reflection': display_self_reflection,
-                    'ReflectionOutput': ReflectionOutput,
                     'adisplay_instruction': adisplay_instruction,
                     'execute_sync_callback': execute_sync_callback,
-                }
+                })
     return _main_module

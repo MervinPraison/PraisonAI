@@ -1,6 +1,6 @@
 {
   "version": "1.7.6",
-  "lastUpdated": "2026-12-14",
+  "lastUpdated": "2026-12-23",
   "generatedBy": "praisonai._dev.parity.generator",
   "sourceOfTruth": "Python SDK (praisonaiagents)",
   "summary": {
@@ -660,7 +660,6 @@
         "ProviderStatus"
       ],
       "main": [
-        "ReflectionOutput",
         "TaskOutput",
         "async_display_callbacks",
         "clean_triple_backticks",
@@ -742,6 +741,7 @@
         "ObservabilityHooks",
         "PraisonAIConfigError",
         "PraisonAIError",
+        "ReflectionOutput",
         "RetryBackoffConfig",
         "RunOutcome",
         "RunStatus",
@@ -6924,7 +6924,7 @@
         "priority": "P3",
         "effort": "high",
         "status": "DONE",
-        "category": "main"
+        "category": "other"
       },
       {
         "feature": "ResourceLimits",

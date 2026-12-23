@@ -220,6 +220,10 @@ class TestMarkdownGeneration:
         content = generator.generate()
         assert "# CLI" in content
     
+    def test_generate_lists_lazily_loaded_reflection_output(self, generator):
+        """The class is found by parsing its file, so the root export must name the file that defines it."""
+        assert "ReflectionOutput" in generator.generate()
+
     def test_generate_has_plugins_section(self, generator):
         """Test that generated content has Optional Plugins section."""
         content = generator.generate()
