@@ -11,7 +11,13 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+
+use super::display_types;
+use crate::embedding::EmbeddingAgent;
+use crate::error::{Error, Result};
+use crate::guardrails::{AsyncGuardrail, GuardrailResult, LlmGuardrail};
+use crate::llm::LlmProvider;
 
 // =============================================================================
 // Deep Research Types
@@ -24,10 +30,10 @@ pub struct Citation {
     pub title: String,
     /// URL of the source
     pub url: String,
-    /// Start index in the report text
+    /// First character of the cited part of the report, counted in characters
     #[serde(default)]
     pub start_index: usize,
-    /// End index in the report text
+    /// The character after the cited part
     #[serde(default)]
     pub end_index: usize,
 }
@@ -198,12 +204,16 @@ impl DeepResearchResponse {
         }
     }
     
-    /// Extract the text that a citation refers to
+    /// Extract the text that a citation refers to, or "" if it is out of range
     pub fn get_citation_text(&self, citation: &Citation) -> &str {
-        if citation.start_index < citation.end_index && citation.end_index <= self.report.len() {
-            &self.report[citation.start_index..citation.end_index]
-        } else {
-            ""
+        // Providers count characters, not bytes.
+        let byte = |index: usize| {
+            let starts = self.report.char_indices().map(|(at, _)| at);
+            starts.chain([self.report.len()]).nth(index)
+        };
+        match (byte(citation.start_index), byte(citation.end_index)) {
+            (Some(start), Some(end)) => self.report.get(start..end).unwrap_or(""),
+            _ => "",
         }
     }
     
@@ -255,16 +265,21 @@ pub type RagRetrievalPolicy = RetrievalPolicy;
 // Guardrail Types
 // =============================================================================
 
-/// LLM-based guardrail for content validation
+/// Settings for an LLM-based guardrail.
+///
+/// Nothing is checked until [`check`](Self::check) is called. To check every
+/// answer of an agent, use [`LlmGuardrail`] in a guardrail chain.
 #[derive(Debug, Clone)]
 pub struct LLMGuardrail {
     /// Name of the guardrail
     pub name: String,
     /// Description of what the guardrail checks
     pub description: String,
-    /// The prompt template for the LLM check
+    /// The criteria for the LLM check; the description is used if it is empty.
+    /// `{content}` stands for the content.
     pub prompt_template: String,
-    /// Model to use for the guardrail check
+    /// Model to use for the guardrail check. `check` uses the model of the
+    /// provider it is given, so create that provider with this name.
     pub model: String,
     /// Whether to block on failure
     pub block_on_failure: bool,
@@ -298,6 +313,29 @@ impl LLMGuardrail {
     pub fn block_on_failure(mut self, block: bool) -> Self {
         self.block_on_failure = block;
         self
+    }
+
+    /// Ask the model whether `content` is acceptable.
+    ///
+    /// Anything but a clear yes fails, including a failed model call. With
+    /// `block_on_failure` off a failure is logged and the content passes.
+    pub async fn check(&self, provider: Arc<dyn LlmProvider>, content: &str) -> GuardrailResult {
+        let criteria = if self.prompt_template.trim().is_empty() {
+            self.description.clone()
+        } else {
+            // The content goes in a message of its own, where it cannot pose as
+            // instructions.
+            self.prompt_template.replace("{content}", "(the content in the next message)")
+        };
+        if criteria.trim().is_empty() {
+            return GuardrailResult::failure(format!("guardrail '{}' has no criteria", self.name));
+        }
+        let result = LlmGuardrail::new(provider, criteria).validate(content).await;
+        if result.success || self.block_on_failure {
+            return result;
+        }
+        tracing::warn!("guardrail '{}' failed, not blocking: {}", self.name, result.error);
+        GuardrailResult::pass()
     }
 }
 
@@ -361,7 +399,7 @@ pub trait AgentAppProtocol: Send + Sync {
 pub trait AgentOSProtocol: AgentAppProtocol {}
 
 /// Agent application configuration
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentAppConfig {
     /// Application name
     pub name: String,
@@ -373,6 +411,12 @@ pub struct AgentAppConfig {
     pub port: u16,
     /// Enable debug mode
     pub debug: bool,
+}
+
+impl Default for AgentAppConfig {
+    fn default() -> Self {
+        Self::new("")
+    }
 }
 
 impl AgentAppConfig {
@@ -393,7 +437,10 @@ impl AgentAppConfig {
 // =============================================================================
 
 /// Security policy for sandbox execution
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+///
+/// Only a description: nothing in this crate enforces it, because there is no
+/// sandbox (see [`crate::sandbox`]). The default is the restrictive policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityPolicy {
     /// Allow network access
     pub allow_network: bool,
@@ -409,6 +456,12 @@ pub struct SecurityPolicy {
     pub max_execution_time: u64,
     /// Maximum memory in bytes
     pub max_memory: u64,
+}
+
+impl Default for SecurityPolicy {
+    fn default() -> Self {
+        Self::restrictive()
+    }
 }
 
 impl SecurityPolicy {
@@ -510,71 +563,95 @@ pub struct EmbeddingUsage {
     pub total_tokens: u32,
 }
 
-/// Synchronous embedding function
-pub fn embed(text: &str, model: Option<&str>) -> crate::error::Result<Vec<f32>> {
-    // Placeholder - actual implementation would call embedding API
-    let _model = model.unwrap_or("text-embedding-3-small");
-    // Return dummy embedding for now
-    Ok(vec![0.0; 1536])
+fn embedder(model: Option<&str>) -> Result<EmbeddingAgent> {
+    EmbeddingAgent::new()
+        .model(model.unwrap_or("text-embedding-3-small"))
+        .build()
 }
 
-/// Synchronous embedding function (alias)
-pub fn embedding(text: &str, model: Option<&str>) -> crate::error::Result<Vec<f32>> {
+/// Embed a text with the OpenAI embeddings API and wait for the result.
+///
+/// The key and endpoint come from `OPENAI_API_KEY` and `OPENAI_BASE_URL`; for
+/// other settings use [`EmbeddingAgent`]. Inside an async runtime this is an
+/// error: await [`aembed`] there.
+pub fn embed(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
+    crate::blocking::block_on("aembed", aembed(text, model))
+}
+
+/// Alias for [`embed`]
+pub fn embedding(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
     embed(text, model)
 }
 
-/// Synchronous embeddings function (batch)
-pub fn embeddings(texts: &[&str], model: Option<&str>) -> crate::error::Result<Vec<Vec<f32>>> {
-    texts.iter().map(|t| embed(t, model)).collect()
+/// Like [`embed`], for several texts at once: one vector per text, in order.
+pub fn embeddings(texts: &[&str], model: Option<&str>) -> Result<Vec<Vec<f32>>> {
+    crate::blocking::block_on("aembeddings", aembeddings(texts, model))
 }
 
-/// Async embedding function
-pub async fn aembed(text: &str, model: Option<&str>) -> crate::error::Result<Vec<f32>> {
-    embed(text, model)
+/// Embed a text with the OpenAI embeddings API. Configured like [`embed`].
+pub async fn aembed(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
+    embedder(model)?.embed(text).await
 }
 
-/// Async embedding function (alias)
-pub async fn aembedding(text: &str, model: Option<&str>) -> crate::error::Result<Vec<f32>> {
+/// Alias for [`aembed`]
+pub async fn aembedding(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
     aembed(text, model).await
 }
 
-/// Async embeddings function (batch)
-pub async fn aembeddings(texts: &[&str], model: Option<&str>) -> crate::error::Result<Vec<Vec<f32>>> {
-    let mut results = Vec::with_capacity(texts.len());
-    for text in texts {
-        results.push(aembed(text, model).await?);
-    }
-    Ok(results)
+/// Like [`aembed`], for several texts at once: one vector per text, in order.
+pub async fn aembeddings(texts: &[&str], model: Option<&str>) -> Result<Vec<Vec<f32>>> {
+    Ok(embedder(model)?.embed_batch(texts).await?.embeddings)
 }
 
 // =============================================================================
 // Display Callbacks
 // =============================================================================
 
-lazy_static::lazy_static! {
-    /// Global sync display callbacks
-    static ref SYNC_DISPLAY_CALLBACKS: RwLock<Vec<Arc<dyn Fn(&str) + Send + Sync>>> = RwLock::new(Vec::new());
-    
-    /// Global async display callbacks
-    static ref ASYNC_DISPLAY_CALLBACKS: RwLock<Vec<Arc<dyn Fn(&str) + Send + Sync>>> = RwLock::new(Vec::new());
-    
-    /// Global error logs
-    static ref ERROR_LOGS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+type TextCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn text_event(text: &str) -> display_types::DisplayEvent {
+    let kind = display_types::DisplayEventType::Custom("text".to_string());
+    display_types::DisplayEvent::new(kind).content(text)
 }
 
-/// Get sync display callbacks
-pub fn sync_display_callbacks() -> Vec<Arc<dyn Fn(&str) + Send + Sync>> {
-    SYNC_DISPLAY_CALLBACKS.read().unwrap().clone()
+/// The callbacks set with [`display_types::register_display_callback`], each as
+/// a function that passes it a text.
+pub fn sync_display_callbacks() -> Vec<TextCallback> {
+    let callbacks = display_types::sync_callbacks().into_iter();
+    callbacks
+        .map(|callback| Arc::new(move |text: &str| callback.on_display(&text_event(text))) as TextCallback)
+        .collect()
 }
 
-/// Get async display callbacks
-pub fn async_display_callbacks() -> Vec<Arc<dyn Fn(&str) + Send + Sync>> {
-    ASYNC_DISPLAY_CALLBACKS.read().unwrap().clone()
+/// Like [`sync_display_callbacks`], for those set with
+/// [`display_types::register_async_display_callback`].
+///
+/// Inside an async runtime such a function starts the callback and returns;
+/// elsewhere it waits for the callback to finish.
+pub fn async_display_callbacks() -> Vec<TextCallback> {
+    let callbacks = display_types::async_callbacks().into_iter();
+    callbacks
+        .map(|callback| {
+            Arc::new(move |text: &str| {
+                let (callback, event) = (callback.clone(), text_event(text));
+                let run = async move {
+                    callback.on_display(&event).await;
+                    Ok(())
+                };
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(run);
+                } else if let Err(e) = crate::blocking::block_on("the callback", run) {
+                    tracing::error!("display callback not run: {e}");
+                }
+            }) as TextCallback
+        })
+        .collect()
 }
 
-/// Get error logs
+/// The messages of [`display_types::get_error_logs`]
 pub fn error_logs() -> Vec<String> {
-    ERROR_LOGS.read().unwrap().clone()
+    let logs = display_types::get_error_logs().into_iter();
+    logs.map(|log| log.message).collect()
 }
 
 // =============================================================================
@@ -582,31 +659,25 @@ pub fn error_logs() -> Vec<String> {
 // =============================================================================
 
 lazy_static::lazy_static! {
-    /// Autonomy presets
+    /// The presets of [`crate::presets::AUTONOMY_PRESETS`], and three other
+    /// names for them that also have `max_iterations`: `full`, `supervised` and
+    /// `minimal`.
     pub static ref AUTONOMY_PRESETS: HashMap<String, HashMap<String, serde_json::Value>> = {
-        let mut presets = HashMap::new();
-        
-        // Full autonomy preset
-        let mut full = HashMap::new();
-        full.insert("level".to_string(), serde_json::json!("full"));
-        full.insert("require_approval".to_string(), serde_json::json!(false));
-        full.insert("max_iterations".to_string(), serde_json::json!(100));
-        presets.insert("full".to_string(), full);
-        
-        // Supervised preset
-        let mut supervised = HashMap::new();
-        supervised.insert("level".to_string(), serde_json::json!("supervised"));
-        supervised.insert("require_approval".to_string(), serde_json::json!(true));
-        supervised.insert("max_iterations".to_string(), serde_json::json!(10));
-        presets.insert("supervised".to_string(), supervised);
-        
-        // Minimal preset
-        let mut minimal = HashMap::new();
-        minimal.insert("level".to_string(), serde_json::json!("minimal"));
-        minimal.insert("require_approval".to_string(), serde_json::json!(true));
-        minimal.insert("max_iterations".to_string(), serde_json::json!(1));
-        presets.insert("minimal".to_string(), minimal);
-        
+        let mut presets: HashMap<String, HashMap<String, serde_json::Value>> =
+            super::param_resolver::preset_values(&crate::presets::AUTONOMY_PRESETS)
+                .into_iter()
+                .filter_map(|(name, preset)| Some((name, serde_json::from_value(preset).ok()?)))
+                .collect();
+        for (alias, name, max_iterations) in [
+            ("full", "full_auto", 100),
+            ("supervised", "auto_edit", 10),
+            ("minimal", "suggest", 1),
+        ] {
+            if let Some(mut preset) = presets.get(name).cloned() {
+                preset.insert("max_iterations".to_string(), serde_json::json!(max_iterations));
+                presets.insert(alias.to_string(), preset);
+            }
+        }
         presets
     };
 }
@@ -681,14 +752,20 @@ impl Default for TraceContextData {
     }
 }
 
-/// Get or create trace context
+/// Create the context of a new trace
 pub fn trace_context() -> TraceContextData {
     TraceContextData::new()
 }
 
-/// Track workflow execution
-pub fn track_workflow(name: &str, _context: Option<&TraceContextData>) -> TraceContextData {
+/// Create the span of a workflow, inside `context` if there is one.
+///
+/// Nothing is recorded: to export spans, use [`crate::trace::Tracer`].
+pub fn track_workflow(name: &str, context: Option<&TraceContextData>) -> TraceContextData {
     let mut ctx = TraceContextData::new();
+    if let Some(parent) = context {
+        ctx.trace_id = parent.trace_id.clone();
+        ctx.parent_span_id = Some(parent.span_id.clone());
+    }
     ctx.attributes.insert("workflow_name".to_string(), serde_json::json!(name));
     ctx
 }
@@ -697,41 +774,42 @@ pub fn track_workflow(name: &str, _context: Option<&TraceContextData>) -> TraceC
 // Plugin Functions
 // =============================================================================
 
-/// Load a plugin from a path
-pub fn load_plugin(path: &str) -> crate::error::Result<()> {
-    // Placeholder - actual implementation would load plugin
-    tracing::info!("Loading plugin from: {}", path);
-    Ok(())
+/// Always an error: Rust code cannot be loaded from a file at run time here.
+pub fn load_plugin(path: &str) -> Result<()> {
+    Err(Error::unsupported(format!(
+        "loading the plugin {path:?} at run time; implement praisonai::Plugin, compile it in \
+         and register it with PluginManager::register"
+    )))
 }
 
 // =============================================================================
 // Module Re-exports (for parity with Python's module access)
 // =============================================================================
 
-/// Config module placeholder
+/// Configuration loading and parameter resolution
 pub mod config {
     pub use super::super::config_loader::*;
     pub use super::super::param_resolver::*;
 }
 
-/// Memory module placeholder
+/// The same as [`crate::memory`]
 pub mod memory {
-    // Re-export memory types from main crate
+    pub use crate::memory::*;
 }
 
-/// Tools module placeholder
+/// The same as [`crate::tools`]
 pub mod tools {
-    // Re-export tool types from main crate
+    pub use crate::tools::*;
 }
 
-/// Workflows module placeholder
+/// Python names for the workflow types
 pub mod workflows {
     pub use super::super::workflow_aliases::*;
 }
 
-/// DB module placeholder
+/// Database adapters
 pub mod db {
-    /// Database adapter trait
+    /// Database adapter trait. This crate has no implementation of it.
     pub trait DbAdapter: Send + Sync {
         /// Store a value
         fn store(&self, key: &str, value: &serde_json::Value) -> crate::error::Result<()>;
@@ -742,9 +820,10 @@ pub mod db {
     }
 }
 
-/// Observability module placeholder
+/// Observability
 pub mod obs {
-    /// Observability collector trait
+    /// Observability collector trait. This crate has no implementation of it;
+    /// see [`crate::telemetry`] and [`crate::trace`] for what it records.
     pub trait ObsCollector: Send + Sync {
         /// Record an event
         fn record(&self, event: &str, data: &serde_json::Value);
@@ -868,10 +947,44 @@ mod tests {
     }
     
     #[test]
-    fn test_embed() {
-        let result = embed("test", None);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap().len(), 1536);
+    fn an_embedding_that_cannot_be_made_is_an_error() {
+        // No model name: refused before anything is sent.
+        assert!(embed("test", Some(" ")).is_err());
+        assert!(embeddings(&["test"], Some("")).is_err());
+    }
+
+    #[tokio::test]
+    async fn sync_embedding_names_the_async_one_inside_a_runtime() {
+        let error = embed("test", None).unwrap_err();
+        assert!(matches!(error, Error::Unsupported(_)));
+        assert!(error.to_string().contains("aembed"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn llm_guardrail_checks_with_the_model() {
+        let mock = Arc::new(crate::MockLlmProvider::new());
+        let guardrail = LLMGuardrail::new("tone", "Is polite").with_prompt("Polite? {content}");
+        mock.add_response("PASS");
+        assert!(guardrail.check(mock.clone(), "Hello").await.success);
+        let request = &mock.requests()[0];
+        assert!(request[0].content.contains("Polite? (the content"));
+        assert_eq!(request[1].content, "Hello");
+
+        mock.add_response("FAIL: rude");
+        assert_eq!(guardrail.check(mock.clone(), "Oi").await.error, "rude");
+        mock.add_response("FAIL: rude");
+        let lenient = guardrail.block_on_failure(false);
+        assert!(lenient.check(mock.clone(), "Oi").await.success);
+        assert!(!LLMGuardrail::new("empty", "").check(mock, "Oi").await.success);
+    }
+
+    #[test]
+    fn autonomy_preset_levels_are_real_levels() {
+        for (name, preset) in AUTONOMY_PRESETS.iter() {
+            let level = serde_json::from_value::<crate::AutonomyLevel>(preset["level"].clone());
+            assert!(level.is_ok(), "{name}");
+        }
+        assert_eq!(AUTONOMY_PRESETS["supervised"]["require_approval"], true);
     }
     
     #[test]

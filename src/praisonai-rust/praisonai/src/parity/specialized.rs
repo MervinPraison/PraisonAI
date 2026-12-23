@@ -7,27 +7,48 @@
 //! - AutoAgents, AutoRagAgent, AutoRagConfig
 //! - TraceSink, TraceSinkProtocol, ContextTraceSink
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, PoisonError};
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+use crate::embedding::EmbeddingAgent;
+use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
+use crate::knowledge::{ChunkingConfig, Knowledge, RetrieverProtocol};
+use crate::llm::{LlmProvider, Message};
+use crate::rag::{RAGConfig, RAGResult, RAG};
 
 // =============================================================================
 // Context Agent
 // =============================================================================
 
 /// Context agent configuration
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ContextAgentConfig {
-    /// Maximum context tokens
+    /// Maximum context tokens, by the estimate of [`crate::context`]
     pub max_tokens: Option<usize>,
     /// Context strategy
     pub strategy: ContextStrategy,
-    /// Include system messages
+    /// Include entries with the role `system`
     pub include_system: bool,
-    /// Include tool results
+    /// Include entries with the role `tool`
     pub include_tools: bool,
 }
 
+impl Default for ContextAgentConfig {
+    fn default() -> Self {
+        Self {
+            max_tokens: None,
+            strategy: ContextStrategy::default(),
+            include_system: true,
+            include_tools: true,
+        }
+    }
+}
+
 /// Context strategy
+///
+/// Only `Recent` is implemented. The others behave like it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ContextStrategy {
     /// Keep most recent messages
@@ -41,7 +62,10 @@ pub enum ContextStrategy {
     Custom,
 }
 
-/// Context agent for managing conversation context
+/// Keeps the last 100 entries of a conversation.
+///
+/// To fit an agent's messages into a model's window, use
+/// [`crate::context::fit`], which also keeps tool calls with their results.
 #[derive(Debug, Clone)]
 pub struct ContextAgent {
     /// Configuration
@@ -97,15 +121,26 @@ impl ContextAgent {
         }
     }
 
-    /// Get context as messages
+    /// The newest entries that fit in `max_tokens`, oldest first
     pub fn get_context(&self) -> Vec<&ContextEntry> {
-        match self.config.strategy {
-            ContextStrategy::Recent => {
-                let max = self.config.max_tokens.unwrap_or(self.max_entries);
-                self.context.iter().rev().take(max).collect()
-            }
-            _ => self.context.iter().collect(),
-        }
+        let mut left = self.config.max_tokens.unwrap_or(usize::MAX);
+        let fits = |entry: &&ContextEntry| {
+            let tokens = crate::context::estimate_tokens_heuristic(&entry.content);
+            left.checked_sub(tokens).map(|rest| left = rest).is_some()
+        };
+        let mut kept: Vec<_> = self
+            .context
+            .iter()
+            .rev()
+            .filter(|entry| match entry.role.as_str() {
+                "system" => self.config.include_system,
+                "tool" => self.config.include_tools,
+                _ => true,
+            })
+            .take_while(fits)
+            .collect();
+        kept.reverse();
+        kept
     }
 
     /// Clear context
@@ -134,6 +169,29 @@ pub fn create_context_agent_with_config(config: ContextAgentConfig) -> ContextAg
     ContextAgent::new(config)
 }
 
+/// Ask a model for a JSON value of type `T`.
+async fn ask_json<T: DeserializeOwned>(
+    llm: &dyn LlmProvider,
+    instructions: String,
+    task: &str,
+) -> Result<T> {
+    if task.trim().is_empty() {
+        return Err(Error::config("the task is empty"));
+    }
+    let messages = [Message::system(instructions), Message::user(task)];
+    let answer = llm.chat(&messages, None).await?.content;
+    super::parse_utils::extract_json(&answer)
+        .ok_or_else(|| unusable("the model answered without JSON".to_string()))
+        .and_then(|found| {
+            serde_json::from_str(found)
+                .map_err(|e| unusable(format!("the model's JSON has the wrong form: {e}")))
+        })
+}
+
+fn unusable(message: String) -> Error {
+    LlmFailure::new(LlmErrorKind::InvalidResponse, message).into()
+}
+
 // =============================================================================
 // Planning Agent
 // =============================================================================
@@ -141,11 +199,12 @@ pub fn create_context_agent_with_config(config: ContextAgentConfig) -> ContextAg
 /// Planning agent configuration
 #[derive(Debug, Clone, Default)]
 pub struct PlanningAgentConfig {
-    /// Maximum planning steps
+    /// Maximum planning steps. 0 means no limit.
     pub max_steps: usize,
-    /// Enable reasoning
+    /// Enable reasoning. Has no effect: set it on the provider.
     pub reasoning: bool,
-    /// Planning LLM model
+    /// Planning LLM model. The provider given to `create_plan_with` decides
+    /// which model is used, so create it with this name.
     pub llm: Option<String>,
 }
 
@@ -204,17 +263,56 @@ impl PlanningAgent {
         }
     }
 
-    /// Create a plan from a task
+    /// Start a plan whose only step is the task itself.
+    ///
+    /// No model is asked, so nothing is planned. To split the task into steps
+    /// use [`create_plan_with`](Self::create_plan_with), or
+    /// [`add_step`](Self::add_step) for steps of your own.
     pub fn create_plan(&mut self, task: &str) -> Vec<PlanningStep> {
-        // In a real implementation, this would use an LLM to generate steps
-        // For now, create a simple single-step plan
-        self.plan = vec![PlanningStep {
-            step: 1,
-            description: format!("Execute task: {}", task),
-            status: PlanningStepStatus::Pending,
-            result: None,
-        }];
+        self.set_plan([format!("Execute task: {task}")])
+    }
+
+    /// Let a model split a task into steps, replacing the current plan.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the call fails, or the answer is not a list of 1 to `max_steps`
+    /// steps. The current plan is then kept.
+    pub async fn create_plan_with(
+        &mut self,
+        task: &str,
+        llm: &dyn LlmProvider,
+    ) -> Result<Vec<PlanningStep>> {
+        let limit = match self.config.max_steps {
+            0 => usize::MAX,
+            max => max,
+        };
+        let at_most = match self.config.max_steps {
+            0 => String::new(),
+            max => format!(" Use at most {max} steps."),
+        };
+        let steps: Vec<String> = ask_json(
+            llm,
+            format!(
+                "Split the user's task into the steps needed to complete it, in order.{at_most} \
+                 Answer only with a JSON array of strings, one per step."
+            ),
+            task,
+        )
+        .await?;
+        if steps.is_empty() || steps.len() > limit || steps.iter().any(|s| s.trim().is_empty()) {
+            let count = steps.len();
+            return Err(unusable(format!("the model gave an unusable plan of {count} steps")));
+        }
+        Ok(self.set_plan(steps))
+    }
+
+    fn set_plan(&mut self, steps: impl IntoIterator<Item = String>) -> Vec<PlanningStep> {
+        self.plan.clear();
         self.current_step = 0;
+        for step in steps {
+            self.add_step(step);
+        }
         self.plan.clone()
     }
 
@@ -239,8 +337,8 @@ impl PlanningAgent {
         if let Some(step) = self.plan.get_mut(self.current_step) {
             step.status = PlanningStepStatus::Completed;
             step.result = result;
+            self.current_step += 1;
         }
-        self.current_step += 1;
     }
 
     /// Mark current step as failed
@@ -295,15 +393,18 @@ impl FastContext {
         }
     }
 
-    /// Add content to context
+    /// Add content to context, dropping the oldest entries to make room.
+    ///
+    /// The newest entry is always kept whole, even when it alone is larger than
+    /// the maximum size.
     pub fn add(&mut self, content: impl Into<String>) {
         let content = content.into();
-        let content_len = content.len();
+        let content_len = content.chars().count();
 
         // Remove old entries if needed
         while self.current_size + content_len > self.max_size && !self.entries.is_empty() {
             if let Some(removed) = self.entries.first() {
-                self.current_size -= removed.len();
+                self.current_size -= removed.chars().count();
             }
             self.entries.remove(0);
         }
@@ -348,9 +449,10 @@ impl FastContext {
 pub struct AutoAgentsConfig {
     /// Task description
     pub task: String,
-    /// Number of agents to create
+    /// Number of agents to create. The model decides if it is not set.
     pub num_agents: Option<usize>,
-    /// LLM model for generation
+    /// LLM model for generation. The provider given to `generate_with` decides
+    /// which model is used, so create it with this name.
     pub llm: Option<String>,
     /// Verbose output
     pub verbose: bool,
@@ -366,7 +468,7 @@ pub struct AutoAgents {
 }
 
 /// Auto-generated agent specification
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoAgentSpec {
     /// Agent name
     pub name: String,
@@ -376,7 +478,8 @@ pub struct AutoAgentSpec {
     pub goal: String,
     /// Agent backstory
     pub backstory: Option<String>,
-    /// Agent tools
+    /// Agent tools: names that the model suggests, which may not exist
+    #[serde(default)]
     pub tools: Vec<String>,
 }
 
@@ -389,10 +492,11 @@ impl AutoAgents {
         }
     }
 
-    /// Generate agents for a task
+    /// Set up one general assistant for the task.
+    ///
+    /// No model is asked. For agents made for the task, use
+    /// [`generate_with`](Self::generate_with).
     pub fn generate(&mut self, task: &str) -> &[AutoAgentSpec] {
-        // In a real implementation, this would use an LLM to generate agent specs
-        // For now, create a simple single agent
         self.agents = vec![AutoAgentSpec {
             name: "Assistant".to_string(),
             role: "General Assistant".to_string(),
@@ -401,6 +505,46 @@ impl AutoAgents {
             tools: Vec::new(),
         }];
         &self.agents
+    }
+
+    /// Let a model design the agents for a task.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the call fails, or the answer is not a list of agents with
+    /// different names, `num_agents` of them if that is set. The agents from
+    /// before are then kept.
+    pub async fn generate_with(
+        &mut self,
+        task: &str,
+        llm: &dyn LlmProvider,
+    ) -> Result<&[AutoAgentSpec]> {
+        let number = match self.config.num_agents {
+            Some(n) => format!("exactly {n}"),
+            None => "as few as useful".to_string(),
+        };
+        let agents: Vec<AutoAgentSpec> = ask_json(
+            llm,
+            format!(
+                "Design a team of AI agents for the user's task: {number}. Answer only with a \
+                 JSON array of objects with the keys \"name\", \"role\", \"goal\", \
+                 \"backstory\" (text) and \"tools\" (array of tool names)."
+            ),
+            task,
+        )
+        .await?;
+        let names: HashSet<&str> = agents.iter().map(|agent| agent.name.trim()).collect();
+        let wanted = self.config.num_agents.unwrap_or(agents.len());
+        if agents.is_empty()
+            || agents.len() != wanted
+            || names.len() != agents.len()
+            || names.contains("")
+        {
+            let names: Vec<_> = agents.iter().map(|agent| &agent.name).collect();
+            return Err(unusable(format!("the model gave an unusable team: {names:?}")));
+        }
+        self.agents = agents;
+        Ok(&self.agents)
     }
 
     /// Get generated agents
@@ -416,30 +560,30 @@ impl AutoAgents {
 /// Auto RAG configuration
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AutoRagConfig {
-    /// Enable AutoRAG
+    /// Enable AutoRAG. For the caller to check; the agent itself ignores it.
     #[serde(default)]
     pub enabled: bool,
     /// Chunk size for documents
     pub chunk_size: Option<usize>,
     /// Chunk overlap
     pub chunk_overlap: Option<usize>,
-    /// Embedding model
+    /// Embedding model, for search by meaning. Without one, search is by keyword.
     pub embedding_model: Option<String>,
-    /// Vector store backend
+    /// Vector store backend. Only `memory` is built in.
     pub vector_store: Option<String>,
-    /// Number of results to retrieve
+    /// Number of results to retrieve (default 5)
     pub top_k: Option<usize>,
 }
 
-/// Auto RAG agent for automatic RAG setup
+/// Retrieval over a set of text files, on [`Knowledge`] and [`RAG`].
 #[derive(Debug, Clone)]
 pub struct AutoRagAgent {
     /// Configuration
     pub config: AutoRagConfig,
     /// Document sources
     sources: Vec<String>,
-    /// Indexed
-    indexed: bool,
+    /// The indexed sources
+    knowledge: Option<Arc<Knowledge>>,
 }
 
 impl AutoRagAgent {
@@ -448,48 +592,126 @@ impl AutoRagAgent {
         Self {
             config,
             sources: Vec::new(),
-            indexed: false,
+            knowledge: None,
         }
     }
 
-    /// Add a document source
+    /// Add a document source: the path of a UTF-8 text file
     pub fn add_source(&mut self, source: impl Into<String>) {
-        self.sources.push(source.into());
-        self.indexed = false;
+        self.add_sources([source]);
     }
 
     /// Add multiple sources
     pub fn add_sources(&mut self, sources: impl IntoIterator<Item = impl Into<String>>) {
-        for source in sources {
-            self.sources.push(source.into());
-        }
-        self.indexed = false;
+        self.sources.extend(sources.into_iter().map(Into::into));
+        self.knowledge = None;
     }
 
-    /// Index documents
-    pub fn index(&mut self) -> Result<(), String> {
-        // In a real implementation, this would process and index documents
-        self.indexed = true;
+    /// Like [`aindex`](Self::aindex), waiting for the result.
+    ///
+    /// With an `embedding_model` this is an error inside an async runtime.
+    pub fn index(&mut self) -> std::result::Result<(), String> {
+        let calls_api = self.config.embedding_model.is_some();
+        wait(calls_api, "AutoRagAgent::aindex", self.aindex()).map_err(|e| e.to_string())
+    }
+
+    /// Read all sources, and embed them if there is an `embedding_model`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a source cannot be read, naming it, and nothing is indexed then.
+    pub async fn aindex(&mut self) -> Result<()> {
+        self.knowledge = None;
+        if self.sources.is_empty() {
+            return Err(Error::config("there are no sources to index"));
+        }
+        match self.config.vector_store.as_deref() {
+            None | Some("memory" | "in_memory") => {}
+            Some(other) => {
+                return Err(Error::unsupported(format!(
+                    "the vector store {other:?}; implement VectorStoreProtocol and give it to \
+                     KnowledgeBuilder::vector_store"
+                )))
+            }
+        }
+        let mut chunking = ChunkingConfig::default();
+        if let Some(size) = self.config.chunk_size {
+            chunking.chunk_size = size;
+            // The default overlap can be more than a small chunk.
+            chunking.chunk_overlap = chunking.chunk_overlap.min(size / 5);
+        }
+        if let Some(overlap) = self.config.chunk_overlap {
+            chunking.chunk_overlap = overlap;
+        }
+        let mut builder = Knowledge::new().chunking(chunking);
+        if let Some(model) = &self.config.embedding_model {
+            let embedder = EmbeddingAgent::new().model(model).build()?;
+            builder = builder.embedding_provider(Arc::new(embedder));
+        }
+        let mut knowledge = builder.build()?;
+        for source in &self.sources {
+            knowledge.add_file(source)?;
+        }
+        if self.config.embedding_model.is_some() {
+            knowledge.index().await?;
+        }
+        self.knowledge = Some(Arc::new(knowledge));
         Ok(())
     }
 
-    /// Query the RAG system
-    pub fn query(&self, query: &str) -> Result<Vec<String>, String> {
-        if !self.indexed {
-            return Err("Documents not indexed. Call index() first.".to_string());
-        }
-        // In a real implementation, this would perform semantic search
-        Ok(vec![format!("Result for query: {}", query)])
+    /// Like [`aquery`](Self::aquery), waiting for the result.
+    ///
+    /// With an `embedding_model` this is an error inside an async runtime.
+    pub fn query(&self, query: &str) -> std::result::Result<Vec<String>, String> {
+        let calls_api = self.config.embedding_model.is_some();
+        wait(calls_api, "AutoRagAgent::aquery", self.aquery(query)).map_err(|e| e.to_string())
+    }
+
+    /// The passages of the sources that match best, at most `top_k`
+    pub async fn aquery(&self, query: &str) -> Result<Vec<String>> {
+        let found = self.indexed()?.retrieve(query, self.top_k()).await?;
+        Ok(found.items.into_iter().map(|item| item.text).collect())
+    }
+
+    /// Let a model answer a question from the sources, with citations.
+    /// See [`RAG::aquery`].
+    pub async fn answer(&self, question: &str, llm: &dyn LlmProvider) -> Result<RAGResult> {
+        let rag = RAG::new().config(RAGConfig::new().top_k(self.top_k())).build()?;
+        rag.aquery(question, self.indexed()?, llm).await
+    }
+
+    fn top_k(&self) -> usize {
+        self.config.top_k.unwrap_or(5)
+    }
+
+    fn indexed(&self) -> Result<&Knowledge> {
+        self.knowledge
+            .as_deref()
+            .ok_or_else(|| Error::config("Documents not indexed. Call index() first."))
     }
 
     /// Check if indexed
     pub fn is_indexed(&self) -> bool {
-        self.indexed
+        self.knowledge.is_some()
     }
 
     /// Get sources
     pub fn sources(&self) -> &[String] {
         &self.sources
+    }
+}
+
+/// Wait for a future. Only one that calls an API needs a runtime; the others
+/// never wait for anything, so they are fine inside one too.
+fn wait<T>(
+    calls_api: bool,
+    instead: &str,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    if calls_api {
+        crate::blocking::block_on(instead, future)
+    } else {
+        futures::executor::block_on(future)
     }
 }
 
@@ -559,12 +781,18 @@ impl TraceEvent {
 }
 
 /// Context trace sink for collecting traces
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ContextTraceSink {
     /// Collected events
     events: std::sync::RwLock<Vec<TraceEvent>>,
     /// Maximum events to keep
     max_events: usize,
+}
+
+impl Default for ContextTraceSink {
+    fn default() -> Self {
+        Self::new(1000)
+    }
 }
 
 impl ContextTraceSink {
@@ -578,24 +806,21 @@ impl ContextTraceSink {
 
     /// Get all events
     pub fn events(&self) -> Vec<TraceEvent> {
-        self.events.read().unwrap().clone()
+        self.events.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Clear events
     pub fn clear(&self) {
-        self.events.write().unwrap().clear();
+        self.events.write().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 
 impl TraceSinkProtocol for ContextTraceSink {
     fn write(&self, event: &TraceEvent) {
-        let mut events = self.events.write().unwrap();
+        let mut events = self.events.write().unwrap_or_else(PoisonError::into_inner);
         events.push(event.clone());
-        
-        // Trim if exceeds max
-        while events.len() > self.max_events {
-            events.remove(0);
-        }
+        let excess = events.len().saturating_sub(self.max_events);
+        events.drain(..excess);
     }
 
     fn flush(&self) {
@@ -648,7 +873,7 @@ impl std::fmt::Display for MemoryBackend {
 impl std::str::FromStr for MemoryBackend {
     type Err = String;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "in_memory" | "inmemory" | "memory" => Ok(Self::InMemory),
             "sqlite" => Ok(Self::Sqlite),
@@ -732,8 +957,86 @@ mod tests {
         assert_eq!(agent.sources().len(), 2);
         assert!(!agent.is_indexed());
 
+        // Neither file exists.
+        assert!(agent.index().unwrap_err().contains("doc1.pdf"));
+        assert!(!agent.is_indexed());
+        assert!(agent.query("x").unwrap_err().contains("not indexed"));
+    }
+
+    #[tokio::test]
+    async fn auto_rag_answers_with_a_model() {
+        let dir = crate::fsutil::TempDir::new();
+        let mut agent = AutoRagAgent::new(AutoRagConfig {
+            chunk_size: Some(60),
+            ..Default::default()
+        });
+        agent.add_source(dir.write("a.txt", "The ferry leaves at nine.").display().to_string());
+        // Keyword search needs no API, so the sync calls work in a runtime.
         agent.index().unwrap();
-        assert!(agent.is_indexed());
+        assert_eq!(agent.query("ferry").unwrap().len(), 1);
+        let mock = crate::MockLlmProvider::with_response("At nine [1].");
+        let result = agent.answer("When does the ferry leave?", &mock).await.unwrap();
+        assert_eq!(result.answer, "At nine [1].");
+        assert_eq!(result.citation_count(), 1);
+
+        agent.config.vector_store = Some("pinecone".to_string());
+        assert!(matches!(agent.aindex().await, Err(Error::Unsupported(_))));
+        agent.config.vector_store = None;
+        agent.config.embedding_model = Some("m".to_string());
+        assert!(agent.index().unwrap_err().contains("aindex"));
+    }
+
+    #[tokio::test]
+    async fn a_model_makes_the_plan() {
+        let mock = crate::MockLlmProvider::new();
+        let mut agent = PlanningAgent::default();
+        mock.add_response("```json\n[\"Find sources\", \"Write\"]\n```");
+        let plan = agent.create_plan_with("Report", &mock).await.unwrap();
+        assert_eq!(plan[1].description, "Write");
+        assert_eq!(plan[1].step, 2);
+        // Unusable answers are errors, and the plan stays.
+        agent.config.max_steps = 1;
+        for answer in ["Sure!", "[]", "[\"\"]", "{\"steps\": 1}", "[\"a\", \"b\"]"] {
+            mock.add_response(answer);
+            let error = agent.create_plan_with("Report", &mock).await.unwrap_err();
+            let kind = error.llm_failure().map(|f| f.kind);
+            assert_eq!(kind, Some(LlmErrorKind::InvalidResponse), "{answer}");
+        }
+        assert_eq!(agent.steps().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_model_designs_the_agents() {
+        let mock = crate::MockLlmProvider::new();
+        let mut team = AutoAgents::new(AutoAgentsConfig {
+            num_agents: Some(2),
+            ..Default::default()
+        });
+        let ann = r#"{"name": "Ann", "role": "r", "goal": "g", "tools": ["search"]}"#;
+        let bob = r#"{"name": "Bob", "role": "r", "goal": "g", "backstory": null}"#;
+        mock.add_response(format!("[{ann}, {bob}]"));
+        assert_eq!(team.generate_with("t", &mock).await.unwrap()[0].tools, ["search"]);
+        for answer in [format!("[{ann}]"), format!("[{ann}, {ann}]"), "[]".to_string()] {
+            mock.add_response(answer);
+            assert!(team.generate_with("t", &mock).await.is_err());
+        }
+        assert_eq!(team.agents().len(), 2);
+    }
+
+    #[test]
+    fn context_flags_and_character_sizes_count() {
+        let mut agent = create_context_agent_with_config(ContextAgentConfig {
+            include_system: false,
+            ..Default::default()
+        });
+        agent.add("system", "s");
+        agent.add("user", "u");
+        assert_eq!(agent.get_context().len(), 1);
+
+        let mut fast = FastContext::new(4);
+        fast.add("éé");
+        fast.add("éé");
+        assert_eq!((fast.get().len(), fast.size()), (2, 4));
     }
 
     #[test]
