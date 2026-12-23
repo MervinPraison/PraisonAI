@@ -81,7 +81,9 @@ async fn main() -> praisonai::Result<()> {
 
 Dropping the future or the stream cancels the run. History changes only when a
 run succeeds. A run dropped while it stores its finished turn still stores all of
-it, so check `history()` before you repeat a prompt.
+it, so check `history()` before you repeat a prompt. If a memory of your own fails
+halfway, part of a turn can stay; override `MemoryAdapter::store_turn` with a
+transaction to prevent that.
 
 ## Limits, retries and errors
 
@@ -171,7 +173,8 @@ async fn main() -> praisonai::Result<()> {
 use praisonai::display::{ApprovalDecision, ApprovalRequest, Approver, RiskLevel};
 use praisonai::guardrails::{GuardrailChain, LengthGuardrail};
 use praisonai::{async_trait, tool, Agent, HookEvent, HookRegistry, HookResult};
-use std::sync::Arc;
+use std::io::stdin;
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[tool(description = "Delete a file")]
 async fn delete_file(path: String) -> praisonai::Result<String> {
@@ -179,16 +182,31 @@ async fn delete_file(path: String) -> praisonai::Result<String> {
     Ok(format!("deleted {path}"))
 }
 
+/// Held from a question to its answer, so that no answer goes to another one.
+static TERMINAL: Mutex<()> = Mutex::new(());
+
 struct AskOnTerminal;
 
 #[async_trait]
 impl Approver for AskOnTerminal {
     async fn approve(&self, request: &ApprovalRequest) -> ApprovalDecision {
-        println!("Allow {} {}? [y/N]", request.tool_name, request.arguments);
-        // Waiting for the keyboard must not hold up other tasks.
-        let answer = tokio::task::spawn_blocking(|| std::io::stdin().lines().next()).await;
-        match answer {
-            Ok(Some(Ok(line))) if line.trim() == "y" => ApprovalDecision::Approve,
+        let (request, (reply, answer)) = (request.clone(), tokio::sync::oneshot::channel());
+        // A thread of its own: waiting for the keyboard must hold up neither other
+        // tasks nor the end of the program.
+        std::thread::spawn(move || {
+            let _turn = TERMINAL.lock().unwrap_or_else(PoisonError::into_inner);
+            if reply.is_closed() {
+                return; // The run was cancelled before its question came up.
+            }
+            println!("Allow {} {}? [y/N]", request.tool_name, request.arguments);
+            for note in &request.notes {
+                println!("The model will also read: {note}");
+            }
+            let line = stdin().lines().next().and_then(Result::ok);
+            let _ = reply.send(line.is_some_and(|line| line.trim() == "y"));
+        });
+        match answer.await {
+            Ok(true) => ApprovalDecision::Approve,
             _ => ApprovalDecision::Deny,
         }
     }

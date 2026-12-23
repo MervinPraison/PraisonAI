@@ -227,10 +227,16 @@ fn sources_with_config(arr: &[Value]) -> Option<ResolvedValue> {
     Some(ResolvedValue::Dict(config))
 }
 
-/// Two names of one setting: in a preset, and in the config that it is for.
-/// A config with both cannot be read, so an override replaces either.
-const SAME_SETTING: [(&str, &str); 2] =
-    [("max_iter", "max_iterations"), ("provider", "search_provider")];
+/// Two names of one setting of a parameter: in its presets, and in the config
+/// that they are for. A config with both cannot be read, so an override replaces
+/// either.
+fn same_setting(param_name: &str) -> Option<[&'static str; 2]> {
+    match param_name {
+        "execution" => Some(["max_iter", "max_iterations"]),
+        "web" => Some(["provider", "search_provider"]),
+        _ => None,
+    }
+}
 
 /// `[preset]` or `[preset, {overrides}]`
 fn preset_with_overrides(arr: &[Value], options: &ResolveOptions) -> Option<ResolvedValue> {
@@ -242,11 +248,9 @@ fn preset_with_overrides(arr: &[Value], options: &ResolveOptions) -> Option<Reso
                 Value::Object(config) => config,
                 _ => return None,
             };
-            for (key, other) in SAME_SETTING {
-                if overrides.contains_key(key) {
-                    config.remove(other);
-                } else if overrides.contains_key(other) {
-                    config.remove(key);
+            if let Some(names) = same_setting(&options.param_name) {
+                if names.iter().any(|name| overrides.contains_key(*name)) {
+                    names.iter().for_each(|name| drop(config.remove(*name)));
                 }
             }
             config.extend(overrides.clone());
@@ -572,6 +576,15 @@ mod tests {
             assert_eq!(web.search_provider, WebSearchProvider::Bing, "{name}");
             assert_eq!(web.max_results, 10);
         }
+    }
+
+    #[test]
+    fn settings_that_only_share_a_name_elsewhere_are_kept() {
+        let mut options = plain_options("mine", ArrayMode::PresetOverride);
+        let preset = json!({"provider": "openai", "search_provider": "tavily"});
+        options.presets.insert("both".to_string(), preset);
+        let value = resolve(&json!(["both", {"provider": "groq"}]), &options).to_json();
+        assert_eq!(value, json!({"provider": "groq", "search_provider": "tavily"}));
     }
 
     #[test]

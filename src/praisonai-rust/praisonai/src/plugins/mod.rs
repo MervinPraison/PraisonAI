@@ -259,8 +259,11 @@ pub trait Plugin: Send + Sync {
     /// Execute hook
     ///
     /// Returns the data for the next plugin, or `None` to leave it unchanged.
-    /// An error on a before/after hook stops the operation. May use the shared
-    /// manager, also to disable this plugin: it shuts down after this call.
+    /// An error on a before/after hook stops the operation. Called through
+    /// [`connect_plugins`], it may use the shared manager, also to disable this
+    /// plugin: it shuts down after this call. Whoever calls
+    /// [`PluginManager::execute_hook`] on a shared manager holds its lock
+    /// meanwhile, so there it must not.
     fn execute(
         &self,
         _hook: PluginHook,
@@ -599,6 +602,9 @@ impl PluginManager {
     /// panics ends the chain with an error, and the operation must not go
     /// ahead. On the other hooks a failure is logged and the chain goes on.
     /// A plugin that is disabled before its turn is skipped.
+    ///
+    /// On a shared manager this keeps the lock while the plugins run; see
+    /// [`Plugin::execute`]. [`connect_plugins`] does not.
     pub fn execute_hook(
         &self,
         hook: PluginHook,
