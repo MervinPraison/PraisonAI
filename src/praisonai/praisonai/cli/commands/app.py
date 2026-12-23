@@ -24,6 +24,7 @@ def app_command(
     host: str = typer.Option("127.0.0.1", "--host", "-h",
                              help="Host to bind to (pass 0.0.0.0 to expose; requires an API key)"),
     config: Optional[Path] = typer.Option(None, "--config", "-c", exists=True,
+                                          path_type=str,  # an empty value is an error, not "."
                                           help="Path to config file (YAML)"),
     reload: bool = typer.Option(False, "--reload", "-r", help="Enable auto-reload for development"),
     debug: bool = typer.Option(False, "--debug", "-d", help="Enable debug mode"),

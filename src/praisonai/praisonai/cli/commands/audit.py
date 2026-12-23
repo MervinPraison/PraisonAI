@@ -29,11 +29,13 @@ def _audit_group():
     # collapse a single-command app into that command.
 
 
+# ``path_type=str`` on every path: without it Typer 0.26+ turns an empty value
+# into the current directory, and ``--fix "$UNSET"`` would rewrite files there.
 @audit.command("agent-centric")
 def agent_centric(
-    scan_path: Optional[Path] = typer.Option(None, "--scan", exists=True, help="Scan path for compliance"),
-    fix_path: Optional[Path] = typer.Option(None, "--fix", exists=True, help="Fix non-compliant files"),
-    check_path: Optional[Path] = typer.Option(None, "--check", exists=True, help="Check and fail if non-compliant"),
+    scan_path: Optional[Path] = typer.Option(None, "--scan", exists=True, path_type=str, help="Scan path for compliance"),
+    fix_path: Optional[Path] = typer.Option(None, "--fix", exists=True, path_type=str, help="Fix non-compliant files"),
+    check_path: Optional[Path] = typer.Option(None, "--check", exists=True, path_type=str, help="Check and fail if non-compliant"),
     output_json: bool = typer.Option(False, "--json", help="Output as JSON"),
     line_limit: int = typer.Option(40, "--line-limit", help="Line limit for header scan (default: 40)"),
     only_examples: bool = typer.Option(False, "--only-examples", help="Only scan Python examples"),

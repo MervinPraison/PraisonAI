@@ -332,7 +332,7 @@ def export():
 
 
 @permissions.command()
-def import_rules(file: Path = typer.Argument(..., exists=True)):
+def import_rules(file: Path = typer.Argument(..., exists=True, path_type=str)):
     """Import permission rules from JSON file."""
     permissions_dir = get_project_permissions_dir()
     manager = PermissionManager(storage_dir=permissions_dir)

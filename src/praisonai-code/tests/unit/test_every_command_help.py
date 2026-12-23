@@ -67,10 +67,15 @@ def test_help_of_command_and_subcommands(name):
         (["permissions", "import-rules", "/no/such/file"], "does not exist"),
         (["audit", "agent-centric", "--scan", "/no/such/dir"], "does not exist"),
         (["app", "--port", "abc"], "Invalid value"),
+        # Empty, as from an unset shell variable: never the current directory.
+        (["permissions", "import-rules", ""], "does not exist"),
+        (["audit", "agent-centric", "--fix", ""], "does not exist"),
+        (["app", "--config", ""], "does not exist"),
     ],
 )
-def test_usage_errors_are_reported_not_raised(args, expected):
-    if cli_app._missing_package(args[0]):
+def test_usage_errors_are_reported_not_raised(args, expected, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    if cli_app._missing_package(args[0]) or (args[0] == "app" and not cli_app.wrapper_available()):
         pytest.skip("command's package is not installed")
     result = _run(args)
     assert result.exit_code == 2, result.output
