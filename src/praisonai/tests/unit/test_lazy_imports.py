@@ -31,13 +31,12 @@ class TestLazyImports(unittest.TestCase):
             if module in sys.modules:
                 del sys.modules[module]
         
-        # CPU time, so a busy test machine doesn't count as a slow import
-        start_time = time.process_time()
+        start_time = time.time()
         
         # Import should be fast without triggering heavy deps
         from praisonai.train.llm.trainer import TrainModel
         
-        import_time = time.process_time() - start_time
+        import_time = time.time() - start_time
         
         # Should import in well under 200ms per AGENTS.md performance target
         self.assertLess(import_time, 0.2, 
@@ -64,12 +63,12 @@ class TestLazyImports(unittest.TestCase):
             if module in sys.modules:
                 del sys.modules[module]
         
-        start_time = time.process_time()
+        start_time = time.time()
         
         # Import should be fast
         from praisonai.upload_vision import UploadVisionModel
         
-        import_time = time.process_time() - start_time
+        import_time = time.time() - start_time
         
         # Should import quickly
         self.assertLess(import_time, 0.2,
@@ -181,12 +180,12 @@ class TestLazyImports(unittest.TestCase):
         for module in saved:
             del sys.modules[module]
         try:
-            start_time = time.process_time()
+            start_time = time.time()
 
             # Import the main package
             import praisonai
 
-            total_import_time = time.process_time() - start_time
+            total_import_time = time.time() - start_time
         finally:
             for module in [m for m in sys.modules if _ours(m)]:
                 del sys.modules[module]
