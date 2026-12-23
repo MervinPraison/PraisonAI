@@ -5,24 +5,41 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use praisonai::presets::{MEMORY_PRESETS, resolve_memory_preset};
+//! ```
+//! use praisonai::presets::{find_preset, resolve_memory_preset, MEMORY_PRESETS};
 //!
-//! // Get preset by name
-//! if let Some(config) = resolve_memory_preset("sqlite") {
-//!     println!("Backend: {}", config.backend);
-//! }
+//! // Names ignore case, and `-` equals `_`. `None` means unknown.
+//! assert_eq!(resolve_memory_preset("SQLite").unwrap().backend, "sqlite");
+//!
+//! // For input from a user, get an error that names the closest match.
+//! let err = find_preset("memory", &MEMORY_PRESETS, "sqlit").unwrap_err();
+//! assert!(err.to_string().contains("Did you mean 'sqlite'?"));
 //! ```
 
-use crate::config::{
-    AutonomyConfig, AutonomyLevel, CachingConfig, ChunkingStrategy, ExecutionConfig,
-    GuardrailAction, GuardrailConfig, KnowledgeConfig, MemoryConfig, MultiAgentExecutionConfig,
-    MultiAgentOutputConfig, OutputConfig, PlanningConfig, ReflectionConfig, WebConfig,
-    WebSearchProvider,
-};
+use crate::error::{Error, Result};
+use crate::parity::parse_utils::make_preset_error;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+fn lookup<T: Clone>(presets: &HashMap<&'static str, T>, name: &str) -> Option<T> {
+    let key = name.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    presets.get(key.as_str()).cloned()
+}
+
+/// Find a preset by name, or return an error that lists the valid names and
+/// suggests the closest one. `param` names the setting in the error.
+pub fn find_preset<T: Clone>(
+    param: &str,
+    presets: &HashMap<&'static str, T>,
+    name: &str,
+) -> Result<T> {
+    lookup(presets, name).ok_or_else(|| {
+        let mut names: Vec<_> = presets.keys().copied().collect();
+        names.sort_unstable();
+        Error::config(make_preset_error(param, name, &names, None))
+    })
+}
 
 // =============================================================================
 // MEMORY PRESETS
@@ -69,6 +86,7 @@ pub static MEMORY_PRESETS: Lazy<HashMap<&'static str, MemoryPreset>> = Lazy::new
     presets.insert("mongodb", MemoryPreset::new("mongodb"));
     presets.insert("mem0", MemoryPreset::new("mem0"));
     presets.insert("memory", MemoryPreset::new("memory"));
+    presets.insert("postgresql", MemoryPreset::new("postgres"));
     presets
 });
 
@@ -93,17 +111,14 @@ pub static MEMORY_URL_SCHEMES: Lazy<HashMap<&'static str, &'static str>> = Lazy:
 
 /// Resolve a memory preset by name
 pub fn resolve_memory_preset(name: &str) -> Option<MemoryPreset> {
-    MEMORY_PRESETS.get(name).cloned()
+    lookup(&MEMORY_PRESETS, name)
 }
 
 /// Detect memory backend from URL
 pub fn detect_memory_backend(url: &str) -> Option<&'static str> {
-    for (scheme, backend) in MEMORY_URL_SCHEMES.iter() {
-        if url.starts_with(scheme) {
-            return Some(backend);
-        }
-    }
-    None
+    let (scheme, _) = url.trim().split_once("://")?;
+    let scheme = format!("{}://", scheme.to_ascii_lowercase());
+    MEMORY_URL_SCHEMES.get(scheme.as_str()).copied()
 }
 
 // =============================================================================
@@ -189,7 +204,7 @@ pub const DEFAULT_OUTPUT_MODE: &str = "verbose";
 
 /// Resolve an output preset by name
 pub fn resolve_output_preset(name: &str) -> Option<OutputPreset> {
-    OUTPUT_PRESETS.get(name).cloned()
+    lookup(&OUTPUT_PRESETS, name)
 }
 
 // =============================================================================
@@ -254,12 +269,15 @@ pub static EXECUTION_PRESETS: Lazy<HashMap<&'static str, ExecutionPreset>> = Laz
         allow_parallel: true,
     });
     
+    // Same name as in the other SDKs
+    presets.insert("balanced", ExecutionPreset::default());
+
     presets
 });
 
 /// Resolve an execution preset by name
 pub fn resolve_execution_preset(name: &str) -> Option<ExecutionPreset> {
-    EXECUTION_PRESETS.get(name).cloned()
+    lookup(&EXECUTION_PRESETS, name)
 }
 
 // =============================================================================
@@ -345,12 +363,19 @@ pub static WEB_PRESETS: Lazy<HashMap<&'static str, WebPreset>> = Lazy::new(|| {
         max_results: 0,
     });
     
+    presets.insert("bing", WebPreset {
+        search: true,
+        fetch: true,
+        provider: "bing".to_string(),
+        max_results: 10,
+    });
+
     presets
 });
 
 /// Resolve a web preset by name
 pub fn resolve_web_preset(name: &str) -> Option<WebPreset> {
-    WEB_PRESETS.get(name).cloned()
+    lookup(&WEB_PRESETS, name)
 }
 
 // =============================================================================
@@ -435,7 +460,7 @@ pub static PLANNING_PRESETS: Lazy<HashMap<&'static str, PlanningPreset>> = Lazy:
 
 /// Resolve a planning preset by name
 pub fn resolve_planning_preset(name: &str) -> Option<PlanningPreset> {
-    PLANNING_PRESETS.get(name).cloned()
+    lookup(&PLANNING_PRESETS, name)
 }
 
 // =============================================================================
@@ -493,12 +518,15 @@ pub static REFLECTION_PRESETS: Lazy<HashMap<&'static str, ReflectionPreset>> = L
         max_iterations: 0,
     });
     
+    // Same name as in the other SDKs
+    presets.insert("standard", ReflectionPreset::default());
+
     presets
 });
 
 /// Resolve a reflection preset by name
 pub fn resolve_reflection_preset(name: &str) -> Option<ReflectionPreset> {
-    REFLECTION_PRESETS.get(name).cloned()
+    lookup(&REFLECTION_PRESETS, name)
 }
 
 // =============================================================================
@@ -575,7 +603,7 @@ pub static GUARDRAIL_PRESETS: Lazy<HashMap<&'static str, GuardrailPreset>> = Laz
 
 /// Resolve a guardrail preset by name
 pub fn resolve_guardrail_preset(name: &str) -> Option<GuardrailPreset> {
-    GUARDRAIL_PRESETS.get(name).cloned()
+    lookup(&GUARDRAIL_PRESETS, name)
 }
 
 // =============================================================================
@@ -640,12 +668,20 @@ pub static CONTEXT_PRESETS: Lazy<HashMap<&'static str, ContextPreset>> = Lazy::n
         include_tools: false,
     });
     
+    // Named by strategy, as in the other SDKs
+    for strategy in ["sliding_window", "summarize", "truncate"] {
+        presets.insert(strategy, ContextPreset {
+            strategy: strategy.to_string(),
+            ..ContextPreset::default()
+        });
+    }
+
     presets
 });
 
 /// Resolve a context preset by name
 pub fn resolve_context_preset(name: &str) -> Option<ContextPreset> {
-    CONTEXT_PRESETS.get(name).cloned()
+    lookup(&CONTEXT_PRESETS, name)
 }
 
 // =============================================================================
@@ -706,7 +742,7 @@ pub static AUTONOMY_PRESETS: Lazy<HashMap<&'static str, AutonomyPreset>> = Lazy:
 
 /// Resolve an autonomy preset by name
 pub fn resolve_autonomy_preset(name: &str) -> Option<AutonomyPreset> {
-    AUTONOMY_PRESETS.get(name).cloned()
+    lookup(&AUTONOMY_PRESETS, name)
 }
 
 // =============================================================================
@@ -758,12 +794,21 @@ pub static CACHING_PRESETS: Lazy<HashMap<&'static str, CachingPreset>> = Lazy::n
         ttl_secs: None,
     });
     
+    // Same names as in the other SDKs
+    presets.insert("enabled", CachingPreset::default());
+
+    presets.insert("prompt", CachingPreset {
+        enabled: true,
+        prompt_caching: true,
+        ttl_secs: None,
+    });
+
     presets
 });
 
 /// Resolve a caching preset by name
 pub fn resolve_caching_preset(name: &str) -> Option<CachingPreset> {
-    CACHING_PRESETS.get(name).cloned()
+    lookup(&CACHING_PRESETS, name)
 }
 
 // =============================================================================
@@ -814,7 +859,7 @@ pub static MULTI_AGENT_OUTPUT_PRESETS: Lazy<HashMap<&'static str, MultiAgentOutp
 
 /// Resolve a multi-agent output preset by name
 pub fn resolve_multi_agent_output_preset(name: &str) -> Option<MultiAgentOutputPreset> {
-    MULTI_AGENT_OUTPUT_PRESETS.get(name).cloned()
+    lookup(&MULTI_AGENT_OUTPUT_PRESETS, name)
 }
 
 // =============================================================================
@@ -855,12 +900,20 @@ pub static MULTI_AGENT_EXECUTION_PRESETS: Lazy<HashMap<&'static str, MultiAgentE
         max_retries: 10,
     });
     
+    // Same names as in the other SDKs
+    presets.insert("balanced", MultiAgentExecutionPreset::default());
+
+    presets.insert("unlimited", MultiAgentExecutionPreset {
+        max_iter: 100,
+        max_retries: 10,
+    });
+
     presets
 });
 
 /// Resolve a multi-agent execution preset by name
 pub fn resolve_multi_agent_execution_preset(name: &str) -> Option<MultiAgentExecutionPreset> {
-    MULTI_AGENT_EXECUTION_PRESETS.get(name).cloned()
+    lookup(&MULTI_AGENT_EXECUTION_PRESETS, name)
 }
 
 // =============================================================================
@@ -906,12 +959,15 @@ pub static WORKFLOW_STEP_EXECUTION_PRESETS: Lazy<HashMap<&'static str, WorkflowS
         timeout_secs: 600,
     });
     
+    // Same name as in the other SDKs
+    presets.insert("balanced", WorkflowStepExecutionPreset::default());
+
     presets
 });
 
 /// Resolve a workflow step execution preset by name
 pub fn resolve_workflow_step_execution_preset(name: &str) -> Option<WorkflowStepExecutionPreset> {
-    WORKFLOW_STEP_EXECUTION_PRESETS.get(name).cloned()
+    lookup(&WORKFLOW_STEP_EXECUTION_PRESETS, name)
 }
 
 // =============================================================================
@@ -986,7 +1042,7 @@ pub static KNOWLEDGE_PRESETS: Lazy<HashMap<&'static str, KnowledgePreset>> = Laz
 
 /// Resolve a knowledge preset by name
 pub fn resolve_knowledge_preset(name: &str) -> Option<KnowledgePreset> {
-    KNOWLEDGE_PRESETS.get(name).cloned()
+    lookup(&KNOWLEDGE_PRESETS, name)
 }
 
 // =============================================================================
@@ -1102,5 +1158,90 @@ mod tests {
         let preset = resolve_knowledge_preset("accurate").unwrap();
         assert!(preset.rerank);
         assert_eq!(preset.retrieval_k, 10);
+    }
+
+    #[test]
+    fn names_ignore_case_and_separators() {
+        assert_eq!(resolve_memory_preset(" SQLite ").unwrap().backend, "sqlite");
+        assert_eq!(resolve_memory_preset("postgresql").unwrap().backend, "postgres");
+        assert!(resolve_planning_preset("Read-Only").unwrap().read_only);
+        assert_eq!(detect_memory_backend("SQLite:///tmp/x.db"), Some("sqlite"));
+    }
+
+    #[test]
+    fn unknown_preset_is_an_error_with_a_suggestion() {
+        assert!(resolve_guardrail_preset("strictt").is_none());
+        let err = find_preset("guardrails", &GUARDRAIL_PRESETS, "strictt").unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("Did you mean 'strict'?"), "{text}");
+        assert!(text.contains("content_safe, default, disabled"), "{text}");
+    }
+
+    /// A preset names enum values as text. A typo there would only show when
+    /// someone picks that preset.
+    #[test]
+    fn preset_values_are_valid_config_values() {
+        fn parses<T: serde::de::DeserializeOwned>(value: &str) {
+            serde_json::from_value::<T>(value.into()).unwrap_or_else(|e| panic!("{value}: {e}"));
+        }
+        use crate::config::{AutonomyLevel, ChunkingStrategy, GuardrailAction, WebSearchProvider};
+        WEB_PRESETS.values().for_each(|p| parses::<WebSearchProvider>(&p.provider));
+        GUARDRAIL_PRESETS.values().for_each(|p| parses::<GuardrailAction>(&p.on_fail));
+        AUTONOMY_PRESETS.values().for_each(|p| parses::<AutonomyLevel>(&p.level));
+        KNOWLEDGE_PRESETS.values().for_each(|p| parses::<ChunkingStrategy>(&p.chunking_strategy));
+        CONTEXT_PRESETS.values().for_each(|p| parses::<crate::OptimizerStrategy>(&p.strategy));
+    }
+
+    /// Every value a default preset shares with its config must be the same.
+    #[test]
+    fn default_presets_match_config_defaults() {
+        use crate::config::*;
+        fn agree(preset: impl Serialize, config: impl Serialize, shared: &[&str]) {
+            let preset = serde_json::to_value(preset).unwrap();
+            let config = serde_json::to_value(config).unwrap();
+            for field in shared {
+                assert!(preset.get(field).is_some(), "{field}");
+                assert_eq!(preset.get(field), config.get(field), "{field}");
+            }
+        }
+        agree(ExecutionPreset::default(), ExecutionConfig::new(), &["timeout_secs"]);
+        assert_eq!(ExecutionPreset::default().max_iter, ExecutionConfig::new().max_iterations);
+        agree(WebPreset::default(), WebConfig::new(), &["search", "fetch", "max_results"]);
+        agree(
+            PlanningPreset::default(),
+            PlanningConfig::new(),
+            &["read_only", "reasoning", "auto_approve"],
+        );
+        agree(
+            ReflectionPreset::default(),
+            ReflectionConfig::new(),
+            &["min_iterations", "max_iterations"],
+        );
+        agree(
+            GuardrailPreset::default(),
+            GuardrailConfig::new(),
+            &["max_retries", "on_fail", "policies"],
+        );
+        agree(
+            AutonomyPreset::default(),
+            AutonomyConfig::new(),
+            &["level", "require_approval", "max_actions"],
+        );
+        agree(
+            CachingPreset::default(),
+            CachingConfig::new(),
+            &["enabled", "prompt_caching", "ttl_secs"],
+        );
+        agree(
+            KnowledgePreset::default(),
+            KnowledgeConfig::new(),
+            &["embedder", "chunking_strategy", "chunk_size", "chunk_overlap", "retrieval_k", "rerank"],
+        );
+        agree(MultiAgentOutputPreset::default(), MultiAgentOutputConfig::default(), &["stream"]);
+        agree(
+            MultiAgentExecutionPreset::default(),
+            MultiAgentExecutionConfig::default(),
+            &["max_iter", "max_retries"],
+        );
     }
 }
