@@ -1785,3 +1785,99 @@ def test_sync_caller_alone_only_for_one_coroutine_on_the_thread_loop():
     assert out == {"asyncio.run": False, "alone": True, "company": False, "alone again": True,
                    "outside a loop": False}
     assert asyncio.run(alone()) is False  # pytest's own thread has no such runner
+
+
+def test_sync_bridge_maps_a_malformed_proxy_reply_like_aiohttp(threaded, monkeypatch):
+    """A proxy that answers CONNECT with garbage is a "protocol" error, and the socket is closed."""
+    import threading
+    from contextlib import suppress
+    from praisonaiagents.llm.protocols import LLMTransportError
+    native = threaded
+    proxy = socket.socket()
+    proxy.bind(("127.0.0.1", 0))
+    proxy.listen(4)
+    port = proxy.getsockname()[1]
+
+    def serve():
+        with suppress(OSError):
+            while True:
+                conn, _ = proxy.accept()
+                conn.recv(65536)
+                conn.sendall(b"garbage\r\n\r\n")
+                conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    _no_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{port}")
+    import gc
+    import warnings
+    gc.collect()  # leave earlier tests' garbage out of the count
+    try:
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always", ResourceWarning)
+            with pytest.raises(LLMTransportError) as caught:
+                asyncio.run(native.asend("POST", "https://llm.test/v1", {}, b"{}", (5, 5)))
+            gc.collect()
+        assert caught.value.kind == "protocol"
+        assert not [str(w.message) for w in seen if f":{port})" in str(w.message)]  # no socket to the proxy left open
+    finally:
+        proxy.close()
+
+
+def test_connect_on_loop_closes_a_socket_that_connects_as_it_is_cancelled():
+    """A connect that finishes in the same turn a cancel arrives must not leak its socket."""
+    import gc
+    import warnings
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(64)
+    port = server.getsockname()[1]
+    native = FastTransport()
+    key = ("http", "127.0.0.1", port, None, None)
+
+    async def one():
+        loop = asyncio.get_running_loop()
+        real = loop.sock_connect
+        outer = asyncio.current_task()
+
+        async def sock_connect(sock, address):
+            await real(sock, address)
+            outer.cancel()
+
+        loop.sock_connect = sock_connect
+        with pytest.raises(asyncio.CancelledError):
+            await native._connect_on_loop(key, time.monotonic() + 5)
+
+    try:
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always", ResourceWarning)
+            for _ in range(10):
+                asyncio.run(one())
+            gc.collect()
+        assert not [str(w.message) for w in seen if issubclass(w.category, ResourceWarning)]
+    finally:
+        native.close()
+        server.close()
+
+
+def test_sync_bridge_stays_on_aiohttp_on_windows(monkeypatch):
+    """Until a Windows test shows a shutdown waking the worker, Windows keeps the aiohttp route."""
+    from praisonaiagents.llm import _fast_transport
+
+    monkeypatch.setattr(_fast_transport, "_sync_caller_alone", lambda: True)
+    monkeypatch.setattr(_fast_transport.sys, "platform", "win32")
+    native = FastTransport()
+    calls = []
+
+    async def aiohttp_route(*args, **kwargs):
+        calls.append(args)
+        return 200, {}, b"{}"
+
+    async def threaded_route(*args, **kwargs):
+        raise AssertionError("Windows must not take the threaded route")
+
+    monkeypatch.setattr(native, "_asend_aiohttp", aiohttp_route)
+    monkeypatch.setattr(native, "_asend_threaded_once", threaded_route)
+    assert asyncio.run(native.asend("POST", "http://127.0.0.1:9/v1", {}, b"{}", (5, 5)))[0] == 200
+    assert len(calls) == 1

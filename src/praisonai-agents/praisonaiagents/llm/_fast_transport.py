@@ -19,6 +19,7 @@ import ipaddress
 import itertools
 import os
 import socket
+import sys
 import threading
 import time
 from contextlib import suppress
@@ -351,6 +352,9 @@ class FastTransport:
         except OSError as e:
             conn.close()
             raise LLMTransportError("connect", str(e)) from e
+        except http.client.HTTPException as e:  # e.g. a proxy's malformed CONNECT reply
+            conn.close()
+            raise LLMTransportError("protocol", str(e) or type(e).__name__) from e
         finally:
             conn._create_connection = dial  # a later reconnect dials normally
         return conn
@@ -480,8 +484,18 @@ class FastTransport:
         finally:
             for task in running:
                 task.cancel()
-            if running:  # let them close their sockets now, not on some later turn of the loop
-                await asyncio.gather(*running, return_exceptions=True)
+            try:
+                if running:  # let them close their sockets now, not on some later turn of the loop
+                    await asyncio.gather(*running, return_exceptions=True)
+            except BaseException:  # cancelled while cleaning up: the winner won't be returned
+                if winner is not None:
+                    winner.close()
+                raise
+            finally:
+                for task in running:  # one may have connected in the turn a cancel reached us
+                    if task.done() and not task.cancelled() and task.exception() is None:
+                        if task.result() is not winner:
+                            task.result().close()
         if winner is not None:
             return winner
         if running or left() <= 0:
@@ -515,8 +529,9 @@ class FastTransport:
     async def asend(self, method, url, headers, json_body, timeout):
         # A lone sync caller (agent.start()) runs the sync client in a thread instead of
         # loading aiohttp. Only with finite timeouts, so that every worker thread ends
-        # by itself too, whatever a cancel could not reach.
-        if not _sync_caller_alone() or any(t is None or not 0 < t < float("inf") for t in timeout):
+        # by itself too, whatever a cancel could not reach. Not on Windows for now: no test
+        # there yet shows a socket shutdown waking the worker as it does on Linux and macOS.
+        if sys.platform == "win32" or not _sync_caller_alone() or any(t is None or not 0 < t < float("inf") for t in timeout):
             return await self._asend_aiohttp(method, url, headers, json_body, timeout)
         body = json_body
         for _ in range(_MAX_REDIRECTS + 1):
