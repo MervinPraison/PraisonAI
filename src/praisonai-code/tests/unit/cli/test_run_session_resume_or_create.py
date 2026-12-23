@@ -94,6 +94,132 @@ def test_invalid_create_session_combinations_fail_before_running(env, flags):
     assert not env.captured
 
 
+def test_yaml_declarative_session_id_full_cli_path(monkeypatch, tmp_path):
+    """E2E: ``praisonai run agents.yaml`` with only YAML ``session_id`` (no CLI flags)."""
+    pytest.importorskip("praisonai")
+    from praisonai_code.cli.state.project_sessions import session_exists_anywhere
+    from praisonaiagents.config import loader
+    from praisonaiagents.llm import LLM
+    from praisonaiagents.llm.openai_client import OpenAIClient
+    from praisonaiagents.session import store
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-offline")
+    monkeypatch.setenv("PRAISONAI_TELEMETRY_DISABLED", "true")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setattr(store, "_default_store", None)
+    for key in ("_config_cache", "_config_loaded", "_defaults_has_values"):
+        monkeypatch.setattr(loader, key, getattr(loader, key))
+    loader.clear_config_cache()
+
+    monkeypatch.setattr(run_cmd, "_try_attach_runtime", lambda *a, **k: False)
+    monkeypatch.setattr(run_cmd, "_maybe_autostart_runtime", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "praisonai_code.llm.credentials.ensure_configured_or_onboard",
+        lambda *a, **k: "gpt-4o-mini",
+    )
+
+    def answer(*a, **k):
+        return "yaml session turn"
+
+    monkeypatch.setattr(LLM, "get_response", answer)
+    monkeypatch.setattr(LLM, "get_response_async", lambda *a, **k: answer())
+    monkeypatch.setattr(
+        OpenAIClient,
+        "create_completion",
+        lambda *a, **k: types.SimpleNamespace(
+            choices=[
+                types.SimpleNamespace(
+                    message=types.SimpleNamespace(
+                        content=answer(), role="assistant", tool_calls=None, parsed=None, refusal=None
+                    ),
+                    finish_reason="stop",
+                )
+            ],
+            usage=None,
+        ),
+    )
+    monkeypatch.setattr(
+        OpenAIClient,
+        "acreate_completion",
+        lambda *a, **k: OpenAIClient.create_completion(*a, **k),
+    )
+
+    yaml_path = "agents.yaml"
+    (tmp_path / yaml_path).write_text(
+        "session_id: declarative-e2e\n"
+        "framework: praisonai\n"
+        "roles:\n"
+        "  writer:\n"
+        "    role: writer\n"
+        "    goal: write\n"
+        "    backstory: help\n"
+        "    tasks:\n"
+        "      write:\n"
+        "        description: Write a reply\n"
+        "        expected_output: A reply\n",
+        encoding="utf-8",
+    )
+
+    def invoke(args):
+        monkeypatch.setattr(sys, "argv", ["praisonai", "run", *args])
+        result = CliRunner().invoke(
+            run_cmd.app,
+            ["--output", "json", "--model", "gpt-4o-mini", "--no-checkpoint", *args],
+        )
+        assert result.exit_code == 0, result.output
+        return result
+
+    assert not session_exists_anywhere("declarative-e2e")
+    first = invoke([yaml_path])
+    assert "Starting new session: declarative-e2e" in first.output
+    assert session_exists_anywhere("declarative-e2e")
+
+    second = invoke([yaml_path])
+    assert "Resuming session: declarative-e2e" in second.output
+
+
+def test_yaml_file_session_id_without_cli_flags(env, monkeypatch, tmp_path):
+    agents = tmp_path / "agents.yaml"
+    agents.write_text(
+        "session_id: yaml-stable-id\nroles:\n  a:\n    goal: do work\n    backstory: test\n",
+        encoding="utf-8",
+    )
+    seen = {}
+
+    class _FakePraisonAI:
+        def __init__(self, *a, **k):
+            self.config_list = [{}]
+            self.args = None
+
+        def run(self):
+            seen["args"] = self.args
+            return "done"
+
+    fake_main = types.ModuleType("praisonai_code.cli.main")
+    fake_main.PraisonAI = _FakePraisonAI
+    monkeypatch.setitem(sys.modules, "praisonai_code.cli.main", fake_main)
+
+    from praisonai_code.cli.state.yaml_run_session import apply_yaml_session_defaults
+
+    session_id, create = apply_yaml_session_defaults(
+        str(agents),
+        cli_session=None,
+        cli_create_session=False,
+        cli_continue=False,
+    )
+    run_cmd._run_from_file(
+        str(agents), session=session_id, create_session=create
+    )
+
+    args = seen["args"]
+    assert args.resume_session == "yaml-stable-id"
+    assert args.auto_save == "yaml-stable-id"
+    assert "Starting new session: yaml-stable-id" in env.output.infos
+    assert not env.output.errors
+
+
 def test_yaml_run_creates_session_with_the_exact_id(env, monkeypatch):
     seen = {}
 

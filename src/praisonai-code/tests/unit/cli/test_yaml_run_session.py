@@ -1,0 +1,74 @@
+"""YAML declarative session id (#7883)."""
+
+import textwrap
+
+import pytest
+
+from praisonai_code.cli.state import yaml_run_session as yrs
+
+
+def test_parse_top_level_session_id_defaults_to_create():
+    spec = yrs.parse_yaml_run_session({"session_id": "ci-pr-99", "roles": {}})
+    assert spec.session_id == "ci-pr-99"
+    assert yrs.resolve_create_session(spec) is True
+
+
+def test_parse_session_alias():
+    spec = yrs.parse_yaml_run_session({"session": "nightly"})
+    assert spec.session_id == "nightly"
+
+
+def test_nested_run_block():
+    raw = {"run": {"session_id": "from-run", "require_existing_session": True}}
+    spec = yrs.parse_yaml_run_session(raw)
+    assert spec.session_id == "from-run"
+    assert spec.require_existing_session is True
+    assert yrs.resolve_create_session(spec) is False
+
+
+def test_strip_removes_session_keys():
+    raw = {
+        "session_id": "x",
+        "create_session": True,
+        "roles": {"a": {"goal": "g"}},
+        "run": {"session_id": "ignored-after-strip"},
+    }
+    stripped = yrs.strip_yaml_run_session_keys(raw)
+    assert "session_id" not in stripped
+    assert "create_session" not in stripped
+    assert "run" not in stripped
+    assert stripped["roles"]
+
+
+def test_apply_yaml_session_defaults_when_cli_silent(tmp_path):
+    p = tmp_path / "agents.yaml"
+    p.write_text(
+        textwrap.dedent(
+            """
+            session_id: declarative-job
+            roles:
+              helper:
+                goal: help
+                backstory: test
+            """
+        ),
+        encoding="utf-8",
+    )
+    session, create = yrs.apply_yaml_session_defaults(
+        str(p), cli_session=None, cli_create_session=False, cli_continue=False
+    )
+    assert session == "declarative-job"
+    assert create is True
+
+
+def test_cli_session_overrides_yaml(tmp_path):
+    p = tmp_path / "agents.yaml"
+    p.write_text("session_id: yaml-id\nroles:\n  a:\n    goal: g\n", encoding="utf-8")
+    session, create = yrs.apply_yaml_session_defaults(
+        str(p),
+        cli_session="cli-id",
+        cli_create_session=False,
+        cli_continue=False,
+    )
+    assert session == "cli-id"
+    assert create is False

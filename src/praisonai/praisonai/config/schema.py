@@ -411,6 +411,28 @@ class YAMLConfig(BaseModel):
     # PraisonAI Replay: record every run of this file (same as --save)
     save_replay: Optional[bool] = Field(default=None, description="Record a replay trace for each run (praisonai replay)")
 
+    # Run/session continuity (stripped before agent execution; wired by praisonai run)
+    session: Optional[str] = Field(
+        default=None,
+        description="Stable session id for this YAML run (alias: session_id)",
+    )
+    session_id: Optional[str] = Field(
+        default=None,
+        description="Stable session id; resume-or-create unless require_existing_session is true",
+    )
+    create_session: Optional[bool] = Field(
+        default=None,
+        description="When true, create session id if missing; default true when session id is set",
+    )
+    require_existing_session: Optional[bool] = Field(
+        default=None,
+        description="If true, error when session id is not already on disk (strict resume)",
+    )
+    run: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Optional nested run settings (session id, create_session, etc.)",
+    )
+
     @model_validator(mode='after')
     def validate_config_structure(self):
         """Validate overall configuration structure."""

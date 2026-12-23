@@ -2208,6 +2208,17 @@ def run_main(
     # with the stdin-ingestion gate above so both decisions stay consistent).
     is_file = _is_yaml_file(target)
 
+    if is_file:
+        import os as _os_yaml_session
+        from ..state.yaml_run_session import apply_yaml_session_defaults
+
+        session, create_session = apply_yaml_session_defaults(
+            _os_yaml_session.path.abspath(target),
+            cli_session=session,
+            cli_create_session=create_session,
+            cli_continue=continue_session,
+        )
+
     # Only the direct-prompt path forwards to the warm runtime, so reject
     # --attach on file execution rather than letting it run with no observable
     # session (the attach client would wait forever for events).
