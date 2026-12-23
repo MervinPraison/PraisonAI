@@ -47,7 +47,7 @@ class _FinalResp:
 
 class _Stream:
     def __iter__(self):
-        return iter(())
+        return iter((types.SimpleNamespace(choices=[]),))
 
 
 class _Completions:

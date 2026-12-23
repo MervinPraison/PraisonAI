@@ -537,6 +537,14 @@ class ToolCall:
     type: str
     function: Dict[str, Any]
 
+def parse_tool_arguments(raw: Any) -> Dict[str, Any]:
+    """Decode a tool call's JSON arguments. JSON that is not an object raises, as broken JSON does."""
+    arguments = json.loads(raw)
+    if not isinstance(arguments, dict):
+        raise TypeError(f"tool arguments must be a JSON object, got {type(arguments).__name__}")
+    return arguments
+
+
 def _extract_tool_call_name_and_args(tool_call):
     """Parse a tool call's function name and JSON arguments.
 
@@ -553,7 +561,7 @@ def _extract_tool_call_name_and_args(tool_call):
         else:
             function_name = tool_call.function.name
             raw_arguments = tool_call.function.arguments
-        return function_name, json.loads(raw_arguments), tool_call_id, None
+        return function_name, parse_tool_arguments(raw_arguments), tool_call_id, None
     except (json.JSONDecodeError, KeyError, AttributeError, TypeError) as e:
         return function_name, None, tool_call_id, e
 
@@ -626,6 +634,42 @@ def _completion_to_stream_chunk(response: Any) -> Any:
 
 async def _async_single_chunk(response: Any):
     yield _completion_to_stream_chunk(response)
+
+
+def check_stream_end(chunks: List[Any], client: Any) -> None:
+    """Raise ``LLMResponseError`` for a chat stream that was cut or sent no events.
+
+    A finish_reason, or a last chunk with usage or without choices, ends a stream.
+    OpenAI always sends one. Some compatible servers never do, so there a missing
+    one only warns.
+    """
+    from .llm import LLMResponseError
+    if not chunks:
+        raise LLMResponseError("The model server sent no stream events; it may have sent an error or web page instead.")
+    if getattr(chunks[-1], "usage", None) or not getattr(chunks[-1], "choices", None) or any(
+            getattr(chunk.choices[0], "finish_reason", None) for chunk in chunks if getattr(chunk, "choices", None)):
+        return
+    base_url = getattr(client, "base_url", "unknown")
+    if not base_url or "//api.openai.com" in str(base_url):
+        raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
+    logger.warning("The model stream ended without a finish_reason; the answer may be incomplete.")
+
+
+def _field(obj: Any, name: str) -> Any:
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def response_failed(response: Any) -> bool:
+    """True when a Responses API result holds no usable answer.
+
+    Some gateways leave a finished result marked in_progress: its output decides.
+    """
+    status, items = _field(response, "status"), _field(response, "output") or []
+    if status not in ("queued", "in_progress"):
+        return status in ("failed", "cancelled")
+    return any(_field(item, "status") in ("in_progress", "incomplete") for item in items) or not any(
+        _field(item, "type") == "function_call" or (_field(item, "type") == "message" and _field(item, "content"))
+        for item in items)
 
 
 def process_stream_chunks(chunks):
@@ -1519,18 +1563,18 @@ class OpenAIClient:
         so that all downstream code (tool loop, display, callbacks)
         works without modification.
         """
-        status = response.get("status") if isinstance(response, dict) else getattr(response, "status", None)
-        if status == "failed":
+        output_items = _field(response, "output")
+        # No output at all: an error body, HTML or other non-response sent with status 200.
+        if response_failed(response) or output_items is None:
             from .llm import LLMResponseError
-            error = response.get("error") if isinstance(response, dict) else getattr(response, "error", None)
-            code = error.get("code") if isinstance(error, dict) else getattr(error, "code", None)
-            message = error.get("message") if isinstance(error, dict) else getattr(error, "message", None)
+            error = _field(response, "error")
+            code = _field(error, "code")
+            message = _field(error, "message") or f"Provider returned a {_field(response, 'status') or 'malformed'} response."
             label = f"Responses API failed ({code})" if code else "Responses API failed"
-            raise LLMResponseError(f"{label}: {message or 'Provider returned a failed response.'}")
+            raise LLMResponseError(f"{label}: {message}")
         response_text = ""
         tool_calls_list: List[ToolCall] = []
 
-        output_items = (response.get('output') if isinstance(response, dict) else getattr(response, 'output', None)) or []
         for item in output_items:
             item_type = getattr(item, "type", "") if not isinstance(item, dict) else item.get("type", "")
 
@@ -1775,8 +1819,7 @@ class OpenAIClient:
                 except (FileNotFoundError, ValueError):
                     raise
                 except Exception as e:
-                    status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
-                    if status == "failed":
+                    if response_failed(raw):
                         raise
                     self.logger.warning(f"Responses API streaming failed, falling back: {e}")
                     # Fall through to Chat Completions streaming
@@ -1941,6 +1984,7 @@ class OpenAIClient:
                                 }
                             ))
             
+            check_stream_end(chunks, self)
             # Emit LAST_TOKEN and STREAM_END events
             if _emit:
                 if last_content_time:
@@ -1958,9 +2002,8 @@ class OpenAIClient:
             return final_response
             
         except Exception as e:
-            status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
             from .error_classifier import _is_fatal_model_error
-            if status == "failed" or _is_fatal_model_error(e):
+            if response_failed(raw) or _is_fatal_model_error(e):
                 raise
             self.logger.error(f"Error in stream processing: {e}")
             return None
@@ -2075,8 +2118,7 @@ class OpenAIClient:
                 except (FileNotFoundError, InterruptedError, ValueError):
                     raise
                 except Exception as e:
-                    status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
-                    if status == "failed":
+                    if response_failed(raw):
                         raise
                     self.logger.warning(f"Responses API async streaming failed, falling back: {e}")
                     # Fall through to Chat Completions streaming
@@ -2238,6 +2280,7 @@ class OpenAIClient:
                                 }
                             ))
             
+            check_stream_end(chunks, self)
             # Emit LAST_TOKEN and STREAM_END events
             if _emit:
                 if last_content_time:
@@ -2257,9 +2300,8 @@ class OpenAIClient:
         except InterruptedError:
             raise
         except Exception as e:
-            status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
             from .error_classifier import _is_fatal_model_error
-            if status == "failed" or _is_fatal_model_error(e):
+            if response_failed(raw) or _is_fatal_model_error(e):
                 raise
             self.logger.error(f"Error in async stream processing: {e}")
             return None
@@ -2358,8 +2400,7 @@ class OpenAIClient:
             except (FileNotFoundError, ValueError):
                 raise
             except Exception as e:
-                status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
-                if status == "failed":
+                if response_failed(raw):
                     raise
                 if not _responses_error_should_fallback(e):
                     self.logger.error(
@@ -2436,8 +2477,7 @@ class OpenAIClient:
             except (FileNotFoundError, InterruptedError, ValueError):
                 raise
             except Exception as e:
-                status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
-                if status == "failed":
+                if response_failed(raw):
                     raise
                 if not _responses_error_should_fallback(e):
                     self.logger.error(
@@ -2739,6 +2779,7 @@ class OpenAIClient:
                                     full_response_text += chunk.choices[0].delta.content
                                     _live_update(live, display_fn, full_response_text, start_time)
                             
+                            check_stream_end(chunks, self)
                             # Process final response from chunks
                             final_response = process_stream_chunks(chunks)
                         
@@ -3183,6 +3224,7 @@ class OpenAIClient:
                                     is_reasoning=True
                                 ))
                 
+                check_stream_end(chunks, self)
                 # Process the complete response to check for tool calls
                 final_response = process_stream_chunks(chunks)
                 
