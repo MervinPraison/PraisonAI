@@ -121,6 +121,7 @@ impl Endpoint {
                 llm::http_client(llm::DEFAULT_CONNECT_TIMEOUT).map_err(llm::transport_failure)?;
             let mut request = client.post(url).timeout(self.timeout);
             if let Some(key) = &self.key {
+                llm::warn_if_unencrypted(&self.base);
                 request = request.bearer_auth(key);
             }
             let response = with_body(request)
@@ -326,6 +327,7 @@ mod tests {
         let server = TestServer::start([
             Reply::new("401 Unauthorized", "", &denied.to_string()),
             Reply::json(json!({"error": {"message": "slow down", "code": 429}})),
+            Reply::new("200 OK", "", "\r\n {\"error\": {\"code\": 429}}"),
             Reply::json(json!({"status": "queued"})),
             Reply::new("200 OK", "", ""),
         ])
@@ -337,6 +339,7 @@ mod tests {
         assert_eq!(kind(error), LlmErrorKind::Authentication);
         for expected in [
             LlmErrorKind::RateLimited,
+            LlmErrorKind::RateLimited,
             LlmErrorKind::InvalidResponse,
             LlmErrorKind::InvalidResponse,
         ] {
@@ -345,6 +348,31 @@ mod tests {
         }
         assert_eq!(std::fs::read(path).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn speech_is_not_written_on_the_async_thread() {
+        // The only thread for blocking work is busy, so the file has to wait.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, busy) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || busy.recv());
+        let dir = temp_dir();
+        let path = dir.join("out.mp3");
+        runtime.block_on(async {
+            let server = TestServer::start([Reply::new("200 OK", "", "ID3")]).await;
+            let agent = audio(&server.base_url);
+            let mut speech = Box::pin(agent.speech_async("hi", path.to_str().unwrap()));
+            let early = tokio::time::timeout(Duration::from_millis(500), &mut speech).await;
+            assert!(early.is_err() && !path.exists());
+            drop(release);
+            speech.await.unwrap();
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), b"ID3");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

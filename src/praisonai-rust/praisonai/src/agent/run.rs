@@ -24,7 +24,7 @@ use tokio::task::JoinSet;
 use tracing::Instrument;
 
 use super::controls::{self, Controls};
-use super::events::{AgentEvent, Emitter, RunOutput, ToolCallRecord};
+use super::events::{AgentEvent, Emitter, Progress, RunOutput, ToolCallRecord};
 use super::{as_tool, AgentConfig};
 use crate::context::drop_incomplete_tool_turns;
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
@@ -78,7 +78,7 @@ impl Engine {
     }
 
     /// Before a run: the prompt to use, or the answer to give without a run.
-    async fn before_run(&self, prompt: String, output: &mut RunOutput) -> Result<Option<String>> {
+    async fn before_run(&self, prompt: String, output: &Progress) -> Result<Option<String>> {
         let event = HookEvent::BeforeAgent;
         let prompt = self
             .controls
@@ -89,19 +89,20 @@ impl Engine {
         let chain = &self.controls.input_guardrails;
         match controls::guard(chain, "input", prompt, usize::MAX).await? {
             GuardrailVerdict::Accept { content, ignored } => {
-                output.guardrail_failures.extend(ignored);
+                output.lock().guardrail_failures.extend(ignored);
                 self.controls
                     .check_replaced(event, || self.about(event), &checked, content)
                     .await
                     .map(Some)
             }
             GuardrailVerdict::Fallback { content, error } => {
-                output.guardrail_failures.push(error);
+                output.lock().guardrail_failures.push(error);
                 let event = HookEvent::AfterAgent;
-                output.content = self
+                let content = self
                     .controls
                     .check_replaced(event, || self.about(event), "", content)
                     .await?;
+                output.lock().content = content;
                 Ok(None)
             }
             GuardrailVerdict::Retry { error } | GuardrailVerdict::Reject { error } => {
@@ -142,20 +143,20 @@ impl Engine {
         &self,
         answer: &str,
         retries: usize,
-        output: &mut RunOutput,
+        output: &Progress,
     ) -> Result<Answer> {
         let chain = &self.controls.output_guardrails;
         let content = match controls::guard(chain, "answer", answer.to_string(), retries).await? {
             GuardrailVerdict::Accept { content, ignored } => {
-                output.guardrail_failures.extend(ignored);
+                output.lock().guardrail_failures.extend(ignored);
                 content
             }
             GuardrailVerdict::Fallback { content, error } => {
-                output.guardrail_failures.push(error);
+                output.lock().guardrail_failures.push(error);
                 content
             }
             GuardrailVerdict::Retry { error } => {
-                output.guardrail_failures.push(error.clone());
+                output.lock().guardrail_failures.push(error.clone());
                 return Ok(Answer::Retry(error));
             }
             GuardrailVerdict::Reject { error } => return Err(Error::agent(error)),
@@ -204,19 +205,6 @@ impl Engine {
     }
 }
 
-/// Say in the error of a failed run which tools already ran, so that nobody
-/// repeats the prompt, and with it their effects, unaware.
-fn with_effects(error: Error, output: RunOutput) -> Error {
-    if output.tool_calls.iter().any(|call| call.started) {
-        Error::RunInterrupted {
-            source: Box::new(error),
-            run: Box::new(output),
-        }
-    } else {
-        error
-    }
-}
-
 /// What to do with a final answer.
 enum Answer {
     Use(String),
@@ -227,7 +215,12 @@ enum Answer {
 impl Engine {
     /// Run one turn. Dropping the returned future cancels it, including tools
     /// that are running, and leaves the history as it was.
-    pub(super) async fn run(self: Arc<Self>, prompt: String, events: Emitter) -> Result<RunOutput> {
+    pub(super) async fn run(
+        self: Arc<Self>,
+        prompt: String,
+        events: Emitter,
+        output: Progress,
+    ) -> Result<RunOutput> {
         // Tools and the history commit run as Tokio tasks, which panic without
         // a runtime. Say so before any model call is paid for.
         tokio::runtime::Handle::try_current()
@@ -235,11 +228,10 @@ impl Engine {
 
         let engine = Arc::clone(&self);
         as_tool::within(&engine.id, async move {
-            let mut output = RunOutput::default();
-            match Arc::clone(&self).drive(prompt, events, &mut output).await {
-                Ok(()) => Ok(output),
+            match Arc::clone(&self).drive(prompt, events, &output).await {
+                Ok(()) => Ok(output.take()),
                 Err(error) => {
-                    let error = with_effects(error, output);
+                    let error = output.interrupted(error);
                     self.on_error(&error).await;
                     Err(error)
                 }
@@ -252,10 +244,11 @@ impl Engine {
         self: Arc<Self>,
         prompt: String,
         events: Emitter,
-        output: &mut RunOutput,
+        output: &Progress,
     ) -> Result<()> {
         let Some(prompt) = self.before_run(prompt, output).await? else {
-            emit_text(&events, &output.content).await;
+            let content = output.lock().content.clone();
+            emit_text(&events, &content).await;
             return Ok(());
         };
 
@@ -273,7 +266,7 @@ impl Engine {
         let held = self.controls.holds_text();
         let checks_answers = self.controls.checks_answers();
 
-        while output.iterations < self.config.max_iterations {
+        while output.lock().iterations < self.config.max_iterations {
             // Read each time: a tool may have added another one.
             let definitions = self.tools.read().await.definitions();
             let request = self.before_model(&messages, &definitions).await?;
@@ -284,9 +277,13 @@ impl Engine {
                 self.call_model(&request, &definitions, &events).await?
             };
             drop(request);
-            output.iterations += 1;
-            add_usage(&mut output.usage, reply.usage.as_ref());
-            output.finish_reason = reply.finish_reason.take();
+            let was_cut = is_cut(reply.finish_reason.as_deref());
+            {
+                let mut output = output.lock();
+                output.iterations += 1;
+                add_usage(&mut output.usage, reply.usage.as_ref());
+                output.finish_reason = reply.finish_reason.take();
+            }
             self.after_model(&mut reply).await?;
 
             if reply.tool_calls.is_empty() {
@@ -296,7 +293,7 @@ impl Engine {
                         if held {
                             emit_text(&events, &content).await;
                         }
-                        output.content = content.clone();
+                        output.lock().content = content.clone();
                         // Providers reject an empty message, and once stored it
                         // would be part of every later request.
                         if !content.trim().is_empty() {
@@ -333,12 +330,12 @@ impl Engine {
             // Text beside tool calls is not an answer. Where answers are
             // checked it stays in the conversation and is not shown.
             if checks_answers {
-                output.content.clear();
+                output.lock().content.clear();
             } else {
                 if held {
                     emit_text(&events, &reply.content).await;
                 }
-                output.content = reply.content.clone();
+                output.lock().content = reply.content.clone();
             }
 
             let calls = with_unique_ids(reply.tool_calls);
@@ -346,15 +343,24 @@ impl Engine {
                 let tools = self.tools.read().await;
                 calls.iter().map(|call| replay_form(call, &tools)).collect()
             };
-            let was_cut = is_cut(output.finish_reason.as_deref());
-            let settled: Vec<(ToolCallRecord, Message)> = futures::stream::iter(calls)
-                .map(|call| Arc::clone(&self).call_tool(call, was_cut, events.clone()))
+            let first = {
+                let records = &mut output.lock().tool_calls;
+                let first = records.len();
+                records.extend(calls.iter().map(ToolCallRecord::pending));
+                first
+            };
+            let answers: Vec<Message> = futures::stream::iter(calls.into_iter().zip(first..))
+                .map(|(call, index)| {
+                    let engine = Arc::clone(&self);
+                    engine.call_tool(call, was_cut, events.clone(), output.clone(), index)
+                })
                 .buffered(self.limits.max_parallel)
                 .collect()
                 .await;
 
             if self.controls.has(HookEvent::BeforeTool) {
-                for (call, (record, _)) in asked.iter_mut().zip(&settled) {
+                let records = &output.lock().tool_calls[first..];
+                for (call, record) in asked.iter_mut().zip(records) {
                     show_changed_arguments(call, &record.arguments);
                 }
             }
@@ -362,13 +368,10 @@ impl Engine {
             answer.tool_calls = Some(asked);
             answer.reasoning_content = reply.reasoning_content;
             messages.push(answer);
-            for (record, message) in settled {
-                output.tool_calls.push(record);
-                messages.push(message);
-            }
+            messages.extend(answers);
         }
 
-        Err(Error::MaxIterations(Box::new(std::mem::take(output))))
+        Err(Error::MaxIterations(Box::new(output.lock().clone())))
     }
 
     /// Get one model reply, passing its text on as it arrives if someone watches.
@@ -403,14 +406,16 @@ impl Engine {
     }
 
     /// Settle one tool call. Never fails: whatever goes wrong becomes the
-    /// result, so that the model gets exactly one answer per call. Also returns
-    /// that answer.
+    /// result, so that the model gets exactly one answer per call. Returns that
+    /// answer and keeps the record of the call at `index` in `output` current.
     async fn call_tool(
         self: Arc<Self>,
         call: ToolCall,
         was_cut: bool,
         events: Emitter,
-    ) -> (ToolCallRecord, Message) {
+        output: Progress,
+        index: usize,
+    ) -> Message {
         // What hooks want the model to read beside the result.
         let mut notes = Vec::new();
         let mut arguments = parse_arguments(call.arguments())
@@ -427,6 +432,12 @@ impl Engine {
                         arguments: arguments.clone(),
                     })
                     .await;
+                // Before it runs, as nothing may be left to say so afterwards.
+                {
+                    let record = &mut output.lock().tool_calls[index];
+                    record.arguments = arguments.clone();
+                    record.started = true;
+                }
                 let mut result = match self.run_tool(tool, arguments.clone()).await {
                     Ok(value) => ToolResult::success(call.name(), value),
                     Err(error) => ToolResult::failure(call.name(), error.to_string()),
@@ -443,16 +454,16 @@ impl Engine {
             text.push_str(&note);
         }
         let message = Message::tool(&call.id, text);
-        let record = ToolCallRecord {
+        output.lock().tool_calls[index] = ToolCallRecord {
             id: call.id,
             arguments,
             started,
             result,
         };
         events
-            .emit(|| AgentEvent::ToolFinished(record.clone()))
+            .emit(|| AgentEvent::ToolFinished(output.lock().tool_calls[index].clone()))
             .await;
-        (record, message)
+        message
     }
 
     /// Decide whether a call may run, and with what `arguments`. An error says

@@ -24,6 +24,7 @@ mod builder;
 mod controls;
 mod events;
 mod run;
+pub(crate) use events::Progress;
 pub(crate) use run::is_cut;
 #[cfg(test)]
 mod tests;
@@ -116,8 +117,18 @@ impl Agent {
     /// was done so far, if the model keeps calling tools; otherwise the error of
     /// the model call, of the memory, or of a control that refused the run.
     pub async fn execute(&self, prompt: &str) -> Result<RunOutput> {
+        self.execute_tracked(prompt, &Progress::default()).await
+    }
+
+    /// [`execute`](Self::execute) for callers that may drop the run or catch its
+    /// panic, and must then say what it did.
+    pub(crate) async fn execute_tracked(
+        &self,
+        prompt: &str,
+        progress: &Progress,
+    ) -> Result<RunOutput> {
         Arc::clone(&self.engine)
-            .run(prompt.to_string(), Emitter::silent())
+            .run(prompt.to_string(), Emitter::silent(), progress.clone())
             .await
     }
 
@@ -148,7 +159,7 @@ impl Agent {
     pub fn execute_stream(&self, prompt: &str) -> AgentEventStream {
         let engine = Arc::clone(&self.engine);
         let prompt = prompt.to_string();
-        events::stream_run(|emitter| engine.run(prompt, emitter))
+        events::stream_run(|emitter| engine.run(prompt, emitter, Progress::default()))
     }
 
     /// Start a conversation (alias for chat)

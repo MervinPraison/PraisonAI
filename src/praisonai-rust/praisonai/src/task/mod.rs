@@ -347,8 +347,9 @@ impl Task {
     ///
     /// On success the status is `Completed`, on error it is `Failed`; the
     /// outcome is also kept in `result`. The output is written to `output_file`
-    /// if one is set. If only that fails, `result` still holds the output.
-    /// Dropping the future leaves the status at `InProgress`.
+    /// if one is set. If only that fails, `result` still holds the output, and the
+    /// error says which tools the agent had run. Dropping the future leaves the
+    /// status at `InProgress`, also while the file is being written.
     ///
     /// Decision and loop tasks need a workflow around them and return
     /// [`Error::Unsupported`].
@@ -367,9 +368,9 @@ impl Task {
         self.retry_count = 0;
         let started = Instant::now();
 
-        let raw = loop {
-            match agent.chat(&prompt).await {
-                Ok(raw) => break raw,
+        let run = loop {
+            match agent.execute(&prompt).await {
+                Ok(run) => break run,
                 Err(error) => match self.retry_wait(&error, delay) {
                     Some(wait) => {
                         self.increment_retry();
@@ -388,23 +389,25 @@ impl Task {
             }
         };
 
-        let mut output = TaskOutput::new(raw, &self.id)
+        let mut output = TaskOutput::new(&run.content, &self.id)
             .with_agent(agent.name())
             .with_duration(started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
         output.json = output
             .parse_json()
             .ok()
             .filter(|json| json.is_object() || json.is_array());
-        self.set_result(output.clone());
+        self.result = Some(output.clone());
 
         if let Some(path) = &self.output_file {
             if let Err(error) = tokio::fs::write(path, &output.raw).await {
                 self.status = TaskStatus::Failed;
-                return Err(
-                    Error::from(error).with_context(format!("writing task output to {path}"))
-                );
+                let error = Error::from(error);
+                return Err(error
+                    .with_context(format!("writing task output to {path}"))
+                    .after_run(run));
             }
         }
+        self.status = TaskStatus::Completed;
         Ok(output)
     }
 
@@ -829,8 +832,8 @@ mod tests {
             assert_eq!(task.retry_count, 0);
         }
 
-        #[tokio::test]
-        async fn does_not_repeat_an_attempt_whose_tools_ran() {
+        /// A tool, and how often it ran.
+        fn pay() -> (impl crate::tools::Tool, Arc<std::sync::atomic::AtomicUsize>) {
             let paid = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let count = Arc::clone(&paid);
             let pay = crate::tools::FunctionTool::new(
@@ -842,6 +845,12 @@ mod tests {
                     async { Ok(serde_json::json!("paid")) }
                 },
             );
+            (pay, paid)
+        }
+
+        #[tokio::test]
+        async fn does_not_repeat_an_attempt_whose_tools_ran() {
+            let (pay, paid) = pay();
             let provider = Arc::new(FailsSecondCall::default());
             let agent = Agent::new()
                 .llm_provider(provider)
@@ -928,6 +937,53 @@ mod tests {
             assert!(task.is_failed());
             assert_eq!(task.result_str(), Some("second"));
             std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn an_unwritten_output_file_still_tells_which_tools_ran() {
+            let provider = Arc::new(MockLlmProvider::new());
+            provider.add_tool_calls(vec![crate::llm::ToolCall::new("1", "pay", "{}")]);
+            provider.add_response("");
+            provider.add_response("receipt");
+            let agent = Agent::new().llm_provider(provider).tool(pay().0);
+            let missing = std::env::temp_dir().join(format!("{}/out.md", uuid::Uuid::new_v4()));
+            let mut task = Task::new("x")
+                .output_file(missing.to_string_lossy())
+                .build();
+
+            let error = task.execute(&agent.build().unwrap()).await.unwrap_err();
+
+            assert!(error.has_effects() && !error.is_retryable(), "{error}");
+            assert_eq!(error.partial_run().unwrap().tool_calls.len(), 1);
+            assert!(error.to_string().contains("writing task output"), "{error}");
+            assert_eq!(task.result_str(), Some("receipt"));
+        }
+
+        #[test]
+        fn is_not_completed_before_the_output_file_is_written() {
+            // Tokio writes files on its blocking threads. The only one is busy.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            let (release, busy) = std::sync::mpsc::channel::<()>();
+            runtime.spawn_blocking(move || busy.recv());
+            let path = std::env::temp_dir().join(format!("praisonai-{}", uuid::Uuid::new_v4()));
+            let (agent, provider) = agent();
+            provider.add_response("done");
+            let mut task = Task::new("x").output_file(path.to_string_lossy()).build();
+
+            runtime.block_on(async {
+                let limit = Duration::from_millis(100);
+                let run = tokio::time::timeout(limit, task.execute(&agent)).await;
+                assert!(run.is_err(), "the write did not have to wait");
+            });
+
+            assert_eq!(task.status, TaskStatus::InProgress);
+            drop(release);
+            drop(runtime);
+            let _ = std::fs::remove_file(path);
         }
     }
 }

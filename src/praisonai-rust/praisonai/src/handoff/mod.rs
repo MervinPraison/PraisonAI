@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use futures::FutureExt;
 use tokio::sync::Semaphore;
 
-use crate::agent::{answer_for_model, delegation_chain, Agent, RunOutput};
+use crate::agent::{answer_for_model, delegation_chain, Agent, Progress, RunOutput};
 use crate::context::estimate_messages_tokens;
 use crate::error::{Error, Result};
 use crate::parity::HandoffError;
@@ -808,13 +808,40 @@ pub(crate) fn agent_tool_name(prefix: &str, agent_name: &str) -> String {
 // RUNNING HANDOFFS
 // =============================================================================
 
+/// The handoffs of one agent run, in the order in which they started.
+///
+/// Each is entered as failed when it starts. A tool timeout drops a handoff
+/// without running any more of it, so there may be no other chance.
+#[derive(Clone, Default)]
+struct HandoffLog(Arc<Mutex<Vec<HandoffResult>>>);
+
+impl HandoffLog {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<HandoffResult>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Enter a handoff that starts now, and return its place.
+    fn start(&self, unfinished: HandoffResult) -> usize {
+        let mut entries = self.lock();
+        entries.push(unfinished);
+        entries.len() - 1
+    }
+
+    fn finish(&self, place: usize, result: HandoffResult) {
+        // Gone if the run ended first.
+        if let Some(entry) = self.lock().get_mut(place) {
+            *entry = result;
+        }
+    }
+}
+
 /// What a handoff knows about the run it happens in.
 #[derive(Clone, Default)]
 struct Scope {
     /// The agents that handed off to get here.
     chain: Arc<HandoffChain>,
     /// Where the handoffs of this agent are recorded, if anybody asked.
-    log: Option<Arc<Mutex<Vec<HandoffResult>>>>,
+    log: Option<HandoffLog>,
     /// The `max_concurrent` limits in which this run already has a slot.
     held: Vec<Arc<Semaphore>>,
 }
@@ -839,25 +866,34 @@ pub(crate) fn inherit_scope<F: Future>(future: F) -> impl Future<Output = F::Out
 }
 
 /// Run a future and return the handoffs made directly by it, in the order in
-/// which they ended.
+/// which they started. One that was cancelled is a failure with duration 0.
 pub(crate) async fn record_handoffs<F: Future>(future: F) -> (F::Output, Vec<HandoffResult>) {
-    let log = Arc::new(Mutex::new(Vec::new()));
+    let log = HandoffLog::default();
     let scope = Scope {
-        log: Some(Arc::clone(&log)),
+        log: Some(log.clone()),
         ..Scope::current()
     };
     let output = SCOPE.scope(scope, future).await;
-    let results = std::mem::take(&mut *log.lock().unwrap_or_else(PoisonError::into_inner));
+    let results = std::mem::take(&mut *log.lock());
     (output, results)
 }
 
 /// Run an agent for a workflow or handoff: a panic, for example in a custom
-/// provider, becomes an error instead of ending the other agents too.
+/// provider, becomes an error instead of ending the other agents too. The error
+/// says which tools had run.
 pub(crate) async fn run_contained(agent: &Agent, prompt: &str) -> Result<RunOutput> {
-    AssertUnwindSafe(agent.execute(prompt))
+    run_tracked(agent, prompt, &Progress::default()).await
+}
+
+/// [`run_contained`] for a caller that may drop the run and then reads `progress`.
+async fn run_tracked(agent: &Agent, prompt: &str, progress: &Progress) -> Result<RunOutput> {
+    AssertUnwindSafe(agent.execute_tracked(prompt, progress))
         .catch_unwind()
         .await
-        .unwrap_or_else(|_| Err(Error::agent(format!("agent {:?} panicked", agent.name()))))
+        .unwrap_or_else(|_| {
+            let error = Error::agent(format!("agent {:?} panicked", agent.name()));
+            Err(progress.interrupted(error))
+        })
 }
 
 type InputFilter = Arc<dyn Fn(HandoffInputData) -> HandoffInputData + Send + Sync>;
@@ -920,6 +956,9 @@ impl BoundHandoff {
     /// # Errors
     ///
     /// [`Error::Handoff`] for a cycle, too many handoffs in a row or a timeout.
+    /// The timeout covers everything from reading the history on. If the target
+    /// had started tools by then, the error is an [`Error::RunInterrupted`] that
+    /// says which; [`Error::handoff_error`] finds the timeout in both.
     /// An error of the target keeps its type, with context added.
     pub async fn execute(&self, source: &Agent, task: &str) -> Result<HandoffResult> {
         Ok(self.hand_off(source, task).await?.0)
@@ -928,20 +967,25 @@ impl BoundHandoff {
     async fn hand_off(&self, source: &Agent, task: &str) -> Result<(HandoffResult, RunOutput)> {
         let scope = Scope::current();
         let started = Instant::now();
+        let describe = |result: HandoffResult| {
+            result
+                .with_source(source.name())
+                .with_target(self.target.name())
+                .with_depth(scope.chain.depth() + 1)
+        };
+        let entry = scope.log.as_ref().map(|log| {
+            let unfinished = HandoffResult::failure("the handoff was stopped before it finished");
+            (log, log.start(describe(unfinished)))
+        });
         let outcome = self.run(source, task, &scope).await;
 
-        let result = match &outcome {
+        let result = describe(match &outcome {
             Ok(output) => HandoffResult::success(&output.content),
             Err(error) => HandoffResult::failure(error.to_string()),
-        }
-        .with_source(source.name())
-        .with_target(self.target.name())
-        .with_duration(started.elapsed().as_secs_f64())
-        .with_depth(scope.chain.depth() + 1);
-        if let Some(log) = &scope.log {
-            log.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(result.clone());
+        })
+        .with_duration(started.elapsed().as_secs_f64());
+        if let Some((log, place)) = entry {
+            log.finish(place, result.clone());
         }
         outcome.map(|output| (result, output))
     }
@@ -958,39 +1002,43 @@ impl BoundHandoff {
             return Err(HandoffError::Cycle { agents }.into());
         }
         let chain = Arc::new(chain.extended(source.name()));
-        let prompt = self.prompt(source, task, &chain).await?;
 
         // Waiting for a slot that this very run holds would never end.
         let is_held = |slots: &&Arc<Semaphore>| outer.held.iter().any(|h| Arc::ptr_eq(h, slots));
         let slots = self.slots.as_ref().filter(|slots| !is_held(slots));
         let scope = Scope {
-            chain,
+            chain: Arc::clone(&chain),
             log: None,
             held: outer.held.iter().chain(slots).cloned().collect(),
         };
-        let work = SCOPE.scope(scope, async {
-            let _slot = match slots {
-                Some(slots) => Some(
-                    slots
-                        .acquire()
-                        .await
-                        .map_err(|e| Error::handoff(e.to_string()))?,
-                ),
-                None => None,
+        let progress = Progress::default();
+        let work = async {
+            // Reads the history, which a custom memory may take long for.
+            let prompt = self.prompt(source, task, &chain).await?;
+            let target_run = async {
+                let _slot = match slots {
+                    Some(slots) => Some(
+                        slots
+                            .acquire()
+                            .await
+                            .map_err(|e| Error::handoff(e.to_string()))?,
+                    ),
+                    None => None,
+                };
+                run_tracked(&self.target, &prompt, &progress).await
             };
-            run_contained(&self.target, &prompt).await.map_err(|error| {
+            SCOPE.scope(scope, target_run).await.map_err(|error| {
                 error.with_context(format!(
                     "handoff from {} to {}",
                     source.name(),
                     self.target.name()
                 ))
             })
-        });
+        };
         match self.timeout {
             Some(timeout) => tokio::time::timeout(timeout, work).await.map_err(|_| {
-                Error::from(HandoffError::Timeout {
-                    timeout_ms: timeout.as_millis().try_into().unwrap_or(u64::MAX),
-                })
+                let timeout_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+                progress.interrupted(HandoffError::Timeout { timeout_ms }.into())
             })?,
             None => work.await,
         }
@@ -1788,5 +1836,135 @@ pub(crate) mod tests {
         let answer = answer.as_str().unwrap();
         assert!(answer.starts_with("half an ans"), "{answer}");
         assert!(answer.contains("cut off"), "{answer}");
+    }
+
+    /// What a target does once its tools have started.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Then {
+        Panic,
+        Hang,
+        /// Hang while the second tool of the reply is running.
+        HangInTool,
+    }
+
+    struct PaysThen(Then, AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl LlmProvider for PaysThen {
+        async fn chat(&self, _: &[Message], _: Option<&[ToolDefinition]>) -> Result<LlmResponse> {
+            if self.1.fetch_add(1, Ordering::SeqCst) > 0 {
+                assert!(self.0 != Then::Panic, "provider bug");
+                std::future::pending::<()>().await;
+            }
+            let mut tool_calls = vec![ToolCall::new("1", "pay", r#"{"sum":5}"#)];
+            if self.0 == Then::HangInTool {
+                tool_calls.push(ToolCall::new("2", "wait", "{}"));
+            }
+            Ok(LlmResponse {
+                tool_calls,
+                ..Default::default()
+            })
+        }
+
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: Option<&[ToolDefinition]>,
+        ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>> {
+            Err(Error::unsupported("not used here"))
+        }
+
+        fn model(&self) -> &str {
+            "pays"
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_target_tells_which_tools_ran() {
+        use crate::tools::FunctionTool;
+        for then in [Then::Panic, Then::Hang, Then::HangInTool] {
+            let schema = json!({"type": "object"});
+            let pay = FunctionTool::new("pay", "", schema.clone(), |_| async { Ok(json!("paid")) });
+            let wait = FunctionTool::new("wait", "", schema, |_| std::future::pending());
+            let target = Agent::new()
+                .name("b")
+                .llm_provider(Arc::new(PaysThen(then, AtomicUsize::new(0))))
+                .tool(pay)
+                .tool(wait);
+            let config = HandoffConfig::new().timeout_seconds(0.2);
+            let handoff = Handoff::new("b").config(config);
+            let handoff = handoff.bind(Arc::new(target.build().unwrap())).unwrap();
+
+            let source = agent("a", &mock(&[]));
+            let error = handoff.execute(&source, "x").await.unwrap_err();
+
+            assert!(error.has_effects() && !error.is_retryable(), "{error}");
+            let calls = &error.partial_run().unwrap().tool_calls;
+            assert!(calls.iter().all(|call| call.started));
+            assert_eq!(calls[0].result.value, json!("paid"));
+            assert_eq!(calls[0].arguments, json!({"sum": 5}));
+            assert_eq!(calls.len(), 1 + usize::from(then == Then::HangInTool));
+            assert!(calls[1..].iter().all(|call| !call.result.success));
+            let timed_out = matches!(error.handoff_error(), Some(HandoffError::Timeout { .. }));
+            assert_eq!(timed_out, then != Then::Panic, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_history_that_never_arrives_times_out() {
+        use crate::config::MemoryConfig;
+        use crate::memory::MemoryAdapter;
+        struct Stuck;
+        #[async_trait::async_trait]
+        impl MemoryAdapter for Stuck {
+            async fn store_short_term(&mut self, _: Message) -> Result<()> {
+                Ok(())
+            }
+            async fn search_short_term(&self, _: &str, _: usize) -> Result<Vec<Message>> {
+                Ok(Vec::new())
+            }
+            async fn get_short_term(&self) -> Result<Vec<Message>> {
+                std::future::pending().await
+            }
+            async fn clear_short_term(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let source = Agent::new()
+            .name("a")
+            .llm_provider(mock(&[]))
+            .with_memory(Memory::new(Stuck, MemoryConfig::default()))
+            .build()
+            .unwrap();
+        let config = HandoffConfig::new().timeout_seconds(0.02);
+        let handoff = Handoff::new("b").config(config);
+        let handoff = handoff.bind(agent("b", &mock(&[]))).unwrap();
+
+        let run = tokio::time::timeout(Duration::from_secs(5), handoff.execute(&source, "x"));
+        let error = run.await.expect("no timeout").unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Handoff(HandoffError::Timeout { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_handoff_stopped_by_the_tool_timeout_is_recorded_once() {
+        let llm = mock(&["", "gave up"]);
+        llm.add_tool_calls(transfer("b", "x"));
+        let source = Agent::new()
+            .name("a")
+            .llm_provider(llm)
+            .tool_timeout(Duration::from_millis(50));
+        let source = Arc::new(source.build().unwrap());
+        let (target, _) = slow_agent("b", Duration::from_secs(60));
+        connect(&source, &target, HandoffConfig::new()).await;
+
+        let (answer, handoffs) = record_handoffs(source.chat("go")).await;
+
+        assert_eq!(answer.unwrap(), "gave up");
+        assert_eq!(handoffs.len(), 1);
+        assert!(!handoffs[0].success && handoffs[0].error.is_some());
+        assert_eq!(handoffs[0].target_agent.as_deref(), Some("b"));
     }
 }

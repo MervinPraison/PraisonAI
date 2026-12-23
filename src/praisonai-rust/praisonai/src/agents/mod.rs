@@ -243,13 +243,18 @@ impl AudioAgent {
         if audio.is_empty() {
             return Err(text::unusable("the server returned no audio"));
         }
-        if audio.first() == Some(&b'{') {
+        // JSON may be sent with a line break in front.
+        if audio.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') {
             if let Ok(json) = serde_json::from_slice::<Value>(&audio) {
                 endpoint.parse(&audio)?;
                 return Err(text::unusable(format!("expected audio, got {json}")));
             }
         }
-        crate::session::write_private_atomic(path, &audio)?;
+        let path = path.to_path_buf();
+        // Waits for the disk, which would hold up other work on this thread.
+        tokio::task::spawn_blocking(move || crate::session::write_private_atomic(&path, &audio))
+            .await
+            .map_err(|e| Error::io(format!("writing {output_path:?} failed: {e}")))??;
         Ok(output_path.to_string())
     }
 

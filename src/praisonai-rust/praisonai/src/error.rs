@@ -154,9 +154,10 @@ pub enum Error {
     #[error("Agent error: Max iterations ({}) exceeded", .0.iterations)]
     MaxIterations(Box<crate::agent::RunOutput>),
 
-    /// An agent run failed after at least one of its tools had started, so
-    /// running the prompt again can repeat their effects. `run` says what was
-    /// done. [`Error::llm_failure`] still gives the reason of a failed call.
+    /// An agent run failed, panicked or timed out after at least one of its tools
+    /// had started, or its result could not be used. Running the prompt again can
+    /// repeat their effects. `run` says what was done. [`Error::llm_failure`] and
+    /// [`Error::handoff_error`] still give the reason.
     #[error("{source} (tools had already run)")]
     RunInterrupted {
         /// Why the run failed.
@@ -299,6 +300,34 @@ impl Error {
             Self::MaxIterations(run) | Self::RunInterrupted { run, .. } => Some(run),
             Self::WithContext { source, .. } => source.partial_run(),
             _ => None,
+        }
+    }
+
+    /// The refusal or timeout of a handoff behind this error, looking through
+    /// added context, through what the target had done, and through a workflow in
+    /// which one agent failed.
+    pub fn handoff_error(&self) -> Option<&crate::parity::HandoffError> {
+        match self {
+            Self::Handoff(error) => Some(error),
+            Self::AgentFailures(f) => Self::only_agent_failure(f)?.handoff_error(),
+            Self::WithContext { source, .. } | Self::RunInterrupted { source, .. } => {
+                source.handoff_error()
+            }
+            _ => None,
+        }
+    }
+
+    /// Say which tools `run` had started before this error, so that nobody
+    /// repeats the prompt, and with it their effects, unaware.
+    pub(crate) fn after_run(self, run: crate::agent::RunOutput) -> Self {
+        // `MaxIterations` holds its run already.
+        let is_known = matches!(self, Self::MaxIterations(_));
+        if is_known || !run.tool_calls.iter().any(|call| call.started) {
+            return self;
+        }
+        Self::RunInterrupted {
+            source: Box::new(self),
+            run: Box::new(run),
         }
     }
 

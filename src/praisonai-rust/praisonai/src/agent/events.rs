@@ -1,14 +1,15 @@
 //! What a run reports: its final output, and typed events while it is going.
 
 use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 
 use futures::stream::{self, BoxStream};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::error::Result;
-use crate::llm::Usage;
+use crate::error::{Error, Result};
+use crate::llm::{ToolCall, Usage};
 use crate::tools::ToolResult;
 
 /// Everything one agent run produced.
@@ -42,13 +43,51 @@ pub struct ToolCallRecord {
     /// none or repeated one.
     pub id: String,
     /// The arguments used. Arguments that could not be parsed are kept as the
-    /// raw string.
+    /// raw string. `Null` if the run ended before the call was checked.
     pub arguments: Value,
     /// Whether the tool was started. If so, it may have had effects even if
     /// `result` is a failure.
     pub started: bool,
     /// Tool name and outcome. A call that was not run is a failure that says why.
     pub result: ToolResult,
+}
+
+impl ToolCallRecord {
+    /// A call that is not settled yet. This is what stays if the run ends first.
+    pub(super) fn pending(call: &ToolCall) -> Self {
+        Self {
+            id: call.id.clone(),
+            // Checks may still take secrets out of them.
+            arguments: Value::Null,
+            started: false,
+            result: ToolResult::failure(call.name(), "the run ended before this call was finished"),
+        }
+    }
+}
+
+/// What a run has done so far. The caller keeps a clone, so it still knows after
+/// a panic, or after a timeout dropped the run.
+#[derive(Clone, Default)]
+pub(crate) struct Progress(Arc<Mutex<RunOutput>>);
+
+impl Progress {
+    /// Hold this only within a statement: tools of one reply report side by side.
+    pub(super) fn lock(&self) -> MutexGuard<'_, RunOutput> {
+        // No change can panic halfway through, so poisoning is ignored.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take the result of a run that succeeded.
+    pub(super) fn take(&self) -> RunOutput {
+        std::mem::take(&mut self.lock())
+    }
+
+    /// `error` as the reason why the run ended, with what the run did.
+    pub(crate) fn interrupted(&self, error: Error) -> Error {
+        // A copy: the run may still be cancelled while it reports this error.
+        let run = self.lock().clone();
+        error.after_run(run)
+    }
 }
 
 /// Progress of a streamed run. See [`Agent::execute_stream`](super::Agent::execute_stream).
