@@ -69,11 +69,13 @@ def test_storage_sorts_mixed_timestamps_by_instant(tmp_path):
     older_local = datetime.fromtimestamp(datetime(2026, 1, 1, 7, tzinfo=utc).timestamp())
     by_offset = datetime(2026, 1, 1, 15, tzinfo=timezone(timedelta(hours=7)))
     latest = datetime(2026, 1, 1, 9, tzinfo=utc)
-    for plan_id, created_at in (("offset", by_offset), ("legacy", older_local), ("latest", latest)):
+    for plan_id, created_at in (
+        ("offset", by_offset), ("legacy", older_local), ("latest", latest), ("oldest", datetime.min),
+    ):
         storage.save_plan(Plan(name="demo", id=plan_id, created_at=created_at))
 
     plans = storage.list_plans()
-    assert [plan["id"] for plan in plans] == ["latest", "offset", "legacy"]
+    assert [plan["id"] for plan in plans] == ["latest", "offset", "legacy", "oldest"]
     assert plans[1]["created_at"] == by_offset.isoformat()
 
     storage.cleanup_old_plans(keep_count=2)

@@ -17,7 +17,7 @@ import os
 import json
 from praisonaiagents._logging import get_logger
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 
 from .plan import Plan
@@ -190,7 +190,15 @@ class PlanStorage:
                         # Legacy naive timestamps come from datetime.now() in
                         # local time. Compare instants and keep the saved offset
                         # in the returned metadata.
-                        sort_key = created_at.timestamp() if created_at else float("-inf")
+                        sort_key = float("-inf")
+                        if created_at is not None:
+                            try:
+                                sort_key = created_at.timestamp()
+                            except (OSError, OverflowError, ValueError):
+                                # Local-time conversion may fail near the
+                                # supported calendar bounds. Retain the plan
+                                # and use its calendar value as a UTC instant.
+                                sort_key = created_at.replace(tzinfo=timezone.utc).timestamp()
                         plans.append((sort_key, {
                             "id": plan.id,
                             "name": plan.name,
