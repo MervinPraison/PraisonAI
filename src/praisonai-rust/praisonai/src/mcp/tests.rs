@@ -485,6 +485,22 @@ async fn tools_work_in_a_registry_and_outlive_the_client() {
 }
 
 #[tokio::test]
+async fn different_tools_never_share_a_name() {
+    let mcp = connect_mock("normal").await;
+    let wrap = |names: [&str; 2]| {
+        let tools = names.map(|name| MCPTool::new(name, "")).to_vec();
+        MCPRemoteTool::wrap_all("s", tools, mcp.link().unwrap())
+    };
+    // The second is what the first is changed to.
+    let error = wrap(["a.b", "a_b_f1247347"]).unwrap_err().to_string();
+    assert!(
+        error.contains("\"a.b\"") && error.contains("\"a_b_f1247347\""),
+        "{error}"
+    );
+    assert_eq!(wrap(["a.b", "a.b"]).unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn is_error_becomes_a_failed_tool_result() {
     let mcp = connect_mock("normal").await;
     let result = mcp
@@ -494,7 +510,9 @@ async fn is_error_becomes_a_failed_tool_result() {
     assert!(result.is_error);
 
     let link = mcp.link().unwrap();
-    let tool = MCPRemoteTool::wrap_all("s", vec![MCPTool::new("fail", "")], link).remove(0);
+    let tool = MCPRemoteTool::wrap_all("s", vec![MCPTool::new("fail", "")], link)
+        .unwrap()
+        .remove(0);
     let mut registry = ToolRegistry::new();
     registry.register(tool);
     let result = registry.execute("s__fail", json!({})).await.unwrap();
@@ -853,6 +871,75 @@ async fn http_event_stream_with_ping_and_resume() {
 }
 
 #[tokio::test]
+async fn http_empty_event_id_ends_resuming() {
+    let (url, seen) = http_mock(|r| match r.verb.as_str() {
+        "POST" => http_events("id: e1\nretry: 50\ndata:\n\n"),
+        // No id keeps the place, an empty one takes it back.
+        _ if r.headers["last-event-id"] == "e1" => http_events("retry: 50\ndata:\n\nid:\n\n"),
+        _ => http("400 Bad Request", "", ""),
+    })
+    .await;
+    let mcp = connect_http(&url).await;
+    let error = call(&mcp, "t", json!({})).await.unwrap_err().to_string();
+    assert!(error.contains("ended before the answer"), "{error}");
+    let resumed = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.verb == "GET")
+        .count();
+    assert_eq!(resumed, 1);
+}
+
+#[tokio::test]
+async fn http_stream_without_ids_keeps_the_place() {
+    let resumed = std::sync::atomic::AtomicUsize::new(0);
+    let (url, seen) = http_mock(move |r| match r.verb.as_str() {
+        "POST" => http_events("id: e1\nretry: 50\ndata:\n\n"),
+        _ if resumed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => {
+            http_events("retry: 50\ndata:\n\n")
+        }
+        _ => http("400 Bad Request", "", ""),
+    })
+    .await;
+    let mcp = connect_http(&url).await;
+    call(&mcp, "t", json!({})).await.unwrap_err();
+    let seen = seen.lock().unwrap();
+    let places: Vec<_> = seen
+        .iter()
+        .filter(|r| r.verb == "GET")
+        .map(|r| r.headers["last-event-id"].as_str())
+        .collect();
+    assert_eq!(places, ["e1", "e1"]);
+}
+
+#[tokio::test]
+async fn http_session_that_expires_while_resuming_is_noticed_without_a_replay() {
+    let (url, seen) = http_mock(|r| match (r.verb.as_str(), &*r.headers["mcp-session-id"]) {
+        ("GET", _) => http("404 Not Found", "", ""),
+        (_, "s1") => http_events("id: e1\nretry: 50\ndata:\n\n"),
+        _ => http_json(text_answer(&r.body["id"], "new session")),
+    })
+    .await;
+    let calls = || {
+        let seen = seen.lock().unwrap();
+        let sessions = seen
+            .iter()
+            .filter(|r| r.body["method"] == "tools/call")
+            .map(|r| r.headers["mcp-session-id"].clone());
+        sessions.collect::<Vec<_>>()
+    };
+    let mcp = connect_http(&url).await;
+    let error = call(&mcp, "t", json!({})).await.unwrap_err().to_string();
+    assert!(error.contains("ended the session"), "{error}");
+    assert_eq!(mcp.status(), ConnectionStatus::Error);
+    assert_eq!(calls(), ["s1"], "the tool may have run already");
+
+    assert_eq!(call(&mcp, "t", json!({})).await.unwrap(), "new session");
+    assert_eq!(calls(), ["s1", "s2"]);
+}
+
+#[tokio::test]
 async fn http_expired_session_is_replaced_and_the_call_repeated() {
     let (url, seen) = http_mock(|r| match r.headers["mcp-session-id"].as_str() {
         "s1" => http("404 Not Found", "", ""),
@@ -1013,6 +1100,68 @@ async fn client_and_server_understand_each_other() {
     serving.await.unwrap().unwrap();
 }
 
+/// Every line our server prints for this input.
+async fn serve(input: &str) -> Vec<Value> {
+    let (mut client, output) = tokio::io::duplex(1 << 16);
+    test_server()
+        .serve_on(std::io::Cursor::new(input.to_string()), output)
+        .await
+        .unwrap();
+    let mut answers = String::new();
+    client.read_to_string(&mut answers).await.unwrap();
+    answers
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn initialize(version: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+           "params": {"protocolVersion": version}})
+}
+
+#[tokio::test]
+async fn server_answers_batches_in_the_revision_that_has_them() {
+    let add = json!({"name": "add", "arguments": {"a": 1, "b": 1}});
+    let batch = json!([
+        {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": add},
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "slow"}},
+        {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 5}},
+        {"jsonrpc": "2.0", "id": 6, "method": "initialize"},
+        7,
+    ]);
+    let silent = json!([{"jsonrpc": "2.0", "method": "notifications/initialized"}]);
+
+    let input = format!("{}\n{silent}\n{batch}\n[]\n", initialize("2025-03-26"));
+    let answers = serve(&input).await;
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(answers[0]["result"]["protocolVersion"], "2025-03-26");
+    // An empty batch is one error. It does not wait for the tools.
+    let (batches, errors): (Vec<_>, Vec<_>) = answers[1..].iter().partition(|a| a.is_array());
+    assert_eq!(errors[0]["error"]["code"], -32600);
+    let batch = batches[0].as_array().unwrap();
+    assert_eq!(batch.len(), 5, "{batch:?}");
+    let to = |id: Value| batch.iter().find(|answer| answer["id"] == id).unwrap();
+    assert_eq!(to(json!(2))["result"], json!({}));
+    assert!(to(json!(3))["result"]["tools"].is_array());
+    assert_eq!(to(json!(4))["result"]["content"][0]["text"], "2");
+    assert_eq!(to(json!(6))["error"]["code"], -32600);
+    assert_eq!(to(Value::Null)["error"]["code"], -32600);
+
+    // Not in the others, and not before the revision is known.
+    for start in [
+        initialize("2025-06-18"),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+    ] {
+        let answers = serve(&format!("{start}\n{silent}\n")).await;
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[1]["error"]["code"], -32600);
+        assert_eq!(answers[1]["id"], Value::Null);
+    }
+}
+
 #[tokio::test]
 async fn server_survives_bad_input() {
     let input = concat!(
@@ -1025,17 +1174,7 @@ async fn server_survives_bad_input() {
         "\n",
         r#"{"jsonrpc":"2.0","id":"x","method":"tools/call","params":{"name":"add","arguments":{"a":1,"b":1}}}"#,
     );
-    let (mut client, output) = tokio::io::duplex(1 << 16);
-    test_server()
-        .serve_on(input.as_bytes(), output)
-        .await
-        .unwrap();
-    let mut answers = String::new();
-    client.read_to_string(&mut answers).await.unwrap();
-    let answers: Vec<Value> = answers
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let answers = serve(input).await;
     assert_eq!(answers[0]["error"]["code"], -32700);
     assert_eq!(answers[1]["error"]["code"], -32600);
     assert_eq!(answers[2]["error"]["message"], "initialize first");

@@ -257,11 +257,15 @@ impl MCP {
     /// The server's tools, ready for an agent:
     /// `Agent::new().tools(mcp.tools().await?)`.
     ///
-    /// They are named `<server name>__<tool>`, so give each server its own name.
+    /// They are named `<server name>__<tool>`, so give each server its own name,
+    /// without `__` in it or `_` at its end. A name that providers would not
+    /// accept, or that leaves open where the server's name ends, is changed and
+    /// gets a suffix. Two tools that would still share a name are an error.
     pub async fn tools(&self) -> Result<Vec<MCPRemoteTool>> {
         let link = self.link()?;
         let tools = link.run(|s| async move { s.list("tools").await }).await?;
-        Ok(MCPRemoteTool::wrap_all(&link.config.name, tools, link))
+        MCPRemoteTool::wrap_all(&link.config.name, tools, link)
+            .map_err(|e| in_server(&link.config, e))
     }
 
     /// List available resources. Empty when the server offers none.

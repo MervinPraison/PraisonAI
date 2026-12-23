@@ -81,9 +81,10 @@ impl SseDecoder {
         self.next_event()
     }
 
-    /// Where to resume: the ID of the last complete event that had one.
+    /// Where to resume: the ID of the last complete event that had one. Empty
+    /// when the server took it back, `None` when no event had an ID.
     pub fn last_id(&self) -> Option<&str> {
-        self.last_id.as_deref().filter(|id| !id.is_empty())
+        self.last_id.as_deref()
     }
 
     /// How long the server wants clients to wait before they reconnect.
@@ -195,10 +196,11 @@ mod tests {
     #[test]
     fn the_id_of_a_cut_event_is_not_a_place_to_resume_from() {
         let mut decoder = SseDecoder::new(1000);
+        assert_eq!(decoder.last_id(), None);
         decoder.push(b"id: 1\ndata: a\n\nid: 2\ndata: b").unwrap();
         assert_eq!(decoder.last_id(), Some("1"));
         decoder.push(b"\n\nid:\n\n").unwrap();
-        assert_eq!(decoder.last_id(), None, "an empty id resets it");
+        assert_eq!(decoder.last_id(), Some(""), "an empty id resets it");
     }
 
     #[test]

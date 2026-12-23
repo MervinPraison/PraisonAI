@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use super::jsonrpc::{
-    self, Incoming, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
+    self, Incoming, BATCH_VERSION, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
     PROTOCOL_VERSIONS,
 };
 use super::types::{MCPResource, MCPTool};
@@ -239,73 +239,37 @@ impl Service {
         mut reader: BufReader<impl AsyncRead + Unpin>,
         answers: mpsc::Sender<Value>,
     ) -> Result<()> {
-        let mut calls = JoinSet::new();
-        let mut running: HashMap<String, AbortHandle> = HashMap::new();
-        let mut initialized = false;
+        let mut client = Client {
+            service: self,
+            calls: JoinSet::new(),
+            running: HashMap::new(),
+            version: None,
+        };
         while let Some(line) = jsonrpc::read_line(&mut reader).await? {
-            while calls.try_join_next().is_some() {}
-            running.retain(|_, call| !call.is_finished());
-
+            client.forget_finished();
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let answer = match serde_json::from_slice(&line).map(Incoming::from_value) {
-                Err(_) => jsonrpc::failure(Value::Null, PARSE_ERROR, "Parse error"),
-                // Includes batches, which only revision 2025-03-26 had.
-                Ok(None) => jsonrpc::failure(Value::Null, INVALID_REQUEST, "Invalid request"),
-                Ok(Some(Incoming::Response { .. })) => continue,
-                Ok(Some(Incoming::Notification { method, params })) => {
-                    if method == "notifications/cancelled" {
-                        if let Some(call) = running.remove(&params["requestId"].to_string()) {
-                            call.abort();
-                        }
-                    }
-                    continue;
+            match serde_json::from_slice(&line) {
+                Err(_) => {
+                    let answer = jsonrpc::failure(Value::Null, PARSE_ERROR, "Parse error");
+                    let _ = answers.send(answer).await;
                 }
-                Ok(Some(Incoming::Request { id, method, params })) => match method.as_str() {
-                    "ping" => jsonrpc::success(id, json!({})),
-                    "initialize" => {
-                        initialized = true;
-                        jsonrpc::success(id, self.initialize(&params))
-                    }
-                    "tools/list" | "tools/call" if !initialized => {
-                        jsonrpc::failure(id, INVALID_REQUEST, "initialize first")
-                    }
-                    "tools/list" => jsonrpc::success(id, self.tools.clone()),
-                    "tools/call" => {
-                        // In its own task, so that a slow tool does not block
-                        // `ping`, cancellation or other calls.
-                        let (service, answers) = (self.clone(), answers.clone());
-                        let key = id.to_string();
-                        let call = calls.spawn(async move {
-                            let _ = answers.send(service.call(id, params).await).await;
-                        });
-                        running.insert(key, call);
-                        continue;
-                    }
-                    _ => jsonrpc::failure(
-                        id,
-                        METHOD_NOT_FOUND,
-                        format!("Method not found: {method}"),
-                    ),
-                },
-            };
-            if answers.send(answer).await.is_err() {
-                break;
+                Ok(Value::Array(messages)) if client.may_batch() && !messages.is_empty() => {
+                    client.handle_batch(messages, &answers).await;
+                }
+                Ok(message) => client.handle(message, &answers).await,
             }
         }
         // Answer what is almost done; dropping `calls` ends the rest.
+        let mut calls = client.calls;
         let _ =
             tokio::time::timeout(DRAIN, async { while calls.join_next().await.is_some() {} }).await;
         Ok(())
     }
 
-    fn initialize(&self, params: &Value) -> Value {
-        // The client's version if we speak it, else our newest.
-        let version = PROTOCOL_VERSIONS
-            .iter()
-            .find(|v| params["protocolVersion"] == **v)
-            .unwrap_or(&PROTOCOL_VERSIONS[0]);
+    /// The answer to `initialize`
+    fn describe(&self, version: &str) -> Value {
         json!({
             "protocolVersion": version,
             "capabilities": {"tools": {}},
@@ -337,4 +301,108 @@ impl Service {
             json!({"content": [{"type": "text", "text": text}], "isError": is_error}),
         )
     }
+}
+
+/// What a running server knows about its client.
+struct Client {
+    service: Arc<Service>,
+    /// Running tools, and batches that wait for theirs
+    calls: JoinSet<()>,
+    /// Running tools by request id, for cancellation
+    running: HashMap<String, AbortHandle>,
+    /// The revision agreed on in `initialize`
+    version: Option<&'static str>,
+}
+
+impl Client {
+    fn forget_finished(&mut self) {
+        while self.calls.try_join_next().is_some() {}
+        self.running.retain(|_, call| !call.is_finished());
+    }
+
+    fn may_batch(&self) -> bool {
+        self.version == Some(BATCH_VERSION)
+    }
+
+    /// Answer the messages of a batch together, once the last tool is done.
+    async fn handle_batch(&mut self, messages: Vec<Value>, answers: &mpsc::Sender<Value>) {
+        // One place for each message, so that sending never has to wait.
+        let (parts, mut outcome) = mpsc::channel(messages.len());
+        for message in messages {
+            let id = message.get("id").cloned();
+            if let (Some(id), true) = (id, message["method"] == "initialize") {
+                let text = "initialize must not be part of a batch";
+                let _ = parts
+                    .send(jsonrpc::failure(id, INVALID_REQUEST, text))
+                    .await;
+            } else {
+                self.handle(message, &parts).await;
+            }
+        }
+        // The running tools hold the other senders. A cancelled tool drops its
+        // own, so the batch goes out without it.
+        drop(parts);
+        let answers = answers.clone();
+        self.calls.spawn(async move {
+            let mut batch = Vec::new();
+            while let Some(part) = outcome.recv().await {
+                batch.push(part);
+            }
+            // Notifications have no answer, not even an empty one.
+            if !batch.is_empty() {
+                let _ = answers.send(Value::Array(batch)).await;
+            }
+        });
+    }
+
+    /// Handle one message and send the answer, if it has one, to `answers`.
+    async fn handle(&mut self, message: Value, answers: &mpsc::Sender<Value>) {
+        let answer = match Incoming::from_value(message) {
+            // Includes batches in the revisions that do not have them.
+            None => jsonrpc::failure(Value::Null, INVALID_REQUEST, "Invalid request"),
+            Some(Incoming::Response { .. }) => return,
+            Some(Incoming::Notification { method, params }) => {
+                if method == "notifications/cancelled" {
+                    if let Some(call) = self.running.remove(&params["requestId"].to_string()) {
+                        call.abort();
+                    }
+                }
+                return;
+            }
+            Some(Incoming::Request { id, method, params }) => match method.as_str() {
+                "ping" => jsonrpc::success(id, json!({})),
+                "initialize" => {
+                    let version = negotiate(&params);
+                    self.version = Some(version);
+                    jsonrpc::success(id, self.service.describe(version))
+                }
+                "tools/list" | "tools/call" if self.version.is_none() => {
+                    jsonrpc::failure(id, INVALID_REQUEST, "initialize first")
+                }
+                "tools/list" => jsonrpc::success(id, self.service.tools.clone()),
+                "tools/call" => {
+                    // In its own task, so that a slow tool does not block
+                    // `ping`, cancellation or other calls.
+                    let (service, answers) = (self.service.clone(), answers.clone());
+                    let key = id.to_string();
+                    let call = self.calls.spawn(async move {
+                        let _ = answers.send(service.call(id, params).await).await;
+                    });
+                    self.running.insert(key, call);
+                    return;
+                }
+                _ => jsonrpc::failure(id, METHOD_NOT_FOUND, format!("Method not found: {method}")),
+            },
+        };
+        // Fails only when writing has failed, which ends the server.
+        let _ = answers.send(answer).await;
+    }
+}
+
+/// The client's version if we speak it, else our newest.
+fn negotiate(params: &Value) -> &'static str {
+    PROTOCOL_VERSIONS
+        .into_iter()
+        .find(|version| params["protocolVersion"] == *version)
+        .unwrap_or(PROTOCOL_VERSIONS[0])
 }

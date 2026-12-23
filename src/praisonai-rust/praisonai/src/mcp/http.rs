@@ -13,6 +13,7 @@ use super::config::MCPConfig;
 use super::jsonrpc::{self, Incoming, MAX_MESSAGE_BYTES};
 use super::session::{CallError, CallResult, Connection};
 use crate::error::{Error, Result};
+use crate::llm::warn_if_unencrypted;
 use crate::sse::{EventTooLarge, SseDecoder};
 
 const SESSION_ID: &str = "mcp-session-id";
@@ -66,6 +67,10 @@ impl HttpConnection {
                 value,
             );
         }
+        // Any configured header may be a credential, whatever its name.
+        if !headers.is_empty() || !url.username().is_empty() || url.password().is_some() {
+            warn_if_unencrypted(&url);
+        }
         let client = Client::builder()
             // A redirect could leave the allowed hosts and carry the auth
             // headers with it.
@@ -117,11 +122,16 @@ impl HttpConnection {
             .await
             .map_err(http_error)?;
         if had_session && response.status() == StatusCode::NOT_FOUND {
-            let reason = "the server ended the session";
-            self.update(|state| state.closed = Some(reason.to_string()));
-            return Err(CallError::not_processed(reason));
+            return Err(CallError::not_processed(self.session_ended()));
         }
         Ok(response)
+    }
+
+    /// Record what a 404 to a request with a session id means.
+    fn session_ended(&self) -> &'static str {
+        let reason = "the server ended the session";
+        self.update(|state| state.closed = Some(reason.to_string()));
+        reason
     }
 
     async fn read_body(mut response: Response) -> Result<Vec<u8>> {
@@ -190,7 +200,7 @@ impl HttpConnection {
         method: &str,
         mut response: Response,
     ) -> CallResult<Value> {
-        let mut last_id = None;
+        let mut last_id = String::new();
         loop {
             let mut decoder = SseDecoder::new(MAX_MESSAGE_BYTES);
             // A read error is treated like the end of the stream: resume if possible.
@@ -208,11 +218,13 @@ impl HttpConnection {
                     }
                 }
             }
-            last_id = decoder.last_id().map(str::to_string).or(last_id);
-            let Some(resume) = last_id
-                .as_deref()
-                .and_then(|id| HeaderValue::from_str(id).ok())
-            else {
+            // A stream without ids keeps the place of the one before it. An
+            // empty id takes that place back.
+            if let Some(id) = decoder.last_id() {
+                last_id = id.to_string();
+            }
+            let resume = HeaderValue::from_str(&last_id).ok();
+            let Some(resume) = resume.filter(|id| !id.is_empty()) else {
                 return Err(
                     Error::tool(format!("{method}: the stream ended before the answer")).into(),
                 );
@@ -221,6 +233,7 @@ impl HttpConnection {
             let mut headers = self.headers();
             headers.insert(ACCEPT, HeaderValue::from_static(EVENT_STREAM));
             headers.insert(LAST_EVENT_ID, resume);
+            let had_session = headers.contains_key(SESSION_ID);
             response = self
                 .client
                 .get(self.url.clone())
@@ -228,6 +241,11 @@ impl HttpConnection {
                 .send()
                 .await
                 .map_err(http_error)?;
+            if had_session && response.status() == StatusCode::NOT_FOUND {
+                // Not `not_processed`: the POST may have started the tool.
+                let reason = self.session_ended();
+                return Err(Error::tool(format!("{method}: {reason} before the answer")).into());
+            }
             if !response.status().is_success() || !is_type(&response, EVENT_STREAM) {
                 return Err(Error::tool(format!(
                     "{method}: the stream ended before the answer and could not be resumed (HTTP {})",

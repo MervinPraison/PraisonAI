@@ -10,6 +10,9 @@ use crate::error::{Error, Result};
 pub(super) const PROTOCOL_VERSIONS: [&str; 4] =
     ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// The only revision in which several messages may come as one array.
+pub(super) const BATCH_VERSION: &str = "2025-03-26";
+
 /// Largest single message accepted from the other side, so that a broken peer
 /// cannot use up all memory.
 pub(super) const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
