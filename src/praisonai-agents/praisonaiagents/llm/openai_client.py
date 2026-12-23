@@ -2750,7 +2750,7 @@ class OpenAIClient:
                         # The agent retries a failed request itself. Fall back only for a
                         # display fault, a broken stream or a server that rejects streaming.
                         if (followup_backoff and response_stream is None and isinstance(e, _get_openai().APIError)
-                                and getattr(e, "status_code", None) not in (400, 422)):
+                                and getattr(e, "status_code", None) not in (400, 404, 405, 406, 415, 422, 501)):
                             raise
                         self.logger.error(f"Error in Live display for async non-streaming: {e}")
                         # Fallback to regular completion without display

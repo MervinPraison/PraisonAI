@@ -194,8 +194,9 @@ def test_verbose_keeps_its_live_display(llm, monkeypatch, mode):
 
 
 @MODES
-def test_verbose_still_works_when_the_server_rejects_streaming(llm, mode):
-    llm.answer = lambda n, body: 400 if body.get("stream") else "done" if _after_tool(body) else CALL_PAY
+@pytest.mark.parametrize("status", [400, 404, 405, 501])
+def test_verbose_still_works_when_the_server_rejects_streaming(llm, mode, status):
+    llm.answer = lambda n, body: status if body.get("stream") else "done" if _after_tool(body) else CALL_PAY
     agent, paid = _paying_agent(output="verbose")
     assert _ask(agent, mode) == "done"
     assert paid == [1]
