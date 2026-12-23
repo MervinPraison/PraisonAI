@@ -105,6 +105,34 @@ impl From<LlmFailure> for Error {
 /// Result type alias using our Error type
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// An agent of a workflow that failed, and why.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct AgentFailure {
+    /// Agent name.
+    pub agent: String,
+    /// The agent's own error.
+    pub error: Error,
+}
+
+impl AgentFailure {
+    /// Create a failure of the named agent
+    pub fn new(agent: impl Into<String>, error: Error) -> Self {
+        Self {
+            agent: agent.into(),
+            error,
+        }
+    }
+}
+
+fn describe_failures(failures: &[AgentFailure]) -> String {
+    let each: Vec<String> = failures
+        .iter()
+        .map(|f| format!("agent {} failed: {}", f.agent, f.error))
+        .collect();
+    each.join("; ")
+}
+
 /// Main error type for PraisonAI Core
 #[derive(Error, Debug)]
 #[non_exhaustive]
@@ -142,6 +170,14 @@ pub enum Error {
     /// Workflow errors
     #[error("Workflow error: {0}")]
     Workflow(String),
+
+    /// Agents of a workflow failed, in the order of the agents.
+    #[error("Workflow error: {}", describe_failures(.0))]
+    AgentFailures(Vec<AgentFailure>),
+
+    /// A handoff between agents was refused or did not finish in time.
+    #[error("Handoff error: {0}")]
+    Handoff(#[from] crate::parity::HandoffError),
 
     /// Configuration errors
     #[error("Config error: {0}")]
@@ -212,9 +248,19 @@ impl Error {
         Self::Unsupported(msg.into())
     }
 
-    /// The typed model failure behind this error, looking through added context.
+    /// The error of the agent, if exactly one agent of a workflow failed.
+    fn only_agent_failure(failures: &[AgentFailure]) -> Option<&Error> {
+        match failures {
+            [failure] => Some(&failure.error),
+            _ => None,
+        }
+    }
+
+    /// The typed model failure behind this error, looking through added context
+    /// and through a workflow in which one agent failed.
     pub fn llm_failure(&self) -> Option<&LlmFailure> {
         match self {
+            Self::AgentFailures(f) => Self::only_agent_failure(f)?.llm_failure(),
             Self::LlmFailure(failure) => Some(failure),
             Self::WithContext { source, .. } => source.llm_failure(),
             _ => None,
@@ -222,9 +268,10 @@ impl Error {
     }
 
     /// What an agent run had done when it hit its iteration limit, looking
-    /// through added context.
+    /// through added context and through a workflow in which one agent failed.
     pub fn partial_run(&self) -> Option<&crate::agent::RunOutput> {
         match self {
+            Self::AgentFailures(f) => Self::only_agent_failure(f)?.partial_run(),
             Self::MaxIterations(output) => Some(output),
             Self::WithContext { source, .. } => source.partial_run(),
             _ => None,

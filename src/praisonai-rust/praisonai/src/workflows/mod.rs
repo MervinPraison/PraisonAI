@@ -4,12 +4,40 @@
 //! - AgentTeam: Coordinates multiple agents
 //! - AgentFlow: Defines workflow execution patterns
 //! - Route, Parallel, Loop, Repeat: Workflow patterns
+//!
+//! # Failures
+//!
+//! A workflow succeeds only if every agent it ran succeeded. Otherwise `start`
+//! and `run` return [`Error::AgentFailures`] with the name and the typed error
+//! of each agent that failed. Agents that run side by side all finish first; in
+//! a sequence, the first failure stops it. What the other agents produced is
+//! not lost: `execute` returns it next to the outcome, in a [`WorkflowRun`].
+//!
+//! The exception is a hierarchical team, whose manager is told when a worker
+//! fails and decides how to go on.
+//!
+//! # Agents remember
+//!
+//! A workflow does not touch the memory of its agents. An agent that runs again,
+//! in a [`Loop`], a [`Repeat`] or a second run of the workflow, sees its earlier
+//! turns. Build it with `.memory(false)` if each step should start fresh.
 
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
+use tokio::sync::OnceCell;
 
 use crate::agent::Agent;
-use crate::error::{Error, Result};
+use crate::display;
+use crate::error::{AgentFailure, Error, Result};
+use crate::handoff::{self, ContextPolicy, Handoff, HandoffConfig};
+use crate::task::Task;
+
+/// Most agents running at once, unless set. The same as an agent's own limit
+/// for tools.
+const DEFAULT_MAX_PARALLEL: usize = 5;
 
 /// Process type for workflow execution
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,7 +48,8 @@ pub enum Process {
     Sequential,
     /// Execute agents in parallel
     Parallel,
-    /// Use hierarchical manager-based execution
+    /// A manager agent delegates to the others and combines their work. Needs
+    /// [`AgentTeamBuilder::manager`].
     Hierarchical,
 }
 
@@ -62,7 +91,9 @@ impl StepResult {
 /// Workflow context passed between agents
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkflowContext {
-    /// Variables available to all agents
+    /// Variables. `{{name}}` in the task is replaced by their value when the
+    /// context is passed to `execute_with`. A successful agent sets
+    /// `<agent name>_output`.
     pub variables: std::collections::HashMap<String, String>,
     /// Results from previous steps
     pub results: Vec<StepResult>,
@@ -86,9 +117,11 @@ impl WorkflowContext {
 
     /// Add a step result
     pub fn add_result(&mut self, result: StepResult) {
-        // Also store as variable for next agent
-        let var_name = format!("{}_output", result.agent);
-        self.variables.insert(var_name, result.output.clone());
+        // A failed step has no output, and must not hide an earlier one.
+        if result.success {
+            let var_name = format!("{}_output", result.agent);
+            self.variables.insert(var_name, result.output.clone());
+        }
         self.results.push(result);
     }
 
@@ -98,25 +131,142 @@ impl WorkflowContext {
     }
 }
 
+/// Everything one run of a workflow produced.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct WorkflowRun {
+    /// The final output, or why there is none.
+    pub outcome: Result<String>,
+    /// One result for each time an agent ran, also the failed ones, and the
+    /// variables. Agents that ran side by side are in the order in which they
+    /// were added.
+    pub context: WorkflowContext,
+}
+
+/// A run in progress: runs agents and records what they did.
+struct Runner {
+    context: WorkflowContext,
+    verbose: bool,
+    max_parallel: usize,
+}
+
+impl Runner {
+    fn new(mut context: WorkflowContext, task: &str) -> (Self, String) {
+        // Same rules for `{{name}}` as in a task's description.
+        let task = Task::new(task)
+            .build()
+            .substitute_variables(&context.variables);
+        context.set("task", &task);
+        let runner = Self {
+            context,
+            verbose: false,
+            max_parallel: DEFAULT_MAX_PARALLEL,
+        };
+        (runner, task)
+    }
+
+    fn finish(self, outcome: Result<String>) -> WorkflowRun {
+        WorkflowRun {
+            outcome,
+            context: self.context,
+        }
+    }
+
+    /// Run one agent without recording it.
+    async fn ask(&self, agent: &Agent, prompt: &str) -> Result<String> {
+        if self.verbose {
+            display::display_generating(agent.name(), "started");
+        }
+        let outcome = handoff::run_contained(agent, prompt).await;
+        if self.verbose {
+            match &outcome {
+                Ok(output) => display::display_interaction(agent.name(), output, None),
+                Err(error) => display::display_error(Some(agent.name()), &error.to_string()),
+            }
+        }
+        outcome
+    }
+
+    fn record(
+        &mut self,
+        agent: &Agent,
+        outcome: Result<String>,
+    ) -> std::result::Result<String, AgentFailure> {
+        self.context.add_result(match &outcome {
+            Ok(output) => StepResult::success(agent.name(), output),
+            Err(error) => StepResult::failure(agent.name(), error.to_string()),
+        });
+        outcome.map_err(|error| AgentFailure::new(agent.name(), error))
+    }
+
+    /// Run one agent.
+    async fn step(&mut self, agent: &Agent, prompt: &str) -> Result<String> {
+        let outcome = self.ask(agent, prompt).await;
+        self.record(agent, outcome)
+            .map_err(|failure| Error::AgentFailures(vec![failure]))
+    }
+
+    /// Run agents side by side on the same prompt. Returns their outputs in the
+    /// order of the agents.
+    async fn parallel(&mut self, agents: &[Arc<Agent>], prompt: &str) -> Result<Vec<String>> {
+        let asks: Vec<_> = agents.iter().map(|agent| self.ask(agent, prompt)).collect();
+        let outcomes: Vec<_> = futures::stream::iter(asks)
+            .buffered(self.max_parallel)
+            .collect()
+            .await;
+
+        let mut outputs = Vec::new();
+        let mut failures = Vec::new();
+        for (agent, outcome) in agents.iter().zip(outcomes) {
+            match self.record(agent, outcome) {
+                Ok(output) => outputs.push(output),
+                Err(failure) => failures.push(failure),
+            }
+        }
+        if failures.is_empty() {
+            Ok(outputs)
+        } else {
+            Err(Error::AgentFailures(failures))
+        }
+    }
+}
+
+fn check_max_parallel(max_parallel: usize) -> Result<()> {
+    if max_parallel == 0 {
+        return Err(Error::config("max_parallel must be at least 1"));
+    }
+    Ok(())
+}
+
 /// Agent team for multi-agent workflows
 ///
-/// Coordinates multiple agents to work together on tasks.
+/// Coordinates multiple agents to work together on tasks. See [`Process`] for
+/// the ways to do that, and the [module](self) for what happens on a failure.
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```no_run
+/// use praisonai::{Agent, AgentTeam, Process};
+///
+/// # async fn demo() -> praisonai::Result<()> {
 /// let team = AgentTeam::new()
-///     .agent(researcher)
-///     .agent(writer)
+///     .agent(Agent::new().name("researcher").build()?)
+///     .agent(Agent::new().name("writer").build()?)
 ///     .process(Process::Sequential)
 ///     .build();
 ///
 /// let result = team.start("Research and write about AI").await?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct AgentTeam {
     agents: Vec<Arc<Agent>>,
     process: Process,
     verbose: bool,
+    max_parallel: usize,
+    manager: Option<Arc<Agent>>,
+    /// Set once the manager has its delegation tools.
+    manager_ready: OnceCell<()>,
 }
 
 impl AgentTeam {
@@ -134,12 +284,21 @@ impl AgentTeam {
     }
 
     /// Run the team with a task
+    ///
+    /// - Sequential: each agent gets the task and the output of the agent before
+    ///   it. Returns the last output.
+    /// - Parallel: every agent gets the task. Returns all outputs, each under a
+    ///   heading with the agent's name.
+    /// - Hierarchical: the manager gets the task, and the other agents as tools.
+    ///   Returns the manager's answer.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AgentFailures`] if an agent failed. A team that cannot work, such
+    /// as one without agents or a hierarchical one without manager, fails before
+    /// any model is called.
     pub async fn start(&self, task: &str) -> Result<String> {
-        match self.process {
-            Process::Sequential => self.run_sequential(task).await,
-            Process::Parallel => self.run_parallel(task).await,
-            Process::Hierarchical => self.run_hierarchical(task).await,
-        }
+        self.execute(task).await.outcome
     }
 
     /// Alias for start
@@ -147,86 +306,130 @@ impl AgentTeam {
         self.start(task).await
     }
 
-    async fn run_sequential(&self, task: &str) -> Result<String> {
-        let mut context = WorkflowContext::new();
-        context.set("task", task);
+    /// Like [`start`](Self::start), but also returns what each agent did, even
+    /// if the run failed.
+    pub async fn execute(&self, task: &str) -> WorkflowRun {
+        self.execute_with(task, WorkflowContext::new()).await
+    }
 
-        let mut current_input = task.to_string();
+    /// Like [`execute`](Self::execute), starting from this context: its
+    /// variables fill `{{name}}` in the task, and new results are added to it.
+    pub async fn execute_with(&self, task: &str, context: WorkflowContext) -> WorkflowRun {
+        let (mut runner, task) = Runner::new(context, task);
+        runner.verbose = self.verbose;
+        runner.max_parallel = self.max_parallel;
+        let outcome = self.run_process(&mut runner, &task).await;
+        runner.finish(outcome)
+    }
 
-        for agent in &self.agents {
-            // Build prompt with context
-            let prompt = if context.results.is_empty() {
-                current_input.clone()
-            } else {
-                let prev_output = context
-                    .last_result()
-                    .map(|r| r.output.as_str())
-                    .unwrap_or("");
-                format!("{}\n\nPrevious output:\n{}", current_input, prev_output)
-            };
-
-            match agent.chat(&prompt).await {
-                Ok(output) => {
-                    context.add_result(StepResult::success(agent.name(), &output));
-                    current_input = output;
-                }
-                Err(e) => {
-                    context.add_result(StepResult::failure(agent.name(), e.to_string()));
-                    return Err(Error::workflow(format!(
-                        "Agent {} failed: {}",
-                        agent.name(),
-                        e
-                    )));
-                }
-            }
+    async fn run_process(&self, runner: &mut Runner, task: &str) -> Result<String> {
+        check_max_parallel(self.max_parallel)?;
+        if self.agents.is_empty() {
+            return Err(Error::config("the team has no agents"));
         }
+        match (self.process, &self.manager) {
+            (Process::Sequential, None) => self.run_sequential(runner, task).await,
+            (Process::Parallel, None) => self.run_parallel(runner, task).await,
+            (Process::Hierarchical, Some(manager)) => {
+                self.run_hierarchical(runner, manager, task).await
+            }
+            (Process::Hierarchical, None) => Err(Error::config(
+                "a hierarchical team needs a manager: set one with `AgentTeamBuilder::manager`, \
+                 or use the sequential process",
+            )),
+            (process, Some(_)) => Err(Error::config(format!(
+                "a {process:?} team has no use for a manager; use `Process::Hierarchical`"
+            ))),
+        }
+    }
 
-        // Return the last output
-        context
-            .last_result()
-            .map(|r| r.output.clone())
+    async fn run_sequential(&self, runner: &mut Runner, task: &str) -> Result<String> {
+        let mut previous: Option<(&str, String)> = None;
+        for agent in &self.agents {
+            let prompt = match &previous {
+                None => task.to_string(),
+                Some((name, output)) => {
+                    format!("{task}\n\nOutput of the previous agent ({name}):\n{output}")
+                }
+            };
+            previous = Some((agent.name(), runner.step(agent, &prompt).await?));
+        }
+        previous
+            .map(|(_, output)| output)
             .ok_or_else(|| Error::workflow("No results from workflow"))
     }
 
-    async fn run_parallel(&self, task: &str) -> Result<String> {
-        use futures::future::join_all;
-
-        let futures: Vec<_> = self
+    async fn run_parallel(&self, runner: &mut Runner, task: &str) -> Result<String> {
+        let outputs = runner.parallel(&self.agents, task).await?;
+        let sections: Vec<String> = self
             .agents
             .iter()
-            .map(|agent| {
-                let agent = Arc::clone(agent);
-                let task = task.to_string();
-                async move {
-                    agent
-                        .chat(&task)
-                        .await
-                        .map(|output| StepResult::success(agent.name(), output))
-                        .unwrap_or_else(|e| StepResult::failure(agent.name(), e.to_string()))
-                }
-            })
+            .zip(outputs)
+            .map(|(agent, output)| format!("## {}\n{}", agent.name(), output))
             .collect();
-
-        let results = join_all(futures).await;
-
-        // Combine results
-        let combined: Vec<String> = results
-            .iter()
-            .filter(|r| r.success)
-            .map(|r| format!("## {}\n{}", r.agent, r.output))
-            .collect();
-
-        if combined.is_empty() {
-            Err(Error::workflow("All agents failed"))
-        } else {
-            Ok(combined.join("\n\n"))
-        }
+        Ok(sections.join("\n\n"))
     }
 
-    async fn run_hierarchical(&self, task: &str) -> Result<String> {
-        // For now, hierarchical is similar to sequential with validation
-        // A manager agent would validate each step
-        self.run_sequential(task).await
+    async fn run_hierarchical(
+        &self,
+        runner: &mut Runner,
+        manager: &Arc<Agent>,
+        task: &str,
+    ) -> Result<String> {
+        self.manager_ready
+            .get_or_try_init(|| self.give_workers_to(manager))
+            .await?;
+        let prompt = format!(
+            "You manage a team. Your tools delegate work to its members. Give each member a \
+             complete, self-contained task: they see neither this conversation nor each other's \
+             work. If one fails, try again differently or say what is missing. Then combine \
+             their work into one final answer.\n\nThe task:\n{task}"
+        );
+        let (outcome, delegated) = handoff::record_handoffs(runner.ask(manager, &prompt)).await;
+        for work in delegated {
+            runner.context.add_result(StepResult {
+                agent: work.target_agent.unwrap_or_default(),
+                output: work.response.unwrap_or_default(),
+                success: work.success,
+                error: work.error,
+            });
+        }
+        runner
+            .record(manager, outcome)
+            .map_err(|failure| Error::AgentFailures(vec![failure]))
+    }
+
+    /// Add every worker as a tool of the manager.
+    async fn give_workers_to(&self, manager: &Arc<Agent>) -> Result<()> {
+        /// How much of a worker's instructions the manager sees.
+        const MAX_ROLE_CHARS: usize = 500;
+        let config = HandoffConfig::new()
+            .context_policy(ContextPolicy::None)
+            .timeout_seconds(0.0)
+            .max_concurrent(0);
+        let mut names = HashSet::new();
+        let mut tools = Vec::new();
+        for worker in &self.agents {
+            if !names.insert(worker.name()) {
+                return Err(Error::config(format!(
+                    "two agents are named {:?}; the manager could not tell them apart",
+                    worker.name()
+                )));
+            }
+            let role = display::clean_display_content(worker.instructions(), MAX_ROLE_CHARS);
+            let delegation = Handoff::new(worker.name())
+                .tool_name(handoff::agent_tool_name("delegate_to_", worker.name()))
+                .tool_description(format!(
+                    "Delegate a task to {}, whose instructions are: {role}",
+                    worker.name()
+                ))
+                .config(config.clone());
+            tools.push(delegation.bind(Arc::clone(worker))?.to_tool(manager)?);
+        }
+        for tool in tools {
+            manager.add_tool(tool).await;
+        }
+        Ok(())
     }
 
     /// Get the number of agents
@@ -242,11 +445,7 @@ impl AgentTeam {
 
 impl Default for AgentTeam {
     fn default() -> Self {
-        Self {
-            agents: Vec::new(),
-            process: Process::Sequential,
-            verbose: false,
-        }
+        AgentTeamBuilder::new().build()
     }
 }
 
@@ -255,6 +454,8 @@ pub struct AgentTeamBuilder {
     agents: Vec<Arc<Agent>>,
     process: Process,
     verbose: bool,
+    max_parallel: usize,
+    manager: Option<Agent>,
 }
 
 impl AgentTeamBuilder {
@@ -264,6 +465,8 @@ impl AgentTeamBuilder {
             agents: Vec::new(),
             process: Process::Sequential,
             verbose: false,
+            max_parallel: DEFAULT_MAX_PARALLEL,
+            manager: None,
         }
     }
 
@@ -285,7 +488,24 @@ impl AgentTeamBuilder {
         self
     }
 
-    /// Enable verbose output
+    /// Set the manager of a [`Process::Hierarchical`] team.
+    ///
+    /// It is not one of the team's agents. The team gives it a tool named
+    /// `delegate_to_<agent>` for each of them.
+    pub fn manager(mut self, manager: Agent) -> Self {
+        self.manager = Some(manager);
+        self
+    }
+
+    /// Set how many agents of a [`Process::Parallel`] team may run at the same
+    /// time (default 5).
+    pub fn max_parallel(mut self, max: usize) -> Self {
+        self.max_parallel = max;
+        self
+    }
+
+    /// Report the start and the output or error of each agent through
+    /// [`display`](crate::display): to its callbacks, or else to the terminal.
     pub fn verbose(mut self, enabled: bool) -> Self {
         self.verbose = enabled;
         self
@@ -297,6 +517,9 @@ impl AgentTeamBuilder {
             agents: self.agents,
             process: self.process,
             verbose: self.verbose,
+            max_parallel: self.max_parallel,
+            manager: self.manager.map(Arc::new),
+            manager_ready: OnceCell::new(),
         }
     }
 }
@@ -310,8 +533,13 @@ impl Default for AgentTeamBuilder {
 /// AgentFlow - Workflow definition with patterns
 ///
 /// Defines complex workflow patterns like Route, Parallel, Loop.
+///
+/// A flow is a pipeline: the output of a step is the whole input of the next
+/// one, which does not see the original input. Use a sequential [`AgentTeam`]
+/// if every agent needs the original task.
 pub struct AgentFlow {
     steps: Vec<FlowStep>,
+    max_parallel: usize,
 }
 
 /// A step in a workflow
@@ -320,7 +548,7 @@ pub enum FlowStep {
     Agent(Arc<Agent>),
     /// Route to different agents based on condition
     Route(Route),
-    /// Execute agents in parallel
+    /// Execute agents in parallel; their outputs are joined by a blank line
     Parallel(Parallel),
     /// Loop over items
     Loop(Loop),
@@ -329,6 +557,9 @@ pub enum FlowStep {
 }
 
 /// Route pattern - conditional branching
+///
+/// Without `if_false`, input that does not meet the condition goes on to the
+/// next step unchanged.
 pub struct Route {
     /// Condition function
     pub condition: Box<dyn Fn(&str) -> bool + Send + Sync>,
@@ -345,6 +576,9 @@ pub struct Parallel {
 }
 
 /// Loop pattern - iterate over items
+///
+/// The agent gets the step's input with one item at a time, in order. The
+/// outputs are joined by a blank line. No items is an error.
 pub struct Loop {
     /// Agent to execute for each item
     pub agent: Arc<Agent>,
@@ -353,6 +587,8 @@ pub struct Loop {
 }
 
 /// Repeat pattern - repeat execution
+///
+/// The agent gets its own output as the next input. Zero times is an error.
 pub struct Repeat {
     /// Agent to repeat
     pub agent: Arc<Agent>,
@@ -363,7 +599,10 @@ pub struct Repeat {
 impl AgentFlow {
     /// Create a new workflow
     pub fn new() -> Self {
-        Self { steps: Vec::new() }
+        Self {
+            steps: Vec::new(),
+            max_parallel: DEFAULT_MAX_PARALLEL,
+        }
     }
 
     /// Add a step
@@ -377,51 +616,97 @@ impl AgentFlow {
         self.step(FlowStep::Agent(Arc::new(agent)))
     }
 
-    /// Execute the workflow
-    pub async fn run(&self, input: &str) -> Result<String> {
-        let mut current = input.to_string();
+    /// Set how many agents of a [`Parallel`] step may run at the same time
+    /// (default 5).
+    pub fn max_parallel(mut self, max: usize) -> Self {
+        self.max_parallel = max;
+        self
+    }
 
+    /// Execute the workflow
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AgentFailures`] if an agent failed; the flow stops at that step.
+    /// A flow without steps, or with a step that would run nothing, fails before
+    /// any model is called.
+    pub async fn run(&self, input: &str) -> Result<String> {
+        self.execute(input).await.outcome
+    }
+
+    /// Like [`run`](Self::run), but also returns what each agent did, even if
+    /// the run failed.
+    pub async fn execute(&self, input: &str) -> WorkflowRun {
+        self.execute_with(input, WorkflowContext::new()).await
+    }
+
+    /// Like [`execute`](Self::execute), starting from this context: its
+    /// variables fill `{{name}}` in the input, and new results are added to it.
+    pub async fn execute_with(&self, input: &str, context: WorkflowContext) -> WorkflowRun {
+        let (mut runner, input) = Runner::new(context, input);
+        runner.max_parallel = self.max_parallel;
+        let outcome = self.run_steps(&mut runner, input).await;
+        runner.finish(outcome)
+    }
+
+    fn validate(&self) -> Result<()> {
+        check_max_parallel(self.max_parallel)?;
+        if self.steps.is_empty() {
+            return Err(Error::config("the flow has no steps"));
+        }
+        for (index, step) in self.steps.iter().enumerate() {
+            let problem = match step {
+                FlowStep::Parallel(parallel) if parallel.agents.is_empty() => {
+                    "a parallel step without agents"
+                }
+                FlowStep::Loop(each) if each.items.is_empty() => "a loop without items",
+                FlowStep::Repeat(repeat) if repeat.times == 0 => "a repeat of 0 times",
+                _ => continue,
+            };
+            return Err(Error::config(format!(
+                "step {} of the flow is {problem}, so it would run nothing",
+                index + 1
+            )));
+        }
+        Ok(())
+    }
+
+    async fn run_steps(&self, runner: &mut Runner, input: String) -> Result<String> {
+        self.validate()?;
+        let mut current = input;
         for step in &self.steps {
             current = match step {
-                FlowStep::Agent(agent) => agent.chat(&current).await?,
+                FlowStep::Agent(agent) => runner.step(agent, &current).await?,
                 FlowStep::Route(route) => {
-                    if (route.condition)(&current) {
-                        route.if_true.chat(&current).await?
-                    } else if let Some(agent) = &route.if_false {
-                        agent.chat(&current).await?
-                    } else {
-                        current
+                    let condition = AssertUnwindSafe(|| (route.condition)(&current));
+                    let matched = catch_unwind(condition)
+                        .map_err(|_| Error::workflow("the condition of a route panicked"))?;
+                    match (matched, &route.if_false) {
+                        (true, _) => runner.step(&route.if_true, &current).await?,
+                        (false, Some(agent)) => runner.step(agent, &current).await?,
+                        (false, None) => current,
                     }
                 }
                 FlowStep::Parallel(parallel) => {
-                    use futures::future::join_all;
-
-                    let futures: Vec<_> =
-                        parallel.agents.iter().map(|a| a.chat(&current)).collect();
-
-                    let results = join_all(futures).await;
-                    let outputs: Vec<String> = results.into_iter().filter_map(|r| r.ok()).collect();
-
+                    let outputs = runner.parallel(&parallel.agents, &current).await?;
                     outputs.join("\n\n")
                 }
-                FlowStep::Loop(loop_step) => {
+                FlowStep::Loop(each) => {
                     let mut outputs = Vec::new();
-                    for item in &loop_step.items {
-                        let prompt = format!("{}\n\nItem: {}", current, item);
-                        outputs.push(loop_step.agent.chat(&prompt).await?);
+                    for item in &each.items {
+                        let prompt = format!("{current}\n\nItem: {item}");
+                        outputs.push(runner.step(&each.agent, &prompt).await?);
                     }
                     outputs.join("\n\n")
                 }
                 FlowStep::Repeat(repeat) => {
-                    let mut output = current.clone();
                     for _ in 0..repeat.times {
-                        output = repeat.agent.chat(&output).await?;
+                        current = runner.step(&repeat.agent, &current).await?;
                     }
-                    output
+                    current
                 }
             };
         }
-
         Ok(current)
     }
 }
@@ -460,5 +745,418 @@ mod tests {
             .build();
 
         assert!(team.is_empty());
+    }
+
+    use crate::error::{LlmErrorKind, LlmFailure};
+    use crate::handoff::tests::SlowProvider;
+    use crate::llm::{LlmProvider, LlmResponse, Message, MockLlmProvider, ToolCall};
+    use crate::tools::ToolDefinition;
+    use std::sync::atomic::Ordering;
+
+    fn mock(replies: &[&str]) -> Arc<MockLlmProvider> {
+        let llm = MockLlmProvider::new();
+        for reply in replies {
+            llm.add_response(*reply);
+        }
+        Arc::new(llm)
+    }
+
+    fn agent(name: &str, llm: &Arc<MockLlmProvider>) -> Agent {
+        Agent::new()
+            .name(name)
+            .llm_provider(llm.clone())
+            .build()
+            .unwrap()
+    }
+
+    fn rate_limited() -> Error {
+        LlmFailure::new(LlmErrorKind::RateLimited, "slow down").into()
+    }
+
+    fn last_prompt(llm: &MockLlmProvider) -> String {
+        llm.requests()
+            .last()
+            .unwrap()
+            .last()
+            .unwrap()
+            .content
+            .clone()
+    }
+
+    fn agents_of(run: &WorkflowRun) -> Vec<(&str, bool)> {
+        let results = run.context.results.iter();
+        results.map(|r| (r.agent.as_str(), r.success)).collect()
+    }
+
+    #[tokio::test]
+    async fn sequential_agents_see_the_task_and_the_previous_output_once() {
+        let llms = [mock(&["FACTS"]), mock(&["DRAFT"]), mock(&["FINAL"])];
+        let team = AgentTeam::new()
+            .agent(agent("researcher", &llms[0]))
+            .agent(agent("writer", &llms[1]))
+            .agent(agent("editor", &llms[2]))
+            .build();
+
+        assert_eq!(team.start("Write about Rust").await.unwrap(), "FINAL");
+
+        assert_eq!(last_prompt(&llms[0]), "Write about Rust");
+        assert_eq!(
+            last_prompt(&llms[1]),
+            "Write about Rust\n\nOutput of the previous agent (researcher):\nFACTS"
+        );
+        assert_eq!(
+            last_prompt(&llms[2]),
+            "Write about Rust\n\nOutput of the previous agent (writer):\nDRAFT"
+        );
+    }
+
+    #[tokio::test]
+    async fn sequential_failure_stops_and_keeps_earlier_results() {
+        let (good, bad, unused) = (mock(&["FACTS"]), mock(&[]), mock(&[]));
+        bad.add_error(rate_limited());
+        let team = AgentTeam::new()
+            .agent(agent("researcher", &good))
+            .agent(agent("writer", &bad))
+            .agent(agent("editor", &unused))
+            .build();
+
+        let run = team.execute("go").await;
+
+        assert_eq!(agents_of(&run), [("researcher", true), ("writer", false)]);
+        assert_eq!(run.context.get("researcher_output").unwrap(), "FACTS");
+        assert_eq!(run.context.get("writer_output"), None);
+        assert!(unused.requests().is_empty());
+        let error = run.outcome.unwrap_err();
+        assert!(error.to_string().contains("writer"), "{error}");
+        assert_eq!(error.llm_failure().unwrap().kind, LlmErrorKind::RateLimited);
+    }
+
+    #[tokio::test]
+    async fn parallel_failures_are_all_reported_with_partial_results() {
+        let (a, b, c) = (mock(&[]), mock(&["fine"]), mock(&[]));
+        a.add_error(rate_limited());
+        c.add_error(Error::memory("disk full"));
+        let team = AgentTeam::new()
+            .agent(agent("a", &a))
+            .agent(agent("b", &b))
+            .agent(agent("c", &c))
+            .process(Process::Parallel)
+            .build();
+
+        let run = team.execute("go").await;
+
+        assert_eq!(agents_of(&run), [("a", false), ("b", true), ("c", false)]);
+        assert_eq!(run.context.results[1].output, "fine");
+        match run.outcome {
+            Err(Error::AgentFailures(failures)) => {
+                assert_eq!(failures.len(), 2);
+                assert_eq!(failures[0].agent, "a");
+                assert!(failures[0].error.is_retryable());
+                assert!(matches!(failures[1].error, Error::Memory(_)));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_start_fails_if_one_agent_fails() {
+        let (a, b) = (mock(&["fine"]), mock(&[]));
+        b.add_error(rate_limited());
+        let team = AgentTeam::new()
+            .agent(agent("a", &a))
+            .agent(agent("b", &b))
+            .process(Process::Parallel)
+            .build();
+
+        assert!(team.start("go").await.unwrap_err().is_retryable());
+        // The error was used up, so now both answer, in the order of the agents.
+        assert_eq!(
+            team.start("go").await.unwrap(),
+            "## a\nMock response\n\n## b\nMock response"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panicking_agent_fails_alone() {
+        let panicking = Agent::new()
+            .name("broken")
+            .llm_provider(Arc::new(SlowProvider {
+                panics: true,
+                ..Default::default()
+            }))
+            .build()
+            .unwrap();
+        let team = AgentTeam::new()
+            .agent(panicking)
+            .agent(agent("ok", &mock(&["fine"])))
+            .process(Process::Parallel)
+            .build();
+
+        let run = team.execute("go").await;
+
+        assert_eq!(agents_of(&run), [("broken", false), ("ok", true)]);
+        let error = run.outcome.unwrap_err().to_string();
+        assert!(error.contains("panicked"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn parallel_concurrency_is_bounded() {
+        let llm = Arc::new(SlowProvider::default());
+        let agents: Vec<_> = (0..6)
+            .map(|i| {
+                let agent = Agent::new().name(format!("a{i}")).llm_provider(llm.clone());
+                Arc::new(agent.build().unwrap())
+            })
+            .collect();
+        let mut team = AgentTeam::new().process(Process::Parallel).max_parallel(2);
+        for agent in &agents {
+            team = team.agent_arc(agent.clone());
+        }
+        let run = team.build().execute("go").await;
+        assert_eq!(run.context.results.len(), 6);
+        assert_eq!(run.context.results[5].agent, "a5");
+        assert_eq!(llm.most.load(Ordering::SeqCst), 2);
+
+        llm.most.store(0, Ordering::SeqCst);
+        let flow = AgentFlow::new().step(FlowStep::Parallel(Parallel { agents }));
+        flow.max_parallel(3).run("go").await.unwrap();
+        assert_eq!(llm.most.load(Ordering::SeqCst), 3);
+    }
+
+    fn delegate(id: &str, worker: &str, task: &str) -> ToolCall {
+        let arguments = serde_json::json!({ "task": task }).to_string();
+        ToolCall::new(id, format!("delegate_to_{worker}"), arguments)
+    }
+
+    #[tokio::test]
+    async fn a_manager_delegates_and_combines() {
+        let manager = mock(&[]);
+        // Two runs, to see that the workers are not added twice.
+        for _ in 0..2 {
+            manager.add_tool_calls(vec![
+                delegate("1", "researcher", "find facts"),
+                delegate("2", "writer", "write"),
+            ]);
+            manager.add_tool_calls(vec![]);
+            manager.add_response("");
+            manager.add_response("COMBINED");
+        }
+        let researcher = mock(&["FACTS", "FACTS"]);
+        let writer = mock(&[]);
+        writer.add_error(rate_limited());
+        let team = AgentTeam::new()
+            .agent(agent("researcher", &researcher))
+            .agent(agent("writer", &writer))
+            .process(Process::Hierarchical)
+            .manager(agent("boss", &manager))
+            .build();
+
+        let run = team.execute("Explain Rust").await;
+
+        assert_eq!(run.outcome.unwrap(), "COMBINED");
+        assert_eq!(last_prompt(&researcher), "find facts");
+        assert_eq!(run.context.get("researcher_output").unwrap(), "FACTS");
+        let last = run.context.results.last().unwrap();
+        assert_eq!((last.agent.as_str(), last.success), ("boss", true));
+        let failed: Vec<_> = run.context.results.iter().filter(|r| !r.success).collect();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].agent, "writer");
+        // The manager sees the task, the answers and the failure.
+        let request = manager.requests().pop().unwrap();
+        let text: Vec<_> = request.iter().map(|m| m.content.as_str()).collect();
+        assert!(text[1].contains("Explain Rust"));
+        assert!(text[3].contains("FACTS"));
+        assert!(text[4].contains("slow down"));
+
+        assert_eq!(team.start("Again").await.unwrap(), "COMBINED");
+        assert_eq!(team.manager.as_ref().unwrap().tool_count().await, 2);
+    }
+
+    #[tokio::test]
+    async fn worker_results_survive_a_failing_manager() {
+        /// Delegates once and then fails.
+        struct Manager(MockLlmProvider);
+        #[async_trait::async_trait]
+        impl LlmProvider for Manager {
+            async fn chat(
+                &self,
+                messages: &[Message],
+                tools: Option<&[ToolDefinition]>,
+            ) -> Result<LlmResponse> {
+                if !self.0.requests().is_empty() {
+                    return Err(rate_limited());
+                }
+                self.0.chat(messages, tools).await
+            }
+            async fn chat_stream(
+                &self,
+                messages: &[Message],
+                tools: Option<&[ToolDefinition]>,
+            ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>>
+            {
+                self.0.chat_stream(messages, tools).await
+            }
+            fn model(&self) -> &str {
+                "manager"
+            }
+        }
+        let llm = MockLlmProvider::new();
+        llm.add_tool_calls(vec![delegate("1", "worker", "work")]);
+        let boss = Agent::new()
+            .name("boss")
+            .llm_provider(Arc::new(Manager(llm)));
+        let team = AgentTeam::new()
+            .agent(agent("worker", &mock(&["WORK"])))
+            .process(Process::Hierarchical)
+            .manager(boss.build().unwrap())
+            .build();
+
+        let run = team.execute("go").await;
+
+        assert_eq!(agents_of(&run), [("worker", true), ("boss", false)]);
+        assert!(run.outcome.unwrap_err().is_retryable());
+    }
+
+    #[tokio::test]
+    async fn teams_that_cannot_work_fail_before_any_model_call() {
+        let llm = mock(&[]);
+        let team = || AgentTeam::new().agent(agent("a", &llm));
+        let bad = [
+            ("no agents", AgentTeam::new()),
+            ("max_parallel", team().max_parallel(0)),
+            ("needs a manager", team().process(Process::Hierarchical)),
+            ("no use for a manager", team().manager(agent("m", &llm))),
+            (
+                "two agents are named",
+                team()
+                    .agent(agent("a", &llm))
+                    .process(Process::Hierarchical)
+                    .manager(agent("m", &llm)),
+            ),
+        ];
+        for (reason, team) in bad {
+            match team.build().start("go").await {
+                Err(Error::Config(message)) => assert!(message.contains(reason), "{message}"),
+                other => panic!("{reason}: {other:?}"),
+            }
+        }
+        assert!(llm.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn flows_that_would_run_nothing_fail_before_any_model_call() {
+        let llm = mock(&[]);
+        let shared = Arc::new(agent("a", &llm));
+        let first = || AgentFlow::new().agent(agent("first", &llm));
+        let bad = [
+            ("no steps", AgentFlow::new()),
+            ("max_parallel", first().max_parallel(0)),
+            (
+                "step 2 of the flow is a parallel",
+                first().step(FlowStep::Parallel(Parallel { agents: vec![] })),
+            ),
+            (
+                "step 2 of the flow is a loop",
+                first().step(FlowStep::Loop(Loop {
+                    agent: shared.clone(),
+                    items: vec![],
+                })),
+            ),
+            (
+                "step 2 of the flow is a repeat",
+                first().step(FlowStep::Repeat(Repeat {
+                    agent: shared,
+                    times: 0,
+                })),
+            ),
+        ];
+        for (reason, flow) in bad {
+            match flow.run("go").await {
+                Err(Error::Config(message)) => assert!(message.contains(reason), "{message}"),
+                other => panic!("{reason}: {other:?}"),
+            }
+        }
+        assert!(llm.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_parallel_step_fails_with_its_causes() {
+        let (a, b, after) = (mock(&[]), mock(&[]), mock(&[]));
+        a.add_error(rate_limited());
+        b.add_error(rate_limited());
+        let agents = vec![Arc::new(agent("a", &a)), Arc::new(agent("b", &b))];
+        let flow = AgentFlow::new()
+            .step(FlowStep::Parallel(Parallel { agents }))
+            .agent(agent("after", &after));
+
+        match flow.run("go").await {
+            Err(Error::AgentFailures(failures)) => assert_eq!(failures.len(), 2),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(after.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_flow_pipes_outputs_through_its_steps() {
+        let llm = mock(&["one", "two", "x", "y"]);
+        let shared = Arc::new(
+            Agent::new()
+                .name("shared")
+                .llm_provider(llm.clone())
+                .memory(false)
+                .build()
+                .unwrap(),
+        );
+        let flow = AgentFlow::new()
+            .step(FlowStep::Route(Route {
+                condition: Box::new(|input| input.contains("urgent")),
+                if_true: shared.clone(),
+                if_false: None,
+            }))
+            .step(FlowStep::Repeat(Repeat {
+                agent: shared.clone(),
+                times: 2,
+            }))
+            .step(FlowStep::Loop(Loop {
+                agent: shared,
+                items: vec!["A".into(), "B".into()],
+            }));
+
+        let run = flow.execute("start").await;
+
+        assert_eq!(run.outcome.unwrap(), "x\n\ny");
+        assert_eq!(run.context.results.len(), 4);
+        let requests = llm.requests();
+        let prompts: Vec<_> = requests.iter().map(|r| r[1].content.as_str()).collect();
+        assert_eq!(
+            prompts,
+            ["start", "one", "two\n\nItem: A", "two\n\nItem: B"]
+        );
+        // Without memory a reused agent starts fresh: instructions and prompt.
+        assert!(requests.iter().all(|request| request.len() == 2));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_route_condition_is_an_error() {
+        let flow = AgentFlow::new().step(FlowStep::Route(Route {
+            condition: Box::new(|input| input.as_bytes()[99] == 0),
+            if_true: Arc::new(agent("a", &mock(&[]))),
+            if_false: None,
+        }));
+        assert!(matches!(flow.run("short").await, Err(Error::Workflow(_))));
+    }
+
+    #[tokio::test]
+    async fn context_variables_fill_the_task() {
+        let llm = mock(&["ok"]);
+        let mut context = WorkflowContext::new();
+        context.set("topic", "Rust");
+        let team = AgentTeam::new().agent(agent("a", &llm)).build();
+
+        let run = team.execute_with("Explain {{topic}}", context).await;
+
+        assert_eq!(last_prompt(&llm), "Explain Rust");
+        assert_eq!(run.context.get("task").unwrap(), "Explain Rust");
+        assert_eq!(run.context.get("a_output").unwrap(), "ok");
     }
 }

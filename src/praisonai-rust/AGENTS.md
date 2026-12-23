@@ -271,7 +271,9 @@ pub struct AgentTeam {
     agents: Vec<Arc<Agent>>,
     process: Process,
     verbose: bool,
-    context: WorkflowContext,
+    max_parallel: usize,
+    manager: Option<Arc<Agent>>,
+    // ...
 }
 
 #[derive(Default)]
@@ -279,13 +281,15 @@ pub enum Process {
     #[default]
     Sequential,  // Execute agents one after another
     Parallel,    // Execute agents concurrently
-    Hierarchical, // Manager-based execution
+    Hierarchical, // A manager delegates to the agents; needs `.manager(agent)`
 }
 
 impl AgentTeam {
     pub fn new() -> AgentTeamBuilder;
     pub async fn start(&self, task: &str) -> Result<String>;
     pub async fn run(&self, task: &str) -> Result<String>;  // Alias
+    // The outcome plus what each agent did, also when one failed
+    pub async fn execute(&self, task: &str) -> WorkflowRun;
     pub fn len(&self) -> usize;
     pub fn is_empty(&self) -> bool;
 }
@@ -310,11 +314,10 @@ pub struct Parallel {
     pub agents: Vec<Arc<Agent>>,
 }
 
-// Loop: Conditional iteration
+// Loop: one run per item
 pub struct Loop {
-    pub condition: Box<dyn Fn(&str) -> bool + Send + Sync>,
     pub agent: Arc<Agent>,
-    pub max_iterations: usize,
+    pub items: Vec<String>,
 }
 
 // Repeat: Fixed iteration
@@ -336,6 +339,7 @@ impl AgentFlow {
     pub fn step(self, step: FlowStep) -> Self;
     pub fn agent(self, agent: Agent) -> Self;
     pub async fn run(&self, input: &str) -> Result<String>;
+    pub async fn execute(&self, input: &str) -> WorkflowRun;
 }
 ```
 
@@ -552,7 +556,7 @@ let team = AgentTeam::new()
     .agent(Agent::simple("Research topics thoroughly")?)
     .agent(Agent::simple("Write engaging content")?)
     .agent(Agent::simple("Edit for clarity")?)
-    .process(Process::Sequential)  // or Parallel, Hierarchical
+    .process(Process::Sequential)  // or Parallel, or Hierarchical with .manager(...)
     .build();
 
 let result = team.start("Write about AI safety").await?;
