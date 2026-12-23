@@ -1101,6 +1101,45 @@ class TestPreserveSystemFalse:
         compacted, _ = compactor.compact(self._old_system_conversation())
         assert compacted[0]["content"].startswith("OLD-SYSTEM")
 
+    def test_llm_second_pass_fallback_keeps_previous_summary(self):
+        calls = 0
+        async def summarize(_prompt):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return "EARLIER-FACT"
+            raise RuntimeError("llm down")
+        compactor = self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE, llm_summarize_fn=summarize)
+        first, _ = asyncio.run(compactor.compact_async([
+            {"role": "user", "content": "old fact " + "x" * 400},
+            {"role": "assistant", "content": "old reply " + "y" * 400},
+            {"role": "user", "content": "latest one"},
+        ]))
+        assert any("EARLIER-FACT" in m["content"] for m in first)
+        second, _ = asyncio.run(compactor.compact_async(first + [
+            {"role": "user", "content": "newer " + "z" * 400},
+            {"role": "assistant", "content": "newer reply " + "w" * 400},
+            {"role": "user", "content": "latest two"},
+        ]))
+        assert any("EARLIER-FACT" in m["content"] for m in second)
+        assert second[-1]["content"] == "latest two"
+
+    def test_llm_no_older_activity_retains_previous_summary(self):
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            preserve_system=False, preserve_recent=3)
+        compactor._previous_summary = "EARLIER-FACT"
+        compactor._previous_summary_global_idx = 1
+        compacted, _ = asyncio.run(compactor.compact_async([
+            {"role": "system", "content": "EARLIER-FACT", "_compacted": True},
+            {"role": "user", "content": "a " + "x" * 200},
+            {"role": "assistant", "content": "b " + "y" * 200},
+            {"role": "user", "content": "latest"},
+        ]))
+        assert any("EARLIER-FACT" in m["content"] for m in compacted)
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

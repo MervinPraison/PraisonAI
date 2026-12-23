@@ -1314,6 +1314,9 @@ class ContextCompactor:
                 # Fallback to naive summarization if LLM call fails
                 logger.warning(f"LLM summarization failed, falling back to naive: {e}")
                 summary_parts = []
+                if self._used_previous_summary and self._previous_summary:
+                    summary_parts.append(
+                        f"[Previous Summary]: {self._previous_summary}")
                 for msg in older:
                     role = msg.get("role", "unknown")
                     content = str(msg.get("content", ""))
@@ -1333,9 +1336,14 @@ class ContextCompactor:
                         "_original_count": len(older),
                         "_fallback": True,
                     })
+                    self._previous_summary = summary
+                    summary_written = True
         elif older:
             # Fallback to naive summarization if no LLM function
             summary_parts = []
+            if self._used_previous_summary and self._previous_summary:
+                summary_parts.append(
+                    f"[Previous Summary]: {self._previous_summary}")
             for msg in older:
                 role = msg.get("role", "unknown")
                 content = str(msg.get("content", ""))
@@ -1354,7 +1362,20 @@ class ContextCompactor:
                     "_original_count": len(older),
                     "_fallback": True,
                 })
-        
+                self._previous_summary = summary
+                summary_written = True
+        elif (self._used_previous_summary and self._previous_summary
+                and not any(m.get("_compacted") for m in recent)):
+            # No older activity: retain the previous summary instead of
+            # dropping it with the older slice.
+            result.append({
+                "role": "system",
+                "content": f"[Previous conversation summary]\n{self._previous_summary}",
+                "_compacted": True,
+                "_iterative": True,
+            })
+            summary_written = True
+
         result.extend(recent)
         if summary_written:
             # Baseline for the NEXT iterative pass is the length of the
