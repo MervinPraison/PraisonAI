@@ -137,7 +137,7 @@ def _best_available_for_key(key_var: str, representative: str) -> str:
 
 
 def default_model_for_available_provider(
-    *, validate: bool = False
+    *, validate: bool = False, ranked: bool = True
 ) -> str:
     """
     Choose a default model that matches an available provider credential.
@@ -147,13 +147,17 @@ def default_model_for_available_provider(
     provider whose credential is present, the best-ranked (most capable) model
     is chosen over the fixed representative. When no supported provider
     credential is present, falls back to ``_DEFAULT_MODEL``.
+
+    ``ranked=False`` returns the fixed representative instead. It names the same
+    provider without reading the model catalogue, which can import litellm.
     """
     catalogue = _load_model_catalogue() if validate else None
 
     for key_var, model in _PROVIDER_DEFAULTS:
         if not os.environ.get(key_var):
             continue
-        model = _best_available_for_key(key_var, model)
+        if ranked:
+            model = _best_available_for_key(key_var, model)
         if catalogue is not None:
             bare = model.split("/", 1)[-1]
             try:

@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import logging
 import importlib
+from functools import cached_property
 
 from praisonai_code._version import get_package_version
 from praisonai_code._framework_availability import is_available
@@ -295,10 +296,6 @@ class PraisonAI:
             _ensure_telemetry_defaults()
         self.agent_yaml = agent_yaml
         self._interactive_mode = False  # Flag for interactive TUI mode
-        # Create config_list with AutoGen compatibility
-        # Resolve LLM endpoint configuration from environment variables
-        from praisonai_code.llm.config import build_config_list
-        self.config_list = build_config_list()
         self.agent_file = agent_file
         self.framework = framework
         
@@ -313,6 +310,16 @@ class PraisonAI:
         self.auto = auto
         self.init = init
         self.tools = tools or []  # Store tool class names as a list
+
+    @cached_property
+    def config_list(self):
+        """AutoGen-style LLM config, resolved from the environment on first use.
+
+        A direct prompt never reads it, and resolving it can import litellm to
+        pick a default model.
+        """
+        from praisonai_code.llm.config import build_config_list
+        return build_config_list()
 
     def run(self):
         """

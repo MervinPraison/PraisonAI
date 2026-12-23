@@ -293,7 +293,8 @@ def is_configured(model: Optional[str] = None) -> bool:
 
     explicit_model = model is not None
     if model is None:
-        model = default_model_for_available_provider()
+        # Only the provider matters here, not which of its models ranks best.
+        model = default_model_for_available_provider(ranked=False)
 
     ollama_host = _ollama_host_for_model(model) if explicit_model else None
     if ollama_host is not None:
