@@ -1984,6 +1984,29 @@ def test_sync_bridge_connect_error_keeps_what_each_address_answered(threaded, fa
     assert _is_unreachable(caught.value) is unreachable
 
 
+def test_connection_error_group_on_python310_does_not_need_a_backport(monkeypatch):
+    import errno
+
+    from praisonaiagents.llm import _fast_transport
+    from praisonaiagents.llm.error_classifier import _is_connection_refused, _is_unreachable
+    from praisonaiagents.llm.protocols import LLMTransportError
+
+    monkeypatch.setattr(_fast_transport, "sys", types.SimpleNamespace(version_info=(3, 10)))
+    refused = OSError(errno.ECONNREFUSED, "refused")
+    unreachable = OSError(errno.ENETUNREACH, "unreachable")
+
+    all_refused = _fast_transport._exception_group([refused, refused])
+    mixed = _fast_transport._exception_group([refused, unreachable])
+    all_unreachable = _fast_transport._exception_group([unreachable, unreachable])
+
+    assert isinstance(mixed, LLMTransportError)
+    assert mixed.exceptions == (refused, unreachable)
+    assert _is_connection_refused(all_refused)
+    assert not _is_connection_refused(mixed)
+    assert not _is_unreachable(mixed)
+    assert _is_unreachable(all_unreachable)
+
+
 @pytest.mark.parametrize("connect_timeout", [1.0, 0.2])
 def test_sync_bridge_a_stalled_first_address_leaves_time_for_the_next(threaded, monkeypatch, connect_timeout):
     """Like happy eyeballs: an address that never answers can't use up the whole connect timeout,

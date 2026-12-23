@@ -672,12 +672,13 @@ def _reusable(conn):
 
 
 def _exception_group(errors):
-    """``errors`` as one exception; Python 3.10 has the class in anyio's ``exceptiongroup`` dependency."""
-    try:
-        group = ExceptionGroup
-    except NameError:
-        from exceptiongroup import ExceptionGroup as group
-    return group("multiple connection attempts failed", errors)
+    """Keep individual address failures available to the retry classifier."""
+    message = "multiple connection attempts failed"
+    if sys.version_info >= (3, 11):
+        return ExceptionGroup(message, errors)
+    group = LLMTransportError("connect", message)
+    group.exceptions = tuple(errors)
+    return group
 
 
 def _aiohttp_error(aiohttp, e):
