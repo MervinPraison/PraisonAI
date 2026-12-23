@@ -18,6 +18,8 @@ quote = { workspace = true }
 proc-macro2 = { workspace = true }
 
 [dev-dependencies]
+# Lets tests check which source text an error points at.
+proc-macro2 = { workspace = true, features = ["span-locations"] }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

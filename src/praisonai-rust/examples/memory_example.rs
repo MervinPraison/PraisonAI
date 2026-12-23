@@ -8,7 +8,6 @@ use praisonai::{Agent, MemoryConfig};
 async fn main() -> anyhow::Result<()> {
     // Create memory config with custom settings
     let memory_config = MemoryConfig::new()
-        .with_long_term() // Enable long-term memory
         .provider("memory") // Use in-memory provider
         .max_messages(50); // Keep last 50 messages
 
