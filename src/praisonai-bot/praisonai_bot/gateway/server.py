@@ -2654,12 +2654,16 @@ class WebSocketGateway:
                     {"error": "request_id is required"}, status_code=400,
                 )
 
+            from praisonaiagents.approval.utils import explicit_approval, explicit_flag
+
+            approved = explicit_approval(body.get("approved", False))
             resolution = Resolution(
-                approved=bool(body.get("approved", False)),
+                approved=approved,
                 reason=str(body.get("reason", "")),
-                allow_always=bool(body.get("allow_always", False)),
-                scope_to_agent=bool(body.get("scope_to_agent", True)),
-                scope_to_args=bool(body.get("scope_to_args", False)),
+                # A standing grant is only valid together with an approval.
+                allow_always=approved and explicit_approval(body.get("allow_always", False)),
+                scope_to_agent=explicit_flag(body.get("scope_to_agent", True), True),
+                scope_to_args=explicit_flag(body.get("scope_to_args", False), False),
                 resolver=_resolve_operator_identity(request),
             )
 

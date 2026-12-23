@@ -6,6 +6,7 @@ Ensures no silent file writes - all changes require explicit approval.
 """
 
 import difflib
+import inspect
 import logging
 import threading
 import uuid
@@ -408,7 +409,21 @@ class SafeEditPipeline:
             self.apply_edit(proposal.proposal_id)
         elif self.approval_callback:
             try:
-                if self.approval_callback(proposal):
+                from praisonaiagents.approval.utils import (
+                    explicit_approval,
+                    run_coroutine_safely,
+                )
+
+                result = self.approval_callback(proposal)
+                # The constructor documents async callbacks. An un-awaited
+                # coroutine is truthy, so a denial would otherwise apply.
+                if inspect.isawaitable(result):
+                    result = run_coroutine_safely(result)
+                if isinstance(result, dict):
+                    approved = explicit_approval(result.get("approved"))
+                else:
+                    approved = explicit_approval(result)
+                if approved:
                     self.approve(proposal.proposal_id)
                     self.apply_edit(proposal.proposal_id)
                 else:
@@ -416,6 +431,8 @@ class SafeEditPipeline:
             except Exception as e:
                 logger.error(f"Approval callback failed: {e}")
                 proposal.error = str(e)
+                if proposal.status == EditStatus.PENDING:
+                    self.reject(proposal.proposal_id, f"Approval callback failed: {e}")
         
         return proposal
     

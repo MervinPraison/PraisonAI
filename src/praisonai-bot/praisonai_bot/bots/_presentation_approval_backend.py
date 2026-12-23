@@ -137,7 +137,7 @@ class PresentationApprovalBackend:
         )
 
         return ApprovalDecision(
-            approved=bool(result.get("approved")),
+            approved=result.get("approved") is True,
             reason=result.get("reason", ""),
             modified_args=result.get("modified_args", {}),
             metadata={"approval_id": request.approval_id},

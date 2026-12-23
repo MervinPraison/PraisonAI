@@ -168,8 +168,9 @@ async def classify_with_llm(
         if raw.startswith("```"):
             raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
         result = _json.loads(raw)
+        from praisonaiagents.approval.utils import explicit_approval
         return {
-            "approved": bool(result.get("approved", False)),
+            "approved": explicit_approval(result.get("approved", False)),
             "reason": str(result.get("reason", text)),
             "modified_args": result.get("modified_args", {}),
         }

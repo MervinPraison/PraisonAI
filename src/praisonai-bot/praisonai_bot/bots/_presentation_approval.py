@@ -268,7 +268,7 @@ class PresentationApprovalHandler:
 
             metadata = {"terminal": terminal} if terminal else {}
             decision = ApprovalDecision(
-                approved=bool(result.get("approved")),
+                approved=result.get("approved") is True,
                 reason=result.get("reason", ""),
                 modified_args=result.get("modified_args", {}),
                 approver=approver,

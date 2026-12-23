@@ -332,6 +332,31 @@ class TestSafeEditPipeline:
         
         assert proposal.proposal_id in approved_proposals
         assert proposal.status == EditStatus.APPLIED
+
+    def test_async_approval_callback_denial_does_not_apply(self, temp_workspace):
+        """An async callback that returns False must reject the edit."""
+        asked = []
+
+        async def review(proposal):
+            asked.append(proposal.proposal_id)
+            return False
+
+        pipeline = SafeEditPipeline(
+            workspace=temp_workspace,
+            approval_callback=review,
+        )
+        test_file = temp_workspace / "test.txt"
+        test_file.write_text("Original")
+
+        proposal = pipeline.propose_and_apply(
+            file_path=test_file,
+            new_content="Should not apply",
+            description="Async denial",
+        )
+
+        assert asked == [proposal.proposal_id]
+        assert proposal.status == EditStatus.REJECTED
+        assert test_file.read_text() == "Original"
     
     def test_clear_proposals(self, pipeline, temp_workspace):
         """Test clearing proposals."""

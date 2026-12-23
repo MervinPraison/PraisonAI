@@ -883,7 +883,7 @@ class ExecApprovalManager:
 
         approver = resolution.resolver or "gateway"
 
-        if resolution.allow_always:
+        if resolution.allow_always and resolution.approved:
             # Scope the grant safely-by-default: to the requesting agent unless
             # the resolver explicitly widened it, and optionally to its
             # argument signature. ``ANY_AGENT`` (a global grant) is only used
