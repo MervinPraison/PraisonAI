@@ -321,6 +321,35 @@ def _strip_retained_developer(summary: str) -> str:
     return _split_retained_developer(summary)[0]
 
 
+def _summary_covers_prior(summary: str, prior: str) -> bool:
+    """True if ``summary`` already carries ``prior`` as a whole segment.
+
+    With ``preserve_system=False`` the naive summarizers carry the
+    previous recap whole into the new summary (as its own
+    newline-joined part, or after a ``[Previous Summary]:`` label);
+    prepending it again here would store every earlier fact twice,
+    growing each pass. A mere substring is not coverage -- a recap
+    quoting the prior text inside a sentence (even to contradict it)
+    must not retire the verbatim copy -- so the prior text must sit
+    on segment boundaries: start/end of the summary or a newline on
+    each side, allowing the summarizers' label before it.
+    """
+    if not prior:
+        return True
+    start = 0
+    while True:
+        index = summary.find(prior, start)
+        if index < 0:
+            return False
+        before = summary[:index]
+        after = summary[index + len(prior):]
+        if (before == "" or before.endswith("\n")
+                or before.endswith("[Previous Summary]: ")) and (
+                after == "" or after.startswith("\n")):
+            return True
+        start = index + 1
+
+
 def _uncovered_embedded(embedded, known_texts):
     """Embedded developer text not already replayed by reference.
 
@@ -2237,6 +2266,13 @@ class DefaultSessionStore:
 
         prior = (_strip_retained_developer(restored.summary)
                  if restored and restored.role == "system" else "")
+        # A summarizer that already carried the prior recap whole
+        # into the new summary (preserve_system=False naive paths)
+        # must not have it prepended again: repeated passes would
+        # store the earlier facts once more each time and can push
+        # an otherwise valid checkpoint over its token budget.
+        if prior and _summary_covers_prior(checkpoint.summary, prior):
+            prior = ""
         combined = f"{prior}\n\n{checkpoint.summary}" if prior else checkpoint.summary
         # Embed retained developer instructions in the persisted
         # summary: a reader that replays only system references

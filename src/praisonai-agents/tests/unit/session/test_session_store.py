@@ -1717,6 +1717,42 @@ class TestCompactionCheckpoint:
             f"{prior}\n\n{current}", "still recent",
         ]
 
+    @pytest.mark.parametrize("current_template", [
+        "[Previous conversation summary]\n{prior}\n[user]: new turn...",
+        "[Iterative conversation summary]\n[Previous Summary]: {prior}\n[New Activity]:\n[user]: new turn...",
+        "{prior}",
+    ])
+    def test_checkpoint_does_not_duplicate_carried_prior_recap(
+            self, temp_store, current_template):
+        # preserve_system=False summarizers carry the prior recap
+        # whole into the new summary; the anchored write must not
+        # prepend it a second time.
+        temp_store.add_user_message("s1", "previous turn")
+        prior = "Facts A: authorization expires Monday."
+        temp_store.append_compaction_checkpoint("s1", prior)
+        temp_store.add_user_message("s1", "new turn")
+        temp_store.add_assistant_message("s1", "still recent")
+        working = temp_store.get_working_history("s1")
+        current = current_template.format(prior=prior)
+        assert self._append_prefix(temp_store, current, working[:-1])
+        resumed = temp_store.get_working_history("s1")
+        assert resumed[0]["content"].count(prior) == 1
+        assert resumed[0]["content"] == current
+
+    def test_checkpoint_prepends_prior_quoted_only_as_substring(self, temp_store):
+        # A recap merely quoting the prior text inside a sentence is
+        # not coverage: the verbatim prior copy must still prepend.
+        temp_store.add_user_message("s1", "previous turn")
+        prior = "Facts A: authorization expires Monday."
+        temp_store.append_compaction_checkpoint("s1", prior)
+        temp_store.add_user_message("s1", "new turn")
+        temp_store.add_assistant_message("s1", "still recent")
+        working = temp_store.get_working_history("s1")
+        current = f"The note '{prior}' was superseded by Facts B."
+        assert self._append_prefix(temp_store, current, working[:-1])
+        assert temp_store.get_working_history("s1")[0]["content"] == (
+            f"{prior}\n\n{current}")
+
     def test_bounded_view_cannot_skip_repeated_turns(self, temp_store):
         for text in ("same", "kept", "same", "kept"):
             temp_store.add_user_message("s1", text)
