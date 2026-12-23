@@ -13,6 +13,7 @@ use crate::llm::{
     jittered, text_of, LlmConfig, LlmEvent, LlmEventStream, LlmProvider, LlmResponse, Message,
     OpenAiProvider, MAX_RETRY_AFTER,
 };
+use crate::sync::catch_panic;
 use crate::tools::ToolDefinition;
 
 /// Asks the first of several providers that is not in cooldown, and the next
@@ -289,7 +290,9 @@ impl FailoverProvider {
         };
         if let (Some(from), Some(to)) = (from, to) {
             for callback in callbacks {
-                callback(&from, &to);
+                if let Err(error) = catch_panic(|| callback(&from, &to)) {
+                    tracing::error!(%error, "failover callback failed");
+                }
             }
         }
     }
@@ -782,5 +785,13 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(agent.chat("Hi").await.unwrap(), "1");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_callback_does_not_stop_the_switch() {
+        let (pool, mocks) = pool(2, one_pass());
+        lock(&pool.manager).on_failover(Box::new(|_, _| panic!("callback bug")));
+        mocks[0].add_error(failure(Server));
+        assert_eq!(ask(&pool).await.unwrap(), "1");
     }
 }

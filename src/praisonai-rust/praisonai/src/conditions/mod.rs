@@ -467,6 +467,8 @@ mod tests {
             ("b < 2", "cannot order a boolean and a number"),
             ("1 < inf", "`inf`"),
             ("a contains 1 2", "`1 2`"),
+            ("error not in {{text}}", "`not`"),
+            ("{{text}} not in {{list}}", "expected an operator"),
             ("'x' in {{a.b}}", "`a.b`"),
         ] {
             let error = try_evaluate_condition(expression, &ctx)

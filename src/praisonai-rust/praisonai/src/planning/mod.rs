@@ -249,7 +249,8 @@ impl Plan {
         let mut waiting: Vec<_> = self.steps.iter().collect();
         loop {
             let before = waiting.len();
-            let done = |id: &String| !waiting.iter().any(|s| s.id == *id);
+            let left: HashSet<_> = waiting.iter().map(|s| s.id.as_str()).collect();
+            let done = |id: &String| !left.contains(id.as_str());
             let blocked: Vec<_> = waiting
                 .iter()
                 .copied()
@@ -888,5 +889,20 @@ mod tests {
         assert!(loaded.restore().is_err());
         assert_eq!(loaded.count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_long_chain_in_the_worst_order_is_validated_quickly() {
+        // Each round of `validate` can take away only one of these steps.
+        let mut plan = Plan::new("long");
+        for i in 0..2_000 {
+            let mut step = PlanStep::new("work").depends_on(format!("step-{}", i + 1));
+            step.id = format!("step-{i}");
+            plan.add_step(step);
+        }
+        plan.steps.last_mut().unwrap().dependencies.clear();
+        let started = std::time::Instant::now();
+        plan.validate().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }
