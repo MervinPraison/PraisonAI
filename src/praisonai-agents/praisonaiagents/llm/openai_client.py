@@ -2795,7 +2795,7 @@ class OpenAIClient:
                         if (followup_backoff and response_stream is None and isinstance(e, _get_openai().APIError)
                                 and getattr(e, "status_code", None) not in (400, 404, 405, 406, 415, 422, 501)):
                             raise
-                        self.logger.error(f"Error in Live display for async non-streaming: {e}")
+                        self.logger.error(f"Error in Live display for async non-streaming: {redact_outbound(str(e))}")
                         # Fallback to regular completion without display
                         final_response = await self.acreate_completion(
                             messages=messages,
