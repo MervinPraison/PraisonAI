@@ -1865,7 +1865,7 @@ def _start_execution_worker(self, tools_list, console, session_state):
                                     if stream_deltas is not None:
                                         stream_deltas.put(chunk)
                             streamed = True
-                        except Exception:
+                        except Exception as stream_exc:
                             # If chunks were already emitted to the live display,
                             # do NOT re-run the prompt via chat() — that would show
                             # partial streamed tokens followed by a full second
@@ -1874,6 +1874,8 @@ def _start_execution_worker(self, tools_list, console, session_state):
                             # non-streamed path when nothing streamed yet.
                             if response_str:
                                 streamed = True
+                            elif getattr(stream_exc, "_praisonai_tools_ran", False):
+                                raise  # a second run would repeat the finished tools
                             else:
                                 try:
                                     response = agent.chat(prompt, stream=False)
@@ -2083,7 +2085,7 @@ def _process_interactive_prompt(self, prompt, tools_list, console, show_profilin
             streamed = True
             if response_str:
                 console.print()  # Final newline
-        except Exception:
+        except Exception as stream_exc:
             if response_str:
                 # Chunks were already printed to the console — do NOT re-run the
                 # prompt via chat(), otherwise the user sees partial streamed
@@ -2091,6 +2093,8 @@ def _process_interactive_prompt(self, prompt, tools_list, console, show_profilin
                 # streamed text and just terminate the line.
                 streamed = True
                 console.print()  # Final newline
+            elif getattr(stream_exc, "_praisonai_tools_ran", False):
+                raise  # a second run would repeat the finished tools
             else:
                 # Nothing streamed yet: fall back to the non-streamed path.
                 response = agent.chat(prompt, stream=False)

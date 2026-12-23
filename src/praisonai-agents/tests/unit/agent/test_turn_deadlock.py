@@ -8,6 +8,7 @@ have finished on its own, sooner or later, must never be refused.
 
 import asyncio
 import contextvars
+import functools
 import gc
 import pickle
 import threading
@@ -108,8 +109,10 @@ def _refusals(results):
 
 
 @pytest.fixture(autouse=True)
-def _nothing_left_behind(monkeypatch):
+def _nothing_left_behind(monkeypatch, tmp_path):
     """An own, empty wait graph per test, which must be empty again at the end."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))  # no settings of the developer
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(turn_lock, "_owners", {}, raising=False)
     yield
     gc.collect()
@@ -816,6 +819,70 @@ def test_the_error_follows_the_sdk_conventions():
     assert isinstance(error, RuntimeError) and isinstance(error, PraisonAIError)
     assert not error.is_retryable  # it cannot succeed until the caller's own turn ends
     assert str(pickle.loads(pickle.dumps(error))) == "boom"
+
+
+@pytest.mark.parametrize("kind", ["partial", "nested_partial", "args"])
+def test_a_deadline_held_by_another_callable_counts_as_a_time_limit(kind):
+    class Cancel:
+        def __init__(self, task):
+            self.args = (task,)
+
+        def __call__(self):
+            self.args[0].cancel()
+
+    async def main():
+        task, loop = asyncio.current_task(), asyncio.get_running_loop()
+        call = {
+            "partial": functools.partial(task.cancel, "deadline"),
+            "nested_partial": functools.partial(functools.partial(task.cancel), "deadline"),
+            "args": Cancel(task),
+        }[kind]
+        assert not turn_lock._has_time_limit(task, loop._scheduled)
+        timer = loop.call_later(10, call)
+        try:
+            assert turn_lock._has_time_limit(task, loop._scheduled)
+        finally:
+            timer.cancel()
+
+    asyncio.run(main())
+
+
+def test_a_timer_holding_an_object_that_raises_does_not_break_nested_turns():
+    class Hostile:
+        def __getattr__(self, name):
+            raise RuntimeError(name)
+
+    async def main():
+        outer, inner, hostile = Bot("outer"), Bot("inner"), Hostile()
+        timer = asyncio.get_running_loop().call_later(10, lambda: hostile)
+        try:
+            assert await outer.achat(inner.achat) == "inner"
+        finally:
+            timer.cancel()
+
+    asyncio.run(main())
+
+
+def test_the_wait_is_over_before_the_lock_is_free():
+    """Otherwise the next holder of the lock could be refused a call to the waiter."""
+    seen = []
+
+    class Lock:
+        def __enter__(self):
+            pass
+
+        def __exit__(self, *_):
+            seen.append(outer_turn[0].wants)
+
+    outer, inner, outer_turn = Bot("outer"), Bot("inner"), []
+    object.__setattr__(inner, "_turn_lock", Lock())
+
+    def call():
+        outer_turn.append(turn_lock._turn.get())
+        return inner.chat()
+
+    outer.chat(call)
+    assert seen == [None]
 
 
 def test_an_unrelated_callable_timer_does_not_break_nested_turns():

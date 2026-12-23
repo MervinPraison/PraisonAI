@@ -7423,7 +7423,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if response_content:
                         self._append_to_chat_history({"role": "assistant", "content": response_content})
                     else:  # no reply: leave no unanswered user message, as chat()
-                        self._rollback_chat_history_to(chat_history_length)
+                        self._remove_unanswered_prompt(chat_history_length, normalized_content)
                     # Finalize the streamed turn (promotes the partial record or
                     # falls back to a single terminal write).
                     self._finalize_assistant_turn(response_content)
@@ -7436,12 +7436,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     raise
                 except (ToolExecutionError, InterruptedError):
                     # A cancel is not a streaming failure: no error log.
-                    self._rollback_chat_history_to(chat_history_length)
+                    self._remove_unanswered_prompt(chat_history_length, normalized_content)
                     raise
                 except Exception as e:
                     # LLM keeps its tool messages to itself, so even after a tool
                     # ran only the unanswered user message is left here.
-                    self._rollback_chat_history_to(chat_history_length)
+                    self._remove_unanswered_prompt(chat_history_length, normalized_content)
                     logger.error(f"Custom LLM streaming error: {e}")
                     raise
                     
@@ -8094,7 +8094,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if response_text:
                             self._append_to_chat_history({"role": "assistant", "content": response_text})
                         else:
-                            self._rollback_chat_history_to(chat_history_length)
+                            self._remove_unanswered_prompt(chat_history_length, normalized_content)
                         # Finalize the streamed turn in the store (Issue #5407).
                         self._finalize_assistant_turn(response_text)
                         _finished_text = response_text
@@ -8149,6 +8149,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             self.verbose = original_verbose
             if _tools_ran or _yielded_text:
                 # Preserve the provider exception after a committed stream.
+                e._praisonai_tools_ran = _tools_ran  # callers must not replay the turn
                 hint = self._endpoint_not_found_hint(e)
                 if hint:
                     if hasattr(e, "add_note"):

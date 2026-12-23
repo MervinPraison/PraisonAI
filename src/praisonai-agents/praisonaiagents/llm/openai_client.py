@@ -3376,11 +3376,9 @@ class OpenAIClient:
             except ToolExecutionError:
                 raise
             except Exception as e:
-                from .llm import LLMResponseError
-                if isinstance(e, LLMResponseError):
-                    raise
-                yield f"Error: {str(e)}"
-                break
+                # Error text would pass for the model's answer.
+                logger.error("Tool stream failed: %s", redact_outbound(str(e)))
+                raise
     
     def parse_structured_output(
         self,

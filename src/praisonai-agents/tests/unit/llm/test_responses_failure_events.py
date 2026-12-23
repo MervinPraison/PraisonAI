@@ -131,12 +131,15 @@ async def test_stream_error_event_prevents_pending_tool_execution(mode, shape, m
     ('cancelled', 'partial', True),
     ('in_progress', '', True),
     ('in_progress', 'whole answer', False),  # a gateway that never updates the status
+    (None, 'partial', True),  # the stream was cut: no last event at all
+    (None, '', True),
 ])
 async def test_the_last_stream_event_decides_by_its_status(is_async, status, text, fails, monkeypatch):
     import litellm
     monkeypatch.setattr('praisonaiagents.llm.llm.check_model_request', lambda *args: None)
     events = [{'type': 'response.output_text.delta', 'delta': text}] if text else []
-    events.append({'type': 'response.completed', 'response': {'status': status, 'output': []}})
+    if status:
+        events.append({'type': 'response.completed', 'response': {'status': status, 'output': []}})
 
     async def aevents(**kwargs):
         async def iterate():

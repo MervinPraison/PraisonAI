@@ -170,6 +170,7 @@ def test_streaming_bad_arguments_go_back_to_the_model(monkeypatch, arguments):
     assert "Invalid arguments JSON" in replies[0]["content"]
 
 
-def test_streaming_a_failed_model_reply_raises_instead_of_becoming_answer_text(monkeypatch):
-    with pytest.raises(LLMResponseError):
-        _run_stream(monkeypatch, "{}", stream_error=LLMResponseError("cut"))
+@pytest.mark.parametrize("error", [LLMResponseError("cut"), ConnectionError("connection lost")])
+def test_streaming_a_failed_model_reply_raises_instead_of_becoming_answer_text(monkeypatch, error):
+    with pytest.raises(type(error)):
+        _run_stream(monkeypatch, "{}", stream_error=error)

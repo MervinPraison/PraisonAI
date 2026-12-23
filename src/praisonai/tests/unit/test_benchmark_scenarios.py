@@ -33,6 +33,19 @@ def _post(mock, path, body):
         return r.read().decode()
 
 
+def test_mock_waits_for_a_slow_start_by_the_clock(monkeypatch):
+    """The unit suite shortens time.sleep, so counting tries gave the server almost no time."""
+    begin, real = time.monotonic(), bench.http_json
+
+    def slow_to_answer(*args, **kwargs):
+        if time.monotonic() - begin < 1:
+            raise ConnectionRefusedError
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(bench, "http_json", slow_to_answer)
+    bench.Mock().close()
+
+
 def test_mock_echoes_request_markers_and_records_the_route(mock):
     chat = json.loads(_post(mock, "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi ID<a1>"}]}))
     assert chat["choices"][0]["message"]["content"] == "Hello world ACK[a1]"

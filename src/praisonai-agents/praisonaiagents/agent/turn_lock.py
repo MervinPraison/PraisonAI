@@ -54,17 +54,30 @@ def _place():
         return threading.current_thread()
 
 
+def _attribute(obj, name):
+    """``obj.name`` or None. Timers of other libraries may hold any kind of object."""
+    try:
+        return getattr(obj, name, None)
+    except Exception:
+        return None
+
+
 def _futures(call, args=()):
     """The futures and tasks that an asyncio callback acts on."""
-    bound_args = call.args if isinstance(call, functools.partial) else ()
-    held = [*args, call, getattr(call, "__self__", None), *bound_args]
-    for cell in getattr(call, "__closure__", None) or ():
+    held = [*args, call]
+    while isinstance(call, functools.partial):
+        call = call.func
+        held.append(call)
+    for owner in held[len(args):]:
+        bound = _attribute(owner, "args")
+        held += [_attribute(owner, "__self__"), *(bound if isinstance(bound, tuple) else ())]
+    for cell in _attribute(call, "__closure__") or ():
         try:
             held.append(cell.cell_contents)
         except ValueError:  # not set yet
             pass
     # asyncio.timeout(), anyio's CancelScope and TaskGroup keep their task in an attribute
-    held += [getattr(o, name, None) for o in held for name in ("_task", "_host_task", "_parent_task")]
+    held += [_attribute(o, name) for o in held for name in ("_task", "_host_task", "_parent_task")]
     return [o for o in held if asyncio.isfuture(o)]
 
 
@@ -117,7 +130,7 @@ def _waiting(agent, lock):
     """Let the enclosing turn wait for ``lock`` and its turn; raise if that closes a cycle."""
     turn = _blocked_turn()
     if turn is None:
-        yield
+        yield None
         return
     # Declare, then look: no cycle is missed. The guard only keeps two calls from both
     # being refused, so it has a limit: a stream collected inside it may hold it up.
@@ -136,13 +149,13 @@ def _waiting(agent, lock):
         if guarded:
             _graph_guard.release()
     try:
-        yield
+        yield turn
     finally:
         turn.wants = None
 
 
 @contextmanager
-def _running(lock):
+def _running(lock, waiter=None):
     turn = _owners[lock] = _Turn()
     token = _turn.set(turn)
     try:
@@ -151,6 +164,8 @@ def _running(lock):
     finally:
         _owners.pop(lock, None)
         _turn.reset(token)
+        if waiter is not None:
+            waiter.wants = None  # before the lock is free for a turn that may call the waiter
 
 
 def _current_turn_id(agent):
@@ -199,7 +214,7 @@ def serial_turn(method):
             with _bind_turn_id(self):
                 return method(self, *args, **kwargs)
         lock = _thread_lock(self)
-        with _waiting(self, lock), lock, _running(lock), _bind_turn_id(self):
+        with _waiting(self, lock) as waiter, lock, _running(lock, waiter), _bind_turn_id(self):
             token = _held.set(held | {id(self)})
             try:
                 return method(self, *args, **kwargs)
