@@ -1,5 +1,6 @@
 """Verify opt-in creation of a caller-selected session ID (issue #7883)."""
 
+import json
 import sys
 import types
 
@@ -123,6 +124,10 @@ def test_yaml_session_uses_normal_cli_resolution(
         lambda session_id: "recorded-model" if session_id == "job" else None,
     )
     monkeypatch.setattr(
+        "praisonai_code.cli.state.project_sessions.session_exists_anywhere",
+        lambda session_id: session_id == "job",
+    )
+    monkeypatch.setattr(
         run_cmd, "_run_from_file", lambda *args, **kwargs: execution.update(kwargs)
     )
     result = CliRunner().invoke(
@@ -241,6 +246,44 @@ def test_yaml_invalid_session_control_stops_before_credentials(env, monkeypatch,
     assert result.exit_code != 0, result.output
     assert key in result.output
     assert not calls
+
+
+def test_yaml_invalid_session_control_preserves_json_envelope(env, monkeypatch, tmp_path):
+    agents = tmp_path / "agents.yaml"
+    agents.write_text("session_id: job\ncreate_session: tru\n", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(
+        "praisonai_code.llm.credentials.ensure_configured_or_onboard",
+        lambda **kwargs: calls.append("credentials"),
+    )
+
+    result = CliRunner().invoke(
+        run_cmd.app, ["--output", "json", "--no-checkpoint", str(agents)]
+    )
+
+    assert result.exit_code == 1
+    assert json.loads(result.stdout) == {"result": None, "status": "failed"}
+    assert "create_session must be a boolean" in result.stderr
+    assert not calls
+
+
+@pytest.mark.parametrize(("declaration", "flags"), [
+    ("require_existing_session: true\n", []),
+    ("create_session: false\n", []),
+    ("", ["--session", "job"]),
+])
+def test_yaml_no_save_still_requires_explicitly_existing_session(
+    env, tmp_path, declaration, flags
+):
+    agents = tmp_path / "agents.yaml"
+    agents.write_text("session_id: job\n" + declaration, encoding="utf-8")
+
+    result = CliRunner().invoke(
+        run_cmd.app, ["--no-checkpoint", "--no-save", *flags, str(agents)]
+    )
+
+    assert result.exit_code == 1
+    assert "Session not found: job" in result.output
 
 
 @pytest.mark.parametrize(
@@ -365,6 +408,10 @@ def test_yaml_declarative_session_id_full_cli_path(monkeypatch, tmp_path):
         return result
 
     assert not session_exists_anywhere("declarative-e2e")
+    unsaved = invoke(["--no-save", yaml_path])
+    assert json.loads(unsaved.stdout)["status"] == "ok"
+    assert not session_exists_anywhere("declarative-e2e")
+
     first = invoke([yaml_path])
     assert "Starting new session: declarative-e2e" in first.output
     assert session_exists_anywhere("declarative-e2e")

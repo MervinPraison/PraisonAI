@@ -26,6 +26,20 @@ def test_nested_run_block():
     assert yrs.resolve_create_session(spec) is False
 
 
+@pytest.mark.parametrize(("root_key", "nested_key"), [
+    ("session_id", "session"),
+    ("session", "session_id"),
+])
+def test_nested_session_identity_takes_precedence_across_aliases(root_key, nested_key):
+    spec = yrs.parse_yaml_run_session({root_key: "root", "run": {nested_key: "nested"}})
+    assert spec.session_id == "nested"
+
+
+def test_blank_nested_session_identity_falls_back_to_root():
+    spec = yrs.parse_yaml_run_session({"session": "root", "run": {"session_id": " "}})
+    assert spec.session_id == "root"
+
+
 def test_strip_removes_session_keys():
     raw = {
         "session_id": "x",

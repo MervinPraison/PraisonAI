@@ -42,6 +42,16 @@ def _coerce_bool(value: Any, key: str) -> Optional[bool]:
     raise ValueError(f"YAML {key} must be a boolean.")
 
 
+def _session_id_from(settings: Dict[str, Any]) -> Optional[str]:
+    for key in ("session_id", "session"):
+        value = settings.get(key)
+        if value:
+            session_id = str(value).strip()
+            if session_id:
+                return session_id
+    return None
+
+
 def parse_yaml_run_session(config: Dict[str, Any]) -> YamlRunSession:
     """Extract run-session fields from a parsed YAML mapping (non-mutating)."""
     if not isinstance(config, dict):
@@ -61,14 +71,10 @@ def parse_yaml_run_session(config: Dict[str, Any]) -> YamlRunSession:
             raise ValueError(f"Unknown YAML run session settings: {names}.")
         block.update(nested)
 
-    for key in _RUN_SESSION_KEYS:
+    session_id = _session_id_from(block) or _session_id_from(config)
+    for key in ("create_session", "require_existing_session"):
         if key in config:
             block.setdefault(key, config[key])
-
-    session_id = block.get("session_id") or block.get("session")
-    if session_id is not None and not isinstance(session_id, str):
-        session_id = str(session_id)
-    session_id = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
 
     create_session = _coerce_bool(block.get("create_session"), "create_session")
     require_existing = _coerce_bool(block.get("require_existing_session"), "require_existing_session") is True
@@ -128,7 +134,8 @@ def apply_yaml_session_defaults(
     cli_session: Optional[str],
     cli_create_session: bool,
     cli_continue: bool,
-    allow_yaml_create: bool = True,
+    cli_fork: bool = False,
+    cli_no_save: bool = False,
 ) -> Tuple[Optional[str], bool]:
     """Merge CLI session flags with YAML declarations (CLI wins when set)."""
     if cli_session is not None or cli_continue:
@@ -138,5 +145,14 @@ def apply_yaml_session_defaults(
     if not spec.session_id:
         return cli_session, cli_create_session
 
-    create = cli_create_session or (allow_yaml_create and resolve_create_session(spec))
-    return spec.session_id, create
+    if cli_create_session:
+        return spec.session_id, True
+
+    can_create = not cli_fork and resolve_create_session(spec)
+    if cli_no_save and can_create:
+        from .project_sessions import session_exists_anywhere
+
+        # A declarative resume-or-create can run once without a saved identity.
+        if not session_exists_anywhere(spec.session_id):
+            return None, False
+    return spec.session_id, can_create and not cli_no_save

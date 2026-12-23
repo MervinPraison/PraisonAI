@@ -1836,10 +1836,15 @@ def run_main(
                 cli_session=session,
                 cli_create_session=create_session,
                 cli_continue=continue_session,
-                allow_yaml_create=not (fork or no_save),
+                cli_fork=fork,
+                cli_no_save=no_save,
             )
         except ValueError as exc:
-            output.print_error(str(exc))
+            if _yaml_json_stdout(output_mode, output):
+                typer.echo(str(exc), err=True)
+                _emit_json_outcome(True, "failed", None)
+            else:
+                output.print_error(str(exc))
             raise typer.Exit(1) from exc
 
     if create_session and (not session or fork or no_save):
