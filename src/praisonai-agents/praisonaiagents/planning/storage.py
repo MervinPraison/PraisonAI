@@ -17,7 +17,7 @@ import os
 import json
 from praisonaiagents._logging import get_logger
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 
 from .plan import Plan
@@ -186,20 +186,31 @@ class PlanStorage:
                 try:
                     plan = self.load_plan_from_file(path)
                     if plan:
-                        plans.append({
+                        created_at = plan.created_at
+                        # Legacy naive timestamps come from datetime.now() in
+                        # local time. Compare instants and keep the saved offset
+                        # in the returned metadata.
+                        sort_key = float("-inf")
+                        if created_at is not None:
+                            try:
+                                sort_key = created_at.timestamp()
+                            except (OSError, OverflowError, ValueError):
+                                # Local-time conversion may fail near the
+                                # supported calendar bounds. Retain the plan
+                                # and use its calendar value as a UTC instant.
+                                sort_key = created_at.replace(tzinfo=timezone.utc).timestamp()
+                        plans.append((sort_key, {
                             "id": plan.id,
                             "name": plan.name,
                             "status": plan.status,
-                            "created_at": plan.created_at.isoformat() if plan.created_at else None,
-                            "file_path": path
-                        })
+                            "created_at": created_at.isoformat() if created_at else None,
+                            "file_path": path,
+                        }))
                 except Exception as e:
                     logger.warning(f"Failed to load plan from {path}: {e}")
                     
-        # Sort by creation date (newest first)
-        plans.sort(key=lambda p: p.get("created_at", ""), reverse=True)
-        
-        return plans
+        plans.sort(key=lambda entry: entry[0], reverse=True)
+        return [metadata for _, metadata in plans]
     
     def delete_plan(self, plan_id: str) -> bool:
         """

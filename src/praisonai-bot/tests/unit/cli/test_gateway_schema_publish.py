@@ -33,6 +33,15 @@ def test_gateway_schema_derived_from_pydantic_model():
         assert key in props, f"expected '{key}' in gateway schema properties"
 
 
+def test_gateway_schema_accepts_include_paths():
+    schema = gateway_config_json_schema()
+    assert schema["properties"]["$include"]["anyOf"] == [
+        {"type": "string"},
+        {"type": "array", "items": {"type": "string"}},
+    ]
+    assert schema["additionalProperties"] is False
+
+
 def test_committed_artefact_matches_model():
     artefact = (
         Path(__file__).resolve().parents[3]

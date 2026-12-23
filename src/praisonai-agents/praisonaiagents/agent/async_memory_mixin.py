@@ -47,6 +47,9 @@ class AsyncMemoryMixin:
             logger.debug("No memory configured for async storage")
             return None
             
+        if getattr(self, "_memory_read_only", False):
+            return None
+
         metadata = _memory_write_metadata(getattr(self, "_memory_config", None), metadata)
         # Check if memory adapter supports async operations
         if isinstance(self._memory_instance, AsyncMemoryProtocol):

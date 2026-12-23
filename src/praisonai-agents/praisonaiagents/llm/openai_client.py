@@ -9,6 +9,7 @@ import os
 import base64
 import logging
 import mimetypes
+import re
 from praisonaiagents._logging import get_logger
 from ._helpers import (
     _RequestLimitCancelled, _StreamToolCalls, _captured_tool_turns,
@@ -33,6 +34,36 @@ from ..tools.call_executor import _durable_iteration_kwargs
 from .model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
+
+
+def _responses_error_should_fallback(error: Exception) -> bool:
+    """Return False when Chat Completions cannot recover from a Responses error.
+
+    Authentication failures (401/403, invalid API key) fail the same way on
+    both OpenAI APIs. Falling back only doubles the error and hides the cause.
+    Compatibility and availability failures may still fall back.
+    """
+    from .error_classifier import _extract_status_code
+
+    status_code = _extract_status_code(error)
+    if status_code in (401, 403) or getattr(error, "code", None) == "invalid_api_key":
+        return False
+    if status_code not in (None, 400):
+        return True
+
+    # A 400 may carry an explicit provider credential error. Isolated digits
+    # in a request ID or other diagnostic text do not describe an HTTP status.
+    message = str(error)
+    if status_code is None and re.match(
+        r"(?:Error code:\s*|HTTP(?: status)?\s+)(?:401|403)\b", message, re.IGNORECASE
+    ):
+        return False
+    return not re.search(
+        r"\b(?:invalid_api_key|(?:invalid|incorrect) api key|authentication failed|unauthorized)\b",
+        message,
+        re.IGNORECASE,
+    )
+
 
 # Graceful "wrap-up" instruction injected when the step budget is nearly
 # exhausted, so the model produces a coherent final answer instead of being
@@ -408,17 +439,19 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
         key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS
     )
     if has_reasoning_params or bool(params.get("tools")) or "reasoning_effort" in params:
-        from .model_capabilities import is_gpt6_model, is_reasoning_model
-        if is_gpt6_model(model):
-            effort = params.get("reasoning_effort")
-            if isinstance(effort, str):
-                effort_lower = effort.strip().lower()
-                if effort_lower == "off":
-                    params["reasoning_effort"] = "none"
-                    effort = "none"
-                elif effort_lower == "minimal":
-                    params["reasoning_effort"] = "low"
-                    effort = "low"
+        from .model_capabilities import (
+            _normalize_gpt6_reasoning_effort,
+            is_gpt6_luna_model,
+            is_reasoning_model,
+        )
+        effort = params.get("reasoning_effort")
+        if isinstance(effort, str):
+            effort = _normalize_gpt6_reasoning_effort(effort, model)
+            if effort is None:
+                params.pop("reasoning_effort")
+            else:
+                params["reasoning_effort"] = effort
+        if is_gpt6_luna_model(model):
             has_non_default_sampling = (
                 ("temperature" in params and params["temperature"] != 1.0)
                 or ("top_p" in params and params["top_p"] is not None and params["top_p"] != 1.0)
@@ -1303,15 +1336,11 @@ class OpenAIClient:
         # Chat Completions takes ``reasoning_effort``; the Responses API takes
         # the same level as ``reasoning: {"effort": ...}``.
         reasoning_effort = kwargs.get("reasoning_effort")
+        if isinstance(reasoning_effort, str):
+            from .model_capabilities import _normalize_gpt6_reasoning_effort
+
+            reasoning_effort = _normalize_gpt6_reasoning_effort(reasoning_effort, model)
         if reasoning_effort:
-            if isinstance(reasoning_effort, str):
-                from .model_capabilities import is_gpt6_model
-                if is_gpt6_model(model):
-                    effort_lower = reasoning_effort.strip().lower()
-                    if effort_lower == "off":
-                        reasoning_effort = "none"
-                    elif effort_lower == "minimal":
-                        reasoning_effort = "low"
             params["reasoning"] = {"effort": reasoning_effort}
 
         # Chat Completions takes ``response_format``; the Responses API takes it
@@ -2332,6 +2361,12 @@ class OpenAIClient:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
                 if status == "failed":
                     raise
+                if not _responses_error_should_fallback(e):
+                    self.logger.error(
+                        "Responses API authentication failed: %s",
+                        redact_outbound(str(e)),
+                    )
+                    raise
                 self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions
 
@@ -2403,6 +2438,12 @@ class OpenAIClient:
             except Exception as e:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
                 if status == "failed":
+                    raise
+                if not _responses_error_should_fallback(e):
+                    self.logger.error(
+                        "Responses API authentication failed: %s",
+                        redact_outbound(str(e)),
+                    )
                     raise
                 self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions

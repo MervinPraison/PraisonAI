@@ -649,7 +649,9 @@ class RecipeHandler:
         """Run a recipe."""
         spec = {
             "recipe": {"positional": True, "default": ""},
+            "positional_input": {"positional": True, "default": None},
             "input": {"short": "-i", "default": None},
+            "model": {"default": None},
             "config": {"short": "-c", "default": None},
             "session": {"short": "-s", "default": None},
             "var": {"multi": True},  # --var key=value, can be used multiple times
@@ -693,11 +695,8 @@ class RecipeHandler:
                 input_data = {"input": parsed["input"]}
             else:
                 input_data = {"input": parsed["input"]}
-        
-        # Check for positional input after recipe name
-        remaining_positional = [a for a in args[1:] if not a.startswith("-")]
-        if remaining_positional and not parsed["input"]:
-            input_data = {"input": remaining_positional[0]}
+        elif parsed["positional_input"] is not None:
+            input_data = {"input": parsed["positional_input"]}
         
         # Merge --var key=value pairs into input_data (variables)
         if parsed.get("var"):

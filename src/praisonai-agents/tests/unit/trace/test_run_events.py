@@ -479,7 +479,8 @@ class TestTeamTasks:
         summary = delegates[1].data["context_passed"]["task_status"]
         assert [(s["name"], s["status"]) for s in summary] == [("draft", "completed"), ("review", "not started")]
         manager = [e for e in _of(recorder, "task_start") if e.node_id == "manager:Manager"]
-        assert len(manager) == 1
+        # The synthetic manager_task is registered for routing only, not executed.
+        assert manager == []
 
     def test_human_review_records_an_approval_pair(self, recorder):
         from praisonaiagents import Agent, Task

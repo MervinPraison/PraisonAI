@@ -321,3 +321,34 @@ class TestPositiveDimsBoolGuard:
         assert _positive_dims({"width": True, "height": True}) is None
         assert _positive_dims({"width": False, "height": 100}) is None
         assert _positive_dims({"width": 640, "height": 480}) == (640, 480)
+
+
+def test_sdk_tool_calls_count_like_serialized_calls():
+    from types import SimpleNamespace
+
+    from praisonaiagents.context.tokens import estimate_messages_tokens
+
+    def estimate(calls):
+        return estimate_messages_tokens([
+            {"role": "assistant", "content": None, "tool_calls": calls}
+        ])
+
+    args = '{"query":"' + "observations " * 100 + '"}'
+    function = {"name": "search", "arguments": args}
+    call = SimpleNamespace(function=SimpleNamespace(**function))
+    serialized = {"function": function}
+    expected = estimate([serialized, serialized])
+    assert expected > estimate([serialized])
+    assert estimate([call, serialized]) == expected
+    assert estimate([call, call]) == expected
+
+
+def test_tool_schema_fallback_keeps_valid_siblings():
+    from praisonaiagents.context.tokens import estimate_tool_schema_tokens
+
+    valid = {"type": "function", "function": {"name": "search", "description": "x" * 800}}
+    circular = {}
+    circular["self"] = circular
+    for bad in ({"default": object()}, circular):
+        assert estimate_tool_schema_tokens([bad]) == 100
+        assert estimate_tool_schema_tokens([bad, valid]) > 300

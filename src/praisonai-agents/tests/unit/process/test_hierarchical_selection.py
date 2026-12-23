@@ -389,14 +389,17 @@ def test_hierarchical_manager_preserves_terminal_errors(
 
     monkeypatch.setattr(Process, "_create_llm_instance", lambda self: ManagerLLM())
 
-    def complete_manager_task(task_id):
-        # Skip the synthetic manager's initial task so only delegation is tested.
-        task = team.tasks[task_id]
-        assert task.name == "manager_task"
-        task.status = "completed"
-        task.async_execution = mode == "async"
+    original_add_task = team.add_task
 
-    monkeypatch.setattr(team, "run_task", complete_manager_task)
+    def add_task(task):
+        # The synthetic manager task is registered, not executed. Async mode
+        # still needs async_execution so ahierarchical uses get_response_async.
+        task_id = original_add_task(task)
+        if getattr(task, "name", None) == "manager_task":
+            task.async_execution = mode == "async"
+        return task_id
+
+    monkeypatch.setattr(team, "add_task", add_task)
 
     def run():
         if mode == "sync":

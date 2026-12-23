@@ -7986,10 +7986,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # reject the legacy max_tokens parameter plus several sampling params.
         # Normalize here (after override_params merge) so per-call overrides
         # like max_tokens/temperature cannot reintroduce rejected params.
-        from .model_capabilities import is_gpt6_model, is_reasoning_model
+        from .model_capabilities import is_gpt6_luna_model, is_gpt6_model, is_reasoning_model
         effective_model = params.get('model') or self.model or ''
-        is_gpt6 = is_gpt6_model(effective_model)
-        if is_gpt6:
+        is_luna = is_gpt6_luna_model(effective_model)
+        if is_luna:
             extra_body = params.get('extra_body') or {}
             current_effort = params.get('reasoning_effort', extra_body.get('reasoning_effort'))
             has_non_default_sampling = (
@@ -8009,14 +8009,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 params.pop('max_tokens', None)
             keep_sampling = (
                 {'temperature', 'top_p', 'logprobs', 'top_logprobs'}
-                if (is_gpt6 and params.get('reasoning_effort') == 'none')
+                if (is_luna and params.get('reasoning_effort') == 'none')
                 else ()
             )
             for param in ('temperature', 'top_p', 'presence_penalty',
                           'frequency_penalty', 'logit_bias', 'logprobs', 'top_logprobs'):
                 if param not in keep_sampling:
                     params.pop(param, None)
-        if 'reasoning_effort' in params and is_gpt6:
+        if 'reasoning_effort' in params and is_gpt6_model(effective_model):
             allowed = list(params.get('allowed_openai_params') or [])
             if 'reasoning_effort' not in allowed:
                 allowed.append('reasoning_effort')

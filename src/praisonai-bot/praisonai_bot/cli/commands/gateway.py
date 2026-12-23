@@ -115,11 +115,16 @@ def _ensure_config_current(config_path: str) -> None:
     if isinstance(result, str):
         print(f"config: {result}")
         raise typer.Exit(78)
-    reasons, from_version, to_version = result
-    applied = _repair_config_version(config_path)
+    _, from_version, to_version = result
+    try:
+        applied = _repair_config_version(config_path)
+    except (OSError, ValueError) as exc:
+        print(f"config: {exc}")
+        raise typer.Exit(78) from exc
     for reason in applied:
         print(f"config: {reason}")
-    print(f"config: migrated config_version {from_version} -> {to_version}")
+    if from_version != to_version:
+        print(f"config: migrated config_version {from_version} -> {to_version}")
 
 
 @app.command("start")
@@ -731,6 +736,7 @@ from praisonai_bot.gateway.preflight import (  # noqa: E402 — re-exported for 
     check_gateway_running as _check_gateway_running,
     check_inbound as _check_inbound,
     check_runtime as _check_runtime,
+    load_channels_mapping,
     probe_channels as _probe_channels,
     probe_results_to_dict as _probe_results_to_dict,
     resolve_env_token as _resolve_env_token,
@@ -811,11 +817,10 @@ def _preflight_tools(config: str, strict_tools: bool = True) -> None:
     ``strict_tools: false`` also disables the gate so operators can opt into a
     partial tool set from config alone.
     """
-    import yaml
+    from praisonai_bot.bots._config_compose import load_composed_yaml
 
     try:
-        with open(config) as fh:
-            cfg = yaml.safe_load(fh) or {}
+        cfg = load_composed_yaml(config) or {}
     except Exception:  # pragma: no cover — defensive; start will surface it
         return
 
@@ -866,17 +871,14 @@ def _preflight_tools(config: str, strict_tools: bool = True) -> None:
 
 def _load_channels(config: str) -> dict:
     """Load the ``channels`` mapping from a gateway.yaml file (or exit)."""
-    import os
-    import yaml
-
-    if not os.path.exists(config):
+    try:
+        return load_channels_mapping(config)
+    except FileNotFoundError as exc:
         print(f"Error: Config file not found: {config}")
-        raise typer.Exit(1)
-
-    with open(config) as f:
-        cfg = yaml.safe_load(f) or {}
-
-    return cfg.get("channels", {})
+        raise typer.Exit(1) from exc
+    except ValueError as exc:
+        print(f"Could not resolve gateway config: {exc}", file=sys.stderr)
+        raise typer.Exit(78) from exc
 
 
 def _compute_secret_availability(channels: dict) -> dict:
@@ -1333,11 +1335,11 @@ def gateway_doctor(
         if gateway_secret_error:
             print(gateway_secret_error)
         if config_migration:
-            print(
-                "config: out of date (config_version "
-                f"{config_migration[1]} -> {config_migration[2]}); "
-                "run 'gateway doctor --fix'"
-            )
+            _, from_version, to_version = config_migration
+            message = "config: out of date"
+            if from_version != to_version:
+                message += f" (config_version {from_version} -> {to_version})"
+            print(f"{message}. Run 'gateway doctor --fix'.")
 
     if health_failed:
         if json_output:
@@ -1606,9 +1608,6 @@ def gateway_channels(
         praisonai gateway channels --probe
         praisonai gateway channels --available
     """
-    import os
-    import yaml
-
     if ctx.invoked_subcommand is not None:
         return
 
@@ -1643,14 +1642,7 @@ def gateway_channels(
 
     config = _resolve_doctor_config(config)
 
-    if not os.path.exists(config):
-        print(f"Error: Config file not found: {config}")
-        raise typer.Exit(1)
-
-    with open(config) as f:
-        cfg = yaml.safe_load(f) or {}
-
-    channels = cfg.get("channels", {})
+    channels = _load_channels(config)
 
     if not channels:
         print("No channels configured.")
@@ -2157,18 +2149,9 @@ def gateway_send(
     """
     import os
     import asyncio
-    import yaml
 
     config = _resolve_doctor_config(config)
-
-    if not os.path.exists(config):
-        print(f"Error: Config file not found: {config}")
-        raise typer.Exit(1)
-
-    with open(config) as f:
-        cfg = yaml.safe_load(f) or {}
-
-    channels_cfg = cfg.get("channels", {})
+    channels_cfg = _load_channels(config)
     ch_cfg = channels_cfg.get(channel)
 
     if not ch_cfg:
@@ -2317,9 +2300,13 @@ def gateway_config(
     if not resolved and not export:
         resolved = True
 
-    text = export_effective_config(
-        host, port, config_file=config, redact=not no_redact
-    )
+    try:
+        text = export_effective_config(
+            host, port, config_file=config, redact=not no_redact
+        )
+    except ValueError as exc:
+        print(f"Could not resolve gateway config: {exc}", file=sys.stderr)
+        raise typer.Exit(1) from exc
 
     if export:
         from pathlib import Path

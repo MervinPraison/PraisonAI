@@ -350,18 +350,27 @@ def estimate_message_tokens(message: Dict[str, Any], use_accurate: bool = False)
     # ``tool_calls`` may be present but None (e.g. OpenAI SDK ``model_dump()``),
     # and some providers return ``arguments`` as a dict rather than a JSON string.
     for tool_call in message.get("tool_calls") or []:
+        # SDK calls can reach the estimator before serialization.
         if isinstance(tool_call, dict):
-            # Function name and arguments
             func = tool_call.get("function") or {}
-            total += estimate_fn(str(func.get("name") or ""))
+        else:
+            func = getattr(tool_call, "function", None)
+            if func is None:
+                continue
+        if isinstance(func, dict):
+            name = func.get("name")
             arguments = func.get("arguments")
-            if arguments is None:
-                arguments = ""
-            elif not isinstance(arguments, str):
-                arguments = json.dumps(arguments, default=str)
-            total += estimate_fn(arguments)
-            total += 10  # Overhead for tool call structure
-    
+        else:
+            name = getattr(func, "name", None)
+            arguments = getattr(func, "arguments", None)
+        total += estimate_fn(str(name or ""))
+        if arguments is None:
+            arguments = ""
+        elif not isinstance(arguments, str):
+            arguments = json.dumps(arguments, default=str)
+        total += estimate_fn(arguments)
+        total += 10  # Overhead for tool call structure
+
     # Tool call ID (for tool responses)
     if "tool_call_id" in message:
         total += 10
@@ -428,9 +437,14 @@ def estimate_tool_schema_tokens(
         total = 0
         for tool in tools:
             if isinstance(tool, dict):
-                total += estimate_fn(json.dumps(tool))
-            else:
-                total += 100  # Default estimate per tool
+                try:
+                    tool_json = json.dumps(tool)
+                except (TypeError, ValueError):
+                    pass  # This schema caused the batch serialization failure.
+                else:
+                    total += estimate_fn(tool_json)
+                    continue
+            total += 100  # Default estimate per tool
         return total
 
 
