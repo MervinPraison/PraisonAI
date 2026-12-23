@@ -145,6 +145,26 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
     return config
 
 
+def _strip_yaml_run_session_keys(config: dict) -> dict:
+    """Drop CLI run-session keys from agent YAML before validation/execution."""
+    if not isinstance(config, dict):
+        return config
+    keys = frozenset(
+        {"session", "session_id", "create_session", "require_existing_session"}
+    )
+    out = dict(config)
+    for key in keys:
+        out.pop(key, None)
+    nested = out.get("run")
+    if isinstance(nested, dict):
+        cleaned = {k: v for k, v in nested.items() if k not in keys}
+        if cleaned:
+            out["run"] = cleaned
+        else:
+            out.pop("run", None)
+    return out
+
+
 def _get_default_adapter_registry():
     """Lazy import for the adapter registry — defers entry-point discovery."""
     from .framework_adapters.registry import get_default_registry
@@ -1644,6 +1664,7 @@ class AgentsGenerator:
         # ConfigValidator agree within one run (multi-tenant isolation). See
         # _is_strict(); module-level callers still fall back to the env var.
         config = _normalize_yaml_config(config or {}, strict=self._is_strict())
+        config = _strip_yaml_run_session_keys(config)
 
         # Apply CLI config overrides to both paths (agent_yaml and agent_file)
         if self.cli_config:
