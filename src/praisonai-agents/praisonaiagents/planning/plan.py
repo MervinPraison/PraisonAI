@@ -19,6 +19,18 @@ from typing import List, Optional, Dict, Any, Literal
 
 logger = get_logger(__name__)
 
+
+def _parse_timestamp(value: Any) -> Optional[datetime]:
+    """Read a frontmatter timestamp (ISO string or YAML datetime)."""
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            logger.debug("Ignoring invalid plan timestamp %r", value)
+    return None
+
 @dataclass
 class PlanStep:
     """
@@ -233,29 +245,36 @@ class Plan:
         # Extract steps from markdown
         steps = []
         # Pattern to capture status icon and description
-        step_pattern = r'^\d+\.\s*([⬜🔄✅⏭️]?)\s*(.+?)$'
-        
+        # (the skipped icon is two code points: U+23ED plus U+FE0F)
+        step_pattern = r'^\d+\.\s*(⬜|🔄|✅|⏭️?)?\s*(.+?)$'
+
         # Map icons to status
         icon_to_status = {
             "⬜": "pending",
             "🔄": "in_progress",
             "✅": "completed",
             "⏭️": "skipped",
+            "⏭": "skipped",
             "": "pending"
         }
-        
+
         for match in re.finditer(step_pattern, markdown, re.MULTILINE):
-            icon = match.group(1).strip()
+            icon = (match.group(1) or "").strip()
             description = match.group(2).strip()
             status = icon_to_status.get(icon, "pending")
             steps.append(PlanStep(description=description, status=status))
-            
+
+        created_at = _parse_timestamp(data.get("created_at")) or datetime.now()
+        approved_at = _parse_timestamp(data.get("approved_at"))
+
         return cls(
             id=data.get("id", str(uuid.uuid4())[:8]),
             name=data.get("name", "Untitled Plan"),
             description=data.get("description", ""),
             steps=steps,
-            status=data.get("status", "draft")
+            status=data.get("status", "draft"),
+            created_at=created_at,
+            approved_at=approved_at,
         )
     
     def add_step(self, step: PlanStep) -> None:
