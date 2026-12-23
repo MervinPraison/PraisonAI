@@ -11,6 +11,7 @@ import json
 import pytest
 
 from praisonaiagents import Agent, AgentTeam, Task
+from praisonaiagents.agent.chat_mixin import _enter_turn, _exit_turn
 from praisonaiagents.errors import LLMError, ToolExecutionError
 from praisonaiagents.llm import LLMResponseError
 from praisonaiagents.model_harness import ScriptedModel
@@ -54,16 +55,20 @@ def scripted_agent(name, *turns):
 
     def chat(*args, **kwargs):
         runs, outcome = next_turn()
+        turn = _enter_turn(agent, None)
         for _ in range(runs):
             agent.execute_tool("pay", {"bill": "1"})
+        _exit_turn(agent, turn)
         if isinstance(outcome, _Raise):
             raise outcome.error
         return agent._none_after_failed_turn(outcome) if isinstance(outcome, Exception) else outcome
 
     async def achat(*args, **kwargs):
         runs, outcome = next_turn()
+        turn = _enter_turn(agent, None)
         for _ in range(runs):
             await agent.execute_tool_async("pay", {"bill": "1"})
+        _exit_turn(agent, turn)
         if isinstance(outcome, _Raise):
             raise outcome.error
         return await agent._anone_after_failed_turn(outcome) if isinstance(outcome, Exception) else outcome
@@ -317,3 +322,33 @@ def test_empty_reply_after_a_tool_with_a_real_agent_turn(entry):
 
     assert paid == ["1"]
     assert "did not produce any output" in result["task_errors"][task.id]
+
+
+@pytest.mark.parametrize("order", [("one", "two"), ("two", "one")])
+def test_tool_of_a_parallel_task_does_not_block_a_safe_retry(order):
+    """Two tasks share the agent: only the one that ran the tool is final."""
+    paid, asked = [], []
+
+    def pay(bill: str) -> str:
+        """Pay a bill."""
+        paid.append(bill)
+        return "paid"
+
+    def reply(request):
+        if "JOB one" in str(request.user_messages[-1]):
+            asked.append("one")
+            return "" if len(asked) == 1 else "one done"
+        return "two done" if request.tool_results else ScriptedModel.tool_call("pay", {"bill": "2"})
+
+    agent = Agent(name="w", instructions="x", llm=ScriptedModel([reply] * 8), tools=[pay], output="silent")
+    tasks = [
+        Task(name=n, description=f"JOB {n}", expected_output="r", agent=agent,
+             async_execution=True, retry_delay=0, on_error="continue")
+        for n in order
+    ]
+
+    result = run(AgentTeam(agents=[agent], tasks=tasks, output="silent"), "astart", return_dict=True)
+
+    assert set(result["task_status"].values()) == {"completed"}
+    assert (len(asked), paid) == (2, ["2"])
+    assert result["task_errors"] == {}

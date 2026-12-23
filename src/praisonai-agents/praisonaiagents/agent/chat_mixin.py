@@ -45,6 +45,10 @@ _turns_lock = threading.Lock()
 # into tool worker threads with the context, so each turn has its own counters and
 # overlapping turns on a shared agent never exhaust each other's limits.
 _turn_loop_guard = contextvars.ContextVar("praisonai_turn_loop_guard", default=None)
+
+# A caller (AgentTeam) binds a list here to read the tool counts of the turns it
+# started, also after they ended. Copied contexts share the list.
+_turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=None)
 # Agent whose streamed turn already records agent_start/agent_end, set while its
 # non-streaming chat() fallback runs so that turn is not recorded twice.
 _stream_traced_agent = contextvars.ContextVar("praisonai_stream_traced_agent", default=None)
@@ -119,7 +123,10 @@ def _enter_turn(agent, cancel):
     """Mark a ``chat``/``achat`` turn in flight and bind its cancel token to this context."""
     with _turns_lock:
         agent._turns_in_flight = getattr(agent, "_turns_in_flight", 0) + 1
-    return _active_turn_cancel.set((agent, cancel, {"tools": 0})), _turn_loop_guard.set([agent, None])
+    counters = {"tools": 0}
+    if (started := _turn_counters.get()) is not None:
+        started.append(counters)
+    return _active_turn_cancel.set((agent, cancel, counters)), _turn_loop_guard.set([agent, None])
 
 
 def _exit_turn(agent, ctx_token):

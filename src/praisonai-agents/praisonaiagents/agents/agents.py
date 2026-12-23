@@ -387,9 +387,17 @@ def _resolve_coroutine_sync(coro):
 _TERMINAL_ATTEMPT = object()
 
 
-def _agent_tool_runs(task):
-    """Tools the task's agent has ever started; a change means this attempt ran one."""
-    return getattr(getattr(task, "agent", None), "_tool_run_count", 0)
+@contextlib.contextmanager
+def _attempt_tool_check():
+    """Yield a check for whether a turn started in this block ran a tool."""
+    from ..agent.chat_mixin import _turn_counters
+
+    turns = []
+    token = _turn_counters.set(turns)
+    try:
+        yield lambda: any(turn["tools"] for turn in turns)
+    finally:
+        _turn_counters.reset(token)
 
 
 def _may_start_turn_again(error) -> bool:
@@ -2283,22 +2291,22 @@ class AgentTeam(SpawnAnnounceProtocol):
     def _attempt_execute_task(self, task_id, task):
         """Run one sync attempt of ``task_id``, turning non-fatal errors into retries."""
         task._last_agent_error = task._last_error = None
-        runs = _agent_tool_runs(task)
-        try:
-            task_output = self.execute_task(task_id)
-        except Exception as exc:
-            return self._handle_task_attempt_error(task_id, task, exc, _agent_tool_runs(task) != runs)
-        return self._check_attempt_output(task, task_output, _agent_tool_runs(task) != runs)
+        with _attempt_tool_check() as tool_ran:
+            try:
+                task_output = self.execute_task(task_id)
+            except Exception as exc:
+                return self._handle_task_attempt_error(task_id, task, exc, tool_ran())
+            return self._check_attempt_output(task, task_output, tool_ran())
 
     async def _aattempt_execute_task(self, task_id, task):
         """Run one async attempt of ``task_id``, turning non-fatal errors into retries."""
         task._last_agent_error = task._last_error = None
-        runs = _agent_tool_runs(task)
-        try:
-            task_output = await self.aexecute_task(task_id)
-        except Exception as exc:
-            return self._handle_task_attempt_error(task_id, task, exc, _agent_tool_runs(task) != runs)
-        return self._check_attempt_output(task, task_output, _agent_tool_runs(task) != runs)
+        with _attempt_tool_check() as tool_ran:
+            try:
+                task_output = await self.aexecute_task(task_id)
+            except Exception as exc:
+                return self._handle_task_attempt_error(task_id, task, exc, tool_ran())
+            return self._check_attempt_output(task, task_output, tool_ran())
 
     def _graceful_dependents(self, failed_task) -> set[int]:
         """Return the direct dependents that opted into continuing."""
