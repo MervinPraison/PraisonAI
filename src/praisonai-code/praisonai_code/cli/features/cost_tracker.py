@@ -73,26 +73,53 @@ DEFAULT_PRICING: Dict[str, ModelPricing] = {
 }
 
 
-def _litellm_pricing(name: str) -> Optional[ModelPricing]:
-    """Look up ``name`` in litellm's bundled price map (lazy import)."""
+def _data_file_entry(name: str) -> Any:
+    """``name``'s own entry in litellm's price data, without importing litellm."""
+    try:
+        from praisonaiagents.context.budgeter import litellm_model_info
+
+        entry = litellm_model_info(name)
+        # For an unknown "provider/model" the reader answers with "model";
+        # get_pricing looks that name up itself, so it does not count here.
+        if "/" in name and entry is litellm_model_info(name.rsplit("/", 1)[-1]):
+            return None
+        return entry
+    except Exception:
+        return None
+
+
+def _imported_entry(name: str) -> Any:
+    """``name``'s entry in the price map of the imported litellm."""
     try:
         import litellm
 
-        entry = litellm.model_cost.get(name)
+        return litellm.model_cost.get(name)
     except Exception:
         return None
-    if not isinstance(entry, dict):
-        return None
-    in_cost = entry.get("input_cost_per_token")
-    out_cost = entry.get("output_cost_per_token")
-    if in_cost is None or out_cost is None:
-        return None
-    return ModelPricing(
-        name,
-        round(in_cost * 1_000_000, 6),
-        round(out_cost * 1_000_000, 6),
-        entry.get("max_input_tokens") or 128000,
-    )
+
+
+def _litellm_pricing(name: str) -> Optional[ModelPricing]:
+    """Look up ``name`` in litellm's price map.
+
+    The data file comes first: importing litellm takes seconds and would hold
+    up the exit of a short CLI run. The import stays as the fallback, since
+    litellm fills in some prices as it loads (``claude-opus-latest``).
+    """
+    for lookup in (_data_file_entry, _imported_entry):
+        entry = lookup(name)
+        if not isinstance(entry, dict):
+            continue
+        in_cost = entry.get("input_cost_per_token")
+        out_cost = entry.get("output_cost_per_token")
+        if in_cost is None or out_cost is None:
+            continue
+        return ModelPricing(
+            name,
+            round(in_cost * 1_000_000, 6),
+            round(out_cost * 1_000_000, 6),
+            entry.get("max_input_tokens") or 128000,
+        )
+    return None
 
 
 def get_pricing(model_name: str) -> ModelPricing:
