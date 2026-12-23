@@ -16,7 +16,7 @@ from pathlib import Path
 from .._logging import get_logger
 from ..agent.agent import Agent
 from ..llm.model_providers import DEFAULT_MODEL
-from .workflows import Workflow, route, parallel, loop, repeat, Include, include, _branch_prompt_position
+from .workflows import Workflow, route, parallel, loop, repeat, Include, include
 from ..task.task import Task
 
 logger = get_logger(__name__)
@@ -927,7 +927,7 @@ class YAMLWorkflowParser:
         if 'route' in step_data:
             return self._parse_route_step(step_data)
         elif 'parallel' in step_data:
-            return self._parse_parallel_step(step_data, index)
+            return self._parse_parallel_step(step_data)
         elif 'loop' in step_data:
             return self._parse_loop_step(step_data)
         elif 'repeat' in step_data:
@@ -986,6 +986,8 @@ class YAMLWorkflowParser:
         )
         if action:
             task._yaml_has_action = True
+        else:
+            task._yaml_default_action = True
         return task
 
     def _parse_include_step(self, step_data: Dict) -> Include:
@@ -1080,13 +1082,12 @@ class YAMLWorkflowParser:
         
         return route(routes)
     
-    def _parse_parallel_step(self, step_data: Dict, index: int = 0) -> Dict:
+    def _parse_parallel_step(self, step_data: Dict) -> Dict:
         """
         Parse a parallel pattern step.
         
         Args:
             step_data: Step definition with 'parallel' key
-            index: Position of this parallel block among its sibling steps
             
         Returns:
             Parallel pattern object
@@ -1097,10 +1098,9 @@ class YAMLWorkflowParser:
         parallel_steps = []
         for item in parallel_config:
             if isinstance(item, dict) and item.get('agent') in self._agents:
-                parallel_steps.append(self._parse_agent_step(
-                    item, len(parallel_steps),
-                    position=_branch_prompt_position(self._agents[item['agent']], index),
-                ))
+                # position 0: only the run knows whether earlier output exists, so
+                # a specialized agent's default prompt is settled there.
+                parallel_steps.append(self._parse_agent_step(item, len(parallel_steps), position=0))
 
         # Forward optional fan-out controls so YAML has parity with the Python
         # API. context defaults to "full" (exact pass-through, no data loss);

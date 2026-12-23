@@ -343,3 +343,35 @@ def test_yaml_branches_share_the_default_and_keep_explicit_actions(monkeypatch, 
     assert seen["O"] == default
     assert seen["T"] == default
     assert seen["H"].startswith("Explicit INPUT")
+
+
+_VOICES = """
+name: flow
+agents:
+  lead: {role: L, goal: g, instructions: i}
+  one: {agent: AudioAgent, llm: openai/tts-1, role: O, goal: g}
+  two: {agent: AudioAgent, llm: openai/tts-1, role: T, goal: g}
+steps:
+%s  - if:
+      condition: "1 == 1"
+      then:
+        - parallel:
+            - agent: one
+              name: first voice
+            - agent: two
+              name: second voice
+"""
+
+
+@pytest.mark.parametrize("lead, spoken", [
+    ("", "INPUT"), ("  - agent: lead\n", "lead-out"),
+], ids=["first", "mid_flow"])
+def test_named_yaml_voices_opening_an_if_read_only_the_earlier_output(monkeypatch, lead, spoken):
+    from praisonaiagents import Agent
+    from praisonaiagents.agent.audio_agent import AudioAgent
+
+    heard = []
+    monkeypatch.setattr(Agent, "chat", lambda self, prompt, **kw: "lead-out")
+    monkeypatch.setattr(AudioAgent, "speech", lambda self, text, **kw: heard.append(text) or "file.mp3")
+    YAMLWorkflowParser().parse_string(_VOICES % lead).start("INPUT")
+    assert heard == [spoken] * 2
