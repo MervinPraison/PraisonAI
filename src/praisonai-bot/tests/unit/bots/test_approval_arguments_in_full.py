@@ -113,8 +113,8 @@ def free_text_reads_as_approval(monkeypatch):
         monkeypatch.setattr(f"praisonai_bot.bots._{name}_approval.classify_with_llm", verdict)
 
 
-def ask(approval, arguments):
-    request = ApprovalRequest("execute_command", arguments, "critical", agent_name="ops-bot")
+def ask(approval, arguments, agent_name="ops-bot"):
+    request = ApprovalRequest("execute_command", arguments, "critical", agent_name=agent_name)
     return asyncio.run(approval.request_approval(request))
 
 
@@ -135,8 +135,10 @@ def test_arguments_that_fit_are_shown_in_full(chat):
     ({"cmd": "echo `date` *a_b[c](d)* <!channel> &amp;"}, "cmd: echo `date` *a_b[c](d)* <!channel> &amp;"),
     ({"text": "```sh\nmake\n```", "n": 1}, "text: ```sh\n  make\n  ```\nn: 1"),
     # The second line of a value does not look like the argument "path".
-    ({"path": "/etc/hosts", "text": "x\rpath: /tmp/x"}, "path: /etc/hosts\ntext: x\n  path: /tmp/x"),
-], ids=["no arguments", "nested", "markup", "code block", "second line"])
+    ({"path": "/etc/hosts", "text": "x\npath: /tmp/x"}, "path: /etc/hosts\ntext: x\n  path: /tmp/x"),
+    # A chat would drop these, or show the end of the text first.
+    ({"cmd": "a\rb\0c\u200bd\u202ee\ud83d"}, r"cmd: a\rb\x00c\u200bd\u202ee\ud83d"),
+], ids=["no arguments", "nested", "markup", "code block", "second line", "hidden characters"])
 @pytest.mark.parametrize("chat", CHATS)
 def test_every_value_is_readable(chat, arguments, block):
     approval = chat("yes")
@@ -190,6 +192,14 @@ def test_any_length_is_shown_in_full_or_deny_only(chat, character):
             assert decision.reason == APPROVAL_TRUNCATED_NOTE
 
 
+@pytest.mark.parametrize("chat", CHATS)
+def test_a_long_agent_name_does_not_make_the_chat_refuse_the_message(chat):
+    for length in range(2300, 3900, 100):
+        decision = ask(chat("yes"), {"command": "x" * length}, agent_name="A" * 600)
+
+        assert decision.approved or decision.reason == APPROVAL_TRUNCATED_NOTE
+
+
 def test_the_durable_store_records_the_denial(tmp_path):
     store = ApprovalStore(path=str(tmp_path / "approvals.sqlite"))
     request = ApprovalRequest("execute_command", {"command": COMMAND * 8}, "critical")
@@ -225,3 +235,11 @@ def test_http_page_shows_arguments_of_any_length():
     info = {"tool_name": "execute_command", "arguments": {"command": command}}
 
     assert f"<code>{html.escape(command)}</code>" in HTTPApproval()._build_html("r1", info)
+
+
+def test_http_page_shows_hidden_characters():
+    info = {"tool_name": "execute_command", "arguments": {"command": "a\rb\u202ec\ud83d"}}
+
+    # A lone surrogate made the page fail before.
+    page = HTTPApproval()._build_html("r1", info).encode("utf-8").decode("utf-8")
+    assert r"<code>a\rb\u202ec\ud83d</code>" in page

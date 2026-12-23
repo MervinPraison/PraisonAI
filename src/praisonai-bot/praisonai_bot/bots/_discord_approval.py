@@ -169,7 +169,7 @@ class DiscordApproval(DurableApprovalMixin):
             # 1. Post approval embed
             embed = self._build_embed(request)
             content = self._build_fallback_text(request)
-            _, deny_only = format_arguments(request.arguments)
+            _, deny_only = format_arguments(request)
 
             try:
                 post_data = await self._discord_api("POST",
@@ -225,7 +225,7 @@ class DiscordApproval(DurableApprovalMixin):
             "low": 0x00FF00,
         }
 
-        args_text, deny_only = format_arguments(request.arguments)
+        args_text, deny_only = format_arguments(request)
         hint = "Reply no to deny" if deny_only else "Reply yes/no, or with modifications (e.g. 'yes, but use ~/Downloads')"
 
         fields = [
@@ -244,7 +244,7 @@ class DiscordApproval(DurableApprovalMixin):
         }
 
     def _build_fallback_text(self, request) -> str:
-        _, deny_only = format_arguments(request.arguments)
+        _, deny_only = format_arguments(request)
         return (
             f"🔒 Tool Approval Required: `{request.tool_name}` "
             f"(risk: {request.risk_level}). "

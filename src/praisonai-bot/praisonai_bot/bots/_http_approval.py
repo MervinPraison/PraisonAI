@@ -34,6 +34,7 @@ from ._approval_base import (
     DurableApprovalMixin,
     is_authorized_actor,
     normalize_approvers,
+    visible,
 )
 
 logger = logging.getLogger(__name__)
@@ -214,8 +215,8 @@ class HTTPApproval(DurableApprovalMixin):
 
         args_html = ""
         for k, v in arguments.items():
-            val_str = html_module.escape(str(v))
-            key_str = html_module.escape(str(k))
+            val_str = html_module.escape(visible(v))
+            key_str = html_module.escape(visible(k))
             args_html += f"<tr><td><code>{key_str}</code></td><td><code>{val_str}</code></td></tr>"
 
         risk_colors = {
@@ -230,7 +231,7 @@ class HTTPApproval(DurableApprovalMixin):
 body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 600px; margin: 40px auto; padding: 20px; background: #1a1a2e; color: #eee; }}
 h1 {{ color: #fff; }} table {{ width: 100%; border-collapse: collapse; margin: 16px 0; }}
 td {{ padding: 8px; border-bottom: 1px solid #333; }} code {{ background: #2a2a4a; padding: 2px 6px; border-radius: 3px; }}
-td + td code {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
+td code {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
 .risk {{ display: inline-block; padding: 4px 12px; border-radius: 4px; font-weight: bold; color: #fff; background: {risk_color}; }}
 .buttons {{ display: flex; gap: 12px; margin-top: 24px; }}
 .btn {{ padding: 12px 32px; border: none; border-radius: 6px; font-size: 16px; cursor: pointer; font-weight: bold; }}

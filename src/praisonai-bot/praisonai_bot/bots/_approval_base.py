@@ -11,6 +11,7 @@ This is an internal module — end users import the concrete classes.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import replace
 from typing import Any, Iterable, List, Optional, Set, Tuple, Union
@@ -85,20 +86,32 @@ def is_authorized_actor(
     return actor is not None and str(actor) in allowed_approvers
 
 
-def format_arguments(arguments: dict, limit: int = 3500, escape=str) -> tuple[str, bool]:
-    """Return tool arguments as a code block, and whether the request is deny-only.
+# Characters that a chat or a browser hides, drops or uses to reorder text.
+_HIDDEN = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff\ud800-\udfff"
+    r"\U000e0000-\U000e007f]"
+)
+
+
+def visible(value: Any) -> str:
+    """Return *value* as text, with hidden characters as escapes such as ``\\r``."""
+    return _HIDDEN.sub(lambda match: ascii(match[0])[1:-1], str(value))
+
+
+def format_arguments(request: Any, limit: int = 3900, escape=str) -> tuple[str, bool]:
+    """Return the tool arguments as a code block, and whether the request is deny-only.
 
     A reviewer must be able to read everything they approve. If the block is over
     *limit*, only its start is shown and the caller must neither offer nor accept an
     approval. The default fits a Telegram message or a Discord embed (4096 characters).
     """
+    limit -= len(request.tool_name) + len(request.agent_name or "")  # they are in the message too
     # Indented, the further lines of a value can't pass for another argument.
-    lines = ["\n  ".join(f"{key}: {value}".splitlines()) for key, value in arguments.items()]
+    lines = [visible(f"{key}: {value}").replace("\n", "\n  ") for key, value in request.arguments.items()]
     # A ``` in a value must not end the code block.
     text = "\n".join(lines).replace("``", "`\u200b`") or "(none)"
     block = f"```\n{escape(text)}\n```"
-    # Telegram counts UTF-16 units; the arguments can hold a lone surrogate.
-    if len(block.encode("utf-16-le", "surrogatepass")) // 2 <= limit:
+    if len(block.encode("utf-16-le")) // 2 <= limit:  # Telegram counts UTF-16 units
         return block, False
     from praisonaiagents.bots.presentation import APPROVAL_TRUNCATED_NOTE
     return f"```\n{escape(text[:500])}...\n```\n{APPROVAL_TRUNCATED_NOTE}", True

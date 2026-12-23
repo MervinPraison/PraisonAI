@@ -227,7 +227,7 @@ class SlackApproval(DurableApprovalMixin):
 
     def _format_arguments(self, request) -> tuple[str, bool]:
         # A section takes 3000 characters. Slack parses &, < and > even in a code block.
-        return format_arguments(request.arguments, 2700, lambda s: html.escape(s, quote=False))
+        return format_arguments(request, 2900, lambda s: html.escape(s, quote=False))
 
     def _build_blocks(self, request) -> List[Dict[str, Any]]:
         """Build Slack Block Kit blocks for the approval message."""

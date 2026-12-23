@@ -157,7 +157,7 @@ class TelegramApproval(DurableApprovalMixin):
             # 1. Send approval message with inline keyboard
             text = self._build_message_text(request)
             keyboard = self._build_inline_keyboard(request)
-            _, deny_only = format_arguments(request.arguments)
+            _, deny_only = format_arguments(request)
 
             try:
                 post_data = await self._telegram_api("sendMessage", {
@@ -216,7 +216,7 @@ class TelegramApproval(DurableApprovalMixin):
         }
         emoji = risk_emoji.get(request.risk_level, "⚪")
 
-        args_text, _ = format_arguments(request.arguments)
+        args_text, _ = format_arguments(request)
 
         agent_line = f"\n*Agent:* {request.agent_name}" if request.agent_name else ""
 
@@ -230,7 +230,7 @@ class TelegramApproval(DurableApprovalMixin):
 
     def _build_inline_keyboard(self, request) -> Dict[str, Any]:
         """Build Telegram InlineKeyboardMarkup JSON."""
-        _, deny_only = format_arguments(request.arguments)
+        _, deny_only = format_arguments(request)
         approve = [] if deny_only else [{"text": "✅ Approve", "callback_data": "approve"}]
         return {
             "inline_keyboard": [
