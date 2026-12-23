@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use crate::context::{estimate_tokens_heuristic, get_model_limit};
 use crate::embedding::best_first;
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
 use crate::knowledge::{
@@ -410,30 +411,14 @@ impl TokenBudget {
     }
 }
 
-/// Get model context window size.
+/// Get model context window size. Same as [`get_model_limit`].
 pub fn get_model_context_window(model: &str) -> usize {
-    let bare = model.rsplit('/').next().unwrap_or(model);
-    match bare {
-        m if m.starts_with("gpt-6") => 922_000,
-        m if m.starts_with("gpt-5") => 272_000,
-        m if m.starts_with("gpt-4.1") => 1_047_576,
-        m if m.starts_with("o3") || m.starts_with("o4") => 200_000,
-        m if m.contains("gpt-4o") => 128000,
-        m if m.contains("gpt-4-turbo") => 128000,
-        m if m.contains("gpt-4") => 8192,
-        m if m.contains("gpt-3.5") => 16385,
-        m if m.contains("claude-3") => 200000,
-        m if m.contains("claude-2") => 100000,
-        m if m.contains("gemini-1.5") => 1000000,
-        m if m.contains("gemini-pro") => 32768,
-        _ => 8192, // Default
-    }
+    get_model_limit(model)
 }
 
-/// Estimate token count for text.
+/// Estimate token count for text. Same as [`estimate_tokens_heuristic`].
 pub fn estimate_tokens(text: &str) -> usize {
-    // Rough estimate: ~4 characters per token
-    (text.len() + 3) / 4
+    estimate_tokens_heuristic(text)
 }
 
 // =============================================================================
@@ -793,13 +778,16 @@ pub fn truncate_context(context: &str, max_tokens: usize) -> String {
     if max_tokens == 0 {
         return String::new();
     }
-    // A byte count (4 per token). Walk back to a character boundary, because
-    // slicing inside a multi-byte character would panic.
-    let mut end = max_tokens.saturating_mul(4).min(context.len()).saturating_sub(MARK.len());
-    while !context.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{MARK}", &context[..end])
+    let cut_at = |end: usize| format!("{}{MARK}", &context[..end]);
+    // No character is less than a quarter of a token.
+    let ends: Vec<usize> = context
+        .char_indices()
+        .map(|(start, _)| start)
+        .take(max_tokens.saturating_mul(4))
+        .collect();
+    let fitting = ends.partition_point(|&end| estimate_tokens(&cut_at(end)) <= max_tokens);
+    // The mark alone, at position 0, is one token and always fits.
+    cut_at(ends[..fitting].last().copied().unwrap_or(0))
 }
 
 /// Drop chunks that repeat an earlier one.
@@ -1140,7 +1128,8 @@ mod tests {
             let chunks = texts.iter().map(|t| ContextChunk::new(t.as_str(), "s", 1.0)).collect();
             let context = build_context(&fit_chunks(chunks, budget));
             assert!(estimate_tokens(&context) <= budget, "{budget}: {context}");
-            assert_eq!(context.is_empty(), budget < 4, "{budget}: {context}");
+            // 2 tokens for "[1] ", and 3 for one character with "...".
+            assert_eq!(context.is_empty(), budget < 5, "{budget}: {context}");
         }
         // The long second chunk is skipped and the numbers stay consecutive.
         let chunks = texts.iter().skip(1).rev().map(|t| ContextChunk::new(t.as_str(), "s", 1.0));
