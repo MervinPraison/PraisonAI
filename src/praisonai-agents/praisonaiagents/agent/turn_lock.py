@@ -56,7 +56,8 @@ def _place():
 
 def _futures(call, args=()):
     """The futures and tasks that an asyncio callback acts on."""
-    held = [*args, call, getattr(call, "__self__", None), *getattr(call, "args", ())]
+    bound_args = call.args if isinstance(call, functools.partial) else ()
+    held = [*args, call, getattr(call, "__self__", None), *bound_args]
     for cell in getattr(call, "__closure__", None) or ():
         try:
             held.append(cell.cell_contents)

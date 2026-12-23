@@ -816,3 +816,21 @@ def test_the_error_follows_the_sdk_conventions():
     assert isinstance(error, RuntimeError) and isinstance(error, PraisonAIError)
     assert not error.is_retryable  # it cannot succeed until the caller's own turn ends
     assert str(pickle.loads(pickle.dumps(error))) == "boom"
+
+
+def test_an_unrelated_callable_timer_does_not_break_nested_turns():
+    class Callback:
+        args = None
+
+        def __call__(self):
+            pass
+
+    async def main():
+        outer, inner = Bot("outer"), Bot("inner")
+        timer = asyncio.get_running_loop().call_later(10, Callback())
+        try:
+            assert await outer.achat(inner.achat) == "inner"
+        finally:
+            timer.cancel()
+
+    asyncio.run(main())
