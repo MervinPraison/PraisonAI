@@ -116,7 +116,7 @@ Documentation site: the PraisonAIDocs repository, docs/rust/ (Mintlify)
 |--------|---------|-------|
 | `agent/` | `Agent`, `AgentBuilder`; the loop (`run.rs`), its controls (`controls.rs`), events, agent as a tool | Works |
 | `tools/` | `Tool`, `ToolRegistry`, `FunctionTool`; runtime half of `#[tool]` | Works |
-| `llm/` | `LlmProvider`, `OpenAiProvider`, `MockLlmProvider`; the HTTP transport, also used by `embedding/` | Works |
+| `llm/` | `LlmProvider`, `OpenAiProvider`, `AnthropicProvider`, `GeminiProvider`, `MockLlmProvider`; the HTTP transport, also used by `embedding/` | Works |
 | `failover/` | `FailoverProvider`: several models or keys behind one `LlmProvider` | Works |
 | `sse.rs` | Event-stream parser for `llm/` and `mcp/` | Works |
 | `memory/` | `MemoryAdapter`, in-process conversation history | Works; no long-term backend |
@@ -188,6 +188,8 @@ impl Agent {
     pub async fn run(&self, task: &str) -> Result<String>;          // same as chat
     pub async fn execute(&self, prompt: &str) -> Result<RunOutput>; // plus finish reason, usage, tool calls
     pub fn execute_stream(&self, prompt: &str) -> AgentEventStream; // the same, as it happens
+    // The answer as a `T`, checked against a JSON schema.
+    pub async fn execute_structured<T>(&self, prompt: &str, schema: &OutputSchema) -> Result<(T, RunOutput)>;
 
     pub async fn add_tool(&self, tool: impl Tool + 'static);
     pub async fn try_add_tool(&self, tool: impl Tool + 'static) -> Result<()>; // refuses duplicates
@@ -203,6 +205,7 @@ Rules of the loop:
 - A tool that is unknown, gets unusable arguments, fails, times out or panics is reported to the model; the run goes on.
 - History changes only when a run succeeds, and then by the whole turn. Dropping the future cancels the run.
 - More than `max_iterations` model calls (default 10) is `Error::MaxIterations`, which holds what was done.
+- With an output schema, answers are checked here even if the provider enforces it. A wrong one goes back to the model without running tools again; after `max_retries` of the output guardrails, or if it was cut off, the run fails with `Error::InvalidOutput`. Order: schema, guardrails, `AfterAgent` hooks, and the schema again if they changed the answer.
 
 ### 4.2 AgentBuilder
 
@@ -233,6 +236,7 @@ impl AgentBuilder {
     pub fn require_approval(self, tool: impl Into<String>, risk: RiskLevel) -> Self;
     pub fn approver(self, approver: impl Approver + 'static) -> Self;
     pub fn context_config(self, config: ContextConfig) -> Self; // trim requests, not history
+    pub fn output_schema(self, schema: OutputSchema) -> Self;   // answers are JSON that matches
 
     pub fn build(self) -> Result<Agent>;                        // rejects settings that cannot work
 }
@@ -356,6 +360,10 @@ pub trait LlmProvider: Send + Sync {
     async fn chat(&self, messages: &[Message], tools: Option<&[ToolDefinition]>) -> Result<LlmResponse>;
     async fn chat_stream(..) -> Result<Box<dyn Stream<Item = Result<String>> + Send + Unpin>>;
     async fn chat_events(..) -> Result<LlmEventStream> { .. } // default: one `chat` call
+    // What agents call. The defaults pass on to `chat` and `chat_events`.
+    async fn respond(&self, request: LlmRequest<'_>) -> Result<LlmResponse> { .. }
+    async fn respond_events(&self, request: LlmRequest<'_>) -> Result<LlmEventStream> { .. }
+    fn supports_output_schema(&self, request: &LlmRequest<'_>) -> bool { false } // if not, agents ask for the JSON in words
     fn model(&self) -> &str;
 }
 
@@ -367,7 +375,9 @@ pub struct Message {
 }
 ```
 
-`LlmConfig` (for `OpenAiProvider`, or `AgentBuilder::llm_config`) has the model, key, base URL, sampling options, and:
+An agent picks its provider with `provider_for(config)`: `anthropic/…` and `gemini/…` (or `google/…`) models use the vendor's own API, all others and every model behind a configured base URL use `OpenAiProvider`. A new model API is one file with a `Wire` (`llm/driver.rs`), which has the retries, deadlines and streaming.
+
+`LlmConfig` (for all of them, or `AgentBuilder::llm_config`) has the model, key, base URL, sampling options, and:
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
@@ -382,7 +392,7 @@ pub struct Message {
 
 - `error.llm_failure()` gives the `LlmFailure`: `kind`, `status`, `code`, `retry_after`, `request_id`.
 - `error.is_retryable()` says whether the same call can succeed later.
-- `error.partial_run()` gives what a run did before `Error::MaxIterations`.
+- `error.partial_run()` gives what a run did before `Error::MaxIterations`, `Error::InvalidOutput`, or a failure after tools had started.
 - `Error::Unsupported` means that there is no implementation, and names what to use instead.
 
 ---
@@ -493,6 +503,9 @@ praisonai-rust "What is 2+2?"
 
 # With specific model (before or after the subcommand)
 praisonai-rust --model gpt-6-luna "Explain quantum computing"
+
+# Only JSON that matches a schema on stdout, or exit code 1
+praisonai-rust --output-schema city.json "The largest city of Japan"
 
 # Jobs server
 praisonai-rust jobs --help
@@ -811,6 +824,7 @@ Every feature implemented must have a corresponding CLI representation:
 | Chat | `agent.chat(prompt)` | `praisonai-rust chat` |
 | Run workflow | `team.start(task)` | `praisonai-rust run workflow.yaml` |
 | Single prompt | `agent.execute_stream(prompt)` | `praisonai-rust "prompt"` |
+| Structured output | `.output_schema(schema)` | `praisonai-rust --output-schema file.json "prompt"` |
 | Jobs | `JobsClient` | `praisonai-rust jobs` |
 
 ---
@@ -918,7 +932,7 @@ use praisonai::workflows::{AgentFlow, Route, Parallel, Loop, Repeat, Process, St
 use praisonai::tools::{Tool, ToolRegistry, ToolResult, ToolDefinition};
 
 // LLM
-use praisonai::llm::{LlmProvider, LlmResponse, Message, MockLlmProvider, OpenAiProvider, Role};
+use praisonai::llm::{AnthropicProvider, GeminiProvider, LlmProvider, LlmResponse, Message, MockLlmProvider, OpenAiProvider, Role};
 
 // Memory
 use praisonai::memory::{Memory, MemoryAdapter, ConversationHistory};
@@ -943,6 +957,9 @@ use praisonai::error::{Error, LlmErrorKind, Result};
 | #[tool] macro | `praisonai-derive/src/lib.rs` |
 | LlmProvider | `praisonai/src/llm/mod.rs` |
 | OpenAiProvider | `praisonai/src/llm/openai.rs` |
+| AnthropicProvider | `praisonai/src/llm/anthropic.rs`, its schema rules in `anthropic/schema.rs` |
+| GeminiProvider | `praisonai/src/llm/gemini.rs` |
+| Provider for a model name | `praisonai/src/llm/route.rs` |
 | AgentTeam | `praisonai/src/workflows/mod.rs` |
 | AgentFlow | `praisonai/src/workflows/mod.rs` |
 | MemoryConfig | `praisonai/src/config.rs` |
@@ -962,7 +979,7 @@ What works is in the module table in section 3.1. Known gaps:
 | Feature | State |
 |---------|-------|
 | Long-term memory | No backend. `build` refuses `with_long_term()` |
-| Structured output (JSON schema) | Not implemented |
+| Structured output | JSON schemas of the keywords listed at `OutputSchema`; none are derived from Rust types |
 | Image input in messages | Not implemented; `VisionAgent` has its own calls |
 | Video, deep research, realtime voice, running code | `Error::Unsupported` |
 | Bots, gateway, sandbox | Traits only |
@@ -977,7 +994,9 @@ What works is in the module table in section 3.1. Known gaps:
 | Variable | Purpose | Default |
 |----------|---------|---------|
 | `OPENAI_API_KEY` | API key; also sent to a custom base URL, unless `api_key` is set (an empty one sends none) | Needed for OpenAI itself |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` | The same for `AnthropicProvider`, which reads no `OPENAI_` variable | Needed for Anthropic itself |
 | `OPENAI_BASE_URL` | OpenAI-compatible API base URL (falls back to legacy `OPENAI_API_BASE`, then `https://api.openai.com/v1`); an explicit `base_url` wins | - |
+| `GOOGLE_API_KEY`, `GEMINI_API_KEY` | API key for `GeminiProvider`; the first one set wins | Needed for Google itself |
 | `PRAISONAI_EMBEDDING_MODEL` | Embedding model, unless set in code | - |
 | `PRAISONAI_PLUGINS` | Plugins switch of the config loader in `parity/` | - |
 | `PRAISONAI_JOBS_API_KEY` | CLI only: key for `jobs` | - |

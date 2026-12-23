@@ -15,10 +15,11 @@ mod output;
 
 use std::io::{self, IsTerminal};
 use std::num::NonZeroU64;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 use praisonai::llm::DEFAULT_MODEL;
 use tracing_subscriber::EnvFilter;
 
@@ -46,6 +47,11 @@ struct Cli {
     /// decides about the logs
     #[arg(short, long, global = true)]
     verbose: bool,
+
+    /// JSON Schema file that the answer to a single prompt must match. Prints
+    /// only the JSON
+    #[arg(long, global = true, value_name = "FILE")]
+    output_schema: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -113,7 +119,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         prompt,
         model,
         verbose,
+        output_schema,
     } = cli;
+    if output_schema.is_some() && !matches!(command, None | Some(Commands::Prompt { .. })) {
+        let message = "--output-schema works only with a single prompt";
+        let error = Cli::command().error(ErrorKind::ArgumentConflict, message);
+        output::note(error.to_string()).await;
+        return Ok(ExitCode::from(2));
+    }
     match command {
         Some(Commands::Jobs {
             base_url,
@@ -124,9 +137,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             return commands::chat::run(model, instructions, verbose).await
         }
         Some(Commands::Run { file }) => commands::run::run(file, model, verbose).await?,
-        Some(Commands::Prompt { text }) => commands::prompt::run(text, model, verbose).await?,
+        Some(Commands::Prompt { text }) => {
+            commands::prompt::run(text, model, output_schema, verbose).await?
+        }
         None if prompt.is_empty() => Cli::command().print_help().map_err(output::stdout_error)?,
-        None => commands::prompt::run(prompt.join(" "), model, verbose).await?,
+        None => commands::prompt::run(prompt.join(" "), model, output_schema, verbose).await?,
     }
     Ok(ExitCode::SUCCESS)
 }

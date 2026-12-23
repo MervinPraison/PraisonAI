@@ -36,8 +36,10 @@ pub use events::{AgentEvent, AgentEventStream, RunOutput, ToolCallRecord};
 
 use std::sync::Arc;
 
-use crate::error::Result;
-use crate::llm::Message;
+use serde::de::DeserializeOwned;
+
+use crate::error::{Error, Result};
+use crate::llm::{Message, OutputSchema};
 use crate::tools::Tool;
 
 use events::Emitter;
@@ -114,7 +116,9 @@ impl Agent {
     /// # Errors
     ///
     /// [`Error::MaxIterations`](crate::Error::MaxIterations), which holds what
-    /// was done so far, if the model keeps calling tools; otherwise the error of
+    /// was done so far, if the model keeps calling tools;
+    /// [`Error::InvalidOutput`](crate::Error::InvalidOutput) if no answer matches
+    /// the agent's [`output_schema`](AgentBuilder::output_schema); otherwise the error of
     /// the model call, of the memory, or of a control that refused the run.
     pub async fn execute(&self, prompt: &str) -> Result<RunOutput> {
         self.execute_tracked(prompt, &Progress::default()).await
@@ -127,9 +131,77 @@ impl Agent {
         prompt: &str,
         progress: &Progress,
     ) -> Result<RunOutput> {
+        let schema = self.engine.output_schema.clone();
+        let prompt = prompt.to_string();
         Arc::clone(&self.engine)
-            .run(prompt.to_string(), Emitter::silent(), progress.clone())
+            .run(prompt, schema, Emitter::silent(), progress.clone())
             .await
+    }
+
+    /// Run a prompt and return its answer as a Rust value.
+    ///
+    /// The same run as [`execute`](Self::execute), with this schema in place of
+    /// the agent's own. See [`output_schema`](AgentBuilder::output_schema) for how
+    /// the answer is asked for and checked.
+    ///
+    /// ```rust,no_run
+    /// use praisonai::{Agent, OutputSchema};
+    /// use serde_json::json;
+    ///
+    /// #[derive(serde::Deserialize)]
+    /// struct City {
+    ///     name: String,
+    ///     population: u64,
+    /// }
+    ///
+    /// # async fn demo() -> praisonai::Result<()> {
+    /// let schema = OutputSchema::new("city", json!({
+    ///     "type": "object",
+    ///     "properties": {
+    ///         "name": {"type": "string"},
+    ///         "population": {"type": "integer", "minimum": 0}
+    ///     },
+    ///     "required": ["name", "population"],
+    ///     "additionalProperties": false
+    /// }));
+    /// let agent = Agent::simple("Be exact")?;
+    /// let (city, _run) = agent
+    ///     .execute_structured::<City>("The largest city of Japan", &schema)
+    ///     .await?;
+    /// println!("{}: {}", city.name, city.population);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Those of [`execute`](Self::execute), and
+    /// [`Error::Config`](crate::Error::Config) for a schema that cannot be
+    /// checked, before the model is asked. An answer that matches the schema but
+    /// not `T` is an [`Error::InvalidOutput`](crate::Error::InvalidOutput) too.
+    /// Asking again would not help, as schema and type contradict each other. The
+    /// turn is in the history then, because the run itself succeeded.
+    pub async fn execute_structured<T: DeserializeOwned>(
+        &self,
+        prompt: &str,
+        schema: &OutputSchema,
+    ) -> Result<(T, RunOutput)> {
+        schema.check()?;
+        let schema = Some(Arc::new(schema.clone()));
+        let (prompt, progress) = (prompt.to_string(), Progress::default());
+        let run = Arc::clone(&self.engine)
+            .run(prompt, schema, Emitter::silent(), progress)
+            .await?;
+        match serde_json::from_str(&run.content) {
+            Ok(value) => Ok((value, run)),
+            Err(error) => Err(Error::InvalidOutput {
+                problem: format!(
+                    "the answer matches the JSON schema but is not a {}: {error}",
+                    std::any::type_name::<T>()
+                ),
+                run: Box::new(run),
+            }),
+        }
     }
 
     /// Run a prompt and report progress as it happens.
@@ -159,7 +231,8 @@ impl Agent {
     pub fn execute_stream(&self, prompt: &str) -> AgentEventStream {
         let engine = Arc::clone(&self.engine);
         let prompt = prompt.to_string();
-        events::stream_run(|emitter| engine.run(prompt, emitter, Progress::default()))
+        let schema = engine.output_schema.clone();
+        events::stream_run(|emitter| engine.run(prompt, schema, emitter, Progress::default()))
     }
 
     /// Start a conversation (alias for chat)
