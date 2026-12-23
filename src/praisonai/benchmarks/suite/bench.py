@@ -37,6 +37,9 @@ import time
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import scenarios  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[3]  # src/praisonai/benchmarks/suite -> repository root
 IS_WIN = os.name == "nt"
@@ -67,6 +70,10 @@ PROFILES = {
                  conc_levels="1,4,16,32,128", conc_per_slot=50, soak_n=10000, history_turns=200,
                  first_task_runs=20, container=True, static=True, vulns=True, rust=True, npm=True),
 }
+# Opt-in: the routes, many-agent runs and command line that the 21 metrics leave out.
+PROFILES["scenarios"] = dict(
+    PROFILES["native"], aa="", footprint=False, workloads=",".join(["first_task", *scenarios.SCENARIOS]),
+    frameworks="praisonaiagents-B,praisonaiagents-C,openai-direct,praisonai-B,praisonai-C", many_rounds=7, cli_runs=10)
 
 BENCH_ENV = {
     # Telemetry and update checks off for every framework, so the comparison is
@@ -201,6 +208,19 @@ def summarize(values: list[float]) -> dict:
             "samples": [round(x, 4) for x in values if x is not None][:5000]}
 
 
+def rotated(items: list, r: int) -> list:
+    """Round r starts at a different target, so no target always runs first (or right after another)."""
+    k = r % len(items) if items else 0
+    return items[k:] + items[:k]
+
+
+def git_state(repo: Path) -> dict:
+    with contextlib.suppress(Exception):
+        return {"sha": run(["git", "-C", repo, "rev-parse", "HEAD"]).stdout.strip(),
+                "dirty": bool(run(["git", "-C", repo, "status", "--porcelain"]).stdout.strip())}
+    return {}
+
+
 def env_with(extra: dict | None = None, proxy_port: int | None = None) -> dict:
     e = dict(os.environ)
     e.update(BENCH_ENV)
@@ -224,8 +244,10 @@ def env_with(extra: dict | None = None, proxy_port: int | None = None) -> dict:
 class Toolchain:
     """Locates uv / the pinned Python and builds the tools venv."""
 
-    def __init__(self, work: Path, py_version: str):
+    def __init__(self, work: Path, py_version: str, wheels: Path | None = None):
         self.work = work
+        self.wheels = wheels  # prebuilt wheels kept between runs (--wheels), by commit
+        self._built: dict = {}
         self.uv = shutil.which("uv")
         self.py_version = py_version
         self.python = self._find_python()
@@ -250,21 +272,48 @@ class Toolchain:
              "--upgrade", "pip==26.3.1"], check=False)
         return path
 
+    def wheel(self, src: Path, repo: Path) -> Path:
+        """``src`` as a wheel: built once per run, or once per commit with --wheels (clean checkouts only)."""
+        if src not in self._built:
+            state = git_state(repo) if self.wheels else {}
+            keep = state.get("sha") and not state["dirty"]
+            out = (self.wheels / state["sha"][:12] if keep else self.work / "wheels" / str(len(self._built))) / src.name
+            if not list(out.glob("*.whl")):
+                log(f"building a wheel from {src}")
+                part = self.work / f"wheel-{len(self._built)}"
+                # Built from a copy: an in-place build writes to the checkout, and would pick up
+                # deleted modules from an older build/ folder there.
+                copy = part / src.name
+                skip = {"build", "dist", ".venv", "venv", "node_modules"}  # at the top level only
+                shutil.copytree(src, copy, symlinks=True, ignore=lambda d, names: {
+                    n for n in names if n == "__pycache__" or (Path(d) == src and (n in skip or n.endswith(".egg-info")))})
+                run([self.ensure_tools(), "-m", "pip", "wheel", "-q", "--no-deps", "-w", part, copy], timeout=900)
+                out.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(next(part.glob("*.whl")), out)
+            self._built[src] = next(out.glob("*.whl"))
+        return self._built[src]
+
     def ensure_tools(self) -> Path:
         if not venv_python(self.tools).exists():
             log("creating tools venv (pyperf, pip-audit, tiktoken, psutil)")
             self.make_venv(self.tools)
             run([venv_python(self.tools), "-m", "pip", "install", "-q", "--disable-pip-version-check",
                  "pyperf==2.11.0", "pip-audit==2.10.1", "tiktoken==0.14.0", "psutil==7.2.2"], check=False)
+            run([venv_python(self.tools), "-m", "pip", "install", "-q", "--disable-pip-version-check",
+                 "trustme==1.2.1"], check=False)  # certificates for the https scenarios
         return venv_python(self.tools)
 
 
 # -------------------------------------------------------------- mock server
 
 class Mock:
-    def __init__(self, live_upstream: str | None = None):
+    def __init__(self, live_upstream: str | None = None, tls_dir: Path | None = None):
         self.port = free_port()
+        self.tls_dir = tls_dir
         args = [sys.executable, "-I", HERE / "mockllm.py", "--port", str(self.port)]
+        if tls_dir:
+            self.tls_port = free_port()
+            args += ["--tls-port", str(self.tls_port), "--tls-cert", tls_dir / "server.pem"]
         if live_upstream:
             args += ["--upstream", live_upstream]
         self.proc = subprocess.Popen([str(a) for a in args], stdout=subprocess.DEVNULL,
@@ -290,8 +339,9 @@ class Mock:
     def stats(self) -> dict:
         return http_json(self.root + "/stats")
 
-    def reset(self) -> None:
-        http_json(self.root + "/reset", "POST")
+    def reset(self, **settings) -> None:
+        """Zero the counters; settings: delay_ms, tools, chunks (see mockllm.py)."""
+        http_json(self.root + "/reset?" + "&".join(f"{k}={v}" for k, v in settings.items()), "POST")
 
     def close(self) -> None:
         if self.proc.poll() is not None:
@@ -312,12 +362,15 @@ class PythonTarget:
         self.dir = work / self.id
         self.dir.mkdir(parents=True, exist_ok=True)
         self.venv = self.dir / "venv"
-        self.install = [s.replace("{repo}", str(REPO)) for s in spec["install"]]
+        self.repo = Path(spec.get("repo") or REPO)  # another local checkout with --checkout
+        self.install = [s.replace("{repo}", str(self.repo)) for s in spec["install"]]
         self.adapter = HERE / "adapters" / spec["adapter"]
         self.target_env = dict(spec.get("env") or {})  # per-target settings, e.g. PRAISONAI_NATIVE=1 for C
         self.result: dict = {"id": self.id, "label": spec["label"], "group": spec.get("group"),
                              "install_spec": spec["install"], "metrics": {}, "workloads": {},
                              "notes": [], "errors": []}
+        if any("{repo}" in s for s in spec["install"]):
+            self.result["checkout"] = git_state(self.repo)
         if self.target_env:
             self.result["target_env"] = dict(self.target_env)  # lets the report check what was asked
         self.mock: Mock | None = None
@@ -340,27 +393,36 @@ class PythonTarget:
         self.result["errors"].append({"where": where, "error": str(e)[:2000]})
 
     # ---------------------------------------------------- install & footprint
+    def build_wheels(self) -> None:
+        """A local source tree (B) is built into a wheel first, so its install is timed
+        and sized from a wheel exactly like the published release (A) is."""
+        built = [str(self.tc.wheel(Path(i), self.repo)) if Path(i).is_dir() else i for i in self.install]
+        if built != self.install:
+            self.result["notes"].append("local source built into a wheel before the timed install")
+            self.install = built
+
+    def install_only(self) -> None:
+        """Install without the footprint metrics (profiles with footprint=False)."""
+        self.build_wheels()
+        if self.tc.uv:
+            run([self.tc.uv, "venv", "-q", "-p", self.tc.python, self.venv])
+            run([self.tc.uv, "pip", "install", "-q", "--compile-bytecode", "-p", self.py, *self.install, "psutil==7.2.2"],
+                timeout=3600)
+        else:
+            self.tc.make_venv(self.venv)
+            run([self.py, "-m", "pip", "install", "-q", "--disable-pip-version-check", *self.install, "psutil==7.2.2"],
+                timeout=3600)
+        code = ("import json, sys; from importlib.metadata import version\n"
+                "print(json.dumps({n: version(n) for n in sys.argv[1:]}))")
+        self.result["versions"] = json.loads(run([self.py, "-c", code, *self.spec["primary"]]).stdout)
+
     def install_and_footprint(self) -> None:
         cfg = self.cfg
         pip_flags = ["--disable-pip-version-check", "--no-input", "--progress-bar", "off"]
         # Baseline: an empty venv with the same pip (subtracted from install size).
         base = self.tc.make_venv(self.dir / "base-venv")
         base_size, _ = dir_size(base)  # the whole environment, minus an empty one
-        # A local source tree (B) is built into a wheel first, so its install is timed
-        # and sized from a wheel exactly like the published release (A) is.
-        built = []
-        for item in self.install:
-            src = Path(item)
-            if src.is_dir():
-                out = self.dir / "local-wheel"
-                shutil.rmtree(out, ignore_errors=True)
-                run([venv_python(base), "-m", "pip", "wheel", "-q", "--no-deps", "-w", out, src], timeout=900)
-                built.append(str(next(out.glob("*.whl"))))
-            else:
-                built.append(item)
-        if built != self.install:
-            self.result["notes"].append("local source built into a wheel before the timed install")
-            self.install = built
+        self.build_wheels()
         shutil.rmtree(base, ignore_errors=True)
 
         uncached, cached = [], []
@@ -523,15 +585,24 @@ class PythonTarget:
         return None, {"status": "n/a: npx (Node.js) not available" if not npx else "error"}
 
     # -------------------------------------------------------------- runtime
-    def worker(self, workload: str, params: dict, timeout: int = 3600, cwd: Path | None = None) -> dict:
+    def base_env(self) -> dict:
+        extra = {**self.target_env, **({"BENCH_LIVE": "1"} if self.live else {})}
+        return env_with(extra, proxy_port=self.mock.port)
+
+    def worker(self, workload: str, params: dict, timeout: int = 3600, cwd: Path | None = None,
+               route: str | None = None, blocked_log: Path | None = None) -> dict:
+        """``route`` and ``blocked_log`` are for scenarios.py; the core workloads leave them out."""
         out = self.dir / f"w-{workload}-{time.time_ns()}.json"
         cmd = [self.py, HERE / "worker.py", "--adapter", self.adapter, "--workload", workload,
                "--base-url", self.mock.base_url, "--out", out, "--log", self.dir / f"log-{workload}.txt"]
         for k, v in params.items():
             cmd += ["--param", f"{k}={v}"]
-        extra = {**self.target_env, **({"BENCH_LIVE": "1"} if self.live else {})}
-        return run_worker(cmd, env=env_with(extra, proxy_port=self.mock.port),
-                          timeout=timeout, cwd=cwd or self.cwd, out=out)
+        env = self.base_env()
+        if route:
+            env = scenarios.route_env(env, route, self.mock, blocked_log)
+        if route in ("https", "stock"):
+            cmd += ["--target-url", f"https://127.0.0.1:{self.mock.tls_port}/v1" if route == "https" else ""]
+        return run_worker(cmd, env=env, timeout=timeout, cwd=cwd or self.cwd, out=out)
 
     def wants(self, workload: str) -> bool:
         return workload in self.spec.get("workloads", WORKLOAD_ORDER)
@@ -700,8 +771,8 @@ def environment_metadata(tc: Toolchain, profile: str, cfg: dict) -> dict:
     with contextlib.suppress(Exception):
         meta["benchmark_python_version"] = run([tc.python, "-c", "import sys;print(sys.version)"]).stdout.strip()
     with contextlib.suppress(Exception):
-        meta["git_sha"] = run(["git", "-C", REPO, "rev-parse", "HEAD"]).stdout.strip()
-        meta["git_dirty"] = bool(run(["git", "-C", REPO, "status", "--porcelain"]).stdout.strip())
+        state = git_state(REPO)
+        meta["git_sha"], meta["git_dirty"] = state["sha"], state["dirty"]
     with contextlib.suppress(Exception):
         meta["load_avg"] = os.getloadavg()
     if sys.platform.startswith("linux"):
@@ -799,21 +870,39 @@ def _run_benchmarks(args, work: Path) -> Path:
             cfg[k] = getattr(args, k)
     if args.container:
         cfg["container"] = True
+    for k in ("sweep_rounds", "many_levels", "delay_ms", "workloads"):
+        if getattr(args, k, None) is not None:
+            cfg[k] = getattr(args, k)
+    if args.repeats:
+        cfg.update(dict.fromkeys(("first_task_runs", "many_rounds", "cli_runs", "stock_rounds"), args.repeats))
+    cfg = {**scenarios.DEFAULTS, "sweep_rounds": 1, "footprint": True, **cfg}
+    selected = set(filter(None, (cfg.get("workloads") or "").split(","))) or set(WORKLOAD_ORDER)
+    if selected - set(WORKLOAD_ORDER) - set(scenarios.SCENARIOS):
+        sys.exit(f"unknown workloads: {sorted(selected - set(WORKLOAD_ORDER) - set(scenarios.SCENARIOS))}")
     spec = json.loads((HERE / "frameworks.json").read_text())
     wanted = (args.frameworks or cfg["frameworks"])
     names = set(wanted.split(","))
     comp = json.loads((HERE / "competitors.json").read_text())["frameworks"]
+    # --checkout LABEL=PATH: every target built from this checkout is also built from that one.
+    copies = []
+    for item in args.checkout or []:
+        label, _, path = item.partition("=")
+        other = Path(path).expanduser().resolve()
+        if not label or not (other / "src" / "praisonai-agents").is_dir():
+            sys.exit(f"--checkout needs LABEL=PATH to a PraisonAI checkout, got {item!r}")
+        copies += [dict(f, id=f"{f['id']}@{label}", label=f"{f['label']} [{label}]", repo=str(other), copy_of=f["id"])
+                   for f in spec["frameworks"] if any("{repo}" in s for s in f["install"])]
     comp_ids = {f["id"] for f in comp}
     # Other frameworks are opt-in: --competitors, or naming one in --frameworks.
     with_comp = args.competitors or bool(names & comp_ids)
-    pool = spec["frameworks"] + comp
+    pool = spec["frameworks"] + comp + copies
     for f in comp:
         f.setdefault("group", "comparison")
     if wanted == "all":
         # Opt-in targets (e.g. C, the native fast path) run only when named or by their profile.
         chosen = [f for f in pool if (with_comp or f["id"] not in comp_ids) and not f.get("opt_in")]
     else:
-        chosen = [f for f in pool if f["id"] in names or (args.competitors and f["id"] in comp_ids)]
+        chosen = [f for f in pool if f["id"] in names or f.get("copy_of") in names or (args.competitors and f["id"] in comp_ids)]
     do_rust = not args.no_rust and not args.live and (
         "praisonai-rust" in names or (wanted == "all" and cfg.get("rust")))
     do_npm = not args.no_npm and not args.live and (
@@ -824,7 +913,8 @@ def _run_benchmarks(args, work: Path) -> Path:
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir = Path(args.out or HERE / "results" / f"{stamp}-{args.profile}")
     out_dir.mkdir(parents=True, exist_ok=True)
-    tc = Toolchain(work, spec.get("python", "3.12"))
+    wheels = Path(args.wheels).expanduser().resolve() if args.wheels else None
+    tc = Toolchain(work, spec.get("python", "3.12"), wheels)
     tools_py = tc.ensure_tools()
     meta = environment_metadata(tc, args.profile, cfg)
     meta["live"] = bool(args.live)
@@ -855,6 +945,9 @@ def _run_benchmarks(args, work: Path) -> Path:
     for t in targets:
         log(f"[{t.id}] install + footprint")
         try:
+            if not cfg["footprint"]:
+                t.install_only()
+                continue
             t.install_and_footprint()
             if cfg["vulns"] and not getattr(t, "reference_only", False) and not t.spec.get("aa_of"):
                 vulnerabilities(t, tools_py)
@@ -884,19 +977,22 @@ def _run_benchmarks(args, work: Path) -> Path:
                 targets.append(rt)
 
     live_up = args.live if args.live else None
+    tls_dir = None
+    if any(scenarios.SCENARIOS.get(w, (None, "custom"))[1] != "custom" for w in selected) and not live_up:
+        tls_dir = scenarios.make_certificates(tools_py, work)
     for t in targets:
         if not getattr(t, "broken", False):
-            t.mock = Mock(live_up)
+            t.mock = Mock(live_up, tls_dir)
 
     runnable = [t for t in targets if not getattr(t, "broken", False)]
     rounds = cfg["rounds"]
     # Phase 2: startup metrics via pyperf, external timing (interleaved by target)
     # pyperf runs in `startup_rounds` rounds; each round visits every target, so slow
     # drift on the machine (thermal, other load) affects all targets alike.
-    startup_rounds = cfg.get("startup_rounds", 1)
+    startup_rounds = cfg.get("startup_rounds", 1) if "cold" in selected else 0
     log(f"startup metrics (pyperf, {startup_rounds} interleaved rounds)")
     for s_round in range(startup_rounds):
-        for t in runnable:
+        for t in rotated(runnable, s_round):
             if isinstance(t, NodeTarget):
                 if not getattr(t, "reference_only", False):
                     t.startup(tools_py)
@@ -915,20 +1011,30 @@ def _run_benchmarks(args, work: Path) -> Path:
         "concurrent": {"levels": cfg["conc_levels"], "per_slot": cfg["conc_per_slot"], "min_tasks": 100},
         "soak": {"n": cfg["soak_n"], "warmup": 200, "every": max(50, cfg["soak_n"] // 20)},
         "tokens": {},
+        **scenarios.params(cfg),
     }
     repeated = {"import": rounds, "init": max(rounds, cfg["first_task_runs"]), "single": rounds, "tool": rounds, "multistep": rounds,
-                "multiagent": rounds, "first_task": cfg["first_task_runs"]}
+                "multiagent": rounds, "first_task": cfg["first_task_runs"],
+                "history": cfg["sweep_rounds"], "concurrent": cfg["sweep_rounds"], **scenarios.repeats(cfg)}
     if args.live:
         # Live: fewer, smaller runs (real tokens cost money); no soak/history/concurrency sweep.
         for k in ("single", "tool", "multistep", "multiagent"):
             params[k] = {"n": args.live_n, "warmup": 1}
-        for k in ("soak", "history", "concurrent"):
+        for k in ("soak", "history", "concurrent", *scenarios.SCENARIOS):
             params.pop(k)
-    for wl in [w for w in WORKLOAD_ORDER if w in params and w != "cold"]:
+    for wl in [w for w in (*WORKLOAD_ORDER, *scenarios.SCENARIOS) if w in params and w in selected and w != "cold"]:
         reps = 1 if args.live else repeated.get(wl, 1)
         log(f"workload {wl} x{reps}")
         for r_i in range(reps):
-            for t in runnable:
+            for t in rotated(runnable, r_i):
+                if wl in scenarios.SCENARIOS:
+                    if r_i and t.result["workloads"][wl][0].get("status") == "not_applicable":
+                        continue
+                    res = scenarios.run_scenario(t, wl, params[wl])
+                    t.result["workloads"].setdefault(wl, []).append(res)
+                    if res.get("status") == "error":
+                        t.err(f"workload {wl}", Exception(res.get("error", "")))
+                    continue
                 if not t.wants(wl) or (getattr(t, "reference_only", False) and wl not in ("single", "tool", "tokens", "first_task", "concurrent")):
                     continue
                 if args.live:
@@ -968,6 +1074,7 @@ def _run_benchmarks(args, work: Path) -> Path:
     node_refs = {getattr(t, "node_ref_for", None): t for t in runnable if getattr(t, "node_ref_for", None)}
     for t in runnable:
         derive_runtime_metrics(t, node_refs.get(t.id) if isinstance(t, NodeTarget) else ref, counter)
+        scenarios.derive(t)
 
     if cfg["container"] and shutil.which("docker"):
         log("container images")
@@ -1150,7 +1257,14 @@ def derive_runtime_metrics(t: PythonTarget, ref: PythonTarget | None, counter) -
     # 14. Concurrent throughput
     conc = _ok_runs(t, "concurrent")
     if conc:
-        lv = conc[0]["levels"]
+        lv = []  # each level: medians over the runs (one run unless --sweep-rounds), failures summed
+        for i, first in enumerate(conc[0]["levels"]):
+            ls = [r["levels"][i] for r in conc]
+            med = lambda f: statistics.median(f(x) for x in ls)  # noqa: E731,B023
+            lv.append({"concurrency": first["concurrency"], "tasks_per_s": med(lambda x: x["tasks_per_s"]),
+                       "failures": sum(x["failures"] for x in ls),
+                       "latency_ms": {"p95": med(lambda x: x["latency_ms"].get("p95", 0))},
+                       "cpu_util_pct_of_one_core": med(lambda x: x["cpu_util_pct_of_one_core"])})
         M("m14_throughput_tasks_per_s", {str(l["concurrency"]): round(l["tasks_per_s"], 1) for l in lv},
           unit="tasks/s by concurrency", mode=conc[0]["mode"],
           failures={str(l["concurrency"]): l["failures"] for l in lv},
@@ -1162,7 +1276,9 @@ def derive_runtime_metrics(t: PythonTarget, ref: PythonTarget | None, counter) -
     # History growth (added)
     hist = _ok_runs(t, "history")
     if hist:
-        M("x_overhead_vs_history", [(b["history_messages_at_start"], round(b["median_ms"], 2)) for b in hist[0]["buckets"]],
+        M("x_overhead_vs_history", [(b["history_messages_at_start"],
+                                      round(statistics.median(h["buckets"][i]["median_ms"] for h in hist), 2))
+                                     for i, b in enumerate(hist[0]["buckets"])],
           unit="(history messages, median ms per turn)")
     else:
         na("x_overhead_vs_history", "history")
@@ -1363,7 +1479,6 @@ def cmd_compare(args) -> int:
 
 
 def main() -> int:
-    sys.path.insert(0, str(HERE))
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run the suite")
@@ -1375,8 +1490,19 @@ def main() -> int:
     r.add_argument("--work", help="parent directory for per-run scratch space (default: system temp directory)")
     r.add_argument("--keep", action="store_true", help="keep this run's scratch directory")
     r.add_argument("--rounds", type=int)
+    r.add_argument("--repeats", type=int, help="fresh processes per opt-in scenario and first task "
+                   "(default: the profile's own number for each)")
     r.add_argument("--single-n", dest="single_n", type=int)
     r.add_argument("--soak-n", dest="soak_n", type=int)
+    r.add_argument("--workloads", help="comma-separated: run only these, core or opt-in "
+                   f"({', '.join(scenarios.SCENARIOS)}); 'cold' is the pyperf startup phase")
+    r.add_argument("--checkout", action="append", metavar="LABEL=PATH", help="also measure another local checkout in "
+                   "the same run: each {repo} target is added again as <id>@LABEL (repeatable)")
+    r.add_argument("--wheels", metavar="DIR", help="keep wheels built from clean checkouts here, by commit, "
+                   "and reuse them in later runs")
+    r.add_argument("--sweep-rounds", dest="sweep_rounds", type=int, help="repeats of history and concurrent (default 1)")
+    r.add_argument("--many-levels", dest="many_levels", help="agents started at once, e.g. 10,100,500")
+    r.add_argument("--delay-ms", dest="delay_ms", type=float, help="mock model time in the many-agent scenarios")
     r.add_argument("--container", action="store_true", help="also build images for #17 (needs docker)")
     r.add_argument("--no-rust", action="store_true")
     r.add_argument("--no-npm", action="store_true")

@@ -24,6 +24,7 @@ import gc
 import importlib.util
 import json
 import os
+import re
 import statistics
 import sys
 import threading
@@ -237,6 +238,17 @@ def w_first_task(ad, a, p):
             "modules_total_after_first_task": len(sys.modules), "success": ok(out)}
 
 
+def w_first_tool(ad, a, p):
+    """Added: process start to the first completed task that calls one tool."""
+    ad.do_import()
+    agent = ad.make_agent(INSTRUCTIONS, tools=True)
+    t = time.perf_counter()
+    out = ad.task(agent, TOOL_PROMPT)
+    return {"first_task_ms": (time.perf_counter() - t) * 1e3,
+            "ready_to_done_ms_since_interpreter_start": (time.perf_counter() - T_PROCESS_START) * 1e3,
+            "modules_total_after_first_task": len(sys.modules), "success": ok(out)}
+
+
 def w_init(ad, a, p):
     """#5 agent initialisation: first agent (cold) and repeated agents (warm)."""
     n = int(p.get("n", 200))
@@ -421,6 +433,103 @@ def w_concurrent(ad, a, p):
             "peak_rss_kernel_mib": mem.peak_self()}
 
 
+class NotApplicable(Exception):
+    """This target has no equivalent of the workload; the message is the reason."""
+
+
+def _many(ad, a, p, kind: str):
+    """Added: N agents started at the same moment, each with one task.
+
+    Every prompt carries its own ``ID<x>`` and the mock answers ``ACK[x]``, so a
+    reply that went to the wrong agent, or an agent that got the wrong prompt,
+    counts as wrong. ``ideal_ms`` is what the configured model (and tool) time
+    alone would take if every agent really ran at once.
+    """
+    need = {"async": "atask", "tools": "atask", "threads": "task", "parallel": "parallel_steps"}[kind]
+    if not hasattr(ad, need):
+        raise NotApplicable("no async API in this adapter" if need == "atask"
+                            else "no parallel workflow step in this framework")
+    if kind == "tools" and not getattr(ad, "ASYNC_TOOLS", False):
+        raise NotApplicable("this adapter's async task does not run tools")
+    delay, tool_ms = float(p.get("delay_ms", 200)), float(p.get("tool_ms", 200))
+    ideal = 2 * delay + tool_ms if kind == "tools" else delay
+    mem, levels = Mem(), []
+    ad.do_import()
+    if kind == "tools":
+        def get_weather(city: str) -> str:
+            """Get the current weather for a city."""
+            time.sleep(tool_ms / 1000)
+            return f"Sunny, 21 C in {city}"
+        ad.get_weather = get_weather  # the adapter's own tool, made slow
+    make = lambda: ad.make_agent(INSTRUCTIONS, tools=kind == "tools")
+
+    def begin():
+        mock(a.base_url, "/reset", "POST")
+        return mem.cpu(), time.perf_counter()
+
+    def record(n, ids, outs, c0, t0, wall_end):
+        wall = (wall_end - t0) * 1e3
+        errs = [f"{type(o).__name__}: {o}"[:200] for o in outs if isinstance(o, BaseException)]
+        replies = [str(o) for o in outs if not isinstance(o, BaseException)]
+        wrong = [o for o, want in zip(outs, ids) if not isinstance(o, BaseException)
+                 and not (ok(str(o)) and set(re.findall(r"ACK\[(\w+)\]", str(o))) == want)]
+        s = mock(a.base_url, "/stats")
+        levels.append({"agents": n, "wall_ms": wall, "ideal_ms": ideal, "times_ideal": wall / ideal if ideal else None,
+                       "errors": len(errs), "wrong_replies": len(wrong) + (n - len(outs)), "replies": len(replies),
+                       "first_errors": errs[:3], "first_wrong": [str(o)[:200] for o in wrong[:3]],
+                       "requests": s["requests"], "peak_inflight": s["peak_inflight"],
+                       "cpu_s": mem.cpu() - c0})
+
+    ns = [int(x) for x in str(p["levels"]).split(",")]
+    if kind in ("async", "tools"):
+        async def run_all():
+            await ad.atask(make(), PROMPT)  # imports and the loop's first connection are not counted
+            for n in ns:
+                agents, ids = [make() for _ in range(n)], [{f"n{n}x{i}"} for i in range(n)]
+                c0, t0 = begin()
+                outs = await asyncio.gather(*[ad.atask(ag, f"{PROMPT} ID<{min(i)}>") for ag, i in zip(agents, ids)],
+                                            return_exceptions=True)
+                record(n, ids, outs, c0, t0, time.perf_counter())
+        asyncio.run(run_all())
+    elif kind == "threads":
+        ad.task(make(), PROMPT)
+        for n in ns:
+            agents, ids, outs = [make() for _ in range(n)], [{f"n{n}x{i}"} for i in range(n)], [None] * n
+            gate = threading.Barrier(n + 1)
+
+            def one(k):
+                gate.wait()
+                try:
+                    outs[k] = ad.task(agents[k], f"{PROMPT} ID<{min(ids[k])}>")
+                except BaseException as e:  # noqa: BLE001 - counted as an error
+                    outs[k] = e
+            ts = [threading.Thread(target=one, args=(k,), daemon=True) for k in range(n)]
+            for t in ts:
+                t.start()
+            c0, t0 = begin()
+            gate.wait()
+            for t in ts:
+                t.join()
+            record(n, ids, outs, c0, t0, time.perf_counter())
+    else:
+        ad.parallel_steps([INSTRUCTIONS] * 2, PROMPT)
+        for n in ns:
+            # Each branch must answer with its own marker (its instructions) and the shared one (the input).
+            instructions = [f"{INSTRUCTIONS} ID<n{n}x{i}>" for i in range(n)]
+            ids = [{f"n{n}x{i}", f"n{n}input"} for i in range(n)]
+            c0, t0 = begin()
+            outs = ad.parallel_steps(instructions, f"{PROMPT} ID<n{n}input>")
+            record(n, ids, outs, c0, t0, time.perf_counter())
+    return {"levels": levels, "delay_ms": delay, "tool_ms": tool_ms if kind == "tools" else None,
+            "peak_rss_kernel_mib": mem.peak_self()}
+
+
+def w_many_async(ad, a, p): return _many(ad, a, p, "async")
+def w_many_threads(ad, a, p): return _many(ad, a, p, "threads")
+def w_many_parallel(ad, a, p): return _many(ad, a, p, "parallel")
+def w_many_tools(ad, a, p): return _many(ad, a, p, "tools")
+
+
 def w_soak(ad, a, p):
     """#13 memory growth: MiB per 1,000 tasks after warm-up (least-squares slope)."""
     warm = int(p.get("warmup", 200))
@@ -477,10 +586,16 @@ WORKLOADS = {
     "import": w_import, "cold": w_cold, "first_task": w_first_task, "init": w_init,
     "single": w_single, "tool": w_tool, "multistep": w_multistep, "multiagent": w_multiagent,
     "history": w_history, "concurrent": w_concurrent, "soak": w_soak, "tokens": w_tokens,
+    "first_tool": w_first_tool, "many_async": w_many_async, "many_threads": w_many_threads,
+    "many_parallel": w_many_parallel, "many_tools": w_many_tools,
 }
 
 NEEDS = {"tool": "make_agent_tools", "multistep": "multistep", "multiagent": "multiagent",
          "history": "chat", "concurrent": "task"}
+
+# An adapter that can't do the simpler workload can't do these either (same reason).
+BUILDS_ON = {"first_tool": "tool", "many_async": "concurrent", "many_threads": "concurrent",
+             "many_parallel": "concurrent", "many_tools": "tool"}
 
 
 def main():
@@ -488,6 +603,8 @@ def main():
     ap.add_argument("--adapter", required=True)
     ap.add_argument("--workload", required=True, choices=sorted(WORKLOADS))
     ap.add_argument("--base-url", required=True)
+    ap.add_argument("--target-url", help="address the framework is given, when it is not --base-url (the mock's "
+                    "control address); empty = none, so the framework uses its own default")
     ap.add_argument("--out", required=True)
     ap.add_argument("--log")
     ap.add_argument("--param", action="append", default=[])
@@ -495,21 +612,25 @@ def main():
     p = dict(kv.split("=", 1) for kv in a.param)
     result = {"workload": a.workload, "python": sys.version.split()[0]}
     ad = load_adapter(a.adapter)
-    ad.BASE_URL = a.base_url
+    ad.BASE_URL = a.base_url if a.target_url is None else (a.target_url or None)
     unsupported = getattr(ad, "UNSUPPORTED", {})
-    if a.workload in unsupported:
-        result.update(status="not_applicable", reason=unsupported[a.workload])
+    reason = unsupported.get(a.workload) or unsupported.get(BUILDS_ON.get(a.workload))
+    if reason:
+        result.update(status="not_applicable", reason=reason)
     else:
         try:
             silence(a.log)
             result.update(WORKLOADS[a.workload](ad, a, p))
             result["status"] = "ok"
+            result["loaded"] = [m for m in ("openai", "aiohttp", "httpx", "httpx2", "litellm") if m in sys.modules]
             if hasattr(ad, "info"):  # e.g. whether the native fast path really served the run
                 try:
                     for k, v in ad.info().items():
                         result.setdefault(k, v)  # never overwrites the workload's own fields
                 except Exception as e:  # a broken probe never fails a good run
                     result["info_error"] = f"{type(e).__name__}: {e}"[:200]
+        except NotApplicable as e:
+            result.update(status="not_applicable", reason=str(e))
         except Exception as e:  # recorded, never fatal to the suite
             import traceback
             result.update(status="error", error=f"{type(e).__name__}: {e}"[:500],

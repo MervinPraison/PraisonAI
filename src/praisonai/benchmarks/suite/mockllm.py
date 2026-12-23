@@ -22,8 +22,15 @@ Used as ``HTTP(S)_PROXY`` for the benchmarked process, it refuses and counts
 every other outbound connection (``outbound`` in ``/stats``), which exposes
 telemetry or update checks a framework makes during a run.
 
-Also serves ``POST /v1/responses`` minimally for SDKs that default to the
-Responses API, so a misconfigured adapter fails loudly instead of hanging.
+Also serves ``POST /v1/responses`` (JSON or SSE, text or one tool call): the
+openai SDK's default address sends newer models there.
+
+For the opt-in scenarios (see scenarios.py): ``--tls-port``/``--tls-cert`` add
+an https listener; ``POST /reset`` also takes ``delay_ms=N`` (model time per
+reply) and ``tools=0`` (never answer with a tool call); a request that carries
+``ID<x>`` markers gets ``ACK[x]`` back for each, so a caller can check that every
+reply belongs to its request; and ``/stats`` has ``served`` (endpoints and
+User-Agents, never reset) and ``peak_inflight``.
 
 Run: ``python mockllm.py --port 18080``. It uses ``asyncio.start_server``
 with a 4,096-connection backlog: the stdlib ``ThreadingHTTPServer`` has a
@@ -35,13 +42,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import time
 from collections import deque
+from urllib.parse import parse_qs
 
 REPLY = "Hello world"
 STATE = {"requests": 0, "captured": deque(maxlen=2000), "chunks": 2, "outbound": {},
          "upstream": None, "upstream_key": None, "usage": {"input_tokens": 0, "output_tokens": 0},
-         "upstream_errors": 0}
+         "upstream_errors": 0, "delay_ms": 0.0, "tools": True, "inflight": 0, "peak_inflight": 0,
+         "served": {"endpoints": {}, "clients": {}}}
 
 
 def _forward(path: str, raw: bytes, stream: bool) -> tuple[bytes, str, str]:
@@ -99,10 +109,17 @@ def _chunk(model: str, delta: dict, finish=None, usage=None) -> bytes:
 
 def _wants_tool_call(body: dict) -> bool:
     tools = body.get("tools") or []
-    if not tools:
+    if not tools or not STATE["tools"]:
         return False
-    msgs = body.get("messages") or []
-    return not any(m.get("role") == "tool" for m in msgs)
+    msgs = body.get("messages") or body.get("input") or []
+    return not any(isinstance(m, dict) and (m.get("role") == "tool" or m.get("type") == "function_call_output")
+                   for m in msgs)
+
+
+def _acks(body: dict) -> str:
+    """`` ACK[x]`` for every ``ID<x>`` in the conversation, in order, once each; normally empty."""
+    ids = re.findall(r"ID<(\w+)>", json.dumps([body.get("instructions"), body.get("messages") or body.get("input")]))
+    return "".join(f" ACK[{i}]" for i in dict.fromkeys(ids))
 
 
 def _tool_name(body: dict) -> str:
@@ -133,11 +150,11 @@ def _chat(body: dict) -> tuple[bytes, str]:
         ]
         return b"".join(parts) + b"data: [DONE]\n\n", "text/event-stream"
     if not stream:
-        msg = {"role": "assistant", "content": REPLY}
+        msg = {"role": "assistant", "content": REPLY + _acks(body)}
         return json.dumps(_completion(model, msg, "stop")).encode(), "application/json"
     n = STATE["chunks"]
     pieces = [_chunk(model, {"role": "assistant", "content": ""})]
-    words = ["Hello", " world"] if n <= 2 else [" tok"] * n
+    words = ["Hello", " world" + _acks(body)] if n <= 2 else [" tok"] * n
     for w in words:
         pieces.append(_chunk(model, {"content": w}))
     pieces.append(_chunk(model, {}, "stop"))
@@ -150,14 +167,58 @@ def _chat(body: dict) -> tuple[bytes, str]:
     return b"".join(pieces) + b"data: [DONE]\n\n", "text/event-stream"
 
 
-def _responses(body: dict) -> bytes:
-    return json.dumps({
+def _responses(body: dict) -> tuple[bytes, str]:
+    text = REPLY + _acks(body)
+    if _wants_tool_call(body):
+        item = {"type": "function_call", "id": "fc_mock", "call_id": "call_mock_1", "status": "completed",
+                "name": _tool_name(body), "arguments": json.dumps({"city": f"Paris-{STATE['requests']}"})}
+        events = [("function_call_arguments.delta", {"item_id": item["id"], "delta": item["arguments"]}),
+                  ("function_call_arguments.done", {"item_id": item["id"], "arguments": item["arguments"]})]
+        started = {**item, "arguments": "", "status": "in_progress"}
+    else:
+        item = {"type": "message", "id": "msg_mock", "status": "completed", "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}]}
+        where = {"item_id": item["id"], "content_index": 0}
+        events = [("content_part.added", {**where, "part": {"type": "output_text", "text": "", "annotations": []}}),
+                  ("output_text.delta", {**where, "delta": text}), ("output_text.done", {**where, "text": text}),
+                  ("content_part.done", {**where, "part": item["content"][0]})]
+        started = {**item, "content": [], "status": "in_progress"}
+    response = {
         "id": "resp_mock", "object": "response", "created_at": int(time.time()), "status": "completed",
-        "model": body.get("model") or "gpt-4o-mini",
-        "output": [{"type": "message", "id": "msg_mock", "status": "completed", "role": "assistant",
-                    "content": [{"type": "output_text", "text": REPLY, "annotations": []}]}],
-        "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
-    }).encode()
+        "model": body.get("model") or "gpt-4o-mini", "output": [item],
+        "error": None, "incomplete_details": None, "instructions": None, "metadata": {},
+        "parallel_tool_calls": True, "temperature": 1.0, "top_p": 1.0, "tool_choice": "auto", "tools": [],
+        "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12,
+                  "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}},
+    }
+    if not body.get("stream"):
+        return json.dumps(response).encode(), "application/json"
+    events = [("created", {"response": {**response, "status": "in_progress", "output": []}}),
+              ("output_item.added", {"item": started}), *events, ("output_item.done", {"item": item}),
+              ("completed", {"response": response})]
+    out = b""
+    for n, (name, data) in enumerate(events):
+        body_ = {"type": f"response.{name}", "sequence_number": n, "output_index": 0, **data}
+        out += f"event: response.{name}\ndata: {json.dumps(body_)}\n\n".encode()
+    return out, "text/event-stream"
+
+
+def _count_served(headers: dict, path: str, tls: bool) -> None:
+    """Which address, endpoint and HTTP client a request really used."""
+    url = f"{'https' if tls else 'http'}://{headers.get('host', '?').rsplit(':', 1)[0]}{path}"
+    for kind, key in (("endpoints", url), ("clients", headers.get("user-agent", "?"))):
+        STATE["served"][kind][key] = STATE["served"][kind].get(key, 0) + 1
+
+
+async def _model_time() -> None:
+    """The configured model delay; also tracks how many requests are being answered at once."""
+    STATE["inflight"] += 1
+    STATE["peak_inflight"] = max(STATE["peak_inflight"], STATE["inflight"])
+    try:
+        if STATE["delay_ms"]:
+            await asyncio.sleep(STATE["delay_ms"] / 1000)
+    finally:
+        STATE["inflight"] -= 1
 
 
 async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -194,6 +255,9 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) ->
                 await writer.drain()
                 break
             path, _, query = path.partition("?")
+            if method == "POST" and path.startswith("/v1/"):
+                _count_served(headers, path, writer.get_extra_info("ssl_object") is not None)
+                await _model_time()
             if STATE["upstream"] and method == "POST" and path.startswith("/v1/"):
                 body = json.loads(raw or b"{}")
                 STATE["requests"] += 1
@@ -208,16 +272,22 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) ->
                 body = json.loads(raw or b"{}")
                 STATE["requests"] += 1
                 STATE["captured"].append(body)
-                out = _responses(body)
+                out, ctype = _responses(body)
             elif path == "/stats":
                 out = json.dumps({"requests": STATE["requests"], "outbound": STATE["outbound"],
-                                  "usage": STATE["usage"], "upstream_errors": STATE["upstream_errors"]}).encode()
+                                  "usage": STATE["usage"], "upstream_errors": STATE["upstream_errors"],
+                                  "served": STATE["served"], "peak_inflight": STATE["peak_inflight"]}).encode()
             elif path == "/captured":
                 out = json.dumps(list(STATE["captured"])).encode()
             elif path == "/reset":
-                if "chunks=" in query:
-                    STATE["chunks"] = int(query.split("chunks=", 1)[1].split("&", 1)[0])
-                STATE["requests"] = 0
+                q = {k: v[-1] for k, v in parse_qs(query).items()}
+                if "chunks" in q:
+                    STATE["chunks"] = int(q["chunks"])
+                if "delay_ms" in q:
+                    STATE["delay_ms"] = float(q["delay_ms"])
+                if "tools" in q:
+                    STATE["tools"] = q["tools"] != "0"
+                STATE["requests"] = STATE["peak_inflight"] = 0
                 STATE["captured"].clear()
                 STATE["usage"] = {"input_tokens": 0, "output_tokens": 0}
                 out = b'{"ok": true}'
@@ -242,8 +312,14 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) ->
             pass
 
 
-async def main(host: str, port: int) -> None:
+async def main(host: str, port: int, tls_port: int | None = None, tls_cert: str | None = None) -> None:
     server = await asyncio.start_server(_handle, host, port, backlog=4096, limit=2**24)
+    if tls_port:
+        import ssl
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(tls_cert)
+        tls_server = await asyncio.start_server(_handle, host, tls_port, backlog=4096, limit=2**24, ssl=ctx)
+        await tls_server.start_serving()
     print(f"mockllm listening on http://{host}:{port}/v1", flush=True)
     async with server:
         await server.serve_forever()
@@ -256,6 +332,8 @@ if __name__ == "__main__":
     ap.add_argument("--chunks", type=int, default=2, help="content chunks per streamed reply")
     ap.add_argument("--upstream", help="live mode: relay to this OpenAI-compatible base URL")
     ap.add_argument("--upstream-key-env", default="OPENAI_API_KEY")
+    ap.add_argument("--tls-port", type=int, help="also listen for https on this port (needs --tls-cert)")
+    ap.add_argument("--tls-cert", help="PEM file with the private key and certificate for --tls-port")
     a = ap.parse_args()
     STATE["chunks"] = a.chunks
     if a.upstream:
@@ -266,4 +344,4 @@ if __name__ == "__main__":
         uvloop.install()
     except Exception:
         pass
-    asyncio.run(main(a.host, a.port))
+    asyncio.run(main(a.host, a.port, a.tls_port, a.tls_cert))

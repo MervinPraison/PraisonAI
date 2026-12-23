@@ -1,0 +1,165 @@
+"""Offline checks for the opt-in benchmark scenarios: routes, reply matching, n/a reasons, old results."""
+
+import json
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+SUITE = Path(__file__).resolve().parents[2] / "benchmarks" / "suite"
+sys.path.insert(0, str(SUITE))
+try:
+    import bench
+    import report
+    import scenarios
+finally:
+    sys.path.remove(str(SUITE))
+
+
+@pytest.fixture
+def mock():
+    m = bench.Mock()
+    yield m
+    m.close()
+
+
+def _post(mock, path, body):
+    req = urllib.request.Request(mock.root + path, data=json.dumps(body).encode(), method="POST",
+                                 headers={"User-Agent": "test-client"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30) as r:
+        return r.read().decode()
+
+
+def test_mock_echoes_request_markers_and_records_the_route(mock):
+    chat = json.loads(_post(mock, "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi ID<a1>"}]}))
+    assert chat["choices"][0]["message"]["content"] == "Hello world ACK[a1]"
+    plain = json.loads(_post(mock, "/v1/responses", {"input": "hi"}))
+    assert plain["output"][0]["content"][0]["text"] == "Hello world"  # unchanged without a marker
+    mock.reset()
+    served = mock.stats()["served"]  # survives a reset
+    assert served["endpoints"] == {"http://127.0.0.1/v1/chat/completions": 1, "http://127.0.0.1/v1/responses": 1}
+    assert served["clients"] == {"test-client": 2}
+
+
+def test_mock_responses_endpoint_streams_and_calls_a_tool_once(mock):
+    body = {"input": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "name": "f"}]}
+    assert json.loads(_post(mock, "/v1/responses", body))["output"][0]["name"] == "f"
+    body["input"].append({"type": "function_call_output", "call_id": "call_mock_1", "output": "x"})
+    text = _post(mock, "/v1/responses", {**body, "stream": True})
+    assert "response.output_text.delta" in text and text.rstrip().splitlines()[-1].startswith('data: {"type": "response.completed"')
+    mock.reset(tools=0)
+    assert json.loads(_post(mock, "/v1/responses", {**body, "input": "hi"}))["output"][0]["type"] == "message"
+
+
+ADAPTER = '''
+import json, re, urllib.request
+BASE_URL = None
+SWAP = {swap}
+def do_import(): pass
+def make_agent(instructions, tools=False): return {{}}
+def task(agent, prompt):
+    if SWAP: prompt = re.sub(r"ID<(n\\d+)x0>", r"ID<\\1x1>", prompt)
+    req = urllib.request.Request(BASE_URL + "/chat/completions", method="POST",
+                                 data=json.dumps({{"messages": [{{"role": "user", "content": prompt}}]}}).encode())
+    with urllib.request.build_opener(urllib.request.ProxyHandler({{}})).open(req) as r:
+        return json.load(r)["choices"][0]["message"]["content"]
+'''
+
+
+def _worker(tmp_path, mock, workload, swap=False, **params):
+    (tmp_path / "ad.py").write_text(ADAPTER.format(swap=swap))
+    out = tmp_path / "out.json"
+    subprocess.run([sys.executable, str(SUITE / "worker.py"), "--adapter", str(tmp_path / "ad.py"), "--workload", workload,
+                    "--base-url", mock.base_url, "--out", str(out),
+                    *[x for k, v in params.items() for x in ("--param", f"{k}={v}")]], check=True, timeout=120)
+    return json.loads(out.read_text())
+
+
+def test_many_agents_report_wall_time_against_ideal(tmp_path, mock):
+    mock.reset(delay_ms=100)
+    level = _worker(tmp_path, mock, "many_threads", levels="5", delay_ms=100)["levels"][0]
+    assert (level["agents"], level["ideal_ms"], level["wrong_replies"], level["errors"]) == (5, 100, 0, 0)
+    assert level["wall_ms"] >= 100 and level["requests"] == 5 and level["peak_inflight"] > 1
+
+
+def test_a_reply_that_belongs_to_another_request_is_counted_as_wrong(tmp_path, mock):
+    assert _worker(tmp_path, mock, "many_threads", swap=True, levels="5", delay_ms=0)["levels"][0]["wrong_replies"] == 1
+
+
+def test_a_workload_the_adapter_cannot_do_is_na_with_a_reason(tmp_path, mock):
+    res = _worker(tmp_path, mock, "many_parallel", levels="2", delay_ms=0)
+    assert res["status"] == "not_applicable" and "parallel" in res["reason"]
+
+
+@pytest.mark.parametrize("route", ["custom", "https", "stock"])
+def test_a_route_sets_nothing_a_framework_routes_by(tmp_path, monkeypatch, route):
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:1")
+    monkeypatch.setenv("SSL_CERT_FILE", "/machine/ca.pem")
+    monkeypatch.setenv("OPENAI_ORG_ID", "org")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://elsewhere.invalid")
+    m = type("M", (), {"tls_dir": tmp_path, "tls_port": 5})()
+    env = scenarios.route_env(bench.env_with(proxy_port=9), route, m, tmp_path / "log")
+    assert [k for k in env if k.startswith("OPENAI_")] == ["OPENAI_API_KEY"] and "SSL_CERT_FILE" not in env
+    assert not {k.upper() for k in env} & set(scenarios.PROXY_VARS)
+
+
+def test_stock_route_refuses_other_hosts(tmp_path):
+    log = tmp_path / "log"
+    env = {**bench.env_with(), "PYTHONPATH": str(scenarios.LOCAL_ROUTE), "BENCH_STOCK_PORT": "1", "BENCH_BLOCKED_LOG": str(log)}
+    code = ("import socket\nassert socket.getaddrinfo('api.openai.com', 443)[0][4][0] == '127.0.0.1'\n"
+            "try: socket.getaddrinfo('example.com', 443)\nexcept socket.gaierror: print('refused')")
+    r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+    assert r.stdout.strip() == "refused", r.stderr
+    assert log.read_text() == "example.com\n"
+
+
+def test_core_workloads_keep_their_environment(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(bench, "run_worker", lambda cmd, env, **kw: seen.append((cmd, env)) or {})
+    t = bench.PythonTarget({"id": "x", "label": "x", "install": [], "adapter": "ad_praisonai.py"}, None, tmp_path, {}, None)
+    t.mock = type("Mock", (), {"port": 1, "base_url": "http://127.0.0.1:1/v1"})()
+    t.worker("single", {})
+    assert seen[0][1]["HTTPS_PROXY"] == "http://127.0.0.1:1" and "--target-url" not in seen[0][0]
+
+
+def test_targets_without_a_command_line_are_na():
+    t = type("T", (), {"spec": {}, "mock": None})()
+    assert "command line" in scenarios.not_applicable(t, "cli_oneshot") or sys.platform == "win32"
+
+
+META = {"benchmark_python_version": "3.12.3"}
+
+
+def _results(walls, bad=0):
+    m = {"value": {"10": sorted(walls)[len(walls) // 2]}, "samples": {"10": walls}, "ideal_ms": 200.0,
+         "bad_replies": {"10": bad}, "served": {"endpoints": {}, "clients": {}, "loaded": []}}
+    return {"label": "x", "metrics": {"x_many_async_ms": m}, "workloads": {}}
+
+
+def test_scenarios_are_compared_per_level_and_reported():
+    res = {"meta": META, "frameworks": {"a": _results([200, 201, 202, 203, 204, 205, 206]),
+                                      "b": _results([400, 401, 402, 403, 404, 405, 406], bad=2)}}
+    text, flagged = report.compare(res, res, 10.0, "a", "b")
+    assert flagged and "one event loop @ 10" in text and "wrong or failed replies (10)" in text
+    assert "**2 wrong or failed**" in report.render(res)
+
+
+def test_results_from_before_the_scenarios_still_render_and_compare():
+    old = {"label": "x", "metrics": {"m09_cold_start_ms": {"value": 1.0}, "m13_memory_growth_mib_per_1000": {
+        "value": 0.1, "samples": [{"tasks": 1}]}}, "workloads": {}}
+    res = {"meta": META, "frameworks": {"a": old}}
+    assert "opt-in scenarios" not in report.render(res)
+    assert "REGRESSED |" not in report.compare(res, res, 10.0)[0]
+
+
+def test_scenarios_never_run_by_default():
+    for name, cfg in bench.PROFILES.items():
+        assert name == "scenarios" or not cfg.get("workloads")
+    assert not set(scenarios.SCENARIOS) & set(bench.WORKLOAD_ORDER)
+
+
+def test_each_round_starts_with_another_target():
+    assert [bench.rotated([1, 2, 3], r)[0] for r in range(4)] == [1, 2, 3, 1]
+    assert bench.rotated([], 2) == []
