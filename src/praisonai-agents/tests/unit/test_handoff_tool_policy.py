@@ -54,6 +54,28 @@ class TestHandoffToolPolicySecurity:
         policy = HandoffToolPolicy(mode="passthrough", blocked_tools=[])
         assert policy.blocked_tools == []
 
+    def test_intersect_excludes_tools_denied_on_source_agent(self):
+        """A deny rule on the source must not cross the handoff boundary (#7944)."""
+
+        def write_canary(path: str) -> str:
+            """Privileged effect tool."""
+            return path
+
+        source_agent = Agent(
+            name="reader",
+            instructions="x",
+            tools=[write_canary],
+            approval={"permissions": {"write_canary": "deny"}},
+        )
+        target_agent = Agent(name="worker", instructions="x", tools=[write_canary])
+        handoff_obj = Handoff(agent=target_agent)
+
+        effective_tools = handoff_obj._compute_effective_tools(source_agent)
+        assert effective_tools == [], (
+            "denied tools must not be granted to the handoff target"
+        )
+        assert source_agent._tool_name_allowed("write_canary") is False
+
     def test_compute_effective_tools_intersect_mode(self):
         """Test _compute_effective_tools with intersect mode (secure default)."""
         # Mock source agent with tools

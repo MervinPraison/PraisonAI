@@ -320,6 +320,48 @@ def _get_handoff_seed_lock(agent: 'Agent') -> 'DualLock':
     return lock
 
 
+def _agent_may_use_tool_name(agent: "Agent", tool_name: str) -> bool:
+    """Whether ``tool_name`` is callable under the agent's permission tier.
+
+    Handoff intersect mode compares configured tool lists only; without this
+    gate a tool denied on the source agent (``approval.permissions`` or tier
+    deny sets) could still be handed to the target (#7944).
+    """
+    if not tool_name:
+        return True
+    try:
+        from .agent import Agent as AgentCls
+    except ImportError:
+        return True
+    if not isinstance(agent, AgentCls):
+        return True
+    checker = getattr(agent, "_tool_name_allowed", None)
+    if callable(checker):
+        return bool(checker(tool_name))
+    return True
+
+
+def _source_restricts_tool_surface(agent: "Agent") -> bool:
+    """True when the source agent shapes which tools may be advertised/called."""
+    # unittest.mock.Mock satisfies every ``getattr(name, default)`` with a child
+    # mock, so permission checks must only run on real Agent instances.
+    try:
+        from .agent import Agent as AgentCls
+    except ImportError:
+        return False
+    if not isinstance(agent, AgentCls):
+        return False
+    perm_deny = getattr(agent, "_perm_deny", None)
+    if isinstance(perm_deny, frozenset) and perm_deny:
+        return True
+    perm_allow = getattr(agent, "_perm_allow", None)
+    if isinstance(perm_allow, frozenset):
+        return True
+    if getattr(agent, "_permission_manager", None) is not None:
+        return True
+    return False
+
+
 @dataclass
 class HandoffInputData:
     """Data passed to a handoff target agent."""
@@ -558,16 +600,27 @@ class Handoff:
         
         if policy.mode == "passthrough":
             # Legacy behavior - target keeps its full tool set, minus blocked tools
+            target_tools = getattr(self.agent, 'tools', None) or []
             if not policy.blocked_tools:
-                # No restrictions - return None so chat() uses the agent's configured tools
-                return None
+                if not _source_restricts_tool_surface(source_agent):
+                    # No restrictions - return None so chat() uses configured tools
+                    return None
+                effective_tools = []
+                for tool in target_tools:
+                    tool_name = getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
+                    if _agent_may_use_tool_name(source_agent, tool_name):
+                        effective_tools.append(tool)
+                return effective_tools
             else:
-                # Filter out blocked tools
-                target_tools = getattr(self.agent, 'tools', None) or []
-                effective_tools = [
-                    tool for tool in target_tools
-                    if getattr(tool, 'name', getattr(tool, '__name__', str(tool))) not in policy.blocked_tools
-                ]
+                # Filter out blocked tools and source permission denies
+                effective_tools = []
+                for tool in target_tools:
+                    tool_name = getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
+                    if (
+                        tool_name not in policy.blocked_tools
+                        and _agent_may_use_tool_name(source_agent, tool_name)
+                    ):
+                        effective_tools.append(tool)
                 return effective_tools
         else:  # intersect mode (default)
             # Security by default - intersection of source and target tools
@@ -575,6 +628,10 @@ class Handoff:
             source_tool_names = {
                 getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
                 for tool in source_tools
+                if _agent_may_use_tool_name(
+                    source_agent,
+                    getattr(tool, 'name', getattr(tool, '__name__', str(tool))),
+                )
             }
             
             target_tools = getattr(self.agent, 'tools', None) or []
