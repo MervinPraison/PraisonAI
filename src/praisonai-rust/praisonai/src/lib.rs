@@ -126,7 +126,7 @@ pub use session::{
     SessionStore,
 };
 pub use task::{OnError, Task, TaskBuilder, TaskConfig, TaskOutput, TaskStatus, TaskType};
-pub use tools::{Tool, ToolRegistry, ToolResult};
+pub use tools::{validate_tool_name, FunctionTool, Tool, ToolDefinition, ToolRegistry, ToolResult};
 pub use workflows::{
     AgentFlow, AgentTeam, Loop, Parallel, Process, Repeat, Route, StepResult, WorkflowContext,
 };
@@ -431,6 +431,9 @@ pub use parity::{
 
 // Re-export the tool macro from praisonai-derive
 pub use praisonai_derive::tool;
+
+// Needed to implement the async traits (`Tool`, `LlmProvider`, ...)
+pub use async_trait::async_trait;
 
 /// Prelude module for convenient imports
 pub mod prelude {
