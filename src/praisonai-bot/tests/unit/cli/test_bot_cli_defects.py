@@ -601,17 +601,23 @@ class TestGenericForwardsAdapterConfig:
 
 
 @pytest.mark.parametrize(
-    "options, supports_streaming, expected",
+    "options, display, supports_streaming, expected",
     [
-        ({"mode": "off"}, True, "off"),
-        ({"mode": "progress"}, True, "progress"),
-        ({"min_interval": 2.5}, True, "draft"),
-        (None, True, "draft"),
-        ({"mode": "off"}, False, None),
-        ({"mode": "progress", "show_todos": True}, False, None),
+        ({"mode": "off"}, None, True, "off"),
+        ({"mode": "progress"}, None, True, "progress"),
+        ({"min_interval": 2.5}, None, True, "draft"),
+        (None, None, True, "draft"),
+        (None, {"streaming": "off"}, True, "off"),
+        (None, {"platforms": {"Streaming_Plugin": {"streaming": "progress"}}}, True, "progress"),
+        ({"mode": "progress"}, {"streaming": "off"}, True, "progress"),
+        ({"mode": "off"}, None, False, None),
+        ({"mode": "progress", "show_todos": True}, None, False, None),
+        (None, {"streaming": "off"}, False, None),
     ],
 )
-def test_plugin_bot_start_preserves_streaming_overrides(clean_env, tmp_path, options, supports_streaming, expected):
+def test_plugin_bot_start_preserves_streaming_overrides(
+    clean_env, tmp_path, options, display, supports_streaming, expected,
+):
     from types import SimpleNamespace
 
     import yaml
@@ -652,6 +658,7 @@ def test_plugin_bot_start_preserves_streaming_overrides(clean_env, tmp_path, opt
         "auto_enable_from_env": False,
         "agent": {"name": "assistant", "instructions": "Be helpful."},
         "channels": {"streaming_plugin": channel},
+        **({"display": display} if display else {}),
     }), encoding="utf-8")
 
     result = CliRunner().invoke(bot_app, ["start", "--config", str(config_file)])
