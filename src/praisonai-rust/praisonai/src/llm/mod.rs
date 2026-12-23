@@ -32,10 +32,14 @@ mod retry;
 pub(crate) mod test_server;
 
 pub(crate) use endpoint::Endpoint;
-pub(crate) use failure::sanitize;
-pub(crate) use http::{printable_url, DEFAULT_CONNECT_TIMEOUT};
+pub(crate) use failure::{failure_from_error, failure_from_response, find_error, sanitize};
+pub(crate) use http::{
+    http_client, is_openai_host, printable_url, read_reply, resolve_base_url, transport_failure,
+    DEFAULT_CONNECT_TIMEOUT,
+};
 pub use mock::MockLlmProvider;
 pub use openai::OpenAiProvider;
+pub(crate) use reply::parse_reply;
 pub(crate) use retry::{jittered, with_retries, DEFAULT_MAX_RETRIES, MAX_RETRY_AFTER};
 
 /// Message role in a conversation

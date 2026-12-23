@@ -10,7 +10,7 @@ use super::{LlmEvent, LlmResponse, ToolCall, Usage};
 use crate::error::{LlmErrorKind, LlmFailure};
 
 /// Read a complete (non-streamed) reply.
-pub(super) fn parse_reply(body: &[u8]) -> Result<LlmResponse, LlmFailure> {
+pub(crate) fn parse_reply(body: &[u8]) -> Result<LlmResponse, LlmFailure> {
     let body: Value = serde_json::from_slice(body)
         .map_err(|e| invalid(format!("the reply is not valid JSON: {e}")))?;
     if let Some(error) = find_error(&body) {

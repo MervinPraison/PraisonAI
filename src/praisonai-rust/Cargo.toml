@@ -41,6 +41,7 @@ clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "stream",
+    "multipart",
     "charset",
     "http2",
     "macos-system-configuration",

@@ -43,7 +43,7 @@ impl ResponseMeta {
 }
 
 /// The failure for a response with a non-2xx status.
-pub(super) async fn failure_from_response(mut response: Response) -> LlmFailure {
+pub(crate) async fn failure_from_response(mut response: Response) -> LlmFailure {
     let meta = ResponseMeta::new(&response);
     let body = read_error_body(&mut response).await;
     let text = String::from_utf8_lossy(&body);
@@ -55,7 +55,7 @@ pub(super) async fn failure_from_response(mut response: Response) -> LlmFailure 
 }
 
 /// The error inside a JSON body: `{"error": ..}`, or Gemini's `[{"error": ..}]`.
-pub(super) fn find_error(body: &Value) -> Option<&Value> {
+pub(crate) fn find_error(body: &Value) -> Option<&Value> {
     body.get("error")
         .or_else(|| body.get(0)?.get("error"))
         .filter(|error| match error {
@@ -68,7 +68,7 @@ pub(super) fn find_error(body: &Value) -> Option<&Value> {
 
 /// The failure for a provider's error value. `status` is the HTTP status when
 /// it was an error itself, and `None` for an error inside a 2xx reply.
-pub(super) fn failure_from_error(error: &Value, status: Option<StatusCode>) -> LlmFailure {
+pub(crate) fn failure_from_error(error: &Value, status: Option<StatusCode>) -> LlmFailure {
     let text = |name: &str| error.get(name)?.as_str().filter(|s| !s.is_empty());
     let number = error.get("code").and_then(Value::as_u64);
     // Gateways put the upstream status in `code` of an error inside a 200.

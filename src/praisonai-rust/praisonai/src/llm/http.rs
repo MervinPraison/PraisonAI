@@ -29,7 +29,7 @@ pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 ///
 /// It sets a connect timeout only, which belongs to the client and so to the
 /// cache key: callers bound the request itself.
-pub(super) fn http_client(connect_timeout: Duration) -> reqwest::Result<reqwest::Client> {
+pub(crate) fn http_client(connect_timeout: Duration) -> reqwest::Result<reqwest::Client> {
     type Key = (Option<tokio::runtime::Id>, Duration);
     static CLIENTS: once_cell::sync::Lazy<Mutex<HashMap<Key, reqwest::Client>>> =
         once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
@@ -110,7 +110,7 @@ pub(super) fn api_url(base_url: &str, path: &[&str]) -> Result<Url, LlmFailure> 
 }
 
 /// Whether requests go to OpenAI itself, including its regional hosts.
-pub(super) fn is_openai_host(url: &Url) -> bool {
+pub(crate) fn is_openai_host(url: &Url) -> bool {
     url.host_str()
         .is_some_and(|host| host == "api.openai.com" || host.ends_with(".api.openai.com"))
 }
@@ -126,7 +126,7 @@ pub(crate) fn printable_url(url: &str) -> String {
 }
 
 /// Type a transport error. The URL is left out, since it can hold credentials.
-pub(super) fn transport_failure(error: reqwest::Error) -> LlmFailure {
+pub(crate) fn transport_failure(error: reqwest::Error) -> LlmFailure {
     let kind = if error.is_timeout() {
         LlmErrorKind::Timeout
     } else if error.is_builder() {
@@ -149,7 +149,7 @@ pub(super) fn transport_failure(error: reqwest::Error) -> LlmFailure {
 }
 
 /// Read a successful reply, up to [`MAX_REPLY_BYTES`].
-pub(super) async fn read_reply(mut response: Response) -> Result<Vec<u8>, LlmFailure> {
+pub(crate) async fn read_reply(mut response: Response) -> Result<Vec<u8>, LlmFailure> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
         if body.len() + chunk.len() > MAX_REPLY_BYTES {
