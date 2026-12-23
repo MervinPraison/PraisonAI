@@ -137,10 +137,8 @@ class _SQLConversationStoreBase(ConversationStore):
         ]
     
     def _decode_json_value(self, value: Any) -> Any:
-        """Decode JSON value, handling both string and already-decoded objects."""
-        if value is None:
-            return None
-        return json.loads(value) if isinstance(value, str) else value
+        """Decode a JSON column: text, bytes (some drivers) or an already-decoded object."""
+        return json.loads(value) if isinstance(value, (str, bytes, bytearray)) else value
 
     # =========================================================================
     # Initialization

@@ -449,3 +449,90 @@ def test_registry_still_routes_mysql_and_singlestore(monkeypatch):
     s2_store = create_conversation_store(backend="singlestore", auto_create_tables=False)
     assert isinstance(mysql_store, MySQLConversationStore)
     assert isinstance(s2_store, SingleStoreConversationStore)
+
+
+def _make_store(backend, monkeypatch):
+    """Return (store, driver module, raw sqlite connection) for a fake backend."""
+    if backend == "mysql":
+        raw, _, _ = _install_fake_mysql(monkeypatch)
+        from praisonai.persistence.conversation.mysql import MySQLConversationStore
+
+        return MySQLConversationStore(), sys.modules["mysql.connector"], raw
+    raw, _, _ = _install_fake_singlestore(monkeypatch)
+    from praisonai.persistence.conversation.singlestore import SingleStoreConversationStore
+
+    return SingleStoreConversationStore(), sys.modules["singlestoredb"], raw
+
+
+@pytest.mark.parametrize("backend", ["mysql", "singlestore"])
+@pytest.mark.parametrize("wrap", [bytes, bytearray])
+def test_json_columns_returned_as_bytes_are_decoded(monkeypatch, backend, wrap):
+    store, _, _ = _make_store(backend, monkeypatch)
+    store.create_session(ConversationSession(session_id="s1", state={"a": 1}, metadata={}))
+    store.add_message("s1", ConversationMessage(
+        id="m1", session_id="s1", role="user", content="hi",
+        tool_calls=[{"id": "t"}], metadata={"k": "v"},
+    ))
+    convert = _FakeSQLiteCursor._convert_row
+
+    def convert_to_bytes(self, row):
+        row = convert(self, row)
+        if row is None:
+            return None
+        names = [d[0] for d in self._cur.description]
+        as_bytes = {
+            n: wrap(v.encode()) if n in ("state", "metadata", "tool_calls") and v else v
+            for n, v in (row.items() if isinstance(row, dict) else zip(names, row))
+        }
+        return as_bytes if isinstance(row, dict) else tuple(as_bytes.values())
+
+    monkeypatch.setattr(_FakeSQLiteCursor, "_convert_row", convert_to_bytes)
+
+    session = store.get_session("s1")
+    assert (session.state, session.metadata) == ({"a": 1}, {})
+    assert store.list_sessions()[0].state == {"a": 1}
+    message = store.get_messages("s1")[0]
+    assert (message.tool_calls, message.metadata) == ([{"id": "t"}], {"k": "v"})
+
+
+@pytest.mark.parametrize("backend", ["mysql", "singlestore"])
+@pytest.mark.parametrize("error_name", ["OperationalError", "InterfaceError"])
+def test_connection_error_drops_the_connection_and_next_call_recovers(
+    monkeypatch, backend, error_name
+):
+    store, driver, _ = _make_store(backend, monkeypatch)
+    store.create_session(ConversationSession(session_id="s1"))
+    broken = store._get_conn()
+    monkeypatch.setattr(store, "_get_conn", lambda: broken)
+    error = getattr(driver, error_name)("server has gone away")
+    monkeypatch.setattr(broken, "cursor", lambda **_: (_ for _ in ()).throw(error))
+
+    with pytest.raises(type(error)):
+        store.get_session("s1")
+    assert broken.close_calls == 1
+
+    monkeypatch.undo()
+    if backend == "singlestore":
+        assert store._conn is None
+    assert store.get_session("s1").session_id == "s1"
+    assert store._get_conn() is not broken
+
+
+@pytest.mark.parametrize("backend", ["mysql", "singlestore"])
+def test_other_errors_roll_back_and_keep_the_connection_usable(monkeypatch, backend):
+    store, _, raw = _make_store(backend, monkeypatch)
+    store.create_session(ConversationSession(session_id="s1", name="kept"))
+    connection = store._get_conn()
+
+    def write_then_fail(conn):
+        store._execute(conn, f"DELETE FROM {store.sessions_table}")
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        store._run_with_conn(write_then_fail)
+
+    assert not raw.in_transaction
+    assert store.get_session("s1").name == "kept"
+    if backend == "singlestore":
+        assert store._get_conn() is connection
+        assert connection.close_calls == 0
