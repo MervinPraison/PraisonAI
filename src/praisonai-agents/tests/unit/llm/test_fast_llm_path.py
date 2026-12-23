@@ -1827,8 +1827,10 @@ def test_sync_bridge_maps_a_malformed_proxy_reply_like_aiohttp(threaded, monkeyp
             warnings.simplefilter("always", ResourceWarning)
             with pytest.raises(LLMTransportError) as caught:
                 asyncio.run(native.asend("POST", "https://llm.test/v1", {}, b"{}", (5, 5)))
+            with pytest.raises(LLMTransportError) as caught_sync:  # plain sync send() too
+                native.send("POST", "https://llm.test/v1", {}, b"{}", (5, 5))
             gc.collect()
-        assert caught.value.kind == "protocol"
+        assert caught.value.kind == caught_sync.value.kind == "protocol"
         assert not [str(w.message) for w in seen if f":{port})" in str(w.message)]  # no socket to the proxy left open
     finally:
         proxy.close()
