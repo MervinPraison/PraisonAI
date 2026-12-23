@@ -882,11 +882,76 @@ class ContextCompactor:
         return content
 
     def _previous_summary_in(self, messages: List[Dict[str, Any]]) -> bool:
-        """True if the cached summary text already appears in ``messages``."""
+        """True if a generated summary in ``messages`` holds the cached text.
+
+        Only generated summaries count: a short cached summary (``"ok"``)
+        appearing in ordinary conversation must not suppress carrying the
+        real summary forward, and a compactor reused on a different
+        conversation must not treat a coincidental substring as proof the
+        cached summary belongs to that history.
+        """
         return bool(self._previous_summary) and any(
-            self._previous_summary in str(m.get("content", ""))
+            self._is_generated_summary(m)
+            and self._previous_summary in str(m.get("content", ""))
             for m in messages
         )
+
+    def _drop_superseded_summaries(
+        self, result: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Remove preserved copies of the cached summary from ``result``.
+
+        Called when a new summary that already carries the cached text is
+        written: keeping the old generated summary verbatim alongside it
+        duplicates (and, over repeated passes, nests) the same facts.
+        Only copies of the cached summary are dropped; other generated
+        summaries hold facts the new one may not carry.
+        """
+        if not self._previous_summary:
+            return result
+        return [
+            m for m in result
+            if not (self._is_generated_summary(m)
+                    and self._previous_summary in str(m.get("content", "")))
+        ]
+
+    def _naive_summary_parts(
+        self,
+        messages: List[Dict[str, Any]],
+        excerpt_len: int,
+        focus_topic: str = "",
+        bracket_role: bool = True,
+    ) -> Tuple[List[str], List[str]]:
+        """Split naive-summary input into (carried summaries, excerpts).
+
+        Generated summaries are carried whole and kept separate so the
+        caller's excerpt cap can never slice them out. Non-generated
+        system text is skipped entirely: ``preserve_system=False`` stops
+        verbatim retention, it does not grant permission to excerpt
+        internal instructions into a generated summary that a later pass
+        would hand to the summarizer callback.
+        """
+        carried_parts: List[str] = []
+        excerpt_parts: List[str] = []
+        for msg in messages:
+            carried = self._carried_summary_part(msg)
+            if carried is not None:
+                if carried:
+                    carried_parts.append(carried)
+                continue
+            if msg.get("role") == "system":
+                continue
+            role = msg.get("role", "unknown")
+            content = msg.get("content", "")
+            if isinstance(content, str) and content:
+                if focus_topic and focus_topic.lower() in content.lower():
+                    excerpt_parts.append(
+                        f"[{role}] *FOCUS*: {content[:200]}...")
+                else:
+                    label = f"[{role}]:" if bracket_role else f"{role}:"
+                    excerpt_parts.append(
+                        f"{label} {content[:excerpt_len]}...")
+        return carried_parts, excerpt_parts
 
     def _truncate(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Truncate oldest messages."""
@@ -982,6 +1047,10 @@ class ContextCompactor:
     
     def _summarize(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Summarize old messages (simplified version)."""
+        # This path never prepends the cached summary, so a stale
+        # ``_used_previous_summary`` left by a timed-out LLM pass must not
+        # make ``_carried_summary_part`` skip the embedded summary.
+        self._used_previous_summary = False
         result = []
         
         # Keep system messages
@@ -1001,30 +1070,32 @@ class ContextCompactor:
         recent = other_msgs[cut:]
         older = other_msgs[:cut]
         
+        summary_written = False
         if older:
-            # Create a simple summary
-            summary_parts = []
-            for msg in older:
-                carried = self._carried_summary_part(msg)
-                if carried is not None:
-                    if carried:
-                        summary_parts.append(carried)
-                    continue
-                role = msg.get("role", "unknown")
-                content = msg.get("content", "")
-                if isinstance(content, str) and content:
-                    # Take first 100 chars
-                    summary_parts.append(f"{role}: {content[:100]}...")
-            
+            carried_parts, excerpt_parts = self._naive_summary_parts(
+                older, 100, bracket_role=False)
+            # Carried summaries sit outside the excerpt cap so they
+            # cannot be sliced away when many messages precede them.
+            summary_parts = carried_parts + excerpt_parts[:5]
+
             if summary_parts:
-                summary = "[Previous conversation summary]\n" + "\n".join(summary_parts[:5])
+                summary = "[Previous conversation summary]\n" + "\n".join(summary_parts)
                 result.append({
                     "role": "system",
-                    "content": summary
+                    "content": summary,
+                    "_compacted": True,
                 })
-        
+                self._used_previous_summary = bool(carried_parts)
+                # Bind iterative state to the history actually returned
+                # (this is also the bridge-timeout fallback for
+                # LLM_SUMMARIZE, whose stale cache would otherwise slice
+                # the next pass against the wrong baseline).
+                self._previous_summary = summary
+                summary_written = True
+
         result.extend(recent)
-        
+        if summary_written:
+            self._previous_summary_global_idx = len(result) - len(recent)
         return result
     
     def _smart_compact(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1157,8 +1228,12 @@ class ContextCompactor:
         
         # Determine what to summarize
         total_original_messages = len(messages)
-        if (self.config.enable_iterative_summary and 
-            self._previous_summary and 
+        # The cached summary must belong to this history: a compactor
+        # reused on a different conversation would otherwise prepend the
+        # other conversation's facts based on message count alone.
+        if (self.config.enable_iterative_summary and
+            self._previous_summary and
+            self._previous_summary_in(messages) and
             total_original_messages > self._previous_summary_global_idx):
             # Iterative: summarize only new messages since previous summary
             # Calculate how many old messages to summarize based on global position
@@ -1175,49 +1250,46 @@ class ContextCompactor:
             to_summarize = other_msgs[:recent_cut]
             self._used_previous_summary = False
         
-        if to_summarize or self._previous_summary:
-            # Build summary content
+        # No new activity and the cached summary is already retained
+        # verbatim: writing another copy would duplicate it every pass.
+        retain_only = (
+            not to_summarize
+            and self._used_previous_summary
+            and self._previous_summary_in(result + recent)
+        )
+        if (to_summarize or self._previous_summary) and not retain_only:
+            carried_parts, excerpt_parts = self._naive_summary_parts(
+                to_summarize, 150, focus_topic)
             summary_parts = []
-            
-            # Include previous summary if doing iterative summarization
-            if self._used_previous_summary and self._previous_summary:
+            # Include previous summary if doing iterative summarization,
+            # unless the recent window already retains it verbatim.
+            if (self._used_previous_summary and self._previous_summary
+                    and not self._previous_summary_in(recent)):
                 summary_parts.append(f"[Previous Summary]: {self._previous_summary}")
                 summary_parts.append("[New Activity]:")
-            
-            # Add new messages to summarize
-            for msg in to_summarize:
-                role = msg.get("role", "unknown")
-                content = msg.get("content", "")
-                carried = self._carried_summary_part(msg)
-                if carried is not None:
-                    if carried:
-                        summary_parts.append(carried)
-                elif isinstance(content, str) and content:
-                    # Extract key information with focus consideration
-                    if focus_topic and focus_topic.lower() in content.lower():
-                        # Prioritize content related to focus topic
-                        summary_parts.append(f"[{role}] *FOCUS*: {content[:200]}...")
-                    else:
-                        summary_parts.append(f"[{role}]: {content[:150]}...")
-            
+            # Carried summaries sit outside the excerpt cap.
+            summary_parts.extend(carried_parts)
+            cap = 15 if self._used_previous_summary else 10
+            summary_parts.extend(excerpt_parts[:cap])
+
             if summary_parts:
                 focus_hint = f"\nFocus on: {focus_topic}" if focus_topic else ""
-                
+
                 if self._used_previous_summary:
                     summary = (
                         f"[Iterative conversation summary - update with new activity{focus_hint}]\n"
-                        + "\n".join(summary_parts[:15])
+                        + "\n".join(summary_parts)
                     )
                 else:
                     summary = (
                         f"[Compacted conversation history - summarize key points{focus_hint}]\n"
-                        + "\n".join(summary_parts[:10])
+                        + "\n".join(summary_parts)
                     )
-                
+
                 # Apply anti-injection prefix if configured
                 if hasattr(self.config, 'compaction_prefix') and self.config.compaction_prefix:
                     summary = f"{self.config.compaction_prefix}\n\n{summary}"
-                
+
                 summary_msg = {
                     "role": "system",
                     "content": summary,
@@ -1226,6 +1298,8 @@ class ContextCompactor:
                     "_iterative": self._used_previous_summary,
                     "_focus_topic": focus_topic
                 }
+                if self._used_previous_summary:
+                    result = self._drop_superseded_summaries(result)
                 result.append(summary_msg)
                 
                 # Remember the summary text for the next iterative pass. The
@@ -1248,6 +1322,43 @@ class ContextCompactor:
             # tail instead of dropping them.
             self._previous_summary_global_idx = len(result) - len(recent)
         return result
+
+    def _append_naive_fallback(
+        self,
+        result: List[Dict[str, Any]],
+        recent: List[Dict[str, Any]],
+        older: List[Dict[str, Any]],
+        header: str,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """Append a naive summary of ``older``; return (result, written).
+
+        The cached summary is prepended unless the recent window already
+        retains it verbatim, carried summaries sit outside the excerpt
+        cap, and preserved copies of the cached summary are dropped so
+        repeated fallbacks hold the earlier facts exactly once.
+        """
+        carried_parts, excerpt_parts = self._naive_summary_parts(older, 150)
+        summary_parts = []
+        if (self._used_previous_summary and self._previous_summary
+                and not self._previous_summary_in(recent)):
+            summary_parts.append(
+                f"[Previous Summary]: {self._previous_summary}")
+        summary_parts.extend(carried_parts)
+        summary_parts.extend(excerpt_parts[:10])
+        if not summary_parts:
+            return result, False
+        summary = header + "\n" + "\n".join(summary_parts)
+        if self._used_previous_summary:
+            result = self._drop_superseded_summaries(result)
+        result.append({
+            "role": "system",
+            "content": summary,
+            "_compacted": True,
+            "_original_count": len(older),
+            "_fallback": True,
+        })
+        self._previous_summary = summary
+        return result, True
 
     async def _llm_summarize_async(self, messages: List[Dict[str, Any]], focus_topic: str = "") -> List[Dict[str, Any]]:
         """
@@ -1283,8 +1394,12 @@ class ContextCompactor:
         
         # Determine what to summarize based on iterative settings
         total_original_messages = len(messages)
-        if (self.config.enable_iterative_summary and 
-            self._previous_summary and 
+        # The cached summary must belong to this history: a compactor
+        # reused on a different conversation would otherwise prepend the
+        # other conversation's facts based on message count alone.
+        if (self.config.enable_iterative_summary and
+            self._previous_summary and
+            self._previous_summary_in(messages) and
             total_original_messages > self._previous_summary_global_idx):
             # Iterative: summarize only new messages since previous summary
             messages_since_summary = total_original_messages - self._previous_summary_global_idx
@@ -1356,6 +1471,10 @@ class ContextCompactor:
                 
                 # Call the LLM for summarization
                 summary = await self.llm_summarize_fn(prompt)
+                if not isinstance(summary, str) or not summary.strip():
+                    # An empty summary would drop the older slice and
+                    # lose its facts; degrade to the naive fallback.
+                    raise ValueError("LLM summarizer returned no summary")
                 
                 # Add the LLM-generated summary as a system message
                 summary_content = summary
@@ -1364,6 +1483,8 @@ class ContextCompactor:
                 else:
                     summary_content = f"[Previous conversation summary]\n{summary}"
                 
+                if self._used_previous_summary:
+                    result = self._drop_superseded_summaries(result)
                 result.append({
                     "role": "system",
                     "content": summary_content,
@@ -1383,72 +1504,17 @@ class ContextCompactor:
             except Exception as e:
                 # Fallback to naive summarization if LLM call fails
                 logger.warning(f"LLM summarization failed, falling back to naive: {e}")
-                summary_parts = []
-                if (self._used_previous_summary and self._previous_summary
-                        and not self._previous_summary_in(result)):
-                    summary_parts.append(
-                        f"[Previous Summary]: {self._previous_summary}")
-                for msg in older:
-                    carried = self._carried_summary_part(msg)
-                    if carried is not None:
-                        if carried:
-                            summary_parts.append(carried)
-                        continue
-                    role = msg.get("role", "unknown")
-                    content = str(msg.get("content", ""))
-                    if content:
-                        # Extract key information
-                        summary_parts.append(f"[{role}]: {content[:150]}...")
-                
-                if summary_parts:
-                    summary = (
-                        "[Compacted conversation history - LLM summarization failed]\n"
-                        + "\n".join(summary_parts[:10])
-                    )
-                    result.append({
-                        "role": "system",
-                        "content": summary,
-                        "_compacted": True,
-                        "_original_count": len(older),
-                        "_fallback": True,
-                    })
-                    self._previous_summary = summary
-                    summary_written = True
+                result, summary_written = self._append_naive_fallback(
+                    result, recent, older,
+                    "[Compacted conversation history - LLM summarization failed]")
         elif older:
             # Fallback to naive summarization if no LLM function
-            summary_parts = []
-            if (self._used_previous_summary and self._previous_summary
-                    and not self._previous_summary_in(result)):
-                summary_parts.append(
-                    f"[Previous Summary]: {self._previous_summary}")
-            for msg in older:
-                carried = self._carried_summary_part(msg)
-                if carried is not None:
-                    if carried:
-                        summary_parts.append(carried)
-                    continue
-                role = msg.get("role", "unknown")
-                content = str(msg.get("content", ""))
-                if content:
-                    summary_parts.append(f"[{role}]: {content[:150]}...")
-            
-            if summary_parts:
-                summary = (
-                    "[Compacted conversation history - no LLM function]\n"
-                    + "\n".join(summary_parts[:10])
-                )
-                result.append({
-                    "role": "system",
-                    "content": summary,
-                    "_compacted": True,
-                    "_original_count": len(older),
-                    "_fallback": True,
-                })
-                self._previous_summary = summary
-                summary_written = True
+            result, summary_written = self._append_naive_fallback(
+                result, recent, older,
+                "[Compacted conversation history - no LLM function]")
         elif (self._used_previous_summary and self._previous_summary
                 and self._previous_summary_in(messages)
-                and not any(m.get("_compacted") for m in result + recent)):
+                and not self._previous_summary_in(result + recent)):
             # No older activity: retain the previous summary instead of
             # dropping it with the older slice.
             result.append({

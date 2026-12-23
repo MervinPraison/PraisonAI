@@ -1318,6 +1318,147 @@ class TestPreserveSystemFalse:
         assert not any(
             "OTHER-CONVERSATION-FACT" in m["content"] for m in compacted)
 
+    def test_bridge_timeout_fallback_keeps_previous_summary(self):
+        # compact() routes LLM_SUMMARIZE through the async bridge; on
+        # timeout it falls back to _summarize with _used_previous_summary
+        # already set by the async pass. That flag must not make the
+        # fallback skip the embedded summary it never prepends.
+        calls = 0
+        async def summarize(_prompt):
+            nonlocal calls
+            calls += 1
+            return "EARLIER-FACT"
+        compactor = self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE, llm_summarize_fn=summarize)
+        first, _ = asyncio.run(compactor.compact_async([
+            {"role": "user", "content": "old fact " + "x" * 400},
+            {"role": "assistant", "content": "old reply " + "y" * 400},
+            {"role": "user", "content": "latest one"},
+        ]))
+        compactor._used_previous_summary = True  # bridge-timeout state
+        second = compactor._summarize(first + [
+            {"role": "user", "content": "newer " + "z" * 400},
+            {"role": "assistant", "content": "newer reply " + "w" * 400},
+            {"role": "user", "content": "latest two"},
+        ])
+        assert any("EARLIER-FACT" in m["content"] for m in second)
+
+    @pytest.mark.parametrize("strategy,fn", [
+        (CompactionStrategy.SUMMARIZE, None),
+        (CompactionStrategy.LLM_SUMMARIZE, None),
+    ])
+    def test_carried_summary_survives_excerpt_cap(self, strategy, fn):
+        # Many older messages before the generated summary: the excerpt
+        # cap must not slice the carried summary out.
+        compactor = self._compactor(strategy, llm_summarize_fn=fn)
+        history = [
+            {"role": "user", "content": f"turn{i} " + "x" * 200}
+            for i in range(14)
+        ] + [
+            {"role": "system", "_compacted": True,
+             "content": "[Previous conversation summary]\nEARLIER-FACT"},
+            {"role": "user", "content": "latest"},
+        ]
+        compacted, _ = compactor.compact(history)
+        assert any("EARLIER-FACT" in m["content"] for m in compacted)
+
+    def test_async_fallback_carried_summary_survives_excerpt_cap(self):
+        async def summarize(_prompt):
+            raise RuntimeError("llm down")
+        compactor = self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE, llm_summarize_fn=summarize)
+        history = [
+            {"role": "user", "content": f"turn{i} " + "x" * 200}
+            for i in range(14)
+        ] + [
+            {"role": "system", "_compacted": True,
+             "content": "[Previous conversation summary]\nEARLIER-FACT"},
+            {"role": "user", "content": "latest"},
+        ]
+        compacted, _ = asyncio.run(compactor.compact_async(history))
+        assert any("EARLIER-FACT" in m["content"] for m in compacted)
+
+    def test_iterative_cache_not_leaked_to_other_conversation(self):
+        prompts = []
+        async def summarize(prompt):
+            prompts.append(prompt)
+            return "EARLIER-FACT" if len(prompts) == 1 else "OTHER"
+        compactor = self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE, llm_summarize_fn=summarize)
+        asyncio.run(compactor.compact_async([
+            {"role": "user", "content": "old " + "x" * 400},
+            {"role": "assistant", "content": "reply " + "y" * 400},
+            {"role": "user", "content": "latest"},
+        ]))
+        other = [
+            {"role": "user", "content": f"other{i} " + "z" * 400}
+            for i in range(6)
+        ]
+        compacted, _ = asyncio.run(compactor.compact_async(other))
+        assert "EARLIER-FACT" not in prompts[1]
+        assert not any("EARLIER-FACT" in m["content"] for m in compacted)
+
+    def test_naive_fallback_never_excerpts_system_text(self):
+        # Internal system text excerpted into a generated summary would
+        # reach the summarizer callback on the next pass.
+        async def failing(_prompt):
+            raise RuntimeError("llm down")
+        compactor = self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE, llm_summarize_fn=failing)
+        first, _ = asyncio.run(compactor.compact_async([
+            {"role": "system", "content": "SECRET-INSTRUCTIONS"},
+            {"role": "user", "content": "old " + "x" * 400},
+            {"role": "assistant", "content": "reply " + "y" * 400},
+            {"role": "user", "content": "latest one"},
+        ]))
+        assert not any(
+            "SECRET-INSTRUCTIONS" in m["content"] for m in first)
+        prompts = []
+        async def capturing(prompt):
+            prompts.append(prompt)
+            return "SUMMARY"
+        compactor.llm_summarize_fn = capturing
+        asyncio.run(compactor.compact_async(first + [
+            {"role": "user", "content": "newer " + "z" * 400},
+            {"role": "assistant", "content": "newer reply " + "w" * 400},
+            {"role": "user", "content": "latest two"},
+        ]))
+        assert prompts and "SECRET-INSTRUCTIONS" not in prompts[0]
+
+    def test_empty_llm_summary_falls_back_to_naive(self):
+        async def empty(_prompt):
+            return "   "
+        compactor = self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE, llm_summarize_fn=empty)
+        compacted, _ = asyncio.run(compactor.compact_async([
+            {"role": "user", "content": "old fact " + "x" * 400},
+            {"role": "assistant", "content": "old reply " + "y" * 400},
+            {"role": "user", "content": "latest"},
+        ]))
+        assert any("old fact" in m["content"] for m in compacted)
+
+    def test_sync_iterative_does_not_duplicate_previous_summary(self):
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            preserve_system=True, preserve_recent=1)
+        history = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "old fact " + "x" * 400},
+            {"role": "assistant", "content": "old reply " + "y" * 400},
+            {"role": "user", "content": "latest one"},
+        ]
+        for i in range(3):
+            compacted, _ = compactor.compact(history)
+            assert sum(
+                "old fact" in m["content"] for m in compacted) == 1
+            history = compacted + [
+                {"role": "user", "content": f"newer{i} " + "z" * 400},
+                {"role": "assistant", "content": "reply " + "w" * 400},
+                {"role": "user", "content": f"latest {i}"},
+            ]
+
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
