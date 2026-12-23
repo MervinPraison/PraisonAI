@@ -8144,11 +8144,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             logger.debug("Failed to close native provider stream", exc_info=True)
             
         except (ToolExecutionError, InterruptedError, BudgetExceededError) as e:
-            e._praisonai_tools_ran = _tools_ran  # callers must not replay the turn
+            # Callers must not replay the turn.
+            e._praisonai_tools_ran = _tools_ran or getattr(e, "_praisonai_tools_ran", False)
             raise
         except Exception as e:
             self.verbose = original_verbose
-            e._praisonai_tools_ran = _tools_ran
+            e._praisonai_tools_ran = _tools_ran or getattr(e, "_praisonai_tools_ran", False)
             if _tools_ran or _yielded_text:
                 # Preserve the provider exception after a committed stream.
                 hint = self._endpoint_not_found_hint(e)
@@ -8265,6 +8266,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             )
             try:
                 fallback_error._praisonai_stream_fallback_exhausted = True
+                fallback_error._praisonai_tools_ran = True  # chat() may have run some
             except Exception:
                 logger.debug("Could not mark the stream fallback error as exhausted", exc_info=True)
             raise fallback_error from streaming_error

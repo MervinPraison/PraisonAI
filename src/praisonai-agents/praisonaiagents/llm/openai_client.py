@@ -2646,11 +2646,11 @@ class OpenAIClient:
         def _is_cancelled() -> bool:
             return cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()
 
-        def _cancel_with_pending_usage(error: BaseException) -> NoReturn:
-            # The agent accounts for the final response. When cancellation
-            # prevents returning one, report the last billed response here.
+        def _raise_with_pending_usage(error: BaseException) -> NoReturn:
+            # The agent accounts for the final response. When cancellation or a
+            # failed stream prevents returning one, report the last billed response here.
             # A usage callback can raise (for example on a budget breach).
-            # Keep cancellation as the turn outcome and retain the cause.
+            # Keep the error as the turn outcome and retain the cause.
             if usage_callback is not None and _unreported_usage is not None:
                 try:
                     usage_callback(_unreported_usage)
@@ -2673,11 +2673,11 @@ class OpenAIClient:
                         else:
                             await acquire_async()
                     except asyncio.CancelledError as cancelled:
-                        _cancel_with_pending_usage(_RequestLimitCancelled(*cancelled.args))
+                        _raise_with_pending_usage(_RequestLimitCancelled(*cancelled.args))
                 if _is_cancelled():
                     self._last_stop_reason = "cancelled"
                     reason = getattr(cancel_token, "reason", None) or "cancelled"
-                    _cancel_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
+                    _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
 
             kwargs["_before_request"] = _before_request
 
@@ -2741,19 +2741,24 @@ class OpenAIClient:
 
             if stream:
                 # Process as streaming response with formatted tools
-                final_response = await self.process_stream_response_async(
-                    messages=messages,
-                    model=model,
-                    temperature=temperature,
-                    tools=formatted_tools,
-                    start_time=start_time,
-                    console=console,
-                    display_fn=display_fn,
-                    reasoning_steps=reasoning_steps,
-                    stream_callback=stream_callback,
-                    emit_events=emit_events,
-                    **kwargs
-                )
+                try:
+                    final_response = await self.process_stream_response_async(
+                        messages=messages,
+                        model=model,
+                        temperature=temperature,
+                        tools=formatted_tools,
+                        start_time=start_time,
+                        console=console,
+                        display_fn=display_fn,
+                        reasoning_steps=reasoning_steps,
+                        stream_callback=stream_callback,
+                        emit_events=emit_events,
+                        **kwargs
+                    )
+                except InterruptedError:
+                    raise
+                except Exception as error:
+                    _raise_with_pending_usage(error)
             else:
                 # Process as regular non-streaming response
                 if display_fn and console:

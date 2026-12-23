@@ -96,6 +96,15 @@ def _has_time_limit(task, timers):
     return False
 
 
+def _stops_a_task(handle):
+    """Whether a callback that is due now is a cancel or a timeout, not progress."""
+    call = getattr(handle, "_callback", None)
+    while isinstance(call, functools.partial):
+        call = call.func
+    name = str(_attribute(call, "__name__")).lower()
+    return "cancel" in name or "timeout" in name
+
+
 def _blocked_turn():
     """The enclosing turn if it surely cannot go on until this call returns, else None."""
     turn, place = _turn.get(), _place()
@@ -107,7 +116,7 @@ def _blocked_turn():
         loop = place.get_loop()
         timers = getattr(loop, "_scheduled", None)
         if timers is None or getattr(place, "_must_cancel", False) or _has_time_limit(
-                place, [*timers, *getattr(loop, "_ready", ())]):
+                place, [*timers, *filter(_stops_a_task, list(getattr(loop, "_ready", ())))]):
             return None
     return turn
 

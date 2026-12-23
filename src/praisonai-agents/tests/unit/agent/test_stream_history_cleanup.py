@@ -43,3 +43,19 @@ def test_a_failure_after_a_tool_ran_tells_callers_not_to_replay(agent, monkeypat
     with pytest.raises(error, match="connection lost") as caught:
         list(agent.iter_stream("question"))
     assert caught.value._praisonai_tools_ran is True
+
+
+@pytest.mark.parametrize("error", [RuntimeError, ToolExecutionError])
+def test_a_failed_fallback_chat_tells_callers_not_to_replay(agent, monkeypatch, error):
+    def respond(**kwargs):
+        raise RuntimeError("no stream")
+        yield
+
+    def chat(*args, **kwargs):
+        raise error("connection lost")
+
+    monkeypatch.setattr(agent.llm_instance, "get_response_stream", respond)
+    monkeypatch.setattr(agent, "chat", chat)
+    with pytest.raises(error, match="connection lost") as caught:
+        list(agent.iter_stream("question"))
+    assert caught.value._praisonai_tools_ran is True

@@ -871,6 +871,30 @@ def test_a_cancel_that_is_on_its_way_never_closes_a_cycle(how):
     _run_async(main)
 
 
+def test_a_finished_sibling_in_the_same_gather_does_not_hide_a_cycle():
+    async def main():
+        a, b, both = Bot("a"), Bot("b"), asyncio.Event()
+
+        async def a_calls_b():
+            await both.wait()
+            return await b.achat()  # the sibling's done callback is still queued
+
+        async def b_calls_a():
+            await asyncio.sleep(0)
+            await both.wait()
+            await _settle()
+            return await a.achat()
+
+        async def sibling():
+            await _settle()
+            both.set()
+
+        with pytest.raises(turn_lock.AgentTurnDeadlockError):
+            await asyncio.wait_for(asyncio.gather(sibling(), a.achat(a_calls_b), b.achat(b_calls_a)), None)
+
+    _run_async(main)
+
+
 def test_a_timer_holding_an_object_that_raises_does_not_break_nested_turns():
     class Hostile:
         def __getattr__(self, name):
