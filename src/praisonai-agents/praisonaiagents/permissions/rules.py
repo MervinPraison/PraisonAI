@@ -114,7 +114,7 @@ class PermissionRule:
     priority: int = 0
     agent_name: Optional[str] = None
     enabled: bool = True
-    mandatory: bool = False
+    mandatory: bool = field(default=False, kw_only=True)
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     created_at: float = field(default_factory=time.time)
     

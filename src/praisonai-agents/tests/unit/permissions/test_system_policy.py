@@ -32,6 +32,16 @@ def _manager(tmp_path):
     return PermissionManager(storage_dir=str(tmp_path / "store"))
 
 
+def test_permission_rule_preserves_legacy_positional_metadata():
+    rule = PermissionRule(
+        "example", PermissionAction.ASK, "", False, 0, None, True,
+        "legacy-id", 1.25,
+    )
+    assert rule.id == "legacy-id"
+    assert rule.created_at == 1.25
+    assert rule.mandatory is False
+
+
 def test_no_policy_keeps_current_behaviour(tmp_path):
     mgr = _manager(tmp_path)
     assert mgr._mandatory_rules == []
