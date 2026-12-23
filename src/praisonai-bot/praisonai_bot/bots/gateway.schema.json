@@ -2367,6 +2367,21 @@
       "type": "integer",
       "title": "Config Version",
       "description": "Stamped by `praisonai gateway doctor --fix` / `start` to track config migrations. Managed automatically."
+    },
+    "$include": {
+      "title": "Configuration Includes",
+      "description": "YAML files relative to this file, composed in order before applying its overrides.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
     }
   },
   "title": "PraisonAI Gateway / Bot Configuration",
