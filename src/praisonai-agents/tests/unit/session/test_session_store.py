@@ -1441,6 +1441,30 @@ class TestCompactionCheckpoint:
         assert all("dev rule" not in m["content"] for m in working)
         assert working[-1]["content"] == "latest"
 
+    def test_summary_fits_checks_rendered_summary_not_embedded_developer(
+            self, temp_store):
+        # compacted_tokens already counts the retained developer row,
+        # and as_message() strips its embedded compatibility copy, so
+        # the budget check must see the rendered summary only --
+        # otherwise large developer instructions count twice and a
+        # checkpoint whose replay fits is rejected.
+        from praisonaiagents.session.store import CompactionCheckpoint
+
+        for role, text in [("developer", "dev rule " * 50), ("user", "old"),
+                           ("assistant", "older"), ("user", "last")]:
+            temp_store.add_message("s1", role, text)
+        original = temp_store.get_chat_history("s1")
+        _, view = temp_store._working_history_view("s1")
+        seen = []
+        assert temp_store._write_compaction_checkpoint(
+            "s1", CompactionCheckpoint("recap"), original[:3], view,
+            view.checkpoint, retained_messages=[original[0]],
+            summary_fits=lambda combined, prior: seen.append(combined) or True)
+        assert seen == ["recap"]
+        # The stored copy still embeds it for older readers.
+        session = temp_store._read_session_fresh("s1")
+        assert "dev rule" in session.last_compaction.summary
+
     def test_legacy_assistant_summary_is_an_input_not_a_raw_turn(self, temp_store):
         temp_store.add_user_message("s1", "original")
         temp_store.append_compaction_checkpoint("s1", "old recap", role="assistant")

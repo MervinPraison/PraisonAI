@@ -2144,7 +2144,13 @@ class DefaultSessionStore:
         if developer_texts:
             combined += (_RETAINED_DEVELOPER_MARKER
                          + "\n\n".join(developer_texts))
-        if summary_fits is not None and not summary_fits(combined, prior):
+        # Budget-check the rendered summary, not the stored copy:
+        # compacted_tokens already counts the retained developer
+        # rows, and as_message() strips the embedded copy, so
+        # counting it here would charge them twice and reject
+        # checkpoints whose replayed history fits.
+        if summary_fits is not None and not summary_fits(
+                _strip_retained_developer(combined), prior):
             return False  # keep the previous checkpoint and the unrepresented transcript
         checkpoint.summary = combined
         checkpoint.message_index = end
