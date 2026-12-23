@@ -145,7 +145,9 @@ impl Wire for Messages {
         } else {
             MAX_TOKENS_WHOLE
         });
-        let mut body = json!({"model": model, "max_tokens": max_tokens, "messages": messages});
+        let mut body = json!({"model": model, "max_tokens": max_tokens});
+        // Moved in: `json!` would copy the conversation.
+        body["messages"] = messages.into();
         if !system.is_empty() {
             body["system"] = system.into();
         }
@@ -241,7 +243,11 @@ fn conversation(messages: &[Message]) -> Result<(String, Vec<Value>), LlmFailure
         return Err(refused("the last message of the user is blank"));
     }
     let turns = turns.into_iter();
-    let turns = turns.map(|(role, content)| json!({"role": role, "content": content}));
+    let turns = turns.map(|(role, content)| {
+        let mut turn = json!({"role": role});
+        turn["content"] = content.into();
+        turn
+    });
     Ok((system.join("\n\n"), turns.collect()))
 }
 
@@ -285,7 +291,9 @@ fn tool_use(call: &ToolCall) -> Result<Value, LlmFailure> {
             call.name()
         ))
     })?;
-    Ok(json!({"type": "tool_use", "id": wire_id(&call.id), "name": call.name(), "input": input}))
+    let mut wire = json!({"type": "tool_use", "id": wire_id(&call.id), "name": call.name()});
+    wire["input"] = input.into();
+    Ok(wire)
 }
 
 /// The blocks of an earlier reply, in the order in which they came, as far as
@@ -393,7 +401,8 @@ fn tool(tool: &ToolDefinition) -> Value {
     let mut schema = tool.parameters.as_object().cloned().unwrap_or_default();
     // Required, and often left out by tools without parameters.
     schema.entry("type").or_insert_with(|| "object".into());
-    let mut wire = json!({"name": tool.name, "input_schema": schema});
+    let mut wire = json!({"name": tool.name});
+    wire["input_schema"] = schema.into();
     if !tool.description.trim().is_empty() {
         wire["description"] = json!(tool.description);
     }

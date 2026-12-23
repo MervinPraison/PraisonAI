@@ -168,11 +168,10 @@ impl Wire for GenerateContent {
         if !tools.is_empty() {
             let declarations = (tools.iter())
                 .map(declaration)
-                .collect::<Result<Vec<_>, _>>()?;
-            body.insert(
-                "tools".into(),
-                json!([{"functionDeclarations": declarations}]),
-            );
+                .collect::<Result<Value, _>>()?;
+            let mut declared = Map::new();
+            declared.insert("functionDeclarations".into(), declarations);
+            body.insert("tools".into(), vec![Value::from(declared)].into());
         }
 
         let mut generation = Map::new();
@@ -383,7 +382,10 @@ fn no_open_calls(open: &[&ToolCall]) -> Result<(), LlmFailure> {
 }
 
 fn content(role: &str, parts: Vec<Value>) -> Value {
-    json!({"role": role, "parts": parts})
+    let mut content = json!({"role": role});
+    // Moved in: `json!` would copy the parts.
+    content["parts"] = parts.into();
+    content
 }
 
 /// The only part of `extra_content` that is Google's.

@@ -209,20 +209,18 @@ fn request_body(
 
     if let Some(tools) = tools {
         if !tools.is_empty() {
-            let tool_defs: Vec<_> = tools
+            body["tools"] = tools
                 .iter()
                 .map(|t| {
-                    serde_json::json!({
+                    let mut tool = serde_json::json!({
                         "type": "function",
-                        "function": {
-                            "name": t.name,
-                            "description": t.description,
-                            "parameters": wire_schema(&t.parameters),
-                        }
-                    })
+                        "function": {"name": t.name, "description": t.description},
+                    });
+                    // Moved in: `json!` would copy the schema.
+                    tool["function"]["parameters"] = wire_schema(&t.parameters);
+                    tool
                 })
                 .collect();
-            body["tools"] = serde_json::json!(tool_defs);
         }
     }
 
