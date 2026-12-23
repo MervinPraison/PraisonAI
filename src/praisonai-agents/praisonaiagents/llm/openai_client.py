@@ -25,6 +25,7 @@ from dataclasses import dataclass, fields, is_dataclass
 from types import SimpleNamespace
 from datetime import date, time as datetime_time
 import inspect
+from functools import partial
 from urllib.parse import urlsplit
 from pathlib import Path
 
@@ -2640,6 +2641,12 @@ class OpenAIClient:
         rate_limiter = kwargs.pop("rate_limiter", None)
         use_sync_rate_limiter = kwargs.pop("_use_sync_rate_limiter", False)
         followup_backoff = kwargs.pop("_followup_backoff", None)
+        # Agent(hooks=[...]) model middleware runs around each request of the loop.
+        model_middleware = kwargs.pop("_model_middleware", None)
+        stream_request, create_request = self.process_stream_response_async, self.acreate_completion
+        if model_middleware is not None:
+            stream_request = partial(model_middleware.acompletion, stream_request)
+            create_request = partial(model_middleware.acompletion, create_request)
 
         def _wrap_followup(create):
             # Only retry opening the request. Never replay tools or a partial stream.
@@ -2761,7 +2768,7 @@ class OpenAIClient:
             if stream:
                 # Process as streaming response with formatted tools
                 try:
-                    final_response = await self.process_stream_response_async(
+                    final_response = await stream_request(
                         messages=messages,
                         model=model,
                         temperature=temperature,
@@ -2786,7 +2793,7 @@ class OpenAIClient:
                     try:
                         Live = _get_rich_live()
                         with Live(display_fn("", start_time), console=console, refresh_per_second=4, transient=True) as live:
-                            response_stream = await self.acreate_completion(
+                            response_stream = await create_request(
                                 messages=messages,
                                 model=model,
                                 temperature=temperature,
@@ -2823,7 +2830,7 @@ class OpenAIClient:
                             raise
                         self.logger.error(f"Error in Live display for async non-streaming: {redact_outbound(str(e))}")
                         # Fallback to regular completion without display
-                        final_response = await self.acreate_completion(
+                        final_response = await create_request(
                             messages=messages,
                             model=model,
                             temperature=temperature,
@@ -2832,7 +2839,7 @@ class OpenAIClient:
                             **kwargs
                         )
                 else:
-                    final_response = await self.acreate_completion(
+                    final_response = await create_request(
                         messages=messages,
                         model=model,
                         temperature=temperature,

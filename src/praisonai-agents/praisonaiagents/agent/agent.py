@@ -6201,11 +6201,12 @@ Answer:"""
             # build a coroutine object (never running its body), which then
             # crashes GuardrailResult.from_tuple and is misreported as a
             # validation failure.
-            if asyncio.iscoroutinefunction(self._guardrail_fn):
-                from ..utils.async_bridge import run_coroutine_from_any_context
-                result = run_coroutine_from_any_context(self._guardrail_fn(task_output))
-            else:
-                result = self._guardrail_fn(task_output)
+            with self._bind_model_middleware():
+                if asyncio.iscoroutinefunction(self._guardrail_fn):
+                    from ..utils.async_bridge import run_coroutine_from_any_context
+                    result = run_coroutine_from_any_context(self._guardrail_fn(task_output))
+                else:
+                    result = self._guardrail_fn(task_output)
 
             # Convert the result to a GuardrailResult (mirroring Task._process_guardrail)
             if isinstance(result, GuardrailResult):
@@ -6248,7 +6249,8 @@ Answer:"""
         if getattr(fn, "_praison_output_only", False):
             return True, prompt, None
         try:
-            is_valid, result = fn.validate_input(prompt, agent_name=self.name)
+            with self._bind_model_middleware():
+                is_valid, result = fn.validate_input(prompt, agent_name=self.name)
             if is_valid:
                 return True, (result if isinstance(result, str) else prompt), None
             return False, None, (result if isinstance(result, str) else "Input blocked by guardrail")

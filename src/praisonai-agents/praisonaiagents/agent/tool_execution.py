@@ -3949,7 +3949,8 @@ class ToolExecutionMixin:
         chain = get_tool_guardrail_chain(tool_obj, INPUT)
         if chain is None:
             return None, arguments
-        is_valid, processed = chain.validate_tool_call(function_name, arguments)
+        with self._bind_model_middleware():
+            is_valid, processed = chain.validate_tool_call(function_name, arguments)
         if not is_valid:
             # Hand the reason back to the MODEL as this tool's result so it can
             # react (pick different arguments, choose another tool, explain to
@@ -3997,7 +3998,8 @@ class ToolExecutionMixin:
         chain = get_tool_guardrail_chain(tool_obj, OUTPUT)
         if chain is None:
             return result
-        is_valid, processed = chain.validate_tool_result(function_name, result)
+        with self._bind_model_middleware():
+            is_valid, processed = chain.validate_tool_result(function_name, result)
         if not is_valid:
             logger.warning(
                 f"Tool '{function_name}' result blocked by its output guardrail: {processed}"
@@ -4050,7 +4052,8 @@ class ToolExecutionMixin:
             if validate is None:
                 continue
             try:
-                is_valid, processed = validate(function_name, arguments)
+                with self._bind_model_middleware():
+                    is_valid, processed = validate(function_name, arguments)
             except Exception as e:  # noqa: BLE001
                 # Fail closed: mirror the guardrail-chain default. A guardrail
                 # dependency/implementation error must block, not permit, the
@@ -4136,7 +4139,8 @@ class ToolExecutionMixin:
             if validate is None:
                 continue
             try:
-                is_valid, processed = validate(function_name, result)
+                with self._bind_model_middleware():
+                    is_valid, processed = validate(function_name, result)
             except Exception as e:  # noqa: BLE001
                 # Fail closed: a guardrail dependency/implementation error must
                 # block, not deliver, the unchecked result.

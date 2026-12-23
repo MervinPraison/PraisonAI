@@ -72,6 +72,12 @@ class LLMGuardrail:
         self.logger.warning(f"Unknown LLM type: {type(llm)}, treating as-is")
         return llm
     
+    def _ask(self, prompt, **options):
+        """Ask the LLM, through the model hooks of the agent being guarded."""
+        from ..llm._model_middleware import adopt
+        with adopt(self.llm):
+            return self.llm.get_response(prompt, **options)
+
     def __call__(self, task_output) -> Tuple[bool, Union[str, "TaskOutput"]]:
         """Validate the task output using the LLM.
         
@@ -117,7 +123,7 @@ Your response:"""
                 response = self.llm.chat(validation_prompt, temperature=0.1)
             elif hasattr(self.llm, 'get_response'):
                 # For custom LLM instances
-                response = self.llm.get_response(validation_prompt, temperature=0.1)
+                response = self._ask(validation_prompt, temperature=0.1)
             elif callable(self.llm):
                 # For simple callable LLMs
                 response = self.llm(validation_prompt)
@@ -248,8 +254,8 @@ Your response:"""
             # Get LLM response
             if hasattr(self.llm, 'get_response'):
                 # praisonaiagents.llm.llm.LLM interface
-                response = self.llm.get_response(
-                    prompt=prompt,
+                response = self._ask(
+                    prompt,
                     verbose=False,
                     markdown=False,
                     stream=False,

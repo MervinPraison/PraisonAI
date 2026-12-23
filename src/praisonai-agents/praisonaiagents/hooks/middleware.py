@@ -27,11 +27,25 @@ Usage:
         raise RuntimeError("All retries failed")
     
     agent = Agent(name="Test", hooks=[add_context, retry_on_error])
+
+Model hooks run around every model request, so once per round in a turn that calls
+tools. ``request.messages`` is a copy: changes reach the model, not the chat history.
+A streamed reply (``iter_stream`` / ``stream=True``) has already reached the caller:
+there ``before_model`` still applies, ``after_model`` only observes, and
+``wrap_model_call`` is skipped with a warning.
+
+They also run around the requests a turn makes for itself: self-reflection, a separate
+planner model, an LLM guardrail, learning, the goal judge, panel references. The engine reads those
+replies, so there a hook may change or answer the request, but not edit the reply.
 """
 
 import asyncio
+import concurrent.futures
 import inspect
-from contextvars import ContextVar
+import threading
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, TypeVar, Generic
 from functools import wraps
@@ -130,6 +144,13 @@ def _resolve(value: Any) -> Any:
     return value
 
 
+def _require(hook: Callable, value: Any) -> Any:
+    """Fail on a model hook that forgot to return what it was given."""
+    if value is None:
+        raise TypeError(f"Model middleware {getattr(hook, '__name__', hook)!r} returned None")
+    return value
+
+
 class MiddlewareChain:
     """Synchronous middleware chain executor.
     
@@ -180,6 +201,100 @@ class MiddlewareChain:
     
     def __len__(self) -> int:
         return len(self._middlewares)
+
+
+# How long the work ``run_sync_chain`` times has run: {"run": (seconds, started or None while paused)}.
+work_clock: ContextVar = ContextVar("praisonai_sync_chain_clock", default=None)
+
+
+@contextmanager
+def work_clock_paused():
+    """Keep hooks and approvals (which have their own limits) out of the chain's timeout."""
+    clock = work_clock.get()
+    used, since = clock["run"] if clock is not None else (0.0, None)
+    if since is None:  # no clock, or already paused
+        yield
+        return
+    used += time.monotonic() - since
+    clock["run"] = (used, None)
+    try:
+        yield
+    finally:
+        clock["run"] = (used, time.monotonic())
+
+
+async def run_sync_chain(chain: Callable, pool: Any, timeout: Optional[float] = None) -> Any:
+    """Run a synchronous middleware chain around async work, from the caller's event loop.
+
+    ``chain(submit)`` runs on a ``pool`` thread in a copy of the caller's context.
+    ``submit(awaitable)`` runs the awaitable on this loop and waits for its result, as do
+    ``async def`` hooks. Cancelling the caller cancels that work and refuses more.
+    """
+    loop = asyncio.get_running_loop()
+    pending = set()
+    pending_lock = threading.Lock()
+    cancelled = False
+
+    def refuse_if_cancelled(awaitable):
+        if cancelled:
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            raise asyncio.CancelledError()
+
+    def submit(awaitable, clock=None):
+        clock = {} if clock is None else clock
+        clock["run"] = (0.0, time.monotonic())
+
+        async def invoke():
+            work_clock.set(clock)
+            # The caller may cancel after scheduling but before this
+            # coroutine's first turn on the event loop.
+            refuse_if_cancelled(awaitable)
+            token = _hook_awaitable_resolver.set(None)
+            try:
+                return await awaitable
+            finally:
+                _hook_awaitable_resolver.reset(token)
+
+        with pending_lock:
+            refuse_if_cancelled(awaitable)
+            future = asyncio.run_coroutine_threadsafe(invoke(), loop)
+            pending.add(future)
+        try:
+            while timeout and not future.done():
+                used, since = clock["run"]  # since is None while a hook or an approval runs
+                left = timeout - used if since is None else since + timeout - used - time.monotonic()
+                if since is None:
+                    left = max(left, 0.05)
+                if left <= 0:
+                    # Set before the cancel, so that the work can see that nobody waits for it.
+                    clock["abandoned"] = True
+                    raise concurrent.futures.TimeoutError()
+                concurrent.futures.wait((future,), timeout=left)
+            return future.result()
+        except BaseException:
+            future.cancel()
+            raise
+        finally:
+            with pending_lock:
+                pending.discard(future)
+
+    def run():
+        token = _hook_awaitable_resolver.set(submit)
+        try:
+            return chain(submit)
+        finally:
+            _hook_awaitable_resolver.reset(token)
+
+    try:
+        return await loop.run_in_executor(pool, copy_context().run, run)
+    except asyncio.CancelledError:
+        with pending_lock:
+            cancelled = True
+            unfinished = tuple(pending)
+        for future in unfinished:
+            future.cancel()
+        raise
 
 
 class AsyncMiddlewareChain:
@@ -382,6 +497,7 @@ def as_step_hook(callback: Callable[[Any], Any]) -> AfterModelFn:
         _invoke_observer(callback, response)
         return response
 
+    _on_step._observes_only = True
     _on_step.__name__ = getattr(callback, "__name__", "on_step")
     return _on_step
 
@@ -465,6 +581,20 @@ class MiddlewareManager:
         )
     
     @property
+    def has_after_model(self) -> bool:
+        return bool(self._categorized['after_model'])
+
+    @property
+    def has_wrap_model_call(self) -> bool:
+        return bool(self._categorized['wrap_model_call'])
+
+    @property
+    def may_change_reply(self) -> bool:
+        """Whether any model hook but an ``on_step`` observer sees the reply."""
+        return self.has_wrap_model_call or not all(
+            getattr(hook, '_observes_only', False) for hook in self._categorized['after_model'])
+
+    @property
     def has_tool_hooks(self) -> bool:
         """Check if any tool hooks are registered."""
         return bool(
@@ -476,13 +606,13 @@ class MiddlewareManager:
     def run_before_model(self, request: ModelRequest) -> ModelRequest:
         """Run all before_model hooks."""
         for hook in self._categorized['before_model']:
-            request = _resolve(hook(request))
+            request = _require(hook, _resolve(hook(request)))
         return request
     
     def run_after_model(self, response: ModelResponse) -> ModelResponse:
         """Run all after_model hooks (in reverse order)."""
         for hook in reversed(self._categorized['after_model']):
-            response = _resolve(hook(response))
+            response = _require(hook, _resolve(hook(response)))
         return response
     
     def run_before_tool(self, request: ToolRequest) -> ToolRequest:
@@ -523,7 +653,7 @@ class MiddlewareManager:
             return self.run_after_model(response)
         
         # Execute through middleware chain
-        return self._model_chain.execute(request, wrapped_model_fn)
+        return _require(wrap_model_call, self._model_chain.execute(request, wrapped_model_fn))
     
     def execute_tool_call(
         self,

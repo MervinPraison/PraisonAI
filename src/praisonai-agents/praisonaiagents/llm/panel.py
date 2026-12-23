@@ -29,6 +29,7 @@ import logging
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Union
 
+from ._model_middleware import adopt
 from .llm import LLM
 
 logger = logging.getLogger(__name__)
@@ -257,15 +258,16 @@ class PanelLLM(LLM):
             label = f"Reference: {model}"
             try:
                 ref_llm = self._get_reference_llm(model)
-                text = ref_llm.get_response(
-                    prompt=view[-1]["content"] if view else "",
-                    chat_history=view[:-1] if len(view) > 1 else None,
-                    temperature=self._panel_reference_temperature,
-                    tools=None,
-                    verbose=False,
-                    stream=False,
-                    markdown=False,
-                )
+                with adopt(ref_llm, self):
+                    text = ref_llm.get_response(
+                        prompt=view[-1]["content"] if view else "",
+                        chat_history=view[:-1] if len(view) > 1 else None,
+                        temperature=self._panel_reference_temperature,
+                        tools=None,
+                        verbose=False,
+                        stream=False,
+                        markdown=False,
+                    )
                 results.append((label, text if isinstance(text, str) else str(text)))
             except Exception as e:  # partial-failure tolerance
                 logger.warning(
@@ -281,15 +283,16 @@ class PanelLLM(LLM):
             label = f"Reference: {model}"
             try:
                 ref_llm = self._get_reference_llm(model)
-                text = await ref_llm.get_response_async(
-                    prompt=view[-1]["content"] if view else "",
-                    chat_history=view[:-1] if len(view) > 1 else None,
-                    temperature=self._panel_reference_temperature,
-                    tools=None,
-                    verbose=False,
-                    stream=False,
-                    markdown=False,
-                )
+                with adopt(ref_llm, self):
+                    text = await ref_llm.get_response_async(
+                        prompt=view[-1]["content"] if view else "",
+                        chat_history=view[:-1] if len(view) > 1 else None,
+                        temperature=self._panel_reference_temperature,
+                        tools=None,
+                        verbose=False,
+                        stream=False,
+                        markdown=False,
+                    )
                 return (label, text if isinstance(text, str) else str(text))
             except Exception as e:  # partial-failure tolerance
                 logger.warning(

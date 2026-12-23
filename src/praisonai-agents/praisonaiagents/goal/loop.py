@@ -170,12 +170,13 @@ class GoalLoopMixin:
         from .judge import judge_goal, _tail  # lazy: goal loop is opt-in
 
         state.turns_used += 1
-        verdict, reason = judge_goal(
-            state,
-            _tail(response),
-            judge_model=getattr(self, "_goal_judge_model", None),
-            verification_block=verification_block,
-        )
+        with self._bind_model_middleware():
+            verdict, reason = judge_goal(
+                state,
+                _tail(response),
+                judge_model=getattr(self, "_goal_judge_model", None),
+                verification_block=verification_block,
+            )
         state.last_verdict, state.last_reason = verdict, reason
 
         # Track consecutive judge parse failures; auto-pause a wedged judge.

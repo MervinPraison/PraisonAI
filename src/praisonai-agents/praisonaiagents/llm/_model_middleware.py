@@ -1,0 +1,344 @@
+"""Run an agent's model middleware around each model request, on every chat path.
+
+A tool turn makes one request per round, and each passes through ``before_model``,
+``wrap_model_call`` and ``after_model``. Hooks get copies of the messages: a rewrite
+changes what is sent, not the conversation, and is applied afresh each round.
+The LiteLLM entry points find the turn's middleware in ``_bound``; the native loops
+receive it as an argument.
+"""
+
+import copy
+import inspect
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import partial, wraps
+from types import SimpleNamespace
+from typing import Any
+
+from .._logging import get_logger
+from .openai_client import _completion_to_stream_chunk, _field as _get, process_stream_chunks
+
+logger = get_logger(__name__)
+
+_bound: "ContextVar[Any]" = ContextVar("praisonai_model_middleware", default=None)  # (llm, middleware)
+_REQUEST = "_middleware_request"
+
+
+@contextmanager
+def bind(llm, middleware):
+    """Run the requests ``llm`` makes in this block through ``middleware``.
+
+    An agent binds ``None`` around a helper that picks its own model (guardrail,
+    learning, goal judge); the helper passes that on with ``adopt``.
+    """
+    token = _bound.set((llm, middleware))
+    try:
+        yield
+    finally:
+        _bound.reset(token)
+
+
+def adopt(llm, owner=None):
+    """Bind ``llm`` to the middleware bound to ``owner``, if any."""
+    middleware = _for(owner)
+    return bind(llm, middleware and middleware.for_helper(getattr(llm, "model", None)))
+
+
+def send(request, **params):
+    """Make a helper's direct Chat Completions ``request`` through the hooks bound to ``None``."""
+    middleware = _for(None)
+    if middleware is None:
+        return request(**params)
+    return middleware.for_helper(params["model"]).completion(request, **params)
+
+
+def _put(obj, name, value):
+    obj.__setitem__(name, value) if isinstance(obj, dict) else setattr(obj, name, value)
+
+
+class _Made(SimpleNamespace):
+    """A reply no provider sent, readable like LiteLLM's: by attribute or by key."""
+    __getitem__ = SimpleNamespace.__getattribute__
+
+    def get(self, name, default=None):
+        return getattr(self, name, default)
+
+
+class _Chat:
+    """Read, rewrite or make the text of a Chat Completions reply."""
+
+    @staticmethod
+    def read(raw):
+        choices = _get(raw, "choices")
+        content = _get(_get(choices[0], "message"), "content") if choices else None
+        return content if isinstance(content, str) else ""
+
+    @staticmethod
+    def write(raw, text):
+        _put(_get(_get(raw, "choices")[0], "message"), "content", text)
+        if hasattr(raw, "chunks"):
+            raw.chunks = None
+        return raw
+
+    @staticmethod
+    def make(reply):
+        message = _Made(role="assistant", content=reply.content, tool_calls=reply.tool_calls)
+        return _Made(id=None, model=reply.model, usage=None,
+                     choices=[_Made(index=0, message=message, finish_reason="stop")])
+
+
+class _Responses:
+    """The same for a Responses API result."""
+
+    @staticmethod
+    def _blocks(raw):
+        return [block for item in _get(raw, "output") or [] if _get(item, "type") == "message"
+                for block in _get(item, "content") or [] if _get(block, "type") == "output_text"]
+
+    @classmethod
+    def read(cls, raw):
+        return "".join(_get(block, "text") or "" for block in cls._blocks(raw))
+
+    @classmethod
+    def write(cls, raw, text):
+        blocks = cls._blocks(raw) or [{"type": "output_text"}]
+        if not cls._blocks(raw):
+            _put(raw, "output", [*(_get(raw, "output") or []), {"type": "message", "content": blocks}])
+        for i, block in enumerate(blocks):
+            _put(block, "text", "" if i else text)
+        return raw
+
+    @classmethod
+    def make(cls, reply):
+        calls = [dict(_get(call, "function"), type="function_call", call_id=_get(call, "id"))
+                 for call in reply.tool_calls or []]
+        return cls.write({"status": "completed", "model": reply.model, "output": calls}, reply.content)
+
+
+# The same for a consumed Responses API stream: ``(text, tool_calls, final_response)``.
+_ResponsesStream = SimpleNamespace(
+    read=lambda raw: raw[0] or "", write=lambda raw, text: (text, *raw[1:]),
+    make=lambda reply: (reply.content, reply.tool_calls, None))
+
+
+class ModelMiddleware:
+    """The model hooks of one agent turn.
+
+    ``live``: text reaches the caller as it arrives (``iter_stream``), so a reply can be
+    observed but not changed. ``inline``: a synchronous turn waits on this loop, so its
+    before/after hooks stay on the caller's thread.
+    """
+
+    helper = False
+
+    def __init__(self, agent, manager, *, live=False, inline=False):
+        self.agent, self.manager, self.live, self.inline = agent, manager, live, inline
+        self.model = str(getattr(agent, "llm", "") or "")
+        if live and manager.has_wrap_model_call:
+            logger.warning(
+                f"Agent {agent.name}: wrap_model_call middleware is not applied to streamed "
+                "responses (iter_stream / stream=True). Use chat() or achat() to run it.")
+
+    def for_helper(self, model):
+        """The same hooks for a request whose reply the engine reads itself (a verdict, JSON).
+
+        A hook may rewrite or answer the request, but its edits to the text of a real
+        reply, meant for answers, would garble these.
+        """
+        twin = copy.copy(self)
+        twin.model, twin.helper = str(model or self.model), True
+        return twin
+
+    def _request(self, params):
+        from ..hooks import InvocationContext, ModelRequest
+
+        def copy(part):
+            if isinstance(part, dict):
+                content = part.get("content")
+                return {**part, "content": [copy(p) for p in content]} if isinstance(content, list) else dict(part)
+            return part
+
+        return ModelRequest(
+            messages=[copy(m) for m in params["messages"]], model=self.model,
+            temperature=params.get("temperature"), tools=params.get("tools"),
+            context=InvocationContext(
+                agent_id=self.agent.name, run_id=getattr(self.agent, "_current_run_id", "unknown"),
+                session_id=getattr(self.agent, "_session_id", None) or "default", model_name=self.model))
+
+    @staticmethod
+    def _sent(params, request):
+        changed = {name: value for name in ("temperature", "tools")
+                   if (value := getattr(request, name)) is not None}
+        return {**params, "messages": request.messages, **changed}
+
+    def _reply(self, raw, shape):
+        from ..hooks import ModelResponse
+        text = shape.read(raw)
+        return ModelResponse(content=text, model=self.model, extra={"raw": raw, "_text": text})
+
+    def prepare(self, params):
+        """The request as ``before_model`` leaves it."""
+        return self._sent(params, self.manager.run_before_model(self._request(params)))
+
+    def _settle(self, response, last, shape):
+        """The provider-shaped reply for what the hooks returned; ``last`` is the last real one."""
+        from ..hooks import ModelResponse
+        if isinstance(response, str):
+            response = ModelResponse(content=response, model=self.model)
+        if not isinstance(response, ModelResponse):
+            return response
+        # A hook may answer with a new ModelResponse: keep the tool calls and usage of the
+        # reply it saw. With no reply at all it skipped the request.
+        extra = response.extra if "raw" in response.extra else last.extra if last else {}
+        raw = extra.get("raw")
+        if extra and response.content == extra["_text"]:
+            return raw
+        if raw is not None and self.helper:
+            logger.info("A model hook's change to the reply of an internal request (%s) is not applied.", self.model)
+            return raw
+        if raw is None:
+            return shape.make(response)
+        if shape is _Chat and not extra["_text"]:
+            # Record a refusal or an empty answer now: the new text hides it.
+            self.agent._extract_llm_response_content(raw)
+        return shape.write(raw, response.content or "")
+
+    def run(self, params, send, shape=_Chat):
+        """Send ``params`` through every hook; ``send`` returns the provider's reply."""
+        last = None
+
+        def call(request):
+            nonlocal last
+            last = self._reply(send(self._sent(params, request)), shape)
+            return last
+        response = self.manager.execute_model_call(self._request(params), call)
+        return self._settle(response, last, shape)
+
+    @staticmethod
+    async def _on_worker(chain):
+        from ..agent.tool_execution import _loop_tool_pool
+        from ..hooks.middleware import run_sync_chain
+        return await run_sync_chain(chain, _loop_tool_pool("model"))
+
+    async def arun(self, params, send, shape=_Chat):
+        if self.inline and not self.manager.has_wrap_model_call:
+            reply = self._reply(await send(self.prepare(params)), shape)
+            return self._settle(self.manager.run_after_model(reply), reply, shape)
+        return await self._on_worker(lambda submit: self.run(params, lambda sent: submit(send(sent)), shape))
+
+    def observe(self, raw, shape=_Chat):
+        """Show ``after_model`` a reply the caller already has."""
+        reply = self._reply(raw, shape)
+        response = self.manager.run_after_model(reply)
+        if getattr(response, "content", response) != reply.extra["_text"]:
+            logger.warning(
+                f"Agent {self.agent.name}: an after_model change is not applied to streamed "
+                "responses (iter_stream / stream=True). Use chat() or achat() to rewrite replies.")
+
+    def tee(self, stream):
+        """Yield ``stream`` as it arrives, then observe the whole reply."""
+        from .llm import LLM
+        chunks = []
+        try:
+            for chunk in stream:
+                chunks.append(chunk)
+                yield chunk
+        finally:
+            LLM._close_sync_stream(stream)
+        self.observe(process_stream_chunks(chunks))
+
+    async def _atee(self, stream):
+        chunks = []
+        async for chunk in stream:
+            chunks.append(chunk)
+            yield chunk
+        await self._on_worker(lambda submit: self.observe(process_stream_chunks(chunks)))
+
+    def completion(self, send, **params):
+        """A Chat Completions call, whose reply is an iterator of chunks with ``stream=True``."""
+        if not params.get("stream"):
+            return self.run(params, lambda sent: send(**sent))
+        if self.live or not self.manager.may_change_reply:
+            stream = send(**self.prepare(params))
+            return self.tee(stream) if self.manager.has_after_model else stream
+        # These hooks need the whole reply first, so its chunks arrive together.
+
+        def collect(sent):
+            chunks = list(send(**sent))
+            raw = process_stream_chunks(chunks)
+            if raw is not None:
+                raw.chunks = chunks
+            return raw
+        raw = self.run(params, collect)
+        return iter(getattr(raw, "chunks", None) or ([] if raw is None else [_completion_to_stream_chunk(raw)]))
+
+    async def acompletion(self, send, **params):
+        if not params.get("stream"):
+            return await self.arun(params, lambda sent: send(**sent))
+        if not self.manager.may_change_reply:
+            stream = await send(**await self._on_worker(lambda submit: self.prepare(params)))
+            return self._atee(stream) if self.manager.has_after_model else stream
+
+        async def collect(sent):
+            return [chunk async for chunk in await send(**sent)]
+
+        async def replay(chunks):
+            for chunk in chunks:
+                yield chunk
+        return replay(await self._on_worker(
+            lambda submit: self.completion(lambda **sent: submit(collect(sent)), **params)))
+
+
+def _for(llm):
+    bound = _bound.get()
+    return bound[1] if bound is not None and bound[0] is llm else None
+
+
+def around_completion(method):
+    """Decorate a sync or async ``_completion_with_retry``."""
+    run = ModelMiddleware.acompletion if inspect.iscoroutinefunction(method) else ModelMiddleware.completion
+
+    @wraps(method)
+    def call(self, **params):
+        middleware = _for(self)
+        return method(self, **params) if middleware is None else run(middleware, partial(method, self), **params)
+    return call
+
+
+def around_responses_build(method):
+    """Keep the chat request with the params built from it: hooks see its messages."""
+    @wraps(method)
+    def build(self, messages, tools=None, temperature=None, **kwargs):
+        params = method(self, messages, tools=tools, temperature=temperature, **kwargs)
+        if _for(self) is not None:
+            params[_REQUEST] = dict(kwargs, messages=messages, tools=tools, temperature=temperature)
+        return params
+    return build
+
+
+def around_responses(method):
+    """Decorate a Responses API call taking ``**params``, or ``params, *args`` to stream."""
+    streams = inspect.getfullargspec(method).varkw != "params"
+    shape = _ResponsesStream if streams else _Responses
+    run = ModelMiddleware.arun if inspect.iscoroutinefunction(method) else ModelMiddleware.run
+
+    @wraps(method)
+    def call(self, *args, **params):
+        middleware = _for(self)
+        if middleware is None:
+            return method(self, *args, **params)
+        request = (args[0] if streams else params).pop(_REQUEST)
+        stop_reason = self._last_stop_reason
+
+        def send(sent):
+            self._last_stop_reason = stop_reason  # drop that of an attempt a wrapper discarded
+            built = self._build_responses_params(**sent)
+            del built[_REQUEST]
+            return method(self, built, *args[1:], **params) if streams else method(self, **built)
+
+        def live():
+            result = yield from send(middleware.prepare(request))
+            middleware.observe(result, shape)
+            return result
+        return live() if inspect.isgeneratorfunction(method) else run(middleware, request, send, shape)
+    return call
