@@ -25,6 +25,7 @@ from dataclasses import dataclass, fields, is_dataclass
 from types import SimpleNamespace
 from datetime import date, time as datetime_time
 import inspect
+from urllib.parse import urlsplit
 from pathlib import Path
 
 from ..errors import ToolExecutionError
@@ -650,7 +651,8 @@ def check_stream_end(chunks: List[Any], client: Any) -> None:
             getattr(chunk.choices[0], "finish_reason", None) for chunk in chunks if getattr(chunk, "choices", None)):
         return
     base_url = getattr(client, "base_url", "unknown")
-    if not base_url or "//api.openai.com" in str(base_url):
+    host = urlsplit(str(base_url)).hostname or ""
+    if not base_url or host == "api.openai.com" or host.endswith(".api.openai.com"):
         raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
     logger.warning("The model stream ended without a finish_reason; the answer may be incomplete.")
 
@@ -667,9 +669,9 @@ def response_failed(response: Any) -> bool:
     status, items = _field(response, "status"), _field(response, "output") or []
     if status not in ("queued", "in_progress"):
         return status in ("failed", "cancelled")
-    return any(_field(item, "status") in ("in_progress", "incomplete") for item in items) or not any(
-        _field(item, "type") == "function_call" or (_field(item, "type") == "message" and _field(item, "content"))
-        for item in items)
+    answers = [item for item in items if _field(item, "type") == "function_call"
+               or (_field(item, "type") == "message" and _field(item, "content"))]
+    return not answers or any(_field(item, "status") in ("in_progress", "incomplete") for item in answers)
 
 
 def process_stream_chunks(chunks):
@@ -1821,7 +1823,7 @@ class OpenAIClient:
                 except Exception as e:
                     if response_failed(raw):
                         raise
-                    self.logger.warning(f"Responses API streaming failed, falling back: {e}")
+                    self.logger.warning(f"Responses API streaming failed, falling back: {redact_outbound(str(e))}")
                     # Fall through to Chat Completions streaming
             
             # ── Chat Completions streaming path ─────────────────────────
@@ -2120,7 +2122,7 @@ class OpenAIClient:
                 except Exception as e:
                     if response_failed(raw):
                         raise
-                    self.logger.warning(f"Responses API async streaming failed, falling back: {e}")
+                    self.logger.warning(f"Responses API async streaming failed, falling back: {redact_outbound(str(e))}")
                     # Fall through to Chat Completions streaming
             
             # ── Chat Completions streaming path ─────────────────────────
@@ -3260,10 +3262,13 @@ class OpenAIClient:
                         # Handle both ToolCall dataclass and OpenAI object
                         function_name, arguments, _, err = _extract_tool_call_name_and_args(tool_call)
                         if err is not None:
-                            # Preserve original behaviour: only malformed JSON is
-                            # reported to the caller; other errors propagate.
-                            if not isinstance(err, json.JSONDecodeError):
+                            # The model gets bad arguments back; other errors propagate.
+                            if not isinstance(err, (json.JSONDecodeError, TypeError)):
                                 raise err
+                            messages.append({
+                                "role": "tool", "tool_call_id": _field(tool_call, "id"),
+                                "content": json.dumps({"error": f"Invalid arguments JSON: {err}"}),
+                            })
                             if verbose:
                                 yield f"\n[Error parsing arguments for {function_name if function_name is not None else 'unknown function'}: {str(err)}]"
                             continue
@@ -3371,6 +3376,9 @@ class OpenAIClient:
             except ToolExecutionError:
                 raise
             except Exception as e:
+                from .llm import LLMResponseError
+                if isinstance(e, LLMResponseError):
+                    raise
                 yield f"Error: {str(e)}"
                 break
     

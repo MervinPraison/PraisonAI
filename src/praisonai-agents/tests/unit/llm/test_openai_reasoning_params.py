@@ -4,6 +4,7 @@ Reasoning models (o-series/gpt-5+) reject an explicit ``null`` for
 ``max_tokens`` and require ``max_completion_tokens`` instead.
 """
 
+from types import SimpleNamespace
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
@@ -100,7 +101,7 @@ def test_async_streaming_path_maps_max_tokens():
 
 def test_tools_streaming_path_maps_max_tokens():
     client = _client()
-    client._sync_client.chat.completions.create.return_value = iter(())
+    client._sync_client.chat.completions.create.return_value = iter([SimpleNamespace(choices=[])])
     list(client.chat_completion_with_tools_stream(
         messages=[{"role": "user", "content": "hi"}],
         model="o3-mini", temperature=None, max_tokens=100,

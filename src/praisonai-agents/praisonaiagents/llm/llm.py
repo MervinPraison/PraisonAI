@@ -34,7 +34,7 @@ from ..tools.call_executor import (
 )
 from ..tools.schema import build_tool_definition
 from ._helpers import inject_steering, tool_parse_error_message, usage_detail, usage_value
-from .openai_client import parse_tool_arguments, response_failed
+from .openai_client import _field, parse_tool_arguments, response_failed
 
 logger = get_logger(__name__)
 
@@ -8600,6 +8600,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         label = f"Responses API failed ({code})" if code else "Responses API failed"
         raise LLMResponseError(f"{label}: {message or 'Provider returned a failed response.'}")
 
+    def _check_streamed_response(self, response, streamed) -> None:
+        """Raise for a failed final response; one still marked in progress is fine if output was streamed."""
+        status = _field(response, "status")
+        if status in ("failed", "cancelled") or (not streamed and response_failed(response)):
+            self._raise_responses_failure(_field(response, "error"))
+
     def _extract_from_responses_output(self, response) -> tuple:
         """
         Parse a ``ResponsesAPIResponse`` into the same (text, tool_calls,
@@ -8821,6 +8827,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if evt_type in ("response.completed", "response.incomplete"):
                     _final_response = (event.get("response") if isinstance(event, dict)
                                        else getattr(event, "response", None))
+                    self._check_streamed_response(_final_response, response_text or _pending_tools)
                     self._record_finish_reason(_final_response)
 
                 if evt_type == "response.refusal.delta":
@@ -9003,6 +9010,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if evt_type in ("response.completed", "response.incomplete"):
                     _final_response = (event.get("response") if isinstance(event, dict)
                                        else getattr(event, "response", None))
+                    self._check_streamed_response(_final_response, response_text or _pending_tools)
                     self._record_finish_reason(_final_response)
 
                 if evt_type == "response.refusal.delta":
