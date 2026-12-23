@@ -9,8 +9,10 @@ use tokio::sync::{Barrier, Notify, Semaphore};
 
 use super::*;
 use crate::error::{Error, LlmErrorKind};
-use crate::llm::{LlmEvent, LlmEventStream, LlmResponse, MockLlmProvider, Role, ToolCall, Usage};
-use crate::memory::MemoryAdapter;
+use crate::llm::{
+    LlmEvent, LlmEventStream, LlmProvider, LlmResponse, MockLlmProvider, Role, ToolCall, Usage,
+};
+use crate::memory::{Memory, MemoryAdapter};
 use crate::tools::{FunctionTool, ToolDefinition};
 use crate::MemoryConfig;
 
@@ -715,4 +717,122 @@ fn running_without_a_tokio_runtime_is_an_error_not_a_panic() {
     let agent = agent(&Script::new([text("x")])).build().unwrap();
     let error = futures::executor::block_on(agent.chat("go")).unwrap_err();
     assert!(matches!(error, Error::Config(_)), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// Agents as tools
+// ---------------------------------------------------------------------------
+
+/// Registers `to` as the tool `delegate` of `from`.
+async fn delegates(from: &Agent, to: &Arc<Agent>) {
+    from.add_tool(to.clone().as_tool("delegate", "ask the other one"))
+        .await;
+}
+
+#[tokio::test]
+async fn an_agent_can_be_a_tool_of_another() {
+    let helper = Script::new([text("42")]);
+    let helper = Arc::new(agent(&helper).name("helper").build().unwrap());
+    let provider = Script::new([
+        calls(&[
+            ("a", "delegate", r#"{"prompt":"compute"}"#),
+            ("b", "delegate", "{}"),
+        ]),
+        text("it is 42"),
+    ]);
+    let boss = agent(&provider).max_parallel_tools(1).build().unwrap();
+    delegates(&boss, &helper).await;
+
+    assert_eq!(boss.chat("go").await.unwrap(), "it is 42");
+
+    let answers = tool_messages(&provider.request(1));
+    assert_eq!(answers[0].1, r#""42""#);
+    assert!(answers[1].1.contains("`prompt`"), "{answers:?}");
+    assert_eq!(helper.history().await.unwrap()[0].content, "compute");
+    assert!(delegation_chain().is_empty());
+}
+
+#[tokio::test]
+async fn a_failing_or_truncated_delegate_is_visible_to_the_caller() {
+    let helper = Script::new([reply("half", "length", vec![])]);
+    let helper = Arc::new(agent(&helper).name("helper").build().unwrap());
+    let tool = helper.as_tool("delegate", "d");
+    let prompt = json!({"prompt": "x"});
+    let cut = tool.execute(prompt.clone()).await.unwrap();
+    assert!(cut.as_str().unwrap().contains("cut off"), "{cut}");
+    // The script has ended, so the next call fails.
+    let error = tool.execute(prompt).await.unwrap_err().to_string();
+    assert!(error.contains("agent 'helper'"), "{error}");
+}
+
+/// Always delegates, until told that it cannot.
+struct Delegator;
+
+#[async_trait::async_trait]
+impl LlmProvider for Delegator {
+    async fn chat(&self, m: &[Message], _: Option<&[ToolDefinition]>) -> Result<LlmResponse> {
+        let last = m.last().unwrap();
+        Ok(if last.role == Role::Tool {
+            text(&last.content)
+        } else {
+            calls(&[("a", "delegate", r#"{"prompt":"you do it"}"#)])
+        })
+    }
+    async fn chat_stream(
+        &self,
+        _: &[Message],
+        _: Option<&[ToolDefinition]>,
+    ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>> {
+        Err(Error::unsupported("not used"))
+    }
+    fn model(&self) -> &str {
+        "delegator"
+    }
+}
+
+#[tokio::test]
+async fn mutual_delegation_ends_at_the_depth_limit() {
+    let build = || {
+        let builder = Agent::new().llm_provider(Arc::new(Delegator));
+        Arc::new(builder.build().unwrap())
+    };
+    let (ping, pong) = (build(), build());
+    ping.add_tool(pong.clone().as_tool("delegate", "d").max_depth(4))
+        .await;
+    pong.add_tool(ping.clone().as_tool("delegate", "d").max_depth(4))
+        .await;
+
+    for streamed in [false, true] {
+        ping.clear_memory().await.unwrap();
+        pong.clear_memory().await.unwrap();
+        let run = async {
+            if streamed {
+                let events: Vec<_> = ping.execute_stream("go").collect().await;
+                match events.into_iter().last().unwrap().unwrap() {
+                    AgentEvent::Completed(output) => output.content,
+                    other => panic!("{other:?}"),
+                }
+            } else {
+                ping.chat("go").await.unwrap()
+            }
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("delegation did not end");
+        assert!(answer.contains("nested 4 deep"), "{answer}");
+        // ping, pong, ping, pong: four turns of four messages.
+        assert_eq!(ping.history().await.unwrap().len(), 8);
+        assert_eq!(pong.history().await.unwrap().len(), 8);
+    }
+}
+
+#[tokio::test]
+async fn the_builder_rejects_tools_that_could_not_be_called() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let duplicate = Agent::new().tool(echo(&runs)).tool(echo(&runs)).build();
+    assert!(duplicate.unwrap_err().to_string().contains("already"));
+    let bad_name = tool("not a name", |a| async { Ok(a) });
+    assert!(Agent::new().tool(bad_name).build().is_err());
+    let long_term = MemoryConfig::new().with_long_term();
+    assert!(Agent::new().memory_config(long_term).build().is_err());
 }

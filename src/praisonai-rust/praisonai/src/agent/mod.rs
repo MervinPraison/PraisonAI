@@ -19,26 +19,26 @@
 //! # }
 //! ```
 
+mod as_tool;
 mod builder;
+mod controls;
 mod events;
 mod run;
 #[cfg(test)]
 mod tests;
 
+pub use as_tool::{delegation_chain, AgentTool};
 pub use builder::{AgentBuilder, AgentConfig};
 pub use events::{AgentEvent, AgentEventStream, RunOutput, ToolCallRecord};
 
 use std::sync::Arc;
-use tokio::sync::RwLock;
-use uuid::Uuid;
 
 use crate::error::Result;
-use crate::llm::{LlmProvider, Message};
-use crate::memory::Memory;
-use crate::tools::{Tool, ToolRegistry};
+use crate::llm::Message;
+use crate::tools::Tool;
 
 use events::Emitter;
-use run::{Engine, ToolLimits};
+use run::Engine;
 
 /// The core Agent struct
 ///
@@ -48,10 +48,6 @@ use run::{Engine, ToolLimits};
 /// - Memory for conversation history
 /// - Instructions for behavior
 pub struct Agent {
-    /// Unique agent ID
-    id: String,
-    /// Agent name
-    name: String,
     /// Everything a run needs, shared with the runs in progress
     engine: Arc<Engine>,
 }
@@ -70,12 +66,12 @@ impl Agent {
 
     /// Get the agent ID
     pub fn id(&self) -> &str {
-        &self.id
+        &self.engine.id
     }
 
     /// Get the agent name
     pub fn name(&self) -> &str {
-        &self.name
+        &self.engine.name
     }
 
     /// Get the instructions
@@ -113,7 +109,7 @@ impl Agent {
     ///
     /// [`Error::MaxIterations`](crate::Error::MaxIterations), which holds what
     /// was done so far, if the model keeps calling tools; otherwise the error of
-    /// the model call or of the memory.
+    /// the model call, of the memory, or of a control that refused the run.
     pub async fn execute(&self, prompt: &str) -> Result<RunOutput> {
         Arc::clone(&self.engine)
             .run(prompt.to_string(), Emitter::silent())
@@ -169,6 +165,12 @@ impl Agent {
         tools.register(tool);
     }
 
+    /// Add a tool, or fail if its name is taken or not one that providers
+    /// accept. [`add_tool`](Self::add_tool) replaces a tool of the same name.
+    pub async fn try_add_tool(&self, tool: impl Tool + 'static) -> Result<()> {
+        self.engine.tools.write().await.try_register(tool)
+    }
+
     /// Get the number of tools
     pub async fn tool_count(&self) -> usize {
         let tools = self.engine.tools.read().await;
@@ -199,35 +201,9 @@ impl Default for Agent {
 impl std::fmt::Debug for Agent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Agent")
-            .field("id", &self.id)
-            .field("name", &self.name)
+            .field("id", &self.engine.id)
+            .field("name", &self.engine.name)
             .field("model", &self.engine.llm.model())
             .finish()
-    }
-}
-
-// Internal constructor used by builder
-impl Agent {
-    fn from_builder(
-        name: String,
-        instructions: String,
-        llm: Arc<dyn LlmProvider>,
-        tools: ToolRegistry,
-        memory: Memory,
-        config: AgentConfig,
-        limits: ToolLimits,
-    ) -> Self {
-        Self {
-            id: Uuid::new_v4().to_string(),
-            name,
-            engine: Arc::new(Engine {
-                instructions,
-                llm,
-                tools: RwLock::new(tools),
-                memory: Arc::new(RwLock::new(memory)),
-                config,
-                limits,
-            }),
-        }
     }
 }

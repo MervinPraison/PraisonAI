@@ -28,6 +28,10 @@ pub struct RunOutput {
     /// Every tool call the model asked for, in order, including the ones that
     /// failed or were not run.
     pub tool_calls: Vec<ToolCallRecord>,
+    /// What guardrails objected to without ending the run: answers that were
+    /// sent back, failures that were let through, and the reason if `content`
+    /// is a fallback.
+    pub guardrail_failures: Vec<String>,
 }
 
 /// A tool call the model asked for, and what came of it.
@@ -49,6 +53,9 @@ pub struct ToolCallRecord {
 #[non_exhaustive]
 pub enum AgentEvent {
     /// More text from the model. Text can also come before tool calls.
+    ///
+    /// With an output guardrail, a policy, or a hook on `AfterLlm` or
+    /// `AfterAgent`, text arrives in one piece once it passed them.
     TextDelta(String),
     /// A tool is about to run. Tools of one reply can run at the same time, so
     /// match events by `id`.
@@ -61,7 +68,7 @@ pub enum AgentEvent {
         arguments: Value,
     },
     /// A tool call is settled. A call that was rejected without running
-    /// (unknown tool, unusable arguments) has no `ToolStarted`.
+    /// (denied, unknown tool, unusable arguments) has no `ToolStarted`.
     ToolFinished(ToolCallRecord),
     /// The run succeeded. Always the last event of a successful stream.
     Completed(RunOutput),

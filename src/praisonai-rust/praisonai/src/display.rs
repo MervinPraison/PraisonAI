@@ -314,6 +314,14 @@ pub trait Approver: Send + Sync {
     async fn approve(&self, request: &ApprovalRequest) -> ApprovalDecision;
 }
 
+/// Lets agents share one approver.
+#[async_trait]
+impl<T: Approver + ?Sized> Approver for Arc<T> {
+    async fn approve(&self, request: &ApprovalRequest) -> ApprovalDecision {
+        (**self).approve(request).await
+    }
+}
+
 /// The approver that uses the callback set with [`register_approval_callback`].
 /// Denies when none is set.
 #[derive(Debug, Clone, Copy, Default)]
