@@ -1,0 +1,741 @@
+"""Agents that can call each other must not wait for each other for ever.
+
+Each turn holds its agent's turn lock while its tools run. When A's turn called
+B while B's turn called A, both waited for ever. The call that would close such
+a cycle now raises, but only if every wait in it is certain: a call that would
+have finished on its own, sooner or later, must never be refused.
+"""
+
+import asyncio
+import contextvars
+import gc
+import pickle
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from praisonaiagents import Agent, AgentTeam, handoff
+from praisonaiagents.agent import turn_lock
+from praisonaiagents.agent.turn_lock import serial_aturn, serial_stream_turn, serial_turn
+from praisonaiagents.background.runner import BackgroundRunner
+from praisonaiagents.config.feature_configs import ToolConfig
+from praisonaiagents.hooks.middleware import _invoke_observer
+from praisonaiagents.model_harness import ScriptedModel
+from praisonaiagents.tools.call_executor import _run_with_timeout
+from praisonaiagents.utils.async_bridge import (
+    run_coroutine_from_any_context,
+    run_coroutine_on_thread_loop,
+    spawn_background,
+)
+
+LIMIT = 10  # seconds; reached only when something is stuck
+REFUSED = "waiting for this one"
+
+
+class Bot:
+    """The three kinds of turn, without a model. ``work`` runs inside the turn."""
+
+    def __init__(self, name):
+        self.name = name
+
+    @serial_turn
+    def chat(self, work=None):
+        return work() if work else self.name
+
+    @serial_stream_turn
+    def stream(self, *steps):
+        for step in steps:
+            yield step() if step else self.name
+
+    @serial_aturn
+    async def achat(self, work=None):
+        return await work() if work else self.name
+
+
+def _start(*calls):
+    """Run each call on its own thread; return a function that joins them."""
+    results = [None] * len(calls)
+
+    def run(i, call):
+        try:
+            results[i] = call()
+        except Exception as e:
+            results[i] = e
+
+    threads = [threading.Thread(target=run, args=c, daemon=True) for c in enumerate(calls)]
+    for t in threads:
+        t.start()
+
+    def join():
+        deadline = time.monotonic() + LIMIT
+        for t in threads:
+            t.join(max(0, deadline - time.monotonic()))
+        assert not any(t.is_alive() for t in threads), "turns are waiting for each other"
+        return results
+
+    return join
+
+
+def _run_async(main):
+    """asyncio.run with a time limit that arms no timer on the turns' own tasks."""
+
+    async def limited():
+        done, _ = await asyncio.wait({asyncio.ensure_future(main())}, timeout=LIMIT)
+        assert done, "turns are waiting for each other"
+        return done.pop().result()
+
+    return asyncio.run(limited())
+
+
+async def _settle():
+    """Let every other task run until it waits for something."""
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+def _pause():
+    """Let other threads reach the lock they need; too short only weakens a test."""
+    time.sleep(0.05)
+
+
+def _refusals(results):
+    return [r for r in results if REFUSED in str(r)]
+
+
+@pytest.fixture(autouse=True)
+def _nothing_left_behind(monkeypatch):
+    """An own, empty wait graph per test, which must be empty again at the end."""
+    monkeypatch.setattr(turn_lock, "_owners", {}, raising=False)
+    yield
+    gc.collect()
+    assert not turn_lock._owners
+
+
+# --- real agents, default settings ------------------------------------------
+
+
+def _ring(size, make_tool, **kwargs):
+    """Agents in a ring; on "top" each one calls the next through a tool."""
+
+    def script(req):
+        if req.last_user_message == "top" and not req.tool_results:
+            return ScriptedModel.tool_call("ask_other", {"message": "nested"})
+        return f"re: {req.last_user_message}"
+
+    agents = []
+    for i in range(size):
+        agents.append(Agent(
+            name=f"agent{i}", instructions="bot", llm=ScriptedModel([script] * 3),
+            tools=[make_tool(agents, (i + 1) % size)], **kwargs,
+        ))
+    return agents
+
+
+def _tool_results(agents):
+    return [str(r) for a in agents for q in a.llm_instance.requests for r in q.tool_results]
+
+
+def _sync_ring(size, **kwargs):
+    all_busy = threading.Barrier(size)
+
+    def make_tool(agents, other):
+        def ask_other(message: str) -> str:
+            """Ask the other agent."""
+            all_busy.wait(LIMIT)
+            return str(agents[other].chat(message))
+
+        return ask_other
+
+    return _ring(size, make_tool, **kwargs)
+
+
+async def _chat_in_a_loop(agent):
+    return agent.chat("top")
+
+
+@pytest.mark.parametrize("size", [2, 3])
+@pytest.mark.parametrize("ask", [
+    lambda agent: agent.chat("top"),
+    lambda agent: "".join(map(str, agent.start("top", stream=True))),
+    lambda agent: asyncio.run(_chat_in_a_loop(agent)),
+], ids=["chat", "stream", "chat-inside-a-running-loop"])
+def test_agents_calling_each_other_from_threads_all_answer(ask, size):
+    agents = _sync_ring(size)
+    results = _start(*(lambda agent=agent: ask(agent) for agent in agents))()
+    assert all("re: top" in str(r) for r in results), results
+    assert len(_refusals(_tool_results(agents))) == 1  # one call was refused, the others ran
+
+
+@pytest.mark.parametrize("size", [2, 3])
+def test_agents_calling_each_other_under_gather_all_answer(size):
+    async def main():
+        busy, all_busy = [], asyncio.Event()
+
+        def make_tool(agents, other):
+            async def ask_other(message: str) -> str:
+                """Ask the other agent."""
+                busy.append(other)
+                if len(busy) == size:
+                    all_busy.set()
+                await all_busy.wait()
+                return str(await agents[other].achat(message))
+
+            return ask_other
+
+        agents = _ring(size, make_tool)
+        assert await asyncio.gather(*(a.achat("top") for a in agents)) == ["re: top"] * size
+        assert len(_refusals(_tool_results(agents))) == 1
+
+    _run_async(main)
+
+
+def test_the_default_model_client_marks_the_thread_of_a_sync_tool():
+    """OpenAIClient drives chat() on an event loop and runs its sync tools in worker threads."""
+    from praisonaiagents.llm.openai_client import OpenAIClient
+    from openai.types.chat import ChatCompletion
+
+    a, b, both_busy, outcomes = Bot("a"), Bot("b"), threading.Barrier(2), []
+
+    def reply(reason, **message):
+        choice = {"index": 0, "finish_reason": reason, "message": {"role": "assistant", "content": None, **message}}
+        return ChatCompletion.model_validate(
+            {"id": "x", "object": "chat.completion", "created": 1, "model": "m", "choices": [choice]}
+        )
+
+    def model_turn(other):
+        def execute_tool(name, arguments, tool_call_id=None):
+            both_busy.wait(LIMIT)
+            try:
+                outcomes.append(other.chat())
+            except turn_lock.AgentTurnDeadlockError as e:
+                outcomes.append(e)
+
+        call = {"id": "1", "type": "function", "function": {"name": "tool", "arguments": "{}"}}
+        replies = [reply("tool_calls", tool_calls=[call]), reply("stop", content="ok")]
+
+        async def create(**_):
+            return replies.pop(0)
+
+        client = OpenAIClient(api_key="x")
+        client.acreate_completion = create
+        schema = {"name": "tool", "parameters": {"type": "object", "properties": {}}}
+        client.chat_completion_with_tools(
+            [{"role": "user", "content": "hi"}], model="gpt-4o-mini", stream=False, verbose=False,
+            tools=[{"type": "function", "function": schema}], execute_tool_fn=execute_tool,
+        )
+
+    _start(lambda: a.chat(lambda: model_turn(b)), lambda: b.chat(lambda: model_turn(a)))()
+    assert len(outcomes) == 2 and len(_refusals(outcomes)) == 1, outcomes
+
+
+@pytest.mark.parametrize("timeout, refused", [(0, 1), (0.3, 0)])
+def test_mutual_handoffs_are_refused_only_without_a_deadline(timeout, refused):
+    """A handoff has a deadline by default (300 s), so the cycle ends by itself."""
+    both_busy = threading.Barrier(2)
+
+    def make_tool(agents, other):
+        def ask_other(message: str) -> str:
+            """Hand off."""
+            both_busy.wait(LIMIT)
+            edge = handoff(agents[other], timeout_seconds=timeout)
+            return str(edge.to_tool_function(agents[1 - other])(message=message))
+
+        return ask_other
+
+    agents = _ring(2, make_tool)
+    results = _start(*(lambda a=a: a.chat("top") for a in agents))()
+    assert results == ["re: top"] * 2
+    assert len(_refusals(_tool_results(agents))) == refused
+
+
+# --- cycles -----------------------------------------------------------------
+
+
+def _call(bot, mode, work=None):
+    """Take a turn of ``bot`` from sync code."""
+    if mode == "stream":
+        return list(bot.stream(work))[0]
+    return bot.chat(work)
+
+
+@pytest.mark.parametrize("size", [2, 3, 5])
+@pytest.mark.parametrize("mode", ["sync", "stream"])
+def test_a_ring_of_agents_refuses_exactly_one_call(mode, size):
+    bots = [Bot(f"bot{i}") for i in range(size)]
+    all_busy = threading.Barrier(size)
+
+    def turn(i):
+        def work():
+            all_busy.wait(LIMIT)
+            return _call(bots[(i + 1) % size], mode)
+
+        return lambda: _call(bots[i], mode, work)
+
+    results = _start(*map(turn, range(size)))()
+    errors = [r for r in results if isinstance(r, turn_lock.AgentTurnDeadlockError)]
+    assert len(errors) == 1, results
+    assert "'bot" in str(errors[0])  # names the busy agent
+
+
+@pytest.mark.parametrize("mode", ["sync", "stream"])
+def test_a_cycle_through_a_nested_turn_is_refused(mode):
+    """a's turn runs c's turn, which calls b; b's turn calls a."""
+    a, b, c, both_busy = Bot("a"), Bot("b"), Bot("c"), threading.Barrier(2)
+
+    def then_call(bot):
+        both_busy.wait(LIMIT)
+        return _call(bot, mode)
+
+    results = _start(
+        lambda: _call(a, mode, lambda: _call(c, mode, lambda: then_call(b))),
+        lambda: _call(b, mode, lambda: then_call(a)),
+    )()
+    assert len(_refusals(results)) == 1, results
+
+
+BRIDGES = pytest.mark.parametrize("bridge", [run_coroutine_from_any_context, run_coroutine_on_thread_loop])
+
+
+@BRIDGES
+def test_a_cycle_through_the_async_bridge_without_a_timeout_is_refused(bridge):
+    a, b, both_busy = Bot("a"), Bot("b"), threading.Barrier(2)
+
+    def call(other):
+        async def work():
+            both_busy.wait(LIMIT)
+            return other.chat()
+
+        return lambda: bridge(work(), None)
+
+    results = _start(lambda: a.chat(call(b)), lambda: b.chat(call(a)))()
+    assert len(_refusals(results)) == 1, results
+
+
+@BRIDGES
+def test_a_bridged_wait_with_a_timeout_never_closes_a_cycle(bridge):
+    a, b, both_busy = Bot("a"), Bot("b"), threading.Barrier(2)
+
+    async def call_b():
+        await asyncio.sleep(0)
+        return await asyncio.wrap_future(_left.pop())
+
+    def give_up_on_b():
+        """A thread that a's turn waits for, but only until the bridge times out."""
+        both_busy.wait(LIMIT)
+        _left.append(pool.submit(contextvars.copy_context().run, b.chat))
+        with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+            bridge(call_b(), 0.2)
+        return "a went on"
+
+    def b_calls_a():
+        both_busy.wait(LIMIT)
+        _pause()
+        return a.chat()
+
+    with ThreadPoolExecutor(1) as pool:
+        assert _start(lambda: a.chat(give_up_on_b), lambda: b.chat(b_calls_a))() == ["a went on", "a"]
+
+
+# --- no false alarms: every call here finishes without a refusal -------------
+
+
+@pytest.mark.parametrize("mode", ["sync", "stream"])
+def test_a_chain_queued_behind_a_busy_agent_waits_and_finishes(mode):
+    a, b, c = Bot("a"), Bot("b"), Bot("c")
+    release, busy = threading.Event(), threading.Event()
+
+    def hold():
+        busy.set()
+        assert release.wait(LIMIT)
+        return "held"
+
+    holder = _start(lambda: _call(c, mode, hold))
+    assert busy.wait(LIMIT)
+    waiting = _start(
+        lambda: _call(a, mode, lambda: _call(b, mode, lambda: _call(c, mode))),  # a -> b -> c
+        lambda: _call(b, mode, lambda: _call(c, mode)),
+        lambda: _call(a, mode),
+        lambda: _call(c, mode),
+    )
+    _pause()
+    release.set()
+    assert holder() == ["held"]
+    assert waiting() == ["c", "c", "a", "c"]
+
+
+def test_an_async_chain_queued_behind_a_busy_agent_waits_and_finishes():
+    async def main():
+        a, b, c = Bot("a"), Bot("b"), Bot("c")
+        release = asyncio.Event()
+
+        async def b_calls_c():
+            return await b.achat(c.achat)
+
+        holder = asyncio.create_task(c.achat(release.wait))
+        await asyncio.sleep(0)
+        waiting = asyncio.gather(a.achat(b_calls_c), b.achat(c.achat), a.achat(), c.achat())
+        await _settle()
+        release.set()
+        await holder
+        assert await waiting == ["c", "c", "a", "c"]
+
+    _run_async(main)
+
+
+def test_an_agent_reached_again_by_its_own_turn_does_not_wait():
+    a, b = Bot("a"), Bot("b")
+    assert a.chat(lambda: b.chat(lambda: list(a.stream(a.chat)))) == ["a"]
+
+    async def main():
+        async def b_calls_a():
+            return await b.achat(a.achat)
+
+        return await a.achat(b_calls_a)
+
+    assert _run_async(main) == "a"
+
+
+@pytest.mark.parametrize("finish", ["resume", "close"])
+def test_a_paused_stream_finished_by_another_thread_is_no_cycle(finish):
+    """The thread that began a's stream waits for b, and b waits for a. Not a
+    cycle: a third thread still holds the stream and ends it."""
+    a, b = Bot("a"), Bot("b")
+    stream, b_busy = a.stream(None, None), threading.Event()
+
+    def b_calls_a():
+        b_busy.set()
+        return a.chat()
+
+    def begin_then_call_b():
+        next(stream)
+        b_turn = _start(lambda: b.chat(b_calls_a))
+        assert b_busy.wait(LIMIT)
+        return b.chat(), b_turn()
+
+    starter = _start(begin_then_call_b)
+    assert b_busy.wait(LIMIT)
+    _pause()
+    _start(stream.close if finish == "close" else lambda: list(stream))()
+    assert starter() == [("b", ["a"])]
+
+
+def _raw_thread(work):
+    threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True).start()
+
+
+def _background_job(work):
+    BackgroundRunner().submit_sync(work)
+
+
+def _same_pool_thread(work):
+    """The worker that ran the tool runs work left behind by it, in a copied context."""
+    with ThreadPoolExecutor(1) as pool:
+        run = contextvars.copy_context().run
+        pool.submit(run, turn_lock.awaited(lambda: _left.append(contextvars.copy_context().run))).result()
+        pool.shutdown = lambda *_, **__: None  # do not wait for the work below
+        pool.submit(_left.pop(), work)
+
+
+_left = []
+
+
+@pytest.mark.parametrize("start_work", [_raw_thread, _background_job, _same_pool_thread])
+@pytest.mark.parametrize("work_first", [True, False], ids=["work-waits-first", "work-waits-last"])
+def test_work_nobody_waits_for_does_not_block_the_turn_that_started_it(start_work, work_first):
+    """a's turn starts work that needs busy b and goes on; b's turn calls a. All finish."""
+    a, b = Bot("a"), Bot("b")
+    b_busy, started, b_calls, done = (threading.Event() for _ in range(4))
+
+    def b_calls_a():
+        b_busy.set()
+        assert not work_first or started.wait(LIMIT)
+        b_calls.set()
+        return a.chat()
+
+    def start_then_go_on():
+        assert b_busy.wait(LIMIT)
+        assert work_first or b_calls.wait(LIMIT)
+        _pause()
+        start_work(lambda: b.chat() and done.set())
+        _pause()
+        started.set()
+        _pause()
+        return "a went on"
+
+    assert _start(lambda: a.chat(start_then_go_on), lambda: b.chat(b_calls_a))() == ["a went on", "a"]
+    assert done.wait(LIMIT)
+
+
+def test_a_cycle_inside_background_jobs_is_still_refused():
+    """The jobs do not block the submitting turn, but they do block each other."""
+    owner, bots, runner = Bot("owner"), [Bot("a"), Bot("b"), Bot("c")], BackgroundRunner()
+    all_busy = threading.Barrier(3)
+
+    def calls(other):
+        def work():
+            all_busy.wait(LIMIT)
+            return other.chat()
+
+        return work
+
+    def submit_all():
+        return [runner.submit_sync(bot.chat, args=(calls(bots[(i + 1) % 3]),)) for i, bot in enumerate(bots)]
+
+    jobs = _start(lambda: owner.chat(submit_all))()[0]
+    deadline = time.monotonic() + LIMIT
+    while not all(job.is_completed for job in jobs) and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert len(_refusals(job.error for job in jobs)) == 1, jobs
+
+
+def _handoff_worker(call, timeout):
+    target = Agent(name="target", instructions="bot", llm=ScriptedModel(["x"]))
+    return handoff(target, timeout_seconds=timeout)._run_with_limits(target, call, None)
+
+
+def _tool_agent(call, timeout):
+    async def ask() -> str:
+        """Ask."""
+        return await call()
+
+    def ask_sync() -> str:
+        """Ask."""
+        return call()
+
+    ask_sync.__name__ = "ask"
+    return Agent(
+        name="caller", instructions="bot", llm=ScriptedModel(["x"]),
+        tools=[ask if asyncio.iscoroutinefunction(call) else ask_sync], tool_config=ToolConfig(timeout=timeout),
+    )
+
+
+def _tool_worker(call, timeout):
+    return _tool_agent(call, timeout).execute_tool("ask", {})
+
+
+def _async_tool_worker(call, timeout):
+    return asyncio.run(_tool_agent(call, timeout).execute_tool_async("ask", {}))
+
+
+@pytest.mark.parametrize("give_up_first", [True, False], ids=["after-the-timeout", "before-the-timeout"])
+@pytest.mark.parametrize("run_worker", [_run_with_timeout, _handoff_worker, _tool_worker, _async_tool_worker])
+def test_a_call_with_a_timeout_never_closes_a_cycle(run_worker, give_up_first):
+    """a's call to busy c times out and a goes on; c's turn calls a. Both finish."""
+    a, c = Bot("a"), Bot("c")
+    c_busy, timed_out, c_done = threading.Event(), threading.Event(), threading.Event()
+
+    def c_calls_a():
+        c_busy.set()
+        assert not give_up_first or timed_out.wait(LIMIT)
+        return a.chat()
+
+    def give_up_on_c():
+        assert c_busy.wait(LIMIT)
+        try:
+            run_worker(c.chat, 0.2)
+        except Exception as e:
+            assert "timed out" in str(e), e
+        timed_out.set()
+        _pause()
+        return "a went on"
+
+    def c_turn():
+        try:
+            return c.chat(c_calls_a)
+        finally:
+            c_done.set()
+
+    # An asyncio.run() around a's timed-out worker joins it, so there a cannot go on first.
+    if run_worker is _async_tool_worker:
+        loop = asyncio.new_event_loop()
+        agent = _tool_agent(c.chat, 0.2)
+
+        def run_worker(call, timeout):
+            return loop.run_until_complete(agent.execute_tool_async("ask", {}))
+
+    assert _start(lambda: a.chat(give_up_on_c), c_turn)() == ["a went on", "a"]
+    deadline = time.monotonic() + LIMIT
+    while turn_lock._owners and time.monotonic() < deadline:  # the worker ends too
+        time.sleep(0.005)
+
+
+async def _wait_for(call):
+    await asyncio.wait_for(call(), 0.1)
+
+
+async def _asyncio_timeout(call):
+    if not hasattr(asyncio, "timeout"):
+        pytest.skip("asyncio.timeout needs Python 3.11")
+    async with asyncio.timeout(0.1):
+        await call()
+
+
+async def _anyio_timeout(call):
+    anyio = pytest.importorskip("anyio")
+    with anyio.fail_after(0.1):
+        await call()
+
+
+async def _agent_tool_timeout(call):
+    result = await _tool_agent(call, 0.1).execute_tool_async("ask", {})
+    assert "timed out" in str(result)
+    raise asyncio.TimeoutError
+
+
+@pytest.mark.parametrize("timed", [_wait_for, _asyncio_timeout, _anyio_timeout, _agent_tool_timeout])
+@pytest.mark.parametrize("a_first", [True, False], ids=["timed-wait-first", "timed-wait-last"])
+def test_an_async_timeout_in_the_same_task_never_closes_a_cycle(timed, a_first):
+    async def main():
+        a, b, a_waits, b_waits = Bot("a"), Bot("b"), asyncio.Event(), asyncio.Event()
+
+        async def call_b():
+            a_waits.set()
+            return await b.achat()
+
+        async def give_up_on_b():
+            await (asyncio.sleep(0) if a_first else b_waits.wait())
+            with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                await timed(call_b)
+            return "a went on"
+
+        async def b_calls_a():
+            await (a_waits.wait() if a_first else asyncio.sleep(0))
+            b_waits.set()
+            return await a.achat()
+
+        assert await asyncio.gather(a.achat(give_up_on_b), b.achat(b_calls_a)) == ["a went on", "a"]
+
+    _run_async(main)
+
+
+async def _bare_task(b):
+    _left.append(asyncio.create_task(b.achat()))
+
+
+async def _spawned_sub_agent(b):
+    b.astart = lambda task: b.achat()
+    await AgentTeam(agents=[_tool_agent(None, None)]).aspawn_sub_agent(b, "task")
+
+
+async def _bus_subscriber(b):
+    spawn_background(b.achat())
+
+
+async def _step_observer(b):
+    _invoke_observer(lambda _: b.achat(), None)
+
+
+async def _async_background_job(b):
+    await BackgroundRunner().submit(b.achat)
+
+
+@pytest.mark.parametrize(
+    "start_task", [_bare_task, _spawned_sub_agent, _bus_subscriber, _step_observer, _async_background_job],
+)
+def test_a_task_nobody_awaits_does_not_block_the_turn_that_started_it(start_task):
+    async def main():
+        a, b, task_waits = Bot("a"), Bot("b"), asyncio.Event()
+
+        async def b_calls_a():
+            await task_waits.wait()
+            return await a.achat()
+
+        async def start_then_go_on():
+            await asyncio.sleep(0)  # b's turn begins
+            await start_task(b)
+            await _settle()
+            task_waits.set()
+            await _settle()
+            return "a went on"
+
+        assert await asyncio.gather(a.achat(start_then_go_on), b.achat(b_calls_a)) == ["a went on", "a"]
+        await _settle()
+
+    _run_async(main)
+    _left.clear()
+
+
+# --- clean-up ---------------------------------------------------------------
+
+
+def test_the_agent_is_usable_after_refused_failed_cancelled_and_dropped_turns():
+    a, b = Bot("a"), Bot("b")
+
+    with pytest.raises(ZeroDivisionError):
+        a.chat(lambda: b.chat(lambda: 1 / 0))
+
+    stream = a.stream(b.chat, None)
+    assert next(stream) == "b"
+    del stream  # never finished
+    gc.collect()
+
+    async def main():
+        """A caught cancellation leaves no wait behind that a later call could trip over."""
+        waiting, go_on = asyncio.Event(), asyncio.Event()
+
+        async def give_up_on_b():
+            waiting.set()
+            try:
+                await b.achat()
+            except asyncio.CancelledError:
+                go_on.set()
+                await _settle()
+            return "a went on"
+
+        async def b_calls_a():
+            await go_on.wait()
+            return await a.achat()
+
+        b_turn = asyncio.create_task(b.achat(b_calls_a))
+        await asyncio.sleep(0)
+        a_turn = asyncio.create_task(a.achat(give_up_on_b))
+        await waiting.wait()
+        await _settle()
+        a_turn.cancel()
+        assert await asyncio.gather(a_turn, b_turn) == ["a went on", "a"]
+
+    _run_async(main)
+    assert _start(lambda: a.chat(b.chat), lambda: b.chat())() == ["b", "b"]
+
+
+def test_a_stream_collected_while_the_graph_is_locked_cannot_deadlock(monkeypatch):
+    """A collection can start anywhere, also while this or another thread holds the guard."""
+    a, b, held, release = Bot("a"), Bot("b"), threading.Event(), threading.Event()
+
+    def dropped():
+        try:
+            yield
+        finally:
+            a.chat(b.chat)
+
+    def hold_guard():
+        with turn_lock._graph_guard:
+            held.set()
+            release.wait(3 * LIMIT)
+
+    def collect():
+        generator = dropped()
+        next(generator)
+        del generator
+        return "collected"
+
+    with turn_lock._graph_guard:
+        assert collect() == "collected"  # same thread
+    holder = _start(hold_guard)
+    assert held.wait(LIMIT)
+    try:
+        assert _start(collect)() == ["collected"]  # another thread, while the guard stays held
+    finally:
+        release.set()
+        holder()
+
+
+def test_the_error_follows_the_sdk_conventions():
+    from praisonaiagents.errors import PraisonAIError
+
+    error = turn_lock.AgentTurnDeadlockError("boom")
+    assert isinstance(error, RuntimeError) and isinstance(error, PraisonAIError)
+    assert not error.is_retryable  # it cannot succeed until the caller's own turn ends
+    assert str(pickle.loads(pickle.dumps(error))) == "boom"

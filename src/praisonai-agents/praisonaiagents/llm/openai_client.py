@@ -2900,12 +2900,13 @@ class OpenAIClient:
                             _res = await execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
                         else:
                             # Run sync function in executor (preserve ContextVars e.g. SessionContext)
+                            from ..agent.turn_lock import awaited
                             from ..trace.context_events import copy_context_to_callable
                             _res = await asyncio.get_running_loop().run_in_executor(
                                 None,
-                                copy_context_to_callable(
+                                copy_context_to_callable(awaited(
                                     lambda: execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
-                                ),
+                                )),
                             )
                         return _res, time.perf_counter() - _t0, True
                     except ToolExecutionError:
