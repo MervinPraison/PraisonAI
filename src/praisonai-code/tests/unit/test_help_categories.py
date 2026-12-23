@@ -185,3 +185,35 @@ def test_help_table_shows_what_the_full_command_says():
 
     for name in full.command.list_commands(full):
         assert _row(listing, name) == _row(full, name), name
+
+
+def test_help_table_survives_a_typer_without_get_group():
+    """The shortcut uses a Typer internal; without it the CLI must still work."""
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "import typer.main as m\n"
+        "build = m.get_group\n"
+        "def get_command(app):\n"
+        "    m.get_group = build\n"
+        "    try:\n"
+        "        return original(app)\n"
+        "    finally:\n"
+        "        del m.get_group\n"
+        "original, m.get_command = m.get_command, get_command\n"
+        "del m.get_group\n"
+        "from typer.testing import CliRunner\n"
+        "from praisonai_code.cli.app import app\n"
+        "import typer.testing as t\n"
+        "t._get_command = get_command\n"
+        "r = CliRunner().invoke(app, ['--help'])\n"
+        "assert r.exit_code == 0, r.exception\n"
+        "assert 'session' in r.output and 'Error loading' not in r.output, r.output\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)},
+    )
+    assert result.returncode == 0, result.stderr

@@ -12,7 +12,7 @@ from typing import Optional, Dict, Tuple, List
 import typer
 import click
 from typer.core import TyperGroup
-from typer.main import get_command as typer_get_command, get_group as typer_get_group
+from typer.main import get_command as typer_get_command
 
 from .output.console import OutputController, OutputMode, set_output_controller
 from .state.identifiers import create_context
@@ -399,12 +399,17 @@ def _to_click_command(ctx: Optional[click.Context], sub_app) -> click.Command:
         ctx is not None
         and ctx.meta.get(_LISTING_KEY)
         and isinstance(sub_app, typer.Typer)  # ``computer`` is a proxy object
-        and (sub_app.registered_callback or len(sub_app.registered_commands) > 1)
     ):
-        childless = copy.copy(sub_app)
-        childless.registered_commands = []
-        childless.registered_groups = []
-        return typer_get_group(childless)
+        try:
+            from typer.main import get_group
+
+            if sub_app.registered_callback or len(sub_app.registered_commands) > 1:
+                childless = copy.copy(sub_app)
+                childless.registered_commands = []
+                childless.registered_groups = []
+                return get_group(childless)
+        except Exception:
+            pass  # only a shortcut: if Typer's internals change, build in full
     return typer_get_command(sub_app)
 
 
