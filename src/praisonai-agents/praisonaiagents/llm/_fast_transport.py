@@ -460,8 +460,7 @@ class FastTransport:
         for info in infos:
             families.setdefault(info[0], []).append(info)
         queue = [info for group in itertools.zip_longest(*families.values()) for info in group if info]
-        running, winner = set(), None
-        error = LLMTransportError("connect", f"no address for {host}")
+        running, winner, errors = set(), None, []
         try:
             while (queue or running) and winner is None and left() > 0:
                 if queue:
@@ -477,7 +476,7 @@ class FastTransport:
                         else:
                             task.result().close()
                     elif isinstance(task.exception(), OSError):
-                        error = LLMTransportError("connect", str(task.exception()))
+                        errors.append(task.exception())
                     else:
                         raise task.exception()
         except BaseException:
@@ -503,7 +502,13 @@ class FastTransport:
             return winner
         if running or left() <= 0:
             raise LLMTransportError("connect_timeout", f"connecting to {host} timed out")
-        raise error
+        if not errors:
+            raise LLMTransportError("connect", f"no address for {host}")
+        if len(errors) == 1:
+            raise LLMTransportError("connect", str(errors[0])) from errors[0]
+        # As anyio reports it to the SDK: the error classifier has to see every attempt, since a
+        # refused connection is final only when no address answered.
+        raise LLMTransportError("connect", "All connection attempts failed") from _exception_group(errors)
 
     async def _asend_threaded_once(self, method, url, headers, body, timeout):
         parts = urlsplit(url)
@@ -667,6 +672,16 @@ def _reusable(conn):
     except (OSError, ValueError):
         return False
     return not readable
+
+
+def _exception_group(errors):
+    """Keep individual address failures available to the retry classifier."""
+    message = "multiple connection attempts failed"
+    if sys.version_info >= (3, 11):
+        return ExceptionGroup(message, errors)
+    group = LLMTransportError("connect", message)
+    group.exceptions = tuple(errors)
+    return group
 
 
 def _aiohttp_error(aiohttp, e):
