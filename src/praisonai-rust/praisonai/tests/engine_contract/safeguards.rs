@@ -1,5 +1,5 @@
-//! Promises the engine does not keep yet. Each test fails today; move it to the
-//! module it belongs to when it passes.
+//! What keeps one part of a run from spoiling the rest: a careless tool, a
+//! failed step, a half-stored turn.
 
 use praisonai::memory::{InMemoryAdapter, MemoryAdapter};
 use praisonai::workflows::FlowStep;

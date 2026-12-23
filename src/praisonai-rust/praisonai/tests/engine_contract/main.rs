@@ -8,7 +8,7 @@
 //! - `faults`: broken servers, replies and tools
 //! - `cancelling`: a dropped run leaves nothing behind
 //! - `concurrency`: many runs, many runtimes
-//! - `gaps`: what does not hold yet
+//! - `safeguards`: one bad part does not spoil the rest
 //! - `orchestration`: teams, flows and sessions on top
 
 #[path = "../support/mod.rs"]
@@ -17,8 +17,8 @@ mod support;
 mod cancelling;
 mod concurrency;
 mod faults;
-mod gaps;
 mod orchestration;
+mod safeguards;
 mod turns;
 
 use std::future::Future;

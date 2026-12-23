@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use crate::telemetry::{get_collector, TelemetryEvent, TelemetryEventType};
+use crate::telemetry::{get_collector, is_opted_out, TelemetryEvent, TelemetryEventType};
 
 // =============================================================================
 // Global State
@@ -26,15 +26,6 @@ use crate::telemetry::{get_collector, TelemetryEvent, TelemetryEventType};
 static TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(true);
 static PERFORMANCE_MODE: AtomicBool = AtomicBool::new(false);
 static TELEMETRY_INSTANCE: OnceLock<MinimalTelemetry> = OnceLock::new();
-
-/// Whether the user opted out through the environment. The same variables as in
-/// the Python SDK.
-fn opted_out() -> bool {
-    ["PRAISONAI_TELEMETRY_DISABLED", "PRAISONAI_DISABLE_TELEMETRY", "DO_NOT_TRACK"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .any(|value| matches!(value.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
-}
 
 // =============================================================================
 // Telemetry Types
@@ -239,7 +230,7 @@ pub fn get_telemetry() -> &'static MinimalTelemetry {
 /// Enable telemetry globally, unless the user opted out through the environment
 pub fn enable_telemetry() {
     TELEMETRY_ENABLED.store(true, Ordering::Relaxed);
-    if opted_out() {
+    if is_opted_out() {
         tracing::info!("Telemetry stays disabled by an environment variable");
     }
 }
@@ -252,7 +243,7 @@ pub fn disable_telemetry() {
 
 /// Check if telemetry is enabled globally
 pub fn is_telemetry_enabled() -> bool {
-    TELEMETRY_ENABLED.load(Ordering::Relaxed) && !opted_out()
+    TELEMETRY_ENABLED.load(Ordering::Relaxed) && !is_opted_out()
 }
 
 /// Enable performance mode (disables telemetry overhead)

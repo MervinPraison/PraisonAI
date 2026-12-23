@@ -226,6 +226,14 @@ impl AgentBuilder {
         self
     }
 
+    /// Limit how many characters of one tool result the model is shown (default
+    /// 16,000, as in the Python SDK). The middle of a longer result is left out.
+    /// `RunOutput` and `AgentEvent` still carry the whole result.
+    pub fn tool_output_limit(mut self, max_chars: usize) -> Self {
+        self.limits.output = max_chars;
+        self
+    }
+
     /// Run these hooks around prompts, model calls and tool calls.
     ///
     /// | Event | When | A denial |
@@ -349,6 +357,9 @@ impl AgentBuilder {
         }
         if self.limits.timeout.is_some_and(|limit| limit.is_zero()) {
             return Err(Error::config("tool_timeout must be longer than zero"));
+        }
+        if self.limits.output == 0 {
+            return Err(Error::config("tool_output_limit must be at least 1"));
         }
         // An injected provider brings its own model settings.
         if self.provider.is_none() {

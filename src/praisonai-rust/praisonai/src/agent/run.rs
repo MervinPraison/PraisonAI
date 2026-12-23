@@ -41,6 +41,8 @@ pub(super) struct ToolLimits {
     pub(super) max_parallel: usize,
     /// How long one tool may take.
     pub(super) timeout: Option<Duration>,
+    /// Most characters of one tool result shown to the model.
+    pub(super) output: usize,
 }
 
 impl Default for ToolLimits {
@@ -49,6 +51,7 @@ impl Default for ToolLimits {
         Self {
             max_parallel: 5,
             timeout: None,
+            output: 16_000,
         }
     }
 }
@@ -387,7 +390,7 @@ impl Engine {
             ),
         };
 
-        let mut text = result_text(&result);
+        let mut text = shortened(result_text(&result), self.limits.output);
         for note in notes {
             text.push_str("\n\n");
             text.push_str(&note);
@@ -461,12 +464,17 @@ impl Engine {
 
     /// Store a finished turn as one unit.
     ///
-    /// It runs as its own task so that a run cancelled at this very moment
-    /// still stores all of it. Only a memory backend that fails halfway can
+    /// A run cancelled at this very moment still stores all of it. Only a memory backend that fails halfway can
     /// leave part of a turn; [`drop_incomplete_tool_turns`] keeps that from breaking later runs.
     async fn commit(&self, turn: Vec<Message>) -> Result<()> {
         let memory = Arc::clone(&self.memory);
-        tokio::spawn(async move { memory.write().await.store_turn(turn).await })
+        let mut storing = Box::pin(async move { memory.write().await.store_turn(turn).await });
+        // In-process memory finishes at once. Only a store that has to wait can
+        // be cancelled halfway, and only that is worth a task of its own.
+        if let std::task::Poll::Ready(stored) = futures::poll!(&mut storing) {
+            return stored;
+        }
+        tokio::spawn(storing)
             .await
             .map_err(|e| Error::memory(format!("storing the turn failed: {e}")))?
     }
@@ -556,6 +564,28 @@ fn result_text(result: &ToolResult) -> String {
     }
 }
 
+/// Cut the middle out of a long result: the start says what it is, and errors
+/// and totals tend to be at the end.
+fn shortened(text: String, limit: usize) -> String {
+    // Bytes are never fewer than characters, so most results skip the count.
+    if text.len() <= limit {
+        return text;
+    }
+    let total = text.chars().count();
+    if total <= limit {
+        return text;
+    }
+    let tail = limit / 4;
+    let at = |chars: usize| text.char_indices().nth(chars).map_or(text.len(), |(i, _)| i);
+    let (head_end, tail_start) = (at(limit - tail), at(total - tail));
+    format!(
+        "{}\n[... {} characters left out ...]\n{}",
+        &text[..head_end],
+        total - limit,
+        &text[tail_start..]
+    )
+}
+
 /// Make a call in the conversation show the arguments it ran with. Otherwise
 /// the model would see a result that does not match its call, and what a hook
 /// redacted would stay in the history.
@@ -571,5 +601,21 @@ async fn emit_text(events: &Emitter, text: &str) {
         events
             .emit(|| AgentEvent::TextDelta(text.to_string()))
             .await;
+    }
+}
+
+#[cfg(test)]
+mod shorten_tests {
+    use super::shortened;
+
+    #[test]
+    fn long_results_keep_their_start_and_end() {
+        assert_eq!(shortened("short".into(), 8), "short");
+        // Eight characters, more than eight bytes.
+        assert_eq!(shortened("éééééééé".into(), 8), "éééééééé");
+        assert_eq!(
+            shortened("aéééééébbbbbyz".into(), 8),
+            "aééééé\n[... 6 characters left out ...]\nyz"
+        );
     }
 }
