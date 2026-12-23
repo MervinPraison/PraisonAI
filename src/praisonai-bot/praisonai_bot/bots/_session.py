@@ -3182,6 +3182,13 @@ class BotSessionManager:
             return True
         return False
 
+    def cancel_all_runs(self, reason: str = "user_cancel") -> int:
+        """Cancel every active run. Returns how many were cancelled."""
+        controllers = list(self._active_runs.values())
+        for controller in controllers:
+            controller.request(reason)
+        return len(controllers)
+
     def get_active_runs(self) -> List[str]:
         """Get list of user IDs with active runs."""
         return list(self._active_runs.keys())

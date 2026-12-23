@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import functools
 import hashlib
 import inspect
 import logging
@@ -12895,28 +12896,28 @@ class WebSocketGateway:
     ) -> Set[str]:
         """Users whose access to one channel a reload really reduces (#7957).
 
-        Counts ids dropped from ``allowed_users``/``allowlist`` and ids newly
-        added to ``blocklist``. Re-ordering or rewriting the same ids is not a
-        reduction. Emptying an allow list counts only when the new channel
-        explicitly denies unknown users (``deny``/``pair``), since an empty
-        list with an ``allow`` policy widens access.
+        Counts ids that leave ``allowed_users`` and ``allowlist`` taken
+        together, and ids newly added to ``blocklist``. Re-ordering ids or
+        moving them between the two allow lists is not a reduction, and neither
+        is leaving a list when unknown users are allowed anyway. A missing
+        ``unknown_user_policy`` means ``deny``, as in ``BotConfig``.
         """
 
-        def _ids(cfg: Dict[str, Any], key: str) -> Set[str]:
-            raw = cfg.get(key) or []
-            if isinstance(raw, str):
-                raw = raw.split(",")
-            if not isinstance(raw, (list, tuple, set)):
-                return set()
-            return {str(v).strip() for v in raw if str(v).strip()}
+        def _ids(cfg: Dict[str, Any], *keys: str) -> Set[str]:
+            found: Set[str] = set()
+            for key in keys:
+                raw = cfg.get(key) or []
+                if isinstance(raw, str):
+                    raw = raw.split(",")
+                if isinstance(raw, (list, tuple, set)):
+                    found |= {str(v).strip() for v in raw if str(v).strip()}
+            return found
 
-        revoked: Set[str] = set()
-        policy = str(new_ch.get("unknown_user_policy") or "").strip().lower()
-        for key in ("allowed_users", "allowlist"):
-            new_ids = _ids(new_ch, key)
-            if new_ids or policy in ("deny", "pair"):
-                revoked |= _ids(old_ch, key) - new_ids
-        revoked |= _ids(new_ch, "blocklist") - _ids(old_ch, "blocklist")
+        revoked = _ids(new_ch, "blocklist") - _ids(old_ch, "blocklist")
+        policy = str(new_ch.get("unknown_user_policy") or "deny").strip().lower()
+        if policy != "allow":
+            allow_keys = ("allowed_users", "allowlist")
+            revoked |= _ids(old_ch, *allow_keys) - _ids(new_ch, *allow_keys)
         return revoked
 
     def _stop_revoked_runs(
@@ -12925,36 +12926,42 @@ class WebSocketGateway:
         """Cancel in-flight runs of users a reload just revoked (#7957).
 
         Runs before a reload drains channels, so a drain window cannot let a
-        now-unauthorised requester's turn keep calling tools or reply. Uses
-        the same ``cancel_run`` path as ``/stop``. Returns runs cancelled.
+        now-unauthorised requester's turn keep calling tools or reply. A channel
+        that is removed or disabled serves nobody, so all its runs stop. Uses
+        the same controllers as ``/stop``. Returns runs cancelled.
         """
         old_channels = (old_cfg or {}).get("channels") or {}
         new_channels = (new_cfg or {}).get("channels") or {}
         cancelled = 0
         for name, old_ch in old_channels.items():
-            new_ch = new_channels.get(name)
-            if not isinstance(old_ch, dict) or not isinstance(new_ch, dict):
-                continue
-            revoked = self._access_revoked_users(old_ch, new_ch)
-            bot = self._channel_bots.get(name) if revoked else None
+            bot = self._channel_bots.get(name)
             session = getattr(bot, "_session", None) or getattr(
                 bot, "_session_mgr", None
             )
-            cancel = getattr(session, "cancel_run", None)
-            if not callable(cancel):
+            if session is None or not isinstance(old_ch, dict):
                 continue
-            for user_id in sorted(revoked):
+            new_ch = new_channels.get(name)
+            if not isinstance(new_ch, dict) or new_ch.get("enabled") is False:
+                stops = [session.cancel_all_runs]
+            else:
+                stops = [
+                    functools.partial(session.cancel_run, user_id)
+                    for user_id in sorted(self._access_revoked_users(old_ch, new_ch))
+                ]
+            stopped = 0
+            for stop in stops:
                 try:
-                    if cancel(user_id, reason="access_revoked"):
-                        cancelled += 1
-                        logger.info(
-                            "Stopped in-flight run on channel '%s': access revoked",
-                            name,
-                        )
+                    stopped += stop(reason="access_revoked")
                 except Exception as e:
                     logger.warning(
                         "Failed to stop revoked run on channel '%s': %s", name, e
                     )
+            if stopped:
+                cancelled += stopped
+                logger.info(
+                    "Stopped %d in-flight run(s) on channel '%s': access revoked",
+                    stopped, name,
+                )
         return cancelled
 
     def apply_hot_reload(
