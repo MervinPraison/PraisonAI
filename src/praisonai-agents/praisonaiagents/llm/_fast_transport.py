@@ -231,7 +231,8 @@ class FastTransport:
 
     def _proxies(self):
         """``(proxies by scheme, no-proxy rules, unsupported reason)`` from the environment, cached."""
-        key = tuple(sorted((k, v) for k, v in os.environ.items() if k.lower().endswith("_proxy"))) \
+        # Runs on every request: read only the matching values, as os.environ decodes each one it returns.
+        key = tuple(sorted((k, os.environ.get(k)) for k in os.environ if k[-6:].lower() == "_proxy")) \
             + ("REQUEST_METHOD" in os.environ,)
         cached_key, value = self._proxy_cache
         if cached_key != key:
@@ -359,9 +360,11 @@ class FastTransport:
             conn._create_connection = dial  # a later reconnect dials normally
         return conn
 
-    def _send_once(self, method, url, headers, body, timeout, inflight=None, conn=None, sock=None, deadline=None):
+    def _send_once(self, method, url, headers, body, timeout, key=None, inflight=None, conn=None, sock=None,
+                   deadline=None):
         parts = urlsplit(url)
-        key = self._route_key(parts)
+        if key is None:
+            key = self._route_key(parts)
         connect_timeout, read_timeout = timeout
         if deadline is not None:  # TLS and a CONNECT tunnel get what is left of the connect timeout
             connect_timeout = max(deadline - time.monotonic(), 0.001)
@@ -517,7 +520,7 @@ class FastTransport:
             raise LLMTransportError("connect", str(e)) from e
         try:
             return await asyncio.to_thread(
-                self._send_once, method, url, headers, body, timeout, inflight, conn, sock, deadline)
+                self._send_once, method, url, headers, body, timeout, key, inflight, conn, sock, deadline)
         except asyncio.CancelledError:
             # Close alone does not interrupt a blocking read in the worker thread.
             if not inflight.cancel():  # the worker never started: nobody else will close these
