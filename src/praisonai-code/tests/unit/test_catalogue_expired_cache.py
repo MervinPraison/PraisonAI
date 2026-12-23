@@ -39,12 +39,14 @@ def litellm(monkeypatch):
     return fake
 
 
-def _write(folder, *, age=2 * HOUR, version="1.0", text=None):
+def _write(folder, *, age=2 * HOUR, version="1.0", code=cat_mod.__version__, text=None):
     path = folder / "models.json"
     data = {"timestamp": 0, "models": [
         {"id": "gpt-cached", "provider": "openai", "supports_tools": True}]}
     if version:
         data["litellm_version"] = version
+    if code:
+        data["praisonai_code_version"] = code
     path.write_text(json.dumps(data) if text is None else text)
     then = time.time() - age
     os.utime(path, (then, then))
@@ -62,6 +64,8 @@ def test_default_model_uses_an_expired_cache_from_the_same_litellm(litellm, tmp_
 @pytest.mark.parametrize("cache", [
     {"version": "0.9"},                # litellm was upgraded
     {"version": None},                 # written before the version was recorded
+    {"code": "0.0.1"},                 # praisonai-code was upgraded
+    {"code": None},
     {"text": '{"models": [{"id": '},   # corrupt
     {"text": "[]"},
     {"text": '{"models": [], "litellm_version": "1.0"}'},
@@ -74,6 +78,18 @@ def test_unusable_cache_is_rebuilt_once(litellm, tmp_path, cache):
     os.utime(path, (0, 0))
     ModelCatalogue(cache_dir=tmp_path).best_available("openai")
     assert litellm.imports == 1
+
+
+def test_upgrade_of_this_package_brings_its_new_models(litellm, tmp_path, monkeypatch):
+    """The cache holds our own model table too, so a new release must replace it."""
+    path = tmp_path / "models.json"
+    ModelCatalogue(cache_dir=tmp_path).refresh()
+    os.utime(path, (0, 0))
+    monkeypatch.setattr(cat_mod, "__version__", "99.0")
+    new = cat_mod.ModelInfo(id="gpt-99", provider="openai", max_context=10**9,
+                            supports_tools=True, supports_reasoning=True, supports_vision=True)
+    monkeypatch.setattr(cat_mod, "FALLBACK_MODELS", [*cat_mod.FALLBACK_MODELS, new])
+    assert ModelCatalogue(cache_dir=tmp_path).best_available("openai") == "gpt-99"
 
 
 @pytest.mark.parametrize("ask", [

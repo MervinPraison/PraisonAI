@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass, asdict
 
+from praisonai_code import __version__
+
 
 @dataclass
 class ModelInfo:
@@ -545,7 +547,7 @@ class ModelCatalogue:
         
         Args:
             allow_expired: Also accept a cache older than the TTL when the
-                installed litellm is the one that wrote it.
+                installed litellm and praisonai-code are the ones that wrote it.
         
         Returns:
             List of ModelInfo objects or None if cache invalid/missing
@@ -568,6 +570,9 @@ class ModelCatalogue:
                 written_by = data.get("litellm_version")
                 if not written_by or written_by != _litellm_version():
                     return None
+                # The cache also holds this package's own FALLBACK_MODELS.
+                if data.get("praisonai_code_version") != __version__:
+                    return None
             
             models = []
             for item in data.get("models", []):
@@ -589,6 +594,7 @@ class ModelCatalogue:
             data = {
                 "timestamp": time.time(),
                 "litellm_version": _litellm_version(),
+                "praisonai_code_version": __version__,
                 "models": [m.to_dict() for m in models],
             }
             
@@ -708,8 +714,9 @@ class ModelCatalogue:
         capability metadata the catalogue already loads.
 
         Runs before the first answer, so an expired cache from the installed
-        litellm is used as it is. Rebuilding it takes seconds and reads that same
-        litellm's list; the model list and the name checks still refresh it.
+        litellm is used as it is, since rebuilding it takes seconds. Models that
+        litellm publishes online in between are picked up at the next upgrade, or
+        when the model list or a name check refreshes the cache.
         """
         ranked = self.rank_models(provider=provider, allow_expired=True)
         return ranked[0].id if ranked else None
