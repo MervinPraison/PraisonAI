@@ -22,6 +22,7 @@ import asyncio
 import json
 import logging
 import math
+import operator
 import os
 import threading
 import time
@@ -105,38 +106,177 @@ class _Ineligible(Exception):
     """This call must go to the openai SDK; nothing has been sent."""
 
 
-# Methods a test or an instrumentation library may wrap to see or fake the SDK's requests.
-_PATCH_POINTS = (("openai", "OpenAI", "__init__"), ("openai", "AsyncOpenAI", "__init__"),
-                 ("openai.resources.chat.completions", "Completions", "create"),
-                 ("openai.resources.chat.completions", "AsyncCompletions", "create"),
-                 ("openai._base_client", "SyncAPIClient", "request"),
-                 ("openai._base_client", "AsyncAPIClient", "request"),
-                 ("httpx", "Client", "send"), ("httpx", "AsyncClient", "send"),
-                 ("httpx2", "Client", "send"), ("httpx2", "AsyncClient", "send"))
+# The classes an SDK request passes through, by module. Every method they define or
+# inherit is checked, so a new endpoint only needs its resource class added here.
+_PATCH_POINTS = {
+    "openai": ("OpenAI", "AsyncOpenAI"),
+    "openai.resources.chat.completions": ("Completions", "AsyncCompletions"),
+    "openai._base_client": ("SyncHttpxClientWrapper", "AsyncHttpxClientWrapper"),
+    **dict.fromkeys(("httpx", "httpx2"), ("Client", "AsyncClient", "HTTPTransport", "AsyncHTTPTransport")),
+    **dict.fromkeys(("httpcore", "httpcore2"), (
+        "ConnectionPool", "AsyncConnectionPool", "HTTPConnection", "AsyncHTTPConnection",
+        "HTTP11Connection", "AsyncHTTP11Connection", "HTTPProxy", "AsyncHTTPProxy")),
+}
+# Files of standard decorators the SDK and its http client use on their own methods.
+_NEUTRAL_FILES = ("contextlib.py", "typing_extensions.py", "warnings.py")
+# Where the types of ordinary class attributes come from; a SimpleNamespace or mock is not one.
+_PLAIN_TYPES = frozenset(("builtins", "typing", "_abc", "openai", "httpx", "httpx2", "httpcore", "httpcore2"))
+# Loaders outside the standard library that do not patch the SDK (beartype.claw replaces the
+# loader of every package but only changes registered ones; PyInstaller loads frozen apps).
+_PLAIN_LOADERS = frozenset(("beartype", "pyimod02_importers", "pyimod03_importers"))
+_unpatched = ((), {})  # the classes last found unpatched, and what each and its bases held (see _unchanged)
+_probed = ((), False)  # sys.meta_path when last asked, and whether it hooks the SDK's import
+
+
+def _import_hooked():
+    """Whether an import hook waits for the SDK to load, as ddtrace and New Relic set up to patch it then."""
+    global _probed
+    import sys
+    sdk = ("openai", "httpx", "httpx2")
+    # wrapt and New Relic also hook submodules, which cannot be located without importing openai
+    for registry, attr in (("wrapt.importer", "_post_import_hooks"), ("newrelic.api.import_hook", "_import_hooks")):
+        pending = getattr(sys.modules.get(registry), attr, None) or ()
+        if any(name.partition(".")[0] in sdk and name not in sys.modules for name in tuple(pending)):
+            return True
+    finders, hooked = _probed
+    if not _same(sys.meta_path, finders):
+        finders = tuple(sys.meta_path)
+        hooked = any(_hooked_loader(name) for name in sdk if name not in sys.modules)
+        _probed = (finders, hooked)
+    return hooked
+
+
+def _hooked_loader(name):
+    """Whether module ``name`` would be loaded by a third-party loader; locates it without importing."""
+    import sys
+    from importlib.util import find_spec
+    try:
+        spec = find_spec(name)
+    except Exception:  # noqa: BLE001 - a finder that blocks it: the SDK could not load it either
+        return False
+    package = type(spec.loader).__module__.partition(".")[0] if spec else "builtins"
+    return package not in sys.stdlib_module_names and package not in _PLAIN_LOADERS
 
 
 def _sdk_patched():
-    """True when the SDK's client, create or send methods were replaced or wrapped (keep its route).
+    """True when the SDK or its http client was replaced, wrapped or mocked (keep its route).
 
-    Every layer of a ``functools.wraps`` chain must be a plain function defined in
-    that package, so mocks, wrapt proxies and decorators added by tests or
-    instrumentation libraries all count.
+    Runs per request and imports nothing: a module that is not loaded can only
+    have a patch waiting in an import hook. Classes already found unpatched only
+    have their attributes and code compared with those seen then, so patches
+    applied or removed later are noticed.
     """
+    global _unpatched
+    import sys
+    # openai loads its resources lazily, so a hook can still wait for them once openai is loaded
+    if "openai.resources.chat.completions" not in sys.modules and _import_hooked():
+        return True  # the SDK route loads it; from then on its classes are checked
+    roots = []
+    for module_name, class_names in _PATCH_POINTS.items():
+        module = sys.modules.get(module_name)
+        if module is not None:
+            if getattr(getattr(module, "__spec__", None), "_initializing", False):
+                return True  # another thread is importing it: a hook may not have patched it yet
+            roots += [getattr(module, name, None) for name in class_names]
+    if not roots:
+        return False
+    last_roots, known = _unpatched
+    if _same(roots, last_roots) and all(_unchanged(cls, seen) for cls, seen in known.items()):
+        return False
+    checked = {}
+    for root in roots:
+        if root is None:
+            continue
+        if not issubclass(type(root), type):  # a mock or a factory in place of the class
+            return True
+        for cls in root.__mro__[:-1]:
+            if cls in checked:
+                continue
+            seen = known.get(cls)
+            if seen is None or not _unchanged(cls, seen):
+                attributes, functions = tuple(cls.__dict__.values()), {}
+                if _foreign_class(cls, attributes, functions):
+                    _unpatched = ((), {**known, **checked})  # spare the rest a new look
+                    return True
+                seen = attributes, tuple(functions), tuple(functions.values()), cls.__mro__
+            checked[cls] = seen
+    _unpatched = (roots, checked)
+    return False
+
+
+def _same(values, seen):
+    """Whether both hold the same objects; not ``==``, which a wrapt proxy answers for what it wraps."""
+    return len(values) == len(seen) and all(map(operator.is_, values, seen))
+
+
+_code = operator.attrgetter("__code__")
+
+
+def _unchanged(cls, seen):
+    """Whether ``cls`` has the bases and attributes seen, and their functions still run the code seen then."""
+    attributes, functions, codes, mro = seen
+    # assigning __bases__ builds a new __mro__
+    return cls.__mro__ is mro and _same(cls.__dict__.values(), attributes) and all(map(operator.is_, map(_code, functions), codes))
+
+
+def _foreign_class(cls, attributes, functions):
+    """Whether ``cls`` or anything callable in it comes from outside the SDK and its http client.
+
+    Adds each function it looks at to ``functions``, with its code.
+    """
+    import functools
+    import sys
+    package = cls.__module__.partition(".")[0]
+    if package not in _PATCH_POINTS:
+        return package not in sys.stdlib_module_names and package != "typing_extensions"
+    homes = tuple(os.path.dirname(file) + os.sep for name in _PATCH_POINTS if "." not in name
+                  for file in [getattr(sys.modules.get(name), "__file__", None)] if file)
+    for value in attributes:
+        kind = type(value)  # not isinstance: proxies and mocks report the class they stand for
+        if kind in (staticmethod, classmethod):
+            parts = (value.__func__,)
+        elif kind is property:
+            parts = (value.fget, value.fset, value.fdel)
+        elif kind is functools.cached_property:
+            parts = (value.func,)
+        elif issubclass(kind, type):
+            home = value.__module__.partition(".")[0]
+            if home not in _PATCH_POINTS and home not in _PLAIN_TYPES:
+                return True  # a class put in place of a method
+            parts = ()
+        elif callable(value) or kind.__module__.partition(".")[0] not in _PLAIN_TYPES:
+            parts = (value,)
+        else:
+            parts = ()
+        if any(part is not None and _foreign_function(part, homes, functions) for part in parts):
+            return True
+    return False
+
+
+def _foreign_function(layer, homes, functions):
+    """Whether any layer of a ``functools.wraps`` chain is not a plain function from ``homes``."""
     import sys
     import types
-    for module_name, class_name, attr in _PATCH_POINTS:
-        cls = getattr(sys.modules.get(module_name), class_name, None)
-        if cls is None:
-            continue
-        home = os.path.dirname(getattr(sys.modules.get(module_name.split(".")[0]), "__file__", None) or "")
-        layer, depth = getattr(cls, attr, None), 0
-        while layer is not None and depth < 32:  # outermost wrapper first
-            depth += 1
-            if type(layer) is not types.FunctionType or not home \
-                    or not layer.__code__.co_filename.startswith(home + os.sep):
+    for _ in range(32):  # outermost wrapper first
+        if type(layer) is not types.FunctionType:
+            return True
+        code = functions[layer] = layer.__code__
+        file = code.co_filename
+        if code.co_name == "inner" and os.path.basename(file) == "contextlib.py":
+            return True  # a context manager used as a decorator; the SDK has none
+        if not file.startswith(homes) and os.path.basename(file) not in _NEUTRAL_FILES:
+            # a frozen app has relative file names: ask which module the function runs in instead,
+            # and that the code is that module's (assigning __code__ keeps the function's module)
+            name = layer.__globals__.get("__name__") or ""
+            own = name.replace(".", "/")
+            if name.partition(".")[0] not in _PATCH_POINTS \
+                    or not file.replace(os.sep, "/").endswith((f"{own}.py", f"{own}/__init__.py")) \
+                    or getattr(sys.modules.get(name), "__dict__", None) is not layer.__globals__:
                 return True
-            layer = getattr(layer, "__wrapped__", None)
-    return False
+        layer = getattr(layer, "__wrapped__", None)
+        if layer is None:
+            return False
+    return True
 
 
 def _env_reason(transport):

@@ -6,6 +6,9 @@ transport and the built-in one.
 """
 
 import asyncio
+import functools
+import importlib
+import importlib.machinery
 import json
 import os
 import time
@@ -13,6 +16,8 @@ import socket
 import subprocess
 import sys
 import textwrap
+import types
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -624,7 +629,6 @@ def test_tables_match_the_installed_sdk():
 
 
 def test_private_sdk_symbols_used_still_exist():
-    import importlib
     import inspect
 
     import openai
@@ -646,9 +650,9 @@ def test_private_sdk_symbols_used_still_exist():
         assert issubclass(getattr(hx, cls_name), hx.HTTPError), cls_name
     assert {"request"} <= set(inspect.signature(openai.APIConnectionError.__init__).parameters)
     assert {"request"} <= set(inspect.signature(openai.APITimeoutError.__init__).parameters)
-    for module, cls, attr in _fast_client._PATCH_POINTS:  # the patch check looks at real functions
-        if module.startswith("openai"):
-            assert inspect.isfunction(getattr(getattr(importlib.import_module(module), cls), attr)), (cls, attr)
+    for module, names in _fast_client._PATCH_POINTS.items():  # the patch check looks at real classes
+        if module.startswith("openai") or module == hx.__name__:
+            assert all(isinstance(getattr(importlib.import_module(module), n), type) for n in names), module
     assert not _fast_client._sdk_patched()
 
 
@@ -802,8 +806,6 @@ def test_negative_max_retries_from_the_environment_goes_to_the_sdk(monkeypatch, 
 
 
 def test_wrapped_sdk_methods_keep_the_sdk_route(monkeypatch, transport):
-    import functools
-
     from openai.resources.chat.completions import Completions
     seen = []
     original = Completions.create
@@ -821,6 +823,295 @@ def test_wrapped_sdk_methods_keep_the_sdk_route(monkeypatch, transport):
     finally:
         server.close()
     assert seen == ["gpt-4o-mini"] and transport.calls == []
+
+
+class _Proxy:
+    """A wrapper like wrapt's: it reports the wrapped function's class and equality."""
+
+    def __init__(self, wrapped, seen):
+        self.__wrapped__, self._seen = wrapped, seen
+
+    __class__ = property(lambda self: type(self.__wrapped__))
+    __hash__ = None
+
+    def __eq__(self, other):
+        return self.__wrapped__ == other
+
+    def __get__(self, instance, owner):
+        return self if instance is None else functools.partial(self, instance)
+
+    def __call__(self, *args, **kwargs):
+        self._seen.append(1)
+        return self.__wrapped__(*args, **kwargs)
+
+
+def _http_module(name):
+    """``httpx``/``httpcore``, or the ``2`` package that openai 3 uses instead."""
+    from openai import _base_client
+    return importlib.import_module(name + ("2" if hasattr(_base_client, "httpx2") else ""))
+
+
+# (sync target, async target): where tracing and mocking libraries hook an SDK request.
+_HOOKS = {
+    "openinference": lambda oai: ((oai.OpenAI, "request"), (oai.AsyncOpenAI, "request")),
+    "otel-httpx, vcrpy": lambda oai: ((_http_module("httpx").HTTPTransport, "handle_request"),
+                                      (_http_module("httpx").AsyncHTTPTransport, "handle_async_request")),
+    "respx (httpx)": lambda oai: ((_http_module("httpx").Client, "_transport_for_url"),
+                                  (_http_module("httpx").AsyncClient, "_transport_for_url")),
+    "respx (httpcore)": lambda oai: ((_http_module("httpcore").ConnectionPool, "handle_request"),
+                                     (_http_module("httpcore").AsyncConnectionPool, "handle_async_request")),
+    "openai create": lambda oai: tuple((getattr(oai.resources.chat.completions, n), "create")
+                                       for n in ("Completions", "AsyncCompletions")),
+}
+
+
+@pytest.mark.parametrize("first_call", [True, False], ids=["patched-later", "patched-first"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("hook", list(_HOOKS))
+def test_instrumented_sdk_keeps_the_sdk_route_until_removed(monkeypatch, transport, hook, is_async, first_call):
+    import openai
+    import openai.resources.chat.completions
+    owner, method = _HOOKS[hook](openai)[is_async]
+    monkeypatch.setattr(_fast_client, "_unpatched", ((), {}))
+    _set_mode(monkeypatch, True)
+    server = ScriptedServer([(200, {}, completion())])
+    kwargs = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}
+
+    async def acall():
+        client = OpenAIClient(base_url=server.url).async_client
+        try:
+            return await client.chat.completions.create(**kwargs)
+        finally:
+            await client.close()
+
+    def fast_calls():
+        before = len(transport.calls)
+        asyncio.run(acall()) if is_async else _plain_create(server.url)
+        return len(transport.calls) - before
+
+    seen = []
+    try:
+        if first_call:
+            assert fast_calls() == 1
+        with monkeypatch.context() as patched:
+            patched.setattr(owner, method, _Proxy(getattr(owner, method), seen))
+            assert fast_calls() == 0 and seen == [1], "the wrapper must see the request"
+        assert fast_calls() == 1 and seen == [1], "once removed, the fast path is back"
+    finally:
+        server.close()
+
+
+def test_a_context_manager_around_an_sdk_method_keeps_the_sdk_route(monkeypatch):
+    import contextlib
+    from openai.resources.chat.completions import Completions
+
+    @contextlib.contextmanager
+    def span():
+        yield
+
+    assert not _fast_client._sdk_patched()
+    with monkeypatch.context() as patched:
+        patched.setattr(Completions, "create", span()(Completions.create))
+        assert _fast_client._sdk_patched()
+    assert not _fast_client._sdk_patched()
+
+
+def test_a_base_class_added_later_is_noticed_and_forgotten():
+    from openai.resources.chat.completions import Completions
+
+    class Traced:
+        def _post(self, *args, **kwargs):
+            raise AssertionError
+
+    assert not _fast_client._sdk_patched()
+    bases = Completions.__bases__
+    try:
+        Completions.__bases__ = (Traced, *bases)
+        assert _fast_client._sdk_patched()
+    finally:
+        Completions.__bases__ = bases
+    assert not _fast_client._sdk_patched()
+
+
+@pytest.mark.parametrize("target,name,value", [
+    ("openai", "OpenAI", MagicMock()), ("openai", "OpenAI", lambda **kw: None),
+    ("openai.resources.chat.completions.Completions", "with_raw_response", types.SimpleNamespace()),
+    ("openai.resources.chat.completions.Completions", "with_raw_response", MagicMock()),
+    ("openai.OpenAI", "post", staticmethod(lambda *a, **kw: None)),
+    ("openai.resources.chat.completions.Completions", "create", type("Fake", (), {})),
+    ("openai.resources.chat.completions.Completions", "create", MagicMock())])
+def test_replaced_sdk_parts_are_noticed_and_forgotten(monkeypatch, target, name, value):
+    import openai.resources.chat.completions  # noqa: F401
+    assert not _fast_client._sdk_patched()
+    with monkeypatch.context() as patched:
+        patched.setattr(f"{target}.{name}", value)
+        assert _fast_client._sdk_patched()
+    assert not _fast_client._sdk_patched()
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("target", ["httpx.Client.send", "openai.resources.chat.completions.Completions.create"])
+def test_code_replaced_inside_a_function_is_noticed_and_forgotten(monkeypatch, target, wrapped):
+    """``function.__code__ = ...`` changes what runs while the class keeps the same attributes."""
+    import inspect
+    import openai  # noqa: F401 - the check looks at loaded modules
+    if target.startswith("httpx."):
+        module, cls = _http_module("httpx"), "Client"
+    else:
+        module, cls = importlib.import_module("openai.resources.chat.completions"), "Completions"
+    function = vars(getattr(module, cls))[target.rpartition(".")[2]]
+    if wrapped:  # create is a decorated function: change the one inside
+        function = inspect.unwrap(function)
+    assert not _fast_client._sdk_patched()
+    code = function.__code__
+    free = ", ".join(code.co_freevars) or "()"
+    scope = {}
+    exec("def outer():\n " + "".join(f"{v} = " for v in code.co_freevars) + "None\n"
+         f" def traced(*args, **kwargs):\n  {free}\n return traced\n", scope)
+    monkeypatch.setattr(function, "__code__", scope["outer"]().__code__)
+    assert _fast_client._sdk_patched()
+    assert _fast_client._sdk_patched()  # and stays noticed
+    monkeypatch.setattr(function, "__code__", code)
+    assert not _fast_client._sdk_patched()
+
+
+@pytest.mark.parametrize("hooked", ["openai", "json"])
+def test_pending_import_hook_on_the_sdk_keeps_the_sdk_route(tmp_path, hooked):
+    """ddtrace and wrapt patch openai when it is first imported: the SDK route must import it."""
+    here = os.path.dirname(__file__)
+    script = textwrap.dedent(f"""
+        import importlib.util, sys
+        sys.path[:0] = [{os.path.dirname(os.path.dirname(here))!r}, {_fast_client.__file__.rsplit(os.sep, 3)[0]!r}]
+        from unit.llm._fake_llm_transport import ScriptedServer, completion
+        from praisonaiagents.llm import _fast_client
+        from praisonaiagents.llm.openai_client import OpenAIClient
+
+        seen = []
+
+        class Loader:
+            __module__ = "some_tracer"
+            def __init__(self, inner):
+                self.inner = inner
+            def create_module(self, spec):
+                return self.inner.create_module(spec)
+            def exec_module(self, module):
+                self.inner.exec_module(module)
+                original = module.OpenAI.request
+                def request(self, *args, **kwargs):
+                    seen.append(1)
+                    return original(self, *args, **kwargs)
+                module.OpenAI.request = request
+
+        class Finder:
+            busy = False
+            def find_spec(self, name, path=None, target=None):
+                if name != {hooked!r} or self.busy:
+                    return None
+                self.busy = True
+                try:
+                    spec = importlib.util.find_spec(name)
+                finally:
+                    self.busy = False
+                spec.loader = Loader(spec.loader)
+                return spec
+
+        server = ScriptedServer([(200, {{}}, completion("pong"))])
+        create = OpenAIClient(base_url=server.url).sync_client.chat.completions.create
+        ask = lambda: create(model="gpt-4o-mini", messages=[{{"role": "user", "content": "hi"}}])
+        ask()
+        assert "openai" not in sys.modules and not seen
+        sys.meta_path.insert(0, Finder())  # set up after the first call
+        ask(), ask()
+        print(len(seen), "openai" in sys.modules)
+    """)
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith("OPENAI_") and k.upper() not in _fast_client._SDK_ONLY_ENV}
+    env.update(PRAISONAI_NATIVE="1", OPENAI_API_KEY="sk-local-fake", PRAISONAI_HOME=str(tmp_path),
+               PRAISONAI_TELEMETRY_DISABLED="true")
+    done = subprocess.run([sys.executable, "-c", script], env=env, cwd=tmp_path, capture_output=True,
+                          text=True, timeout=120)
+    expected = "2 True" if hooked == "openai" else "0 False"
+    assert done.stdout.strip() == expected, done.stderr[-2000:]
+
+
+_SDK_MODULES = ("openai", "httpx", "httpx2")
+
+
+@pytest.fixture
+def unloaded_sdk(monkeypatch):
+    """As before the first SDK import: none of its modules is loaded and nothing was probed."""
+    for name in list(sys.modules):
+        if name.partition(".")[0] in _SDK_MODULES:
+            monkeypatch.delitem(sys.modules, name)
+    # without the finders of pytest plugins such as ddtrace's
+    monkeypatch.setattr(sys, "meta_path", [importlib.machinery.BuiltinImporter, importlib.machinery.PathFinder])
+    monkeypatch.setattr(_fast_client, "_probed", ((), False))
+    monkeypatch.setattr(_fast_client, "_unpatched", ((), {}))
+
+
+def test_unlocatable_sdk_modules_do_not_break_the_call(monkeypatch, unloaded_sdk):
+    class Blocker:
+        def find_spec(self, name, path=None, target=None):
+            if name == "openai":
+                raise ImportError("blocked")
+
+    sys.meta_path.insert(0, Blocker())
+    monkeypatch.setitem(sys.modules, "httpx", types.ModuleType("httpx"))  # a stub: its __spec__ is None
+    assert not _fast_client._sdk_patched()
+
+
+@pytest.mark.parametrize("package,hooked", [
+    ("some_tracer.hooks", True), ("beartype.claw._importlib", False), ("pyimod02_importers", False)])
+def test_only_loaders_that_may_patch_the_sdk_count(unloaded_sdk, package, hooked):
+    loader = type("Loader", (), {"__module__": package})()
+
+    class Finder:
+        def find_spec(self, name, path=None, target=None):
+            return importlib.machinery.ModuleSpec(name, loader) if name == "openai" else None
+
+    sys.meta_path.insert(0, Finder())
+    assert _fast_client._sdk_patched() is hooked
+
+
+@pytest.mark.parametrize("registry,attr", [
+    ("wrapt.importer", "_post_import_hooks"), ("newrelic.api.import_hook", "_import_hooks")])
+@pytest.mark.parametrize("openai_loaded", [False, True])
+def test_hook_waiting_for_an_sdk_submodule_is_noticed(monkeypatch, unloaded_sdk, registry, attr, openai_loaded):
+    hooks = {"redis": [print]}
+    monkeypatch.setitem(sys.modules, registry, types.SimpleNamespace(**{attr: hooks}))
+    if openai_loaded:  # it loads its resources only when they are used
+        monkeypatch.setitem(sys.modules, "openai", types.ModuleType("openai"))
+    assert not _fast_client._sdk_patched()
+    hooks["openai.resources.chat.completions"] = [print]  # after the first call, by the same finder
+    assert _fast_client._sdk_patched()
+
+
+def test_sdk_still_being_imported_by_another_thread_keeps_the_sdk_route(monkeypatch):
+    import openai.resources.chat.completions  # noqa: F401
+    assert not _fast_client._sdk_patched()
+    monkeypatch.setattr(openai.__spec__, "_initializing", True)  # import hooks run at its end
+    assert _fast_client._sdk_patched()
+
+
+def test_frozen_sdk_with_relative_file_names_is_not_patched(monkeypatch):
+    import openai
+    monkeypatch.setattr(_fast_client, "_unpatched", ((), {}))
+    init = openai.OpenAI.__init__
+    monkeypatch.setattr(init, "__code__", init.__code__.replace(co_filename=os.path.join("openai", "_client.py")))
+    assert not _fast_client._sdk_patched()
+    copy = types.FunctionType(init.__code__, dict(init.__globals__), closure=init.__closure__)
+    monkeypatch.setattr(openai.OpenAI, "__init__", copy)
+    assert _fast_client._sdk_patched()
+
+
+def test_replaced_sdk_class_defined_elsewhere_is_noticed(monkeypatch):
+    import openai
+
+    class Traced(openai.OpenAI):
+        pass
+
+    monkeypatch.setattr(openai, "OpenAI", Traced)
+    assert _fast_client._sdk_patched()
 
 
 def test_closed_client_fails_like_a_closed_sdk_client(monkeypatch, transport):
@@ -1861,6 +2152,7 @@ def test_connect_on_loop_closes_a_socket_that_connects_as_it_is_cancelled():
         with pytest.raises(asyncio.CancelledError):
             await native._connect_on_loop(key, time.monotonic() + 5)
 
+    gc.collect()  # sockets left by earlier tests must not be counted
     try:
         with warnings.catch_warnings(record=True) as seen:
             warnings.simplefilter("always", ResourceWarning)
