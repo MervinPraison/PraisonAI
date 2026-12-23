@@ -232,6 +232,17 @@ class TestEnforceHardCap:
         assert all(len(piece) <= 20 for piece in result)
         assert "".join(p[len("```\n"):-len("\n```")] for p in result) == "a" * 12 + "\n" + "b" * 12
 
+    def test_line_of_spaces_between_full_pieces_is_kept(self):
+        """Spaces that fill a piece of their own are part of the code."""
+        lines = ["a" * 12, " " * 12, "b" * 12]
+        result = self._cap(["```\n" + "\n".join(lines) + "\n```"], 20)
+        assert "".join(p[len("```\n"):-len("\n```")] for p in result).count(" ") == 12
+
+    def test_empty_fence_over_the_cap_returns_chunks(self):
+        """Callers use the first chunk, so there is always one."""
+        result = self._cap(["```\n" + "`" * 200], 100)
+        assert result and all(len(piece) <= 100 for piece in result)
+
     @pytest.mark.parametrize("unit", ["codepoints", "utf16"])
     def test_split_lines_fill_each_piece(self, unit):
         """The running length counts the newlines, so a piece is full but never over."""
@@ -304,6 +315,14 @@ class TestUtf16LengthUnit:
         chunks = enforce_hard_cap(chunks, max_len, length_unit="utf16")
         for chunk in chunks:
             assert _calculate_length(chunk, "utf16") <= max_len
+
+    def test_fence_with_room_for_one_unit_respects_utf16_cap(self):
+        """An emoji does not fit beside fences that leave a single unit."""
+        from praisonai_bot.bots._chunk import enforce_hard_cap, _calculate_length
+
+        chunks = enforce_hard_cap(["- ```\n😀\n  ```"], 13, length_unit="utf16")
+        assert "😀" in "".join(chunks)
+        assert all(_calculate_length(chunk, "utf16") <= 13 for chunk in chunks)
 
     def test_calculate_length_utf16_counts_surrogate_pairs(self):
         """A supplementary-plane char counts as 2 UTF-16 units, 1 codepoint."""
