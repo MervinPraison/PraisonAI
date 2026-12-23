@@ -5,7 +5,9 @@ use quote::{format_ident, quote};
 use syn::ext::IdentExt;
 use syn::meta::ParseNestedMeta;
 use syn::parse::Parser;
-use syn::{Attribute, Error, Expr, ExprLit, FnArg, ItemFn, Lit, LitStr, Meta, Pat, Path, Result};
+use syn::{
+    Attribute, Error, Expr, ExprLit, FnArg, Ident, ItemFn, Lit, LitStr, Meta, Pat, Path, Result,
+};
 
 use crate::schema::{self, Lowered, Pass};
 
@@ -101,10 +103,13 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream
         .filter(|a| a.path().is_ident("cfg"))
         .collect();
 
-    // Prefixed names: a parameter called `args` must not shadow our own `args`.
+    // Hygienic names: our own variables must not shadow the function we call,
+    // whatever it is called. The prefix is for constants, which hygiene does not
+    // keep apart from variables.
     let vars: Vec<_> = (0..params.len())
-        .map(|i| format_ident!("__praisonai_arg_{}", i))
+        .map(|i| format_ident!("__praisonai_arg_{}", i, span = Span::mixed_site()))
         .collect();
+    let args = Ident::new("__praisonai_args", Span::mixed_site());
     let decode = params.iter().zip(&vars).map(|(param, var)| {
         let key = &param.key;
         let ty = &param.lowered.decode;
@@ -113,7 +118,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream
         } else {
             quote!(required)
         };
-        quote!(let #var = #support::#function::<#ty>(&mut __praisonai_args, #key)?;)
+        quote!(let #var = #support::#function::<#ty>(&mut #args, #key)?;)
     });
     let pass = params
         .iter()
@@ -177,12 +182,12 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream
 
             async fn execute(
                 &self,
-                __praisonai_args: #support::serde_json::Value,
+                #args: #support::serde_json::Value,
             ) -> #krate::Result<#support::serde_json::Value> {
                 #[allow(unused_imports)]
                 use #support::{DisplayError as _, PlainValue as _, SerializedError as _, TypedError as _};
                 #[allow(unused_mut, unused_variables)]
-                let mut __praisonai_args = #support::arguments(__praisonai_args)?;
+                let mut #args = #support::arguments(#args)?;
                 #(#decode)*
                 (&&&&#support::Output::new(#fn_name(#(#pass),*) #await_)).tool_result()
             }

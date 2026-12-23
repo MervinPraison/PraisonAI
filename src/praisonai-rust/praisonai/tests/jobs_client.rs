@@ -291,8 +291,10 @@ fn rejects_unsupported_submission_options() {
     assert!(rejected.is_err());
 }
 
+const BROKEN: &str = "{";
+
 /// Answers one request per entry, each on its own connection. `None` closes the
-/// connection without an answer. Returns how many requests arrived.
+/// connection without an answer, and the body `BROKEN` breaks off early. Returns how many requests arrived.
 async fn poll_server(replies: Vec<Option<(&'static str, String)>>) -> (String, JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -309,9 +311,9 @@ async fn poll_server(replies: Vec<Option<(&'static str, String)>>) -> (String, J
             read_request_head(&mut BufReader::new(&mut stream)).await;
             count += 1;
             if let Some((status, body)) = reply {
+                let length = if body == BROKEN { 1000 } else { body.len() };
                 let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                    "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
                 );
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
@@ -333,13 +335,14 @@ async fn wait_survives_passing_failures_once_the_job_was_seen() {
         Some(("200 OK", running())),
         Some(("503 Service Unavailable", "restarting".into())),
         None,
+        Some(("200 OK", BROKEN.into())),
         Some(("200 OK", status_body("succeeded").to_string())),
     ])
     .await;
     let client = JobsClient::new(&url, None).unwrap();
     let job = client.wait("run_123", Duration::from_secs(20)).await;
     assert_eq!(job.unwrap().unwrap().status, JobStatus::Succeeded);
-    assert_eq!(served.await.unwrap(), 4);
+    assert_eq!(served.await.unwrap(), 5);
 }
 
 #[tokio::test]
@@ -364,6 +367,17 @@ async fn wait_reports_failures_that_repeating_cannot_fix() {
         matches!(&error, Err(JobsError::Http { status, .. }) if status.as_u16() == 404),
         "{error:?}"
     );
+
+    // A complete answer that is not JSON.
+    let (url, _served) = poll_server(vec![
+        Some(("200 OK", running())),
+        Some(("200 OK", "not JSON".into())),
+        Some(("200 OK", status_body("succeeded").to_string())),
+    ])
+    .await;
+    let client = JobsClient::new(&url, None).unwrap();
+    let error = client.wait("run_123", Duration::from_secs(20)).await;
+    assert!(matches!(error, Err(JobsError::Decode(_))), "{error:?}");
 
     // Still failing at the deadline: that is the cause, not a slow job.
     let (url, _served) = poll_server(vec![

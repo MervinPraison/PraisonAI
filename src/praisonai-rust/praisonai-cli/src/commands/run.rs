@@ -171,7 +171,8 @@ pub async fn run(file: String, model: String, verbose: bool) -> Result<()> {
             agents.len(),
             steps.len(),
             workflow.process
-        ));
+        ))
+        .await;
     }
 
     match workflow.process {
@@ -189,7 +190,7 @@ async fn run_in_order(steps: &[Step<'_>], verbose: bool) -> Result<()> {
     let mut previous: Option<String> = None;
     for (index, step) in steps.iter().enumerate() {
         if verbose {
-            output::note_line(&format!("Running {}", step.label));
+            output::note_line(&format!("Running {}", step.label)).await;
         }
         let prompt = match &previous {
             None => step.action.to_string(),
@@ -219,7 +220,8 @@ async fn run_together(steps: &[Step<'_>], verbose: bool) -> Result<()> {
         match outcome {
             Ok(run) if printed.is_ok() => {
                 printed =
-                    output::answer_line(&format!("## {}\n{}\n", step.agent.name(), run.content));
+                    output::answer_line(&format!("## {}\n{}\n", step.agent.name(), run.content))
+                        .await;
             }
             Ok(_) => {}
             Err(error) => failed.push(format!("{} failed: {error:#}", step.label)),

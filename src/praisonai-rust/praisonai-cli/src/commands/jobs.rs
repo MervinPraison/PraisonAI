@@ -102,7 +102,7 @@ pub async fn run(
                 .wait(&job_id, Duration::from_secs(timeout.get()))
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Timed out waiting for job {job_id}"))?;
-            let printed = output::answer_line(&serde_json::to_string_pretty(&status)?);
+            let printed = output::answer_line(&serde_json::to_string_pretty(&status)?).await;
             anyhow::ensure!(
                 status.status == JobStatus::Succeeded,
                 "Job {job_id} ended with status {:?}",
@@ -114,5 +114,5 @@ pub async fn run(
         JobAction::Result { job_id } => serde_json::to_value(client.result(&job_id).await?)?,
         JobAction::Cancel { job_id } => serde_json::to_value(client.cancel(&job_id).await?)?,
     };
-    output::answer_line(&serde_json::to_string_pretty(&output)?)
+    output::answer_line(&serde_json::to_string_pretty(&output)?).await
 }

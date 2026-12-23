@@ -65,7 +65,10 @@ impl JobsError {
     fn retry_delay(&self) -> Option<Duration> {
         let seconds = match self {
             Self::Transport(error) => {
-                (error.is_request() || error.is_body() || error.is_timeout()).then_some(1)?
+                // reqwest calls a body that breaks off a decoding error. Bad
+                // JSON is not among them: that is `Self::Decode`.
+                let lost = error.is_request() || error.is_body() || error.is_decode();
+                (lost || error.is_timeout()).then_some(1)?
             }
             Self::Http {
                 status,

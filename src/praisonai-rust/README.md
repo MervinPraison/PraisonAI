@@ -184,9 +184,10 @@ struct AskOnTerminal;
 impl Approver for AskOnTerminal {
     async fn approve(&self, request: &ApprovalRequest) -> ApprovalDecision {
         println!("Allow {} {}? [y/N]", request.tool_name, request.arguments);
-        let mut answer = String::new();
-        match std::io::stdin().read_line(&mut answer) {
-            Ok(_) if answer.trim() == "y" => ApprovalDecision::Approve,
+        // Waiting for the keyboard must not hold up other tasks.
+        let answer = tokio::task::spawn_blocking(|| std::io::stdin().lines().next()).await;
+        match answer {
+            Ok(Some(Ok(line))) if line.trim() == "y" => ApprovalDecision::Approve,
             _ => ApprovalDecision::Deny,
         }
     }

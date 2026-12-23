@@ -324,6 +324,33 @@ mod shadowing {
     }
 }
 
+/// Functions named like the variables of the expansion.
+mod same_names {
+    #[praisonai::tool]
+    pub async fn __praisonai_args(value: i32) -> i32 {
+        value + 1
+    }
+
+    #[praisonai::tool]
+    pub fn __praisonai_arg_0(__praisonai_args: i32, value: i32) -> i32 {
+        __praisonai_args - value
+    }
+}
+
+#[tokio::test]
+async fn a_tool_may_be_named_like_a_variable_of_the_expansion() {
+    let args = json!({"value": 1});
+    assert_eq!(
+        same_names::PraisonaiArgsTool.execute(args).await.unwrap(),
+        2
+    );
+    let args = json!({"__praisonai_args": 5, "value": 2});
+    assert_eq!(
+        same_names::PraisonaiArg0Tool.execute(args).await.unwrap(),
+        3
+    );
+}
+
 #[tokio::test]
 async fn shadowed_names_do_not_reach_the_expansion() {
     let args = json!({"name": "ab", "ty": [1], "support": true});

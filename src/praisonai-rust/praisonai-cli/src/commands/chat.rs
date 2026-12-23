@@ -2,16 +2,24 @@
 
 use std::io::{self, BufRead, IsTerminal};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use praisonai::Agent;
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 
-use super::{ask, Show};
+use super::{ask, Show, INTERRUPTED};
 use crate::output::{self, StdoutClosed};
 
-/// Exit code of a program ended by Ctrl-C (128 + SIGINT).
-const INTERRUPTED: u8 = 130;
+const PROMPT: &str = "You: ";
+const PROMPT_AFTER_INTERRUPT: &str = "\n(interrupted)\n\nYou: ";
+
+const HELP: &str = "Commands:
+  /clear  - Clear conversation history
+  /help   - Show this help
+  /exit   - Exit chat (also: exit, quit, Ctrl-D)
+  Ctrl-C  - Stop the current answer; at the prompt, exit";
 
 /// Run a chat session.
 ///
@@ -29,64 +37,47 @@ pub async fn run(model: String, instructions: Option<String>, verbose: bool) -> 
 
     let interactive = io::stdin().is_terminal();
     if interactive {
-        output::note_line(&format!("PraisonAI Chat (model: {})", agent.model()));
-        output::note_line("Type '/help' for commands, 'exit' or Ctrl-D to end the session.\n");
+        output::note_line(&format!("PraisonAI Chat (model: {})", agent.model())).await;
+        output::note_line("Type '/help' for commands, 'exit' or Ctrl-D to end the session.\n")
+            .await;
     }
 
     let mut lines = read_lines();
-    // From its first use on, Ctrl-C no longer ends the process by itself.
+    // From its first use on, Ctrl-C no longer ends the process by itself. So
+    // everything below that can wait, output too, is raced against it.
     let mut interrupt = Box::pin(tokio::signal::ctrl_c());
     let mut failed_turns = 0usize;
+    let mut prompt = PROMPT;
 
     loop {
-        if interactive {
-            output::note("You: ");
-        }
-        let line = tokio::select! {
+        let input = tokio::select! {
             signal = &mut interrupt => {
                 signal.context("cannot listen for Ctrl-C")?;
-                output::note("\n");
+                // Only for looks, so do not wait for a reader that has stopped.
+                let _ = timeout(Duration::from_millis(100), output::note("\n")).await;
                 return Ok(ExitCode::from(INTERRUPTED));
             }
-            line = lines.recv() => line,
+            input = next_input(&agent, &mut lines, interactive.then_some(prompt), &mut failed_turns) => input?,
         };
-        let Some(line) = line else {
-            // End of input.
+        let Some(input) = input else { break };
+        prompt = PROMPT;
+
+        let turn = async {
             if interactive {
-                output::note("\n");
+                output::note("\nAssistant: ").await;
             }
-            break;
+            let answer = ask(&agent, &input, Show::Stream, verbose).await;
+            match &answer {
+                Err(error) if !error.is::<StdoutClosed>() => {
+                    output::note_line(&format!("Error: {error:#}")).await;
+                }
+                _ => {}
+            }
+            if interactive {
+                output::note("\n").await;
+            }
+            answer
         };
-        let line = line.context("cannot read the input")?;
-        let Ok(input) = std::str::from_utf8(&line) else {
-            output::note_line("Error: the input is not valid UTF-8; this line was skipped");
-            failed_turns += 1;
-            continue;
-        };
-
-        let input = input.trim();
-        match input {
-            "" => continue,
-            "exit" | "quit" | "/exit" | "/quit" => break,
-            "/clear" => {
-                agent.clear_memory().await?;
-                output::note_line("Conversation cleared.");
-                continue;
-            }
-            "/help" => {
-                output::note_line("Commands:");
-                output::note_line("  /clear  - Clear conversation history");
-                output::note_line("  /help   - Show this help");
-                output::note_line("  /exit   - Exit chat (also: exit, quit, Ctrl-D)");
-                output::note_line("  Ctrl-C  - Stop the current answer; at the prompt, exit");
-                continue;
-            }
-            _ => {}
-        }
-
-        if interactive {
-            output::note("\nAssistant: ");
-        }
         tokio::select! {
             signal = &mut interrupt => {
                 signal.context("cannot listen for Ctrl-C")?;
@@ -94,21 +85,15 @@ pub async fn run(model: String, instructions: Option<String>, verbose: bool) -> 
                     return Ok(ExitCode::from(INTERRUPTED));
                 }
                 // The run was dropped, so the history has no trace of this turn.
-                output::note_line("\n(interrupted)");
+                prompt = PROMPT_AFTER_INTERRUPT;
                 interrupt.set(tokio::signal::ctrl_c());
             }
-            answer = ask(&agent, input, Show::Stream, verbose) => {
-                if let Err(error) = answer {
-                    if error.is::<StdoutClosed>() {
-                        return Err(error);
-                    }
-                    output::note_line(&format!("Error: {error:#}"));
-                    failed_turns += 1;
-                }
+            answer = turn => match answer {
+                Ok(_) => {}
+                // Not a failure, but earlier ones still count below.
+                Err(error) if error.is::<StdoutClosed>() => break,
+                Err(_) => failed_turns += 1,
             }
-        }
-        if interactive {
-            output::note("\n");
         }
     }
 
@@ -117,6 +102,48 @@ pub async fn run(model: String, instructions: Option<String>, verbose: bool) -> 
         "{failed_turns} line(s) of input got no answer"
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// The next question for the agent, or `None` at the end of the session.
+/// Carries out commands, and counts lines that cannot be read as failed.
+///
+/// `prompt` is shown first, if there is somebody to see it.
+async fn next_input(
+    agent: &Agent,
+    lines: &mut mpsc::Receiver<io::Result<Vec<u8>>>,
+    mut prompt: Option<&str>,
+    failed_turns: &mut usize,
+) -> Result<Option<String>> {
+    loop {
+        if let Some(text) = &mut prompt {
+            output::note(*text).await;
+            *text = PROMPT;
+        }
+        let Some(line) = lines.recv().await else {
+            // End of input.
+            if prompt.is_some() {
+                output::note("\n").await;
+            }
+            return Ok(None);
+        };
+        let line = line.context("cannot read the input")?;
+        let Ok(input) = std::str::from_utf8(&line) else {
+            *failed_turns += 1;
+            output::note_line("Error: the input is not valid UTF-8; this line was skipped").await;
+            continue;
+        };
+
+        match input.trim() {
+            "" => {}
+            "exit" | "quit" | "/exit" | "/quit" => return Ok(None),
+            "/clear" => {
+                agent.clear_memory().await?;
+                output::note_line("Conversation cleared.").await;
+            }
+            "/help" => output::note_line(HELP).await,
+            input => return Ok(Some(input.to_string())),
+        }
+    }
 }
 
 /// Read stdin on a thread of its own, line by line, as raw bytes.

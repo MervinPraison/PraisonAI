@@ -139,8 +139,12 @@ async fn main() -> ExitCode {
         Ok(code) => code,
         Err(error) if error.is::<output::StdoutClosed>() => ExitCode::SUCCESS,
         Err(error) => {
-            output::note_line(&format!("Error: {error:?}"));
-            ExitCode::FAILURE
+            let message = format!("Error: {error:?}");
+            tokio::select! {
+                () = output::note_line(&message) => ExitCode::FAILURE,
+                // After a chat, Ctrl-C does not end the process by itself.
+                Ok(()) = tokio::signal::ctrl_c() => ExitCode::from(commands::INTERRUPTED),
+            }
         }
     }
 }

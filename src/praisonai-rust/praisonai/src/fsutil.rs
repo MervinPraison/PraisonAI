@@ -6,7 +6,9 @@ use std::path::Path;
 /// Read a UTF-8 text file of at most `max_bytes`, without a leading BOM.
 ///
 /// Anything that is not a regular file is refused before it is opened, because
-/// reading a pipe or a device can block forever. Every error names the path.
+/// opening a pipe or reading a device can block forever. This guards against
+/// mistakes, not against somebody who may write to the directory and swaps the
+/// file between the check and the opening. Every error names the path.
 pub(crate) fn read_text_file(path: &Path, max_bytes: u64) -> io::Result<String> {
     let fail = |kind, reason: String| io::Error::new(kind, format!("{}: {reason}", path.display()));
     let io_fail = |e: io::Error| fail(e.kind(), e.to_string());

@@ -18,7 +18,8 @@ const KEY: &str = "sk-very-secret-key";
 /// An OpenAI-compatible server that answers `<model> heard: <last message>`.
 ///
 /// Words in the message change what it does: `FAIL` is a rejected request,
-/// `CUT` a truncated answer, `SLOW` a pause of 5 s before the last word.
+/// `CUT` a truncated answer, `SLOW` a pause of 5 s before the last word, `LOST`
+/// a connection that ends half a second after the first words.
 struct Model {
     url: String,
     requests: Arc<Mutex<Vec<Value>>>,
@@ -115,6 +116,10 @@ async fn answer(mut stream: TcpStream, seen: Arc<Mutex<Vec<Value>>>) -> std::io:
         stream
             .write_all(format!("data: {event}\n\n").as_bytes())
             .await?;
+        if message.contains("LOST") {
+            sleep(Duration::from_millis(500)).await;
+            return Ok(());
+        }
         if pause {
             sleep(Duration::from_secs(5)).await;
         }
@@ -257,6 +262,30 @@ async fn a_closed_stdout_ends_the_command_quietly() {
 }
 
 #[tokio::test]
+async fn a_closed_stdout_does_not_hide_a_failure() {
+    let model = Model::start().await;
+    // The run fails after its reader has left in the middle of a line.
+    let mut child = model.cli(&["LOST answer"]).spawn().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut [0; 5]).await.unwrap();
+    drop(stdout);
+    let output = finish(child).await;
+    assert_eq!(output.status.code(), Some(1), "{}", err(&output));
+    assert!(err(&output).starts_with("Error: "), "{}", err(&output));
+
+    // A line of a chat failed before the closed stdout was noticed.
+    let mut command = model.cli(&["chat"]);
+    let mut child = command.stdin(std::process::Stdio::piped()).spawn().unwrap();
+    drop(child.stdout.take());
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"\xff\nhello\n").await.unwrap();
+    drop(stdin);
+    let output = finish(child).await;
+    assert_eq!(output.status.code(), Some(1), "{}", err(&output));
+    assert!(err(&output).contains("1 line(s)"), "{}", err(&output));
+}
+
+#[tokio::test]
 async fn chat_ends_with_its_input() {
     let model = Model::start().await;
     let output = model.run(&["chat"]).await;
@@ -316,6 +345,12 @@ async fn ctrl_c_ends_a_chat_without_a_terminal() {
     while model.requests().is_empty() {
         sleep(Duration::from_millis(20)).await;
     }
+    interrupted(child).await;
+}
+
+/// Send Ctrl-C, which has to end the program soon.
+#[cfg(unix)]
+async fn interrupted(child: tokio::process::Child) {
     let pid = child.id().unwrap().to_string();
     let killed = Command::new("kill").args(["-INT", &pid]).status().await;
     assert!(killed.unwrap().success());
@@ -323,6 +358,40 @@ async fn ctrl_c_ends_a_chat_without_a_terminal() {
     let output = finish(child).await;
     assert_eq!(output.status.code(), Some(130), "{}", err(&output));
     assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// The readers keep their pipes open but stop reading, like a paused pager.
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_ends_a_chat_whose_output_is_stuck() {
+    let model = Model::start().await;
+    // Both are more than a pipe holds: a long answer, and many error messages.
+    let question = [b"x ".repeat(200_000), b"\n".to_vec()].concat();
+    for (input, on_stdout) in [(question, true), (b"\xff\n".repeat(20_000), false)] {
+        let mut child = model
+            .cli(&["chat"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // Kept open, and in the background: the program may not read it all.
+        let writing = tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+            std::future::pending::<()>().await;
+        });
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let first = if on_stdout {
+            stdout.read_u8().await
+        } else {
+            stderr.read_u8().await
+        };
+        first.unwrap();
+        // Enough to fill the pipe.
+        sleep(Duration::from_millis(500)).await;
+        interrupted(child).await;
+        writing.abort();
+    }
 }
 
 const TWO_AGENTS: &str = "
