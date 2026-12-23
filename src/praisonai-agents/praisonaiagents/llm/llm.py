@@ -505,6 +505,24 @@ class _AgentRequestCancelled(InterruptedError, PraisonAIError):
     """An Agent turn stopped while waiting to submit a provider request."""
 
 
+def _sdk_retry_delay(error, attempt) -> Optional[float]:
+    """Seconds the OpenAI SDK would wait before it retries an answered request, or None.
+
+    None too when the server names the wait: the general policy honours that one.
+    """
+    from .error_classifier import extract_retry_after
+    for _ in range(8):  # LiteLLM wraps the SDK's error
+        if error is None or type(error).__module__.split(".")[0] == "openai":
+            break
+        error = error.__cause__ or error.__context__
+    status = getattr(error, "status_code", None)
+    if not isinstance(status, int) or extract_retry_after(error) is not None:
+        return None
+    verdict = (getattr(getattr(error, "response", None), "headers", None) or {}).get("x-should-retry")
+    retry = verdict == "true" if verdict in ("true", "false") else status in (408, 409, 429) or status >= 500
+    return 0.5 * 2 ** attempt if retry else None
+
+
 class LLMResponseError(Exception):
     """Raised when the LLM tool-calling loop fails and cannot produce a response.
 
@@ -1916,16 +1934,69 @@ Respond with ONLY a valid JSON tool call in this format:
         if cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)():
             raise _AgentRequestCancelled(getattr(cancel_token, "reason", None) or "user")
 
+    def _turn_token(self):
+        """The cancel token of the agent turn this LLM is serving, if it has one."""
+        binding = _agent_request_limiter.get()
+        return binding[2] if binding is not None and binding[0] is self else None
+
+    def _in_turn(self, func, *args, **kwargs):
+        """Run a blocking step, but stop waiting for it when the turn must stop."""
+        if self._turn_token() is None:
+            return func(*args, **kwargs)
+        from ..utils.turn_limit import call
+        return call(self._check_bound_request_cancelled, func, *args, **kwargs)
+
+    async def _ain_turn(self, awaitable):
+        """Async twin of :meth:`_in_turn`; a stopped step is cancelled."""
+        if self._turn_token() is None:
+            return await awaitable
+        from ..utils.turn_limit import acall
+        return await acall(self._check_bound_request_cancelled, awaitable)
+
+    def _send_in_turn(self, func, *args, **params):
+        """Send one provider request that ends with the turn, reads of a stream included."""
+        token = self._turn_token()
+        if token is None:
+            return func(*args, **params)
+        from ..utils.turn_limit import LimitedStream, request_timeout, time_left
+        # An abandoned worker must not outlive the turn, nor let the SDK retry after it:
+        # its quick retries are made here instead. litellm.responses() has none.
+        left = time_left(token)
+        if left is not None:
+            params["timeout"] = request_timeout(params.get("timeout"), left)
+        retries = 0
+        if "messages" in params:
+            configured = params.get("max_retries")
+            retries, params["max_retries"] = 2 if configured is None else configured, 0
+        for attempt in range(retries + 1):
+            try:
+                result = self._in_turn(func, *args, **params)
+                break
+            except Exception as error:
+                delay = _sdk_retry_delay(error, attempt) if attempt < retries else None
+                if delay is None:
+                    raise
+            self._in_turn(time.sleep, delay)
+        return LimitedStream(self._check_bound_request_cancelled, result) if params.get("stream") else result
+
+    async def _asend_in_turn(self, func, *args, **params):
+        """Async twin of :meth:`_send_in_turn`; cancelling closes the connection."""
+        result = await self._ain_turn(func(*args, **params))
+        if self._turn_token() is None or not params.get("stream"):
+            return result
+        from ..utils.turn_limit import LimitedStream
+        return LimitedStream(self._check_bound_request_cancelled, result)
+
     def _acquire_responses_request_limits(self):
         for limiter in (self._additional_request_limiter(), self._rate_limiter):
             if limiter is not None:
-                limiter.acquire()
+                self._in_turn(limiter.acquire)
                 self._check_bound_request_cancelled()
 
     async def _acquire_responses_request_limits_async(self):
         for limiter in (self._additional_request_limiter(), self._rate_limiter):
             if limiter is not None:
-                await limiter.acquire_async()
+                await self._ain_turn(limiter.acquire_async())
                 self._check_bound_request_cancelled()
 
     def _call_with_retry(self, func, *args, **kwargs):
@@ -1955,15 +2026,15 @@ Respond with ONLY a valid JSON tool call in this format:
         agent_limiter = self._additional_request_limiter()
         while attempt <= self._max_retries:
             if agent_limiter is not None:
-                agent_limiter.acquire()
+                self._in_turn(agent_limiter.acquire)
                 self._check_bound_request_cancelled()
             try:
                 # Apply rate limiter before the call if configured
                 if self._rate_limiter is not None:
-                    self._rate_limiter.acquire()
+                    self._in_turn(self._rate_limiter.acquire)
                     self._check_bound_request_cancelled()
 
-                result = func(*args, **kwargs)
+                result = self._send_in_turn(func, *args, **kwargs)
                 
                 # Mark success if failover is configured
                 if self._failover_manager and active_profile:
@@ -1996,7 +2067,7 @@ Respond with ONLY a valid JSON tool call in this format:
                         )
                     except ImportError:
                         pass
-                    time.sleep(network_delay)
+                    self._in_turn(time.sleep, network_delay)
                     continue
 
                 # Blocking credential refresh runs inline in the sync path.
@@ -2034,9 +2105,9 @@ Respond with ONLY a valid JSON tool call in this format:
                         pass
 
                     if self._rate_limiter is not None:
-                        self._rate_limiter.wait_for_retry(retry_delay)
+                        self._in_turn(self._rate_limiter.wait_for_retry, retry_delay)
                     else:
-                        time.sleep(retry_delay)
+                        self._in_turn(time.sleep, retry_delay)
                     attempt += 1
                 else:
                     logger.error(f"Rate limit exceeded after {self._max_retries + 1} attempts")
@@ -2071,15 +2142,15 @@ Respond with ONLY a valid JSON tool call in this format:
         agent_limiter = self._additional_request_limiter()
         while attempt <= self._max_retries:
             if agent_limiter is not None:
-                await agent_limiter.acquire_async()
+                await self._ain_turn(agent_limiter.acquire_async())
                 self._check_bound_request_cancelled()
             try:
                 # Apply rate limiter before the call if configured
                 if self._rate_limiter is not None:
-                    await self._rate_limiter.acquire_async()
+                    await self._ain_turn(self._rate_limiter.acquire_async())
                     self._check_bound_request_cancelled()
 
-                result = await func(*args, **kwargs)
+                result = await self._asend_in_turn(func, *args, **kwargs)
                 
                 # Mark success if failover is configured
                 if self._failover_manager and active_profile:
@@ -2112,7 +2183,7 @@ Respond with ONLY a valid JSON tool call in this format:
                         )
                     except ImportError:
                         pass
-                    await asyncio.sleep(network_delay)
+                    await self._ain_turn(asyncio.sleep(network_delay))
                     continue
 
                 # Offload the blocking credential refresh to a thread so it
@@ -2156,9 +2227,9 @@ Respond with ONLY a valid JSON tool call in this format:
                         pass
 
                     if self._rate_limiter is not None:
-                        await self._rate_limiter.wait_for_retry_async(retry_delay)
+                        await self._ain_turn(self._rate_limiter.wait_for_retry_async(retry_delay))
                     else:
-                        await asyncio.sleep(retry_delay)
+                        await self._ain_turn(asyncio.sleep(retry_delay))
                     attempt += 1
                 else:
                     logger.error(f"Rate limit exceeded after {self._max_retries + 1} attempts")
@@ -5653,6 +5724,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     logger.error(f"Non-recoverable streaming error: {chunk_error}")
                                     raise chunk_error
                     
+                    except _AgentRequestCancelled:
+                        raise
                     except Exception as iterator_error:
                         # Handle errors that occur during stream iteration itself (e.g., JSON parsing in LiteLLM)
                         error_msg = str(iterator_error).lower()
@@ -6063,7 +6136,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     messages.extend(_follow_deferred_media)
 
                                 messages = self._manage_context_in_loop(messages)
-                        except BudgetExceededError:
+                        except (BudgetExceededError, _AgentRequestCancelled):
                             raise
                         except Exception as e:
                             # Raise, as documented and as the native stream does:
@@ -6075,7 +6148,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             )
                             raise
                             
-                except BudgetExceededError:
+                except (BudgetExceededError, _AgentRequestCancelled):
                     raise
                 except Exception as e:
                     if stream_committed or is_hook_failure(e) or isinstance(e, _AgentRequestCancelled):
@@ -6318,6 +6391,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     logger.error(f"Non-streaming fallback failed: {e}")
                     raise
                     
+        except _AgentRequestCancelled as cancelled:
+            yield f"Task interrupted: {cancelled}"
         except Exception as e:
             logger.error(f"Error in get_response_stream: {e}")
             raise
@@ -8911,7 +8986,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         def submit(**provider_params):
             self._acquire_responses_request_limits()
-            return litellm.responses(**provider_params)
+            return self._send_in_turn(litellm.responses, **provider_params)
 
         request = self._prepare_responses_continuation(params)
         response_stream = None
@@ -8984,7 +9059,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         async def submit(**provider_params):
             await self._acquire_responses_request_limits_async()
-            return await litellm.aresponses(**provider_params)
+            return await self._asend_in_turn(litellm.aresponses, **provider_params)
 
         request = self._prepare_responses_continuation(params)
         response_stream = None

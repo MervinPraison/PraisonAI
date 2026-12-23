@@ -2633,6 +2633,9 @@ class OpenAIClient:
         # G2: Cooperative cancellation + mid-run steering, mirroring the LiteLLM
         # path so /stop and live steering work on the OpenAI-native loop too.
         cancel_token = kwargs.pop("cancel_token", None)
+        # An agent turn stopped between requests ends as one stopped during a request
+        # does. Direct callers get the last response back and read ``_last_stop_reason``.
+        raise_when_cancelled = kwargs.pop("raise_when_cancelled", False)
         steering_drain = kwargs.pop("steering_drain", None)
         # Bounded auto-continuation on output-token truncation (True/False/int cap).
         output_continuation = kwargs.pop("output_continuation", True)
@@ -2654,6 +2657,8 @@ class OpenAIClient:
         model_middleware = kwargs.pop("_model_middleware", None)
         stream_request, create_request = self.process_stream_response_async, self.acreate_completion
         def _wrap_followup(create):
+            if cancel_token is not None:
+                create = _in_turn(create)
             # Only retry opening the request. Never replay tools or a partial stream.
             async def send(**params):
                 attempt = 0
@@ -2689,6 +2694,24 @@ class OpenAIClient:
                     raise error from usage_error
             raise error
 
+        def _raise_if_cancelled() -> None:
+            if _is_cancelled():
+                self._last_stop_reason = "cancelled"
+                reason = getattr(cancel_token, "reason", None) or "cancelled"
+                _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
+
+        def _in_turn(create):
+            # End the request, and each read of its stream, with the turn.
+            from ..utils.turn_limit import LimitedStream, acall
+
+            async def send(**params):
+                result = await acall(_raise_if_cancelled, create(**params))
+                return LimitedStream(_raise_if_cancelled, result) if params.get("stream") else result
+            return send
+
+        if cancel_token is not None:
+            kwargs["_wrap_create"] = _in_turn
+
         if rate_limiter is not None:
             # Synchronous Agent calls run on per-thread event loops. Keep
             # shared limiters on their thread-safe synchronous acquisition.
@@ -2699,16 +2722,16 @@ class OpenAIClient:
             async def _before_request() -> None:
                 if not _is_cancelled():
                     try:
-                        if acquire_async is None:
-                            await asyncio.to_thread(rate_limiter.acquire)
+                        acquiring = (asyncio.to_thread(rate_limiter.acquire) if acquire_async is None
+                                     else acquire_async())
+                        if cancel_token is None:
+                            await acquiring
                         else:
-                            await acquire_async()
+                            from ..utils.turn_limit import acall
+                            await acall(_raise_if_cancelled, acquiring)
                     except asyncio.CancelledError as cancelled:
                         _raise_with_pending_usage(_RequestLimitCancelled(*cancelled.args))
-                if _is_cancelled():
-                    self._last_stop_reason = "cancelled"
-                    reason = getattr(cancel_token, "reason", None) or "cancelled"
-                    _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
+                _raise_if_cancelled()
 
             kwargs["_before_request"] = _before_request
 
@@ -2759,6 +2782,8 @@ class OpenAIClient:
                 if _continuation.text and final_response is not None:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
+                elif raise_when_cancelled:
+                    _raise_if_cancelled()
                 break
             # Charge the previous round before acquiring more tokens. Do this
             # outside the transport fallback so a budget stop ends the turn.
@@ -2946,6 +2971,8 @@ class OpenAIClient:
                 # mid-iteration skips running them.
                 if _is_cancelled():
                     self._last_stop_reason = "cancelled"
+                    if raise_when_cancelled:
+                        _raise_if_cancelled()
                     break
                 # Convert ToolCall dataclass objects to dict for JSON serialization
                 serializable_tool_calls = []
