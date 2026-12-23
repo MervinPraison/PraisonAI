@@ -156,14 +156,14 @@ impl Engine {
         ))
     }
 
-    /// Before a known tool runs with valid arguments. Returns the arguments to
-    /// use. An error denies the call and is reported to the model.
+    /// Before a known tool runs with valid arguments. May change them, also when
+    /// it denies the call: an error, which is reported to the model.
     async fn before_tool(
         &self,
         call: &ToolCall,
-        arguments: Value,
+        arguments: &mut Value,
         notes: &mut Vec<String>,
-    ) -> Result<Value> {
+    ) -> Result<()> {
         let about = || self.about(HookEvent::BeforeTool);
         self.controls
             .check_call(about, call.name(), arguments, notes)
@@ -367,8 +367,11 @@ impl Engine {
     ) -> (ToolCallRecord, Message) {
         // What hooks want the model to read beside the result.
         let mut notes = Vec::new();
-        let (arguments, result) = match self.prepare_tool(&call, was_cut, &mut notes).await {
-            Ok((tool, arguments)) => {
+        let mut arguments = parse_arguments(call.arguments())
+            .unwrap_or_else(|_| Value::String(call.arguments().to_string()));
+        let prepared = self.prepare_tool(&call, was_cut, &mut arguments, &mut notes);
+        let result = match prepared.await {
+            Ok(tool) => {
                 events
                     .emit(|| AgentEvent::ToolStarted {
                         id: call.id.clone(),
@@ -381,13 +384,9 @@ impl Engine {
                     Err(error) => ToolResult::failure(call.name(), error.to_string()),
                 };
                 self.after_tool(&arguments, &mut result, &mut notes).await;
-                (arguments, result)
+                result
             }
-            Err(reason) => (
-                parse_arguments(call.arguments())
-                    .unwrap_or_else(|_| Value::String(call.arguments().to_string())),
-                ToolResult::failure(call.name(), reason.to_string()),
-            ),
+            Err(reason) => ToolResult::failure(call.name(), reason.to_string()),
         };
 
         let mut text = shortened(result_text(&result), self.limits.output);
@@ -407,13 +406,15 @@ impl Engine {
         (record, message)
     }
 
-    /// Decide whether a call may run, and with what. An error says why not.
+    /// Decide whether a call may run, and with what `arguments`. An error says
+    /// why not.
     async fn prepare_tool(
         &self,
         call: &ToolCall,
         was_cut: bool,
+        arguments: &mut Value,
         notes: &mut Vec<String>,
-    ) -> Result<(Arc<dyn Tool>, Value)> {
+    ) -> Result<Arc<dyn Tool>> {
         if was_cut {
             // Even arguments that parse may be incomplete, and calls may be missing.
             return Err(Error::tool(
@@ -428,9 +429,11 @@ impl Engine {
                 .get(call.name())
                 .ok_or_else(|| unknown_tool(call.name(), &tools))?
         };
-        let arguments = parse_arguments(call.arguments())?;
-        let arguments = self.before_tool(call, arguments, notes).await?;
-        Ok((tool, arguments))
+        if !arguments.is_object() {
+            parse_arguments(call.arguments())?; // says what is wrong
+        }
+        self.before_tool(call, arguments, notes).await?;
+        Ok(tool)
     }
 
     /// Run a tool in its own task: a panic stays inside it, and a tool that

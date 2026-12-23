@@ -282,6 +282,91 @@ async fn only_the_named_tools_need_approval() {
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
+/// Two rounds of the same tool call, then "done".
+fn calling_twice(tool: &str, first: Value, second: Value) -> Arc<MockLlmProvider> {
+    let llm = mock(&["", "", "done"]);
+    for (id, arguments) in [("c1", first), ("c2", second)] {
+        llm.add_tool_calls(vec![ToolCall::new(id, tool, arguments.to_string())]);
+    }
+    llm
+}
+
+#[tokio::test]
+async fn approving_every_call_does_not_release_every_result() {
+    let llm = calling_twice("read", json!({"n": 1}), json!({"n": 2}));
+    let (read, seen) = echo("read");
+    let approver = Fixed::new(ApprovalDecision::ApproveAll);
+    let agent = agent(&llm)
+        .tool(read)
+        .require_approval("read", RiskLevel::High)
+        .hooks(hook(HookEvent::AfterTool, |_| HookResult::ask("release?")))
+        .approver(approver.clone())
+        .build()
+        .unwrap();
+    agent.chat("go").await.unwrap();
+
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    let asked = approver.asked();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[0].1, json!({"n": 1}));
+    // The question is about the result, so the approver has to see it.
+    assert_eq!(asked[1].1["tool_result"], json!({"n": 1}));
+}
+
+#[tokio::test]
+async fn an_approver_sees_the_messages_it_is_asked_about() {
+    let llm = mock(&["done"]);
+    let approver = Fixed::new(ApprovalDecision::Approve);
+    let agent = agent(&llm)
+        .hooks(hook(HookEvent::BeforeLlm, |_| HookResult::ask("send?")))
+        .approver(approver.clone())
+        .build()
+        .unwrap();
+    agent.chat("the plan").await.unwrap();
+    assert!(approver.asked()[0].1.to_string().contains("the plan"));
+}
+
+#[tokio::test]
+async fn a_low_rating_does_not_cover_what_a_policy_asks_about() {
+    let llm = calling_twice("shell", json!({"c": "ls"}), json!({"c": "rm -rf /"}));
+    let approver = Fixed::new(ApprovalDecision::ApproveAll);
+    let agent = agent(&llm)
+        .tool(echo("shell").0)
+        .require_approval("shell", RiskLevel::Low)
+        .policy(policy([PolicyRule::new("destructive")
+            .keyword("rm -rf")
+            .action(PolicyAction::RequireApproval)]))
+        .approver(approver.clone())
+        .build()
+        .unwrap();
+    agent.chat("go").await.unwrap();
+    let risks: Vec<_> = approver
+        .asked()
+        .into_iter()
+        .map(|(_, _, risk)| risk)
+        .collect();
+    // The third question is about the result, which matches the policy as well.
+    assert_eq!(risks[..2], [RiskLevel::Low, RiskLevel::High]);
+}
+
+#[tokio::test]
+async fn a_denied_call_keeps_its_redactions() {
+    let llm = calling("db", json!({"q": "DROP TABLE", "who": "zebra"}));
+    let agent = agent(&llm)
+        .tool(echo("db").0)
+        .policy(policy([
+            redact("zebra").priority(1),
+            PolicyRule::new("no-drop").keyword("drop table"),
+        ]))
+        .build()
+        .unwrap();
+    let output = agent.execute("go").await.unwrap();
+    assert!(!output.tool_calls[0].result.success);
+    assert_eq!(output.tool_calls[0].arguments["who"], "[X]");
+    assert!(!as_text(&agent.history().await.unwrap()).contains("zebra"));
+    assert!(!as_text(&llm.requests()[1]).contains("zebra"));
+}
+
 #[tokio::test]
 async fn a_hook_denial_is_not_put_to_the_approver() {
     let llm = calling("deploy", json!({}));

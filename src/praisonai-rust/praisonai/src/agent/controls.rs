@@ -21,7 +21,8 @@ use crate::llm::Message;
 use crate::policy::PolicyEngine;
 use crate::tools::{ToolDefinition, ToolResult};
 
-/// The risk of an operation nobody rated.
+/// The risk of an operation nobody rated, and the least risk of one that a hook
+/// or policy asks about: a tool's rating does not know what they found.
 const DEFAULT_RISK: RiskLevel = RiskLevel::High;
 
 /// Events that an agent never fires. A hook on them would wait in vain.
@@ -117,21 +118,22 @@ impl Controls {
         self.checks_answers() || self.has(HookEvent::AfterLlm)
     }
 
-    /// Run the hooks for `event`, and get approval if one of them or `ask`
-    /// demands it. Returns the changed input and what hooks want to add.
+    /// Run the hooks for `event`, and get approval if one of them demands it, or
+    /// if this is a call of a tool that is `rated`. Returns the changed input,
+    /// also when it is denied, and what hooks want to add.
     ///
     /// The approver is asked once, after all hooks, about the final input.
     async fn authorize(
         &self,
         event: HookEvent,
         mut input: HookInput,
-        risk: RiskLevel,
-        ask: bool,
-    ) -> Result<(HookInput, Vec<String>)> {
+        rated: Option<RiskLevel>,
+    ) -> (HookInput, Result<Vec<String>>) {
         let mut result = HookResult::allow();
         let mut reasons = Vec::new();
         let mut notes = Vec::new();
-        if ask {
+        let mut risk = rated.unwrap_or(DEFAULT_RISK);
+        if rated.is_some() && event == HookEvent::BeforeTool {
             result.decision = HookDecision::Ask;
         }
         for registry in self.hooks.iter().filter(|r| r.has_hooks(event)) {
@@ -145,6 +147,7 @@ impl Controls {
             notes.extend(next.result.additional_context);
             if next.result.decision == HookDecision::Ask {
                 result.decision = HookDecision::Ask;
+                risk = risk.max(DEFAULT_RISK);
                 reasons.extend(next.result.reason);
             }
         }
@@ -152,7 +155,8 @@ impl Controls {
             result.reason = Some(reasons.join("; "));
         }
         let outcome = HookOutcome { result, input };
-        Ok((outcome.authorize(&self.gate, risk).await?, notes))
+        let checked = outcome.check(&self.gate, risk).await;
+        (outcome.input, checked.map(|()| notes))
     }
 
     /// Run the hooks of an event that only observes.
@@ -177,7 +181,8 @@ impl Controls {
             return Ok(text);
         }
         let input = about().with_message(text);
-        let (input, _) = self.authorize(event, input, DEFAULT_RISK, false).await?;
+        let (input, checked) = self.authorize(event, input, None).await;
+        checked?;
         Ok(input.message.unwrap_or_default())
     }
 
@@ -191,9 +196,8 @@ impl Controls {
         let mut messages = Cow::Borrowed(messages);
         if self.has(HookEvent::BeforeLlm) {
             let input = about().with_extra(MESSAGES, serde_json::to_value(&*messages)?);
-            let (mut input, _) = self
-                .authorize(HookEvent::BeforeLlm, input, DEFAULT_RISK, false)
-                .await?;
+            let (mut input, checked) = self.authorize(HookEvent::BeforeLlm, input, None).await;
+            checked?;
             let changed = input.extra.remove(MESSAGES).unwrap_or_default();
             messages = Cow::Owned(serde_json::from_value(changed).map_err(|error| {
                 Error::agent(format!("a hook made the messages unusable: {error}"))
@@ -205,28 +209,25 @@ impl Controls {
         Ok(messages)
     }
 
-    /// Decide about a tool call. Returns the arguments to run it with.
+    /// Decide about a tool call. Changes its arguments to those to run it with,
+    /// or, if it is denied, to those that may be recorded.
     pub(super) async fn check_call(
         &self,
         about: impl FnOnce() -> HookInput,
         tool: &str,
-        arguments: Value,
+        arguments: &mut Value,
         notes: &mut Vec<String>,
-    ) -> Result<Value> {
+    ) -> Result<()> {
         let rated = self.approvals.get(tool).copied();
         if rated.is_none() && !self.has(HookEvent::BeforeTool) {
-            return Ok(arguments);
+            return Ok(());
         }
-        let input = about().with_tool(tool, arguments);
-        let risk = rated.unwrap_or(DEFAULT_RISK);
-        let (input, more) = self
-            .authorize(HookEvent::BeforeTool, input, risk, rated.is_some())
-            .await?;
-        notes.extend(more);
-        input
-            .tool_args
-            .filter(Value::is_object)
-            .ok_or_else(|| Error::tool("a hook removed the tool's arguments"))
+        let input = about().with_tool(tool, std::mem::take(arguments));
+        let (input, checked) = self.authorize(HookEvent::BeforeTool, input, rated).await;
+        // Hooks can only merge into the arguments, so they are still an object.
+        *arguments = input.tool_args.unwrap_or_default();
+        notes.extend(checked?);
+        Ok(())
     }
 
     /// Check the outcome of a tool that ran, be it a value or an error text.
@@ -248,17 +249,11 @@ impl Controls {
             input = input.with_error(&error);
             Value::String(error)
         };
-        let risk = self.approvals.get(&result.name).copied();
-        let checked = self
-            .authorize(
-                HookEvent::AfterTool,
-                input.with_tool_result(shown),
-                risk.unwrap_or(DEFAULT_RISK),
-                false,
-            )
-            .await;
+        let input = input.with_tool_result(shown);
+        let rated = self.approvals.get(&result.name).copied();
+        let (mut input, checked) = self.authorize(HookEvent::AfterTool, input, rated).await;
         match checked {
-            Ok((mut input, more)) => {
+            Ok(more) => {
                 let shown = input.extra.remove(TOOL_RESULT).unwrap_or_default();
                 if result.success {
                     result.value = shown;
