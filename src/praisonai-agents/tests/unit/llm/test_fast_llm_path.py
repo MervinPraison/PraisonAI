@@ -1459,7 +1459,7 @@ def test_sync_bridge_cancel_before_worker_starts_closes_the_socket(threaded, mon
 
     try:
         asyncio.run(run())
-        *_, inflight, conn, sock = handed[0]
+        *_, inflight, conn, sock, _deadline = handed[0]
         if source == "pooled":
             assert sock is None and conn is not None and conn.sock is None
         else:
@@ -1620,6 +1620,39 @@ def test_sync_bridge_connect_errors_map_to_transport_kinds(threaded, monkeypatch
         asyncio.run(slow_dns())
     assert stalled.value.kind == "connect_timeout"
     assert native.opened == []
+
+
+def test_sync_bridge_a_stalled_first_address_leaves_time_for_the_next(threaded, monkeypatch):
+    """Like happy eyeballs: an address that never answers can't use up the whole connect timeout."""
+    native = threaded
+    server = _RawServer()
+    port = server.port
+    stalled = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        real_connect = loop.sock_connect
+
+        async def getaddrinfo(host, port_, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", port_)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port_))]
+
+        async def sock_connect(sock, address):
+            if address[0] == "192.0.2.1":  # a black hole
+                stalled.append(sock)
+                await loop.create_future()
+            return await real_connect(sock, address)
+
+        monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
+        monkeypatch.setattr(loop, "sock_connect", sock_connect)
+        return await native.asend("POST", f"http://dual-stack.test:{port}/v1", {}, b"{}", (1.0, 5))
+
+    try:
+        status, _, _ = asyncio.run(run())
+        assert status == 200
+        assert len(stalled) == 1 and stalled[0].fileno() == -1
+    finally:
+        server.close()
 
 
 def test_sync_bridge_tls_handshake_shares_the_connect_deadline(threaded):

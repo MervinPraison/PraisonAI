@@ -353,10 +353,12 @@ class FastTransport:
             conn._create_connection = dial  # a later reconnect dials normally
         return conn
 
-    def _send_once(self, method, url, headers, body, timeout, inflight=None, conn=None, sock=None):
+    def _send_once(self, method, url, headers, body, timeout, inflight=None, conn=None, sock=None, deadline=None):
         parts = urlsplit(url)
         key = self._route_key(parts)
         connect_timeout, read_timeout = timeout
+        if deadline is not None:  # TLS and a CONNECT tunnel get what is left of the connect timeout
+            connect_timeout = max(deadline - time.monotonic(), 0.001)
         if inflight is not None and not inflight.begin():  # cancelled before it started
             raise LLMTransportError("connect", "cancelled before the request was sent")
         if conn is None and sock is None:
@@ -431,11 +433,13 @@ class FastTransport:
         except OSError as e:
             raise LLMTransportError("connect", str(e)) from e
         error = LLMTransportError("connect", f"no address for {host}")
-        for family, kind, proto, _, address in infos:
+        for n, (family, kind, proto, _, address) in enumerate(infos):
             sock = socket.socket(family, kind, proto)
             try:
                 sock.setblocking(False)
-                await asyncio.wait_for(loop.sock_connect(sock, address), left())
+                # Each address gets a fair share of what is left, so one that drops packets
+                # (say an unreachable IPv6 address) can't use up the time of those after it.
+                await asyncio.wait_for(loop.sock_connect(sock, address), left() / (len(infos) - n))
                 return sock
             except (TimeoutError, asyncio.TimeoutError) as e:
                 sock.close()
@@ -454,12 +458,10 @@ class FastTransport:
         parts = urlsplit(url)
         key = self._route_key(parts)
         conn = self._checkout(key)
-        sock = None
+        sock = deadline = None
         if conn is None:
             deadline = time.monotonic() + timeout[0]
             sock = await self._connect_on_loop(key, deadline)
-            # TLS and a CONNECT tunnel get what is left of the same connect timeout.
-            timeout = (max(deadline - time.monotonic(), 0.001), timeout[1])
         try:
             inflight = _Inflight(conn.sock if conn is not None else sock)
         except OSError as e:  # e.g. out of file descriptors
@@ -467,7 +469,7 @@ class FastTransport:
             raise LLMTransportError("connect", str(e)) from e
         try:
             return await asyncio.to_thread(
-                self._send_once, method, url, headers, body, timeout, inflight, conn, sock)
+                self._send_once, method, url, headers, body, timeout, inflight, conn, sock, deadline)
         except asyncio.CancelledError:
             # Close alone does not interrupt a blocking read in the worker thread.
             if not inflight.cancel():  # the worker never started: nobody else will close these
