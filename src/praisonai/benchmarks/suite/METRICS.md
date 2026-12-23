@@ -74,6 +74,8 @@ of several, so these cover the others. They run only with `--profile scenarios` 
   It leaves out the mock's own work, so compare with `openai-direct`, which runs the first two as well.
 - **Every reply is matched to its request**: prompts carry `ID<x>`, the mock answers `ACK[x]`. In
   `many_parallel` each branch must return its own marker and the workflow input's.
+- **Tools must really run**: in `first_tool` and `many_tools` a task counts as wrong unless the mock
+  got that task's tool answer back exactly once, so a target that drops its tools never looks fast.
 - **Endpoint and client** come from the requests the mock received, not from the framework.
 - A workload a target can't run is `n/a` with a reason.
 

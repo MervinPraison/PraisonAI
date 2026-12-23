@@ -157,7 +157,8 @@ framework at `BASE_URL` (set by the worker) and use `model="gpt-4o-mini"`.
 ## Limits
 
 - The scenarios were checked on Linux only. The command line needs a pseudo-terminal, and
-  the local `api.openai.com` a POSIX event loop; on Windows both are `n/a`.
+  the local `api.openai.com` a POSIX event loop; on Windows both are `n/a`. On macOS the
+  https and `api.openai.com` scenarios are `n/a`: the SDK does not load the test certificate there.
 - Startup and install times on shared CI runners are only comparable within
   one job. Compare A and B inside one run, not runs from different machines.
 - The Rust harness reads `/proc`, so Rust runtime metrics are Linux-only.

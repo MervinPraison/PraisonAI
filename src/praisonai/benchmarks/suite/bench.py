@@ -887,8 +887,9 @@ def _run_benchmarks(args, work: Path) -> Path:
     copies = []
     for item in args.checkout or []:
         label, _, path = item.partition("=")
+        path = path.strip()  # empty would mean the current folder, i.e. this checkout under another name
         other = Path(path).expanduser().resolve()
-        if not label or not (other / "src" / "praisonai-agents").is_dir():
+        if not label or not path or not (other / "src" / "praisonai-agents").is_dir():
             sys.exit(f"--checkout needs LABEL=PATH to a PraisonAI checkout, got {item!r}")
         copies += [dict(f, id=f"{f['id']}@{label}", label=f"{f['label']} [{label}]", repo=str(other), copy_of=f["id"])
                    for f in spec["frameworks"] if any("{repo}" in s for s in f["install"])]

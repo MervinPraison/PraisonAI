@@ -30,7 +30,8 @@ an https listener; ``POST /reset`` also takes ``delay_ms=N`` (model time per
 reply) and ``tools=0`` (never answer with a tool call); a request that carries
 ``ID<x>`` markers gets ``ACK[x]`` back for each, so a caller can check that every
 reply belongs to its request; and ``/stats`` has ``served`` (endpoints and
-User-Agents, never reset) and ``peak_inflight``.
+User-Agents, never reset), ``peak_inflight`` and ``tool_runs`` (weather-tool
+results that came back, per ``ID<x>``; under ``""`` without a marker).
 
 Run: ``python mockllm.py --port 18080``. It uses ``asyncio.start_server``
 with a 4,096-connection backlog: the stdlib ``ThreadingHTTPServer`` has a
@@ -48,10 +49,11 @@ from collections import deque
 from urllib.parse import parse_qs
 
 REPLY = "Hello world"
+TOOL_ANSWER = "Sunny, 21 C in "  # what every adapter's get_weather returns, before the city
 STATE = {"requests": 0, "captured": deque(maxlen=2000), "chunks": 2, "outbound": {},
          "upstream": None, "upstream_key": None, "usage": {"input_tokens": 0, "output_tokens": 0},
          "upstream_errors": 0, "delay_ms": 0.0, "tools": True, "inflight": 0, "peak_inflight": 0,
-         "served": {"endpoints": {}, "clients": {}}}
+         "served": {"endpoints": {}, "clients": {}}, "tool_runs": {}}
 
 
 def _forward(path: str, raw: bytes, stream: bool) -> tuple[bytes, str, str]:
@@ -107,19 +109,31 @@ def _chunk(model: str, delta: dict, finish=None, usage=None) -> bytes:
     return b"data: " + json.dumps(body).encode() + b"\n\n"
 
 
-def _wants_tool_call(body: dict) -> bool:
-    tools = body.get("tools") or []
-    if not tools or not STATE["tools"]:
-        return False
+def _tool_results(body: dict) -> list[dict]:
     msgs = body.get("messages") or body.get("input") or []
-    return not any(isinstance(m, dict) and (m.get("role") == "tool" or m.get("type") == "function_call_output")
-                   for m in msgs)
+    return [m for m in msgs if isinstance(m, dict) and (m.get("role") == "tool" or m.get("type") == "function_call_output")]
+
+
+def _wants_tool_call(body: dict) -> bool:
+    return bool(body.get("tools") and STATE["tools"] and not _tool_results(body))
+
+
+def _ids(body: dict) -> list[str]:
+    """Every ``ID<x>`` in the conversation, in order, once each; normally empty."""
+    text = json.dumps([body.get("instructions"), body.get("messages") or body.get("input")])
+    return list(dict.fromkeys(re.findall(r"ID<(\w+)>", text)))
 
 
 def _acks(body: dict) -> str:
-    """`` ACK[x]`` for every ``ID<x>`` in the conversation, in order, once each; normally empty."""
-    ids = re.findall(r"ID<(\w+)>", json.dumps([body.get("instructions"), body.get("messages") or body.get("input")]))
-    return "".join(f" ACK[{i}]" for i in dict.fromkeys(ids))
+    return "".join(f" ACK[{i}]" for i in _ids(body))
+
+
+def _count_tool_runs(body: dict) -> None:
+    """How often each conversation's tool really ran: only its own answer counts, not an error sent back."""
+    runs = sum(TOOL_ANSWER in json.dumps(m) for m in _tool_results(body))
+    if runs:
+        for i in _ids(body) or [""]:
+            STATE["tool_runs"][i] = max(runs, STATE["tool_runs"].get(i, 0))
 
 
 def _tool_name(body: dict) -> str:
@@ -267,16 +281,19 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) ->
                 body = json.loads(raw or b"{}")
                 STATE["requests"] += 1
                 STATE["captured"].append(body)
+                _count_tool_runs(body)
                 out, ctype = _chat(body)
             elif method == "POST" and path.endswith("/responses"):
                 body = json.loads(raw or b"{}")
                 STATE["requests"] += 1
                 STATE["captured"].append(body)
+                _count_tool_runs(body)
                 out, ctype = _responses(body)
             elif path == "/stats":
                 out = json.dumps({"requests": STATE["requests"], "outbound": STATE["outbound"],
                                   "usage": STATE["usage"], "upstream_errors": STATE["upstream_errors"],
-                                  "served": STATE["served"], "peak_inflight": STATE["peak_inflight"]}).encode()
+                                  "served": STATE["served"], "peak_inflight": STATE["peak_inflight"],
+                                  "tool_runs": STATE["tool_runs"]}).encode()
             elif path == "/captured":
                 out = json.dumps(list(STATE["captured"])).encode()
             elif path == "/reset":
@@ -289,6 +306,7 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) ->
                     STATE["tools"] = q["tools"] != "0"
                 STATE["requests"] = STATE["peak_inflight"] = 0
                 STATE["captured"].clear()
+                STATE["tool_runs"].clear()
                 STATE["usage"] = {"input_tokens": 0, "output_tokens": 0}
                 out = b'{"ok": true}'
             elif path.endswith("/models"):

@@ -239,14 +239,19 @@ def w_first_task(ad, a, p):
 
 
 def w_first_tool(ad, a, p):
-    """Added: process start to the first completed task that calls one tool."""
+    """Added: process start to the first completed task that calls one tool.
+
+    The answer looks the same when a framework never offers or runs the tool, so the mock's count decides.
+    """
     ad.do_import()
     agent = ad.make_agent(INSTRUCTIONS, tools=True)
     t = time.perf_counter()
     out = ad.task(agent, TOOL_PROMPT)
-    return {"first_task_ms": (time.perf_counter() - t) * 1e3,
-            "ready_to_done_ms_since_interpreter_start": (time.perf_counter() - T_PROCESS_START) * 1e3,
-            "modules_total_after_first_task": len(sys.modules), "success": ok(out)}
+    res = {"first_task_ms": (time.perf_counter() - t) * 1e3,
+           "ready_to_done_ms_since_interpreter_start": (time.perf_counter() - T_PROCESS_START) * 1e3,
+           "modules_total_after_first_task": len(sys.modules)}
+    runs = mock(a.base_url, "/stats")["tool_runs"].get("", 0)
+    return {**res, "tool_runs": runs, "success": ok(out) and runs == 1}
 
 
 def w_init(ad, a, p):
@@ -442,7 +447,7 @@ def _many(ad, a, p, kind: str):
 
     Every prompt carries its own ``ID<x>`` and the mock answers ``ACK[x]``, so a
     reply that went to the wrong agent, or an agent that got the wrong prompt,
-    counts as wrong. ``ideal_ms`` is what the configured model (and tool) time
+    counts as wrong. So does a tool task whose tool did not run exactly once. ``ideal_ms`` is what the configured model (and tool) time
     alone would take if every agent really ran at once.
     """
     need = {"async": "atask", "tools": "atask", "threads": "task", "parallel": "parallel_steps"}[kind]
@@ -471,11 +476,13 @@ def _many(ad, a, p, kind: str):
         wall = (wall_end - t0) * 1e3
         errs = [f"{type(o).__name__}: {o}"[:200] for o in outs if isinstance(o, BaseException)]
         replies = [str(o) for o in outs if not isinstance(o, BaseException)]
-        wrong = [o for o, want in zip(outs, ids) if not isinstance(o, BaseException)
-                 and not (ok(str(o)) and set(re.findall(r"ACK\[(\w+)\]", str(o))) == want)]
         s = mock(a.base_url, "/stats")
+        tool_ok = [kind != "tools" or all(s["tool_runs"].get(i) == 1 for i in want) for want in ids]
+        wrong = [o for o, want, ran in zip(outs, ids, tool_ok) if not isinstance(o, BaseException)
+                 and not (ran and ok(str(o)) and set(re.findall(r"ACK\[(\w+)\]", str(o))) == want)]
         levels.append({"agents": n, "wall_ms": wall, "ideal_ms": ideal, "times_ideal": wall / ideal if ideal else None,
                        "errors": len(errs), "wrong_replies": len(wrong) + (n - len(outs)), "replies": len(replies),
+                       "tool_not_run_once": tool_ok.count(False),
                        "first_errors": errs[:3], "first_wrong": [str(o)[:200] for o in wrong[:3]],
                        "requests": s["requests"], "peak_inflight": s["peak_inflight"],
                        "cpu_s": mem.cpu() - c0})

@@ -483,6 +483,11 @@ def comparability(old: dict, new: dict) -> list[str]:
         a, b = old["meta"].get(k), new["meta"].get(k)
         if a != b:
             out.append(f"{k}: {a} vs {b}")
+    for key, name in MANY_ROWS:  # their times include the configured model (and tool) time
+        a, b = ({m["ideal_ms"] for f in r["frameworks"].values() if (m := _metric(f, key)) and m.get("ideal_ms") is not None}
+                for r in (old, new))
+        if a and b and a != b:
+            out.append(f"{name}, model and tool time: " + " vs ".join("/".join(f"{x:g}" for x in sorted(s)) + " ms" for s in (a, b)))
     return out
 
 
@@ -503,6 +508,18 @@ PER_LEVEL = {"m14_throughput_tasks_per_s", *(key for key, _ in MANY_ROWS)}  # on
 
 TASK_WORKLOADS = ("first_task", "init", "single", "tool", "multistep", "multiagent", "history", "concurrent", "soak",
                   "tokens")
+
+
+def _levels(fw: dict, key: str) -> dict:
+    """A per-level metric's value by level; empty when it was not measured."""
+    v = (_metric(fw, key) or {}).get("value")
+    return v if isinstance(v, dict) else {}
+
+
+def _runs(m: dict) -> int:
+    """All runs of a scenario metric, failed ones included (at least 1, so it can divide)."""
+    xs = m.get("samples") or []
+    return max(1, (m.get("failed_runs") or 0) + (max(map(len, xs.values())) if isinstance(xs, dict) else len(xs)))
 
 
 def health(b: dict, c: dict) -> list[tuple[str, str, str, str]]:
@@ -558,15 +575,14 @@ def health(b: dict, c: dict) -> list[tuple[str, str, str, str]]:
             if y > x and "_exit" not in key:
                 out.append(("+", f"{name}: wrong or failed replies ({lvl})", str(x), str(y)))
         fb, fc = gb.get("failed_runs") or 0, gc.get("failed_runs") or 0
-        if fc > fb and "_exit" not in key:  # left out of the median, as for the core workloads above
-            out.append(("+", f"{name}: failed runs", str(fb), str(fc)))
-    vb = ((b.get("metrics") or {}).get("m14_throughput_tasks_per_s") or {}).get("value")
-    vc = ((c.get("metrics") or {}).get("m14_throughput_tasks_per_s") or {}).get("value")
-    if isinstance(vb, dict) and isinstance(vc, dict):
-        for lvl in vb:
-            if vc.get(lvl) is None:
-                out.append(("14", f"Throughput at concurrency {lvl}: no longer measured", "measured", "missing"))
+        # Left out of the median, so a higher failure share counts, as for the core workloads above.
+        if fc and fc / _runs(gc) > fb / _runs(gb) and "_exit" not in key:
+            out.append(("+", f"{name}: failed runs", f"{fb} of {_runs(gb)}", f"{fc} of {_runs(gc)}"))
     for key, num, name, *_ in COMPARED:
+        if key in PER_LEVEL:
+            vb, vc = _levels(b, key), _levels(c, key)
+            out += [(str(num), f"{name} @ {lvl}: no longer measured", "measured", "missing")
+                    for lvl in vb if vc and vc.get(lvl) is None]
         mb, mc = _metric(b, key), _metric(c, key)
         if mb and mb.get("value") is not None and (not mc or mc.get("value") is None):
             out.append((str(num), f"{name}: no longer measured", "measured",
@@ -622,13 +638,16 @@ def compare(old: dict, new: dict, threshold: float, base_id=None, cand_id=None, 
         for key, num, name, unit, lower, determ in COMPARED:
             if key in PER_LEVEL:
                 # One row per concurrency level, so a slowdown at any level shows.
-                vb = (b["metrics"].get(key) or {}).get("value") or {}
-                vc = (c["metrics"].get(key) or {}).get("value") or {}
-                if isinstance(vb, dict) and isinstance(vc, dict):
-                    for lvl in vb:
-                        if lvl in vc:
-                            rows.append((key, num, f"{name} @ {lvl}", unit, lower, determ,
-                                         float(vb[lvl]), float(vc[lvl]), lvl))
+                # A level only the baseline has is reported by health().
+                vb, vc = _levels(b, key), _levels(c, key)
+                for lvl, y in vc.items():
+                    if y is None or not vb:
+                        continue
+                    if vb.get(lvl) is None:
+                        L.append(f"| {label} | {num} | {name} @ {lvl} | not measured | {_fmt(y, unit)} | | | | | not compared |")
+                        counts["inconclusive"] += 1
+                    else:
+                        rows.append((key, num, f"{name} @ {lvl}", unit, lower, determ, float(vb[lvl]), float(y), lvl))
                 continue
             rows.append((key, num, name, unit, lower, determ, _num(_metric(b, key)), _num(_metric(c, key)),
                          None))

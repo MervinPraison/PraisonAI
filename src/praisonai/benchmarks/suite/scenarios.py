@@ -9,12 +9,14 @@ with ``--profile scenarios`` or ``--workloads``.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import select
 import signal
 import statistics
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -102,6 +104,8 @@ def not_applicable(t, wl: str) -> str | None:
             return "this target installs no command line"
     elif "workloads" in t.spec and not {wl, SCENARIOS[wl][0]} & set(t.spec["workloads"]):
         return "this target does not run this workload (frameworks.json)"
+    if SCENARIOS[wl][1] != "custom" and sys.platform == "darwin":
+        return "the test certificate is not trusted on macOS: the SDK does not load it there"
     if SCENARIOS[wl][1] != "custom" and getattr(t.mock, "tls_dir", None) is None:
         return "no local certificate: trustme could not be installed in the tools environment"
     if SCENARIOS[wl][1] == "stock" and os.name == "nt":
@@ -141,6 +145,11 @@ def run_scenario(t, wl: str, params: dict) -> dict:
 _ANSI = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
+def _not_started(e: OSError) -> dict:
+    """The command could not be launched: this scenario fails, and the suite's other results are kept."""
+    return {"status": "error", "error": f"{type(e).__name__}: {e}"[:500]}
+
+
 def run_oneshot(t, route: str, blocked_log: Path, timeout: float = 120) -> dict:
     """The one-shot command in a pseudo-terminal: time to the answer on screen, and to exit."""
     import pty
@@ -151,14 +160,17 @@ def run_oneshot(t, route: str, blocked_log: Path, timeout: float = 120) -> dict:
     if route == "custom":
         env["OPENAI_BASE_URL"] = t.mock.base_url
     exe, *args = t.spec["oneshot"]
-    master, slave = pty.openpty()
+    try:
+        master, slave = pty.openpty()
+    except OSError as e:  # no pseudo-terminal is free
+        return _not_started(e)
     start = time.perf_counter()
     try:
         p = subprocess.Popen([str(t.venv / "bin" / exe), *args], stdin=slave, stdout=slave, stderr=slave, env=env,
                              cwd=t.cwd, start_new_session=True)
-    except OSError as e:  # e.g. the command is missing: this scenario fails, not the whole suite
+    except OSError as e:  # e.g. the command is missing
         os.close(master)
-        return {"status": "error", "error": f"{type(e).__name__}: {e}"[:500]}
+        return _not_started(e)
     finally:
         os.close(slave)
     exited = []  # noted at the moment of exit: a background child can hold the terminal open for longer
@@ -186,7 +198,8 @@ def run_oneshot(t, route: str, blocked_log: Path, timeout: float = 120) -> dict:
         done = (exited[0] - start) * 1e3
     finally:
         if not exited:
-            os.killpg(p.pid, signal.SIGKILL)  # its own session, so this includes its children
+            with contextlib.suppress(OSError):  # it may exit by itself just now
+                os.killpg(p.pid, signal.SIGKILL)  # its own session, so this includes its children
             waiter.join()
         os.close(master)
     if answer is None or p.returncode:

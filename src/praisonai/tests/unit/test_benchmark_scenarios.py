@@ -69,8 +69,8 @@ def task(agent, prompt):
 '''
 
 
-def _worker(tmp_path, mock, workload, swap=False, **params):
-    (tmp_path / "ad.py").write_text(ADAPTER.format(swap=swap))
+def _worker(tmp_path, mock, workload, swap=False, adapter=None, **params):
+    (tmp_path / "ad.py").write_text(adapter or ADAPTER.format(swap=swap))
     out = tmp_path / "out.json"
     subprocess.run([sys.executable, str(SUITE / "worker.py"), "--adapter", str(tmp_path / "ad.py"), "--workload", workload,
                     "--base-url", mock.base_url, "--out", str(out),
@@ -204,8 +204,106 @@ def test_a_command_that_hangs_is_stopped_with_its_children(oneshot, tmp_path):
 
 
 @posix_only
-def test_a_missing_command_is_an_error_result_not_an_abort(oneshot):
+def test_a_missing_command_is_an_error_result_not_an_abort(oneshot, monkeypatch):
+    import os
+    import pty
+    opened, openpty = [], pty.openpty
+    monkeypatch.setattr(pty, "openpty", lambda: opened.append(openpty()) or opened[-1])
     assert "FileNotFoundError" in oneshot(None)["error"]
+    for fd in opened[0]:
+        with pytest.raises(OSError):
+            os.fstat(fd)  # both ends of the terminal are closed
+
+
+@posix_only
+def test_no_free_terminal_is_an_error_result_not_an_abort(oneshot, monkeypatch):
+    import pty
+
+    def none_left():
+        raise OSError("out of pty devices")
+    monkeypatch.setattr(pty, "openpty", none_left)
+    assert "out of pty devices" in oneshot("exit 0\n")["error"]
+
+
+TOOL_ADAPTER = '''
+import json, urllib.request
+BASE_URL = None
+TOOL_RUNS = {runs}
+ASYNC_TOOLS = True
+def get_weather(city): return f"Sunny, 21 C in {{city}}"
+def do_import(): pass
+def make_agent(instructions, tools=False): return tools and TOOL_RUNS
+def _post(body):
+    req = urllib.request.Request(BASE_URL + "/chat/completions", method="POST", data=json.dumps(body).encode())
+    with urllib.request.build_opener(urllib.request.ProxyHandler({{}})).open(req) as r:
+        return json.load(r)["choices"][0]["message"]
+def task(agent, prompt):
+    messages = [{{"role": "user", "content": prompt}}]
+    if agent is False: return _post({{"messages": messages}})["content"]  # drops its tools
+    call = _post({{"messages": messages, "tools": [{{"function": {{"name": "get_weather"}}}}]}})["tool_calls"][0]
+    city = json.loads(call["function"]["arguments"])["city"]
+    results = [get_weather(city)] * agent or ["Error: no such tool"]
+    messages += [{{"role": "tool", "tool_call_id": call["id"], "content": r}} for r in results]
+    return _post({{"messages": messages}})["content"]
+async def atask(agent, prompt): return task(agent, prompt)
+'''
+
+
+@pytest.mark.parametrize("runs, good", [("1", True), ("False", False), ("0", False), ("2", False)],
+                         ids=["once", "tools dropped", "tool failed", "twice"])
+def test_a_tool_that_did_not_run_exactly_once_is_a_wrong_task(tmp_path, mock, runs, good):
+    adapter = TOOL_ADAPTER.format(runs=runs)
+    first = _worker(tmp_path, mock, "first_tool", adapter=adapter)
+    assert first["status"] == "ok" and first["success"] is good, first
+    level = _worker(tmp_path, mock, "many_tools", adapter=adapter, levels="3", delay_ms=0, tool_ms=0)["levels"][0]
+    assert (level["errors"], level["wrong_replies"]) == (0, 0 if good else 3), level
+
+
+@pytest.mark.parametrize("item", ["pr", "pr=", "pr= ", "=."])
+def test_a_checkout_needs_a_name_and_a_path(tmp_path, monkeypatch, item):
+    monkeypatch.chdir(SUITE.parents[3])  # here an empty path would resolve to this checkout
+    monkeypatch.setattr(bench, "Toolchain", lambda *a: pytest.fail("the checkout was accepted"))
+    args = bench.argparse.Namespace(profile="scenarios", container=False, repeats=None, frameworks=None, checkout=[item],
+                                    competitors=False, no_rust=True, no_npm=True, live=None, out=str(tmp_path), wheels=None)
+    with pytest.raises(SystemExit, match="LABEL=PATH"):
+        bench._run_benchmarks(args, tmp_path)
+
+
+@pytest.mark.parametrize("wl", ["first_task_https", "first_task_stock", "single_stock", "cli_oneshot_stock"])
+def test_macos_has_no_scenarios_that_need_the_test_certificate(tmp_path, monkeypatch, wl):
+    t = type("T", (), {"spec": {"oneshot": ["x"]}, "mock": type("M", (), {"tls_dir": tmp_path})()})()
+    monkeypatch.setattr(scenarios.sys, "platform", "linux")
+    monkeypatch.setattr(scenarios.os, "name", "posix")
+    assert scenarios.not_applicable(t, wl) is None
+    monkeypatch.setattr(scenarios.sys, "platform", "darwin")
+    assert "macOS" in scenarios.not_applicable(t, wl)
+    assert scenarios.not_applicable(t, "many_async") is None and scenarios.not_applicable(t, "cli_oneshot") is None
+
+
+@pytest.mark.parametrize("key", sorted(report.PER_LEVEL))
+def test_a_level_measured_on_one_side_only_is_reported(key):
+    fw = lambda *levels: {"label": "x", "workloads": {}, "metrics": {key: {"value": dict.fromkeys(levels, 5.0)}}}  # noqa: E731
+    res = {"meta": META, "frameworks": {"both": fw("10", "500"), "one": fw("10")}}
+    text, flagged = report.compare(res, res, 10.0, "both", "one")
+    assert flagged and "@ 500: no longer measured" in text
+    text, flagged = report.compare(res, res, 10.0, "one", "both")
+    assert not flagged and any("@ 500 | not measured" in x and "not compared" in x for x in text.splitlines())
+
+
+def test_failed_runs_are_compared_by_share():
+    run, bad = {"status": "ok", "ready_to_done_ms_since_interpreter_start": 5}, {"status": "error", "error": "boom"}
+    few, many = _first_task([run] * 1 + [bad] * 2), _first_task([run] * 17 + [bad] * 3)
+    res = {"meta": META, "frameworks": {"few": few, "many": many}}
+    text, _ = report.compare(res, res, 10.0, "many", "few")
+    assert "failed runs | 3 of 20 | 2 of 3 |" in text
+    assert "failed runs |" not in report.compare(res, res, 10.0, "few", "many")[0]
+
+
+def test_runs_with_another_model_time_are_not_directly_comparable():
+    a, b = ({"meta": META, "frameworks": {"x": _results([200] * 7)}} for _ in range(2))
+    assert report.comparability(a, b) == []
+    b["frameworks"]["x"]["metrics"]["x_many_async_ms"]["ideal_ms"] = 500.0
+    assert "200 ms vs 500 ms" in report.comparability(a, b)[0]
 
 
 def _first_task(runs):
