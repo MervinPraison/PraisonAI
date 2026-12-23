@@ -264,6 +264,8 @@ async def test_watcher_detects_retargeted_include_alias(tmp_path, monkeypatch, b
 async def test_watcher_records_operator_message_for_unexpected_reload_failure(tmp_path, monkeypatch):
     from praisonai_bot.gateway._config_watch import ConfigWatch
 
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     root = tmp_path / "gateway.yaml"
     root.write_text("gateway: {drain_timeout: 2}\n", encoding="utf-8")
     watch = ConfigWatch(str(root))

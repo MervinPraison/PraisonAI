@@ -159,7 +159,10 @@ channels:
     assert probes[0]["telegram"]["platform"] == "telegram"
 
 
-def test_gateway_config_resolved_rejects_malformed_include(tmp_path, capsys):
+def test_gateway_config_resolved_rejects_malformed_include(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+
     import typer
 
     from praisonai_bot.cli.commands.gateway import gateway_config
@@ -175,7 +178,10 @@ def test_gateway_config_resolved_rejects_malformed_include(tmp_path, capsys):
     assert "base.yaml" in capsys.readouterr().err
 
 
-def test_newer_inherited_config_version_blocks_start_and_repair(tmp_path, capsys):
+def test_newer_inherited_config_version_blocks_start_and_repair(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+
     import typer
 
     from praisonaiagents.gateway.config import ConfigVersionError, GATEWAY_CONFIG_VERSION
