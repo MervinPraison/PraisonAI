@@ -44,6 +44,25 @@ EXTRAS = [
 ]
 
 
+# Opt-in scenarios (scenarios.py): how people really run it. Values and samples are ms.
+SCENARIO_ROWS = [
+    ("x_first_task_https_ms", "First task after process start, custom https address"),
+    ("x_first_task_stock_ms", "First task after process start, only OPENAI_API_KEY set"),
+    ("x_task_stock_ms", "Task time, only OPENAI_API_KEY set"),
+    ("x_first_tool_task_cold_ms", "First tool task after process start"),
+    ("x_cli_answer_ms", "One-shot command: answer shown"),
+    ("x_cli_exit_ms", "One-shot command: process exits"),
+    ("x_cli_answer_stock_ms", "One-shot command, only OPENAI_API_KEY set: answer shown"),
+    ("x_cli_exit_stock_ms", "One-shot command, only OPENAI_API_KEY set: process exits"),
+]
+MANY_ROWS = [
+    ("x_many_async_ms", "Agents at once, one event loop"),
+    ("x_many_threads_ms", "Agents at once, one thread each"),
+    ("x_many_parallel_ms", "Branches of one parallel() workflow step"),
+    ("x_many_tools_ms", "Agents at once, each with a slow sync tool"),
+]
+
+
 def _fmt(value, unit: str) -> str:
     if value is None:
         return "–"
@@ -71,6 +90,69 @@ def _cell(fw: dict, key: str, unit: str) -> str:
     if m.get("note_local"):
         text += " †"
     return text
+
+
+def _spread(xs: list) -> str:
+    return f" [{_fmt(float(min(xs)), 'ms')}-{_fmt(float(max(xs)), 'ms')}]" if len(xs) > 1 else ""
+
+
+def _bad(m: dict, level: str) -> str:
+    """What the timing beside it leaves unsaid: wrong or failed replies, and runs left out of the median."""
+    bad, failed = (m.get("bad_replies") or {}).get(level), m.get("failed_runs")
+    return (f" · **{bad} wrong or failed**" if bad else "") + (f" · **{failed} failed runs left out**" if failed else "")
+
+
+def _scenarios(fws: dict) -> list[str]:
+    """The opt-in scenario tables; empty when none ran (every older results file)."""
+    ids = [i for i in fws if any(k in fws[i].get("metrics", {}) for k, _ in SCENARIO_ROWS + MANY_ROWS)]
+    if not ids:
+        return []
+    get = lambda i, k: fws[i].get("metrics", {}).get(k)  # noqa: E731
+    head = " | ".join(fws[i]["label"] for i in ids)
+    L = ["## How people really run it (opt-in scenarios)\n", "Median ms [min-max] over fresh processes.\n",
+         f"| Scenario | {head} |", "|" + "---|" * (1 + len(ids))]
+    for key, name in SCENARIO_ROWS:
+        ms = [get(i, key) for i in ids]
+        if any(ms):
+            L.append(f"| {name} | " + " | ".join(
+                "not run" if not m else _cell(fws[i], key, "ms") + _spread(m.get("samples") or []) + _bad(m, "all")
+                for i, m in zip(ids, ms)) + " |")
+    L.append("")
+    rows = []
+    for key, name in MANY_ROWS:
+        for n in dict.fromkeys(n for i in ids for n in ((get(i, key) or {}).get("value") or {})):
+            cells = []
+            for i in ids:
+                m = get(i, key) or {}
+                v = (m.get("value") or {}).get(n)
+                if v is None:
+                    cells.append("n/a" if (m.get("status") or "").startswith("n/a") else m.get("status", "not run")[:40])
+                    continue
+                times = f" · {v / m['ideal_ms']:.1f}x ideal" if m["ideal_ms"] else ""
+                cells.append(f"{v:,.0f}{_spread(m['samples'][n])}{times}" + _bad(m, n))
+            ideal = next(m["ideal_ms"] for m in (get(i, key) or {} for i in ids) if m.get("value"))
+            rows.append(f"| {name} | {n} | {ideal:,.0f} | " + " | ".join(cells) + " |")
+    if rows:
+        L += ["### Many agents at once: wall time for all of them (ms)\n",
+              "Ideal is the configured model and tool time alone. Every reply is matched to its request; "
+              "`wrong or failed` is the worst run.\n",
+              f"| Scenario | N | Ideal | {head} |", "|" + "---|" * (3 + len(ids)), *rows, ""]
+    used = []
+    counts = lambda d: ", ".join(f"{k} ×{n}" for k, n in d.items())  # noqa: E731
+    for key, name in SCENARIO_ROWS + MANY_ROWS:
+        for i in ids:
+            s = (get(i, key) or {}).get("served")
+            if s and "_exit" not in key:
+                used.append(f"| {name} | {fws[i]['label']} | {counts(s['endpoints'])} | {counts(s['clients'])} | "
+                         f"{', '.join(s['loaded']) or '–'} | {', '.join(s.get('blocked') or []) or '–'} |")
+    if used:
+        L += ["### Which endpoint and client were really used\n",
+              "Counted by the mock server over all runs of the scenario.\n",
+              "| Scenario | Target | Endpoint | Client (User-Agent) | HTTP libraries imported | Other hosts refused |",
+              "|---|---|---|---|---|---|", *used]
+    na = [f"- {fws[i]['label']}: {name}: {m['status']}" for key, name in SCENARIO_ROWS + MANY_ROWS for i in ids
+          if (m := get(i, key)) and m.get("value") is None and m.get("status")]
+    return L + ["", *(["Not measured:\n", *na, ""] if na else [])]
 
 
 def render(res: dict) -> str:
@@ -109,6 +191,7 @@ def render(res: dict) -> str:
         if any(key in fws[i].get("metrics", {}) for i in ids):
             L.append(f"| {name} | {unit} | " + " | ".join(_cell(fws[i], key, unit) for i in ids) + " |")
     L.append("")
+    L.extend(_scenarios(fws))
     noise = res.get("noise") or {}
     for base_id, aa in noise.items():
         base = fws.get(base_id)
@@ -222,10 +305,18 @@ INDICATORS = {"m01_mandatory_dependencies", "m06_wheel_download_bytes", "m08_tra
 ALPHA = 0.01
 
 
-def _samples(fw: dict, key: str):
+def _samples(fw: dict, key: str, level=None):
     """(samples, offset): metric value ~= median(samples) - offset. None if not kept."""
     m = (fw.get("metrics") or {}).get(key) or {}
     wl = fw.get("workloads") or {}
+    if key == "m14_throughput_tasks_per_s":  # enough repeats (--sweep-rounds) to test; else the threshold rule
+        xs = [x["tasks_per_s"] for r in wl.get("concurrent", []) if r.get("status") == "ok"
+              for x in r["levels"] if str(x["concurrency"]) == level]
+        return (xs, 0) if len(xs) >= 5 else (None, 0)
+    if key in {k for k, _ in SCENARIO_ROWS + MANY_ROWS} and "samples" in m:
+        # kept with the metric, by level for the many-agent ones
+        xs = m["samples"].get(level) if isinstance(m["samples"], dict) else m["samples"]
+        return (xs, 0) if xs else (None, 0)
     okr = lambda name: [r for r in wl.get(name, []) if r.get("status") == "ok"]  # noqa: E731
     if key in ("m03_import_time_ms", "x_import_pkg_ms", "m09_cold_start_ms"):
         raw = (m.get("raw") or {}).get("samples")
@@ -392,6 +483,11 @@ def comparability(old: dict, new: dict) -> list[str]:
         a, b = old["meta"].get(k), new["meta"].get(k)
         if a != b:
             out.append(f"{k}: {a} vs {b}")
+    for key, name in MANY_ROWS:  # their times include the configured model (and tool) time
+        a, b = ({m["ideal_ms"] for f in r["frameworks"].values() if (m := _metric(f, key)) and m.get("ideal_ms") is not None}
+                for r in (old, new))
+        if a and b and a != b:
+            out.append(f"{name}, model and tool time: " + " vs ".join("/".join(f"{x:g}" for x in sorted(s)) + " ms" for s in (a, b)))
     return out
 
 
@@ -407,9 +503,23 @@ for _row in METRICS:
     if _row[0] == "m16_api_calls_per_task":
         COMPARED.append(("x_api_calls_per_tool_task", 16, "API calls per successful tool task", "calls", True, True))
 COMPARED.append(("x_install_time_uv_uncached_s", "+", "Installation time, uncached (uv)", "s", True, False))
+COMPARED += [(key, "+", name, "ms", True, False) for key, name in SCENARIO_ROWS + MANY_ROWS]
+PER_LEVEL = {"m14_throughput_tasks_per_s", *(key for key, _ in MANY_ROWS)}  # one row per concurrency level
 
 TASK_WORKLOADS = ("first_task", "init", "single", "tool", "multistep", "multiagent", "history", "concurrent", "soak",
                   "tokens")
+
+
+def _levels(fw: dict, key: str) -> dict:
+    """A per-level metric's value by level; empty when it was not measured."""
+    v = (_metric(fw, key) or {}).get("value")
+    return v if isinstance(v, dict) else {}
+
+
+def _runs(m: dict) -> int:
+    """All runs of a scenario metric, failed ones included (at least 1, so it can divide)."""
+    xs = m.get("samples") or []
+    return max(1, (m.get("failed_runs") or 0) + (max(map(len, xs.values())) if isinstance(xs, dict) else len(xs)))
 
 
 def health(b: dict, c: dict) -> list[tuple[str, str, str, str]]:
@@ -438,7 +548,10 @@ def health(b: dict, c: dict) -> list[tuple[str, str, str, str]]:
         """
         flag = str((x.get("target_env") or {}).get("PRAISONAI_NATIVE", "")).strip().lower()
         asked = flag in ("1", "true", "yes", "on")  # the values the SDK accepts
-        return sum(1 for runs in w.values() for r in runs if r.get("status") == "ok" and (
+        # The stock address has no fast path yet and the command line has no probe: the report's
+        # endpoint table shows what those used.
+        runs_of = [runs for name, runs in w.items() if not name.endswith("_stock") and not name.startswith("cli_")]
+        return sum(1 for runs in runs_of for r in runs if r.get("status") == "ok" and (
             r.get("native_active") is False or (asked and r.get("native_active") is not True)))
     nb, nc = off(b, wb), off(c, wc)
     if nb or nc:
@@ -455,13 +568,23 @@ def health(b: dict, c: dict) -> list[tuple[str, str, str, str]]:
     for lvl, x in tb.items():
         if (tc.get(lvl) or 0) > (x or 0):
             out.append(("14", f"Failed tasks at concurrency {lvl}", str(x), str(tc.get(lvl))))
-    vb = ((b.get("metrics") or {}).get("m14_throughput_tasks_per_s") or {}).get("value")
-    vc = ((c.get("metrics") or {}).get("m14_throughput_tasks_per_s") or {}).get("value")
-    if isinstance(vb, dict) and isinstance(vc, dict):
-        for lvl in vb:
-            if vc.get(lvl) is None:
-                out.append(("14", f"Throughput at concurrency {lvl}: no longer measured", "measured", "missing"))
+    for key, name in SCENARIO_ROWS + MANY_ROWS:
+        gb, gc = _metric(b, key) or {}, _metric(c, key) or {}
+        for lvl, x in (gb.get("bad_replies") or {}).items():
+            y = (gc.get("bad_replies") or {}).get(lvl) or 0
+            # Shares, as the two runs may have different --repeats; older results only have counts.
+            sx, sy = (gb.get("bad_share") or {}).get(lvl), (gc.get("bad_share") or {}).get(lvl)
+            if (y > x if sx is None or sy is None else sy > sx) and "_exit" not in key:
+                out.append(("+", f"{name}: wrong or failed replies ({lvl})", str(x), str(y)))
+        fb, fc = gb.get("failed_runs") or 0, gc.get("failed_runs") or 0
+        # Left out of the median, so a higher failure share counts, as for the core workloads above.
+        if fc and fc / _runs(gc) > fb / _runs(gb) and "_exit" not in key:
+            out.append(("+", f"{name}: failed runs", f"{fb} of {_runs(gb)}", f"{fc} of {_runs(gc)}"))
     for key, num, name, *_ in COMPARED:
+        if key in PER_LEVEL:
+            vb, vc = _levels(b, key), _levels(c, key)
+            out += [(str(num), f"{name} @ {lvl}: no longer measured", "measured", "missing")
+                    for lvl in vb if vc and vc.get(lvl) is None]
         mb, mc = _metric(b, key), _metric(c, key)
         if mb and mb.get("value") is not None and (not mc or mc.get("value") is None):
             out.append((str(num), f"{name}: no longer measured", "measured",
@@ -515,15 +638,18 @@ def compare(old: dict, new: dict, threshold: float, base_id=None, cand_id=None, 
             flagged = True
         rows = []
         for key, num, name, unit, lower, determ in COMPARED:
-            if key == "m14_throughput_tasks_per_s":
+            if key in PER_LEVEL:
                 # One row per concurrency level, so a slowdown at any level shows.
-                vb = (b["metrics"].get(key) or {}).get("value") or {}
-                vc = (c["metrics"].get(key) or {}).get("value") or {}
-                if isinstance(vb, dict) and isinstance(vc, dict):
-                    for lvl in vb:
-                        if lvl in vc:
-                            rows.append((key, num, f"{name} @ {lvl}", unit, lower, determ,
-                                         float(vb[lvl]), float(vc[lvl]), lvl))
+                # A level only the baseline has is reported by health().
+                vb, vc = _levels(b, key), _levels(c, key)
+                for lvl, y in vc.items():
+                    if y is None or not vb:
+                        continue
+                    if vb.get(lvl) is None:
+                        L.append(f"| {label} | {num} | {name} @ {lvl} | not measured | {_fmt(y, unit)} | | | | | not compared |")
+                        counts["inconclusive"] += 1
+                    else:
+                        rows.append((key, num, f"{name} @ {lvl}", unit, lower, determ, float(vb[lvl]), float(y), lvl))
                 continue
             rows.append((key, num, name, unit, lower, determ, _num(_metric(b, key)), _num(_metric(c, key)),
                          None))
@@ -546,7 +672,7 @@ def compare(old: dict, new: dict, threshold: float, base_id=None, cand_id=None, 
                 aa = _noise_pct(new if old is new else old, bid, key, level)  # A/A of this run, or of the baseline run
                 tol = max(min_effect, 2 * aa) if aa is not None else min_effect
                 noise = f"{tol:.1f}%" + (" (A/A)" if aa is not None else "")
-                (sa, oa), (sb, ob) = _samples(b, key), _samples(c, key)
+                (sa, oa), (sb, ob) = _samples(b, key, level), _samples(c, key, level)
                 if sa and sb:
                     v = _verdict(lower, x, sa, sb, oa, ob, tol)
                     verdict = v["verdict"]

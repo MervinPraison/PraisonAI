@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-import click
+import typer
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
@@ -25,10 +25,13 @@ from praisonaiagents.permissions import (
 console = Console()
 
 
-@click.group()
-def permissions():
-    """Manage tool execution permissions and approval rules."""
-    pass
+# A Typer app, not a plain click group: Typer 0.26+ ships its own copy of
+# click and does not recognise the exit and error signals of the real one.
+permissions = typer.Typer(
+    help="Manage tool execution permissions and approval rules.",
+    no_args_is_help=True,
+    add_completion=False,
+)
 
 
 def get_project_permissions_dir() -> str:
@@ -82,11 +85,12 @@ def list_rules():
 
 
 @permissions.command()
-@click.argument("pattern")
-@click.option("--agent", help="Apply rule to specific agent only")
-@click.option("--description", help="Rule description")
-@click.option("--priority", default=100, help="Rule priority (higher = checked first)")
-def allow(pattern: str, agent: Optional[str], description: Optional[str], priority: int):
+def allow(
+    pattern: str = typer.Argument(...),
+    agent: Optional[str] = typer.Option(None, "--agent", help="Apply rule to specific agent only"),
+    description: Optional[str] = typer.Option(None, "--description", help="Rule description"),
+    priority: int = typer.Option(100, "--priority", help="Rule priority (higher = checked first)"),
+):
     """Add an ALLOW rule for the specified pattern.
     
     Examples:
@@ -111,11 +115,12 @@ def allow(pattern: str, agent: Optional[str], description: Optional[str], priori
 
 
 @permissions.command()
-@click.argument("pattern")
-@click.option("--agent", help="Apply rule to specific agent only")
-@click.option("--description", help="Rule description")
-@click.option("--priority", default=100, help="Rule priority (higher = checked first)")
-def deny(pattern: str, agent: Optional[str], description: Optional[str], priority: int):
+def deny(
+    pattern: str = typer.Argument(...),
+    agent: Optional[str] = typer.Option(None, "--agent", help="Apply rule to specific agent only"),
+    description: Optional[str] = typer.Option(None, "--description", help="Rule description"),
+    priority: int = typer.Option(100, "--priority", help="Rule priority (higher = checked first)"),
+):
     """Add a DENY rule for the specified pattern.
     
     Examples:
@@ -140,11 +145,12 @@ def deny(pattern: str, agent: Optional[str], description: Optional[str], priorit
 
 
 @permissions.command()
-@click.argument("pattern")
-@click.option("--agent", help="Apply rule to specific agent only")
-@click.option("--description", help="Rule description")
-@click.option("--priority", default=50, help="Rule priority (higher = checked first)")
-def ask(pattern: str, agent: Optional[str], description: Optional[str], priority: int):
+def ask(
+    pattern: str = typer.Argument(...),
+    agent: Optional[str] = typer.Option(None, "--agent", help="Apply rule to specific agent only"),
+    description: Optional[str] = typer.Option(None, "--description", help="Rule description"),
+    priority: int = typer.Option(50, "--priority", help="Rule priority (higher = checked first)"),
+):
     """Add an ASK rule for the specified pattern.
     
     Examples:
@@ -168,10 +174,11 @@ def ask(pattern: str, agent: Optional[str], description: Optional[str], priority
 
 
 @permissions.command(name="test")
-@click.argument("target")
-@click.option("--agent", help="Evaluate as a specific agent")
-@click.option("--json", "as_json", is_flag=True, help="Output the decision as JSON")
-def test_target(target: str, agent: Optional[str], as_json: bool):
+def test_target(
+    target: str = typer.Argument(...),
+    agent: Optional[str] = typer.Option(None, "--agent", help="Evaluate as a specific agent"),
+    as_json: bool = typer.Option(False, "--json", help="Output the decision as JSON"),
+):
     """Show the effective decision for a tool call, without running it.
 
     TARGET is "<tool>:<argument>", the same form the live approval uses.
@@ -246,8 +253,7 @@ def test_target(target: str, agent: Optional[str], as_json: bool):
 
 
 @permissions.command()
-@click.argument("rule_id")
-def remove(rule_id: str):
+def remove(rule_id: str = typer.Argument(...)):
     """Remove a permission rule by ID (use 'list' to see IDs)."""
     permissions_dir = get_project_permissions_dir()
     manager = PermissionManager(storage_dir=permissions_dir)
@@ -277,9 +283,13 @@ def remove(rule_id: str):
 
 
 @permissions.command()
-@click.confirmation_option(prompt="Are you sure you want to reset all permission rules?")
-def reset():
+def reset(
+    yes: bool = typer.Option(False, "--yes", help="Confirm the action without prompting."),
+):
     """Reset all permission rules (requires confirmation)."""
+    if not yes:
+        typer.confirm("Are you sure you want to reset all permission rules?", abort=True)
+
     permissions_dir = get_project_permissions_dir()
     
     rules_file = os.path.join(permissions_dir, "rules.json")
@@ -322,8 +332,7 @@ def export():
 
 
 @permissions.command()
-@click.argument("file", type=click.Path(exists=True))
-def import_rules(file: str):
+def import_rules(file: Path = typer.Argument(..., exists=True, path_type=str)):
     """Import permission rules from JSON file."""
     permissions_dir = get_project_permissions_dir()
     manager = PermissionManager(storage_dir=permissions_dir)

@@ -51,6 +51,34 @@ them equally.
 | 15 | Framework token overhead | Input tokens of the captured requests minus the direct SDK's for the identical task (o200k_base, OpenAI chat formula), for a plain and a tool task. Measured from an empty folder, and separately from a folder containing an `AGENTS.md` (some frameworks load it automatically). | tokens/task |
 | 16 | API call overhead | Requests reaching the mock per successful task, per workload. Retries show up as extra requests. | calls |
 
+## Opt-in scenarios
+
+The workloads above all set `OPENAI_BASE_URL` to a plain-http address. That is one route
+of several, so these cover the others. They run only with `--profile scenarios` or
+`--workloads`, and never change the 21 metrics.
+
+| Workload | Method |
+|---|---|
+| `first_task_https` | First task after process start, custom address over TLS. |
+| `first_task_stock`, `single_stock` | Only `OPENAI_API_KEY` is set. `api.openai.com` resolves to the mock, over real TLS; the test CA is added to whatever the program trusts, so no variable a framework routes by is set. |
+| `first_tool` | Process start to the first task that calls one tool. |
+| `many_async`, `many_threads` | 10, 100 and 500 agents started at the same moment, one task each, 200 ms model time (`--many-levels`, `--delay-ms`). |
+| `many_parallel` | One `parallel()` workflow step with 5 and 20 agents as its branches, default settings. |
+| `many_tools` | 50 agents, each calling a sync tool that takes 200 ms. |
+| `cli_oneshot`, `cli_oneshot_stock` | `praisonai "say hi"` in a pseudo-terminal: time until the answer is on screen, and until the process exits. One untimed run first. |
+
+- **Environment**: the machine's proxy, CA and other `OPENAI_*` variables are removed, and other hosts
+  are refused by name and listed. The core workloads catch outbound calls with proxy variables instead;
+  those make the openai SDK build extra TLS contexts per client, which more than doubled `many_threads`.
+- **Ideal** is the configured model and tool time alone (model + tool + model for `many_tools`).
+  It leaves out the mock's own work, so compare with `openai-direct`, which runs the first two as well.
+- **Every reply is matched to its request**: prompts carry `ID<x>`, the mock answers `ACK[x]`. In
+  `many_parallel` each branch must return its own marker and the workflow input's.
+- **Tools must really run**: in `first_tool` and `many_tools` a task counts as wrong unless the mock
+  got that task's tool answer back exactly once, so a target that drops its tools never looks fast.
+- **Endpoint and client** come from the requests the mock received, not from the framework.
+- A workload a target can't run is `n/a` with a reason.
+
 ## Supporting indicators (not speed)
 
 | # | Metric | Method in this suite | Unit |
