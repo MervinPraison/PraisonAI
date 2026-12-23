@@ -8,6 +8,7 @@ transport and the built-in one.
 import asyncio
 import functools
 import importlib
+import importlib.machinery
 import json
 import os
 import time
@@ -967,6 +968,76 @@ def test_pending_import_hook_on_the_sdk_keeps_the_sdk_route(tmp_path, hooked):
                           text=True, timeout=120)
     expected = "2 True" if hooked == "openai" else "0 False"
     assert done.stdout.strip() == expected, done.stderr[-2000:]
+
+
+_SDK_MODULES = ("openai", "httpx", "httpx2")
+
+
+@pytest.fixture
+def unloaded_sdk(monkeypatch):
+    """As before the first SDK import: none of its modules is loaded and nothing was probed."""
+    for name in list(sys.modules):
+        if name.partition(".")[0] in _SDK_MODULES:
+            monkeypatch.delitem(sys.modules, name)
+    # without the finders of pytest plugins such as ddtrace's
+    monkeypatch.setattr(sys, "meta_path", [importlib.machinery.BuiltinImporter, importlib.machinery.PathFinder])
+    monkeypatch.setattr(_fast_client, "_probed", ((), False))
+    monkeypatch.setattr(_fast_client, "_unpatched", ((), {}))
+
+
+def test_unlocatable_sdk_modules_do_not_break_the_call(monkeypatch, unloaded_sdk):
+    class Blocker:
+        def find_spec(self, name, path=None, target=None):
+            if name == "openai":
+                raise ImportError("blocked")
+
+    sys.meta_path.insert(0, Blocker())
+    monkeypatch.setitem(sys.modules, "httpx", types.ModuleType("httpx"))  # a stub: its __spec__ is None
+    assert not _fast_client._sdk_patched()
+
+
+@pytest.mark.parametrize("package,hooked", [
+    ("some_tracer.hooks", True), ("beartype.claw._importlib", False), ("pyimod02_importers", False)])
+def test_only_loaders_that_may_patch_the_sdk_count(unloaded_sdk, package, hooked):
+    loader = type("Loader", (), {"__module__": package})()
+
+    class Finder:
+        def find_spec(self, name, path=None, target=None):
+            return importlib.machinery.ModuleSpec(name, loader) if name == "openai" else None
+
+    sys.meta_path.insert(0, Finder())
+    assert _fast_client._sdk_patched() is hooked
+
+
+@pytest.mark.parametrize("registry,attr", [
+    ("wrapt.importer", "_post_import_hooks"), ("newrelic.api.import_hook", "_import_hooks")])
+@pytest.mark.parametrize("openai_loaded", [False, True])
+def test_hook_waiting_for_an_sdk_submodule_is_noticed(monkeypatch, unloaded_sdk, registry, attr, openai_loaded):
+    hooks = {"redis": [print]}
+    monkeypatch.setitem(sys.modules, registry, types.SimpleNamespace(**{attr: hooks}))
+    if openai_loaded:  # it loads its resources only when they are used
+        monkeypatch.setitem(sys.modules, "openai", types.ModuleType("openai"))
+    assert not _fast_client._sdk_patched()
+    hooks["openai.resources.chat.completions"] = [print]  # after the first call, by the same finder
+    assert _fast_client._sdk_patched()
+
+
+def test_sdk_still_being_imported_by_another_thread_keeps_the_sdk_route(monkeypatch):
+    import openai.resources.chat.completions  # noqa: F401
+    assert not _fast_client._sdk_patched()
+    monkeypatch.setattr(openai.__spec__, "_initializing", True)  # import hooks run at its end
+    assert _fast_client._sdk_patched()
+
+
+def test_frozen_sdk_with_relative_file_names_is_not_patched(monkeypatch):
+    import openai
+    monkeypatch.setattr(_fast_client, "_unpatched", ((), {}))
+    init = openai.OpenAI.__init__
+    monkeypatch.setattr(init, "__code__", init.__code__.replace(co_filename=os.path.join("openai", "_client.py")))
+    assert not _fast_client._sdk_patched()
+    copy = types.FunctionType(init.__code__, dict(init.__globals__), closure=init.__closure__)
+    monkeypatch.setattr(openai.OpenAI, "__init__", copy)
+    assert _fast_client._sdk_patched()
 
 
 def test_replaced_sdk_class_defined_elsewhere_is_noticed(monkeypatch):
