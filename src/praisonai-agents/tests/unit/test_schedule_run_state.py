@@ -135,3 +135,107 @@ def test_failed_one_shot_remains_retryable_on_custom_store():
     current = store.jobs[job.id]
     assert not current.enabled
     assert current.last_run_at is None
+
+
+def test_success_preserves_an_edited_run_limit(open_store):
+    store = open_store()
+    store.add(_job(max_runs=1))
+    runner = ScheduleRunner(store)
+    running = runner.claim_due_jobs("worker")[0]
+    other = open_store()
+    edited = other.get(running.id)
+    edited.max_runs = 3
+    other.update(edited)
+
+    runner.mark_run(running)
+    runner.complete_run(running.id, "worker")
+
+    current = open_store().get(running.id)
+    assert current.max_runs == 3
+    assert current.run_count == 1
+    assert not current._retiring
+
+
+def test_same_store_retime_keeps_one_shot_waiting(open_store):
+    store = open_store()
+    store.add(_job(delete_after_run=True))
+    runner = ScheduleRunner(store)
+    running = runner.claim_due_jobs("worker")[0]
+    edited = store.get_by_name(running.name)
+    edited.schedule = Schedule(kind="at", at="2050-01-01T00:00:00+00:00")
+    edited.last_run_at = None
+    store.update(edited)
+
+    runner.mark_run(running)
+    runner.complete_run(running.id, "worker")
+    assert runner.claim_due_jobs("worker") == []
+
+    current = open_store().get(running.id)
+    assert current.schedule == edited.schedule
+    assert current.last_run_at is None
+    assert current.run_count == 0
+
+
+def test_older_retirement_preserves_a_reclaimed_run(open_store):
+    first = open_store()
+    first.add(_job(max_runs=1))
+    now = time.time()
+    original = first.claim_due(now, "first", lease_seconds=1)[0]
+    second = open_store()
+    newest = second.claim_due(now + 2, "second", lease_seconds=10)[0]
+
+    runner = ScheduleRunner(first)
+    runner.mark_run(original)
+    runner.complete_run(original.id, "first")
+
+    current = open_store().get(newest.id)
+    assert current._lease_owner == "second"
+    assert current._lease_until == newest._lease_until
+    assert current.run_count == newest.run_count
+
+    ScheduleRunner(second).mark_run(newest)
+    assert open_store().get(newest.id) is None
+
+
+def test_old_completion_does_not_release_a_new_claim_by_same_owner(open_store):
+    first = open_store()
+    first.add(_job())
+    now = time.time()
+    old = first.claim_due(now, "worker", lease_seconds=1)[0]
+    second = open_store()
+    new = second.claim_due(now + 2, "worker", lease_seconds=10)[0]
+
+    runner = ScheduleRunner(first)
+    runner.mark_run(old)
+    runner.complete_claim(old, "worker")
+
+    current = open_store().get(new.id)
+    assert current._lease_until == new._lease_until
+    assert current.run_count == 2
+
+    ScheduleRunner(second).complete_claim(new, "worker")
+    assert open_store().get(new.id)._lease_owner is None
+
+
+def test_loop_accepts_slotted_jobs_from_custom_store():
+    class Job:
+        __slots__ = ("last_run_at",)
+        id = "custom"
+        name = "custom"
+
+        def __init__(self):
+            self.last_run_at = None
+
+    class Store:
+        def claim_due(self, now, owner, lease_seconds):
+            return [job]
+
+        def update(self, due):
+            assert due is job
+
+    job = Job()
+    callbacks = []
+    ScheduleLoop(on_trigger=callbacks.append, store=Store()).fire_due()
+
+    assert callbacks == [job]
+    assert job.last_run_at is not None

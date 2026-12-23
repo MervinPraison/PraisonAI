@@ -15,6 +15,14 @@ from .due import is_due as _is_due_shared
 
 logger = get_logger(__name__)
 
+def _set_run_recorded(job: ScheduleJob, recorded: bool) -> None:
+    try:
+        job._run_recorded = recorded
+    except AttributeError:
+        # Custom stores may return a slotted job without internal markers.
+        pass
+
+
 class ScheduleRunner:
     """Stateless helper that inspects a store and returns due jobs.
 
@@ -78,6 +86,14 @@ class ScheduleRunner:
         if callable(complete):
             complete(job_id, owner_id)
 
+    def complete_claim(self, job: ScheduleJob, owner_id: str) -> None:
+        """Release the exact reservation when supported by the backing store."""
+        complete = getattr(self._store, "_complete_claim", None)
+        if callable(complete):
+            complete(job, owner_id)
+        else:
+            self.complete_run(job.id, owner_id)
+
     def mark_run(
         self,
         job: ScheduleJob,
@@ -101,7 +117,7 @@ class ScheduleRunner:
             duration: Wall-clock seconds for execution.
             delivered: Whether result was delivered to a channel bot.
         """
-        job._run_recorded = True
+        _set_run_recorded(job, True)
         job.last_run_at = time.time()
         # Count this fire exactly once. An atomic ``claim_due`` already
         # incremented ``run_count`` when it reserved the job (so
@@ -131,7 +147,11 @@ class ScheduleRunner:
             if not job.should_retire(job.last_run_at):
                 self._write_run_state(job)
             elif status != "failed":
-                self._store.remove(job.id)
+                retire = getattr(self._store, "_retire_run", None)
+                if callable(retire):
+                    retire(job)
+                else:
+                    self._store.remove(job.id)
             else:
                 # Keep a failed spent job visible (disabled) instead of
                 # deleting it, so the user can see and re-run it. Undo the

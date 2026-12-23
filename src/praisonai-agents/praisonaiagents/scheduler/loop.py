@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-from .runner import ScheduleRunner
+from .runner import ScheduleRunner, _set_run_recorded
 from .protocols import ScheduleStoreProtocol
 
 logger = get_logger(__name__)
@@ -192,12 +192,12 @@ class ScheduleLoop:
             due = self._runner.claim_due_jobs(self._owner_id, lease_seconds=300)
             for job in due:
                 try:
-                    job._run_recorded = False
+                    _set_run_recorded(job, False)
                     self._on_trigger(job)
                     # Only stamp triggers that delegate the outcome to the
                     # loop. A failed one-shot may intentionally clear its
                     # timestamp so that resuming the job retries the run.
-                    if not job._run_recorded:
+                    if not getattr(job, "_run_recorded", False):
                         job.last_run_at = time.time()
                         self._runner._write_run_state(job)
                     self._emit_hook(job)
@@ -210,7 +210,7 @@ class ScheduleLoop:
                     # Release the lease so it does not linger until expiry.
                     if self._atomic_claim:
                         try:
-                            self._runner.complete_run(job.id, self._owner_id)
+                            self._runner.complete_claim(job, self._owner_id)
                         except Exception:
                             logger.exception(
                                 "Error releasing lease for schedule job "

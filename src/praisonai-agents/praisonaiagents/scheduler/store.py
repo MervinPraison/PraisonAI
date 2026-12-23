@@ -6,6 +6,7 @@ Thread-safe, no external dependencies.
 """
 
 import contextlib
+from copy import copy
 import json
 from praisonaiagents._logging import get_logger
 import os
@@ -77,44 +78,92 @@ class _ScheduleStoreQueries:
 
     def complete(self, job_id: str, owner_id: str) -> None:
         """Release the lease for ``job_id`` if held by ``owner_id`` (idempotent)."""
+        self._release_lease(job_id, owner_id)
+
+    def _complete_claim(self, job: ScheduleJob, owner_id: str) -> None:
+        self._release_lease(job.id, owner_id, getattr(job, "_lease_until", 0.0))
+
+    def _release_lease(
+        self, job_id: str, owner_id: str, lease_until: Optional[float] = None
+    ) -> None:
         with self._lock, self._file_lock():
             self._reload_locked()
-            self._held_leases.pop(job_id, None)
             job = self._jobs.get(job_id)
             if job is None:
+                self._held_leases.pop(job_id, None)
                 return
-            if getattr(job, "_lease_owner", None) != owner_id:
+            if job._lease_owner != owner_id or (
+                lease_until is not None and job._lease_until != lease_until
+            ):
                 return
+            self._held_leases.pop(job_id, None)
             job._lease_until = 0.0
             job._lease_owner = None
             self._save()
 
-    def record_run_state(self, job: ScheduleJob) -> bool:
-        """Persist only the fields a run owns; never recreate or re-enable a job.
+    def _claim_snapshot(self, job: ScheduleJob, owner: str, expires: float) -> ScheduleJob:
+        job._lease_owner = owner
+        job._lease_until = expires
+        self._held_leases[job.id] = owner
+        snapshot = copy(job)
+        snapshot.schedule = copy(job.schedule)
+        snapshot._run_counted = True
+        snapshot._claimed_at = job.last_run_at
+        snapshot._claimed_hold = job.hold_until
+        return snapshot
 
-        A run holds a stale copy of its job; writing it back whole would undo a
-        remove, pause or edit made while it ran. Returns ``False`` when the job
-        was removed meanwhile.
-        """
+    def record_run_state(self, job: ScheduleJob) -> bool:
+        """Persist the outcome of a run without overwriting a newer claim or edit."""
+        return self._record_run_state(job, retire=False)
+
+    def _retire_run(self, job: ScheduleJob) -> None:
+        self._record_run_state(job, retire=True)
+
+    def _record_run_state(self, job: ScheduleJob, *, retire: bool) -> bool:
+        removed = None
         with self._lock, self._file_lock():
             self._reload_locked()
             current = self._jobs.get(job.id)
-            if current is None:
+            if current is None or (
+                current._lease_owner != getattr(job, "_lease_owner", None)
+                or current._lease_until != getattr(job, "_lease_until", 0.0)
+            ):
                 return False
-            current.run_count = job.run_count
-            current.hold_until = job.hold_until
-            current._retiring = getattr(job, "_retiring", 0)
-            if current.schedule == job.schedule:
-                # Otherwise it was re-timed mid-run; keep the new timing.
+
+            same_timing = (
+                current.schedule == job.schedule
+                and current.last_run_at == getattr(job, "_claimed_at", current.last_run_at)
+            )
+            same_lifecycle = same_timing and (
+                current.max_runs, current.until, current.delete_after_run
+            ) == (job.max_runs, job.until, job.delete_after_run)
+            if retire and same_lifecycle and current.enabled:
+                removed = self._pop_job_locked(job.id)
+            elif same_lifecycle:
                 current.last_run_at = job.last_run_at
-            if not job.enabled:
-                current.enabled = False
-            save_or_rollback = getattr(self, "_save_or_rollback", None)
-            if callable(save_or_rollback):
-                save_or_rollback(job.id)
-            else:
-                self._save()
-            return True
+                current.run_count = job.run_count
+                current._retiring = getattr(job, "_retiring", 0)
+                if current.hold_until == getattr(job, "_claimed_hold", current.hold_until):
+                    current.hold_until = job.hold_until
+                if not job.enabled:
+                    current.enabled = False
+            elif current._retiring:
+                # The old reservation must not retire a replacement schedule.
+                current._retiring = 0
+                if not same_timing and current.delete_after_run and current.last_run_at is None:
+                    current.run_count = max(0, current.run_count - 1)
+            self._save_or_rollback(job.id)
+        if removed is not None:
+            emit_schedule_remove(removed)
+        return True
+
+    def _pop_job_locked(self, job_id: str) -> ScheduleJob:
+        return self._jobs.pop(job_id)
+
+    def _save_or_rollback(self, job_id: str) -> None:
+        if not self._save():
+            self._reload_locked()
+            raise OSError(f"Failed to persist schedule job '{job_id}'")
 
     def get_history(
         self,
@@ -189,7 +238,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
         with self._lock, self._file_lock():
             self._reload_locked()
             if job_id in self._jobs:
-                removed = self._jobs.pop(job_id)
+                removed = self._pop_job_locked(job_id)
                 self._save_or_rollback(job_id)
         if removed is None:
             return False
@@ -257,13 +306,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
         missed: List[tuple] = []
 
         def take(job: ScheduleJob) -> None:
-            job._lease_until = now + lease_seconds
-            job._lease_owner = owner_id
-            # ``run_count`` is counted at claim; flag it so ``mark_run`` does
-            # not double-count the same fire.
-            job._run_counted = True
-            self._held_leases[job.id] = owner_id
-            claimed.append(job)
+            claimed.append(self._claim_snapshot(job, owner_id, now + lease_seconds))
 
         with self._lock, self._file_lock():
             # Re-read from disk so we observe cross-process claims/leases.
@@ -471,17 +514,6 @@ class FileScheduleStore(_ScheduleStoreQueries):
                 self._jobs[job.id] = job
         except Exception as e:
             logger.warning("Failed to load schedule store from %s: %s", self._path, e)
-
-    def _save_or_rollback(self, job_id: str) -> None:
-        """Persist jobs or restore on-disk state and raise (file lock held).
-
-        Keeps memory consistent with disk so a failed write never reports
-        success (or fires lifecycle hooks) for a change that will vanish on
-        restart.
-        """
-        if not self._save():
-            self._reload_locked()
-            raise OSError(f"Failed to persist schedule job '{job_id}'")
 
     def _save(self) -> bool:
         """Persist jobs to disk.
