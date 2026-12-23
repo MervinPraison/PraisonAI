@@ -357,6 +357,27 @@ class TestSafeEditPipeline:
         assert asked == [proposal.proposal_id]
         assert proposal.status == EditStatus.REJECTED
         assert test_file.read_text() == "Original"
+
+    @pytest.mark.parametrize("answer, status", [
+        (True, EditStatus.APPLIED),
+        ({"approved": True}, EditStatus.APPLIED),
+        (False, EditStatus.REJECTED),
+        ("false", EditStatus.REJECTED),
+    ])
+    def test_callback_answers_with_older_core(self, temp_workspace, monkeypatch, answer, status):
+        """Core releases without the helper still honour a real True only."""
+        from praisonaiagents.approval import utils
+        monkeypatch.delattr(utils, "explicit_approval")
+        pipeline = SafeEditPipeline(
+            workspace=temp_workspace,
+            approval_callback=lambda proposal: answer,
+        )
+        proposal = pipeline.propose_and_apply(
+            file_path=temp_workspace / "test.txt",
+            new_content="New",
+            description="Older core",
+        )
+        assert proposal.status == status
     
     def test_clear_proposals(self, pipeline, temp_workspace):
         """Test clearing proposals."""

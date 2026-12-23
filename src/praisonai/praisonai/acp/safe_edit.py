@@ -409,10 +409,14 @@ class SafeEditPipeline:
             self.apply_edit(proposal.proposal_id)
         elif self.approval_callback:
             try:
-                from praisonaiagents.approval.utils import (
-                    explicit_approval,
-                    run_coroutine_safely,
-                )
+                from praisonaiagents.approval.utils import run_coroutine_safely
+                try:
+                    from praisonaiagents.approval.utils import explicit_approval
+                except ImportError:
+                    # Core 1.9.12, which the dependency floor admits, lacks
+                    # this helper. Accept only a real True there.
+                    def explicit_approval(value):
+                        return value is True
 
                 result = self.approval_callback(proposal)
                 # The constructor documents async callbacks. An un-awaited
