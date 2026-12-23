@@ -259,16 +259,57 @@ class SessionMessage:
         return msg
 
 # Retained developer instructions are embedded in the persisted summary
-# under this marker so a reader that only replays system references
+# between these markers so a reader that only replays system references
 # (an older version resuming a newer session) still recovers them.
 # This version replays the developer row itself via its reference and
 # strips the embedded copy when rendering, so it never appears twice.
+# The section must be closed by the end marker to count as replay
+# metadata: an ordinary recap that merely contains the opening marker
+# is caller text and renders verbatim, and text appended after the
+# section (an older writer advancing this checkpoint) stays part of
+# the rendered recap instead of being stripped with the section.
 _RETAINED_DEVELOPER_MARKER = "\n\n[Retained developer instructions — checkpoint replay]\n"
+_RETAINED_DEVELOPER_END = "\n[End retained developer instructions]"
+
+
+def _escape_retained_developer(text: str) -> str:
+    # Keep recap/developer text from forging the framing we append.
+    return (text.replace("[Retained developer instructions",
+                         "[Retained developer instructions\u200b")
+                .replace("[End retained developer instructions]",
+                         "[End retained developer instructions\u200b]"))
+
+
+def _unescape_retained_developer(text: str) -> str:
+    return (text.replace("[Retained developer instructions\u200b",
+                         "[Retained developer instructions")
+                .replace("[End retained developer instructions\u200b]",
+                         "[End retained developer instructions]"))
+
+
+def _embed_retained_developer(summary: str, texts: List[str]) -> str:
+    return (_escape_retained_developer(summary)
+            + _RETAINED_DEVELOPER_MARKER
+            + _escape_retained_developer("\n\n".join(texts))
+            + _RETAINED_DEVELOPER_END)
+
+
+def _split_retained_developer(summary: str):
+    """Split a stored summary into (rendered recap, embedded text|None)."""
+    start = summary.find(_RETAINED_DEVELOPER_MARKER)
+    if start < 0:
+        return summary, None
+    body_start = start + len(_RETAINED_DEVELOPER_MARKER)
+    end = summary.find(_RETAINED_DEVELOPER_END, body_start)
+    if end < 0:
+        return summary, None  # unclosed marker: ordinary recap text
+    rendered = summary[:start] + summary[end + len(_RETAINED_DEVELOPER_END):]
+    return (_unescape_retained_developer(rendered),
+            _unescape_retained_developer(summary[body_start:end]))
 
 
 def _strip_retained_developer(summary: str) -> str:
-    head, sep, _ = summary.partition(_RETAINED_DEVELOPER_MARKER)
-    return head if sep else summary
+    return _split_retained_developer(summary)[0]
 
 
 @dataclass
@@ -537,6 +578,13 @@ class SessionData:
 
         index = max(0, min(checkpoint.message_index, len(self.messages)))
         systems = checkpoint._retained_systems(self.messages)
+        # An older writer may have advanced this checkpoint and dropped
+        # the developer references, leaving only the embedded copy in
+        # the summary. Replay it as a developer row rather than
+        # stripping it with the section and losing the instruction.
+        embedded = _split_retained_developer(checkpoint.summary)[1]
+        if embedded and not any(row.role == "developer" for row in systems):
+            systems.append(SessionMessage(role="developer", content=embedded))
         tail = self.messages[index:]
         if max_messages and 1 + len(systems) + len(tail) > max_messages:
             budget = max(0, max_messages - 1)  # reserve the summary
@@ -2120,7 +2168,10 @@ class DefaultSessionStore:
                         retained.append(row)
                 elif message in retained_pool:
                     retained_pool.remove(message)
-                    retained.append(row)
+                    # A seeded survivor is already referenced; scanning
+                    # its row again must not add a second reference.
+                    if all(row is not kept for kept in retained):
+                        retained.append(row)
             elif matched == len(turns):
                 break
             elif message != turns[matched]:
@@ -2142,8 +2193,7 @@ class DefaultSessionStore:
         developer_texts = [row.content for row in retained
                            if row.role == "developer" and row.content]
         if developer_texts:
-            combined += (_RETAINED_DEVELOPER_MARKER
-                         + "\n\n".join(developer_texts))
+            combined = _embed_retained_developer(combined, developer_texts)
         # Budget-check the rendered summary, not the stored copy:
         # compacted_tokens already counts the retained developer
         # rows, and as_message() strips the embedded copy, so

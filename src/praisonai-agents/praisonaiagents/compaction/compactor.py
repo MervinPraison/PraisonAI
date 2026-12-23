@@ -1135,12 +1135,14 @@ class ContextCompactor:
         # A surviving recap that merely contains the cache as a
         # substring suppresses the hint/prepend, so the replacement
         # may not carry the cached facts at all (the substring can
-        # sit in a recap reporting the opposite). Remove the exact
-        # copy only when the replacement actually carries it — either
-        # verbatim, or because the trusted cache was included in the
-        # summarizer prompt and the callback's paraphrase replaces it.
-        if (replacement is not None and not replacement_covers
-                and cache not in replacement):
+        # sit in a recap reporting the opposite, carried verbatim
+        # into a naive replacement). A text match in the replacement
+        # is therefore not proof of coverage: remove the exact copy
+        # only when the caller tracked that the cache itself was
+        # carried into the replacement by construction, or reached
+        # the summarizer prompt and the callback's paraphrase
+        # replaces it.
+        if replacement is not None and not replacement_covers:
             return result
         return [m for m in result
                 if not self._summary_matches_cache(m, cache)]
@@ -1511,6 +1513,8 @@ class ContextCompactor:
             carried_parts, excerpt_parts = self._naive_summary_parts(
                 to_summarize, 150, focus_topic)
             summary_parts = []
+            cache_carried = any(
+                part == self._previous_summary for part in carried_parts)
             # Include previous summary if doing iterative summarization,
             # unless the recent window already retains it verbatim.
             if (self._used_previous_summary and self._previous_summary
@@ -1518,6 +1522,7 @@ class ContextCompactor:
                         result, recent, carried_parts)):
                 summary_parts.append(f"[Previous Summary]: {self._previous_summary}")
                 summary_parts.append("[New Activity]:")
+                cache_carried = True
             # Carried summaries sit outside the excerpt cap.
             summary_parts.extend(carried_parts)
             cap = 15 if self._used_previous_summary else 10
@@ -1557,7 +1562,8 @@ class ContextCompactor:
                 }
                 if self._used_previous_summary:
                     result = self._drop_superseded_summaries(
-                        result, replacement=summary)
+                        result, replacement=summary,
+                        replacement_covers=cache_carried)
                 result.append(summary_msg)
                 self._previous_summary_unverified = unverified
                 
@@ -1605,10 +1611,12 @@ class ContextCompactor:
             cache_unverified = self._previous_summary_unverified
         carried_parts, excerpt_parts = self._naive_summary_parts(older, 150)
         summary_parts = []
+        cache_carried = any(part == cache for part in carried_parts)
         if (used_previous and cache
                 and not self._cache_already_present(
                     result, recent, carried_parts, cache)):
             summary_parts.append(f"[Previous Summary]: {cache}")
+            cache_carried = True
         summary_parts.extend(carried_parts)
         summary_parts.extend(excerpt_parts[:10])
         if not summary_parts:
@@ -1616,7 +1624,8 @@ class ContextCompactor:
         summary = header + "\n" + "\n".join(summary_parts)
         if used_previous:
             result = self._drop_superseded_summaries(
-                result, cache, replacement=summary)
+                result, cache, replacement=summary,
+                replacement_covers=cache_carried)
         unverified = any(self._is_unverified_recap(m) for m in older) or (
             used_previous and cache_unverified and cache in summary)
         result.append({
@@ -1817,7 +1826,7 @@ class ContextCompactor:
                         for m in prompt_older)
                     result = self._drop_superseded_summaries(
                         result, cache, replacement=summary_content,
-                        replacement_covers=cache_in_prompt)
+                        replacement_covers=cache_in_prompt or cache_carried)
                 result.append({
                     "role": "system",
                     "content": summary_content,

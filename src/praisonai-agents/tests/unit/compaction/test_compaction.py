@@ -1917,6 +1917,23 @@ class TestPreserveSystemFalse:
         ])
         assert result.summary == ""
 
+    def test_substring_in_replacement_does_not_retire_exact_cache(self):
+        # A competing recap quoting the cache (even to contradict it)
+        # carried into a replacement is not proof the replacement
+        # covers the cached facts; only tracked carry/prompt coverage
+        # may retire the exact copy.
+        compactor = self._compactor(CompactionStrategy.LLM_SUMMARIZE)
+        cache = "[Previous conversation summary]\nCACHE-FACT"
+        exact = {"role": "system", "_compacted": True, "content": cache}
+        quoting = f"NOT true: {cache} is wrong"
+        kept = compactor._drop_superseded_summaries(
+            [exact], cache, replacement=quoting)
+        assert kept == [exact]
+        dropped = compactor._drop_superseded_summaries(
+            [exact], cache, replacement="paraphrase",
+            replacement_covers=True)
+        assert dropped == []
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

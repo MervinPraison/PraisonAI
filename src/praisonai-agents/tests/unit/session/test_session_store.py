@@ -1465,6 +1465,83 @@ class TestCompactionCheckpoint:
         session = temp_store._read_session_fresh("s1")
         assert "dev rule" in session.last_compaction.summary
 
+    def test_ordinary_summary_with_replay_marker_renders_verbatim(
+            self, temp_store):
+        # The embedded-developer framing is metadata only when closed
+        # by its end marker; a caller recap merely containing the
+        # opening marker must not lose everything after it.
+        from praisonaiagents.session.store import _RETAINED_DEVELOPER_MARKER
+
+        temp_store.add_user_message("s1", "old")
+        summary = "Facts A" + _RETAINED_DEVELOPER_MARKER + "Facts B survive"
+        assert temp_store.append_compaction_checkpoint("s1", summary)
+        temp_store.add_user_message("s1", "last")
+        working = temp_store.get_working_history("s1")
+        assert [m["content"] for m in working] == [summary, "last"]
+
+    def test_mixed_version_checkpoint_recovers_developer_and_recap(
+            self, temp_store):
+        # Head writes a checkpoint embedding the retained developer
+        # row; an older writer then advances it, drops the developer
+        # reference (it replays system refs only) and appends its new
+        # recap after the stored text. On re-upgrade neither the
+        # developer instruction nor the appended recap may be lost.
+        from praisonaiagents.session.store import CompactionCheckpoint
+
+        for role, text in [("developer", "dev rule"), ("user", "old"),
+                           ("assistant", "older"), ("user", "last")]:
+            temp_store.add_message("s1", role, text)
+        original = temp_store.get_chat_history("s1")
+        _, view = temp_store._working_history_view("s1")
+        assert temp_store._write_compaction_checkpoint(
+            "s1", CompactionCheckpoint("recap one"), original[:3], view,
+            view.checkpoint, retained_messages=[original[0]])
+        session = temp_store._read_session_fresh("s1")
+        checkpoint = session.last_compaction
+        checkpoint.summary += "\n\nrecap two"
+        checkpoint._system_refs = []
+        session.last_compaction = checkpoint
+        temp_store._save_session(session)
+        working = temp_store.get_working_history("s1")
+        assert [m["role"] for m in working] == [
+            "developer", "system", "user"]
+        assert working[0]["content"] == "dev rule"
+        assert "recap one" in working[1]["content"]
+        assert "recap two" in working[1]["content"]
+        assert "dev rule" not in working[1]["content"]
+
+    def test_identical_tail_instruction_does_not_duplicate_replay(
+            self, temp_store):
+        # First checkpoint retains the developer row; a later pass
+        # drops that occurrence while an identical instruction sits
+        # in the retained tail. The tail row replays raw, so the old
+        # reference must not also replay: exactly one copy on resume.
+        from praisonaiagents.session.store import CompactionCheckpoint
+
+        for role, text in [("developer", "dev rule"), ("user", "old"),
+                           ("assistant", "older"), ("user", "last")]:
+            temp_store.add_message("s1", role, text)
+        original = temp_store.get_chat_history("s1")
+        _, view = temp_store._working_history_view("s1")
+        assert temp_store._write_compaction_checkpoint(
+            "s1", CompactionCheckpoint("recap"), original[:3], view,
+            view.checkpoint, retained_messages=[original[0]])
+        for role, text in [("user", "newer"), ("assistant", "reply"),
+                           ("developer", "dev rule"), ("user", "latest")]:
+            temp_store.add_message("s1", role, text)
+        working = temp_store.get_working_history("s1")
+        messages = working
+        _, view = temp_store._working_history_view("s1")
+        # Summarize through "reply"; the identical tail developer row
+        # is outside the summarized prefix, so ChatMixin passes no
+        # retained survivor for it.
+        assert temp_store._write_compaction_checkpoint(
+            "s1", CompactionCheckpoint("recap two"), messages[:4], view,
+            view.checkpoint, retained_messages=[])
+        working = temp_store.get_working_history("s1")
+        assert [m["content"] for m in working].count("dev rule") == 1
+        assert working[-1]["content"] == "latest"
+
     def test_legacy_assistant_summary_is_an_input_not_a_raw_turn(self, temp_store):
         temp_store.add_user_message("s1", "original")
         temp_store.append_compaction_checkpoint("s1", "old recap", role="assistant")

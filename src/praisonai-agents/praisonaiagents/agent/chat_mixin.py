@@ -2322,17 +2322,22 @@ class ChatMixin:
                          if msg.get("role") not in internal_roles]
                 kept = sum(msg.get("role") not in internal_roles
                            for msg in compacted)
-                # Internal instructions the compactor actually kept
-                # verbatim: the checkpoint must replay exactly these,
-                # no more (dropped ones stay dropped) and no fewer
-                # (a retained developer row otherwise vanishes on
-                # resume while the live context keeps it).
-                retained = [msg for msg in compacted
-                            if msg.get("role") in internal_roles
-                            and any(msg is m for m in messages)]
                 if kept >= len(turns):
                     return
                 summarized = messages[:turns[-kept]] if kept else messages
+                # Internal instructions the compactor actually kept
+                # verbatim from the summarized prefix: the checkpoint
+                # must replay exactly these, no more (dropped ones stay
+                # dropped) and no fewer (a retained developer row
+                # otherwise vanishes on resume while the live context
+                # keeps it). Survivors in the retained tail replay raw
+                # and must not authorize a reference to an identical
+                # earlier row the compactor dropped — that would replay
+                # the instruction twice, at two positions.
+                summarized_ids = {id(msg) for msg in summarized}
+                retained = [msg for msg in compacted
+                            if msg.get("role") in internal_roles
+                            and id(msg) in summarized_ids]
                 checkpoint = CompactionCheckpoint(summary=summary, **usage)
                 _, view, expected = captured
 
