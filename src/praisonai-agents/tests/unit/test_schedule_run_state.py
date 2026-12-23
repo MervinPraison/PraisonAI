@@ -260,3 +260,37 @@ def test_editor_snapshot_cannot_restore_an_older_reservation(open_store):
     assert current.message == "new reminder"
     assert current._lease_until == newest._lease_until
     assert current.run_count == newest.run_count
+
+
+def test_completed_old_claim_does_not_block_recovery_of_a_newer_one(open_store):
+    original_store = open_store()
+    original_store.add(_job(max_runs=1))
+    now = time.time()
+    original = original_store.claim_due(now, "worker", lease_seconds=1)[0]
+    retry_store = open_store()
+    retry_store.claim_due(now + 2, "worker", lease_seconds=1)
+
+    ScheduleRunner(original_store).complete_claim(original, "worker")
+    assert original_store.claim_due(now + 4, "worker") == []
+
+    assert open_store().get(original.id) is None
+
+
+def test_run_limit_edit_preserves_quota_hold_with_same_timing(open_store):
+    store = open_store()
+    store.add(_job(max_runs=1))
+    runner = ScheduleRunner(store)
+    original = runner.claim_due_jobs("worker")[0]
+    other = open_store()
+    edited = other.get(original.id)
+    edited.max_runs = 3
+    other.update(edited)
+    original.hold_until = time.time() + 60
+
+    runner.mark_run(original, status="failed")
+    runner.complete_claim(original, "worker")
+
+    current = open_store().get(original.id)
+    assert current.max_runs == 3
+    assert current.enabled
+    assert current.hold_until == original.hold_until

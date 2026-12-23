@@ -56,7 +56,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
         # In-memory record of leases we currently hold, so ``complete`` can
         # release them. Cross-process leases live in the persisted job
         # (``lease_until`` / ``lease_owner``) which is the source of truth.
-        self._held_leases: Dict[str, str] = {}
+        self._held_leases: Dict[str, tuple[str, float]] = {}
         self._default_timezone: Optional[str] = None
         self._load()
         self._load_history()
@@ -181,7 +181,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
                     # flight: re-offering it would fire it twice.
                     state == "abandoned"
                     and getattr(job, "_retiring", 0)
-                    and self._held_leases.get(job.id) == owner_id
+                    and self._held_leases.get(job.id) == (owner_id, job._lease_until)
                 ):
                     continue
                 if state == "abandoned":

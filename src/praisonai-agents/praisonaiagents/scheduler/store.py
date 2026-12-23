@@ -88,15 +88,16 @@ class _ScheduleStoreQueries:
     ) -> None:
         with self._lock, self._file_lock():
             self._reload_locked()
-            job = self._jobs.get(job_id)
-            if job is None:
+            held = self._held_leases.get(job_id)
+            if held is not None and held[0] == owner_id and (
+                lease_until is None or held[1] == lease_until
+            ):
                 self._held_leases.pop(job_id, None)
-                return
-            if job._lease_owner != owner_id or (
+            job = self._jobs.get(job_id)
+            if job is None or job._lease_owner != owner_id or (
                 lease_until is not None and job._lease_until != lease_until
             ):
                 return
-            self._held_leases.pop(job_id, None)
             job._lease_until = 0.0
             job._lease_owner = None
             self._save()
@@ -104,7 +105,7 @@ class _ScheduleStoreQueries:
     def _claim_snapshot(self, job: ScheduleJob, owner: str, expires: float) -> ScheduleJob:
         job._lease_owner = owner
         job._lease_until = expires
-        self._held_leases[job.id] = owner
+        self._held_leases[job.id] = (owner, expires)
         snapshot = copy(job)
         snapshot.schedule = copy(job.schedule)
         snapshot._run_counted = True
@@ -156,19 +157,20 @@ class _ScheduleStoreQueries:
             ) == (job.max_runs, job.until, job.delete_after_run)
             if retire and same_lifecycle and current.enabled:
                 removed = self._pop_job_locked(job.id)
-            elif same_lifecycle:
-                current.last_run_at = job.last_run_at
-                current.run_count = job.run_count
-                current._retiring = getattr(job, "_retiring", 0)
-                if current.hold_until == getattr(job, "_claimed_hold", current.hold_until):
+            else:
+                if same_timing and current.hold_until == getattr(job, "_claimed_hold", current.hold_until):
                     current.hold_until = job.hold_until
-                if not job.enabled:
-                    current.enabled = False
-            elif current._retiring:
-                # The old reservation must not retire a replacement schedule.
-                current._retiring = 0
-                if not same_timing and current.delete_after_run and current.last_run_at is None:
-                    current.run_count = max(0, current.run_count - 1)
+                if same_lifecycle:
+                    current.last_run_at = job.last_run_at
+                    current.run_count = job.run_count
+                    current._retiring = getattr(job, "_retiring", 0)
+                    if not job.enabled:
+                        current.enabled = False
+                elif current._retiring:
+                    # The old reservation must not retire a replacement schedule.
+                    current._retiring = 0
+                    if not same_timing and current.delete_after_run and current.last_run_at is None:
+                        current.run_count = max(0, current.run_count - 1)
             self._save_or_rollback(job.id)
         if removed is not None:
             emit_schedule_remove(removed)
@@ -215,7 +217,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
         # In-memory record of leases we currently hold, so ``complete`` can
         # release them. Cross-process leases live in the persisted job
         # (``lease_until`` / ``lease_owner``) which is the source of truth.
-        self._held_leases: Dict[str, str] = {}
+        self._held_leases: Dict[str, tuple[str, float]] = {}
         self._load()
         self._load_history()
 
@@ -334,7 +336,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
                     # flight: re-offering it would fire it twice.
                     state == "abandoned"
                     and getattr(job, "_retiring", 0)
-                    and self._held_leases.get(job.id) == owner_id
+                    and self._held_leases.get(job.id) == (owner_id, job._lease_until)
                 ):
                     continue
                 if state == "abandoned":
