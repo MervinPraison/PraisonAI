@@ -4,6 +4,8 @@ Policy Engine for PraisonAI Agents.
 Manages and evaluates policies for execution control.
 """
 
+import sys
+
 from praisonaiagents._logging import get_logger
 from typing import Optional, List, Dict, Any
 
@@ -66,21 +68,30 @@ class PolicyEngine:
     
     def _add_config_rules(self):
         """Enforce ``config.rules`` and, with ``learn=True``, the rules file."""
-        entries = list(self.config.rules or [])
+        self._add_rules_policy("config_rules", self.config.rules)
         if self.config.learn:
-            entries.extend(self.config.load_learned_rules())
-        if not entries:
-            return
-        
-        # PolicyRule objects are kept as they are so ``condition`` survives.
-        rules = [
-            entry if isinstance(entry, PolicyRule)
-            else Policy.from_dict({"name": "config_rules", "rules": [entry]}).rules[0]
-            for entry in entries
-        ]
-        # Stable sort: at equal priority inline rules stay ahead of learned ones.
-        rules.sort(key=lambda r: r.priority, reverse=True)
-        self.add_policy(Policy(name="config_rules", rules=rules))
+            # Saved "always allow" answers rank below every other policy, so
+            # one never overrides a deny that was configured or added later.
+            self._add_rules_policy(
+                "learned_rules", self.config.load_learned_rules(), priority=-sys.maxsize
+            )
+    
+    def _add_rules_policy(self, name: str, entries: Optional[List[Any]], priority: int = 0):
+        """Add *entries* (rule dicts or ``PolicyRule`` objects) as one policy."""
+        rules = []
+        for entry in entries or []:
+            # PolicyRule objects are kept as they are so ``condition`` survives.
+            if not isinstance(entry, PolicyRule):
+                # Without a resource a rule matches everything, so a misspelled
+                # key must not go unnoticed.
+                resource = entry.get("resource", entry.get("match"))
+                if not isinstance(resource, str) or not resource.strip():
+                    raise ValueError(f"{name}: rule needs a non-empty 'resource' or 'match': {entry!r}")
+                entry = Policy.from_dict({"name": name, "rules": [entry]}).rules[0]
+            rules.append(entry)
+        if rules:
+            rules.sort(key=lambda r: r.priority, reverse=True)
+            self.add_policy(Policy(name=name, rules=rules, priority=priority))
     
     @property
     def policies(self) -> List[Policy]:

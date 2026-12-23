@@ -2,7 +2,15 @@
 
 import json
 
-from praisonaiagents.policy import PolicyAction, PolicyConfig, PolicyEngine, PolicyRule
+import pytest
+
+from praisonaiagents.policy import (
+    PolicyAction,
+    PolicyConfig,
+    PolicyEngine,
+    PolicyRule,
+)
+from praisonaiagents.policy.engine import create_deny_tools_policy
 
 
 def test_inline_and_learned_rules_are_enforced(tmp_path):
@@ -49,3 +57,34 @@ def test_policy_rule_objects_keep_their_condition():
 
     assert engine.check_tool("run_shell", {"sudo": True}).allowed is False
     assert engine.check_tool("run_shell", {"sudo": False}).allowed is True
+
+
+def test_learned_allow_never_overrides_a_deny_policy(tmp_path):
+    config = PolicyConfig(rules_file=str(tmp_path / "policy.rules"), learn=True, strict_mode=True)
+    config.save_learned_rule("tool:run_shell")
+    config.save_learned_rule("tool:read_file")
+    engine = PolicyEngine(config)
+    assert engine.check_tool("run_shell").allowed is True
+
+    engine.add_policy(create_deny_tools_policy(["run_*"]))
+    assert engine.check_tool("run_shell").allowed is False
+    assert engine.check_tool("read_file").allowed is True
+
+
+@pytest.mark.parametrize("rule", [
+    {"action": "allow", "resouce": "tool:read_file"},
+    {"action": "allow", "resource": ""},
+    {"action": "allow", "match": None},
+])
+def test_rule_without_a_resource_is_rejected(rule):
+    with pytest.raises(ValueError, match="resource"):
+        PolicyEngine(PolicyConfig(strict_mode=True, rules=[rule]))
+
+
+def test_match_key_and_priority_are_honoured():
+    engine = PolicyEngine(PolicyConfig(rules=[
+        {"action": "allow", "match": "tool:*"},
+        {"action": "deny", "match": "tool:run_shell", "priority": 5},
+    ]))
+    assert engine.check_tool("run_shell").allowed is False
+    assert engine.check_tool("read_file").allowed is True
