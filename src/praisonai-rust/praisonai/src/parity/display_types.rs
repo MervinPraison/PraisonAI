@@ -6,7 +6,9 @@
 //! - Display functions and callback registration
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use crate::display;
 
 // =============================================================================
 // Global State
@@ -23,10 +25,18 @@ lazy_static::lazy_static! {
     /// Async display callbacks registry  
     static ref ASYNC_DISPLAY_CALLBACKS: RwLock<HashMap<String, Arc<dyn AsyncDisplayCallback>>> = 
         RwLock::new(HashMap::new());
-    
-    /// Global approval callback
-    static ref APPROVAL_CALLBACK: RwLock<Option<Arc<dyn ApprovalCallback>>> = 
-        RwLock::new(None);
+}
+
+/// Error logs kept; the oldest are dropped first.
+const MAX_ERROR_LOGS: usize = 1000;
+
+// A panic elsewhere must not make these logs and callbacks unusable.
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 // =============================================================================
@@ -64,19 +74,22 @@ impl ErrorLog {
     }
 }
 
-/// Get all error logs
+/// Get the error logs, oldest first
 pub fn get_error_logs() -> Vec<ErrorLog> {
-    ERROR_LOGS.read().unwrap().clone()
+    read(&ERROR_LOGS).clone()
 }
 
-/// Add an error log
+/// Add an error log. Only the newest 1,000 are kept.
 pub fn add_error_log(log: ErrorLog) {
-    ERROR_LOGS.write().unwrap().push(log);
+    let mut logs = write(&ERROR_LOGS);
+    logs.push(log);
+    let excess = logs.len().saturating_sub(MAX_ERROR_LOGS);
+    logs.drain(..excess);
 }
 
 /// Clear error logs
 pub fn clear_error_logs() {
-    ERROR_LOGS.write().unwrap().clear();
+    write(&ERROR_LOGS).clear();
 }
 
 /// Log an error (convenience function)
@@ -176,9 +189,7 @@ pub fn register_display_callback(
     display_type: impl Into<String>,
     callback: Arc<dyn DisplayCallback>,
 ) {
-    SYNC_DISPLAY_CALLBACKS
-        .write()
-        .unwrap()
+    write(&SYNC_DISPLAY_CALLBACKS)
         .insert(display_type.into(), callback);
 }
 
@@ -187,9 +198,7 @@ pub fn register_async_display_callback(
     display_type: impl Into<String>,
     callback: Arc<dyn AsyncDisplayCallback>,
 ) {
-    ASYNC_DISPLAY_CALLBACKS
-        .write()
-        .unwrap()
+    write(&ASYNC_DISPLAY_CALLBACKS)
         .insert(display_type.into(), callback);
 }
 
@@ -203,27 +212,45 @@ pub fn add_display_callback(
 
 /// Remove a display callback
 pub fn remove_display_callback(display_type: &str) {
-    SYNC_DISPLAY_CALLBACKS.write().unwrap().remove(display_type);
-    ASYNC_DISPLAY_CALLBACKS.write().unwrap().remove(display_type);
+    write(&SYNC_DISPLAY_CALLBACKS).remove(display_type);
+    write(&ASYNC_DISPLAY_CALLBACKS).remove(display_type);
 }
 
 /// Execute sync callback for a display type
 pub fn execute_callback(display_type: &str, event: &DisplayEvent) {
-    if let Some(callback) = SYNC_DISPLAY_CALLBACKS.read().unwrap().get(display_type) {
+    // Copied out, so that the lock is free while the callback runs.
+    let callback = read(&SYNC_DISPLAY_CALLBACKS).get(display_type).cloned();
+    if let Some(callback) = callback {
         callback.on_display(event);
     }
 }
 
 /// Execute async callback for a display type
 pub async fn execute_async_callback(display_type: &str, event: &DisplayEvent) {
-    if let Some(callback) = ASYNC_DISPLAY_CALLBACKS.read().unwrap().get(display_type) {
+    let callback = read(&ASYNC_DISPLAY_CALLBACKS).get(display_type).cloned();
+    if let Some(callback) = callback {
         callback.on_display(event).await;
     }
 }
 
+/// The registered synchronous callbacks
+pub(super) fn sync_callbacks() -> Vec<Arc<dyn DisplayCallback>> {
+    read(&SYNC_DISPLAY_CALLBACKS).values().cloned().collect()
+}
+
+/// The registered asynchronous callbacks
+pub(super) fn async_callbacks() -> Vec<Arc<dyn AsyncDisplayCallback>> {
+    read(&ASYNC_DISPLAY_CALLBACKS).values().cloned().collect()
+}
+
 // =============================================================================
 // Approval Callback
+//
+// Another way to use the approval system in `crate::display`: there is one
+// callback for both, and without it everything is denied.
 // =============================================================================
+
+pub use crate::display::RiskLevel;
 
 /// Approval decision
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,21 +259,8 @@ pub enum ApprovalDecision {
     Approve,
     /// Deny the action
     Deny,
-    /// Ask for more information
+    /// Ask for more information. The operation is denied meanwhile.
     AskMore,
-}
-
-/// Risk level for approval
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RiskLevel {
-    /// Low risk
-    Low,
-    /// Medium risk
-    Medium,
-    /// High risk
-    High,
-    /// Critical risk
-    Critical,
 }
 
 /// Approval callback trait
@@ -260,9 +274,15 @@ pub trait ApprovalCallback: Send + Sync {
     ) -> ApprovalDecision;
 }
 
-/// Register the global approval callback
+/// Register the global approval callback, replacing any set through
+/// [`crate::display`]
 pub fn register_approval_callback(callback: Arc<dyn ApprovalCallback>) {
-    *APPROVAL_CALLBACK.write().unwrap() = Some(callback);
+    display::register_approval_callback(move |name, arguments, risk| {
+        match callback.request_approval(name, arguments, risk) {
+            ApprovalDecision::Approve => display::ApprovalDecision::Approve,
+            ApprovalDecision::Deny | ApprovalDecision::AskMore => display::ApprovalDecision::Deny,
+        }
+    });
 }
 
 /// Alias for register_approval_callback
@@ -272,22 +292,21 @@ pub fn add_approval_callback(callback: Arc<dyn ApprovalCallback>) {
 
 /// Remove the approval callback
 pub fn remove_approval_callback() {
-    *APPROVAL_CALLBACK.write().unwrap() = None;
+    display::remove_approval_callback();
 }
 
-/// Request approval using the global callback
+/// Request approval using the global callback. Denies if there is none.
 pub fn request_approval(
     function_name: &str,
     arguments: &serde_json::Value,
     risk_level: RiskLevel,
 ) -> ApprovalDecision {
-    if let Some(callback) = APPROVAL_CALLBACK.read().unwrap().as_ref() {
-        callback.request_approval(function_name, arguments, risk_level)
-    } else {
-        // Default: approve low/medium risk, deny high/critical
-        match risk_level {
-            RiskLevel::Low | RiskLevel::Medium => ApprovalDecision::Approve,
-            RiskLevel::High | RiskLevel::Critical => ApprovalDecision::Deny,
+    match display::request_approval(function_name, arguments, risk_level) {
+        display::ApprovalDecision::Approve | display::ApprovalDecision::ApproveAll => {
+            ApprovalDecision::Approve
+        }
+        display::ApprovalDecision::Deny | display::ApprovalDecision::DenyAll => {
+            ApprovalDecision::Deny
         }
     }
 }
@@ -383,7 +402,10 @@ impl FlowDisplay {
     /// Mark current step as complete and move to next
     pub fn complete_step(&mut self) {
         if self.current_step < self.total_steps {
-            self.completed[self.current_step] = true;
+            // The fields are public, so the two lengths can differ.
+            if let Some(completed) = self.completed.get_mut(self.current_step) {
+                *completed = true;
+            }
             self.current_step += 1;
         }
     }
@@ -438,21 +460,22 @@ mod tests {
     }
 
     #[test]
-    fn test_approval_decision_default() {
-        // Without callback, low/medium risk should be approved
-        assert_eq!(
-            request_approval("test", &serde_json::json!({}), RiskLevel::Low),
-            ApprovalDecision::Approve
-        );
-        assert_eq!(
-            request_approval("test", &serde_json::json!({}), RiskLevel::Medium),
-            ApprovalDecision::Approve
-        );
-        // High/critical should be denied
-        assert_eq!(
-            request_approval("test", &serde_json::json!({}), RiskLevel::High),
-            ApprovalDecision::Deny
-        );
+    fn old_error_logs_are_dropped() {
+        for n in 0..MAX_ERROR_LOGS + 5 {
+            log_error(n.to_string(), "old_error_logs");
+        }
+        let logs = get_error_logs();
+        assert_eq!(logs.len(), MAX_ERROR_LOGS);
+        assert_eq!(logs.last().unwrap().message, (MAX_ERROR_LOGS + 4).to_string());
+    }
+
+    #[test]
+    fn a_changed_flow_does_not_panic() {
+        let mut flow = FlowDisplay::new(vec!["one".to_string()]);
+        flow.total_steps = 2;
+        flow.complete_step();
+        flow.complete_step();
+        assert_eq!(flow.current_step, 2);
     }
 
     #[test]

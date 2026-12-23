@@ -3,23 +3,38 @@
 //! Provides a fluent API for constructing agents.
 
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::RwLock;
 
 use crate::config::MemoryConfig;
-use crate::error::Result;
+use crate::context::ContextConfig;
+use crate::display::{ApprovalGate, Approver, RiskLevel};
+use crate::error::{Error, Result};
+use crate::guardrails::GuardrailChain;
+use crate::hooks::HookRegistry;
 use crate::llm::{LlmConfig, LlmProvider, OpenAiProvider};
 use crate::memory::Memory;
+use crate::policy::PolicyEngine;
+use crate::skills::{generate_skills_xml, SkillProperties};
 use crate::tools::{Tool, ToolRegistry};
 
+use super::controls::Controls;
+use super::run::{Engine, ToolLimits};
 use super::Agent;
 
 /// Configuration for an agent
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    /// Maximum iterations for tool calling loop
+    /// Most model calls one run may make
     pub max_iterations: usize,
-    /// Enable verbose output
+    /// Accepted for compatibility. A single agent has no output of its own, so
+    /// this has no effect; use `Agent::execute_stream` to follow a run.
     pub verbose: bool,
-    /// Enable streaming
+    /// Whether `Agent::execute_stream` asks the provider to stream. When off,
+    /// each model reply arrives as one text delta, which works with endpoints
+    /// that cannot stream. `chat` and `execute` never stream, as nobody would
+    /// see the pieces.
     pub stream: bool,
 }
 
@@ -48,9 +63,17 @@ pub struct AgentBuilder {
     name: Option<String>,
     instructions: Option<String>,
     llm_config: LlmConfig,
-    tools: Vec<Box<dyn Tool>>,
+    provider: Option<Arc<dyn LlmProvider>>,
+    memory: Option<Memory>,
+    tools: Vec<Arc<dyn Tool>>,
     memory_config: MemoryConfig,
     config: AgentConfig,
+    limits: ToolLimits,
+    controls: Controls,
+    policies: Vec<Arc<PolicyEngine>>,
+    context: Option<ContextConfig>,
+    session_id: Option<String>,
+    skills: Option<String>,
 }
 
 impl AgentBuilder {
@@ -60,9 +83,17 @@ impl AgentBuilder {
             name: None,
             instructions: None,
             llm_config: LlmConfig::default(),
+            provider: None,
+            memory: None,
             tools: Vec::new(),
             memory_config: MemoryConfig::default(),
             config: AgentConfig::default(),
+            limits: ToolLimits::default(),
+            controls: Controls::default(),
+            policies: Vec::new(),
+            context: None,
+            session_id: None,
+            skills: None,
         }
     }
 
@@ -87,6 +118,30 @@ impl AgentBuilder {
     /// Alias for model() - matches Python SDK
     pub fn llm(self, model: impl Into<String>) -> Self {
         self.model(model)
+    }
+
+    /// Set all model and transport settings at once: timeouts, retries, sampling.
+    ///
+    /// Replaces what `model`, `api_key` and the like set before; calls after it
+    /// change single settings.
+    pub fn llm_config(mut self, config: LlmConfig) -> Self {
+        self.llm_config = config;
+        self
+    }
+
+    /// Use this LLM provider instead of the built-in OpenAI-compatible one.
+    ///
+    /// The provider brings its own model and connection settings, so
+    /// `model`, `api_key`, `base_url` and the sampling options are not used.
+    pub fn llm_provider(mut self, provider: Arc<dyn LlmProvider>) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+
+    /// Use this memory instead of the built-in in-process one.
+    pub fn with_memory(mut self, memory: Memory) -> Self {
+        self.memory = Some(memory);
+        self
     }
 
     /// Set the API key
@@ -122,14 +177,14 @@ impl AgentBuilder {
 
     /// Add a tool
     pub fn tool(mut self, tool: impl Tool + 'static) -> Self {
-        self.tools.push(Box::new(tool));
+        self.tools.push(Arc::new(tool));
         self
     }
 
     /// Add multiple tools
     pub fn tools(mut self, tools: impl IntoIterator<Item = impl Tool + 'static>) -> Self {
         for tool in tools {
-            self.tools.push(Box::new(tool));
+            self.tools.push(Arc::new(tool));
         }
         self
     }
@@ -146,81 +201,254 @@ impl AgentBuilder {
         self
     }
 
-    /// Set max iterations for tool calling
+    /// Set the most model calls one run may make (default 10, at least 1).
+    ///
+    /// A run that needs more fails with `Error::MaxIterations`.
     pub fn max_iterations(mut self, max: usize) -> Self {
         self.config.max_iterations = max;
         self
     }
 
-    /// Enable verbose output
+    /// Set how many tool calls of one model reply may run at the same time
+    /// (default 5). Use 1 to run them one after another, in the order given.
+    pub fn max_parallel_tools(mut self, max: usize) -> Self {
+        self.limits.max_parallel = max;
+        self
+    }
+
+    /// Limit how long one tool call may take (default: no limit).
+    ///
+    /// The model is told about the timeout and the run goes on. The tool is
+    /// stopped at its next `.await`; one that blocks its thread cannot be
+    /// stopped, and on a single-thread runtime also delays the timeout.
+    pub fn tool_timeout(mut self, limit: Duration) -> Self {
+        self.limits.timeout = Some(limit);
+        self
+    }
+
+    /// Limit how many characters of one tool result the model is shown (default
+    /// 16,000, as in the Python SDK). The middle of a longer result is left out.
+    /// `RunOutput` and `AgentEvent` still carry the whole result.
+    pub fn tool_output_limit(mut self, max_chars: usize) -> Self {
+        self.limits.output = max_chars;
+        self
+    }
+
+    /// Run these hooks around prompts, model calls and tool calls.
+    ///
+    /// | Event | When | A denial |
+    /// |---|---|---|
+    /// | `BeforeAgent` | once, on the prompt | ends the run |
+    /// | `BeforeLlm` | before each model call | ends the run |
+    /// | `AfterLlm` | on the text of each reply | ends the run |
+    /// | `BeforeTool` | before each tool call | is told to the model |
+    /// | `AfterTool` | after each tool that ran | withholds the result |
+    /// | `AfterAgent` | once, on the accepted answer | ends the run |
+    /// | `OnError` | when the run failed | has no effect |
+    ///
+    /// Changes to the prompt, the answer, and a tool's arguments and result are
+    /// what is used and stored. Changes to the messages of `BeforeLlm` apply to
+    /// that one call and never to the history. The `additional_context` of the
+    /// tool events is added to what the model reads as the result; elsewhere it
+    /// is ignored, like `suppress_output`. The other events are not fired.
+    ///
+    /// Call this again to add more hooks. They run in the order added.
+    pub fn hooks(mut self, hooks: Arc<HookRegistry>) -> Self {
+        self.controls.add_hooks(hooks);
+        self
+    }
+
+    /// Check prompts, tool names and arguments, tool results and model replies
+    /// against this policy, after all hooks have run.
+    ///
+    /// Redactions are stored, too. The instructions and the history that was
+    /// there before are not checked.
+    pub fn policy(mut self, policy: Arc<PolicyEngine>) -> Self {
+        self.policies.push(policy);
+        self
+    }
+
+    /// Check each prompt before the run. Whatever is not accepted never reaches
+    /// the model or the history: `Fallback` answers with its text, and `Stop`
+    /// and `Retry` fail the run, as a prompt cannot be produced again.
+    pub fn input_guardrails(mut self, guardrails: GuardrailChain) -> Self {
+        self.controls.input_guardrails = guardrails;
+        self
+    }
+
+    /// Check each final answer. `Retry` tells the model what was wrong and asks
+    /// again, within the guardrail's `max_retries` and `max_iterations`; a
+    /// rejection fails the run and stores nothing. Rejected answers are not
+    /// stored. See [`RunOutput::guardrail_failures`](super::RunOutput).
+    ///
+    /// Text that a model writes beside tool calls is not an answer: it is not
+    /// checked, and not reported either.
+    pub fn output_guardrails(mut self, guardrails: GuardrailChain) -> Self {
+        self.controls.output_guardrails = guardrails;
+        self
+    }
+
+    /// Ask for approval before each call of this tool.
+    ///
+    /// Without an [`approver`](Self::approver) the callback set with
+    /// [`register_approval_callback`](crate::display::register_approval_callback)
+    /// decides, and without that the call is denied. The name must match
+    /// exactly; it may belong to a tool that is added later.
+    pub fn require_approval(mut self, tool: impl Into<String>, risk: RiskLevel) -> Self {
+        self.controls.approvals.insert(tool.into(), risk);
+        self
+    }
+
+    /// Who decides about tools that need approval and about hooks and policies
+    /// that ask. May be asked about several calls at once; use
+    /// `max_parallel_tools(1)` to avoid that.
+    pub fn approver(mut self, approver: impl Approver + 'static) -> Self {
+        self.controls.gate = ApprovalGate::new(approver);
+        self
+    }
+
+    /// Trim what is sent so that it fits the model's context window. Off by
+    /// default. The history is not changed.
+    ///
+    /// The window is `max_tokens`, or that of the agent's model if it is 0.
+    /// `build` fails if that model is not known. The config's own `model` is not
+    /// used.
+    pub fn context_config(mut self, config: ContextConfig) -> Self {
+        self.context = Some(config);
+        self
+    }
+
+    /// The session ID that hooks and approvers see. Default: the agent's ID.
+    ///
+    /// This does not store anything. To keep a conversation, see
+    /// [`Session::restore_into`](crate::session::Session::restore_into) and
+    /// [`Session::sync_history`](crate::session::Session::sync_history).
+    pub fn session_id(mut self, id: impl Into<String>) -> Self {
+        self.session_id = Some(id.into());
+        self
+    }
+
+    /// Append these skills to the instructions, each with its description and,
+    /// if loaded, its own instructions.
+    pub fn skills(mut self, skills: &[SkillProperties]) -> Self {
+        self.skills = (!skills.is_empty()).then(|| generate_skills_xml(skills));
+        self
+    }
+
+    /// Has no effect on a single agent. See [`AgentConfig::verbose`].
     pub fn verbose(mut self, enabled: bool) -> Self {
         self.config.verbose = enabled;
         self
     }
 
-    /// Enable/disable streaming
+    /// Enable/disable provider streaming. See [`AgentConfig::stream`].
     pub fn stream(mut self, enabled: bool) -> Self {
         self.config.stream = enabled;
         self
     }
 
+    /// Reject settings that can only fail later, at the first model call.
+    fn validate(&self) -> Result<()> {
+        if self.config.max_iterations == 0 {
+            return Err(Error::config("max_iterations must be at least 1"));
+        }
+        if self.limits.max_parallel == 0 {
+            return Err(Error::config("max_parallel_tools must be at least 1"));
+        }
+        if self.limits.timeout.is_some_and(|limit| limit.is_zero()) {
+            return Err(Error::config("tool_timeout must be longer than zero"));
+        }
+        if self.limits.output == 0 {
+            return Err(Error::config("tool_output_limit must be at least 1"));
+        }
+        // An injected provider brings its own model settings.
+        if self.provider.is_none() {
+            let llm = &self.llm_config;
+            if llm.model.trim().is_empty() {
+                return Err(Error::config("the model name must not be blank"));
+            }
+            // Written so that NaN is rejected too.
+            if !(0.0..=2.0).contains(&llm.temperature) {
+                return Err(Error::config(format!(
+                    "temperature must be between 0 and 2, got {}",
+                    llm.temperature
+                )));
+            }
+            if llm.max_tokens == Some(0) {
+                return Err(Error::config("max_tokens must be at least 1"));
+            }
+            let timeouts = [llm.timeout, llm.connect_timeout, llm.stream_idle_timeout];
+            if timeouts.iter().any(Duration::is_zero) {
+                return Err(Error::config("LLM timeouts must be longer than zero"));
+            }
+        }
+        Ok(())
+    }
+
     /// Build the agent
-    pub fn build(self) -> Result<Agent> {
+    ///
+    /// # Errors
+    ///
+    /// `Error::Config` for settings that cannot work, such as a blank model, a
+    /// temperature outside 0 to 2, a limit of zero, two tools of one name, or an
+    /// invalid policy rule; `Error::Unsupported` for memory or context settings
+    /// that have no implementation.
+    pub fn build(mut self) -> Result<Agent> {
+        self.validate()?;
         let name = self.name.unwrap_or_else(|| "agent".to_string());
-        let instructions = self
+        let mut instructions = self
             .instructions
             .unwrap_or_else(|| "You are a helpful AI assistant.".to_string());
-
-        // Create LLM provider
-        let llm: Arc<dyn LlmProvider> = Arc::new(OpenAiProvider::new(self.llm_config));
-
-        // Create tool registry
-        let mut tool_registry = ToolRegistry::new();
-        for tool in self.tools {
-            // We need to register the boxed tool
-            // This is a bit awkward but necessary for the builder pattern
-            tool_registry.register(BoxedTool(tool));
+        if let Some(skills) = self.skills {
+            instructions.push_str("\n\n");
+            instructions.push_str(&skills);
         }
 
-        // Create memory
-        let memory = Memory::in_memory(self.memory_config);
+        // Create LLM provider
+        let llm = self
+            .provider
+            .unwrap_or_else(|| Arc::new(OpenAiProvider::new(self.llm_config)));
 
-        Ok(Agent::from_builder(
-            name,
-            instructions,
-            llm,
-            tool_registry,
-            memory,
-            self.config,
-        ))
+        // Fails on duplicate names and on names that providers reject.
+        let mut tools = ToolRegistry::new();
+        for tool in self.tools {
+            tools.try_register(tool)?;
+        }
+
+        for tool in self.controls.approvals.keys().filter(|t| !tools.has(t)) {
+            tracing::warn!(%tool, "a tool that needs approval is not registered (yet)");
+        }
+        self.controls.add_policies(self.policies)?;
+        if let Some(config) = self.context {
+            self.controls.set_context(config, llm.model())?;
+        }
+
+        let memory = match self.memory {
+            Some(memory) => memory,
+            None => Memory::try_in_memory(self.memory_config)?,
+        };
+
+        let id = uuid::Uuid::new_v4().to_string();
+        Ok(Agent {
+            engine: Arc::new(Engine {
+                session_id: self.session_id.unwrap_or_else(|| id.clone()),
+                id,
+                name,
+                instructions,
+                llm,
+                tools: RwLock::new(tools),
+                memory: Arc::new(RwLock::new(memory)),
+                config: self.config,
+                limits: self.limits,
+                controls: self.controls,
+            }),
+        })
     }
 }
 
 impl Default for AgentBuilder {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Wrapper to make Box<dyn Tool> implement Tool
-struct BoxedTool(Box<dyn Tool>);
-
-#[async_trait::async_trait]
-impl crate::tools::Tool for BoxedTool {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    fn description(&self) -> &str {
-        self.0.description()
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        self.0.parameters_schema()
-    }
-
-    async fn execute(&self, args: serde_json::Value) -> Result<serde_json::Value> {
-        self.0.execute(args).await
     }
 }
 
@@ -253,5 +481,39 @@ mod tests {
         assert_eq!(agent.name(), "test-agent");
         assert_eq!(agent.instructions(), "Be concise");
         assert_eq!(agent.model(), "gpt-4");
+    }
+
+    #[test]
+    fn build_rejects_settings_that_cannot_work() {
+        use std::time::Duration;
+        let bad: Vec<(&str, AgentBuilder)> = vec![
+            ("max_iterations", AgentBuilder::new().max_iterations(0)),
+            (
+                "max_parallel_tools",
+                AgentBuilder::new().max_parallel_tools(0),
+            ),
+            (
+                "tool_timeout",
+                AgentBuilder::new().tool_timeout(Duration::ZERO),
+            ),
+            ("model", AgentBuilder::new().model("  ")),
+            ("temperature", AgentBuilder::new().temperature(f32::NAN)),
+            ("temperature", AgentBuilder::new().temperature(-0.1)),
+            ("temperature", AgentBuilder::new().temperature(2.1)),
+            ("max_tokens", AgentBuilder::new().max_tokens(0)),
+        ];
+        for (setting, builder) in bad {
+            match builder.build() {
+                Err(Error::Config(message)) => assert!(message.contains(setting), "{message}"),
+                other => panic!("{setting} was accepted: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn model_settings_are_not_checked_for_an_injected_provider() {
+        let provider = Arc::new(crate::llm::MockLlmProvider::new());
+        let builder = AgentBuilder::new().llm_provider(provider).model("");
+        assert!(builder.build().is_ok());
     }
 }
