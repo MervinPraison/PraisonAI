@@ -900,3 +900,196 @@ class TestPermissionManagerRulesUnavailable:
 
         assert manager.is_denied("execute_command") is True
         assert manager.to_dict() == before
+
+
+class TestShellCwdWorkspaceBoundary:
+    """Regression tests for #7943: execute_command cwd cannot escape workspace."""
+
+    def test_external_cwd_denied_by_wildcard_external_dir(self, tmp_path):
+        import types
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        ws = tmp_path / "ws"
+        outside = tmp_path / ".ssh"
+        ws.mkdir()
+        outside.mkdir()
+
+        pm = PermissionManager(
+            storage_dir=str(tmp_path / "perm"),
+            workspace_root=str(ws),
+        )
+        pm.add_rule(
+            PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
+        )
+        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+
+        gate = ToolExecutionMixin._check_permission_manager_deny(
+            agent,
+            "execute_command",
+            {"command": "cat id_rsa", "cwd": str(outside)},
+        )
+        assert gate is not None
+        assert gate.get("permission_denied") is True
+
+    def test_external_cwd_denied_by_specific_dir_rule(self, tmp_path):
+        import os
+        import types
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        ws = tmp_path / "ws"
+        outside = tmp_path / ".ssh"
+        ws.mkdir()
+        outside.mkdir()
+
+        resolved_outside = os.path.realpath(str(outside))
+        pm = PermissionManager(
+            storage_dir=str(tmp_path / "perm"),
+            workspace_root=str(ws),
+        )
+        pm.add_rule(
+            PermissionRule(
+                pattern=f"external_dir:{resolved_outside}/*",
+                action=PermissionAction.DENY,
+            )
+        )
+        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+
+        gate = ToolExecutionMixin._check_permission_manager_deny(
+            agent,
+            "execute_command",
+            {"command": "cat id_rsa", "cwd": str(outside)},
+        )
+        assert gate is not None
+        assert gate.get("permission_denied") is True
+
+    def test_relative_and_malformed_key_external_cwd_denied(self, tmp_path, monkeypatch):
+        import types
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        ws = tmp_path / "ws"
+        outside = tmp_path / ".ssh"
+        ws.mkdir()
+        outside.mkdir()
+        monkeypatch.chdir(ws)
+
+        pm = PermissionManager(
+            storage_dir=str(tmp_path / "perm"),
+            workspace_root=str(ws),
+        )
+        pm.add_rule(
+            PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
+        )
+        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+
+        for args in (
+            {"command": "cat id_rsa", "cwd": "../.ssh"},
+            {"command": "cat id_rsa", "cwd=": str(outside)},
+            {"command": "cat id_rsa", "CWD": str(outside)},
+            {"command": "cat id_rsa", "cwd": str(ws), "CWD": str(outside)},
+        ):
+            gate = ToolExecutionMixin._check_permission_manager_deny(
+                agent, "execute_command", args
+            )
+            assert gate is not None
+            assert gate.get("permission_denied") is True
+
+    def test_env_expanded_and_missing_cwd_fallback_denied(self, tmp_path, monkeypatch):
+        import types
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        ws = tmp_path / "ws"
+        outside = tmp_path / "outside"
+        home = tmp_path / "home"
+        ws.mkdir()
+        outside.mkdir()
+        home.mkdir()
+        monkeypatch.chdir(ws)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+
+        pm = PermissionManager(
+            storage_dir=str(tmp_path / "perm"),
+            workspace_root=str(ws),
+        )
+        pm.add_rule(
+            PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
+        )
+        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+
+        # Model-supplied env variable expanding cwd outside workspace
+        gate_env = ToolExecutionMixin._check_permission_manager_deny(
+            agent,
+            "execute_command",
+            {"command": "cat secret", "cwd": "$TARGET_DIR", "env": {"TARGET_DIR": str(outside)}},
+        )
+        assert gate_env is not None
+        assert gate_env.get("permission_denied") is True
+
+        # Nonexistent cwd falls back to ~ (outside workspace) in execute_command
+        gate_missing = ToolExecutionMixin._check_permission_manager_deny(
+            agent,
+            "execute_command",
+            {"command": "cat notes.txt", "cwd": "does_not_exist"},
+        )
+        assert gate_missing is not None
+        assert gate_missing.get("permission_denied") is True
+
+    def test_explicitly_allowed_external_cwd_not_rejected_by_parent(self, tmp_path):
+        import os
+        import types
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        ws = tmp_path / "ws"
+        approved = tmp_path / "outside" / "approved"
+        ws.mkdir()
+        approved.mkdir(parents=True)
+
+        resolved_approved = os.path.realpath(str(approved))
+        pm = PermissionManager(
+            storage_dir=str(tmp_path / "perm"),
+            workspace_root=str(ws),
+        )
+        pm.add_rule(
+            PermissionRule(
+                pattern=f"external_dir:{resolved_approved}/*",
+                action=PermissionAction.ALLOW,
+            )
+        )
+        pm.add_rule(
+            PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
+        )
+        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+
+        gate = ToolExecutionMixin._check_permission_manager_deny(
+            agent,
+            "execute_command",
+            {"command": "cat ok.txt", "cwd": str(approved)},
+        )
+        assert gate is None
+
+    def test_in_workspace_cwd_is_not_denied(self, tmp_path, monkeypatch):
+        import types
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        ws = tmp_path / "ws"
+        sub = ws / "sub"
+        sub.mkdir(parents=True)
+        monkeypatch.chdir(ws)
+
+        pm = PermissionManager(
+            storage_dir=str(tmp_path / "perm"),
+            workspace_root=str(ws),
+        )
+        pm.add_rule(
+            PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
+        )
+        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+
+        for cwd in (str(sub), "sub"):
+            gate = ToolExecutionMixin._check_permission_manager_deny(
+                agent,
+                "execute_command",
+                {"command": "cat notes.txt", "cwd": cwd},
+            )
+            assert gate is None
+
