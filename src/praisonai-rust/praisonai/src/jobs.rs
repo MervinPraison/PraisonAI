@@ -59,6 +59,31 @@ pub enum JobsError {
     Decode(#[from] serde_json::Error),
 }
 
+impl JobsError {
+    /// How long to wait before repeating a request that failed for a passing
+    /// reason, or `None` if repeating it cannot help.
+    fn retry_delay(&self) -> Option<Duration> {
+        let seconds = match self {
+            Self::Transport(error) => {
+                (error.is_request() || error.is_body() || error.is_timeout()).then_some(1)?
+            }
+            Self::Http {
+                status,
+                retry_after,
+                ..
+            } => match status.as_u16() {
+                408 | 429 | 502..=504 => retry_after
+                    .as_deref()
+                    .and_then(|value| value.trim().parse().ok())
+                    .unwrap_or(1),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(Duration::from_secs(seconds.max(1)))
+    }
+}
+
 /// Body accepted by the Jobs submission endpoint.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -380,7 +405,11 @@ impl JobsClient {
                 .timeout(request_timeout)
                 .build()?,
             runs_url,
-            api_key: api_key.map(str::to_owned),
+            // A variable that is set but empty means "no key".
+            api_key: api_key
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned),
         })
     }
 
@@ -445,7 +474,12 @@ impl JobsClient {
     ///
     /// The total wait includes HTTP response bodies and delays between polls. A positive
     /// server `retry_after` controls the next poll, with a one-second interval otherwise.
-    /// Returns `Ok(None)` when the local deadline expires. Waiting never cancels the job.
+    /// Returns `Ok(None)` when the local deadline expires. Waiting never cancels the job,
+    /// and can be repeated.
+    ///
+    /// Once the job has been seen, polls that fail for a passing reason (connection
+    /// errors, request timeouts, HTTP 408, 429, 502, 503 and 504) are repeated until the
+    /// deadline, so a server restart does not end a long wait.
     ///
     /// ```no_run
     /// use std::time::Duration;
@@ -462,30 +496,49 @@ impl JobsClient {
     ///
     /// # Errors
     ///
-    /// Propagates errors from [Self::status], including individual HTTP request timeouts.
+    /// Any error of the first poll, so that a wrong URL fails at once. Later, errors
+    /// that repeating cannot fix, or the last one if polls still fail at the deadline.
     pub async fn wait(
         &self,
         job_id: &str,
         max_wait: Duration,
     ) -> Result<Option<JobStatusResponse>, JobsError> {
         let started = Instant::now();
-        timeout(max_wait, async {
+        let mut seen = false;
+        let mut last_error = None;
+        let outcome = timeout(max_wait, async {
             while started.elapsed() < max_wait {
-                let job = self.status(job_id).await?;
-                match job.status {
-                    JobStatus::Succeeded | JobStatus::Failed | JobStatus::Cancelled => {
-                        return Ok(Some(job));
+                let delay = match self.status(job_id).await {
+                    Ok(job) => {
+                        seen = true;
+                        last_error = None;
+                        match job.status {
+                            JobStatus::Succeeded | JobStatus::Failed | JobStatus::Cancelled => {
+                                return Ok(Some(job));
+                            }
+                            JobStatus::Queued | JobStatus::Running => {
+                                Duration::from_secs(job.retry_after.unwrap_or(1).max(1))
+                            }
+                        }
                     }
-                    JobStatus::Queued | JobStatus::Running => {
-                        let seconds = job.retry_after.unwrap_or(1).max(1);
-                        sleep(Duration::from_secs(seconds)).await;
-                    }
-                }
+                    Err(error) => match error.retry_delay() {
+                        Some(delay) if seen => {
+                            last_error = Some(error);
+                            delay
+                        }
+                        _ => return Err(error),
+                    },
+                };
+                sleep(delay).await;
             }
             Ok(None)
         })
         .await
-        .unwrap_or(Ok(None))
+        .unwrap_or(Ok(None));
+        match (outcome, last_error) {
+            (Ok(None), Some(error)) => Err(error),
+            (outcome, _) => outcome,
+        }
     }
 
     /// Retrieves a terminal job's result. The server returns HTTP 409 while it is still running or queued.
