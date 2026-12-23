@@ -1,7 +1,9 @@
 """On Windows, npx/npm are .cmd scripts that Popen cannot find without a full path."""
 import os
 import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -10,6 +12,15 @@ from praisonai_mcp.connect import probe
 
 NPX_CMD = r"C:\Program Files\nodejs\npx.cmd"
 NPX_SH = r"C:\Program Files\nodejs\npx"  # extension-less shell script next to npx.cmd
+
+
+@pytest.fixture(autouse=True)
+def mock_windows_lookup_policy(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "_winapi",
+        SimpleNamespace(NeedCurrentDirectoryForExePath=lambda command: False),
+    )
 
 
 def _which(name, *args, **kwargs):
@@ -44,7 +55,7 @@ def test_resolve_argv_checks_path_order_before_extension_order(
         candidate = Path(name)
         paths = (
             (first / candidate, second / candidate)
-            if candidate.parent == Path(".")
+            if not os.path.dirname(name)
             else (candidate,)
         )
         return next((str(path) for path in paths if path in launchers), None)
@@ -55,6 +66,63 @@ def test_resolve_argv_checks_path_order_before_extension_order(
         str(expected),
         "ordinary value",
     ]
+
+
+@pytest.mark.parametrize(
+    ("version", "policy_allows_cwd", "cwd_in_path", "select_local"),
+    [
+        ((3, 11), False, False, True),
+        ((3, 11), False, True, False),
+        ((3, 12), True, False, True),
+        ((3, 12), True, True, True),
+        ((3, 12), False, False, False),
+        ((3, 12), False, True, False),
+    ],
+)
+def test_resolve_argv_observes_windows_current_directory_policy(
+    monkeypatch, tmp_path, version, policy_allows_cwd, cwd_in_path, select_local
+):
+    work = tmp_path / "work"
+    work.mkdir()
+    tools = tmp_path / "tools"
+    local_cmd = work / "server.CMD"
+    path_exe = tools / "server.EXE"
+    launchers = {local_cmd, path_exe}
+    search_path = [str(tools)]
+    if cwd_in_path:
+        search_path.append(os.curdir)
+    monkeypatch.setenv("PATH", os.pathsep.join(search_path))
+    monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(probe, "_is_windows", lambda: True)
+    monkeypatch.setattr(probe, "sys", SimpleNamespace(version_info=version))
+    monkeypatch.setitem(
+        sys.modules,
+        "_winapi",
+        SimpleNamespace(NeedCurrentDirectoryForExePath=lambda command: policy_allows_cwd),
+    )
+
+    def which(name):
+        candidate = Path(name).absolute()
+        return str(candidate) if candidate in launchers else None
+
+    monkeypatch.setattr(probe.shutil, "which", which)
+    expected = local_cmd if select_local else path_exe
+    assert probe._resolve_argv(["server", "ordinary value"]) == [
+        str(expected),
+        "ordinary value",
+    ]
+
+
+def test_resolve_argv_leaves_bare_command_when_windows_path_is_empty(monkeypatch):
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("PATHEXT", ".CMD")
+    monkeypatch.setattr(probe, "_is_windows", lambda: True)
+    which = mock.Mock(return_value=NPX_CMD)
+    monkeypatch.setattr(probe.shutil, "which", which)
+
+    assert probe._resolve_argv(["npx"]) == ["npx"]
+    which.assert_not_called()
 
 
 def test_resolve_argv_keeps_explicit_extension_on_windows():

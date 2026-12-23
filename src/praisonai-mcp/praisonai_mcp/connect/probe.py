@@ -19,6 +19,7 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -68,6 +69,23 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+def _windows_command_directories(command: str) -> List[str]:
+    """Follow shutil.which's current-directory policy for bare commands."""
+    if os.environ.get("PATH") == "":
+        return []
+
+    directories = os.get_exec_path()
+    if sys.version_info < (3, 12):
+        include_current = os.curdir not in directories
+    else:
+        from _winapi import NeedCurrentDirectoryForExePath
+
+        include_current = NeedCurrentDirectoryForExePath(command)
+    if include_current:
+        directories.insert(0, os.curdir)
+    return directories
+
+
 def _resolve_argv(argv: List[str]) -> List[str]:
     """Resolve the command to a real executable file so Windows can launch it.
 
@@ -75,8 +93,9 @@ def _resolve_argv(argv: List[str]) -> List[str]:
     ``subprocess.Popen`` does not search ``PATHEXT``, so ``["npx", ...]``
     fails with ``WinError 2``. A bare ``shutil.which("npx")`` can also return
     the extension-less shell script that ships next to ``npx.cmd``, which
-    fails with ``WinError 193``. For a bare name, search each PATH directory
-    in order, considering directly launchable PATHEXT extensions within it.
+    fails with ``WinError 193``. For a bare name, keep the Windows
+    current-directory policy and check each search directory in order,
+    considering directly launchable PATHEXT extensions within it.
     Elsewhere, or when nothing is found, the command is left unchanged.
     """
     if not _is_windows() or not argv or not argv[0]:
@@ -96,7 +115,7 @@ def _resolve_argv(argv: List[str]) -> List[str]:
         else:
             candidates = (
                 os.path.join(directory or os.curdir, name)
-                for directory in os.get_exec_path()
+                for directory in _windows_command_directories(cmd)
                 for name in names
             )
     for candidate in candidates:
