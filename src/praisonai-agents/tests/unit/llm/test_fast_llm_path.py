@@ -1075,14 +1075,16 @@ def test_only_loaders_that_may_patch_the_sdk_count(unloaded_sdk, package, hooked
 
 @pytest.mark.parametrize("registry,attr", [
     ("wrapt.importer", "_post_import_hooks"), ("newrelic.api.import_hook", "_import_hooks")])
+@pytest.mark.parametrize("target", ["openai.resources.chat.completions", "httpcore._sync.connection_pool"])
 @pytest.mark.parametrize("openai_loaded", [False, True])
-def test_hook_waiting_for_an_sdk_submodule_is_noticed(monkeypatch, unloaded_sdk, registry, attr, openai_loaded):
+def test_hook_waiting_for_an_sdk_submodule_is_noticed(
+        monkeypatch, unloaded_sdk, registry, attr, openai_loaded, target):
     hooks = {"redis": [print]}
     monkeypatch.setitem(sys.modules, registry, types.SimpleNamespace(**{attr: hooks}))
     if openai_loaded:  # it loads its resources only when they are used
         monkeypatch.setitem(sys.modules, "openai", types.ModuleType("openai"))
     assert not _fast_client._sdk_patched()
-    hooks["openai.resources.chat.completions"] = [print]  # after the first call, by the same finder
+    hooks[target] = [print]  # after the first call, by the same finder
     assert _fast_client._sdk_patched()
 
 

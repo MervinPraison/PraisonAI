@@ -142,7 +142,7 @@ def _import_hooked():
     """Whether an import hook waits for the SDK to load, as ddtrace and New Relic set up to patch it then."""
     global _probed
     import sys
-    sdk = ("openai", "httpx", "httpx2")
+    sdk = ("openai", "httpx", "httpx2", "httpcore", "httpcore2")
     # wrapt and New Relic also hook submodules, which cannot be located without importing openai
     for registry, attr in (("wrapt.importer", "_post_import_hooks"), ("newrelic.api.import_hook", "_import_hooks")):
         pending = getattr(sys.modules.get(registry), attr, None) or ()
