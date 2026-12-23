@@ -13232,7 +13232,9 @@ class WebSocketGateway:
             await self.reload_config(watch.path)
         except Exception as exc:
             logger.error("Config reload failed, keeping last-known-good: %s", exc)
-            self._record_reload_status("failed", error=str(exc))
+            self._record_reload_status(
+                "failed", error="Config reload failed. See the gateway logs for details."
+            )
 
     async def _watch_config_event_driven(
         self, config_path: str, debounce: float = 1.0, *, poll_interval: float = 5.0,

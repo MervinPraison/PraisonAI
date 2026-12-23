@@ -258,3 +258,22 @@ async def test_watcher_detects_retargeted_include_alias(tmp_path, monkeypatch, b
         watch.cancel()
         with suppress(asyncio.CancelledError):
             await watch
+
+
+@pytest.mark.asyncio
+async def test_watcher_records_operator_message_for_unexpected_reload_failure(tmp_path, monkeypatch):
+    from praisonai_bot.gateway._config_watch import ConfigWatch
+
+    root = tmp_path / "gateway.yaml"
+    root.write_text("gateway: {drain_timeout: 2}\n", encoding="utf-8")
+    watch = ConfigWatch(str(root))
+    gateway = WebSocketGateway()
+
+    async def fail_reload(path):
+        raise RuntimeError("validation service unavailable")
+
+    monkeypatch.setattr(gateway, "reload_config", fail_reload)
+    root.write_text("gateway: {drain_timeout: 40}\n", encoding="utf-8")
+    await gateway._reload_watched_config(watch, debounce=0)
+    assert gateway._reload_status.last_result == "failed"
+    assert gateway._reload_status.error == "Config reload failed. See the gateway logs for details."
