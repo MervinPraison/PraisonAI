@@ -281,7 +281,10 @@ def _run_acp(acp_args):
 
 
 class PraisonAI:
-    def __init__(self, agent_file="agents.yaml", framework="", auto=False, init=False, agent_yaml=None, tools=None):
+    def __init__(
+        self, agent_file="agents.yaml", framework="", auto=False, init=False,
+        agent_yaml=None, tools=None, *, _lazy_config_list=False,
+    ):
         """
         Initialize the PraisonAI object with default parameters.
         """
@@ -296,6 +299,9 @@ class PraisonAI:
             _ensure_telemetry_defaults()
         self.agent_yaml = agent_yaml
         self._interactive_mode = False  # Flag for interactive TUI mode
+        if not _lazy_config_list:
+            # Legacy callers get a snapshot of the constructor's environment.
+            _ = self.config_list
         self.agent_file = agent_file
         self.framework = framework
         
@@ -313,12 +319,9 @@ class PraisonAI:
 
     @cached_property
     def config_list(self):
-        """AutoGen-style LLM config, resolved from the environment on first use.
-
-        A direct prompt never reads it, and resolving it can import litellm to
-        pick a default model.
-        """
+        """Resolve the AutoGen-style config used by framework and YAML runs."""
         from praisonai_code.llm.config import build_config_list
+
         return build_config_list()
 
     def run(self):

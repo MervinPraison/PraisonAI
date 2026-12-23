@@ -2709,10 +2709,10 @@ def _run_prompt(
     _manifest_session = None
 
     try:
-        # Handle session continuity first (before any execution mode)
+        # Plain prompts may finish without consulting the legacy model config.
         from praisonai_code.cli.main import PraisonAI
-        
-        praison = PraisonAI()
+
+        praison = PraisonAI(_lazy_config_list=True)
         
         if model:
             praison.config_list[0]['model'] = model

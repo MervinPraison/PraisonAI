@@ -280,29 +280,3 @@ def test_load_from_litellm_prefers_metadata_and_falls_back_to_modern_heuristics(
         assert loaded[mid].supports_tools is True
         assert loaded[mid].supports_vision is True
         assert loaded[mid].supports_reasoning is True
-
-
-def _tied(*ids):
-    return [
-        ModelInfo(id=i, provider="anthropic", max_context=1000000, supports_tools=True)
-        for i in ids
-    ]
-
-
-def test_best_available_prefers_the_fixed_default_on_a_tie():
-    # litellm lists models in a random order, so a tie must not depend on it.
-    from praisonai_code.llm.catalogue import PROVIDER_ENV_CATALOGUE
-
-    default = PROVIDER_ENV_CATALOGUE["anthropic"][1].rsplit("/", 1)[-1]
-    ids = ["claude-other-a", default, "claude-other-b"]
-    for order in (ids, ids[::-1], [ids[2], ids[0], ids[1]]):
-        assert _catalogue_with(_tied(*order)).best_available("anthropic") == default
-
-
-def test_best_available_still_prefers_a_better_model_to_the_fixed_default():
-    from praisonai_code.llm.catalogue import PROVIDER_ENV_CATALOGUE
-
-    default = PROVIDER_ENV_CATALOGUE["anthropic"][1].rsplit("/", 1)[-1]
-    models = _tied(default, "claude-better")
-    models[1].supports_reasoning = True
-    assert _catalogue_with(models).best_available("anthropic") == "claude-better"

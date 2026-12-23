@@ -10,12 +10,9 @@ import re
 import json
 import time
 import difflib
-import uuid
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass, asdict
-
-from praisonai_code import __version__
 
 
 @dataclass
@@ -411,16 +408,6 @@ def _rank_score(model: "ModelInfo") -> tuple:
     )
 
 
-def _litellm_version() -> Optional[str]:
-    """Return the installed litellm version without importing it (that takes seconds)."""
-    try:
-        from importlib.metadata import version
-
-        return version("litellm")
-    except Exception:
-        return None
-
-
 class ModelCatalogue:
     """
     Model catalogue with litellm integration and caching.
@@ -541,13 +528,9 @@ class ModelCatalogue:
             # Error loading from litellm, fall back
             return None
     
-    def _load_from_cache(self, allow_expired: bool = False) -> Optional[List[ModelInfo]]:
+    def _load_from_cache(self) -> Optional[List[ModelInfo]]:
         """
         Load models from cache if valid.
-        
-        Args:
-            allow_expired: Also accept a cache older than the TTL when the
-                installed litellm and praisonai-code are the ones that wrote it.
         
         Returns:
             List of ModelInfo objects or None if cache invalid/missing
@@ -558,67 +541,43 @@ class ModelCatalogue:
         try:
             # Check cache age
             cache_age = time.time() - self.cache_file.stat().st_mtime
-            expired = cache_age > self.cache_ttl
-            if expired and not allow_expired:
+            if cache_age > self.cache_ttl:
                 return None
             
             # Load cache
             with open(self.cache_file, 'r') as f:
                 data = json.load(f)
             
-            if expired:
-                written_by = data.get("litellm_version")
-                if not written_by or written_by != _litellm_version():
-                    return None
-                # The cache also holds this package's own FALLBACK_MODELS.
-                if data.get("praisonai_code_version") != __version__:
-                    return None
-            
             models = []
             for item in data.get("models", []):
                 models.append(ModelInfo(**item))
             
-            return models or None
+            return models
             
         except Exception:
             return None
     
     def _save_to_cache(self, models: List[ModelInfo]) -> bool:
-        """Save models to cache. Returns ``True`` on a successful write.
-
-        The file is swapped in whole, so another process never reads half of it.
-        """
+        """Save models to cache. Returns ``True`` on a successful write."""
         try:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             
             data = {
                 "timestamp": time.time(),
-                "litellm_version": _litellm_version(),
-                "praisonai_code_version": __version__,
                 "models": [m.to_dict() for m in models],
             }
             
-            tmp = self.cache_dir / f"models.{uuid.uuid4().hex}.tmp"
-            try:
-                with open(tmp, 'w') as f:
-                    json.dump(data, f, indent=2)
-                os.replace(tmp, self.cache_file)
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
+            with open(self.cache_file, 'w') as f:
+                json.dump(data, f, indent=2)
             return True
                 
         except Exception:
             # Ignore cache write errors
             return False
     
-    def _get_models(self, allow_expired: bool = False) -> List[ModelInfo]:
+    def _get_models(self) -> List[ModelInfo]:
         """
         Get models from cache, litellm, or fallback.
-        
-        Args:
-            allow_expired: Take an expired cache from the installed litellm
-                rather than import litellm to rebuild it.
         
         Returns:
             List of available models
@@ -627,10 +586,7 @@ class ModelCatalogue:
             return self._models
         
         # Try cache first
-        models = self._load_from_cache(allow_expired)
-        if models and allow_expired:
-            # Not kept on the instance: a later list or check needs a fresh one.
-            return models
+        models = self._load_from_cache()
         
         # Try litellm if cache miss
         if models is None:
@@ -674,9 +630,7 @@ class ModelCatalogue:
         
         return [m.to_dict() for m in models]
 
-    def rank_models(
-        self, provider: Optional[str] = None, *, allow_expired: bool = False
-    ) -> List[ModelInfo]:
+    def rank_models(self, provider: Optional[str] = None) -> List[ModelInfo]:
         """Return catalogued models ordered best-first for an agentic default.
 
         Ranking is capability-weighted (tool-use, context size, reasoning,
@@ -684,10 +638,9 @@ class ModelCatalogue:
         ``-mini``/nano-class ids de-prioritised, and non-chat models
         (embeddings/rerankers/speech/…) excluded so the default is always a
         usable chat model. When ``provider`` is given, only that provider's
-        models are considered. ``allow_expired`` ranks an expired cache instead
-        of importing litellm to refresh it.
+        models are considered.
         """
-        models = self._get_models(allow_expired)
+        models = self._get_models()
         if provider:
             # ``litellm`` labels Gemini models under the ``google`` provider
             # while the credential catalogue uses ``gemini`` (and vice-versa);
@@ -712,25 +665,9 @@ class ModelCatalogue:
         Used to replace a fixed, often-weak per-provider representative with the
         most *capable* model reachable from the present credential, using the
         capability metadata the catalogue already loads.
-
-        Runs before the first answer, so an expired cache from the installed
-        litellm is used as it is, since rebuilding it takes seconds. Models that
-        litellm publishes online in between are picked up at the next upgrade, or
-        when the model list or a name check refreshes the cache.
         """
-        ranked = self.rank_models(provider=provider, allow_expired=True)
-        if not ranked:
-            return None
-        # Many models can share the top score, and litellm lists them in a random
-        # order. Prefer the provider's fixed default, so the pick is not a lottery.
-        fixed = PROVIDER_ENV_CATALOGUE.get(provider.lower(), ((), "", ""))[1]
-        top = _rank_score(ranked[0])
-        for model in ranked:
-            if _rank_score(model) != top:
-                break
-            if model.id.rsplit("/", 1)[-1] == fixed.rsplit("/", 1)[-1]:
-                return model.id
-        return ranked[0].id
+        ranked = self.rank_models(provider=provider)
+        return ranked[0].id if ranked else None
 
     def refresh(self) -> Dict[str, Any]:
         """Rebuild the capability catalogue cache from litellm on demand.

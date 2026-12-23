@@ -93,6 +93,13 @@ def _build_provider_defaults() -> tuple:
 _PROVIDER_DEFAULTS = _build_provider_defaults()
 
 
+def _first_configured_provider() -> tuple[str, str] | None:
+    return next(
+        ((key_var, model) for key_var, model in _PROVIDER_DEFAULTS if os.environ.get(key_var)),
+        None,
+    )
+
+
 def _load_model_catalogue():
     """Load model catalogue for optional validation."""
     try:
@@ -137,7 +144,7 @@ def _best_available_for_key(key_var: str, representative: str) -> str:
 
 
 def default_model_for_available_provider(
-    *, validate: bool = False, ranked: bool = True
+    *, validate: bool = False
 ) -> str:
     """
     Choose a default model that matches an available provider credential.
@@ -147,26 +154,20 @@ def default_model_for_available_provider(
     provider whose credential is present, the best-ranked (most capable) model
     is chosen over the fixed representative. When no supported provider
     credential is present, falls back to ``_DEFAULT_MODEL``.
-
-    ``ranked=False`` returns the fixed representative instead. It names the same
-    provider without reading the model catalogue, which can import litellm.
     """
     catalogue = _load_model_catalogue() if validate else None
 
-    for key_var, model in _PROVIDER_DEFAULTS:
-        if not os.environ.get(key_var):
-            continue
-        if ranked:
-            model = _best_available_for_key(key_var, model)
-        if catalogue is not None:
-            bare = model.split("/", 1)[-1]
-            try:
-                catalogue.validate_model(bare)
-            except Exception:
-                pass
-        return model
-
-    return _DEFAULT_MODEL
+    configured = _first_configured_provider()
+    if configured is None:
+        return _DEFAULT_MODEL
+    model = _best_available_for_key(*configured)
+    if catalogue is not None:
+        bare = model.split("/", 1)[-1]
+        try:
+            catalogue.validate_model(bare)
+        except Exception:
+            pass
+    return model
 
 
 def has_provider_credential() -> bool:
