@@ -27,3 +27,13 @@ loop.start()  # optional daemon
 ```
 
 The wrapper host calls `ensure_schedule_runner()` which starts `ScheduleLoop` when the scheduler optional dependency is available.
+# Previewing a stored schedule
+
+Run `praisonai schedule preview my-job --count 5` to see estimated upcoming
+times and the effective timezone. Add `--json` for machine-readable output.
+Paused jobs are shown as if resumed; preview does not change or execute them.
+It reads the current config-backed store; legacy `jobs.json` must first be
+migrated by the normal scheduler startup.
+Actual execution can differ because of downtime, execution duration, conditions,
+misfires and retries. The estimate assumes each projected occurrence is claimed
+on time and stops at the configured run count or end time.

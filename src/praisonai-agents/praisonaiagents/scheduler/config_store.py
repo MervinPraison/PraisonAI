@@ -57,6 +57,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
         # release them. Cross-process leases live in the persisted job
         # (``lease_until`` / ``lease_owner``) which is the source of truth.
         self._held_leases: Dict[str, str] = {}
+        self._pending_outcomes: Dict[tuple[str, str], tuple[ScheduleJob, float, bool]] = {}
         self._default_timezone: Optional[str] = None
         self._load()
         self._load_history()
@@ -84,27 +85,19 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             # for this job (written by a concurrent ``claim_due``) so a plain
             # ``update`` from a stale in-memory copy cannot silently drop it.
             self._reload_locked()
-            existing = self._jobs.get(job.id)
-            if existing is not None:
-                if not getattr(job, "_lease_until", 0.0):
-                    job._lease_until = getattr(existing, "_lease_until", 0.0) or 0.0
-                    job._lease_owner = getattr(existing, "_lease_owner", None)
+            self._preserve_claim(job)
             self._jobs[job.id] = job
             self._save()
 
     def remove(self, job_id: str) -> bool:
-        removed = None
-        with self._lock, self._file_lock():
-            self._reload_locked()
-            if job_id in self._jobs:
-                removed = self._jobs.pop(job_id)
-                # Drop any per-job scratchpad so a deleted job leaves no state.
-                self._job_state.pop(job_id, None)
-                self._save()
-        if removed is None:
-            return False
-        emit_schedule_remove(removed)
-        return True
+        return self._persist_completion(job_id)
+
+    def _retire_state(self, job_id: str, completed: Optional[ScheduleJob]) -> None:
+        state = self._job_state.pop(job_id, {})
+        if completed is not None:
+            # Gateway recovery runs after mark_run. Keep its incident local
+            # to the retiring run, never visible to a replacement schedule.
+            completed._retired_state = state
 
     def remove_by_name(self, name: str, principal: Optional[str] = None) -> bool:
         """Remove a job by name, optionally scoped to ``principal``.
@@ -159,6 +152,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
         next runs at its following slot. Losers of the race simply do not see
         the job in their returned list.
         """
+        blocked = self._retry_pending_outcomes()
         claimed: List[ScheduleJob] = []
         # Spent jobs retired by this claim. Emitted after the lock below.
         auto_removed: List[ScheduleJob] = []
@@ -173,6 +167,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             # ``run_count`` is counted at claim; flag it so ``mark_run`` does
             # not double-count the same fire.
             job._run_counted = True
+            self._snapshot_claim(job)
             self._held_leases[job.id] = owner_id
             claimed.append(job)
 
@@ -181,7 +176,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             self._reload_locked()
             changed = False
             for job in list(self._jobs.values()):
-                if not job.enabled:
+                if not job.enabled or job.id in blocked:
                     continue
                 state = _lease_state(job, now, owner_id)
                 if state == "busy" or (
@@ -214,7 +209,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
                     # still be retired (not left lingering in listings) and
                     # never fired. It is removed here without being claimed so
                     # there is no final stale send.
-                    if job.should_retire(now):
+                    if job.should_retire(now, self._default_timezone):
                         auto_removed.append(self._jobs.pop(job.id))
                         self._job_state.pop(job.id, None)
                         changed = True
@@ -232,7 +227,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
                 # Win the claim: pre-advance + lease atomically.
                 job.last_run_at = now
                 job.run_count += 1
-                if job.should_retire(now):
+                if job.should_retire(now, self._default_timezone):
                     # Spent: keep it (leased) so a crash cannot lose it.
                     job._retiring = 1
                 take(job)
@@ -370,14 +365,14 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             state = self._job_state.get(job_id)
             return copy.deepcopy(state) if isinstance(state, dict) else {}
 
-    def set_state(self, job_id: str, state: Dict) -> None:
+    def set_state(self, job_id: str, state: Dict, *, claim: Optional[ScheduleJob] = None) -> None:
         """Persist ``state`` for ``job_id`` under the ``job_state`` key.
 
         Size-capped: a serialised state larger than ``_MAX_STATE_BYTES`` is
         rejected (prior state kept) so a runaway write cannot grow config.yaml
         unbounded. An empty/falsy ``state`` clears the entry.
         """
-        if not state:
+        if not state and claim is None:
             self.clear_state(job_id)
             return
         if not isinstance(state, dict):
@@ -399,7 +394,16 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             return
         with self._lock, self._file_lock():
             self._reload_locked()
-            self._job_state[job_id] = copy.deepcopy(state)
+            if claim is not None:
+                current = self._jobs.get(job_id)
+                if (current is None or current.created_at != claim.created_at
+                        or current._lease_owner != claim._lease_owner
+                        or current._lease_until != claim._lease_until):
+                    return
+            if state:
+                self._job_state[job_id] = copy.deepcopy(state)
+            else:
+                self._job_state.pop(job_id, None)
             self._save()
 
     def clear_state(self, job_id: str) -> None:

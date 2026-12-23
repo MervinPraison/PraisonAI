@@ -101,13 +101,15 @@ class ScheduleRunner:
             duration: Wall-clock seconds for execution.
             delivered: Whether result was delivered to a channel bot.
         """
+        counted = getattr(job, "_run_counted", False)
+        claimed_at = job.last_run_at if counted else None
         job.last_run_at = time.time()
         # Count this fire exactly once. An atomic ``claim_due`` already
         # incremented ``run_count`` when it reserved the job (so
         # ``should_retire()`` can mark a spent job as retiring); it flags the
         # job with ``_run_counted`` so we do not double-count here. The non-atomic ``get_due_jobs`` path never sets that flag, so
         # ``mark_run`` remains the single incrementer there.
-        if getattr(job, "_run_counted", False):
+        if counted:
             job._run_counted = False
         else:
             job.run_count += 1
@@ -127,7 +129,10 @@ class ScheduleRunner:
         # The run already happened (its claim was persisted), so a failed write
         # here is reported, not raised: one bad write must not stop the loop.
         try:
-            if not job.should_retire(job.last_run_at):
+            finish_claim = getattr(self._store, "finish_claim", None)
+            if counted and callable(finish_claim):
+                finish_claim(job, claimed_at, failed=status == "failed")
+            elif not job.should_retire(job.last_run_at, getattr(self._store, "_default_timezone", None)):
                 self._store.update(job)
             elif status != "failed":
                 self._store.remove(job.id)
@@ -218,4 +223,4 @@ class ScheduleRunner:
     # ── internals ────────────────────────────────────────────────────
 
     def _is_due(self, job: ScheduleJob, now: float) -> bool:
-        return _is_due_shared(job, now)
+        return _is_due_shared(job, now, getattr(self._store, "_default_timezone", None))

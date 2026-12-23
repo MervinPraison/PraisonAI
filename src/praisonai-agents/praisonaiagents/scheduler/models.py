@@ -505,7 +505,7 @@ class ScheduleJob:
 
     # ── bounded-run retirement ───────────────────────────────────────
 
-    def should_retire(self, now: Optional[float] = None) -> bool:
+    def should_retire(self, now: Optional[float] = None, default_timezone: Optional[str] = None) -> bool:
         """Return ``True`` when the job has met a stop condition and is spent.
 
         The single source of truth for "auto-remove this job now?", shared by
@@ -529,29 +529,18 @@ class ScheduleJob:
             now: Epoch to evaluate ``until`` against. When ``None`` the
                 ``until`` check is skipped (callers that only ran a job and
                 want the run-count/one-shot decision).
+            default_timezone: Store timezone for a naive end time without a schedule zone.
         """
         # A one-shot that has not fired yet is waiting, not spent.
         if self.delete_after_run and self.run_count > 0:
             return True
         if self.max_runs is not None and self.run_count >= self.max_runs:
             return True
-        if now is not None and self.until is not None:
-            # Fail safe: a stop bound that cannot be evaluated must retire the
-            # job (never run forever). Import lazily to keep models.py free of
-            # the timezone helpers at import time.
-            from datetime import datetime
-            from .due import localize_wall_clock
+        if now is None or self.until is None:
+            return False
+        from .due import past_until
 
-            try:
-                until_ts = localize_wall_clock(
-                    datetime.fromisoformat(self.until),
-                    self.schedule.tz,
-                ).timestamp()
-            except (ValueError, TypeError):
-                return True
-            if now >= until_ts:
-                return True
-        return False
+        return past_until(self, now, default_timezone)
 
     # ── serialisation ────────────────────────────────────────────────
 
