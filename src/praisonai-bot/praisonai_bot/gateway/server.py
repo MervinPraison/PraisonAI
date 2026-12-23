@@ -2654,7 +2654,7 @@ class WebSocketGateway:
                     {"error": "request_id is required"}, status_code=400,
                 )
 
-            from praisonaiagents.approval.utils import explicit_approval, explicit_flag
+            from ..bots._approval_base import explicit_approval, explicit_flag
 
             approved = explicit_approval(body.get("approved", False))
             resolution = Resolution(

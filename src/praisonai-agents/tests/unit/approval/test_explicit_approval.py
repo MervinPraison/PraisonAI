@@ -4,8 +4,14 @@
 authorise the gated tool. These tests lock the fail-closed coercion.
 """
 
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
 from praisonaiagents.approval import ApprovalDecision, ApprovalRequest
 from praisonaiagents.approval.backends import CallbackBackend
+from praisonaiagents.approval.registry import ApprovalRegistry
 from praisonaiagents.approval.utils import explicit_approval, explicit_flag
 
 
@@ -50,3 +56,20 @@ def test_callback_backend_awaits_async_denial():
     request = ApprovalRequest(tool_name="deploy", arguments={}, risk_level="high")
     decision = backend.request_approval_sync(request)
     assert decision.approved is False
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_registry_needs_explicit_approval_from_custom_decision_object(is_async):
+    """A backend may return its own decision object, which is never coerced."""
+    class Backend:
+        async def request_approval(self, request):
+            return SimpleNamespace(approved="false", scope="session", reason="")
+
+    registry = ApprovalRegistry()
+    registry.set_backend(Backend())
+    if is_async:
+        asyncio.run(registry.approve_async("ops", "deploy", {}, force=True))
+    else:
+        registry.approve_sync("ops", "deploy", {}, force=True)
+    assert not registry.is_already_approved("deploy", {}, "ops")
+    assert not registry._is_session_scoped("ops", "deploy", {})

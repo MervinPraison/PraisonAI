@@ -32,10 +32,10 @@ from typing import Any, Dict, Iterable, Optional
 from ._approval_base import (
     DEFAULT_APPROVAL_TIMEOUT,
     DurableApprovalMixin,
+    explicit_approval,
     is_authorized_actor,
     normalize_approvers,
 )
-from praisonaiagents.approval.utils import explicit_approval
 
 logger = logging.getLogger(__name__)
 

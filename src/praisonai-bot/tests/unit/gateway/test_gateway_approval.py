@@ -99,7 +99,7 @@ async def test_exec_approval_manager():
 
 @pytest.mark.asyncio
 async def test_denial_with_allow_always_does_not_grant():
-    mgr = ExecApprovalManager()
+    mgr = ExecApprovalManager(durable=False)
     req_id, future = await mgr.register(
         tool_name="deploy", arguments={"target": "prod"}, risk_level="high", agent_name="ops"
     )
