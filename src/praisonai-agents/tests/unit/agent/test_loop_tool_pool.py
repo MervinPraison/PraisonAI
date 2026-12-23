@@ -15,6 +15,27 @@ from praisonaiagents.agent import tool_execution
 from praisonaiagents.hooks import HookRegistry
 
 
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path, monkeypatch):
+    """No developer configuration in, no files in the checkout out."""
+    from praisonaiagents import paths
+    from praisonaiagents.config.loader import clear_config_cache
+
+    for name in [n for n in os.environ if n.startswith("PRAISONAI_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.chdir(tmp_path)
+    paths._clear_cache()
+    clear_config_cache()
+    yield
+    monkeypatch.undo()
+    paths._clear_cache()
+    clear_config_cache()
+
+
 def _agent(name, tool):
     return Agent(name=name, instructions="x", tools=[tool], llm="gpt-4o-mini", hooks=HookRegistry())
 
@@ -141,11 +162,19 @@ def test_cancelling_drops_a_queued_call(monkeypatch):
         while not started.is_set():
             await asyncio.sleep(0.01)
         second = asyncio.create_task(_agent("q", queued).execute_tool_async("queued", {}))
-        await asyncio.sleep(0.3)
+        # The only worker is busy, so a submitted call must show up in the queue.
+        pool = tool_execution._loop_tool_pool()
+        deadline = time.monotonic() + 20
+        while pool._work_queue.qsize() == 0:
+            assert time.monotonic() < deadline, "the second call was never queued"
+            await asyncio.sleep(0.01)
         second.cancel()
         with pytest.raises(asyncio.CancelledError):
             await second
         release.set()
+        # One worker takes work in order: once this no-op is done, the
+        # cancelled call has had its turn.
+        await asyncio.get_running_loop().run_in_executor(pool, lambda: None)
         return await first
 
     try:
@@ -155,28 +184,128 @@ def test_cancelling_drops_a_queued_call(monkeypatch):
     assert ran == []
 
 
-def _tool_threads():
-    return [t for t in threading.enumerate() if t.name.startswith("praisonai-tool")]
+def _threads_gone(threads, timeout=20):
+    deadline = time.monotonic() + timeout
+    for thread in threads:
+        thread.join(max(0, deadline - time.monotonic()))
+    return not any(thread.is_alive() for thread in threads)
 
 
-def test_repeated_loops_do_not_pile_up_threads():
+def _recorder(threads, then=lambda: None):
     def quick(n: int = 0) -> str:
         """quick"""
+        threads.add(threading.current_thread())
+        then()
         return "ok"
+    return quick
 
-    agent = _agent("r", quick)
+
+@pytest.fixture
+def no_gc():
+    """Clean-up must not depend on the garbage collector."""
     gc.collect()
-    before = len(_tool_threads())
-    gc.disable()  # the clean-up must not depend on the garbage collector
+    gc.disable()
+    yield
+    gc.enable()
+
+
+def test_closing_a_loop_frees_its_threads_and_no_other_loops(no_gc):
+    closed_threads, live_threads = set(), set()
+    closed, live = asyncio.new_event_loop(), asyncio.new_event_loop()
     try:
-        for _ in range(15):
-            assert asyncio.run(agent.execute_tool_async("quick", {"n": _})).startswith("ok")
-        deadline = time.monotonic() + 5
-        while len(_tool_threads()) > before + 2 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert len(_tool_threads()) <= before + 2
+        live_agent = _agent("live", _recorder(live_threads))
+        assert closed.run_until_complete(
+            _agent("closed", _recorder(closed_threads)).execute_tool_async("quick", {})) == "ok"
+        assert live.run_until_complete(live_agent.execute_tool_async("quick", {"n": 1})) == "ok"
+        assert all(t.is_alive() for t in closed_threads)
+
+        closed.close()  # still referenced, and no other pool is made or looked up
+        assert _threads_gone(closed_threads)
+        assert all(t.is_alive() for t in live_threads)
+        assert live.run_until_complete(live_agent.execute_tool_async("quick", {"n": 2})) == "ok"
     finally:
-        gc.enable()
+        closed.close()
+        live.close()
+    assert _threads_gone(live_threads)
+
+
+def test_closing_a_loop_frees_the_hook_threads_too(no_gc):
+    from praisonaiagents.hooks import before_tool
+    threads = set()
+
+    @before_tool
+    def note(request):
+        threads.add(threading.current_thread())
+        return request
+
+    loop = asyncio.new_event_loop()
+    try:
+        agent = Agent(name="h", instructions="x", tools=[_recorder(threads)], llm="gpt-4o-mini", hooks=[note])
+        assert loop.run_until_complete(agent.execute_tool_async("quick", {})) == "ok"
+    finally:
+        loop.close()
+    assert {t.name.rsplit("_", 1)[0] for t in threads} == {"praisonai-tool", "praisonai-hook"}
+    assert _threads_gone(threads)
+
+
+def test_a_tool_still_running_when_its_loop_closes_finishes():
+    threads, started, release, finished = set(), threading.Event(), threading.Event(), threading.Event()
+
+    def hold():
+        started.set()
+        release.wait(20)
+        finished.set()
+
+    loop = asyncio.new_event_loop()
+    try:
+        async def start():
+            task = asyncio.create_task(_agent("s", _recorder(threads, hold)).execute_tool_async("quick", {}))
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        loop.run_until_complete(asyncio.wait_for(start(), 20))
+        loop.close()
+        assert not finished.is_set()
+        release.set()
+        assert finished.wait(20)
+        assert _threads_gone(threads)
+    finally:
+        release.set()
+        loop.close()
+
+
+def test_an_open_loop_keeps_its_pool_after_the_daily_timer_fires(monkeypatch):
+    """The timer that watches for the close renews itself."""
+    async def main():
+        loop, real, calls = asyncio.get_running_loop(), asyncio.get_running_loop().call_later, []
+
+        def soon(delay, callback, *args, **kwargs):
+            if callback is tool_execution._hold_while_open:
+                calls.append(delay)
+                delay = 0.001
+            return real(delay, callback, *args, **kwargs)
+
+        monkeypatch.setattr(loop, "call_later", soon)
+        pool = tool_execution._loop_tool_pool()
+        while len(calls) < 4:
+            await asyncio.sleep(0.001)
+        gc.collect()
+        assert tool_execution._loop_tool_pool() is pool
+        assert await loop.run_in_executor(pool, lambda: 42) == 42
+
+    asyncio.run(asyncio.wait_for(main(), 20))
+
+
+def test_repeated_loops_do_not_pile_up_threads(no_gc):
+    threads = set()
+    agent = _agent("r", _recorder(threads))
+    for n in range(15):
+        # startswith: the loop guard adds a warning after the third call.
+        assert asyncio.run(agent.execute_tool_async("quick", {"n": n})).startswith("ok")
+    assert len(threads) == 15
+    assert _threads_gone(threads)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
