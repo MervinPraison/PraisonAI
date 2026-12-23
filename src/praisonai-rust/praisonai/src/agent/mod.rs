@@ -107,7 +107,7 @@ impl Agent {
     /// Problems with a tool call (unknown tool, unusable arguments, an error, a
     /// timeout, a panic) are reported to the model, which can then correct
     /// itself. A panic can only be caught where panics unwind: a binary built
-    /// with `panic = "abort"`, like this workspace's release profile, ends.
+    /// with `panic = "abort"` ends.
     ///
     /// # Errors
     ///

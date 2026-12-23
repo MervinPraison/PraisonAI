@@ -74,7 +74,9 @@ proc-macro2 = "1"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# Panics unwind (the default). The agent loop turns a panicking tool or hook into
+# an error the model is told about; with "abort" it would end the whole process.
+# Cost, measured on praisonai-rust for Linux x86-64: 6.4 MB instead of 5.8 MB.
 
 [profile.dev]
 opt-level = 0
