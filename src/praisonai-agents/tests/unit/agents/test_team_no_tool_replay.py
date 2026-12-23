@@ -12,6 +12,7 @@ import pytest
 
 from praisonaiagents import Agent, AgentTeam, Task
 from praisonaiagents.errors import LLMError, ToolExecutionError
+from praisonaiagents.llm import LLMResponseError
 from praisonaiagents.model_harness import ScriptedModel
 from praisonaiagents.process import Process
 
@@ -116,16 +117,101 @@ def test_turn_that_ran_a_tool_is_not_started_again(entry, outcome, reported):
     json.dumps(result["task_errors"])
 
 
+class ProviderError(Exception):
+    response = None
+
+    def __init__(self, status_code, code=None):
+        super().__init__(f"provider said {status_code}")
+        self.status_code, self.code = status_code, code
+
+
+def wrapped(cause):
+    """The way the LLM loop reports a failed request."""
+    error = LLMResponseError(f"loop failed: {cause}")
+    error.__cause__ = cause
+    return error
+
+
 @pytest.mark.parametrize("entry", ENTRIES)
-def test_swallowed_llm_error_is_terminal_without_a_tool(entry):
-    agent = scripted_agent("payer", (0, PROVIDER_DOWN), (0, "never reached"))
+@pytest.mark.parametrize(
+    "error",
+    [
+        PROVIDER_DOWN,
+        wrapped(PROVIDER_DOWN),
+        wrapped(ProviderError(401)),
+        wrapped(ProviderError(400)),
+        wrapped(ProviderError(429, "insufficient_quota")),
+        wrapped(ConnectionResetError("connection reset by peer")),
+        LLMError("read timeout", is_retryable=True),
+    ],
+    ids=["llm-error", "wrapped-llm-error", "auth", "bad-request", "no-credit", "reset", "read-timeout"],
+)
+def test_permanent_or_replay_unsafe_error_is_not_retried(entry, error):
+    agent = scripted_agent("payer", (0, error), (0, "never reached"))
     task = make_task(agent, entry)
 
     result = run(AgentTeam(agents=[agent], tasks=[task], output="silent"), entry)
 
     assert agent.turns == 1
-    assert task._last_error is PROVIDER_DOWN
-    assert result["task_errors"] == {task.id: REPORTED}
+    assert task._last_error is error
+    assert result["task_errors"] == {task.id: f"{type(error).__name__}: {error}"}
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize(
+    "error",
+    [
+        LLMError("service unavailable", is_retryable=True),
+        wrapped(LLMError("service unavailable", is_retryable=True)),
+        wrapped(ProviderError(503)),
+        wrapped(ProviderError(429)),
+        wrapped(RuntimeError("unknown")),
+    ],
+    ids=["llm-error", "wrapped-llm-error", "503", "rate-limit", "unknown"],
+)
+def test_provider_failure_without_a_tool_is_retried(entry, error):
+    agent = scripted_agent("payer", (0, error), (1, "receipt"))
+    task = make_task(agent, entry)
+
+    result = run(AgentTeam(agents=[agent], tasks=[task], output="silent"), entry, return_dict=True)
+
+    assert (agent.turns, agent.paid) == (2, ["1"])
+    assert task.status == "completed"
+    assert result["task_errors"] == {}
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_raised_llm_error_is_terminal_even_if_retryable(entry):
+    agent = scripted_agent("payer", (0, _Raise(LLMError("busy", is_retryable=True))), (0, "never reached"))
+    task = make_task(agent, entry)
+
+    with pytest.raises(LLMError, match="busy"):
+        run(AgentTeam(agents=[agent], tasks=[task], output="silent"), entry)
+    assert agent.turns == 1
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_invalid_structured_output_is_retried_and_reported(entry):
+    """Documented policy: prose instead of JSON drives the task retry loop."""
+    agent = scripted_agent("payer", (0, RuntimeError("blip")), (1, "I paid it"))
+    task = make_task(agent, entry, output_json=True)
+
+    result = run(AgentTeam(agents=[agent], tasks=[task], output="silent"), entry)
+
+    assert agent.turns == 3
+    assert "Structured output validation failed" in result["task_errors"][task.id]
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("last", ["", None])
+def test_task_errors_reports_the_last_attempt(entry, last):
+    agent = scripted_agent("payer", (0, _Raise(RuntimeError("blip"))), (0, last))
+    task = make_task(agent, entry)
+
+    result = run(AgentTeam(agents=[agent], tasks=[task], output="silent"), entry)
+
+    assert agent.turns == 3
+    assert result["task_errors"] == {task.id: "RuntimeError: Agent did not produce any output."}
 
 
 @pytest.mark.parametrize("entry", ENTRIES)

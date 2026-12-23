@@ -392,19 +392,26 @@ def _agent_tool_runs(task):
     return getattr(getattr(task, "agent", None), "_tool_run_count", 0)
 
 
-def _is_terminal_turn_error(exc) -> bool:
-    """Whether a failed turn must not be started again, raised or swallowed."""
-    from ..errors import LLMError, ToolExecutionError
-    from ..llm import LLMResponseError
-    from ..llm.error_classifier import is_replay_unsafe_chain
+def _may_start_turn_again(error) -> bool:
+    """Whether a turn that ran no tool may be retried after the ``error`` it kept.
 
-    provider_response = getattr(exc, "status_code", None) is not None and hasattr(exc, "response")
-    return (
-        provider_response
-        or isinstance(exc, (LLMError, LLMResponseError))
-        or (isinstance(exc, ToolExecutionError) and not exc.is_retryable)
-        or is_replay_unsafe_chain(exc)
+    Only an error known to be permanent, or one after which the provider may
+    already have acted, stops the retries.
+    """
+    from ..llm.error_classifier import (
+        ErrorCategory, _classify_by_type_and_code, classify_error, is_replay_unsafe_chain,
     )
+
+    # LLMResponseError only wraps the provider error in text.
+    cause = error if hasattr(error, "is_retryable") else error.__cause__ or error
+    retryable = getattr(cause, "is_retryable", None)
+    if retryable is None:
+        # classify_error also says PERMANENT for an error it does not know.
+        retryable = (
+            classify_error(cause) not in (ErrorCategory.AUTH, ErrorCategory.INVALID_REQUEST)
+            and _classify_by_type_and_code(cause) is not ErrorCategory.PERMANENT
+        )
+    return retryable and not is_replay_unsafe_chain(error)
 
 
 class _TaskStopped(Exception):
@@ -1710,6 +1717,8 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         # Process result using DRY helper
         task_result = _process_task_result(self, context, agent_output)
+        if not task_result.success:
+            task._last_error = RuntimeError(task_result.error)
         return task_result.task_output
 
     def _apply_human_review(self, task, task_id, task_output):
@@ -1898,7 +1907,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         Shared by run_task (sync) and arun_task (async) so the lifecycle hooks
         and variable propagation stay consistent across both paths.
         """
-        task._last_agent_error = task._last_error = None
+        task._last_agent_error = None
         if self.on_task_start:
             try:
                 self.on_task_start(task, task_id)
@@ -2220,12 +2229,21 @@ class AgentTeam(SpawnAnnounceProtocol):
             getattr(task, 'on_error', 'stop') == 'continue'
 
     def _handle_task_attempt_error(self, task_id, task, exc: Exception, tool_ran=False):
-        from ..errors import BudgetExceededError
+        from ..errors import BudgetExceededError, LLMError, ToolExecutionError
+        from ..llm import LLMResponseError
+        from ..llm.error_classifier import is_replay_unsafe_chain
 
         if isinstance(exc, (BudgetExceededError, InterruptedError)):
             raise exc
 
-        if _is_terminal_turn_error(exc):
+        provider_response = getattr(exc, "status_code", None) is not None and hasattr(exc, "response")
+        terminal = (
+            provider_response
+            or isinstance(exc, (LLMError, LLMResponseError))
+            or (isinstance(exc, ToolExecutionError) and not exc.is_retryable)
+            or is_replay_unsafe_chain(exc)
+        )
+        if terminal:
             # A task can permit the team to continue without replaying the
             # failed turn. Provider retry policy still belongs to the model.
             if not (self._should_continue_on_dep_failure(task_id) or self._graceful_dependents(task)):
@@ -2248,23 +2266,23 @@ class AgentTeam(SpawnAnnounceProtocol):
     def _check_attempt_output(self, task, task_output, tool_ran):
         """Retry an attempt without output only if its turn is safe to start again.
 
-        The agent returns None for a failed LLM call instead of raising, so the
-        terminal rule is applied here to the error it kept. A new turn would
-        also repeat any tool this one ran.
+        The agent returns None for a failed LLM call and keeps the error. A new
+        turn would repeat any tool this one ran.
         """
         if task_output is not None:
             return task_output
         error = task._last_agent_error
-        if tool_ran or (error is not None and _is_terminal_turn_error(error)):
+        if tool_ran or (error is not None and not _may_start_turn_again(error)):
             return self._end_attempts(task, error or RuntimeError(
                 "Agent did not produce any output after running a tool; "
                 "not retried, because that would run the tool again."
             ))
-        task._last_error = error
+        task._last_error = error or task._last_error
         return None
 
     def _attempt_execute_task(self, task_id, task):
         """Run one sync attempt of ``task_id``, turning non-fatal errors into retries."""
+        task._last_agent_error = task._last_error = None
         runs = _agent_tool_runs(task)
         try:
             task_output = self.execute_task(task_id)
@@ -2274,6 +2292,7 @@ class AgentTeam(SpawnAnnounceProtocol):
 
     async def _aattempt_execute_task(self, task_id, task):
         """Run one async attempt of ``task_id``, turning non-fatal errors into retries."""
+        task._last_agent_error = task._last_error = None
         runs = _agent_tool_runs(task)
         try:
             task_output = await self.aexecute_task(task_id)
@@ -2760,6 +2779,8 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         # Process result using DRY helper
         task_result = _process_task_result(self, context, agent_output)
+        if not task_result.success:
+            task._last_error = RuntimeError(task_result.error)
         return task_result.task_output
 
     def run_task(self, task_id):
