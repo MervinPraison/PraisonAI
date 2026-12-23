@@ -1,31 +1,26 @@
 //! Provider for OpenAI and every server that speaks its Chat Completions API.
 
 use std::collections::VecDeque;
-use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
-use reqwest::{Response, Url};
+use reqwest::header::CONTENT_TYPE;
+use reqwest::Response;
 use serde_json::Value;
 
-use super::failure::{
-    failure_from_error, failure_from_response, find_error, sanitize, ResponseMeta,
-};
-use super::http::{
-    chat_completions_url, http_client, is_openai_host, read_reply, resolve_base_url,
-    transport_failure,
-};
+use super::endpoint::{read_whole, timed_out, within, Endpoint};
+use super::failure::{failure_from_error, find_error, sanitize, ResponseMeta};
+use super::http::{reply_too_large, transport_failure, MAX_REPLY_BYTES};
 use super::reply::{parse_reply, StreamedReply};
 use super::retry::with_retries;
-use super::sse::{SseDecoder, SseEvent};
 use super::{
-    default_temperature, events_from_response, LlmConfig, LlmEvent, LlmEventStream, LlmProvider,
-    LlmResponse, Message,
+    default_temperature, events_from_response, text_of, LlmConfig, LlmEvent, LlmEventStream,
+    LlmProvider, LlmResponse, Message,
 };
 use crate::error::{self, Error, LlmErrorKind, LlmFailure};
+use crate::sse::{SseDecoder, SseEvent};
 use crate::tools::ToolDefinition;
 
 /// OpenAI-compatible LLM provider
@@ -148,49 +143,8 @@ fn in_family(model: &str, family: &str) -> bool {
 
 /// Everything about a call that is the same for each attempt.
 struct Call {
-    client: reqwest::Client,
-    url: Url,
-    authorization: Option<HeaderValue>,
-    key: Option<String>,
+    endpoint: Endpoint,
     body: Value,
-}
-
-impl Call {
-    /// Send the request and return the response once its headers are in.
-    async fn send(&self, body: &Value) -> Result<Response, LlmFailure> {
-        let mut request = self.client.post(self.url.clone()).json(body);
-        if let Some(value) = &self.authorization {
-            request = request.header(AUTHORIZATION, value.clone());
-        }
-        let response = request.send().await.map_err(transport_failure)?;
-        if !response.status().is_success() {
-            return Err(failure_from_response(response).await);
-        }
-        Ok(response)
-    }
-}
-
-async fn within<T>(
-    limit: Duration,
-    waiting_for: &str,
-    work: impl Future<Output = Result<T, LlmFailure>>,
-) -> Result<T, LlmFailure> {
-    tokio::time::timeout(limit, work)
-        .await
-        .unwrap_or_else(|_| Err(timed_out(limit, waiting_for)))
-}
-
-fn timed_out(limit: Duration, waiting_for: &str) -> LlmFailure {
-    LlmFailure::new(
-        LlmErrorKind::Timeout,
-        format!("no {waiting_for} within {limit:?}"),
-    )
-}
-
-async fn read_whole_reply(response: Response) -> Result<LlmResponse, LlmFailure> {
-    let meta = ResponseMeta::new(&response);
-    let reply = read_reply(response).await.and_then(|b| parse_reply(&b));
-    reply.map_err(|failure| meta.stamp(failure))
 }
 
 impl OpenAiProvider {
@@ -200,42 +154,14 @@ impl OpenAiProvider {
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
     ) -> Result<Call, LlmFailure> {
-        let base_url = resolve_base_url(self.config.base_url.as_deref());
-        let url = chat_completions_url(&base_url)?;
-        let is_openai = is_openai_host(&url);
-
-        // An explicit blank key means "no key" and does not fall back to the
-        // environment, so that key can be kept from a custom server.
-        let key = self
-            .config
-            .api_key
-            .clone()
-            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-            .map(|key| key.trim().to_string())
-            .filter(|key| !key.is_empty());
-        if is_openai && key.is_none() {
-            return Err(LlmFailure::new(
-                LlmErrorKind::Authentication,
-                "OPENAI_API_KEY not set",
-            ));
-        }
-        let authorization = match &key {
-            None => None,
-            Some(key) => {
-                let mut value = HeaderValue::try_from(format!("Bearer {key}")).map_err(|_| {
-                    LlmFailure::new(
-                        LlmErrorKind::Authentication,
-                        "the API key contains characters that are not allowed in an HTTP \
-                         header, such as a line break",
-                    )
-                })?;
-                value.set_sensitive(true);
-                Some(value)
-            }
-        };
-
+        let endpoint = Endpoint::new(
+            self.config.base_url.as_deref(),
+            &["chat", "completions"],
+            self.config.api_key.as_deref(),
+            self.config.connect_timeout,
+        )?;
         let mut body = self.build_request_body(messages, tools);
-        if is_openai {
+        if endpoint.is_openai() {
             let model = self.config.model.as_str();
             let model = model.strip_prefix("openai/").unwrap_or(model);
             if let Some((provider, _)) = model.split_once('/') {
@@ -245,27 +171,27 @@ impl OpenAiProvider {
                         "model {model:?} names the provider {provider:?}, but requests go to \
                          OpenAI ({}). Set base_url to a server that offers this model, or use \
                          an OpenAI model name",
-                        url.host_str().unwrap_or_default()
+                        endpoint.host()
                     ),
                 ));
             }
             body["model"] = model.into();
         }
-
-        Ok(Call {
-            client: http_client(self.config.connect_timeout).map_err(transport_failure)?,
-            url,
-            authorization,
-            key,
-            body,
-        })
+        Ok(Call { endpoint, body })
     }
 
     /// One attempt at a stream, up to and including its first event: until
     /// then nothing was handed out, so the attempt can still be repeated.
-    async fn open_stream(&self, call: &Call, body: &Value) -> Result<LlmEventStream, LlmFailure> {
-        let limit = self.config.timeout;
-        let response = within(limit, "response headers", call.send(body)).await?;
+    ///
+    /// `limit` is for the headers. The first event may take longer, as long as
+    /// the server shows that it is alive (`stream_idle_timeout`).
+    async fn open_stream(
+        &self,
+        call: &Call,
+        body: &Value,
+        limit: Duration,
+    ) -> Result<LlmEventStream, LlmFailure> {
+        let response = within(limit, "response headers", call.endpoint.send(body)).await?;
 
         // Some servers ignore `stream` and send the whole reply.
         let is_json = response
@@ -274,7 +200,7 @@ impl OpenAiProvider {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.to_ascii_lowercase().contains("json"));
         if is_json {
-            let reply = within(limit, "complete reply", read_whole_reply(response)).await?;
+            let reply = within(limit, "complete reply", read_whole(response, parse_reply)).await?;
             return Ok(events_from_response(reply));
         }
 
@@ -282,8 +208,11 @@ impl OpenAiProvider {
             meta: ResponseMeta::new(&response),
             response,
             idle_timeout: self.config.stream_idle_timeout,
-            key: call.key.clone(),
-            decoder: SseDecoder::default(),
+            key: call.endpoint.key().map(str::to_string),
+            // The size of the whole stream is limited too, see `read`.
+            decoder: SseDecoder::new(MAX_REPLY_BYTES),
+            received: 0,
+            finished_at: None,
             reply: StreamedReply::default(),
             pending: VecDeque::new(),
             ended: false,
@@ -307,6 +236,10 @@ struct EventReader {
     idle_timeout: Duration,
     key: Option<String>,
     decoder: SseDecoder,
+    /// Bytes so far.
+    received: usize,
+    /// When the finish reason was seen.
+    finished_at: Option<Instant>,
     reply: StreamedReply,
     pending: VecDeque<LlmEvent>,
     ended: bool,
@@ -345,15 +278,22 @@ impl EventReader {
             }
 
             // With a finish reason the reply is whole. Not every server sends
-            // `[DONE]` or closes the connection after it.
+            // `[DONE]` or closes the connection after it, and some go on with
+            // keep-alive comments, so this wait does not start over.
             let done = self.reply.has_finish_reason();
             let limit = if done {
-                self.idle_timeout.min(USAGE_GRACE)
+                let since = self.finished_at.get_or_insert_with(Instant::now).elapsed();
+                self.idle_timeout.min(USAGE_GRACE).saturating_sub(since)
             } else {
                 self.idle_timeout
             };
             match tokio::time::timeout(limit, self.response.chunk()).await {
-                Ok(Ok(Some(chunk))) => self.decoder.push(&chunk)?,
+                Ok(Ok(Some(chunk))) => {
+                    self.received = self.received.saturating_add(chunk.len());
+                    if self.received > MAX_REPLY_BYTES || self.decoder.push(&chunk).is_err() {
+                        return Err(reply_too_large());
+                    }
+                }
                 Ok(Ok(None)) => match self.decoder.finish() {
                     Some(event) if event.data.trim() == "[DONE]" => {
                         return self.reply.complete().map(LlmEvent::Completed)
@@ -423,13 +363,11 @@ impl LlmProvider for OpenAiProvider {
         tools: Option<&[ToolDefinition]>,
     ) -> error::Result<LlmResponse> {
         let call = self.prepare(messages, tools)?;
-        let reply = with_retries(self.config.max_retries, || {
-            within(self.config.timeout, "complete reply", async {
-                read_whole_reply(call.send(&call.body).await?).await
-            })
+        let reply = with_retries(self.config.max_retries, self.config.timeout, |limit| {
+            call.endpoint.call(&call.body, limit, parse_reply)
         })
         .await;
-        reply.map_err(|failure| sanitize(failure, call.key.as_deref()).into())
+        reply.map_err(|failure| call.endpoint.sanitize(failure).into())
     }
 
     /// The text of [`chat_events`](LlmProvider::chat_events), piece by piece.
@@ -441,15 +379,7 @@ impl LlmProvider for OpenAiProvider {
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
     ) -> error::Result<Box<dyn futures::Stream<Item = error::Result<String>> + Send + Unpin>> {
-        let events = self.chat_events(messages, tools).await?;
-        let text = events.filter_map(|event| {
-            futures::future::ready(match event {
-                Ok(LlmEvent::TextDelta(text)) => Some(Ok(text)),
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
-            })
-        });
-        Ok(Box::new(text))
+        Ok(text_of(self.chat_events(messages, tools).await?))
     }
 
     /// Returns once the first event has arrived. Failures before that point
@@ -465,20 +395,24 @@ impl LlmProvider for OpenAiProvider {
         with_usage["stream_options"] = serde_json::json!({"include_usage": true});
 
         let (call, with_usage) = (&call, &with_usage);
-        let events = with_retries(self.config.max_retries, || async move {
-            if self.no_stream_usage.load(Ordering::Relaxed) {
-                return self.open_stream(call, &call.body).await;
-            }
-            match self.open_stream(call, with_usage).await {
-                Err(failure) if rejects_stream_options(&failure) => {
-                    self.no_stream_usage.store(true, Ordering::Relaxed);
-                    self.open_stream(call, &call.body).await
+        let events = with_retries(
+            self.config.max_retries,
+            self.config.timeout,
+            |limit| async move {
+                if self.no_stream_usage.load(Ordering::Relaxed) {
+                    return self.open_stream(call, &call.body, limit).await;
                 }
-                result => result,
-            }
-        })
+                match self.open_stream(call, with_usage, limit).await {
+                    Err(failure) if rejects_stream_options(&failure) => {
+                        self.no_stream_usage.store(true, Ordering::Relaxed);
+                        self.open_stream(call, &call.body, limit).await
+                    }
+                    result => result,
+                }
+            },
+        )
         .await;
-        events.map_err(|failure| sanitize(failure, call.key.as_deref()).into())
+        events.map_err(|failure| call.endpoint.sanitize(failure).into())
     }
 
     fn model(&self) -> &str {
@@ -719,7 +653,7 @@ mod tests {
                 .api_key("k\n")
                 .base_url(base_url);
             let call = OpenAiProvider::new(config).prepare(&[], None).unwrap();
-            assert_eq!(call.authorization.unwrap(), "Bearer k");
+            assert_eq!(call.endpoint.authorization().unwrap(), "Bearer k");
             call.body["model"].clone()
         };
         assert_eq!(wire_model("https://api.openai.com/v1"), "gpt-6-luna");
@@ -861,6 +795,50 @@ mod tests {
         assert_eq!(text, "ok");
         assert!(end.is_ok());
         assert_eq!(server.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn keep_alives_after_the_finish_reason_do_not_hold_the_reply() {
+        let answer = delta(json!({"content": "hi"}), json!("stop"));
+        let comments = std::iter::repeat_n(": ping\n\n".to_string(), 2000);
+        let server = TestServer::start([Reply::sse(std::iter::once(answer).chain(comments))]).await;
+        let config = config(&server).stream_idle_timeout(Duration::from_millis(100));
+        let started = Instant::now();
+        let (_, end) = stream(&OpenAiProvider::new(config)).await;
+        assert_eq!(end.unwrap().content, "hi");
+        // The server goes on for at least 4 s.
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_closes_the_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+            let first = delta(json!({"content": "a"}), json!(null));
+            socket
+                .write_all(format!("{head}{first}").as_bytes())
+                .await
+                .unwrap();
+            // Ends only when the client closes. A reset is a close as well.
+            let _ = socket.read_to_end(&mut Vec::new()).await;
+        });
+        let provider = OpenAiProvider::new(LlmConfig::new("m").api_key("").base_url(base_url));
+        let mut events = provider
+            .chat_events(&[Message::user("Hi")], None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(LlmEvent::TextDelta(_)))
+        ));
+        assert!(!server.is_finished());
+        drop(events);
+        let closed = tokio::time::timeout(Duration::from_secs(5), server).await;
+        closed.expect("the connection is still open").unwrap();
     }
 
     #[tokio::test]

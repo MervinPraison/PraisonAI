@@ -38,7 +38,12 @@ pub(super) fn parse_reply(body: &[u8]) -> Result<LlmResponse, LlmFailure> {
 
 /// Builds up a reply from streamed chunks.
 #[derive(Default)]
-pub(super) struct StreamedReply(Reply);
+pub(super) struct StreamedReply {
+    reply: Reply,
+    /// The `index` of the choice that is read. Chunks of other choices, which
+    /// nobody asked for, would otherwise be mixed into its text.
+    choice: Option<u64>,
+}
 
 impl StreamedReply {
     /// Add one chunk and report what is new in it.
@@ -46,13 +51,17 @@ impl StreamedReply {
         if let Some(error) = find_error(chunk) {
             return Err(failure_from_error(error, None));
         }
-        let reply = &mut self.0;
+        let reply = &mut self.reply;
         if let Some(usage) = usage(chunk) {
             reply.usage = Some(usage);
         }
         let mut events = Vec::new();
         // The usage chunk has an empty `choices`.
-        let Some(choice) = first_choice(chunk) else {
+        let choice = array(chunk.get("choices")).iter().find(|choice| {
+            let index = choice.get("index").and_then(Value::as_u64);
+            index.is_none_or(|index| *self.choice.get_or_insert(index) == index)
+        });
+        let Some(choice) = choice else {
             return Ok(events);
         };
         if let Some(error) = find_error(choice) {
@@ -77,12 +86,12 @@ impl StreamedReply {
 
     /// Whether the model said it is done. Only usage can still follow.
     pub fn has_finish_reason(&self) -> bool {
-        self.0.finish_reason.is_some()
+        self.reply.finish_reason.is_some()
     }
 
     /// The whole reply, once the stream has ended properly.
     pub fn complete(&mut self) -> Result<LlmResponse, LlmFailure> {
-        std::mem::take(&mut self.0).finish()
+        std::mem::take(&mut self.reply).finish()
     }
 }
 
@@ -140,16 +149,18 @@ impl Reply {
         let new = PartialCall::new(fragment);
         let found = self.calls.iter().rposition(|call| {
             // Some servers number every parallel call 0, or not at all. A
-            // different ID then marks the next call.
-            let same_id = match (&new.id, &call.id) {
-                (Some(new), Some(old)) => new == old,
-                _ => true,
+            // different ID then marks the next call, and without IDs a
+            // different name does.
+            let differs = |new: &Option<String>, old: &Option<String>| {
+                matches!((new, old), (Some(new), Some(old)) if new != old)
             };
-            let same_place = match new.wire_index {
+            if differs(&new.id, &call.id) || differs(&new.name, &call.name) {
+                return false;
+            }
+            match new.wire_index {
                 Some(index) => call.wire_index == Some(index),
-                None => new.id.is_some() || new.name.is_none(),
-            };
-            same_id && same_place
+                None => (new.id.is_some() && new.id == call.id) || new.name.is_none(),
+            }
         });
         let (id, name, arguments) = (new.id.clone(), new.name.clone(), new.arguments.clone());
         let index = match found {
@@ -472,5 +483,58 @@ mod tests {
 
         let (_, reply) = stream(&[fragment(json!(0), json!("a"), null(), "{}")]);
         assert_eq!(reply.unwrap_err().kind, LlmErrorKind::InvalidResponse);
+    }
+
+    #[test]
+    fn calls_with_few_ids_are_told_apart_by_name() {
+        let call = |fragment: Value| json!({"delta": {"tool_calls": [fragment]}});
+        let f = |name: &str| json!({"name": name, "arguments": "{}"});
+        for (first, second) in [
+            // All numbered 0, no IDs.
+            (
+                json!({"index": 0, "function": f("f")}),
+                json!({"index": 0, "function": f("g")}),
+            ),
+            // No numbers, and an ID only on the second.
+            (
+                json!({"function": f("f")}),
+                json!({"id": "b", "function": f("g")}),
+            ),
+            (
+                json!({"function": f("f")}),
+                json!({"id": "b", "function": f("f")}),
+            ),
+        ] {
+            let (_, reply) = stream(&[call(first.clone()), call(second.clone())]);
+            let calls = reply.unwrap().tool_calls;
+            assert_eq!(calls.len(), 2, "{first} {second}");
+            assert!(calls.iter().all(|c| c.arguments() == "{}"));
+        }
+        // An ID that comes after the name belongs to the same call.
+        let late_id = json!({"id": "a", "function": {"arguments": ""}});
+        let (_, reply) = stream(&[call(json!({"function": f("f")})), call(late_id)]);
+        let calls = reply.unwrap().tool_calls;
+        assert_eq!((calls.len(), calls[0].id.as_str()), (1, "a"));
+    }
+
+    #[test]
+    fn only_one_choice_of_a_stream_is_read() {
+        let chunk = |index: u64, text: &str| json!({"index": index, "delta": {"content": text}});
+        let (events, reply) = stream(&[
+            chunk(0, "a"),
+            chunk(1, "X"),
+            chunk(0, "b"),
+            json!({"index": 1, "delta": {}, "finish_reason": "length"}),
+            json!({"index": 0, "delta": {}, "finish_reason": "stop"}),
+        ]);
+        let reply = reply.unwrap();
+        assert_eq!((events.len(), reply.content.as_str()), (2, "ab"));
+        assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+
+        // In one chunk, and a server that counts from 1.
+        let mut reply = StreamedReply::default();
+        let both = json!({"choices": [chunk(1, "a"), chunk(2, "X")]});
+        reply.apply(&both).unwrap();
+        assert_eq!(reply.complete().unwrap().content, "a");
     }
 }

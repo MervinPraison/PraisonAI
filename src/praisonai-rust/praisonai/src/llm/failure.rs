@@ -110,7 +110,7 @@ fn describe(
 /// Make a failure fit to show: without the API key, which some servers repeat
 /// in their messages, and cut to a readable length. In that order, so that a
 /// cut cannot leave half a key behind.
-pub(super) fn sanitize(mut failure: LlmFailure, key: Option<&str>) -> LlmFailure {
+pub(crate) fn sanitize(mut failure: LlmFailure, key: Option<&str>) -> LlmFailure {
     // A shorter key is a placeholder for a local server ("none", "x"), and
     // replacing it would garble ordinary words.
     const MIN_SECRET_LEN: usize = 8;

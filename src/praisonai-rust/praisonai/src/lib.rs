@@ -74,6 +74,7 @@ pub mod sandbox;
 pub mod session;
 pub mod skills;
 pub mod specialized_agents;
+mod sse;
 pub mod streaming;
 pub mod task;
 pub mod telemetry;
@@ -268,7 +269,7 @@ pub use embedding::{
 
 // Failover system
 pub use failover::{
-    AuthProfile, FailoverConfig, FailoverManager, FailoverStatus, ProviderStatus,
+    AuthProfile, FailoverConfig, FailoverManager, FailoverProvider, FailoverStatus, ProviderStatus,
 };
 
 // Gateway system

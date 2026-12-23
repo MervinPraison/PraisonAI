@@ -10,7 +10,7 @@ use reqwest::{Response, Url};
 use crate::error::{LlmErrorKind, LlmFailure};
 
 /// Longest wait for a connection to open, unless configured.
-pub(super) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Most bytes accepted for one reply, so a broken server cannot exhaust memory.
 pub(super) const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
@@ -18,7 +18,7 @@ pub(super) const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
 /// Default OpenAI-compatible API base URL.
 pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
-/// Shared HTTP client for the current Tokio runtime.
+/// Shared HTTP client for the current Tokio runtime and connect timeout.
 ///
 /// `reqwest::Client` holds a connection pool and TLS configuration; building
 /// one per provider costs tens of milliseconds and about 1 MB each, and the
@@ -27,13 +27,8 @@ pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// example between `#[tokio::test]` cases, or `block_on` in a fresh runtime).
 /// Cloning a client is cheap (it is an `Arc`).
 ///
-/// It sets a connect timeout only: callers bound the request itself.
-pub(crate) fn shared_http_client() -> reqwest::Result<reqwest::Client> {
-    http_client(DEFAULT_CONNECT_TIMEOUT)
-}
-
-/// [`shared_http_client`] with another connect timeout. That setting belongs
-/// to the client, not the request, so it is part of the cache key.
+/// It sets a connect timeout only, which belongs to the client and so to the
+/// cache key: callers bound the request itself.
 pub(super) fn http_client(connect_timeout: Duration) -> reqwest::Result<reqwest::Client> {
     type Key = (Option<tokio::runtime::Id>, Duration);
     static CLIENTS: once_cell::sync::Lazy<Mutex<HashMap<Key, reqwest::Client>>> =
@@ -94,9 +89,9 @@ fn base_url_from(explicit: Option<&str>, from_env: Option<String>) -> String {
     url.trim().trim_end_matches('/').to_string()
 }
 
-/// The chat completions URL under `base_url`. A query string on the base URL
-/// is kept, as Azure needs its `api-version` there.
-pub(super) fn chat_completions_url(base_url: &str) -> Result<Url, LlmFailure> {
+/// The URL of `path` under `base_url`. A query string on the base URL is kept,
+/// as Azure needs its `api-version` there.
+pub(super) fn api_url(base_url: &str, path: &[&str]) -> Result<Url, LlmFailure> {
     let invalid = |why: &str| {
         LlmFailure::new(
             LlmErrorKind::InvalidRequest,
@@ -110,7 +105,7 @@ pub(super) fn chat_completions_url(base_url: &str) -> Result<Url, LlmFailure> {
     url.path_segments_mut()
         .map_err(|()| invalid("it has no path"))?
         .pop_if_empty()
-        .extend(["chat", "completions"]);
+        .extend(path);
     Ok(url)
 }
 
@@ -121,7 +116,7 @@ pub(super) fn is_openai_host(url: &Url) -> bool {
 }
 
 /// A URL without the parts that can hold credentials.
-pub(super) fn printable_url(url: &str) -> String {
+pub(crate) fn printable_url(url: &str) -> String {
     let Ok(parsed) = Url::parse(url) else {
         return "[invalid URL]".to_string();
     };
@@ -197,7 +192,7 @@ mod tests {
 
     #[test]
     fn endpoint_is_built_from_the_base_url() {
-        let url = |base: &str| chat_completions_url(base).map(|u| u.to_string());
+        let url = |base: &str| api_url(base, &["chat", "completions"]).map(|u| u.to_string());
         assert_eq!(
             url("http://h:1/v1").unwrap(),
             "http://h:1/v1/chat/completions"

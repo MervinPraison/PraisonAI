@@ -4,31 +4,39 @@
 //! OpenAI-compatible endpoints are called directly over HTTP.
 //!
 //! The types shared by every provider live here. The rest is split by concern:
-//! `openai` (provider and request body), `http` (client, URL, bounded reads),
-//! `failure` (HTTP answer to typed error), `retry`, `sse` (wire framing),
-//! `reply` (reply JSON to [`LlmResponse`], whole or streamed) and `mock`.
+//! `openai` (provider and request body), `endpoint` (URL, credentials, one
+//! call), `http` (client, URL rules, bounded reads), `failure` (HTTP answer to
+//! typed error), `retry`, `reply` (reply JSON to [`LlmResponse`], whole or
+//! streamed) and `mock`. `embedding` uses the same transport.
+//!
+//! To use several models or keys with automatic switching, see
+//! [`FailoverProvider`](crate::failover::FailoverProvider).
 
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::tools::ToolDefinition;
 
+mod endpoint;
 mod failure;
 mod http;
 mod mock;
 mod openai;
 mod reply;
 mod retry;
-mod sse;
 #[cfg(test)]
-mod test_server;
+pub(crate) mod test_server;
 
-pub(crate) use http::{resolve_base_url, shared_http_client};
+pub(crate) use endpoint::Endpoint;
+pub(crate) use failure::sanitize;
+pub(crate) use http::{printable_url, DEFAULT_CONNECT_TIMEOUT};
 pub use mock::MockLlmProvider;
 pub use openai::OpenAiProvider;
+pub(crate) use retry::{jittered, with_retries, DEFAULT_MAX_RETRIES, MAX_RETRY_AFTER};
 
 /// Message role in a conversation
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,7 +204,9 @@ pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 pub struct LlmConfig {
     /// Model name (e.g., "gpt-6-luna", "gpt-4o-mini", "claude-3-sonnet")
     pub model: String,
-    /// API key (optional, can use env var)
+    /// API key. When absent, `OPENAI_API_KEY` from the environment is used,
+    /// **also for a custom `base_url`**, as in the official OpenAI SDKs:
+    /// gateways and proxies rely on that. Set an empty key to send none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     /// Base URL (optional, for custom endpoints)
@@ -216,6 +226,10 @@ pub struct LlmConfig {
     pub temperature_explicit: bool,
     /// Longest wait for one attempt: the whole reply, or the response headers
     /// when streaming. Written as seconds in config files.
+    ///
+    /// Retries end after this time or 10 minutes, whichever is longer. So with
+    /// the default an attempt that used all of it is not repeated, while short
+    /// timeouts are.
     #[serde(default = "default_timeout", with = "seconds")]
     pub timeout: Duration,
     /// Longest wait for the connection to open (seconds in config files)
@@ -225,7 +239,10 @@ pub struct LlmConfig {
     #[serde(default = "default_stream_idle_timeout", with = "seconds")]
     pub stream_idle_timeout: Duration,
     /// How often a failed call is repeated, for failures where that can help
-    /// (rate limits, server errors, timeouts, lost connections)
+    /// (rate limits, server errors, timeouts, lost connections). After a lost
+    /// connection or a timeout the provider may have done, and billed, the
+    /// work already. Set 0 for a provider inside a
+    /// [`FailoverProvider`](crate::failover::FailoverProvider).
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
 }
@@ -249,7 +266,7 @@ fn default_stream_idle_timeout() -> Duration {
 }
 
 fn default_max_retries() -> u32 {
-    2
+    DEFAULT_MAX_RETRIES
 }
 
 /// A `Duration` as a positive number of seconds, fractions allowed.
@@ -441,6 +458,20 @@ pub trait LlmProvider: Send + Sync {
 
     /// Get the model name
     fn model(&self) -> &str;
+}
+
+/// The text of an event stream, for [`LlmProvider::chat_stream`]. Tool calls
+/// are not text, so a reply that only calls tools gives an empty stream.
+pub(crate) fn text_of(
+    events: LlmEventStream,
+) -> Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin> {
+    Box::new(events.filter_map(|event| {
+        futures::future::ready(match event {
+            Ok(LlmEvent::TextDelta(text)) => Some(Ok(text)),
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+    }))
 }
 
 /// A reply that arrived in one piece, as an event stream.
