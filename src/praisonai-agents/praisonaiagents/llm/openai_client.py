@@ -6,6 +6,7 @@ supporting both synchronous and asynchronous operations.
 """
 
 import os
+import sys
 import base64
 import logging
 import mimetypes
@@ -20,13 +21,13 @@ import json
 import asyncio
 import threading
 from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, NoReturn, TYPE_CHECKING
-from pydantic import BaseModel, ConfigDict
 from dataclasses import dataclass, fields, is_dataclass
 from types import SimpleNamespace
 from datetime import date, time as datetime_time
 import inspect
 from pathlib import Path
 
+from .._lazy import LazyModule, create_lazy_getattr
 from ..errors import ToolExecutionError
 from ..secrets import redact_outbound
 from ..model_harness.guard import check_model_request
@@ -34,6 +35,24 @@ from ..tools.call_executor import _durable_iteration_kwargs
 from .model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
+
+# pydantic loads on first use: a plain text task never needs it, and it is a
+# large share of that task's first answer.
+if TYPE_CHECKING:
+    import pydantic as _pydantic
+else:
+    _pydantic = LazyModule("pydantic")
+
+__getattr__ = create_lazy_getattr({
+    'BaseModel': ('pydantic', 'BaseModel'),
+    'ConfigDict': ('pydantic', 'ConfigDict'),
+}, __name__)
+
+
+def _loaded_base_model():
+    """``BaseModel`` for isinstance/issubclass, or ``()`` (matches nothing) while
+    pydantic is not loaded: no value can be a model before then."""
+    return getattr(sys.modules.get("pydantic.main"), "BaseModel", ())
 
 
 def _responses_error_should_fallback(error: Exception) -> bool:
@@ -211,10 +230,10 @@ from ..agent.tool_execution import (
 def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
     if isinstance(value, (date, datetime_time)):
         return value.isoformat()
-    if not isinstance(value, BaseModel) and not (is_dataclass(value) and not isinstance(value, type)):
+    if not isinstance(value, _loaded_base_model()) and not (is_dataclass(value) and not isinstance(value, type)):
         raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
     content = getattr(value, "content", None) if media else None
-    if isinstance(value, BaseModel):
+    if isinstance(value, _loaded_base_model()):
         if not isinstance(content, list) or not any(_is_binary_image(p) for p in content):
             return value.model_dump(mode="json")
         model_type = type(value)
@@ -238,7 +257,7 @@ def _contains_image_parts(parts: Any) -> bool:
 
 
 def _media_content_key(model_type: type, serialized: dict) -> str:
-    if issubclass(model_type, BaseModel) and model_type.model_config.get("serialize_by_alias"):
+    if issubclass(model_type, _loaded_base_model()) and model_type.model_config.get("serialize_by_alias"):
         field = model_type.model_fields.get("content")
         if field is not None and field.serialization_alias and field.serialization_alias in serialized:
             alias = field.serialization_alias
@@ -254,7 +273,7 @@ def _media_content_key(model_type: type, serialized: dict) -> str:
     return "content"
 
 
-def _dump_media_model(value: BaseModel) -> Any:
+def _dump_media_model(value: '_pydantic.BaseModel') -> Any:
     from pydantic_core import core_schema
 
     model_type = type(value)
@@ -271,7 +290,7 @@ def _dump_media_model(value: BaseModel) -> Any:
         return parts
 
     def encode_extra_content(candidate):
-        if isinstance(candidate, BaseModel) and candidate.model_extra and "content" in candidate.model_extra:
+        if isinstance(candidate, _loaded_base_model()) and candidate.model_extra and "content" in candidate.model_extra:
             return candidate.model_copy(update={"content": encode_images(candidate.model_extra["content"])})
         return candidate
 
@@ -329,7 +348,7 @@ def _dump_media_model(value: BaseModel) -> Any:
             return schema
 
     # Match model_dump() on Pydantic versions that predate serialize_by_alias.
-    by_alias = None if "serialize_by_alias" in ConfigDict.__annotations__ else False
+    by_alias = None if "serialize_by_alias" in _pydantic.ConfigDict.__annotations__ else False
     return MediaResult.__pydantic_serializer__.to_python(value, mode="json", by_alias=by_alias)
 
 
@@ -362,13 +381,13 @@ def _has_multimodal_tool_content(value: Any) -> bool:
 
 def _serialize_tool_result(value: Any) -> str:
     # Only the top-level result gets a separate media follow-up.
-    if isinstance(value, BaseModel) or is_dataclass(value):
+    if isinstance(value, _loaded_base_model()) or is_dataclass(value):
         value = _encode_structured_tool_result(value, media=True)
     return json.dumps(value, default=_encode_structured_tool_result)
 
 def _with_media_metadata(value: Any, serialized: str) -> Any:
     """Keep sibling fields and non-media entries alongside recognized parts."""
-    if not (is_dataclass(value) or isinstance(value, BaseModel)):
+    if not (is_dataclass(value) or isinstance(value, _loaded_base_model())):
         return value
     content = getattr(value, "content", None)
     if not isinstance(content, list) or not content:
@@ -949,8 +968,8 @@ class OpenAIClient:
         prompt: Union[str, List[Dict]], 
         system_prompt: Optional[str] = None,
         chat_history: Optional[List[Dict]] = None,
-        output_json: Optional[BaseModel] = None,
-        output_pydantic: Optional[BaseModel] = None
+        output_json: Optional['_pydantic.BaseModel'] = None,
+        output_pydantic: Optional['_pydantic.BaseModel'] = None
     ) -> Tuple[List[Dict], Union[str, List[Dict]]]:
         """
         Build messages list for OpenAI completion.
@@ -3328,7 +3347,7 @@ class OpenAIClient:
     def parse_structured_output(
         self,
         messages: List[Dict[str, Any]],
-        response_format: BaseModel,
+        response_format: '_pydantic.BaseModel',
         model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         **kwargs
@@ -3363,7 +3382,7 @@ class OpenAIClient:
     async def aparse_structured_output(
         self,
         messages: List[Dict[str, Any]],
-        response_format: BaseModel,
+        response_format: '_pydantic.BaseModel',
         model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         **kwargs

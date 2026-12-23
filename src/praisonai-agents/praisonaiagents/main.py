@@ -5,9 +5,10 @@ import logging
 import threading
 import contextvars
 from praisonaiagents._logging import get_logger
-from typing import List, Optional, Dict, Any, Union, Literal, Type
-from pydantic import BaseModel, ConfigDict
+from typing import List, Optional, Dict, Any, Union, Literal, Type, TYPE_CHECKING
 import asyncio
+
+from ._lazy import create_lazy_getattr
 
 logger = logging.getLogger(__name__)
 
@@ -749,12 +750,17 @@ def clean_triple_backticks(text: str) -> str:
         cleaned = cleaned[:-3].strip()
     return cleaned
 
-class ReflectionOutput(BaseModel):
-    reflection: str
-    satisfactory: Literal["yes", "no"]
-
 # Re-export the single canonical TaskOutput so main.TaskOutput and
 # output.models.TaskOutput are the SAME class. Previously two near-identical
 # classes both named TaskOutput existed, which broke guardrail validation
 # (GuardrailResult expected one class while agents produced the other).
-from .output.models import TaskOutput
+# Resolved on first use: a plain text task needs none of these, and pydantic is
+# a large share of its first answer. Code in this module must import them itself.
+if TYPE_CHECKING:
+    from .output.models import ReflectionOutput, TaskOutput
+__getattr__ = create_lazy_getattr({
+    'TaskOutput': ('praisonaiagents.output.models', 'TaskOutput'),
+    'ReflectionOutput': ('praisonaiagents.output.models', 'ReflectionOutput'),
+    'BaseModel': ('pydantic', 'BaseModel'),
+    'ConfigDict': ('pydantic', 'ConfigDict'),
+}, __name__)

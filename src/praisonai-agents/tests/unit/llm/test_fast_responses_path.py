@@ -715,7 +715,7 @@ def test_stock_route_never_imports_openai(stock, certs, tmp_path, run, answers):
             return "sunny"
         agent = Agent(instructions="x", output="silent", tools=[get_weather] if {len(answers) > 1!r} else None)
         {run}
-        print("openai" in sys.modules, "httpx" in sys.modules or "httpx2" in sys.modules)
+        print("openai" in sys.modules, "httpx" in sys.modules or "httpx2" in sys.modules, "pydantic" in sys.modules)
     """)
     env = {**os.environ, "PRAISONAI_NATIVE": "1", "HTTPS_PROXY": proxy.url, "PRAISONAI_TELEMETRY_DISABLED": "true"}
     try:
@@ -724,6 +724,7 @@ def test_stock_route_never_imports_openai(stock, certs, tmp_path, run, answers):
     finally:
         server.close()
         proxy.close()
-    assert done.stdout.strip().splitlines()[-1] == "False False", done.stderr[-2000:]
+    # Only an agent with tools loads pydantic.
+    assert done.stdout.strip().splitlines()[-1] == f"False False {len(answers) > 1}", done.stderr[-2000:]
     assert [path for path, _, _ in server.requests] == ["/v1/responses"] * len(server.requests)
     assert len(server.requests) == (1 if "client" in run else len(answers))
