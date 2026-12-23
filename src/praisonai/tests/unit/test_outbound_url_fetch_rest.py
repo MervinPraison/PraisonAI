@@ -92,11 +92,11 @@ def test_webhook_delivery_uses_shared_helper(monkeypatch):
 
     seen = {}
 
-    def fake_fetch(url, **kwargs):
+    def fake_stream(url, **kwargs):
         seen.update(kwargs, url=url)
         raise url_safety.UnsafeURLError("stop")
 
-    monkeypatch.setattr(url_safety, "safe_fetch", fake_fetch)
+    monkeypatch.setattr(url_safety, "safe_stream", fake_stream)
     asyncio.run(JobExecutor(store=None)._send_webhook(_finished_job("https://hooks.example.com/x")))
     assert seen["url"] == "https://hooks.example.com/x"
     assert seen["method"] == "POST" and seen["allow_local"] is False
