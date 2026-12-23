@@ -1039,5 +1039,68 @@ class TestToolPairPreservation:
         assert not self._has_orphan_tool(compacted)
 
 
+
+class TestPreserveSystemFalse:
+    """preserve_system=False: system messages are ordinary messages.
+
+    Regression: SLIDING dropped system messages unconditionally (even the
+    newest message), while SUMMARIZE/PRUNE kept them verbatim outside the
+    preserve_recent window. TRUNCATE and preview_older_slice already treat
+    them as ordinary turns.
+    """
+
+    def _old_system_conversation(self):
+        return [
+            {"role": "system", "content": "OLD-SYSTEM " + "x" * 400},
+            {"role": "user", "content": "first question " + "y" * 200},
+            {"role": "assistant", "content": "first answer " + "z" * 200},
+            {"role": "user", "content": "latest question"},
+        ]
+
+    def _compactor(self, strategy, **kwargs):
+        return ContextCompactor(
+            max_tokens=50, target_tokens=40, strategy=strategy,
+            preserve_system=False, preserve_recent=1, **kwargs,
+        )
+
+    @pytest.mark.parametrize("strategy", [
+        CompactionStrategy.SLIDING, CompactionStrategy.SMART,
+    ])
+    def test_sliding_keeps_newest_system_message(self, strategy):
+        messages = [
+            {"role": "user", "content": "old " + "y" * 400},
+            {"role": "assistant", "content": "reply " + "z" * 400},
+            {"role": "system", "content": "NEWEST-SYSTEM"},
+        ]
+        compacted, _ = self._compactor(strategy).compact(messages)
+        assert compacted == [{"role": "system", "content": "NEWEST-SYSTEM"}]
+
+    def test_summarize_does_not_keep_old_system_verbatim(self):
+        compacted, _ = self._compactor(
+            CompactionStrategy.SUMMARIZE
+        ).compact(self._old_system_conversation())
+        contents = [m["content"] for m in compacted]
+        assert not any(c.startswith("OLD-SYSTEM") for c in contents)
+        assert contents[-1] == "latest question"
+
+    def test_prune_does_not_hoist_system_message(self):
+        messages = [
+            {"role": "user", "content": "first " + "y" * 400},
+            {"role": "system", "content": "MID-SYSTEM"},
+            {"role": "user", "content": "latest question"},
+        ]
+        compacted, _ = self._compactor(CompactionStrategy.PRUNE).compact(messages)
+        assert [m["role"] for m in compacted] == ["user", "system", "user"]
+
+    def test_preserve_system_true_still_keeps_system(self):
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.SUMMARIZE,
+            preserve_system=True, preserve_recent=1,
+        )
+        compacted, _ = compactor.compact(self._old_system_conversation())
+        assert compacted[0]["content"].startswith("OLD-SYSTEM")
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
