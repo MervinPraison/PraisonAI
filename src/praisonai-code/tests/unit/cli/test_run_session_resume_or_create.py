@@ -136,9 +136,99 @@ def test_yaml_session_uses_normal_cli_resolution(
     assert execution["create_session"] is expected_create
 
 
-def test_yaml_invalid_session_control_stops_before_credentials(env, monkeypatch, tmp_path):
+@pytest.mark.parametrize("exists", [False, True])
+def test_yaml_fork_uses_only_an_existing_session(env, monkeypatch, tmp_path, exists):
+    from praisonai_code.cli.state import project_sessions
+    from praisonaiagents.session.hierarchy import HierarchicalSessionStore
+
     agents = tmp_path / "agents.yaml"
-    agents.write_text("session_id: job\nrequire_existing_session: tru\n", encoding="utf-8")
+    agents.write_text("session_id: job\n", encoding="utf-8")
+    forks = []
+    executed = []
+
+    class FakePraisonAI:
+        def __init__(self, *args, **kwargs):
+            self.config_list = [{}]
+
+        def run(self):
+            executed.append(self.args.resume_session)
+            return "done"
+
+    mock_cli = types.ModuleType("praisonai_code.cli.main")
+    mock_cli.PraisonAI = FakePraisonAI
+    monkeypatch.setitem(sys.modules, "praisonai_code.cli.main", mock_cli)
+    monkeypatch.setattr(
+        project_sessions, "session_exists_anywhere", lambda sid: sid == "job" and exists
+    )
+    monkeypatch.setattr(
+        HierarchicalSessionStore, "fork_session", lambda self, sid: forks.append(sid) or "child"
+    )
+    monkeypatch.setattr(run_cmd, "_record_session_usage", lambda *args: None)
+    result = CliRunner().invoke(run_cmd.app, ["--no-checkpoint", "--fork", str(agents)])
+
+    if exists:
+        assert result.exit_code == 0, result.output
+        assert forks == ["job"]
+        assert executed == ["child"]
+    else:
+        assert result.exit_code != 0, result.output
+        assert "Session not found: job" in result.output
+        assert forks == []
+        assert executed == []
+
+
+@pytest.mark.parametrize("picked", ["interactive-choice", None])
+def test_yaml_session_does_not_override_interactive_pick(env, monkeypatch, tmp_path, picked):
+    from praisonai_code.cli.commands import session as session_command
+
+    agents = tmp_path / "agents.yaml"
+    agents.write_text("session_id: job\n", encoding="utf-8")
+    execution = {}
+    picker_calls = []
+
+    def terminal_output():
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+        return env.output
+
+    monkeypatch.setattr(run_cmd, "get_output_controller", terminal_output)
+    monkeypatch.setattr(
+        session_command, "_pick_session", lambda output: picker_calls.append(output) or picked
+    )
+    monkeypatch.setattr(
+        run_cmd, "_run_from_file", lambda *args, **kwargs: execution.update(kwargs)
+    )
+    result = CliRunner().invoke(run_cmd.app, ["--no-checkpoint", "--pick", str(agents)])
+
+    assert picker_calls == [env.output]
+    if picked is not None:
+        assert result.exit_code == 0, result.output
+        assert execution["session"] == picked
+        assert execution["create_session"] is False
+    else:
+        assert result.exit_code != 0, result.output
+        assert not execution
+
+
+def test_yaml_identity_does_not_allow_create_with_fork(env, monkeypatch, tmp_path):
+    agents = tmp_path / "agents.yaml"
+    agents.write_text("session_id: job\n", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(
+        "praisonai_code.llm.credentials.ensure_configured_or_onboard",
+        lambda **kwargs: calls.append("credentials") or "default-model",
+    )
+    result = CliRunner().invoke(run_cmd.app, ["--fork", "--create-session", str(agents)])
+
+    assert result.exit_code != 0, result.output
+    assert "cannot be used with --fork" in result.output
+    assert not calls
+
+
+@pytest.mark.parametrize("key", ["require_existing_session", "create_session"])
+def test_yaml_invalid_session_control_stops_before_credentials(env, monkeypatch, tmp_path, key):
+    agents = tmp_path / "agents.yaml"
+    agents.write_text(f"session_id: job\n{key}: tru\n", encoding="utf-8")
     calls = []
     monkeypatch.setattr(
         "praisonai_code.llm.credentials.ensure_configured_or_onboard",
@@ -149,7 +239,7 @@ def test_yaml_invalid_session_control_stops_before_credentials(env, monkeypatch,
     result = CliRunner().invoke(run_cmd.app, ["--no-checkpoint", str(agents)])
 
     assert result.exit_code != 0, result.output
-    assert "require_existing_session" in result.output
+    assert key in result.output
     assert not calls
 
 

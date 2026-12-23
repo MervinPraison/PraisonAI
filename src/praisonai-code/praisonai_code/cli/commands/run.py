@@ -1827,7 +1827,7 @@ def run_main(
                 raise typer.Exit(1)
 
     is_yaml_target = bool(target and _is_yaml_file(target))
-    if is_yaml_target and not (agent or command or fork):
+    if is_yaml_target and not (agent or command):
         from ..state.yaml_run_session import apply_yaml_session_defaults
 
         try:
@@ -1836,7 +1836,7 @@ def run_main(
                 cli_session=session,
                 cli_create_session=create_session,
                 cli_continue=continue_session,
-                cli_no_save=no_save,
+                allow_yaml_create=not (fork or no_save),
             )
         except ValueError as exc:
             output.print_error(str(exc))

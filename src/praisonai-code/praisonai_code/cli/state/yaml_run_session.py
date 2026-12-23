@@ -119,7 +119,7 @@ def apply_yaml_session_defaults(
     cli_session: Optional[str],
     cli_create_session: bool,
     cli_continue: bool,
-    cli_no_save: bool = False,
+    allow_yaml_create: bool = True,
 ) -> Tuple[Optional[str], bool]:
     """Merge CLI session flags with YAML declarations (CLI wins when set)."""
     if cli_session is not None or cli_continue:
@@ -129,5 +129,5 @@ def apply_yaml_session_defaults(
     if not spec.session_id:
         return cli_session, cli_create_session
 
-    create = cli_create_session or (not cli_no_save and resolve_create_session(spec))
+    create = cli_create_session or (allow_yaml_create and resolve_create_session(spec))
     return spec.session_id, create
