@@ -192,12 +192,12 @@ class ScheduleLoop:
             due = self._runner.claim_due_jobs(self._owner_id, lease_seconds=300)
             for job in due:
                 try:
+                    job._run_recorded = False
                     self._on_trigger(job)
-                    # Update last_run_at so the job won't re-fire until the
-                    # next interval elapses — unless the trigger already
-                    # recorded this run through ``mark_run`` (which clears
-                    # ``_run_counted``), so its outcome is not overwritten.
-                    if getattr(job, "_run_counted", True):
+                    # Only stamp triggers that delegate the outcome to the
+                    # loop. A failed one-shot may intentionally clear its
+                    # timestamp so that resuming the job retries the run.
+                    if not job._run_recorded:
                         job.last_run_at = time.time()
                         self._runner._write_run_state(job)
                     self._emit_hook(job)

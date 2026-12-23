@@ -101,6 +101,7 @@ class ScheduleRunner:
             duration: Wall-clock seconds for execution.
             delivered: Whether result was delivered to a channel bot.
         """
+        job._run_recorded = True
         job.last_run_at = time.time()
         # Count this fire exactly once. An atomic ``claim_due`` already
         # incremented ``run_count`` when it reserved the job (so

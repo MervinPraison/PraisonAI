@@ -102,3 +102,36 @@ def test_store_without_record_run_state_falls_back_to_update():
     job = _job()
     ScheduleRunner(MinimalStore()).mark_run(job)
     assert calls == [job]
+
+
+
+def test_failed_one_shot_remains_retryable_on_custom_store():
+    class CustomStore:
+        def __init__(self, job):
+            self.jobs = {job.id: job}
+
+        def list(self):
+            return list(self.jobs.values())
+
+        def update(self, job):
+            self.jobs[job.id] = job
+
+        def remove(self, job_id):
+            self.jobs.pop(job_id, None)
+
+    job = ScheduleJob(
+        name="once",
+        schedule=Schedule(kind="at", at="2020-01-01T00:00:00+00:00"),
+        delete_after_run=True,
+    )
+    store = CustomStore(job)
+    runner = ScheduleRunner(store)
+    loop = ScheduleLoop(
+        store=store,
+        on_trigger=lambda due: runner.mark_run(due, status="failed"),
+    )
+    loop.fire_due()
+
+    current = store.jobs[job.id]
+    assert not current.enabled
+    assert current.last_run_at is None
