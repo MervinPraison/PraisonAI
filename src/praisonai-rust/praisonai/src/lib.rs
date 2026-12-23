@@ -4,22 +4,22 @@
 //!
 //! # Quick Start
 //!
-//! ```rust,ignore
-//! use praisonai::{Agent, tool};
+//! ```rust,no_run
+//! use praisonai::{tool, Agent};
 //!
 //! #[tool(description = "Search the web")]
 //! async fn search(query: String) -> String {
-//!     format!("Results for: {}", query)
+//!     format!("Results for: {query}")
 //! }
 //!
 //! #[tokio::main]
-//! async fn main() -> anyhow::Result<()> {
+//! async fn main() -> praisonai::Result<()> {
 //!     let agent = Agent::new()
 //!         .instructions("You are a helpful assistant")
-//!         .build();
-//!     
-//!     let response = agent.chat("Hello!").await?;
-//!     println!("{}", response);
+//!         .tool(SearchTool::new())
+//!         .build()?;
+//!
+//!     println!("{}", agent.chat("Hello!").await?);
 //!     Ok(())
 //! }
 //! ```
@@ -444,6 +444,12 @@ pub use praisonai_derive::tool;
 
 // Needed to implement the async traits (`Tool`, `LlmProvider`, ...)
 pub use async_trait::async_trait;
+
+/// Compiles the examples of the README and of AGENTS.md as doc tests.
+#[cfg(doctest)]
+#[doc = include_str!("../../README.md")]
+#[doc = include_str!("../../AGENTS.md")]
+mod documents {}
 
 /// Prelude module for convenient imports
 pub mod prelude {
