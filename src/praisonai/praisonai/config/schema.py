@@ -430,7 +430,7 @@ class YAMLConfig(BaseModel):
     )
     run: Optional[Dict[str, Any]] = Field(
         default=None,
-        description="Optional nested run settings (session id, create_session, etc.)",
+        description="Optional nested session settings for praisonai run",
     )
 
     @model_validator(mode='after')
@@ -677,5 +677,18 @@ def generate_agents_schema() -> Dict[str, Any]:
     if isinstance(defs, dict):
         _relax_agent_config_for_editor(defs)
     _allow_list_form_agents(schema)
+
+    # The editor schema can check a run-session block without changing the
+    # permissive runtime validator used for CLI overrides and older YAML.
+    props = schema["properties"]
+    session_keys = ("session", "session_id", "create_session", "require_existing_session")
+    props["run"]["anyOf"] = [
+        {
+            "type": "object",
+            "properties": {key: props[key] for key in session_keys},
+            "additionalProperties": False,
+        },
+        {"type": "null"},
+    ]
 
     return schema

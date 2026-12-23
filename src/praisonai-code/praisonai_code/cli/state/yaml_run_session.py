@@ -49,7 +49,16 @@ def parse_yaml_run_session(config: Dict[str, Any]) -> YamlRunSession:
 
     block: Dict[str, Any] = {}
     nested = config.get("run")
-    if isinstance(nested, dict):
+    has_root_settings = bool(_RUN_SESSION_KEYS.intersection(config))
+    if has_root_settings and nested is not None and not isinstance(nested, dict):
+        raise ValueError("YAML run must be a mapping.")
+
+    # Older files can carry unrelated run metadata without session settings.
+    if isinstance(nested, dict) and (has_root_settings or _RUN_SESSION_KEYS.intersection(nested)):
+        unknown_keys = nested.keys() - _RUN_SESSION_KEYS
+        if unknown_keys:
+            names = ", ".join(sorted(map(str, unknown_keys)))
+            raise ValueError(f"Unknown YAML run session settings: {names}.")
         block.update(nested)
 
     for key in _RUN_SESSION_KEYS:

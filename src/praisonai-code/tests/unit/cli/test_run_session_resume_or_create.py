@@ -243,6 +243,50 @@ def test_yaml_invalid_session_control_stops_before_credentials(env, monkeypatch,
     assert not calls
 
 
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "run:\n  session_id: job\n  require_existng_session: true\n",
+        "session_id: job\nrun:\n  require_existng_session: true\n",
+    ],
+)
+def test_yaml_unknown_nested_session_field_stops_before_credentials(
+    env, monkeypatch, tmp_path, declaration
+):
+    agents = tmp_path / "agents.yaml"
+    agents.write_text(declaration, encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(
+        "praisonai_code.llm.credentials.ensure_configured_or_onboard",
+        lambda **kwargs: calls.append("credentials") or "default-model",
+    )
+    monkeypatch.setattr(run_cmd, "_run_from_file", lambda *a, **k: calls.append("execute"))
+
+    result = CliRunner().invoke(run_cmd.app, ["--no-checkpoint", str(agents)])
+
+    assert result.exit_code != 0, result.output
+    assert "require_existng_session" in result.output
+    assert not calls
+
+
+def test_cli_session_overrides_unknown_yaml_run_flag(env, monkeypatch, tmp_path):
+    agents = tmp_path / "agents.yaml"
+    agents.write_text(
+        "run:\n  session_id: job\n  require_existng_session: true\n", encoding="utf-8"
+    )
+    execution = {}
+    monkeypatch.setattr(
+        run_cmd, "_run_from_file", lambda *args, **kwargs: execution.update(kwargs)
+    )
+    result = CliRunner().invoke(
+        run_cmd.app, ["--no-checkpoint", "--session", "explicit", str(agents)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert execution["session"] == "explicit"
+    assert execution["create_session"] is False
+
+
 def test_yaml_declarative_session_id_full_cli_path(monkeypatch, tmp_path):
     """E2E: ``praisonai run agents.yaml`` with only YAML ``session_id`` (no CLI flags)."""
     pytest.importorskip("praisonai")

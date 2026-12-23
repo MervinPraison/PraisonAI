@@ -85,3 +85,13 @@ def test_numeric_boolean_preserves_strict_resume():
     spec = yrs.parse_yaml_run_session({"session_id": "job", "require_existing_session": 1})
     assert spec.require_existing_session
     assert yrs.resolve_create_session(spec) is False
+
+
+def test_unrelated_legacy_yaml_is_ignored():
+    raw = {"run": {"service_metadata": {"task": "nightly"}}, "custom_top_level": True}
+    assert yrs.parse_yaml_run_session(raw) == yrs.YamlRunSession()
+
+
+def test_malformed_run_block_rejected_with_declared_session():
+    with pytest.raises(ValueError, match="run must be a mapping"):
+        yrs.parse_yaml_run_session({"session_id": "job", "run": "plain text"})
