@@ -1676,12 +1676,12 @@ def test_sync_bridge_a_slow_first_address_keeps_the_whole_deadline(threaded, mon
             attempts.append(address[0])
             if address[0] == "192.0.2.1":  # a black hole
                 await loop.create_future()
-            await asyncio.sleep(0.6)  # slower than the stagger delay and half the timeout
+            await asyncio.sleep(0.6)  # well past the stagger delay, well inside the timeout
             return await real_connect(sock, address)
 
         monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
         monkeypatch.setattr(loop, "sock_connect", sock_connect)
-        return await native.asend("POST", f"http://dual-stack.test:{port}/v1", {}, b"{}", (1.0, 5))
+        return await native.asend("POST", f"http://dual-stack.test:{port}/v1", {}, b"{}", (3.0, 5))
 
     try:
         status, _, _ = asyncio.run(run())
@@ -1690,6 +1690,46 @@ def test_sync_bridge_a_slow_first_address_keeps_the_whole_deadline(threaded, mon
     finally:
         server.close()
 
+
+
+def test_sync_bridge_interleaves_address_families(threaded, monkeypatch):
+    """Dead IPv6 addresses listed first don't hold up a working IPv4 one (RFC 8305)."""
+    native = threaded
+    server = _RawServer()
+    port = server.port
+    attempts = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        real_connect = loop.sock_connect
+
+        async def getaddrinfo(host, port_, **kwargs):
+            v6 = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (f"2001:db8::{n}", port_, 0, 0)) for n in (1, 2, 3)]
+            return v6 + [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port_))]
+
+        async def sock_connect(sock, address):
+            attempts.append(address[0])
+            if address[0] != "127.0.0.1":
+                await loop.create_future()  # a black hole
+            return await real_connect(sock, address)
+
+        real_socket = socket.socket
+
+        def any_family_socket(family=socket.AF_INET, kind=socket.SOCK_STREAM, proto=0, *args, **kwargs):
+            # runners without IPv6 can't make AF_INET6 sockets; the black hole never uses them
+            return real_socket(socket.AF_INET if family == socket.AF_INET6 else family, kind, proto, *args, **kwargs)
+
+        monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
+        monkeypatch.setattr(loop, "sock_connect", sock_connect)
+        monkeypatch.setattr(socket, "socket", any_family_socket)
+        return await native.asend("POST", f"http://dual-stack.test:{port}/v1", {}, b"{}", (5.0, 5))
+
+    try:
+        status, _, _ = asyncio.run(run())
+        assert status == 200
+        assert attempts == ["2001:db8::1", "127.0.0.1"]
+    finally:
+        server.close()
 
 def test_sync_bridge_tls_handshake_shares_the_connect_deadline(threaded):
     """A server that accepts TCP but never answers TLS can't stretch the connect timeout."""

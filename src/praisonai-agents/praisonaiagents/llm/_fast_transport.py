@@ -16,6 +16,7 @@ supported subset so the caller can use the SDK instead.
 
 import asyncio
 import ipaddress
+import itertools
 import os
 import socket
 import threading
@@ -446,7 +447,13 @@ class FastTransport:
                 sock.close()
                 raise
 
-        queue, running, winner = list(infos), set(), None
+        # Alternate address families (IPv6, IPv4, IPv6, ...) as RFC 8305 and asyncio do, so a
+        # run of dead addresses of one family can't hold up the other.
+        families = {}
+        for info in infos:
+            families.setdefault(info[0], []).append(info)
+        queue = [info for group in itertools.zip_longest(*families.values()) for info in group if info]
+        running, winner = set(), None
         error = LLMTransportError("connect", f"no address for {host}")
         try:
             while (queue or running) and winner is None and left() > 0:
@@ -466,6 +473,10 @@ class FastTransport:
                         error = LLMTransportError("connect", str(task.exception()))
                     else:
                         raise task.exception()
+        except BaseException:
+            if winner is not None:  # never leak a connected socket on the way out
+                winner.close()
+            raise
         finally:
             for task in running:
                 task.cancel()
