@@ -56,7 +56,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
         # In-memory record of leases we currently hold, so ``complete`` can
         # release them. Cross-process leases live in the persisted job
         # (``lease_until`` / ``lease_owner``) which is the source of truth.
-        self._held_leases: Dict[str, str] = {}
+        self._held_leases: Dict[str, tuple[str, float]] = {}
         self._default_timezone: Optional[str] = None
         self._load()
         self._load_history()
@@ -84,11 +84,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             # for this job (written by a concurrent ``claim_due``) so a plain
             # ``update`` from a stale in-memory copy cannot silently drop it.
             self._reload_locked()
-            existing = self._jobs.get(job.id)
-            if existing is not None:
-                if not getattr(job, "_lease_until", 0.0):
-                    job._lease_until = getattr(existing, "_lease_until", 0.0) or 0.0
-                    job._lease_owner = getattr(existing, "_lease_owner", None)
+            self._preserve_claim_state(job)
             self._jobs[job.id] = job
             self._save()
 
@@ -97,14 +93,16 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
         with self._lock, self._file_lock():
             self._reload_locked()
             if job_id in self._jobs:
-                removed = self._jobs.pop(job_id)
-                # Drop any per-job scratchpad so a deleted job leaves no state.
-                self._job_state.pop(job_id, None)
+                removed = self._pop_job_locked(job_id)
                 self._save()
         if removed is None:
             return False
         emit_schedule_remove(removed)
         return True
+
+    def _pop_job_locked(self, job_id: str) -> ScheduleJob:
+        self._job_state.pop(job_id, None)
+        return super()._pop_job_locked(job_id)
 
     def remove_by_name(self, name: str, principal: Optional[str] = None) -> bool:
         """Remove a job by name, optionally scoped to ``principal``.
@@ -168,13 +166,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
         missed: List[tuple] = []
 
         def take(job: ScheduleJob) -> None:
-            job._lease_until = now + lease_seconds
-            job._lease_owner = owner_id
-            # ``run_count`` is counted at claim; flag it so ``mark_run`` does
-            # not double-count the same fire.
-            job._run_counted = True
-            self._held_leases[job.id] = owner_id
-            claimed.append(job)
+            claimed.append(self._claim_snapshot(job, owner_id, now + lease_seconds))
 
         with self._lock, self._file_lock():
             # Re-read from disk so we observe cross-process claims/leases.
@@ -189,7 +181,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
                     # flight: re-offering it would fire it twice.
                     state == "abandoned"
                     and getattr(job, "_retiring", 0)
-                    and self._held_leases.get(job.id) == owner_id
+                    and self._held_leases.get(job.id) == (owner_id, job._lease_until)
                 ):
                     continue
                 if state == "abandoned":

@@ -1240,6 +1240,9 @@ class GatewayConfigSchema(BaseModel):
     # in ``normalize_and_validate`` via ``GatewayServerSchema``/``HookSchema``
     # so a misspelled or mistyped server knob is rejected at load time with a
     # friendly, field-named error instead of being silently dropped (#3050).
+    # Display defaults shared by the gateway and standalone plugin channels.
+    display: Optional[Dict[str, Any]] = None
+
     gateway: Optional[Dict[str, Any]] = None
     hooks: Optional[List[Dict[str, Any]]] = None
 

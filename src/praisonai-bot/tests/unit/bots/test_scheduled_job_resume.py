@@ -284,7 +284,7 @@ async def test_scheduler_records_delivery_while_the_destination_is_busy(monkeypa
     os_like._execute_schedule_job = execute
 
     def mark_run(job, **result):
-        assert completed == [job.id]
+        assert completed == []
         assert result["delivered"] is True
         recorded.set()
 
@@ -307,6 +307,7 @@ async def test_scheduler_records_delivery_while_the_destination_is_busy(monkeypa
         async with lock:
             await asyncio.wait_for(recorded.wait(), timeout=2)
             await asyncio.wait_for(other_started.wait(), timeout=2)
+            assert completed == [job.id]
             assert session.export_history(key) == []
         await asyncio.wait_for(wait_for_history(), timeout=2)
         assert session.export_history(key)[-1]["content"] == "delivered report"
