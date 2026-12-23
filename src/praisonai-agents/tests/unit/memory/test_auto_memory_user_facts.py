@@ -1,0 +1,81 @@
+"""``auto_memory`` keeps what the user said about themselves, on every backend (#7949)."""
+
+import pytest
+
+from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents.memory.auto_memory import AutoMemoryExtractor
+from praisonaiagents.model_harness import ScriptedModel
+
+
+@pytest.fixture(autouse=True)
+def _isolated_dirs(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home" / ".praisonai"))
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)  # the SQLite backend writes under the cwd
+
+
+@pytest.fixture(params=["file", "sqlite"])
+def talk(request):
+    """Run one turn of a new agent for the same user; returns the agent and what it sent."""
+
+    def run(message: str, reply: str = "(answer)", *, learn: bool = False):
+        model = ScriptedModel([reply])
+        agent = Agent(
+            name="notes",
+            instructions="You are a helpful assistant.",
+            llm=model,
+            memory=MemoryConfig(backend=request.param, user_id="maria", auto_memory=learn),
+            output="silent",
+        )
+        agent.chat(message)
+        sent = model.requests[0]
+        return agent, "\n".join([sent.system_prompt or "", *(str(m.get("content")) for m in sent.messages)])
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("My name is Maria and I live in New York.", {"name": "Maria", "location": "New York"}),
+        ("my name is José", {"name": "José"}),
+        ("Please call me Al.", {"name": "Al"}),
+        ("I'm from Berlin, and I'm late", {"location": "Berlin"}),
+        ("I live in the UK.", {"location": "UK"}),
+        ("I'm based in São Paulo", {"location": "São Paulo"}),
+        ("I'm tired of this", {}),
+        ("I am Senior now", {}),
+        ("Can you summarise the report from the finance team?", {}),
+        ("My name is on the list from last week", {}),
+    ],
+)
+def test_names_and_places_start_with_a_capital_letter(text, expected):
+    found = {m["type"]: m["content"] for m in AutoMemoryExtractor().extract(text)}
+
+    assert {kind: found[kind] for kind in ("name", "location") if kind in found} == expected
+
+
+def test_the_reply_of_the_assistant_is_not_a_fact_about_the_user(talk):
+    talk(
+        "I'm tired today. Can you summarise the report from the finance team?",
+        "I am an AI assistant. I use Bing for lookups. I live in the Cloud.",
+        learn=True,
+    )
+
+    _, prompt = talk("Who am I, an AI assistant? Do I use Bing? Do I live in the Cloud?")
+
+    # The turn itself is remembered as a turn. Only the made-up facts must not exist.
+    assert "User's role" not in prompt
+    assert "User's location" not in prompt
+    assert "person)" not in prompt
+
+
+def test_facts_reach_the_next_agent_of_the_same_user(talk):
+    talk("My name is Maria. I live in Lisbon. I prefer Rust.", "Nice to meet you!", learn=True)
+
+    _, prompt = talk("Which location, name and language of the user do you know?")
+
+    assert "User's location: Lisbon" in prompt
+    assert "Maria (person)" in prompt or "User's name: Maria" in prompt
