@@ -385,10 +385,11 @@ impl EmbeddingAgent {
             body["encoding_format"] = serde_json::json!(self.config.encoding_format);
         }
 
+        let body = serde_json::to_vec(&body)?;
         let timeout = Duration::from_secs(self.config.timeout);
         let parse = |bytes: &[u8]| read_vectors(bytes, texts.len());
         with_retries(DEFAULT_MAX_RETRIES, timeout, |limit| {
-            endpoint.call(&body, Deadline::after(limit), parse)
+            endpoint.call(body.clone(), Deadline::after(limit), parse)
         })
         .await
         .map_err(|failure| {

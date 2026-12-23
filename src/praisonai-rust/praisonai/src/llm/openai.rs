@@ -383,7 +383,6 @@ impl LlmProvider for OpenAiProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::super::driver::Call;
     use super::super::endpoint::Deadline;
     use super::super::test_server::{Reply, TestServer};
     use super::super::LlmEvent;
@@ -403,10 +402,12 @@ mod tests {
             .stream_idle_timeout(Duration::from_secs(5))
     }
 
-    fn prepare(config: LlmConfig, messages: &[Message]) -> Call {
+    fn prepare(config: LlmConfig, messages: &[Message]) -> (Endpoint, Value) {
         let provider = OpenAiProvider::new(config);
         let request = LlmRequest::new(messages, None);
-        provider.0.prepare(request, false).unwrap()
+        let call = provider.0.prepare(request, false).unwrap();
+        let body = call.body().unwrap();
+        (call.endpoint, body)
     }
 
     fn answer(text: &str) -> Reply {
@@ -533,10 +534,10 @@ mod tests {
         let provider = OpenAiProvider::new(LlmConfig::new("m"));
         let sent = std::sync::atomic::AtomicU32::new(0);
         let deadline = Deadline::after(Duration::from_millis(20));
-        let body = json!({"stream_options": {}});
+        let body = || Ok(json!({"stream_options": {}}));
         let result: Result<(), _> = provider
             .0
-            .negotiate(&body, deadline, |_| async {
+            .negotiate(body, deadline, |_| async {
                 sent.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 Err(LlmFailure::new(InvalidRequest, "no stream_options"))
@@ -658,9 +659,9 @@ mod tests {
             let config = LlmConfig::new("openai/gpt-6-luna")
                 .api_key("k\n")
                 .base_url(base_url);
-            let call = prepare(config, &[]);
-            assert_eq!(call.endpoint.authorization().unwrap(), "Bearer k");
-            call.body["model"].clone()
+            let (endpoint, body) = prepare(config, &[]);
+            assert_eq!(endpoint.authorization().unwrap(), "Bearer k");
+            body["model"].clone()
         };
         assert_eq!(wire_model("https://api.openai.com/v1"), "gpt-6-luna");
         assert_eq!(
@@ -869,6 +870,56 @@ mod tests {
             [true, false, false],
             "remembered for the second call"
         );
+    }
+
+    /// The request is built anew each time, so nothing that a server refused
+    /// earlier may come back.
+    #[tokio::test]
+    async fn refusals_one_after_the_other_add_up() {
+        let refuse = |what: &str| {
+            let message = format!("{what} is not supported");
+            failing("400 Bad Request", json!({"error": {"message": message}}))
+        };
+        let format = "Invalid schema for response_format";
+        let refusals = [
+            refuse(format),
+            refuse("temperature"),
+            refuse("max_completion_tokens"),
+        ];
+        let busy = failing("503 Service Unavailable", json!({}));
+        let replies = refusals
+            .into_iter()
+            .chain([busy, answer("ok"), answer("ok")]);
+        let server = TestServer::start(replies).await;
+        let provider = OpenAiProvider::new(config(&server).max_tokens(9));
+        let (messages, output) = (
+            [Message::user("Hi")],
+            OutputSchema::new("n", strict_schema()),
+        );
+        for _ in 0..2 {
+            let request = LlmRequest::new(&messages, None).with_output(&output);
+            assert_eq!(provider.respond(request).await.unwrap().content, "ok");
+        }
+        let sent: Vec<_> = (server.requests().iter())
+            .map(|request| {
+                let has = |name: &str| request.body.get(name).is_some();
+                [
+                    has("response_format"),
+                    has("temperature"),
+                    has("max_tokens"),
+                ]
+            })
+            .collect();
+        let expected = [
+            [true, true, true],
+            [false, true, true],
+            [false, false, true],
+            [false, false, false],
+            // A new attempt. The refused schema is of one conversation only.
+            [true, false, false],
+            [true, false, false],
+        ];
+        assert_eq!(sent, expected);
     }
 
     #[tokio::test]
@@ -1112,8 +1163,7 @@ mod tests {
         asked.reasoning_content = Some("because".into());
         let sent = |base_url: &str| {
             let config = LlmConfig::new("m").api_key("k").base_url(base_url);
-            let call = prepare(config, &[asked.clone()]);
-            let body = call.body;
+            let (_, body) = prepare(config, &[asked.clone()]);
             let message = &body["messages"][0];
             let reasoning = message.get("reasoning_content").is_some();
             let extra = message["tool_calls"][0].get("extra_content").is_some();
@@ -1153,8 +1203,9 @@ mod tests {
     fn body_with(base_url: &str, messages: &[Message], output: &OutputSchema) -> Value {
         let config = LlmConfig::new("m").api_key("k").base_url(base_url);
         let request = LlmRequest::new(messages, None).with_output(output);
-        let call = OpenAiProvider::new(config).0.prepare(request, false);
-        call.unwrap().body
+        let provider = OpenAiProvider::new(config);
+        let call = provider.0.prepare(request, false);
+        call.unwrap().body().unwrap()
     }
 
     #[test]
@@ -1197,7 +1248,9 @@ mod tests {
         let bad = OutputSchema::new("a b", strict_schema());
         let request = LlmRequest::new(&messages, None).with_output(&bad);
         let failure = OpenAiProvider::new(LlmConfig::new("m").api_key("k"));
-        let failure = failure.0.prepare(request, false).map(|_| ()).unwrap_err();
+        let failure = (failure.0.prepare(request, false))
+            .and_then(|call| call.body())
+            .unwrap_err();
         assert_eq!(failure.kind, InvalidRequest);
     }
 

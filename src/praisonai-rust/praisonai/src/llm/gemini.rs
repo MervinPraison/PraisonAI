@@ -726,7 +726,7 @@ mod tests {
 
     fn body(config: LlmConfig, request: LlmRequest<'_>) -> Result<Value, LlmFailure> {
         let provider = GeminiProvider::new(config);
-        provider.0.prepare(request, false).map(|call| call.body)
+        provider.0.prepare(request, false)?.body()
     }
 
     fn sent(messages: &[Message]) -> Result<Value, LlmFailure> {

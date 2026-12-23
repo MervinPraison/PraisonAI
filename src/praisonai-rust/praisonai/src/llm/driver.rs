@@ -110,11 +110,23 @@ pub(super) struct Driver<W> {
 }
 
 /// Everything about a call that is the same for each attempt.
-pub(super) struct Call {
+///
+/// It can build the request again instead of keeping it: as a [`Value`] that takes
+/// a multiple of its text, for as long as the model thinks.
+pub(super) struct Call<'a, W> {
     pub endpoint: Endpoint,
-    pub body: Value,
+    config: &'a LlmConfig,
+    request: LlmRequest<'a>,
+    stream: bool,
     /// Whether the model is answering tool results and may have nothing to add.
     may_be_empty: bool,
+    wire: PhantomData<W>,
+}
+
+impl<W: Wire> Call<'_, W> {
+    pub fn body(&self) -> Result<Value, LlmFailure> {
+        W::body(self.config, self.request, &self.endpoint, self.stream)
+    }
 }
 
 impl<W: Wire> Driver<W> {
@@ -136,10 +148,14 @@ impl<W: Wire> Driver<W> {
         let call = self.prepare(request, false)?;
         let reply = with_retries(self.config.max_retries, self.config.timeout, |limit| {
             let (call, deadline) = (&call, Deadline::after(limit));
-            self.negotiate(&call.body, deadline, move |body| async move {
-                let parse = |bytes: &[u8]| W::read(bytes, call.may_be_empty);
-                call.endpoint.call(&body, deadline, parse).await
-            })
+            self.negotiate(
+                || call.body(),
+                deadline,
+                move |body| async move {
+                    let parse = |bytes: &[u8]| W::read(bytes, call.may_be_empty);
+                    call.endpoint.call(body, deadline, parse).await
+                },
+            )
         })
         .await;
         reply.map_err(|failure| call.endpoint.sanitize(failure).into())
@@ -151,16 +167,22 @@ impl<W: Wire> Driver<W> {
         let call = &self.prepare(request, true)?;
         let events = with_retries(self.config.max_retries, self.config.timeout, |limit| {
             let deadline = Deadline::after(limit);
-            self.negotiate(&call.body, deadline, move |body| async move {
-                self.open_stream(call, &body, deadline).await
-            })
+            self.negotiate(
+                || call.body(),
+                deadline,
+                move |body| async move { self.open_stream(call, body, deadline).await },
+            )
         })
         .await;
         events.map_err(|failure| call.endpoint.sanitize(failure).into())
     }
 
-    /// Check the settings and build the request. Fails before any network use.
-    pub fn prepare(&self, request: LlmRequest<'_>, stream: bool) -> Result<Call, LlmFailure> {
+    /// Check the settings. Fails before any network use.
+    pub fn prepare<'a>(
+        &'a self,
+        request: LlmRequest<'a>,
+        stream: bool,
+    ) -> Result<Call<'a, W>, LlmFailure> {
         let path = W::path(&self.config, stream);
         let mut endpoint = Endpoint::of(
             W::SERVICE,
@@ -173,38 +195,53 @@ impl<W: Wire> Driver<W> {
             endpoint.add_query(name, value);
         }
         Ok(Call {
-            body: W::body(&self.config, request, &endpoint, stream)?,
             endpoint,
+            config: &self.config,
+            request,
+            stream,
             may_be_empty: (request.messages.last()).is_some_and(|m| m.role == Role::Tool),
+            wire: PhantomData,
         })
     }
 
-    /// Send `body` with `send`, and again with each of [`Wire::FALLBACKS`] that the
-    /// answer calls for. What was learned is used from the start next time. All
-    /// of it shares the `deadline`; once that is over, the answer stands.
+    /// Send the body that `build` makes, as JSON text, with `send`, and again with
+    /// each of [`Wire::FALLBACKS`] that the answer calls for. What was learned is
+    /// used from the start next time. All of it shares the `deadline`; once that is
+    /// over, the answer stands.
     pub async fn negotiate<T, Fut>(
         &self,
-        body: &Value,
+        build: impl Fn() -> Result<Value, LlmFailure>,
         deadline: Deadline,
-        send: impl Fn(Value) -> Fut,
+        send: impl Fn(Vec<u8>) -> Fut,
     ) -> Result<T, LlmFailure>
     where
         Fut: Future<Output = Result<T, LlmFailure>>,
     {
-        let mut body = body.clone();
         let change = |fallback: &Fallback, body: &mut Value| {
             let body = body.as_object_mut();
             body.is_some_and(|body| (fallback.change)(&self.config, body))
         };
-        for (fallback, needed) in W::FALLBACKS.iter().zip(&self.needed) {
-            if needed.load(Ordering::Relaxed) {
+        let known = W::FALLBACKS.iter().zip(&self.needed);
+        let mut changes: Vec<&Fallback> = known
+            .filter(|(_, needed)| needed.load(Ordering::Relaxed))
+            .map(|(fallback, _)| fallback)
+            .collect();
+        let build = |changes: &[&Fallback]| {
+            let mut body = build()?;
+            for fallback in changes {
                 change(fallback, &mut body);
             }
-        }
+            Ok(body)
+        };
         let mut may_send_again = self.config.max_retries > 0;
         // Ends, because each change can be made only once.
         loop {
-            let failure = match send(body.clone()).await {
+            // Nothing but the text is kept while the model works.
+            let text = serde_json::to_vec(&build(&changes)?).map_err(|error| {
+                let problem = format!("the request cannot be written as JSON: {error}");
+                LlmFailure::new(LlmErrorKind::InvalidRequest, problem)
+            })?;
+            let failure = match send(text).await {
                 Err(LlmFailure {
                     code: Some(code),
                     no_retry: false,
@@ -223,21 +260,24 @@ impl<W: Wire> Driver<W> {
                 let message = &failure.message;
                 fallback.signs.iter().any(|sign| message.contains(*sign))
             };
-            let mut changed = false;
+            let mut body = build(&changes)?;
+            let before = changes.len();
             for repair in W::REPAIRS {
-                changed |= named(repair) && change(repair, &mut body);
+                if named(repair) && change(repair, &mut body) {
+                    changes.push(repair);
+                }
             }
             // Repairs come first and alone: their signs are more precise, and
             // what is changed below is changed for good.
-            if !changed {
+            if changes.len() == before {
                 for (fallback, needed) in W::FALLBACKS.iter().zip(&self.needed) {
                     if named(fallback) && change(fallback, &mut body) {
                         needed.store(true, Ordering::Relaxed);
-                        changed = true;
+                        changes.push(fallback);
                     }
                 }
             }
-            if !changed || deadline.left().is_zero() {
+            if changes.len() == before || deadline.left().is_zero() {
                 return Err(failure);
             }
         }
@@ -250,8 +290,8 @@ impl<W: Wire> Driver<W> {
     /// the server shows that it is alive (`stream_idle_timeout`).
     async fn open_stream(
         &self,
-        call: &Call,
-        body: &Value,
+        call: &Call<'_, W>,
+        body: Vec<u8>,
         deadline: Deadline,
     ) -> Result<LlmEventStream, LlmFailure> {
         let sent = call.endpoint.send(body, deadline, "response headers");

@@ -750,8 +750,9 @@ mod tests {
 
     fn prepare(config: LlmConfig, request: LlmRequest<'_>, stream: bool) -> (String, Value) {
         let path = Messages::path(&config, stream).join("/");
-        let call = AnthropicProvider::new(config).0.prepare(request, stream);
-        (path, call.unwrap().body)
+        let provider = AnthropicProvider::new(config);
+        let call = provider.0.prepare(request, stream);
+        (path, call.unwrap().body().unwrap())
     }
 
     /// The turns that are sent for these messages.
@@ -762,7 +763,8 @@ mod tests {
 
     fn refusal_of(config: LlmConfig, messages: &[Message]) -> String {
         let provider = AnthropicProvider::new(config);
-        let result = provider.0.prepare(LlmRequest::new(messages, None), false);
+        let result = (provider.0.prepare(LlmRequest::new(messages, None), false))
+            .and_then(|call| call.body());
         let failure = result.err().expect("should be refused");
         assert_eq!(failure.kind, InvalidRequest);
         failure.message
@@ -953,7 +955,10 @@ mod tests {
             schema,
         };
         let request = LlmRequest::new(&hi, None).with_output(&output);
-        let failure = provider.0.prepare(request, false).err().unwrap();
+        let failure = (provider.0.prepare(request, false))
+            .and_then(|call| call.body())
+            .err()
+            .unwrap();
         assert_eq!(failure.kind, InvalidRequest);
         assert!(failure.message.contains("#/properties/n/minimum"));
     }

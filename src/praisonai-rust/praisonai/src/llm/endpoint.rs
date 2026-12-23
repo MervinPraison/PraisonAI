@@ -4,9 +4,8 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::{Response, Url};
-use serde_json::Value;
 
 use super::failure::{failure_from_response, redact, sanitize, ResponseMeta};
 use super::http::{
@@ -117,17 +116,18 @@ impl Endpoint {
         sanitize(failure, self.key())
     }
 
-    /// Send the request and return the response once its headers are in.
-    /// Failures do not contain the API key.
+    /// Send `body`, which is JSON, and return the response once its headers are
+    /// in. Failures do not contain the API key.
     pub async fn send(
         &self,
-        body: &Value,
+        body: Vec<u8>,
         deadline: Deadline,
         waiting_for: &str,
     ) -> Result<Response, LlmFailure> {
         let request = (self.client.post(self.url.clone()))
             .headers(self.headers.clone())
-            .json(body);
+            .header(CONTENT_TYPE, "application/json")
+            .body(body);
         let sent = async { request.send().await.map_err(transport_failure) };
         let response = deadline.enforce(waiting_for, sent).await?;
         if !response.status().is_success() {
@@ -141,7 +141,7 @@ impl Endpoint {
     /// contain the API key.
     pub async fn call<T>(
         &self,
-        body: &Value,
+        body: Vec<u8>,
         deadline: Deadline,
         parse: impl Fn(&[u8]) -> Result<T, LlmFailure>,
     ) -> Result<T, LlmFailure> {
