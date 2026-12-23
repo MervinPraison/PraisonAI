@@ -312,6 +312,44 @@ async fn test_mcp_call_tool() {
 }
 
 #[tokio::test]
+async fn an_agent_calls_mcp_tools_under_its_controls() {
+    use crate::hooks::{HookEvent, HookRegistry, HookResult};
+    use crate::llm::{MockLlmProvider, ToolCall};
+
+    let mcp = connect_mock("normal").await;
+    let tools = mcp.tools().await.unwrap();
+    let names: Vec<_> = tools.iter().map(|t| t.name().to_string()).collect();
+    assert_eq!(names[0], "mock__echo");
+
+    let llm = Arc::new(MockLlmProvider::new());
+    llm.add_tool_calls(vec![
+        ToolCall::new("1", names[0].as_str(), r#"{"x":1}"#),
+        ToolCall::new("2", names[1].as_str(), r#"{"x":2}"#),
+    ]);
+    llm.add_response("");
+    llm.add_response("done");
+    let mut hooks = HookRegistry::new();
+    hooks.add_hook_with_matcher(HookEvent::BeforeTool, names[1].as_str(), |_| {
+        HookResult::deny("not this one")
+    });
+    let agent = crate::Agent::new()
+        .llm_provider(llm.clone())
+        .tools(tools)
+        .hooks(Arc::new(hooks))
+        .build()
+        .unwrap();
+
+    let output = agent.execute("go").await.unwrap();
+
+    assert_eq!(output.content, "done");
+    let calls = output.tool_calls;
+    assert!(calls[0].result.success, "{calls:?}");
+    let sent = llm.requests().pop().unwrap();
+    assert!(sent[3].content.contains(r#"{\"x\":1}"#), "{sent:?}");
+    assert!(sent[4].content.contains("not this one"), "{sent:?}");
+}
+
+#[tokio::test]
 async fn connect_fails_when_there_is_no_server() {
     let mut mcp = MCP::new()
         .server("/nonexistent/mcp-server", &[])

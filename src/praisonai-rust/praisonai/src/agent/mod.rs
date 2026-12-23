@@ -21,6 +21,7 @@
 
 mod as_tool;
 mod builder;
+mod controls;
 mod events;
 mod run;
 #[cfg(test)]
@@ -108,7 +109,7 @@ impl Agent {
     ///
     /// [`Error::MaxIterations`](crate::Error::MaxIterations), which holds what
     /// was done so far, if the model keeps calling tools; otherwise the error of
-    /// the model call or of the memory.
+    /// the model call, of the memory, or of a control that refused the run.
     pub async fn execute(&self, prompt: &str) -> Result<RunOutput> {
         Arc::clone(&self.engine)
             .run(prompt.to_string(), Emitter::silent())
@@ -162,6 +163,12 @@ impl Agent {
     pub async fn add_tool(&self, tool: impl Tool + 'static) {
         let mut tools = self.engine.tools.write().await;
         tools.register(tool);
+    }
+
+    /// Add a tool, or fail if its name is taken or not one that providers
+    /// accept. [`add_tool`](Self::add_tool) replaces a tool of the same name.
+    pub async fn try_add_tool(&self, tool: impl Tool + 'static) -> Result<()> {
+        self.engine.tools.write().await.try_register(tool)
     }
 
     /// Get the number of tools

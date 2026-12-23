@@ -255,10 +255,25 @@ impl AgentBuilder {
     pub fn instructions(self, instructions: impl Into<String>) -> Self;
     pub fn model(self, model: impl Into<String>) -> Self;
     pub fn tool(self, tool: impl Tool + 'static) -> Self;
-    pub fn memory(self, config: MemoryConfig) -> Self;
+    pub fn memory(self, enabled: bool) -> Self;
+    pub fn memory_config(self, config: MemoryConfig) -> Self;
+    pub fn llm_config(self, config: LlmConfig) -> Self;         // timeouts, retries, sampling
+
+    // Controls. All are off by default and deny when they cannot decide.
+    pub fn hooks(self, hooks: Arc<HookRegistry>) -> Self;
+    pub fn policy(self, policy: Arc<PolicyEngine>) -> Self;     // runs after all hooks
+    pub fn input_guardrails(self, guardrails: GuardrailChain) -> Self;
+    pub fn output_guardrails(self, guardrails: GuardrailChain) -> Self;
+    pub fn require_approval(self, tool: impl Into<String>, risk: RiskLevel) -> Self;
+    pub fn approver(self, approver: impl Approver + 'static) -> Self;
+    pub fn context_config(self, config: ContextConfig) -> Self; // trim requests, not history
+
     pub fn build(self) -> Result<Agent>;
 }
 ```
+
+`Agent::as_tool(self: Arc<Self>, name, description)` gives an agent to another one as a tool.
+New controls go into `agent/controls.rs`, called from the seams at the top of `agent/run.rs`.
 
 ### 4.3 AgentTeam
 
