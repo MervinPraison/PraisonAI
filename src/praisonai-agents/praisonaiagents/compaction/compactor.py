@@ -845,6 +845,42 @@ class ContextCompactor:
         other = [m for m in messages if m.get("role") != "system"]
         return system, other
 
+    @staticmethod
+    def _is_generated_summary(message: Dict[str, Any]) -> bool:
+        """True for a summary this compactor injected, not user system text.
+
+        Generated summaries carry the system role, so role alone cannot
+        tell conversation history apart from internal instructions. The
+        ``_compacted`` tag is authoritative; the content prefixes cover
+        history that round-tripped through a store that stripped the tag.
+        """
+        if message.get("_compacted"):
+            return True
+        content = message.get("content")
+        if not isinstance(content, str):
+            return False
+        return content.startswith((
+            "[Previous conversation summary]",
+            "[Iterative conversation summary]",
+            "[Compacted conversation history",
+            "[Iterative conversation summary -",
+        ))
+
+    def _carried_summary_part(self, message: Dict[str, Any]) -> Optional[str]:
+        """Full text to carry for a generated summary, else ``None``.
+
+        Naive summary builders excerpt every message to ~150 chars; applied
+        to a prior summary that silently amputates earlier facts. Carry it
+        whole instead, unless the iterative prepend already holds it.
+        """
+        if not self._is_generated_summary(message):
+            return None
+        content = str(message.get("content", ""))
+        if (self._used_previous_summary and self._previous_summary
+                and self._previous_summary in content):
+            return ""
+        return content
+
     def _previous_summary_in(self, messages: List[Dict[str, Any]]) -> bool:
         """True if the cached summary text already appears in ``messages``."""
         return bool(self._previous_summary) and any(
@@ -969,6 +1005,11 @@ class ContextCompactor:
             # Create a simple summary
             summary_parts = []
             for msg in older:
+                carried = self._carried_summary_part(msg)
+                if carried is not None:
+                    if carried:
+                        summary_parts.append(carried)
+                    continue
                 role = msg.get("role", "unknown")
                 content = msg.get("content", "")
                 if isinstance(content, str) and content:
@@ -1147,7 +1188,11 @@ class ContextCompactor:
             for msg in to_summarize:
                 role = msg.get("role", "unknown")
                 content = msg.get("content", "")
-                if isinstance(content, str) and content:
+                carried = self._carried_summary_part(msg)
+                if carried is not None:
+                    if carried:
+                        summary_parts.append(carried)
+                elif isinstance(content, str) and content:
                     # Extract key information with focus consideration
                     if focus_topic and focus_topic.lower() in content.lower():
                         # Prioritize content related to focus topic
@@ -1257,11 +1302,24 @@ class ContextCompactor:
         
         if older and self.llm_summarize_fn:
             try:
-                # System-role text never goes to the summarizer callback:
-                # preserve_system=False stops verbatim retention, it does
-                # not grant permission to disclose internal instructions
-                # to a separate provider.
-                prompt_older = [m for m in older if m.get("role") != "system"]
+                # Internal system text never goes to the summarizer
+                # callback: preserve_system=False stops verbatim retention,
+                # it does not grant permission to disclose instructions to
+                # a separate provider. Generated summaries are the
+                # exception — they are conversation history, and dropping
+                # them here would erase earlier facts on the next pass
+                # (iterative off, or a fresh compactor). When the
+                # iterative hint below already carries the cached summary,
+                # skip its message copy so the prompt holds it once.
+                prompt_older = [
+                    m for m in older
+                    if m.get("role") != "system" or (
+                        self._is_generated_summary(m)
+                        and not (self._used_previous_summary
+                                 and self._previous_summary
+                                 and self._previous_summary
+                                 in str(m.get("content", ""))))
+                ]
                 # Format messages for summarization using protocol
                 if self.message_formatter:
                     history_text = self.message_formatter.format_for_summary(prompt_older)
@@ -1331,6 +1389,11 @@ class ContextCompactor:
                     summary_parts.append(
                         f"[Previous Summary]: {self._previous_summary}")
                 for msg in older:
+                    carried = self._carried_summary_part(msg)
+                    if carried is not None:
+                        if carried:
+                            summary_parts.append(carried)
+                        continue
                     role = msg.get("role", "unknown")
                     content = str(msg.get("content", ""))
                     if content:
@@ -1359,6 +1422,11 @@ class ContextCompactor:
                 summary_parts.append(
                     f"[Previous Summary]: {self._previous_summary}")
             for msg in older:
+                carried = self._carried_summary_part(msg)
+                if carried is not None:
+                    if carried:
+                        summary_parts.append(carried)
+                    continue
                 role = msg.get("role", "unknown")
                 content = str(msg.get("content", ""))
                 if content:

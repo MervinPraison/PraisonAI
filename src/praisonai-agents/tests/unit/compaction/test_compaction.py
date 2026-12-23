@@ -1195,6 +1195,113 @@ class TestPreserveSystemFalse:
         ]))
         assert prompts and "SECRET-INSTRUCTIONS" not in prompts[0]
 
+    def test_llm_prompt_keeps_generated_summary_without_iterative(self):
+        # preserve_system=False + iterative off: the generated summary is
+        # system-role, but it is conversation history, not internal
+        # instructions — the callback must still see it on the next pass,
+        # while a genuine system message stays out of the prompt.
+        prompts = []
+        async def summarize(prompt):
+            prompts.append(prompt)
+            return "EARLIER-FACT" if len(prompts) == 1 else "MERGED"
+        compactor = ContextCompactor(
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            llm_summarize_fn=summarize,
+            config=CompactionConfig(
+                max_tokens=50, target_tokens=40, preserve_system=False,
+                preserve_recent=1, enable_iterative_summary=False))
+        first, _ = asyncio.run(compactor.compact_async([
+            {"role": "user", "content": "old fact " + "x" * 400},
+            {"role": "assistant", "content": "old reply " + "y" * 400},
+            {"role": "user", "content": "latest one"},
+        ]))
+        asyncio.run(compactor.compact_async(
+            [{"role": "system",
+              "content": "SECRET-INSTRUCTIONS " + "s" * 400}] + first + [
+                {"role": "user", "content": "newer " + "z" * 400},
+                {"role": "assistant", "content": "newer reply " + "w" * 400},
+                {"role": "user", "content": "latest two"},
+            ]))
+        assert len(prompts) == 2
+        assert "EARLIER-FACT" in prompts[1]
+        assert "SECRET-INSTRUCTIONS" not in prompts[1]
+
+    def test_llm_prompt_keeps_prior_summary_for_fresh_compactor(self):
+        # A fresh compactor (no cached summary) receiving previously
+        # compacted history must pass the embedded summary to the callback
+        # even when the _compacted marker was stripped in transit.
+        prompts = []
+        async def summarize(prompt):
+            prompts.append(prompt)
+            return "MERGED"
+        compactor = self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE, llm_summarize_fn=summarize)
+        asyncio.run(compactor.compact_async([
+            {"role": "system",
+             "content": "[Previous conversation summary]\nEARLIER-FACT"},
+            {"role": "system",
+             "content": "SECRET-INSTRUCTIONS " + "s" * 400},
+            {"role": "user", "content": "newer " + "z" * 400},
+            {"role": "assistant", "content": "newer reply " + "w" * 400},
+            {"role": "user", "content": "latest"},
+        ]))
+        assert prompts and "EARLIER-FACT" in prompts[0]
+        assert "SECRET-INSTRUCTIONS" not in prompts[0]
+
+    def test_llm_prompt_does_not_duplicate_summary_with_iterative(self):
+        # Iterative on: the hint already carries the cached summary, so the
+        # generated-summary message in the older slice must not add a
+        # second copy to the prompt.
+        prompts = []
+        async def summarize(prompt):
+            prompts.append(prompt)
+            return "EARLIER-FACT" if len(prompts) == 1 else "MERGED"
+        compactor = self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE, llm_summarize_fn=summarize)
+        first, _ = asyncio.run(compactor.compact_async([
+            {"role": "user", "content": "old fact " + "x" * 400},
+            {"role": "assistant", "content": "old reply " + "y" * 400},
+            {"role": "user", "content": "latest one"},
+        ]))
+        asyncio.run(compactor.compact_async(first + [
+            {"role": "user", "content": "newer " + "z" * 400},
+            {"role": "assistant", "content": "newer reply " + "w" * 400},
+            {"role": "user", "content": "latest two"},
+        ]))
+        assert len(prompts) == 2
+        assert prompts[1].count("EARLIER-FACT") == 1
+
+    @pytest.mark.parametrize("with_failing_fn", [True, False])
+    def test_fallback_carries_prior_summary_in_full(self, with_failing_fn):
+        # Same loss via the naive paths: a prior summary longer than the
+        # 150-char excerpt cap must be carried whole, not truncated.
+        async def summarize(_prompt):
+            raise RuntimeError("llm down")
+        compactor = self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE,
+            llm_summarize_fn=summarize if with_failing_fn else None)
+        long_summary = "[Previous conversation summary]\n" + "f" * 300 \
+            + " EARLIER-FACT"
+        compacted, _ = asyncio.run(compactor.compact_async([
+            {"role": "system", "content": long_summary, "_compacted": True},
+            {"role": "user", "content": "newer " + "z" * 400},
+            {"role": "assistant", "content": "newer reply " + "w" * 400},
+            {"role": "user", "content": "latest"},
+        ]))
+        assert any("EARLIER-FACT" in m["content"] for m in compacted)
+
+    def test_sync_llm_summarize_carries_prior_summary_in_full(self):
+        compactor = self._compactor(CompactionStrategy.LLM_SUMMARIZE)
+        long_summary = "[Previous conversation summary]\n" + "f" * 300 \
+            + " EARLIER-FACT"
+        compacted, _ = compactor.compact([
+            {"role": "system", "content": long_summary, "_compacted": True},
+            {"role": "user", "content": "newer " + "z" * 400},
+            {"role": "assistant", "content": "newer reply " + "w" * 400},
+            {"role": "user", "content": "latest"},
+        ])
+        assert any("EARLIER-FACT" in m["content"] for m in compacted)
+
     def test_no_older_activity_does_not_leak_cached_summary(self):
         compactor = ContextCompactor(
             max_tokens=50, target_tokens=40,
