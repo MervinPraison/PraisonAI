@@ -69,6 +69,47 @@ def test_many_agents_run_sync_tools_at_once_and_leave_to_thread_free():
     assert asyncio.run(asyncio.wait_for(main(), 30)) == ["ok"] * count
 
 
+def test_hooked_tools_that_run_hooked_tools_do_not_deadlock(monkeypatch):
+    """Every outer chain waits for an inner one: they must not share a pool."""
+    from praisonaiagents.hooks import before_tool
+
+    monkeypatch.setattr(tool_execution, "_LOOP_TOOL_POOL_MAX_WORKERS", 2)
+
+    @before_tool
+    def passthrough(request):
+        return request
+
+    def agent(name, tool):
+        return Agent(name=name, instructions="x", tools=[tool], llm="gpt-4o-mini", hooks=[passthrough])
+
+    def quick() -> str:
+        """quick"""
+        return "ok"
+
+    inner = agent("inner", quick)
+
+    async def middle() -> str:
+        """middle"""
+        return await inner.execute_tool_async("quick", {})
+
+    mid = agent("mid", middle)
+
+    async def outer() -> str:
+        """outer"""
+        return await mid.execute_tool_async("middle", {})
+
+    async def main():
+        calls = [asyncio.create_task(agent(f"o{i}", outer).execute_tool_async("outer", {})) for i in range(6)]
+        _, stuck = await asyncio.wait(calls, timeout=10)
+        for call in stuck:
+            call.cancel()
+        assert not stuck, f"{len(stuck)} of {len(calls)} nested hooked calls never finished"
+        return [call.result() for call in calls]
+
+    # the loop guard may append a note: the inner agents are called six times
+    assert [str(r)[:2] for r in asyncio.run(main())] == ["ok"] * 6
+
+
 def test_tool_hooks_do_not_deadlock_when_the_default_executor_is_small():
     """A hook chain holds a thread while its tool runs, and the tool's policy
     check needs the default executor: they must not share one."""

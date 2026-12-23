@@ -1925,8 +1925,10 @@ Write the complete compiled report:"""
         import concurrent.futures
         import inspect
         import threading
+        from .tool_execution import _hook_depth, _loop_tool_pool
 
         loop = asyncio.get_running_loop()
+        depth = _hook_depth.get()
         pending = set()
         pending_lock = threading.Lock()
         cancelled = False
@@ -1963,6 +1965,7 @@ Write the complete compiled report:"""
                         awaitable.close()
                     raise asyncio.CancelledError()
                 token = _hook_awaitable_resolver.set(None)
+                _hook_depth.set(depth + 1)  # this task's own context
                 try:
                     return await awaitable
                 finally:
@@ -2023,10 +2026,11 @@ Write the complete compiled report:"""
         # still see session identity, cancel state and the handoff chain.
         # The chain blocks its thread until the tool is done, and the tool needs
         # the default executor (policy checks), so it gets a pool of its own.
+        # A tool may run another agent's hooked tool on this loop: each nesting
+        # level has its own pool, so waiting outer chains never block inner ones.
         import contextvars
-        from .tool_execution import _loop_tool_pool
         try:
-            response = await loop.run_in_executor(_loop_tool_pool("hook"), contextvars.copy_context().run, _run_chain)
+            response = await loop.run_in_executor(_loop_tool_pool(f"hook{depth or ''}"), contextvars.copy_context().run, _run_chain)
         except asyncio.CancelledError:
             with pending_lock:
                 cancelled = True

@@ -148,6 +148,10 @@ _loop_tool_pools: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _loop_tool_pools_lock = threading.Lock()
 
 
+# How many tool middleware chains the current task runs inside of.
+_hook_depth: "contextvars.ContextVar[int]" = contextvars.ContextVar("_hook_depth", default=0)
+
+
 class _LoopOpen:
     """Marker owned by a loop's timer queue; it is freed when the loop closes."""
 
@@ -185,7 +189,8 @@ def _loop_tool_pool(kind: str = "tool"):
 
     ``kind="hook"`` is a second pool for tool middleware chains. A chain blocks
     its thread until the tool finishes, so it must not take threads from the
-    tool pool or the default executor, both of which the tool needs.
+    tool pool or the default executor, both of which the tool needs. Chains
+    nested inside a tool use ``"hook1"``, ``"hook2"`` and so on.
     """
     loop = asyncio.get_running_loop()
     with _loop_tool_pools_lock:
