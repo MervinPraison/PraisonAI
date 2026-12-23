@@ -477,14 +477,14 @@ class FastTransport:
             method, url, headers, body = nxt
         raise LLMTransportError("protocol", "Exceeded maximum allowed redirects.")
 
-    async def _asend_aiohttp(self, method, url, headers, json_body, timeout, redirects=_MAX_REDIRECTS):
+    async def _asend_aiohttp(self, method, url, headers, json_body, timeout):
         import aiohttp
         session = await self._session(aiohttp)
         connect_timeout, read_timeout = timeout
         client_timeout = aiohttp.ClientTimeout(total=None, connect=connect_timeout, sock_connect=connect_timeout,
                                                sock_read=read_timeout)
         body = json_body
-        for _ in range(redirects + 1):
+        for _ in range(_MAX_REDIRECTS + 1):
             kwargs = {"ssl": self._ssl_context()} if url.startswith("https:") else {}
             proxy = self._proxy_for(urlsplit(url))
             if proxy is not None:

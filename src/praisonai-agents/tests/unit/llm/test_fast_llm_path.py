@@ -572,7 +572,8 @@ def test_plain_chat_never_imports_openai(tmp_path, register, run, tools):
                PRAISONAI_TELEMETRY_DISABLED="true")
     done = subprocess.run([sys.executable, "-c", script], env=env, cwd=tmp_path, capture_output=True,
                           text=True, timeout=120)
-    # The built-in bridge avoids loading aiohttp for direct loopback HTTP only.
+    # A lone sync caller on the built-in transport never loads aiohttp (any host); a plain
+    # asyncio caller, or 3.10 without the thread-loop Runner, takes the aiohttp path.
     aiohttp = "built-in" in register and ("asyncio" in run or sys.version_info < (3, 11))
     assert done.stdout.strip().splitlines()[-1] == f"pong False {aiohttp}", done.stderr[-2000:]
 
@@ -1102,6 +1103,17 @@ def test_sync_bridge_cancellation_closes_connecting_socket(monkeypatch, tmp_path
         assert sock.fileno() == -1
 
     asyncio.run(request())
+
+
+def test_http_client_still_dials_through_create_connection():
+    """The threaded bridge hands http.client its pre-connected socket through the
+    ``_create_connection`` hook; fail loudly here if a Python release drops it."""
+    import http.client
+    import inspect
+
+    conn = http.client.HTTPConnection("127.0.0.1", 9)
+    assert conn._create_connection is socket.create_connection
+    assert "self._create_connection(" in inspect.getsource(http.client.HTTPConnection.connect)
 
 
 def test_sync_bridge_follows_redirects_to_other_hosts_without_aiohttp(monkeypatch, tmp_path):
