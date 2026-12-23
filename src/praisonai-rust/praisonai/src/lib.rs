@@ -54,6 +54,7 @@ pub mod embedding;
 pub mod error;
 pub mod eval;
 pub mod failover;
+mod fsutil;
 pub mod gateway;
 pub mod guardrails;
 pub mod handoff;
@@ -256,7 +257,7 @@ pub use trace::{
 // Embedding system
 pub use embedding::{
     cosine_similarity, get_dimensions, EmbeddingAgent, EmbeddingAgentBuilder, EmbeddingConfig,
-    EmbeddingResult, EmbeddingUsage, SimilarityResult,
+    EmbeddingProvider, EmbeddingResult, EmbeddingUsage, SimilarityResult,
 };
 
 // Failover system
