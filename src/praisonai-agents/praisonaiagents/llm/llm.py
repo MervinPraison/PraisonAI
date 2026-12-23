@@ -35,6 +35,7 @@ from ..tools.call_executor import (
 )
 from ..tools.schema import build_tool_definition
 from ._helpers import inject_steering, tool_parse_error_message, usage_detail, usage_value
+from .error_classifier import is_hook_failure
 from .openai_client import _field, parse_tool_arguments, response_failed
 from ._model_middleware import around_completion, around_responses, around_responses_build
 
@@ -6080,8 +6081,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 except BudgetExceededError:
                     raise
                 except Exception as e:
-                    if stream_committed:
-                        # The caller received text or a local tool may have run.
+                    if stream_committed or is_hook_failure(e):
+                        # The caller received text, a local tool may have run, or a hook failed.
                         raise
                     error_msg = str(e).lower()
                     
@@ -6343,6 +6344,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
     
     def _is_streaming_error_recoverable(self, error: Exception) -> bool:
         """Check if a streaming error is recoverable (e.g., malformed chunk vs connection error)."""
+        if is_hook_failure(error):
+            return False
         error_msg = str(error).lower()
         
         # JSON parsing errors are often recoverable (skip malformed chunk and continue)

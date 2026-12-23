@@ -34,6 +34,7 @@ from ..errors import ToolExecutionError
 from ..secrets import redact_outbound
 from ..model_harness.guard import check_model_request
 from ..tools.call_executor import _durable_iteration_kwargs
+from .error_classifier import is_hook_failure
 from .model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
@@ -2566,9 +2567,9 @@ class OpenAIClient:
         async loop runs sync tools in a worker thread with the caller's context.
         Arguments and return value are unchanged.
         """
-        from ..utils.async_bridge import run_coroutine_on_thread_loop
+        from ._model_middleware import run_sync_turn
 
-        return run_coroutine_on_thread_loop(
+        return run_sync_turn(
             self.achat_completion_with_tools(
                 messages, model=model, temperature=temperature, tools=tools,
                 execute_tool_fn=execute_tool_fn, stream=stream, console=console,
@@ -2576,7 +2577,7 @@ class OpenAIClient:
                 max_iterations=max_iterations, stream_callback=stream_callback,
                 emit_events=emit_events, agent_name=agent_name, **kwargs,
             ),
-            timeout=None,  # the sync loop never had a deadline
+            kwargs.get("_model_middleware"),
         )
     
     async def achat_completion_with_tools(
@@ -2825,7 +2826,8 @@ class OpenAIClient:
                     except Exception as e:
                         # The agent retries a failed request itself. Fall back only for a
                         # display fault, a broken stream or a server that rejects streaming.
-                        if (followup_backoff and response_stream is None and isinstance(e, _get_openai().APIError)
+                        if is_hook_failure(e) or (
+                                followup_backoff and response_stream is None and isinstance(e, _get_openai().APIError)
                                 and getattr(e, "status_code", None) not in (400, 404, 405, 406, 415, 422, 501)):
                             raise
                         self.logger.error(f"Error in Live display for async non-streaming: {redact_outbound(str(e))}")

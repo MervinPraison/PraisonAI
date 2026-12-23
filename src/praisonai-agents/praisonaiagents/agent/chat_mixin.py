@@ -24,6 +24,7 @@ from ..llm._helpers import (
     _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns,
     _tool_turns_for_response,
 )
+from ..llm.error_classifier import is_hook_failure
 from ..llm.model_providers import DEFAULT_MODEL
 from .tool_execution import _active_turn_cancel
 from .interrupt import protect_turn
@@ -1333,12 +1334,12 @@ class ChatMixin:
         return None
 
     def _raise_if_stream_replay_unsafe(self, error: BaseException, tools, tool_runs_at_start) -> None:
-        """Re-raise ``error`` if falling back to non-streaming could re-run a tool."""
-        if self._turn_tool_count() != tool_runs_at_start:
+        """Re-raise ``error`` if falling back to non-streaming could re-run a tool or a failed hook."""
+        from ..llm.error_classifier import is_replay_unsafe_chain
+        if is_hook_failure(error) or self._turn_tool_count() != tool_runs_at_start:
             raise error
         if not (tools or getattr(self, "tools", None)):
             return
-        from ..llm.error_classifier import is_replay_unsafe_chain
         if is_replay_unsafe_chain(error):
             raise error
 
@@ -3194,12 +3195,11 @@ class ChatMixin:
         """
         if getattr(self, "_using_custom_llm", False):
             return {}
-        for_sync_turn = model is None  # only the async dispatch names one
         model = model or self.llm
         kwargs = {"usage_callback": lambda response: self._record_model_llm_usage(
             *self._extract_llm_usage(response, model=model), model=model
         ), "_followup_backoff": self._wait_for_followup}
-        model_middleware = self._model_middleware(inline=for_sync_turn)
+        model_middleware = self._model_middleware()
         if model_middleware is not None:
             kwargs["_model_middleware"] = model_middleware
         # The native loop accounts for each OpenAI request, including fallbacks.
@@ -8103,7 +8103,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     logger.error(f"OpenAI streaming error: {e}")
                     if not _tools_ran:
                         self._rollback_chat_history_to(chat_history_length)
-                    if _tools_ran or _yielded_text or _no_replay:
+                    if _tools_ran or _yielded_text or _no_replay or is_hook_failure(e):
                         raise
                     # Fall back to simulated streaming (preserving newlines/indentation)
                     response = self._stream_fallback_chat(prompt, kwargs, e)
@@ -8138,7 +8138,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 raise
             if getattr(e, '_praisonai_stream_fallback_exhausted', False):
                 raise
-            if _no_replay:
+            if _no_replay or is_hook_failure(e):
                 # Match chat's failed-turn contract without another request.
                 self._last_stop_reason = "error"
                 if _is_fatal_model_error(e):

@@ -7,6 +7,7 @@ The LiteLLM entry points find the turn's middleware in ``_bound``; the native lo
 receive it as an argument.
 """
 
+import concurrent.futures
 import copy
 import inspect
 from contextlib import contextmanager
@@ -16,6 +17,8 @@ from types import SimpleNamespace
 from typing import Any
 
 from .._logging import get_logger
+from ..errors import BudgetExceededError
+from .error_classifier import mark_hook_failure
 from .openai_client import _completion_to_stream_chunk, _field as _get, process_stream_chunks
 
 logger = get_logger(__name__)
@@ -50,6 +53,31 @@ def send(request, **params):
     if middleware is None:
         return request(**params)
     return middleware.for_helper(params["model"]).completion(request, **params)
+
+
+def run_sync_turn(coro, middleware):
+    """Run a synchronous turn's request loop, keeping its model hooks on this thread."""
+    from ..utils.async_bridge import CallerThread, run_coroutine_on_thread_loop
+    if middleware is None:
+        return run_coroutine_on_thread_loop(coro, timeout=None)
+    middleware.caller = CallerThread()
+    return middleware.caller.run_turn(coro)
+
+
+def _ends_turn(error):
+    """Budget spent, turn cancelled or process stopping: no hook may retry past these."""
+    return (isinstance(error, (BudgetExceededError, InterruptedError, concurrent.futures.CancelledError))
+            or not isinstance(error, Exception))
+
+
+@contextmanager
+def _hooks():
+    """Mark what a hook raises, so that no layer pays for the request again."""
+    try:
+        yield
+    except Exception as error:
+        mark_hook_failure(error)
+        raise
 
 
 def _put(obj, name, value):
@@ -125,14 +153,15 @@ class ModelMiddleware:
     """The model hooks of one agent turn.
 
     ``live``: text reaches the caller as it arrives (``iter_stream``), so a reply can be
-    observed but not changed. ``inline``: a synchronous turn waits on this loop, so its
-    before/after hooks stay on the caller's thread.
+    observed but not changed. ``caller``: the thread waiting for a synchronous turn
+    (``run_sync_turn``), where its hooks run.
     """
 
     helper = False
+    caller = None
 
-    def __init__(self, agent, manager, *, live=False, inline=False):
-        self.agent, self.manager, self.live, self.inline = agent, manager, live, inline
+    def __init__(self, agent, manager, *, live=False):
+        self.agent, self.manager, self.live = agent, manager, live
         self.model = str(getattr(agent, "llm", "") or "")
         if live and manager.has_wrap_model_call:
             logger.warning(
@@ -178,7 +207,8 @@ class ModelMiddleware:
 
     def prepare(self, params):
         """The request as ``before_model`` leaves it."""
-        return self._sent(params, self.manager.run_before_model(self._request(params)))
+        with _hooks():
+            return self._sent(params, self.manager.run_before_model(self._request(params)))
 
     def _settle(self, response, last, shape):
         """The provider-shaped reply for what the hooks returned; ``last`` is the last real one."""
@@ -205,31 +235,43 @@ class ModelMiddleware:
 
     def run(self, params, send, shape=_Chat):
         """Send ``params`` through every hook; ``send`` returns the provider's reply."""
-        last = None
+        last = failed = None
 
         def call(request):
-            nonlocal last
-            last = self._reply(send(self._sent(params, request)), shape)
+            nonlocal last, failed
+            if failed is not None and _ends_turn(failed):
+                raise failed
+            try:
+                raw = send(self._sent(params, request))
+            except BaseException as error:
+                failed = error
+                raise
+            last, failed = self._reply(raw, shape), None
             return last
-        response = self.manager.execute_model_call(self._request(params), call)
+        try:
+            response = self.manager.execute_model_call(self._request(params), call)
+        except Exception as error:
+            if failed is None:  # not the provider's error, nor a hook's report of it
+                mark_hook_failure(error)
+            raise
+        finally:
+            if failed is not None and _ends_turn(failed):
+                raise failed
         return self._settle(response, last, shape)
 
-    @staticmethod
-    async def _on_worker(chain):
+    async def _on_worker(self, chain):
         from ..agent.tool_execution import _loop_tool_pool
         from ..hooks.middleware import run_sync_chain
-        return await run_sync_chain(chain, _loop_tool_pool("model"))
+        return await run_sync_chain(chain, self.caller or _loop_tool_pool("model"), keep_context=True)
 
     async def arun(self, params, send, shape=_Chat):
-        if self.inline and not self.manager.has_wrap_model_call:
-            reply = self._reply(await send(self.prepare(params)), shape)
-            return self._settle(self.manager.run_after_model(reply), reply, shape)
         return await self._on_worker(lambda submit: self.run(params, lambda sent: submit(send(sent)), shape))
 
     def observe(self, raw, shape=_Chat):
         """Show ``after_model`` a reply the caller already has."""
         reply = self._reply(raw, shape)
-        response = self.manager.run_after_model(reply)
+        with _hooks():
+            response = self.manager.run_after_model(reply)
         if getattr(response, "content", response) != reply.extra["_text"]:
             logger.warning(
                 f"Agent {self.agent.name}: an after_model change is not applied to streamed "

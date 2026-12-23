@@ -34,6 +34,10 @@ A streamed reply (``iter_stream`` / ``stream=True``) has already reached the cal
 there ``before_model`` still applies, ``after_model`` only observes, and
 ``wrap_model_call`` is skipped with a warning.
 
+``chat()`` runs these hooks on the caller's thread; ``achat()`` runs them on a worker
+thread. A hook that raises ends the turn: no request is sent again because of it. A
+wrapper cannot retry past a spent budget or a cancelled turn.
+
 They also run around the requests a turn makes for itself: self-reflection, a separate
 planner model, an LLM guardrail, learning, the goal judge, panel references. The engine reads those
 replies, so there a hook may change or answer the request, but not edit the reply.
@@ -223,14 +227,27 @@ def work_clock_paused():
         clock["run"] = (used, time.monotonic())
 
 
-async def run_sync_chain(chain: Callable, pool: Any, timeout: Optional[float] = None) -> Any:
+def _keep_changes(context: Any, before: Any) -> None:
+    """Set here the context variables that a chain run in ``context`` changed, as a plain call would."""
+    for var, value in context.items():
+        if before.get(var, before) is not value:
+            var.set(value)
+
+
+async def run_sync_chain(chain: Callable, pool: Any, timeout: Optional[float] = None,
+                         keep_context: bool = False) -> Any:
     """Run a synchronous middleware chain around async work, from the caller's event loop.
 
-    ``chain(submit)`` runs on a ``pool`` thread in a copy of the caller's context.
+    ``chain(submit)`` runs on a ``pool`` thread in a copy of the caller's context;
+    with ``keep_context`` the context variables it sets reach the caller.
     ``submit(awaitable)`` runs the awaitable on this loop and waits for its result, as do
     ``async def`` hooks. Cancelling the caller cancels that work and refuses more.
     """
+    from ..utils.async_bridge import CallerThread
+
     loop = asyncio.get_running_loop()
+    before = copy_context()
+    context = before.copy()
     pending = set()
     pending_lock = threading.Lock()
     cancelled = False
@@ -286,8 +303,17 @@ async def run_sync_chain(chain: Callable, pool: Any, timeout: Optional[float] = 
         finally:
             _hook_awaitable_resolver.reset(token)
 
+    def work():
+        result = context.run(run)
+        if keep_context and isinstance(pool, CallerThread):  # the user's own thread
+            _keep_changes(context, before)
+        return result
+
     try:
-        return await loop.run_in_executor(pool, copy_context().run, run)
+        result = await loop.run_in_executor(pool, work)
+        if keep_context:
+            _keep_changes(context, before)
+        return result
     except asyncio.CancelledError:
         with pending_lock:
             cancelled = True
