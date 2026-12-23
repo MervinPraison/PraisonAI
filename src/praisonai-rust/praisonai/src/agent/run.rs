@@ -523,7 +523,11 @@ impl Engine {
         let joined = match self.limits.timeout {
             Some(limit) => tokio::time::timeout(limit, task.join_next())
                 .await
-                .map_err(|_| Error::tool(format!("the tool timed out after {limit:?}")))?,
+                .map_err(|_| {
+                    Error::tool(format!(
+                        "the tool timed out after {limit:?}; it may have done part of its work"
+                    ))
+                })?,
             None => task.join_next().await,
         };
         match joined {

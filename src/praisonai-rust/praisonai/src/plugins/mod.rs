@@ -460,6 +460,11 @@ impl Entry {
         }
         let result = guard(&self.info.name, || {
             let plugin = read(&self.plugin);
+            // The timeout of a hook cannot stop a plugin, but none starts after
+            // it, not even one that waited for the lock.
+            if caller_gave_up() {
+                return Err(Error::agent("the hook timed out before its turn"));
+            }
             if plugin.handles(hook) {
                 plugin.execute(hook, data.clone())
             } else {
@@ -685,10 +690,6 @@ fn log_failure(name: &str, result: Result<()>) -> bool {
 
 fn run_chain(plugins: Vec<Arc<Entry>>, hook: PluginHook, mut data: Value) -> Result<Value> {
     for entry in plugins {
-        // The timeout of a hook cannot stop a plugin, but it stops the chain.
-        if caller_gave_up() {
-            return Err(Error::agent("the plugins took too long"));
-        }
         let result = entry.run(hook, &data);
         match result {
             Ok(Some(changed)) => data = changed,
@@ -1310,7 +1311,8 @@ mod tests {
         assert!(run(&registry, event, tool_input(event)).await.is_err());
 
         drop((registry, manager));
-        go_on.send(()).unwrap();
+        // Fails if the timeout came before even the slow one started.
+        let _ = go_on.send(());
         let end = second_ran.recv_timeout(SOON);
         assert_eq!(end, Err(mpsc::RecvTimeoutError::Disconnected));
     }

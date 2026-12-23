@@ -426,9 +426,9 @@ impl AgentTeam {
             "You manage a team. Your tools delegate work to its members. Give each member a \
              complete, self-contained task: they see neither this conversation nor each other's \
              work. If one fails, try again differently or say what is missing. If the failure \
-             says that tools had already run, do not give out that work again, because it may \
-             be done in part: say what happened. Then combine their work into one final \
-             answer.\n\nThe task:\n{task}"
+             says that tools had already run or that it timed out, do not give out that work \
+             again, because it may be done in part: say what happened. Then combine their work \
+             into one final answer.\n\nThe task:\n{task}"
         );
         let (outcome, delegated) = handoff::record_handoffs(runner.ask(manager, &prompt)).await;
         for work in delegated {
