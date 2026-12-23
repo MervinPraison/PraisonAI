@@ -1622,8 +1622,10 @@ def test_sync_bridge_connect_errors_map_to_transport_kinds(threaded, monkeypatch
     assert native.opened == []
 
 
-def test_sync_bridge_a_stalled_first_address_leaves_time_for_the_next(threaded, monkeypatch):
-    """Like happy eyeballs: an address that never answers can't use up the whole connect timeout."""
+@pytest.mark.parametrize("connect_timeout", [1.0, 0.2])
+def test_sync_bridge_a_stalled_first_address_leaves_time_for_the_next(threaded, monkeypatch, connect_timeout):
+    """Like happy eyeballs: an address that never answers can't use up the whole connect timeout,
+    even when that timeout is shorter than the usual stagger between addresses."""
     native = threaded
     server = _RawServer()
     port = server.port
@@ -1645,7 +1647,7 @@ def test_sync_bridge_a_stalled_first_address_leaves_time_for_the_next(threaded, 
 
         monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
         monkeypatch.setattr(loop, "sock_connect", sock_connect)
-        return await native.asend("POST", f"http://dual-stack.test:{port}/v1", {}, b"{}", (1.0, 5))
+        return await native.asend("POST", f"http://dual-stack.test:{port}/v1", {}, b"{}", (connect_timeout, 5))
 
     try:
         status, _, _ = asyncio.run(run())

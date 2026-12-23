@@ -453,7 +453,8 @@ class FastTransport:
                 if queue:
                     family, kind, proto, _, address = queue.pop(0)
                     running.add(asyncio.ensure_future(attempt(family, kind, proto, address)))
-                wait = min(_HAPPY_EYEBALLS_DELAY, left()) if queue else left()
+                # A short timeout still leaves every queued address a turn.
+                wait = min(_HAPPY_EYEBALLS_DELAY, left() / (len(queue) + 1)) if queue else left()
                 done, running = await asyncio.wait(running, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     if task.exception() is None:
