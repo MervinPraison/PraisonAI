@@ -517,7 +517,7 @@ class BotHandler:
                     options = streaming.model_dump(exclude_unset=True) if streaming is not None else None
                     if display_policy:
                         options = channel_streaming_defaults(
-                            platform, options, display=display_policy,
+                            platform, options, display={"display": display_policy},
                         ) or options
                     if options is not None:
                         kwargs["streaming"] = options
