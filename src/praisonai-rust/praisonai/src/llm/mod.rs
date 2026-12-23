@@ -24,9 +24,14 @@ mod reply;
 mod retry;
 mod sse;
 #[cfg(test)]
-mod test_server;
+pub(crate) mod test_server;
 
-pub(crate) use http::{resolve_base_url, shared_http_client};
+pub(crate) use failure::{failure_from_error, failure_from_response, find_error, sanitize};
+pub(crate) use http::{
+    is_openai_host, printable_url, read_reply, resolve_base_url, shared_http_client,
+    transport_failure,
+};
+pub(crate) use reply::parse_reply;
 pub use mock::MockLlmProvider;
 pub use openai::OpenAiProvider;
 
