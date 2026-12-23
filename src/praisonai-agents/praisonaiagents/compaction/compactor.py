@@ -17,6 +17,9 @@ from .protocols import ToolResultPrunerProtocol, MessageFormatterProtocol, Summa
 
 logger = logging.getLogger(__name__)
 
+#: Sentinel for "use the instance cache" vs an explicit ``None`` snapshot.
+_UNSET = object()
+
 
 # Cache for the one-time offline-safe tiktoken probe (see estimate_tokens).
 # None = not yet probed; True/False = probe result. Guarded by a lock so a
@@ -937,9 +940,18 @@ class ContextCompactor:
         """
         if message.get("_compacted"):
             return True
+        # Untagged recognition is by content header, so it must also
+        # require the system role summaries are written with: an
+        # ordinary user/tool message that merely starts with a summary
+        # header is conversation input and stays excerpt-capped, it
+        # must not be carried verbatim into a system-role recap.
+        if message.get("role") != "system":
+            return False
         return self._summary_body(self._message_text(message)) is not None
 
-    def _summary_matches_cache(self, message: Dict[str, Any]) -> bool:
+    def _summary_matches_cache(
+        self, message: Dict[str, Any], cache: Any = _UNSET
+    ) -> bool:
         """True if ``message`` is exactly the cached summary, framing aside.
 
         Exactness matters: a substring test lets a short cached summary
@@ -947,16 +959,17 @@ class ContextCompactor:
         drives the iterative slice against the wrong history and drops
         that conversation's older facts.
         """
-        if not self._previous_summary or not self._is_generated_summary(message):
+        if cache is _UNSET:
+            cache = self._previous_summary
+        if not cache or not self._is_generated_summary(message):
             return False
         text = self._message_text(message)
-        if text == self._previous_summary:
+        if text == cache:
             return True
         body = self._summary_body(text)
         if body is None:
             return False
-        return body == self._previous_summary or \
-            body == self._summary_body(self._previous_summary)
+        return body == cache or body == self._summary_body(cache)
 
     def _carried_summary_part(self, message: Dict[str, Any]) -> Optional[str]:
         """Full text to carry for a generated summary, else ``None``.
@@ -969,20 +982,23 @@ class ContextCompactor:
             return None
         return self._message_text(message)
 
-    def _previous_summary_in(self, messages: List[Dict[str, Any]]) -> bool:
+    def _previous_summary_in(
+        self, messages: List[Dict[str, Any]], cache: Any = _UNSET
+    ) -> bool:
         """True if ``messages`` holds the cached summary itself.
 
         This binds the iterative cache to its own history: a compactor
         reused on a different conversation must not prepend, re-emit, or
         slice against the other conversation's summary.
         """
-        return any(self._summary_matches_cache(m) for m in messages)
+        return any(self._summary_matches_cache(m, cache) for m in messages)
 
     def _cache_already_present(
         self,
         result: List[Dict[str, Any]],
         recent: List[Dict[str, Any]],
         carried_parts: List[str],
+        cache: Any = _UNSET,
     ) -> bool:
         """True if prepending the cache would duplicate returned facts.
 
@@ -993,23 +1009,25 @@ class ContextCompactor:
         copy when they write the new summary, so the cache must be
         prepended to survive.
         """
-        if not self._previous_summary:
+        if cache is _UNSET:
+            cache = self._previous_summary
+        if not cache:
             return False
-        if any(self._previous_summary in part for part in carried_parts):
+        if any(cache in part for part in carried_parts):
             return True
         if any(self._is_generated_summary(m)
-               and self._previous_summary in self._message_text(m)
+               and cache in self._message_text(m)
                for m in recent):
             return True
         return any(
             self._is_generated_summary(m)
-            and self._previous_summary in self._message_text(m)
-            and not self._summary_matches_cache(m)
+            and cache in self._message_text(m)
+            and not self._summary_matches_cache(m, cache)
             for m in result
         )
 
     def _drop_superseded_summaries(
-        self, result: List[Dict[str, Any]]
+        self, result: List[Dict[str, Any]], cache: Any = _UNSET
     ) -> List[Dict[str, Any]]:
         """Remove preserved exact copies of the cached summary.
 
@@ -1021,9 +1039,12 @@ class ContextCompactor:
         written from the cache alone (the prepend/hint is skipped when
         such a copy is present).
         """
-        if not self._previous_summary:
+        if cache is _UNSET:
+            cache = self._previous_summary
+        if not cache:
             return result
-        return [m for m in result if not self._summary_matches_cache(m)]
+        return [m for m in result
+                if not self._summary_matches_cache(m, cache)]
 
     def _naive_summary_parts(
         self,
@@ -1457,7 +1478,9 @@ class ContextCompactor:
         recent: List[Dict[str, Any]],
         older: List[Dict[str, Any]],
         header: str,
-    ) -> Tuple[List[Dict[str, Any]], bool]:
+        cache: Any = _UNSET,
+        used_previous: bool = False,
+    ) -> Tuple[List[Dict[str, Any]], bool, Optional[str]]:
         """Append a naive summary of ``older``; return (result, written).
 
         The cached summary is prepended unless the recent window already
@@ -1465,20 +1488,22 @@ class ContextCompactor:
         cap, and preserved copies of the cached summary are dropped so
         repeated fallbacks hold the earlier facts exactly once.
         """
+        if cache is _UNSET:
+            cache = self._previous_summary
+            used_previous = self._used_previous_summary
         carried_parts, excerpt_parts = self._naive_summary_parts(older, 150)
         summary_parts = []
-        if (self._used_previous_summary and self._previous_summary
+        if (used_previous and cache
                 and not self._cache_already_present(
-                    result, recent, carried_parts)):
-            summary_parts.append(
-                f"[Previous Summary]: {self._previous_summary}")
+                    result, recent, carried_parts, cache)):
+            summary_parts.append(f"[Previous Summary]: {cache}")
         summary_parts.extend(carried_parts)
         summary_parts.extend(excerpt_parts[:10])
         if not summary_parts:
-            return result, False
+            return result, False, None
         summary = header + "\n" + "\n".join(summary_parts)
-        if self._used_previous_summary:
-            result = self._drop_superseded_summaries(result)
+        if used_previous:
+            result = self._drop_superseded_summaries(result, cache)
         result.append({
             "role": "system",
             "content": summary,
@@ -1486,8 +1511,7 @@ class ContextCompactor:
             "_original_count": len(older),
             "_fallback": True,
         })
-        self._previous_summary = summary
-        return result, True
+        return result, True, summary
 
     async def _llm_summarize_async(self, messages: List[Dict[str, Any]], focus_topic: str = "") -> List[Dict[str, Any]]:
         """
@@ -1500,7 +1524,16 @@ class ContextCompactor:
             messages: List of messages to compact
             focus_topic: Optional topic to focus on during summarization
         """
-        self._used_previous_summary = False
+        # Snapshot the iterative state this call validates against.
+        # Overlapping calls for different histories on one instance
+        # replace the live cache while this call awaits the callback;
+        # recovery (and superseded-copy removal) must bind to the
+        # snapshot, never to whichever recap the instance holds when
+        # this call resumes.
+        cache = self._previous_summary
+        cache_idx = self._previous_summary_global_idx
+        used_previous = False
+        new_summary = None
         result = []
         summary_written = False
         
@@ -1527,22 +1560,22 @@ class ContextCompactor:
         # reused on a different conversation would otherwise prepend the
         # other conversation's facts based on message count alone.
         if (self.config.enable_iterative_summary and
-            self._previous_summary and
-            self._previous_summary_in(messages) and
-            total_original_messages > self._previous_summary_global_idx):
+            cache and
+            self._previous_summary_in(messages, cache) and
+            total_original_messages > cache_idx):
             # Iterative: summarize only new messages since previous summary
-            messages_since_summary = total_original_messages - self._previous_summary_global_idx
+            messages_since_summary = total_original_messages - cache_idx
             new_older_messages = max(0, messages_since_summary - keep)
             if new_older_messages > 0:
                 older = other_msgs[-messages_since_summary:recent_cut]
             else:
                 older = []
-            self._used_previous_summary = True
+            used_previous = True
         else:
             # Fresh summary: summarize all older messages (kept in sync with the
             # snapped recent boundary so a tool pair is never split)
             older = other_msgs[:recent_cut]
-            self._used_previous_summary = False
+            used_previous = False
         
         if older and self.llm_summarize_fn:
             try:
@@ -1559,8 +1592,8 @@ class ContextCompactor:
                     m for m in older
                     if not self._is_internal(m) or (
                         self._is_generated_summary(m)
-                        and not (self._used_previous_summary
-                                 and self._summary_matches_cache(m)))
+                        and not (used_previous
+                                 and self._summary_matches_cache(m, cache)))
                 ]
                 # Format messages for summarization using protocol
                 if self.message_formatter:
@@ -1602,10 +1635,10 @@ class ContextCompactor:
                 # Create summarization prompt that preserves important information
                 focus_hint = f" Focus especially on: {focus_topic}." if focus_topic else ""
                 iterative_hint = ""
-                if (self._used_previous_summary and self._previous_summary
+                if (used_previous and cache
                         and not self._cache_already_present(
-                            result, recent, [])):
-                    iterative_hint = f"\n\n[Previous Summary]: {self._previous_summary}\n[New Activity to Add]:"
+                            result, recent, [], cache)):
+                    iterative_hint = f"\n\n[Previous Summary]: {cache}\n[New Activity to Add]:"
                 
                 prompt = (
                     "Summarise the following conversation history. Preserve verbatim: "
@@ -1624,20 +1657,20 @@ class ContextCompactor:
                 
                 # Add the LLM-generated summary as a system message
                 summary_content = summary
-                if self._used_previous_summary:
+                if used_previous:
                     summary_content = f"[Iterative conversation summary]\n{summary}"
                 else:
                     summary_content = f"[Previous conversation summary]\n{summary}"
                 
-                if self._used_previous_summary:
-                    result = self._drop_superseded_summaries(result)
+                if used_previous:
+                    result = self._drop_superseded_summaries(result, cache)
                 result.append({
                     "role": "system",
                     "content": summary_content,
                     "_compacted": True,
                     "_original_count": len(older),
                     "_llm_generated": True,
-                    "_iterative": self._used_previous_summary,
+                    "_iterative": used_previous,
                     "_focus_topic": focus_topic
                 })
                 
@@ -1645,41 +1678,54 @@ class ContextCompactor:
                 # global baseline is set against the *returned* list length
                 # below (not len(messages)) so later passes count only new turns
                 # and never drop intervening conversation from the result.
-                self._previous_summary = summary
+                new_summary = summary
                 summary_written = True
             except Exception as e:
                 # Fallback to naive summarization if LLM call fails
                 logger.warning(f"LLM summarization failed, falling back to naive: {e}")
-                result, summary_written = self._append_naive_fallback(
-                    result, recent, older,
-                    "[Compacted conversation history - LLM summarization failed]")
+                result, summary_written, new_summary = \
+                    self._append_naive_fallback(
+                        result, recent, older,
+                        "[Compacted conversation history - LLM summarization failed]",
+                        cache, used_previous)
         elif older:
             # Fallback to naive summarization if no LLM function
-            result, summary_written = self._append_naive_fallback(
-                result, recent, older,
-                "[Compacted conversation history - no LLM function]")
-        elif (self._used_previous_summary and self._previous_summary
-                and self._previous_summary_in(messages)
-                and not self._previous_summary_in(result + recent)):
+            result, summary_written, new_summary = \
+                self._append_naive_fallback(
+                    result, recent, older,
+                    "[Compacted conversation history - no LLM function]",
+                    cache, used_previous)
+        elif (used_previous and cache
+                and self._previous_summary_in(messages, cache)
+                and not self._previous_summary_in(result + recent, cache)):
             # No older activity: retain the previous summary instead of
             # dropping it with the older slice.
             result.append({
                 "role": "system",
-                "content": f"[Previous conversation summary]\n{self._previous_summary}",
+                "content": f"[Previous conversation summary]\n{cache}",
                 "_compacted": True,
                 "_iterative": True,
             })
             summary_written = True
 
         result.extend(recent)
-        if summary_written:
-            # Baseline for the NEXT iterative pass is the length of the
-            # compacted list we return, not len(messages) of the input, so
-            # subsequent passes summarize (not silently drop) new turns. The
-            # baseline stops before the kept recent tail, which the summary
-            # does not cover, so the next pass summarizes it once it leaves
-            # the tail.
-            self._previous_summary_global_idx = len(result) - len(recent)
+        self._used_previous_summary = used_previous
+        # Publish this call's summary only if no overlapping call
+        # replaced the cache meanwhile; clobbering it would bind the
+        # next pass of the other history to this summary. This call's
+        # returned history is complete either way (the summary is
+        # embedded in it), so a later pass can re-derive state.
+        if self._previous_summary == cache:
+            if new_summary is not None:
+                self._previous_summary = new_summary
+            if summary_written:
+                # Baseline for the NEXT iterative pass is the length of the
+                # compacted list we return, not len(messages) of the input, so
+                # subsequent passes summarize (not silently drop) new turns. The
+                # baseline stops before the kept recent tail, which the summary
+                # does not cover, so the next pass summarizes it once it leaves
+                # the tail.
+                self._previous_summary_global_idx = len(result) - len(recent)
         return result
 
     def _format_messages_for_summary(self, messages: List[Dict[str, Any]]) -> str:
