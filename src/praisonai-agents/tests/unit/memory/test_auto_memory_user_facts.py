@@ -49,6 +49,8 @@ def talk(request):
         ("I'm based in São Paulo", {"location": "São Paulo"}),
         ("I live in Rio de Janeiro and work a lot", {"location": "Rio de Janeiro"}),
         ("I'm from Frankfurt am Main.", {"location": "Frankfurt am Main"}),
+        ("I'm from Stoke-on-Trent", {"location": "Stoke-on-Trent"}),
+        ("I live in Bradford on Avon.", {"location": "Bradford on Avon"}),
         ("I live in Berlin on Monday.", {"location": "Berlin"}),
         ("Please call me ASAP.", {}),
         ("I'm building an image. File name: Dockerfile", {}),

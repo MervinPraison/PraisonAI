@@ -30,10 +30,14 @@ _MAX_PENDING_INTERACTIONS = 1000
 # A name or a place is told from other words by its capital letter. [^\W\d_] is
 # any letter, so "José" is not cut to "Jos".
 _CAPITALIZED = r"[A-ZÀ-ÖØ-Þ][^\W\d_]+"
-# "New York", and also "Rio de Janeiro" or "Frankfurt am Main".
-_PLACE = rf"{_CAPITALIZED}(?:\s(?:(?:am|da|de|del|di|do|of|upon)\s)?{_CAPITALIZED})*"
-# "Call me ASAP" and "call me Monday" ask for a call.
-_NOT_A_NAME = r"(?:ASAP|(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day)\b"
+# "Call me ASAP" and "call me Monday" ask for a call, and "in Berlin on Monday"
+# ends after Berlin.
+_NOT_A_NAME = r"(?!(?:ASAP|(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)days?)\b)"
+# "New York", and also "Rio de Janeiro", "Bradford on Avon" or "Baden-Baden".
+_PLACE = (
+    rf"{_CAPITALIZED}(?:[\s-](?:(?:am|da|de|del|di|do|of|on|upon)[\s-])?"
+    rf"{_NOT_A_NAME}{_CAPITALIZED})*"
+)
 _CASE_SENSITIVE = ("name", "location")
 
 class AutoMemoryExtractor:
@@ -62,8 +66,8 @@ class AutoMemoryExtractor:
     PATTERNS = {
         # Name patterns. Not "I'm ...": "I'm Maria" looks the same as "I'm Senior".
         "name": [
-            rf"\b(?i:my name is|call me)\s+(?!{_NOT_A_NAME})({_CAPITALIZED})",
-            # Not "file name: Dockerfile"
+            rf"\b(?i:my name is|call me)\s+{_NOT_A_NAME}({_CAPITALIZED})",
+            # Not "file name: Dockerfile".
             rf"(?<!\w\s)\b(?i:(?:my )?name):\s*({_CAPITALIZED})",
         ],
         # Preference patterns
