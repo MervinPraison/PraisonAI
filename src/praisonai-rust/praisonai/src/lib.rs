@@ -166,7 +166,7 @@ pub use agents::{
 pub use rag::{
     build_context, deduplicate_chunks, estimate_tokens, get_model_context_window, truncate_context,
     Citation, CitationsMode, ContextChunk, ContextPack, RAGBuilder, RAGConfig, RAGResult,
-    RetrievalConfig, RetrievalResult, RetrievalStrategy, TokenBudget, RAG,
+    RetrievalConfig, RetrievalResult, RetrievalStrategy, TokenBudget, NO_CONTEXT_ANSWER, RAG,
 };
 
 // MCP integration
