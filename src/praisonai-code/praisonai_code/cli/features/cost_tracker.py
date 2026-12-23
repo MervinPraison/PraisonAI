@@ -15,6 +15,8 @@ from typing import Any, Dict, List, Optional
 from datetime import datetime
 import logging
 import json
+import os
+import sys
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,9 @@ DEFAULT_PRICING: Dict[str, ModelPricing] = {
 
 def _data_file_entry(name: str) -> Any:
     """``name``'s own entry in litellm's price data, without importing litellm."""
+    # A custom price map is only read by litellm itself, as it loads.
+    if os.environ.get("LITELLM_MODEL_COST_MAP_URL") and "litellm" not in sys.modules:
+        return None
     try:
         from praisonaiagents.context.budgeter import litellm_model_info
 

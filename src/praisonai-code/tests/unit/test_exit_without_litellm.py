@@ -102,3 +102,14 @@ def test_price_missing_from_the_data_file_comes_from_litellm(monkeypatch):
     pricing = ct.get_pricing("some-alias-latest")
     assert pricing.priced
     assert (pricing.input_price_per_1m, pricing.output_price_per_1m) == (4.0, 20.0)
+
+
+def test_custom_price_map_url_leaves_the_price_to_litellm(monkeypatch):
+    """Only litellm reads LITELLM_MODEL_COST_MAP_URL; the bundled file has other prices."""
+    from praisonai_code.cli.features import cost_tracker as ct
+
+    monkeypatch.setenv("LITELLM_MODEL_COST_MAP_URL", "http://127.0.0.1:9/prices.json")
+    monkeypatch.delitem(sys.modules, "litellm", raising=False)
+    monkeypatch.setattr(ct, "_imported_entry", lambda name: {
+        "input_cost_per_token": 9e-06, "output_cost_per_token": 9e-06})
+    assert ct.get_pricing("gpt-4.1-mini").input_price_per_1m == 9.0
