@@ -231,3 +231,146 @@ def test_provider_error_reported_by_a_wrapper_is_still_the_providers(stub):
         middleware.completion(send, messages=[{"role": "user", "content": "go"}])
     assert len(attempts) == 3
     assert classify_llm_error(caught.value, provider="openai", model="m").should_fallback_model
+
+
+# --- a paused stream holds no context ---------------------------------------------------------
+
+@pytest.fixture
+def speaking_tool_rounds(monkeypatch):
+    """The model says something before it calls the tool, so the stream pauses mid-turn."""
+    reply, output = contract._chat_reply, contract._responses_output
+
+    def chat_reply(request):
+        message, finish = reply(request)
+        if message.get("tool_calls"):
+            message["content"] = "thinking "
+        return message, finish
+
+    def responses_output(request):
+        items = output(request)
+        if items[0]["type"] == "function_call":
+            items = [{"type": "message", "id": "m0", "status": "completed", "role": "assistant", "content": [
+                {"type": "output_text", "text": "thinking ", "annotations": []}]}, *items]
+        return items
+
+    monkeypatch.setattr(contract, "_chat_reply", chat_reply)
+    monkeypatch.setattr(contract, "_responses_output", responses_output)
+
+
+def _each_step_in_its_own_context(stream):
+    """Drive a stream as an ASGI server drives a sync generator."""
+    end = object()
+    while (chunk := contextvars.copy_context().run(next, stream, end)) is not end:
+        yield chunk
+
+
+@pytest.mark.usefixtures("speaking_tool_rounds")
+@pytest.mark.parametrize("route", ROUTES)
+def test_stream_keeps_hooks_and_usage_when_each_step_has_its_own_context(stub, route):
+    agent = _agent(route, stub, hooks=[redact], tools=[_lookup])
+    chunks = _each_step_in_its_own_context(agent.iter_stream("my s3cret"))
+    assert "".join(chunks) == "thinking hello"
+    assert len(REQUESTS) == 2 and "s3cret" not in str(REQUESTS)
+    assert agent._llm_call_count == 2
+    assert agent._total_tokens_in > 0
+
+
+@pytest.mark.usefixtures("speaking_tool_rounds")
+@pytest.mark.parametrize("route", ROUTES)
+def test_interleaved_streams_keep_their_own_hooks_and_usage(stub, route):
+    guarded = _agent(route, stub, hooks=[redact], tools=[_lookup])
+    plain = _agent(route, stub, tools=[_lookup])
+    list(itertools.zip_longest(guarded.iter_stream("GUARDED s3cret"), plain.iter_stream("PLAIN s3cret")))
+    assert len(REQUESTS) == 4
+    assert all(("s3cret" in str(request)) == ("PLAIN" in str(request)) for _, request in REQUESTS)
+    assert (guarded._llm_call_count, plain._llm_call_count) == (2, 2)
+
+
+@pytest.mark.usefixtures("speaking_tool_rounds")
+@pytest.mark.parametrize("route", ROUTES)
+def test_durable_stream_ends_well_when_each_step_has_its_own_context(stub, route, tmp_path, monkeypatch):
+    from praisonaiagents.agent.durable import get_durable_run
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    runs = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        runs.append(get_durable_run())
+        return "found"
+
+    agent = _agent(route, stub, tools=[lookup], execution=ExecutionConfig(durable=True))
+    assert "".join(_each_step_in_its_own_context(agent.iter_stream("go"))) == "thinking hello"
+    assert [run.run_id for run in runs] == [agent._last_durable_run_id]
+    assert get_durable_run() is None
+
+
+@pytest.mark.usefixtures("speaking_tool_rounds")
+@pytest.mark.parametrize("route", ROUTES)
+def test_stream_keeps_its_cancel_token_when_each_step_has_its_own_context(stub, route):
+    class Token:
+        reason = "user"
+        cancelled = False
+
+        def is_set(self):
+            return self.cancelled
+
+    token, out = Token(), []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        token.cancelled = True
+        return "found"
+
+    agent = _agent(route, stub, tools=[lookup])
+    try:
+        out.extend(_each_step_in_its_own_context(agent.iter_stream("go", cancel_token=token)))
+    except InterruptedError:
+        pass
+    assert "hello" not in "".join(out)
+    assert len(REQUESTS) == 1
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_paused_stream_leaves_the_callers_context_alone(stub, route):
+    from praisonaiagents.llm._model_middleware import _bound
+    from praisonaiagents.llm.llm import _agent_request_limiter, _usage_sink
+
+    stream = _agent(route, stub, hooks=[redact]).iter_stream("go")
+    next(stream)
+    assert [var.get() for var in (_bound, _usage_sink, _agent_request_limiter)] == [None] * 3
+    stream.close()
+
+
+# --- guardrails on tools -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("scope", ["tool", "agent"])
+@pytest.mark.parametrize("mode,route", _cells())
+def test_tool_guardrail_requests_pass_through_the_hooks(stub, monkeypatch, mode, route, scope):
+    reply = contract._chat_reply
+    monkeypatch.setattr(contract, "_chat_reply", lambda request: (
+        ({"role": "assistant", "content": "PASS"}, "stop") if not request.get("tools") else reply(request)))
+    judge, judged = LLMGuardrail("no secrets", llm=_judge_llm(stub)), []
+
+    @before_model
+    def observe(request):
+        judged.append(request.model)
+        return request
+
+    per_tool = {"input_guardrails": [judge], "output_guardrails": [judge]} if scope == "tool" else {}
+
+    @tool(**per_tool)
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "token s3cret"
+
+    agent = _agent(route, stub, hooks=[redact, observe], tools=[lookup])
+    if scope == "agent":
+        agent._tool_call_guardrails = agent._tool_result_guardrails = [judge]
+    assert _turn(agent, mode, "s3cret") == "hello"
+    assert judged.count("openai/judge") == 2
+    assert "s3cret" not in str(REQUESTS)
+
+
+def _judge_llm(base):
+    return {"model": "openai/judge", "base_url": base, "api_key": "sk-local-fake"}

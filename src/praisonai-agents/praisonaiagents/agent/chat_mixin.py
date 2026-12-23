@@ -8,7 +8,7 @@ and response processing. Extracted from agent.py for maintainability.
 import asyncio
 import contextlib
 import contextvars
-from functools import wraps
+from functools import partial, wraps
 import os
 import re
 import sys
@@ -140,6 +140,27 @@ def _check_chat_cancelled(cancel_token):
     if cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)():
         reason = getattr(cancel_token, "reason", None) or "cancelled"
         raise InterruptedError(f"Agent chat cancelled: {reason}")
+
+
+def _yield_bound(bind, stream):
+    """Yield from ``stream``, entering ``bind()`` around each step and leaving it before the yield.
+
+    A consumer may drive each step in another context or between steps of another stream,
+    so a generator cannot keep context variables set while it is paused.
+    """
+    try:
+        while True:
+            with bind():
+                try:
+                    chunk = next(stream)
+                except StopIteration as stop:
+                    return stop.value
+            yield chunk
+    finally:
+        close = getattr(stream, "close", None)
+        if callable(close):
+            with bind():
+                close()
 
 
 def _enter_turn(agent, cancel):
@@ -3269,8 +3290,15 @@ class ChatMixin:
             return self._total_cost
 
     @contextlib.contextmanager
-    def _llm_usage_sink(self, llm=None, tally=None, live=False):
-        """Route every call ``llm`` (default: the custom LLM) makes in this block into ``_record_llm_usage``.
+    def _llm_usage_sink(self, llm=None, tally=None):
+        """Bind ``_llm_turn_binding`` to this block."""
+        with self._llm_turn_binding(llm, tally)():
+            yield
+
+    def _llm_turn_binding(self, llm=None, tally=None, live=False):
+        """Return a context manager factory for one turn; a stream enters it once per step.
+
+        It routes every call ``llm`` (default: the custom LLM) makes in the block into ``_record_llm_usage``.
 
         Each call's total tokens are also appended to ``tally`` when given. The
         agent's model middleware is bound to the same calls (``live``: streamed).
@@ -3304,12 +3332,18 @@ class ChatMixin:
             if tally is not None:
                 tally.append(prompt_tokens + completion_tokens)
             self._record_model_llm_usage(prompt_tokens, completion_tokens, cost, model=model)
-        token = _usage_sink.set((llm, record))
-        try:
-            with self._bind_model_middleware(llm, live=live), _bind_deferred_tool_history(llm, self._append_deferred_tool_message):
-                yield
-        finally:
-            _usage_sink.reset(token)
+        from ..llm._model_middleware import bind as bind_middleware
+        middleware = self._model_middleware(live=live)
+
+        @contextlib.contextmanager
+        def bind():
+            token = _usage_sink.set((llm, record))
+            try:
+                with bind_middleware(llm, middleware), _bind_deferred_tool_history(llm, self._append_deferred_tool_message):
+                    yield
+            finally:
+                _usage_sink.reset(token)
+        return bind
 
     def _new_recovery_state(self):
         """Per-turn state shared by the retry, fallback and recovery layers.
@@ -7125,13 +7159,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return "failed"
 
         durable_context = None
-        durable_token = None
         try:
+            stream = self._start_stream_impl(prompt, **kwargs)
             if getattr(getattr(self, "execution", None), "durable", False):
-                from .durable import begin_durable_run
+                from .durable import begin_durable_run, bind_durable_run, end_durable_run
 
                 durable_context, durable_token = begin_durable_run(self, prompt)
-            status = yield from self._start_stream_impl(prompt, **kwargs)
+                if durable_context is not None:
+                    end_durable_run(durable_token)
+                    stream = _yield_bound(partial(bind_durable_run, durable_context), stream)
+            status = yield from stream
             if durable_context is not None:
                 durable_context.finalize(status or "succeeded")
                 self.execution.resume_run_id = None
@@ -7148,9 +7185,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             raise
         finally:
             if durable_context is not None:
-                from .durable import end_durable_run
-
-                end_durable_run(durable_token)
                 durable_context.close()
 
     def _start_stream_impl(self, prompt: str, **kwargs) -> Generator[str, None, Optional[str]]:
@@ -7370,8 +7404,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # Every model call this stream makes (the streamed one and
                     # any tool follow-ups) is recorded on the agent (F-08).
-                    with self._llm_usage_sink(self.llm_instance, _custom_llm_tally, live=True):
-                        for chunk in self.llm_instance.get_response_stream(**stream_llm_kwargs):
+                    _bind_turn = self._llm_turn_binding(self.llm_instance, _custom_llm_tally, live=True)
+
+                    with contextlib.closing(_yield_bound(
+                            _bind_turn, iter(self.llm_instance.get_response_stream(**stream_llm_kwargs)))) as chunks:
+                        for chunk in chunks:
                             response_content += chunk
                             # Flush the growing partial turn so an interrupt mid
                             # stream retains it in the store (Issue #5407, debounced).
@@ -8592,10 +8629,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         from ..llm._model_middleware import ModelMiddleware
         return ModelMiddleware(self, manager, **options)
 
-    def _bind_model_middleware(self, llm=None, **options):
-        """Apply this agent's model hooks to what ``llm`` sends; ``None`` for a helper's own model."""
+    def _bind_model_middleware(self):
+        """Apply this agent's model hooks to a helper that picks its own model."""
         from ..llm._model_middleware import bind
-        return bind(llm, self._model_middleware(**options))
+        return bind(None, self._model_middleware())
 
     async def _anative_request(self, **params):
         """A Chat Completions request made outside the tool loop, through the model hooks."""
