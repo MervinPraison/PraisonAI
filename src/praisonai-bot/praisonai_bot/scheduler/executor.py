@@ -229,7 +229,11 @@ class ScheduledAgentExecutor:
                 if atomic_claim:
                     # Release the lease so it does not linger until expiry.
                     try:
-                        self._runner.complete_run(job.id, self._owner_id)
+                        complete = getattr(self._runner, "complete_claim", None)
+                        if callable(complete):
+                            complete(job, self._owner_id)
+                        else:
+                            self._runner.complete_run(job.id, self._owner_id)
                     except Exception as e:  # pragma: no cover - defensive
                         logger.warning(
                             "Failed to release lease for job '%s': %s", job.id, e,

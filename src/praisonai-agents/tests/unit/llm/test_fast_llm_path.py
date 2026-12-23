@@ -569,7 +569,7 @@ def test_plain_chat_never_imports_openai(tmp_path, register, run, tools):
         os.environ["OPENAI_BASE_URL"] = server.url
         agent = Agent(instructions="x", llm="gpt-4o-mini", output="silent",
                       tools=[get_weather] if {tools!r} else None)
-        print({run}, "openai" in sys.modules)
+        print({run}, "openai" in sys.modules, "aiohttp" in sys.modules)
     """)
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith("OPENAI_") and k.upper() not in _fast_client._SDK_ONLY_ENV}
@@ -577,7 +577,12 @@ def test_plain_chat_never_imports_openai(tmp_path, register, run, tools):
                PRAISONAI_TELEMETRY_DISABLED="true")
     done = subprocess.run([sys.executable, "-c", script], env=env, cwd=tmp_path, capture_output=True,
                           text=True, timeout=120)
-    assert done.stdout.strip().splitlines()[-1] == "pong False", done.stderr[-2000:]
+    # A lone sync caller on the built-in transport never loads aiohttp (any host); a plain
+    # asyncio caller, 3.10 without the thread-loop Runner, or Windows (no threaded route
+    # there yet) takes the aiohttp path.
+    aiohttp = "built-in" in register and ("asyncio" in run or sys.version_info < (3, 11)
+                                          or sys.platform == "win32")
+    assert done.stdout.strip().splitlines()[-1] == f"pong False {aiohttp}", done.stderr[-2000:]
 
 
 # -- drift guards against the installed SDK -----------------------------------
@@ -1264,3 +1269,859 @@ def test_async_base_url_path_is_escaped_as_the_sdk_does(monkeypatch, transport):
     (sdk, s1), (fast, s2) = _both(monkeypatch, transport, [(200, {}, completion())],
                                   lambda url: asyncio.run(call(url)))
     assert s2.requests[0][0] == s1.requests[0][0]
+
+
+_threaded_route = pytest.mark.skipif(sys.platform == "win32", reason="Windows keeps the aiohttp route")
+
+
+@_threaded_route
+def test_sync_bridge_cancellation_disconnects_in_progress_request(monkeypatch, tmp_path):
+    """Cancelling the bridge closes its connection before returning to the caller."""
+    import http.client
+    from praisonaiagents.llm import _fast_transport
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+    _set_mode(monkeypatch, True)
+    native = FastTransport()
+    monkeypatch.setattr(_fast_client, "_transport", native)
+    monkeypatch.setattr(_fast_transport, "_sync_caller_alone", lambda: True)
+
+    async def request():
+        client_socket, peer = socket.socketpair()
+        with client_socket, peer:
+            conn = http.client.HTTPConnection("127.0.0.1", 80)
+            conn.sock = client_socket
+            monkeypatch.setattr(native, "_checkout", lambda key: conn)
+            peer.setblocking(False)
+            loop = asyncio.get_running_loop()
+            client = OpenAIClient(base_url="http://127.0.0.1/v1", api_key="sk-local-fake")
+            task = asyncio.create_task(client.async_client.chat.completions.create(
+                model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}]))
+            received = bytearray()
+            while b'"content":"hi"' not in received:
+                chunk = await asyncio.wait_for(loop.sock_recv(peer, 4096), timeout=2)
+                assert chunk, "connection closed before writing the request"
+                received.extend(chunk)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await asyncio.wait_for(loop.sock_recv(peer, 1), timeout=0.3) == b""
+
+    asyncio.run(request())
+
+
+@_threaded_route
+def test_sync_bridge_cancellation_closes_connecting_socket(monkeypatch, tmp_path):
+    from praisonaiagents.llm import _fast_transport
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(_fast_transport, "_sync_caller_alone", lambda: True)
+
+    async def request():
+        native = FastTransport()
+        loop = asyncio.get_running_loop()
+        connecting = loop.create_future()
+
+        async def connect(sock, address):
+            assert address == ("127.0.0.1", 80)
+            connecting.set_result(sock)
+            await loop.create_future()
+
+        monkeypatch.setattr(loop, "sock_connect", connect)
+        task = asyncio.create_task(native.asend("POST", "http://127.0.0.1/v1", {}, b"{}", (5, 10)))
+        sock = await asyncio.wait_for(connecting, timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert sock.fileno() == -1
+
+    asyncio.run(request())
+
+
+def test_http_client_still_dials_through_create_connection():
+    """The threaded bridge relies on two http.client behaviours; fail loudly here if a
+    Python release changes them: ``connect()`` dials through ``_create_connection``
+    (how the pre-connected socket is handed in), and ``auto_open = False`` stops a
+    closed connection from redialling (so a cancelled call is never resent)."""
+    import http.client
+
+    listener = socket.create_server(("127.0.0.1", 0))
+    ours = socket.create_connection(listener.getsockname())
+    peer, _ = listener.accept()
+    with listener, ours, peer:
+        conn = http.client.HTTPConnection("127.0.0.1", 9)
+        conn._create_connection = lambda *args, **kwargs: ours
+        conn.connect()
+        assert conn.sock is ours
+        conn.auto_open = False
+        conn.close()
+        dialled = []
+        conn._create_connection = lambda *args, **kwargs: dialled.append(args)
+        with pytest.raises(http.client.NotConnected):
+            conn.request("GET", "/")
+        assert dialled == []
+
+
+@_threaded_route
+def test_sync_bridge_follows_redirects_to_other_hosts_without_aiohttp(monkeypatch, tmp_path):
+    """Every hop of a lone sync caller stays on the threaded sync client, https included."""
+    from praisonaiagents.llm import _fast_transport
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(_fast_transport, "_sync_caller_alone", lambda: True)
+    native = FastTransport()
+    remote = "https://example.test/reply"
+    hops = []
+
+    async def hop(method, url, headers, body, timeout):
+        hops.append((method, url, body))
+        return (303, [("Location", remote)], b"") if len(hops) == 1 else (200, [], b"response")
+
+    async def no_aiohttp(*args, **kwargs):
+        raise AssertionError("aiohttp path used")
+
+    monkeypatch.setattr(native, "_asend_threaded_once", hop)
+    monkeypatch.setattr(native, "_asend_aiohttp", no_aiohttp)
+    assert asyncio.run(native.asend("POST", "http://127.0.0.1/v1", {}, b"{}", (5, 10))) == (200, [], b"response")
+    assert hops == [("POST", "http://127.0.0.1/v1", b"{}"), ("GET", remote, None)]
+
+
+# -- sync bridge: threaded http.client path against real local sockets ---------
+
+class _RawServer:
+    """A loopback HTTP(S) server for the threaded path that counts what it sees.
+
+    ``plan(n)`` says what to do with the n-th request (from 1): ``"reply"`` with a
+    completion (keep-alive) or ``"hang"``: read it, never answer, and wait for the
+    client to close. ``handshake=False`` (TLS only) accepts TCP but never answers
+    the ClientHello. Every socket has a timeout so a broken client can't hang it.
+    """
+
+    def __init__(self, tls=None, plan=lambda n: "reply", handshake=True):
+        import ssl
+        import threading
+        self.ctx = None
+        if tls:  # (cert, key)
+            self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.ctx.load_cert_chain(*tls)
+        self.plan, self.handshake = plan, handshake
+        self.cond = threading.Condition()
+        self.connections, self.hellos, self.closed = 0, 0, 0
+        self.requests = []  # request bodies, in arrival order
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.url = f"{'https' if tls else 'http'}://127.0.0.1:{self.port}/v1"
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        import threading
+        while True:
+            try:
+                client, _ = self.sock.accept()
+            except OSError:
+                return
+            with self.cond:
+                self.connections += 1
+                self.cond.notify_all()
+            threading.Thread(target=self._serve, args=(client,), daemon=True).start()
+
+    def _drain(self, conn):
+        while conn.recv(65536):
+            pass
+
+    def _serve(self, client):
+        client.settimeout(15)
+        conn = client
+        try:
+            if self.ctx is not None:
+                if not self.handshake:
+                    if client.recv(65536):
+                        with self.cond:
+                            self.hellos += 1
+                            self.cond.notify_all()
+                        self._drain(client)
+                    return
+                conn = self.ctx.wrap_socket(client, server_side=True)
+            buf = b""
+            while True:
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        return
+                    buf += chunk
+                head, _, buf = buf.partition(b"\r\n\r\n")
+                length = 0
+                for line in head.split(b"\r\n")[1:]:
+                    name, _, value = line.partition(b":")
+                    if name.strip().lower() == b"content-length":
+                        length = int(value)
+                while len(buf) < length:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        return
+                    buf += chunk
+                body, buf = buf[:length], buf[length:]
+                with self.cond:
+                    self.requests.append(body)
+                    n = len(self.requests)
+                    self.cond.notify_all()
+                if self.plan(n) == "hang":
+                    self._drain(conn)
+                    return
+                payload = json.dumps(completion(f"reply {n}")).encode()
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                             b"Content-Length: %d\r\n\r\n" % len(payload) + payload)
+        except OSError:  # ssl.SSLError included
+            pass
+        finally:
+            with self.cond:
+                self.closed += 1
+                self.cond.notify_all()
+            conn.close()
+            client.close()
+
+    def count(self, name):
+        with self.cond:
+            value = getattr(self, name)
+            return len(value) if isinstance(value, list) else value
+
+    def close(self):
+        self.sock.close()
+
+
+async def _until(predicate, timeout=5.0, what="condition"):
+    """Poll ``predicate`` on the event loop; fail (never hang) after ``timeout``."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out after {timeout}s waiting for {what}")
+        await asyncio.sleep(0.005)
+
+
+@pytest.fixture
+def threaded(monkeypatch, tmp_path):
+    """A FastTransport whose asend always takes the threaded path (aiohttp forbidden),
+    with no proxy from the environment, a trusted local CA, and the http.client
+    connections it creates recorded in ``native.opened``."""
+    if sys.platform == "win32":
+        pytest.skip("Windows keeps the aiohttp route; the threaded route is off there")
+    from praisonaiagents.llm import _fast_transport
+    from ._fake_llm_transport import tls_files
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+    ca, cert, key = tls_files(tmp_path)
+    monkeypatch.setenv("SSL_CERT_FILE", ca)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    monkeypatch.setattr(_fast_transport, "_sync_caller_alone", lambda: True)
+    native = FastTransport()
+    native.tls = (cert, key)
+    native.opened = []
+    real_connection = FastTransport._connection
+
+    def connection(parts, key, connect_timeout, sock=None):
+        conn = real_connection(parts, key, connect_timeout, sock)
+        native.opened.append(conn)
+        return conn
+
+    async def no_aiohttp(*args, **kwargs):
+        raise AssertionError("the threaded path must not use aiohttp")
+
+    monkeypatch.setattr(native, "_connection", connection)
+    monkeypatch.setattr(native, "_asend_aiohttp", no_aiohttp)
+    yield native
+    native.close()
+
+
+def _no_proxy_env(monkeypatch):
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+
+
+async def _cancel_hung_request(native, server, url, timeout=(5, 4), body=b'{"n": 1}'):
+    """Start a threaded request the server reads but never answers, cancel it, and
+    return how long the cancel took to come back."""
+    before = server.count("requests")
+    task = asyncio.create_task(native.asend("POST", url, {"Content-Type": "application/json"}, body, timeout))
+    await _until(lambda: server.count("requests") > before or task.done(), what="the request to reach the server")
+    assert not task.done(), task.result()
+    started = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert task.cancelled()  # the result is never delivered
+    return time.monotonic() - started
+
+
+def test_sync_bridge_https_cancel_closes_tls_connection_promptly(threaded):
+    native = threaded
+    server = _RawServer(tls=native.tls, plan=lambda n: "hang")
+
+    async def run():
+        elapsed = await _cancel_hung_request(native, server, server.url)
+        assert elapsed < 2
+        await _until(lambda: server.count("closed") >= 1, 2, "the server to see the TLS connection closed")
+        await _until(lambda: native.opened and native.opened[0].sock is None, 2, "the client to close its socket")
+        return time.monotonic()
+
+    try:
+        asyncio.run(run())
+        assert server.count("requests") == 1 and server.count("connections") == 1
+        assert native._idle == {}  # a cancelled connection is never pooled
+    finally:
+        server.close()
+
+
+def test_sync_bridge_cancel_during_tls_handshake_returns_and_closes(threaded, monkeypatch):
+    native = threaded
+    server = _RawServer(tls=native.tls, handshake=False)
+    connected = []
+    real_connect = native._connect_on_loop
+
+    async def connect_on_loop(*args):
+        sock = await real_connect(*args)
+        connected.append(sock)
+        return sock
+
+    monkeypatch.setattr(native, "_connect_on_loop", connect_on_loop)
+    connect_timeout = 10.0  # long, so only the cancel can end the handshake in time
+
+    async def run():
+        task = asyncio.create_task(native.asend("POST", server.url, {}, b"{}", (connect_timeout, 4)))
+        await _until(lambda: server.count("hellos") >= 1 or task.done(), what="the ClientHello")
+        assert not task.done(), task.result()
+        started = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert time.monotonic() - started < 1
+        # The cancel shuts the connection down, so the blocking handshake in the worker ends at once.
+        await _until(lambda: server.count("closed") >= 1, 2, "the server to see the socket closed")
+
+    try:
+        asyncio.run(run())
+        assert len(connected) == 1 and connected[0].fileno() == -1
+        assert native.opened == [] and native._idle == {}
+        assert server.count("connections") == 1
+    finally:
+        server.close()
+
+
+def test_sync_bridge_hostname_base_url_uses_the_threaded_path(threaded):
+    native = threaded
+    server = _RawServer(tls=native.tls)
+    url = f"https://localhost:{server.port}/v1/chat/completions"
+    try:
+        status, headers, body = asyncio.run(native.asend("POST", url, {}, b'{"n": 1}', (5, 5)))
+        assert status == 200 and json.loads(body)["choices"][0]["message"]["content"] == "reply 1"
+        assert len(native.opened) == 1 and native.opened[0].host == "localhost"
+        assert server.count("requests") == 1
+    finally:
+        server.close()
+
+
+def test_sync_bridge_https_through_connect_proxy(threaded, monkeypatch):
+    from ._fake_llm_transport import LocalProxy
+    native = threaded
+    server = _RawServer(tls=native.tls, plan=lambda n: "hang" if n == 2 else "reply")
+    proxy = LocalProxy()
+    _no_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", proxy.url)
+    addresses = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        real_sock_connect = loop.sock_connect
+
+        async def sock_connect(sock, address):
+            addresses.append(address[:2])
+            return await real_sock_connect(sock, address)
+
+        monkeypatch.setattr(loop, "sock_connect", sock_connect)
+        status, _, body = await native.asend("POST", server.url, {}, b'{"n": 1}', (5, 5))
+        assert status == 200 and b"reply 1" in body
+        native.close()  # the next call opens a new tunnel
+        elapsed = await _cancel_hung_request(native, server, server.url, body=b'{"n": 2}')
+        assert elapsed < 2
+        await _until(lambda: server.count("closed") >= 2, 2, "the target to see the tunnel closed")
+        await _until(lambda: native.opened[-1].sock is None, 2, "the client to close the tunnel")
+
+    try:
+        assert native.env_reason(server.url) is None
+        asyncio.run(run())
+        proxy_port = int(proxy.url.rsplit(":", 1)[1])
+        assert addresses == [("127.0.0.1", proxy_port)] * 2  # connected to the proxy, not the target
+        assert [(m, t) for m, t, _ in proxy.seen] == [("CONNECT", f"127.0.0.1:{server.port}")] * 2
+        assert server.requests == [b'{"n": 1}', b'{"n": 2}']
+    finally:
+        proxy.close()
+        server.close()
+
+
+@pytest.mark.parametrize("source", ["connected", "pooled"])
+def test_sync_bridge_cancel_before_worker_starts_closes_the_socket(threaded, monkeypatch, source):
+    from praisonaiagents.llm import _fast_transport
+    native = threaded
+    server = _RawServer()
+    url = server.url + "/chat/completions"
+    if source == "pooled":
+        assert native.send("POST", url, {}, b'{"n": 0}', (5, 5))[0] == 200
+        assert sum(map(len, native._idle.values())) == 1
+    handed = []
+
+    async def never_runs(func, *args):
+        handed.append(args)
+        await asyncio.get_running_loop().create_future()
+
+    monkeypatch.setattr(_fast_transport.asyncio, "to_thread", never_runs)
+
+    async def run():
+        task = asyncio.create_task(native.asend("POST", url, {}, b'{"n": 1}', (5, 5)))
+        await _until(lambda: handed, what="the work to be handed to the thread")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+
+    try:
+        asyncio.run(run())
+        *_, inflight, conn, sock, _deadline = handed[0]
+        if source == "pooled":
+            assert sock is None and conn is not None and conn.sock is None
+        else:
+            assert conn is None and sock is not None and sock.fileno() == -1
+        assert sum(map(len, native._idle.values())) == 0
+        assert server.count("requests") == (1 if source == "pooled" else 0)
+        assert asyncio.run(_wait_closed(server, 1)) is None
+    finally:
+        server.close()
+
+
+async def _wait_closed(server, n):
+    await _until(lambda: server.count("closed") >= n, 2, "the server to see the connection closed")
+
+
+def test_sync_bridge_call_after_cancel_works_and_nothing_is_resent(threaded):
+    native = threaded
+    server = _RawServer(tls=native.tls, plan=lambda n: "hang" if n == 1 else "reply")
+    url = server.url + "/chat/completions"
+
+    async def run():
+        await _cancel_hung_request(native, server, url, body=b'{"n": 1}')
+        await _wait_closed(server, 1)
+        results = []
+        for n in (2, 3):
+            status, _, body = await native.asend("POST", url, {}, b'{"n": %d}' % n, (5, 5))
+            results.append((status, json.loads(body)["choices"][0]["message"]["content"]))
+        await asyncio.sleep(0.2)  # a stray redial/resend of request 1 would show up here
+        return results
+
+    try:
+        assert asyncio.run(run()) == [(200, "reply 2"), (200, "reply 3")]
+        assert server.requests == [b'{"n": 1}', b'{"n": 2}', b'{"n": 3}']
+        assert server.count("connections") == 2  # the cancelled one, then one reused for 2 and 3
+    finally:
+        server.close()
+
+
+def test_sync_bridge_cancel_after_the_response_arrived_never_pools_the_connection(threaded, monkeypatch):
+    """A cancel racing the end of the exchange: the reply was read, but the caller is gone,
+    so the (shut down) connection is closed instead of going back to the pool."""
+    import threading
+    native = threaded
+    server = _RawServer(tls=native.tls)
+    url = server.url + "/chat/completions"
+    read, release = threading.Event(), threading.Event()
+    real_exchange = FastTransport._exchange
+
+    def exchange(*args):
+        out = real_exchange(*args)
+        if not read.is_set():
+            read.set()
+            release.wait(5)
+        return out
+
+    monkeypatch.setattr(native, "_exchange", exchange)
+
+    async def run():
+        task = asyncio.create_task(native.asend("POST", url, {}, b'{"n": 1}', (5, 5)))
+        try:
+            await _until(lambda: read.is_set() or task.done(), what="the reply to be read")
+            assert not task.done(), task.result()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+        finally:
+            release.set()
+        await _until(lambda: native.opened[0].sock is None, 2, "the client to close the connection")
+        await _wait_closed(server, 1)
+        assert sum(map(len, native._idle.values())) == 0
+        status, _, body = await native.asend("POST", url, {}, b'{"n": 2}', (5, 5))
+        assert status == 200 and b"reply 2" in body
+
+    try:
+        asyncio.run(run())
+        assert server.requests == [b'{"n": 1}', b'{"n": 2}']
+        assert server.count("connections") == 2
+    finally:
+        server.close()
+
+
+def test_sync_bridge_pool_is_shared_with_sync_send(threaded):
+    from urllib.parse import urlsplit
+    native = threaded
+    server = _RawServer(tls=native.tls)
+    url = server.url + "/chat/completions"
+
+    async def run():
+        for n in (1, 2):
+            assert (await native.asend("POST", url, {}, b'{"n": %d}' % n, (5, 5)))[0] == 200
+        return list(native._idle)
+
+    try:
+        keys = asyncio.run(run())
+        assert keys == [native._route_key(urlsplit(url))]
+        assert native.send("POST", url, {}, b'{"n": 3}', (5, 5))[0] == 200
+        assert server.count("requests") == 3
+        assert server.count("connections") == 1 and len(native.opened) == 1
+    finally:
+        server.close()
+
+
+def test_sync_bridge_connect_errors_map_to_transport_kinds(threaded, monkeypatch):
+    from praisonaiagents.llm.protocols import LLMTransportError
+    native = threaded
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+
+    with pytest.raises(LLMTransportError) as refused:
+        asyncio.run(native.asend("POST", f"http://127.0.0.1:{port}/v1", {}, b"{}", (5, 5)))
+    assert refused.value.kind == "connect"
+
+    sockets = []
+
+    async def timed_out():
+        loop = asyncio.get_running_loop()
+
+        async def never_connects(sock, address):
+            sockets.append(sock)
+            await loop.create_future()
+
+        monkeypatch.setattr(loop, "sock_connect", never_connects)
+        started = time.monotonic()
+        try:
+            await native.asend("POST", "https://127.0.0.1:9/v1", {}, b"{}", (0.2, 5))
+        finally:
+            assert time.monotonic() - started < 2
+
+    with pytest.raises(LLMTransportError) as slow:
+        asyncio.run(timed_out())
+    assert slow.value.kind == "connect_timeout"
+    assert len(sockets) == 1 and sockets[0].fileno() == -1
+
+    async def unresolvable():
+        async def getaddrinfo(*args, **kwargs):
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+        await native.asend("POST", "https://no-such-host.invalid/v1", {}, b"{}", (5, 5))
+
+    with pytest.raises(LLMTransportError) as unknown:
+        asyncio.run(unresolvable())
+    assert unknown.value.kind == "connect"
+    assert native.opened == []
+
+    async def slow_dns():
+        async def getaddrinfo(*args, **kwargs):
+            await asyncio.get_running_loop().create_future()  # never resolves
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+        started = time.monotonic()
+        try:
+            await native.asend("POST", "https://slow-dns.invalid/v1", {}, b"{}", (0.2, 5))
+        finally:
+            assert time.monotonic() - started < 2
+
+    with pytest.raises(LLMTransportError) as stalled:
+        asyncio.run(slow_dns())
+    assert stalled.value.kind == "connect_timeout"
+    assert native.opened == []
+
+
+@pytest.mark.parametrize("connect_timeout", [1.0, 0.2])
+def test_sync_bridge_a_stalled_first_address_leaves_time_for_the_next(threaded, monkeypatch, connect_timeout):
+    """Like happy eyeballs: an address that never answers can't use up the whole connect timeout,
+    even when that timeout is shorter than the usual stagger between addresses."""
+    native = threaded
+    server = _RawServer()
+    port = server.port
+    stalled = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        real_connect = loop.sock_connect
+
+        async def getaddrinfo(host, port_, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", port_)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port_))]
+
+        async def sock_connect(sock, address):
+            if address[0] == "192.0.2.1":  # a black hole
+                stalled.append(sock)
+                await loop.create_future()
+            return await real_connect(sock, address)
+
+        monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
+        monkeypatch.setattr(loop, "sock_connect", sock_connect)
+        return await native.asend("POST", f"http://dual-stack.test:{port}/v1", {}, b"{}", (connect_timeout, 5))
+
+    try:
+        status, _, _ = asyncio.run(run())
+        assert status == 200
+        assert len(stalled) == 1 and stalled[0].fileno() == -1
+    finally:
+        server.close()
+
+
+def test_sync_bridge_a_slow_first_address_keeps_the_whole_deadline(threaded, monkeypatch):
+    """Starting the next address doesn't stop a slow first one: it may use the full timeout."""
+    native = threaded
+    server = _RawServer()
+    port = server.port
+    attempts = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        real_connect = loop.sock_connect
+
+        async def getaddrinfo(host, port_, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port_)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", port_))]
+
+        async def sock_connect(sock, address):
+            attempts.append(address[0])
+            if address[0] == "192.0.2.1":  # a black hole
+                await loop.create_future()
+            await asyncio.sleep(0.6)  # well past the stagger delay, well inside the timeout
+            return await real_connect(sock, address)
+
+        monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
+        monkeypatch.setattr(loop, "sock_connect", sock_connect)
+        return await native.asend("POST", f"http://dual-stack.test:{port}/v1", {}, b"{}", (3.0, 5))
+
+    try:
+        status, _, _ = asyncio.run(run())
+        assert status == 200
+        assert attempts == ["127.0.0.1", "192.0.2.1"]  # the second was tried, the first still won
+    finally:
+        server.close()
+
+
+
+def test_sync_bridge_interleaves_address_families(threaded, monkeypatch):
+    """Dead IPv6 addresses listed first don't hold up a working IPv4 one (RFC 8305)."""
+    native = threaded
+    server = _RawServer()
+    port = server.port
+    attempts = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        real_connect = loop.sock_connect
+
+        async def getaddrinfo(host, port_, **kwargs):
+            v6 = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (f"2001:db8::{n}", port_, 0, 0)) for n in (1, 2, 3)]
+            return v6 + [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port_))]
+
+        async def sock_connect(sock, address):
+            attempts.append(address[0])
+            if address[0] != "127.0.0.1":
+                await loop.create_future()  # a black hole
+            return await real_connect(sock, address)
+
+        real_socket = socket.socket
+
+        def any_family_socket(family=socket.AF_INET, kind=socket.SOCK_STREAM, proto=0, *args, **kwargs):
+            # runners without IPv6 can't make AF_INET6 sockets; the black hole never uses them
+            return real_socket(socket.AF_INET if family == socket.AF_INET6 else family, kind, proto, *args, **kwargs)
+
+        monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
+        monkeypatch.setattr(loop, "sock_connect", sock_connect)
+        monkeypatch.setattr(socket, "socket", any_family_socket)
+        return await native.asend("POST", f"http://dual-stack.test:{port}/v1", {}, b"{}", (5.0, 5))
+
+    try:
+        status, _, _ = asyncio.run(run())
+        assert status == 200
+        assert attempts == ["2001:db8::1", "127.0.0.1"]
+    finally:
+        server.close()
+
+def test_sync_bridge_tls_handshake_shares_the_connect_deadline(threaded):
+    """A server that accepts TCP but never answers TLS can't stretch the connect timeout."""
+    from praisonaiagents.llm.protocols import LLMTransportError
+    native = threaded
+    server = _RawServer(tls=native.tls, handshake=False)
+    try:
+        started = time.monotonic()
+        with pytest.raises(LLMTransportError) as info:
+            asyncio.run(native.asend("POST", server.url, {}, b"{}", (0.5, 30)))
+        assert time.monotonic() - started < 2
+        assert info.value.kind in ("connect_timeout", "connect")
+    finally:
+        server.close()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="run_coroutine_on_thread_loop needs asyncio.Runner")
+def test_sync_caller_alone_only_for_one_coroutine_on_the_thread_loop():
+    import threading
+    from praisonaiagents.utils import async_bridge
+
+    async def alone():
+        return async_bridge._sync_caller_alone()
+
+    async def with_company():
+        other = asyncio.create_task(asyncio.sleep(10))
+        try:
+            return async_bridge._sync_caller_alone()
+        finally:
+            other.cancel()
+
+    out = {}
+
+    def on_fresh_thread():  # the runner is thread-local: keep it off pytest's main thread
+        try:
+            out["asyncio.run"] = asyncio.run(alone())
+            out["alone"] = async_bridge.run_coroutine_on_thread_loop(alone(), timeout=None)
+            out["company"] = async_bridge.run_coroutine_on_thread_loop(with_company(), timeout=None)
+            out["alone again"] = async_bridge.run_coroutine_on_thread_loop(alone(), timeout=None)
+            out["outside a loop"] = async_bridge._sync_caller_alone()
+        except BaseException as e:  # noqa: BLE001 - reported below
+            out["error"] = e
+        finally:
+            runner = getattr(async_bridge._thread_loop, "runner", None)
+            if runner is not None:
+                runner.close()
+
+    worker = threading.Thread(target=on_fresh_thread, daemon=True)
+    worker.start()
+    worker.join(10)
+    assert not worker.is_alive()
+    assert "error" not in out, out.get("error")
+    assert out == {"asyncio.run": False, "alone": True, "company": False, "alone again": True,
+                   "outside a loop": False}
+    assert asyncio.run(alone()) is False  # pytest's own thread has no such runner
+
+
+def test_sync_bridge_maps_a_malformed_proxy_reply_like_aiohttp(threaded, monkeypatch):
+    """A proxy that answers CONNECT with garbage is a "protocol" error, and the socket is closed."""
+    import threading
+    from contextlib import suppress
+    from praisonaiagents.llm.protocols import LLMTransportError
+    native = threaded
+    proxy = socket.socket()
+    proxy.bind(("127.0.0.1", 0))
+    proxy.listen(4)
+    port = proxy.getsockname()[1]
+
+    def serve():
+        with suppress(OSError):
+            while True:
+                conn, _ = proxy.accept()
+                conn.recv(65536)
+                conn.sendall(b"garbage\r\n\r\n")
+                conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    _no_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{port}")
+    import gc
+    import warnings
+    gc.collect()  # leave earlier tests' garbage out of the count
+    try:
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always", ResourceWarning)
+            with pytest.raises(LLMTransportError) as caught:
+                asyncio.run(native.asend("POST", "https://llm.test/v1", {}, b"{}", (5, 5)))
+            with pytest.raises(LLMTransportError) as caught_sync:  # plain sync send() too
+                native.send("POST", "https://llm.test/v1", {}, b"{}", (5, 5))
+            gc.collect()
+        assert caught.value.kind == caught_sync.value.kind == "protocol"
+        assert not [str(w.message) for w in seen if f":{port})" in str(w.message)]  # no socket to the proxy left open
+    finally:
+        proxy.close()
+
+
+def test_connect_on_loop_closes_a_socket_that_connects_as_it_is_cancelled():
+    """A connect that finishes in the same turn a cancel arrives must not leak its socket."""
+    import gc
+    import warnings
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(64)
+    port = server.getsockname()[1]
+    native = FastTransport()
+    key = ("http", "127.0.0.1", port, None, None)
+
+    async def one():
+        loop = asyncio.get_running_loop()
+        real = loop.sock_connect
+        outer = asyncio.current_task()
+
+        async def sock_connect(sock, address):
+            await real(sock, address)
+            outer.cancel()
+
+        loop.sock_connect = sock_connect
+        with pytest.raises(asyncio.CancelledError):
+            await native._connect_on_loop(key, time.monotonic() + 5)
+
+    try:
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always", ResourceWarning)
+            for _ in range(10):
+                asyncio.run(one())
+            gc.collect()
+        assert not [str(w.message) for w in seen if issubclass(w.category, ResourceWarning)]
+    finally:
+        native.close()
+        server.close()
+
+
+def test_sync_bridge_stays_on_aiohttp_on_windows(monkeypatch):
+    """Until a Windows test shows a shutdown waking the worker, Windows keeps the aiohttp route."""
+    from praisonaiagents.llm import _fast_transport
+
+    monkeypatch.setattr(_fast_transport, "_sync_caller_alone", lambda: True)
+    monkeypatch.setattr(_fast_transport.sys, "platform", "win32")
+    native = FastTransport()
+    calls = []
+
+    async def aiohttp_route(*args, **kwargs):
+        calls.append(args)
+        return 200, {}, b"{}"
+
+    async def threaded_route(*args, **kwargs):
+        raise AssertionError("Windows must not take the threaded route")
+
+    monkeypatch.setattr(native, "_asend_aiohttp", aiohttp_route)
+    monkeypatch.setattr(native, "_asend_threaded_once", threaded_route)
+    assert asyncio.run(native.asend("POST", "http://127.0.0.1:9/v1", {}, b"{}", (5, 5)))[0] == 200
+    assert len(calls) == 1

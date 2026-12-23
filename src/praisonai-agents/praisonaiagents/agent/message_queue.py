@@ -29,6 +29,8 @@ class QueuedMessage:
     timestamp: float = field(compare=False)
     content: Any = field(compare=False)
     metadata: dict = field(default_factory=dict, compare=False)
+    # Break priority ties by insertion order, even if timestamps coincide.
+    sequence: int = field(default=0, repr=False)
     
     def __post_init__(self):
         # Negate priority for max-heap behavior (higher priority = lower number in heap)
@@ -87,7 +89,8 @@ class AgentMessageQueue:
                 priority=priority,
                 timestamp=time.time(),
                 content=content,
-                metadata=metadata or {}
+                metadata=metadata or {},
+                sequence=self._message_count,
             )
             
             heapq.heappush(self._queue, message)

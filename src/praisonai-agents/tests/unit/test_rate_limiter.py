@@ -339,3 +339,22 @@ class TestRateLimiterDeterministic:
         
         # Should have called our mock sleep at least once
         assert len(sleep_calls) > 0
+
+
+@pytest.mark.parametrize("rpm", [None, 60])
+def test_try_acquire_respects_recorded_token_debt(rpm):
+    from praisonaiagents.llm.rate_limiter import RateLimiter
+
+    limiter = RateLimiter(requests_per_minute=rpm, tokens_per_minute=60, burst=1)
+    clock = _FakeClock().install(limiter)
+    limiter.record_tokens(2)
+    assert not limiter.try_acquire()
+    assert clock.sleeps == []
+    if rpm is not None:
+        assert limiter.available_tokens == 1
+
+    clock.now += 1
+    assert limiter.try_acquire()
+    if rpm is not None:
+        assert not limiter.try_acquire()
+    assert clock.sleeps == []
