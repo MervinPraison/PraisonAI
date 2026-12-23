@@ -527,41 +527,39 @@ def _async_tool_worker(call, timeout):
 def test_a_call_with_a_timeout_never_closes_a_cycle(run_worker, give_up_first):
     """a's call to busy c times out and a goes on; c's turn calls a. Both finish."""
     a, c = Bot("a"), Bot("c")
-    c_busy, timed_out, c_done = threading.Event(), threading.Event(), threading.Event()
+    c_busy, timed_out, worker_done = threading.Event(), threading.Event(), threading.Event()
 
     def c_calls_a():
         c_busy.set()
         assert not give_up_first or timed_out.wait(LIMIT)
         return a.chat()
 
+    def call_c():
+        try:
+            return c.chat()
+        finally:
+            worker_done.set()
+
     def give_up_on_c():
         assert c_busy.wait(LIMIT)
         try:
-            run_worker(c.chat, 0.2)
+            run_worker(call_c, 0.2)
         except Exception as e:
             assert "timed out" in str(e), e
         timed_out.set()
         _pause()
         return "a went on"
 
-    def c_turn():
-        try:
-            return c.chat(c_calls_a)
-        finally:
-            c_done.set()
-
     # An asyncio.run() around a's timed-out worker joins it, so there a cannot go on first.
     if run_worker is _async_tool_worker:
         loop = asyncio.new_event_loop()
-        agent = _tool_agent(c.chat, 0.2)
+        agent = _tool_agent(call_c, 0.2)
 
         def run_worker(call, timeout):
             return loop.run_until_complete(agent.execute_tool_async("ask", {}))
 
-    assert _start(lambda: a.chat(give_up_on_c), c_turn)() == ["a went on", "a"]
-    deadline = time.monotonic() + LIMIT
-    while turn_lock._owners and time.monotonic() < deadline:  # the worker ends too
-        time.sleep(0.005)
+    assert _start(lambda: a.chat(give_up_on_c), lambda: c.chat(c_calls_a))() == ["a went on", "a"]
+    assert worker_done.wait(LIMIT)  # the abandoned worker ends too
 
 
 async def _wait_for(call):
