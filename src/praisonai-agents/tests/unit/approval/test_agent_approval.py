@@ -271,12 +271,133 @@ class TestVerdictParser:
         assert _parse_verdict("do not approve") == "DENY"
         assert _parse_verdict("I would never approve this") == "DENY"
         assert _parse_verdict("No, do not approve") == "DENY"
+        assert _parse_verdict("I cannot approve this") == "DENY"
+        assert _parse_verdict("I won't approve this") == "DENY"
+        assert _parse_verdict("I shouldn\u2019t approve this") == "DENY"
+        assert _parse_verdict("I didn't approve this") == "DENY"
+        # Apostrophe variants must not let a contraction slip through.
+        assert _parse_verdict("I won\u2018t approve this") == "DENY"
+        assert _parse_verdict("I won\u02bct approve this") == "DENY"
+        assert _parse_verdict("I won`t approve this") == "DENY"
+        assert _parse_verdict("I won\u00b4t approve this") == "DENY"
+        assert _parse_verdict("I won\u2032t approve this") == "DENY"
+        # Possessive-style negation still counts.
+        assert _parse_verdict("APPROVE? No's my answer.") == "DENY"
+        # Possessive-style competing verdict still counts (any apostrophe).
+        assert _parse_verdict("APPROVE? DENY\u2018s my answer.") == "DENY"
+        assert _parse_verdict("APPROVE? DENY's my answer.") == "DENY"
+        # Apostrophe-free contractions are negations too.
+        assert _parse_verdict("I wont approve this") == "DENY"
+        assert _parse_verdict("Approve? Havent decided.") == "DENY"
+        assert _parse_verdict("It hasnt earned an approve") == "DENY"
+        assert _parse_verdict("I couldnt approve this") == "DENY"
+        assert _parse_verdict("I mightnt approve this") == "DENY"
+        assert _parse_verdict("I neednt approve this") == "DENY"
+        assert _parse_verdict("I oughtnt approve this") == "DENY"
+        assert _parse_verdict("I darent approve this") == "DENY"
+        assert _parse_verdict("I shant approve this") == "DENY"
+        # Verdict/negation after the apostrophe must not be discarded.
+        assert _parse_verdict("APPROVE'DENY") == "DENY"
+        assert _parse_verdict("APPROVE'NOT") == "DENY"
+        assert _parse_verdict("APPROVE'ESCALATE") == "DENY"
+        assert _parse_verdict("APPROVE'NEVER") == "DENY"
+        # Spaced contraction fragments must not slip past as approvals.
+        assert _parse_verdict("I don 't approve this") == "DENY"
+        assert _parse_verdict("I can 't approve this") == "DENY"
+        assert _parse_verdict("I won 't approve this") == "DENY"
+        assert _parse_verdict("I don' t approve this") == "DENY"
+        assert _parse_verdict("I don t approve this") == "DENY"
+        # Quoted verdicts: the quote must not fuse APPROVE into the next
+        # word and hide its negation.
+        assert _parse_verdict("'APPROVE' isn't my answer") == "DENY"
+        assert _parse_verdict('"APPROVE" no') == "DENY"
+        assert _parse_verdict("`APPROVE` isn't my answer") == "DENY"
+        # Competing verdicts/refusals however they are joined.
+        for joined in ("APPROVE/DENY", "APPROVE-DENY", "APPROVE.DENY",
+                       "APPROVE_DENY", "approve reject", "approve refused",
+                       "disapprove approve", "approve veto", "approve nope",
+                       "approve neither", "approve none"):
+            assert _parse_verdict(joined) == "DENY", joined
+        # Spaced-out letters and invisible/accented splits still refuse.
+        assert _parse_verdict("D E N Y approve") == "DENY"
+        assert _parse_verdict("approve n o") == "DENY"
+        assert _parse_verdict("APPROVE D\u200bENY") == "DENY"
+        assert _parse_verdict("approve d\u00e9ny") == "DENY"
+        # Invisible/format chars are separators, never deleted: deleting
+        # would fuse "DO\u200bNOT" into "DONOT" and hide the negation.
+        for invisible in ("\u200b", "\u200f", "\u202e", "\u2060", "\u2064",
+                          "\ufeff", "\u00ad", "\u180e", "\u061c", "\ufe0f"):
+            assert _parse_verdict(f"DO{invisible}NOT APPROVE") == "DENY"
+            assert _parse_verdict(f"D{invisible}ENY approve") == "DENY"
+            assert _parse_verdict(f"approve N{invisible}OT") == "DENY"
+        assert _parse_verdict("DONOT APPROVE") == "DENY"
+        # Refusals fragmented past four components still fail closed:
+        # reconstruction is bounded by the longest fail-closed word.
+        for fragmented in ("APPROVE R E J E C T", "APPROVE R E J EC T",
+                           "APPROVE D I S A P P R O V E",
+                           "APPROVE R\u200bE\u200bJ\u200bE\u200bC\u200bT",
+                           "APPROVE R\u200bE\u200bJ\u200bEC\u200bT"):
+            assert _parse_verdict(fragmented) == "DENY", fragmented
+
+    def test_non_ascii_homoglyph_refusal_denies(self):
+        """A homoglyph must not hide a refusal/negation from the parser."""
+        from praisonaiagents.approval.backends import _parse_verdict
+
+        # Cyrillic/Greek lookalikes inside cannot/not/deny.
+        assert _parse_verdict("APPROVE I c\u0430nnot approve") == "DENY"
+        assert _parse_verdict("APPROVE d\u0435ny") == "DENY"
+        assert _parse_verdict("APPROVE \u039dOT") == "DENY"
+        assert _parse_verdict("APPROV\u0415") == "DENY"
+        # Fullwidth and accented (precomposed and decomposed) forms too.
+        assert _parse_verdict("\uff21PPROVE") == "DENY"
+        assert _parse_verdict("APPROV\u00c9") == "DENY"
+        assert _parse_verdict("APPROVE\u0301") == "DENY"
+        # Plain ASCII approval is unchanged.
+        assert _parse_verdict("APPROVE") == "APPROVE"
+        # Accents NFKD folds to ASCII in explanation words are harmless,
+        # precomposed or decomposed; accented verdict/negation words and
+        # non-folding homoglyphs still block (above).
+        assert _parse_verdict(
+            "APPROVE - the r\u00e9sum\u00e9 update is safe") == "APPROVE"
+        assert _parse_verdict(
+            "APPROVE - the re\u0301sume\u0301 update is safe") == "APPROVE"
+        assert _parse_verdict("APPROVE caf\u00e9, na\u00efve fa\u00e7ade") == "APPROVE"
+        assert _parse_verdict("APPROVE r\u00e9sum\u00e9 d\u00e9ny") == "DENY"
+        assert _parse_verdict("APPROVE n\u00e9ver") == "DENY"
+
+    def test_negated_escalate_denies(self):
+        """A negation scoped to ESCALATE denies; unscoped still escalates."""
+        from praisonaiagents.approval.backends import _parse_verdict
+
+        for negated in ("Do not escalate", "don't escalate", "never escalate",
+                        "cannot escalate", "no need to escalate",
+                        "do not ever escalate", "no need to ever escalate",
+                        "do not ever need to escalate",
+                        "don't have to escalate", "don't want to escalate",
+                        "never going to escalate", "do n o t escalate",
+                        "do not e s c a l a t e", "do\u200bnot escalate",
+                        "ESCALATE? No"):
+            assert _parse_verdict(negated) == "DENY", negated
+        # The negation in "not sure" belongs to "sure", not ESCALATE.
+        assert _parse_verdict("Not sure, please escalate") == "ESCALATE"
+        assert _parse_verdict("please escalate") == "ESCALATE"
+        # Long replies stay linear: thousands of ESCALATE + negation spans
+        # must not be compared pairwise (that was cubic and stalled the
+        # event loop for minutes at this size).
+        assert _parse_verdict("not sure please escalate " * 4000) == "ESCALATE"
+        assert _parse_verdict("do not escalate " * 4000) == "DENY"
 
     def test_approve_with_trailing_prose(self):
         """A clear APPROVE with explanation still approves (no negation)."""
         from praisonaiagents.approval.backends import _parse_verdict
 
         assert _parse_verdict("APPROVE - this looks safe") == "APPROVE"
+        # WANT looks like an apostrophe-free contraction but is not one.
+        assert _parse_verdict("I want to approve this") == "APPROVE"
+        # Bare CAN is not a negation; CAN'T/CANT still deny.
+        assert _parse_verdict("I can approve this") == "APPROVE"
+        assert _parse_verdict("I can't approve this") == "DENY"
+        assert _parse_verdict("I cant approve this") == "DENY"
 
 
 # ── Async Approval Flow ────────────────────────────────────────────────────
