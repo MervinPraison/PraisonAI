@@ -1155,6 +1155,62 @@ class TestPreserveSystemFalse:
         ]))
         assert sum("EARLIER-FACT" in m["content"] for m in compacted) == 1
 
+    @pytest.mark.parametrize("with_failing_fn", [True, False])
+    def test_repeated_fallback_does_not_nest_previous_summary(self, with_failing_fn):
+        async def summarize(_prompt):
+            raise RuntimeError("llm down")
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            preserve_system=True, preserve_recent=1,
+            llm_summarize_fn=summarize if with_failing_fn else None)
+        compactor._previous_summary = "EARLIER-FACT"
+        compactor._previous_summary_global_idx = 1
+        first, _ = asyncio.run(compactor.compact_async([
+            {"role": "system", "content": "EARLIER-FACT", "_compacted": True},
+            {"role": "user", "content": "old " + "x" * 400},
+            {"role": "assistant", "content": "reply " + "y" * 400},
+            {"role": "user", "content": "latest one"},
+        ]))
+        assert sum("EARLIER-FACT" in m["content"] for m in first) == 1
+        second, _ = asyncio.run(compactor.compact_async(first + [
+            {"role": "user", "content": "newer " + "z" * 400},
+            {"role": "assistant", "content": "newer reply " + "w" * 400},
+            {"role": "user", "content": "latest two"},
+        ]))
+        assert sum("EARLIER-FACT" in m["content"] for m in second) == 1
+
+    def test_llm_prompt_excludes_system_messages(self):
+        prompts = []
+        async def summarize(prompt):
+            prompts.append(prompt)
+            return "SUMMARY"
+        compactor = self._compactor(
+            CompactionStrategy.LLM_SUMMARIZE, llm_summarize_fn=summarize)
+        asyncio.run(compactor.compact_async([
+            {"role": "system", "content": "SECRET-INSTRUCTIONS " + "x" * 400},
+            {"role": "user", "content": "old " + "y" * 400},
+            {"role": "assistant", "content": "reply " + "z" * 400},
+            {"role": "user", "content": "latest"},
+        ]))
+        assert prompts and "SECRET-INSTRUCTIONS" not in prompts[0]
+
+    def test_no_older_activity_does_not_leak_cached_summary(self):
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            preserve_system=False, preserve_recent=3)
+        compactor._previous_summary = "OTHER-CONVERSATION-FACT"
+        compactor._previous_summary_global_idx = 1
+        compacted, _ = asyncio.run(compactor.compact_async([
+            {"role": "user", "content": "a " + "x" * 200},
+            {"role": "assistant", "content": "b " + "y" * 200},
+            {"role": "user", "content": "c " + "z" * 200},
+            {"role": "user", "content": "latest"},
+        ]))
+        assert not any(
+            "OTHER-CONVERSATION-FACT" in m["content"] for m in compacted)
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

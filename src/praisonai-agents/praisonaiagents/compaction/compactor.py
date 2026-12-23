@@ -845,6 +845,13 @@ class ContextCompactor:
         other = [m for m in messages if m.get("role") != "system"]
         return system, other
 
+    def _previous_summary_in(self, messages: List[Dict[str, Any]]) -> bool:
+        """True if the cached summary text already appears in ``messages``."""
+        return bool(self._previous_summary) and any(
+            self._previous_summary in str(m.get("content", ""))
+            for m in messages
+        )
+
     def _truncate(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Truncate oldest messages."""
         result = []
@@ -1250,14 +1257,19 @@ class ContextCompactor:
         
         if older and self.llm_summarize_fn:
             try:
+                # System-role text never goes to the summarizer callback:
+                # preserve_system=False stops verbatim retention, it does
+                # not grant permission to disclose internal instructions
+                # to a separate provider.
+                prompt_older = [m for m in older if m.get("role") != "system"]
                 # Format messages for summarization using protocol
                 if self.message_formatter:
-                    history_text = self.message_formatter.format_for_summary(older)
+                    history_text = self.message_formatter.format_for_summary(prompt_older)
                 else:
                     from ..context.tokens import _INLINE_IMAGE_TYPES
 
                     summary_messages = []
-                    for message in older:
+                    for message in prompt_older:
                         content = message.get("content")
                         if isinstance(content, list):
                             content = [
@@ -1314,7 +1326,8 @@ class ContextCompactor:
                 # Fallback to naive summarization if LLM call fails
                 logger.warning(f"LLM summarization failed, falling back to naive: {e}")
                 summary_parts = []
-                if self._used_previous_summary and self._previous_summary:
+                if (self._used_previous_summary and self._previous_summary
+                        and not self._previous_summary_in(result)):
                     summary_parts.append(
                         f"[Previous Summary]: {self._previous_summary}")
                 for msg in older:
@@ -1341,7 +1354,8 @@ class ContextCompactor:
         elif older:
             # Fallback to naive summarization if no LLM function
             summary_parts = []
-            if self._used_previous_summary and self._previous_summary:
+            if (self._used_previous_summary and self._previous_summary
+                    and not self._previous_summary_in(result)):
                 summary_parts.append(
                     f"[Previous Summary]: {self._previous_summary}")
             for msg in older:
@@ -1365,6 +1379,7 @@ class ContextCompactor:
                 self._previous_summary = summary
                 summary_written = True
         elif (self._used_previous_summary and self._previous_summary
+                and self._previous_summary_in(messages)
                 and not any(m.get("_compacted") for m in result + recent)):
             # No older activity: retain the previous summary instead of
             # dropping it with the older slice.
