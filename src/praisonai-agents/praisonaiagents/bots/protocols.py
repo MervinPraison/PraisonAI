@@ -267,10 +267,13 @@ class ChannelDescriptor(Protocol):
     ``(target: DeliveryTarget, text: str) -> None`` that raises on failure — so
     scheduled ``deliver:`` targets reach the channel even when no gateway is
     resident (``praisonai schedule tick`` from OS cron / CI / scale-to-zero).
-    Because these are optional, a minimal descriptor (like the example
-    below) omits it — so this Protocol is intentionally *not* used as an
-    ``isinstance`` type guard; consumers read attributes with ``getattr``
-    fallbacks instead.
+    A descriptor MAY also set ``display_tier`` to ``"edit"``, ``"work"``,
+    ``"noedit"``, or ``"batch"`` to suggest reply defaults for its adapter.
+    Adapters that implement ``configure_streaming`` receive those defaults.
+    Operators can override these defaults through ``display`` or an explicit
+    channel ``streaming.mode`` in the gateway config.
+    Because these members are optional, consumers read them with ``getattr``
+    fallbacks instead of an ``isinstance`` check.
 
     Example (implementation ships in a ``praisonai.channels`` plugin)::
 

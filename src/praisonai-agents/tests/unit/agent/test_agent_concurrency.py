@@ -164,3 +164,22 @@ class TestConcurrencyLimiting:
         for t in threads:
             t.join()
         assert max_active[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_remove_limit_restores_default_with_active_holder():
+    from praisonaiagents.agent.concurrency import ConcurrencyRegistry
+
+    registry = ConcurrencyRegistry(default_limit=1)
+    registry.set_limit("writer", 2)
+    registry.acquire_sync("writer")
+    registry.remove_limit("writer")
+    assert registry.get_limit("writer") == 1
+
+    waiter = asyncio.create_task(registry.acquire("writer"))
+    await asyncio.sleep(0)  # Let the waiter attempt its first acquisition.
+    blocked = not waiter.done()
+    registry.release("writer")
+    await asyncio.wait_for(waiter, timeout=1)
+    registry.release("writer")
+    assert blocked
