@@ -26,6 +26,7 @@ fn serve(listener: TcpListener, count: usize) {
         let mut body = vec![0; length];
         reader.read_exact(&mut body).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["model"], "model-from-env");
         let texts = match &body["input"] {
             serde_json::Value::Array(texts) => texts.clone(),
             text => vec![text.clone()],
@@ -59,6 +60,7 @@ fn embeddings_come_from_the_api() {
     let address = listener.local_addr().unwrap();
     std::env::set_var("OPENAI_BASE_URL", format!("http://{address}/v1"));
     std::env::set_var("OPENAI_API_KEY", "test");
+    std::env::set_var("PRAISONAI_EMBEDDING_MODEL", "model-from-env");
     let server = std::thread::spawn(move || serve(listener, 2));
 
     assert_eq!(embed("hello", None).unwrap(), [1.0, 5.0]);

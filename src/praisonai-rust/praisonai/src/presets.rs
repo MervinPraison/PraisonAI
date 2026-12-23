@@ -22,9 +22,13 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// The form in which preset names are compared.
+pub(crate) fn preset_key(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace(['-', ' '], "_")
+}
+
 fn lookup<T: Clone>(presets: &HashMap<&'static str, T>, name: &str) -> Option<T> {
-    let key = name.trim().to_ascii_lowercase().replace(['-', ' '], "_");
-    presets.get(key.as_str()).cloned()
+    presets.get(preset_key(name).as_str()).cloned()
 }
 
 /// Find a preset by name, or return an error that lists the valid names and

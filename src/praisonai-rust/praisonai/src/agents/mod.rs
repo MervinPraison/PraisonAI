@@ -201,6 +201,10 @@ impl AudioAgent {
     /// Say `text` and write the audio to `output_path`, in the configured
     /// `response_format`. Returns the path.
     ///
+    /// OpenAI shuts down all models of this endpoint, the default one included,
+    /// on 2027-01-06. After that set `api_base` and a model of another server
+    /// that has the same `/audio/speech` endpoint.
+    ///
     /// The file appears complete or not at all, replaces one that exists, and
     /// is readable by its owner only. Missing directories are created.
     pub async fn speech_async(&self, text: &str, output_path: &str) -> Result<String> {
@@ -1435,12 +1439,7 @@ impl VisionAgent {
 
         let reply = endpoint.post_json(&["chat", "completions"], &body).await?;
         let reply = llm::parse_reply(&reply).map_err(|failure| endpoint.clean(failure))?;
-        if reply.content.trim().is_empty() {
-            return Err(text::unusable(
-                "the model returned no text; max_tokens may be too low",
-            ));
-        }
-        Ok(reply.content)
+        Ok(text::complete(reply)?.content)
     }
 }
 

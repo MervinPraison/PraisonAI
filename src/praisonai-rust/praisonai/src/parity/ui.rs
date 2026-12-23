@@ -14,30 +14,33 @@ use std::collections::HashMap;
 // A2A Protocol Types
 // =============================================================================
 
-/// A2A Task State enum
+/// A2A Task State enum. Written as in A2A 0.3; the names of 1.0 are read too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum A2ATaskState {
     /// Task is pending
-    #[serde(rename = "submitted", alias = "pending")]
+    #[serde(rename = "submitted", alias = "pending", alias = "TASK_STATE_SUBMITTED")]
     Pending,
     /// Task is running
-    #[serde(rename = "working", alias = "running")]
+    #[serde(rename = "working", alias = "running", alias = "TASK_STATE_WORKING")]
     Running,
     /// Task completed successfully
+    #[serde(alias = "TASK_STATE_COMPLETED")]
     Completed,
     /// Task failed
+    #[serde(alias = "TASK_STATE_FAILED")]
     Failed,
     /// Task was cancelled
-    #[serde(rename = "canceled", alias = "cancelled")]
+    #[serde(rename = "canceled", alias = "cancelled", alias = "TASK_STATE_CANCELED")]
     Cancelled,
     /// The agent refused the task
+    #[serde(alias = "TASK_STATE_REJECTED")]
     Rejected,
     /// The agent waits for more input
-    #[serde(alias = "input_required")]
+    #[serde(alias = "input_required", alias = "TASK_STATE_INPUT_REQUIRED")]
     InputRequired,
     /// The agent waits for the client to authenticate
-    #[serde(alias = "auth_required")]
+    #[serde(alias = "auth_required", alias = "TASK_STATE_AUTH_REQUIRED")]
     AuthRequired,
     /// Any other state
     #[serde(other)]
@@ -606,6 +609,27 @@ mod tests {
     fn images_in_a_message_are_refused() {
         let message = serde_json::json!({"role": "user", "content": [{"type": "image", "source": {}}]});
         assert!(serde_json::from_value::<AGUIMessage>(message).is_err());
+    }
+
+    /// A finished task of an A2A 1.0 agent must not read as `Unknown`.
+    #[test]
+    fn task_states_of_a2a_1_are_understood() {
+        use A2ATaskState::*;
+        for (name, state) in [
+            ("SUBMITTED", Pending),
+            ("WORKING", Running),
+            ("COMPLETED", Completed),
+            ("FAILED", Failed),
+            ("CANCELED", Cancelled),
+            ("REJECTED", Rejected),
+            ("INPUT_REQUIRED", InputRequired),
+            ("AUTH_REQUIRED", AuthRequired),
+            ("UNSPECIFIED", Unknown),
+        ] {
+            let json = serde_json::json!(format!("TASK_STATE_{name}"));
+            assert_eq!(serde_json::from_value::<A2ATaskState>(json).unwrap(), state, "{name}");
+        }
+        assert_eq!(serde_json::json!(Completed), "completed");
     }
 
     #[test]

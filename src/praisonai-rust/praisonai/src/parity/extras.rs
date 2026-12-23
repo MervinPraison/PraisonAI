@@ -564,14 +564,18 @@ pub struct EmbeddingUsage {
 }
 
 fn embedder(model: Option<&str>) -> Result<EmbeddingAgent> {
-    EmbeddingAgent::new()
-        .model(model.unwrap_or("text-embedding-3-small"))
-        .build()
+    let builder = EmbeddingAgent::new();
+    match model {
+        Some(model) => builder.model(model),
+        None => builder,
+    }
+    .build()
 }
 
 /// Embed a text with the OpenAI embeddings API and wait for the result.
 ///
-/// The key and endpoint come from `OPENAI_API_KEY` and `OPENAI_BASE_URL`; for
+/// Without a `model`, `PRAISONAI_EMBEDDING_MODEL` or else
+/// `text-embedding-3-small` is used. The key and endpoint come from `OPENAI_API_KEY` and `OPENAI_BASE_URL`; for
 /// other settings use [`EmbeddingAgent`]. Inside an async runtime this is an
 /// error: await [`aembed`] there.
 pub fn embed(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
@@ -696,7 +700,9 @@ When you need to hand off a task:
 // Resolver Functions
 // =============================================================================
 
-/// Resolve guardrail policies
+/// Resolve guardrail policies: `policies`, or else the string or list of strings
+/// under `guardrail_policies` in `config`. Other values are skipped with a
+/// warning.
 pub fn resolve_guardrail_policies(
     policies: Option<&[&str]>,
     config: Option<&serde_json::Value>,
@@ -705,16 +711,20 @@ pub fn resolve_guardrail_policies(
         return p.iter().map(|s| s.to_string()).collect();
     }
     
-    if let Some(c) = config {
-        if let Some(arr) = c.get("guardrail_policies").and_then(|v| v.as_array()) {
-            return arr
-                .iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect();
-        }
-    }
-    
-    Vec::new()
+    let given = match config.and_then(|c| c.get("guardrail_policies")) {
+        None | Some(serde_json::Value::Null) => return Vec::new(),
+        Some(serde_json::Value::Array(items)) => items.as_slice(),
+        Some(single) => std::slice::from_ref(single),
+    };
+    given
+        .iter()
+        .filter_map(|item| {
+            if !item.is_string() {
+                tracing::warn!("a guardrail policy that is not a string is skipped");
+            }
+            item.as_str().map(String::from)
+        })
+        .collect()
 }
 
 // =============================================================================
@@ -1008,6 +1018,12 @@ mod tests {
         assert!(empty.is_empty());
     }
     
+    #[test]
+    fn a_single_guardrail_policy_is_not_dropped() {
+        let config = serde_json::json!({"guardrail_policies": "pii:redact"});
+        assert_eq!(resolve_guardrail_policies(None, Some(&config)), ["pii:redact"]);
+    }
+
     #[test]
     fn test_trace_context() {
         let ctx = trace_context();
