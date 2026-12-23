@@ -412,15 +412,22 @@ class FastTransport:
 
     # -- async ----------------------------------------------------------------
 
-    async def _connect_on_loop(self, parts, key, connect_timeout):
+    async def _connect_on_loop(self, key, deadline):
         """A TCP socket to the request's first hop (the proxy, if any), connected on the
-        event loop so that cancelling the call stops the connect at once."""
+        event loop so that cancelling the call stops the connect at once. DNS and every
+        address attempt share one deadline, as aiohttp's connect timeout does."""
         loop = asyncio.get_running_loop()
         _, host, port, proxy, _ = key
         if proxy is not None:
             host, port = proxy[0], proxy[1]
+
+        def left():
+            return max(deadline - time.monotonic(), 0)
+
         try:
-            infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            infos = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), left())
+        except (TimeoutError, asyncio.TimeoutError) as e:
+            raise LLMTransportError("connect_timeout", f"resolving {host} timed out") from e
         except OSError as e:
             raise LLMTransportError("connect", str(e)) from e
         error = LLMTransportError("connect", f"no address for {host}")
@@ -428,9 +435,9 @@ class FastTransport:
             sock = socket.socket(family, kind, proto)
             try:
                 sock.setblocking(False)
-                await asyncio.wait_for(loop.sock_connect(sock, address), connect_timeout)
+                await asyncio.wait_for(loop.sock_connect(sock, address), left())
                 return sock
-            except TimeoutError as e:
+            except (TimeoutError, asyncio.TimeoutError) as e:
                 sock.close()
                 error = LLMTransportError("connect_timeout", str(e) or "timed out")
             except OSError as e:
@@ -439,13 +446,20 @@ class FastTransport:
             except BaseException:
                 sock.close()
                 raise
+            if left() <= 0:
+                break
         raise error
 
     async def _asend_threaded_once(self, method, url, headers, body, timeout):
         parts = urlsplit(url)
         key = self._route_key(parts)
         conn = self._checkout(key)
-        sock = None if conn is not None else await self._connect_on_loop(parts, key, timeout[0])
+        sock = None
+        if conn is None:
+            deadline = time.monotonic() + timeout[0]
+            sock = await self._connect_on_loop(key, deadline)
+            # TLS and a CONNECT tunnel get what is left of the same connect timeout.
+            timeout = (max(deadline - time.monotonic(), 0.001), timeout[1])
         try:
             inflight = _Inflight(conn.sock if conn is not None else sock)
         except OSError:

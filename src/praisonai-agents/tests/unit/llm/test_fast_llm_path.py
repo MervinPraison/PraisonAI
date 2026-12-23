@@ -1593,6 +1593,36 @@ def test_sync_bridge_connect_errors_map_to_transport_kinds(threaded, monkeypatch
     assert unknown.value.kind == "connect"
     assert native.opened == []
 
+    async def slow_dns():
+        async def getaddrinfo(*args, **kwargs):
+            await asyncio.get_running_loop().create_future()  # never resolves
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+        started = time.monotonic()
+        try:
+            await native.asend("POST", "https://slow-dns.invalid/v1", {}, b"{}", (0.2, 5))
+        finally:
+            assert time.monotonic() - started < 2
+
+    with pytest.raises(LLMTransportError) as stalled:
+        asyncio.run(slow_dns())
+    assert stalled.value.kind == "connect_timeout"
+    assert native.opened == []
+
+
+def test_sync_bridge_tls_handshake_shares_the_connect_deadline(threaded):
+    """A server that accepts TCP but never answers TLS can't stretch the connect timeout."""
+    from praisonaiagents.llm.protocols import LLMTransportError
+    native = threaded
+    server = _RawServer(tls=native.tls, handshake=False)
+    try:
+        started = time.monotonic()
+        with pytest.raises(LLMTransportError) as info:
+            asyncio.run(native.asend("POST", server.url, {}, b"{}", (0.5, 30)))
+        assert time.monotonic() - started < 2
+        assert info.value.kind in ("connect_timeout", "connect")
+    finally:
+        server.close()
+
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="run_coroutine_on_thread_loop needs asyncio.Runner")
 def test_sync_caller_alone_only_for_one_coroutine_on_the_thread_loop():
