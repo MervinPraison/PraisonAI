@@ -3300,29 +3300,59 @@ class ToolExecutionMixin:
                 if scoped_target and scoped_target != function_name:
                     targets.append(scoped_target)
                 # Issue #7943: shell tools accept a model-chosen ``cwd``.
-                # When a ``workspace_root`` is configured, check ``cwd`` (and
-                # a child path inside ``cwd`` so directory-scoped rules like
-                # ``external_dir:/path/to/.ssh/*`` also match) against the
-                # workspace boundary so ``cwd`` cannot escape denied dirs.
+                # Match ``_cast_arguments`` (case-insensitive, last-key-wins)
+                # and ``ShellTools.execute_command`` resolution (``expanduser``,
+                # ``_expandvars`` with scrubbed ``process_env``, process cwd
+                # base for relative paths, and ``~`` fallback for missing dirs),
+                # then evaluate a directory-scoped boundary target
+                # (``external_dir:<resolved_cwd>/*``) so an explicit ALLOW on
+                # that directory is not rejected via its parent.
                 if isinstance(normalized_args, dict):
                     from ..approval.utils import _SHELL_TOOLS
                     if function_name in _SHELL_TOOLS:
-                        raw_cwd = normalized_args.get("cwd")
-                        if isinstance(raw_cwd, str) and raw_cwd.strip():
-                            cwd_val = raw_cwd.strip()
+                        raw_cwd = None
+                        raw_env = None
+                        for k, v in normalized_args.items():
+                            if isinstance(k, str):
+                                kl = k.lower()
+                                if kl == "cwd":
+                                    raw_cwd = v
+                                elif kl == "env":
+                                    raw_env = v
+                        if isinstance(raw_cwd, str) and raw_cwd:
                             check_boundary = getattr(manager, "check_path_boundary", None)
                             if callable(check_boundary):
                                 from ..permissions.rules import PermissionAction
-                                for candidate in (cwd_val, os.path.join(cwd_val, "_")):
-                                    boundary_res = check_boundary(candidate, agent_name)
-                                    if (
-                                        boundary_res is not None
-                                        and boundary_res.action == PermissionAction.DENY
-                                    ):
-                                        return {
-                                            "error": f"Tool '{function_name}' blocked by permission policy",
-                                            "permission_denied": True,
-                                        }
+                                from ..tools.shell_tools import (
+                                    _build_subprocess_env,
+                                    _expandvars,
+                                )
+                                env_arg = raw_env if isinstance(raw_env, dict) else None
+                                process_env = _build_subprocess_env(env_arg)
+                                expanded_cwd = _expandvars(
+                                    os.path.expanduser(raw_cwd), process_env
+                                )
+                                abs_cwd = os.path.abspath(expanded_cwd)
+                                if not os.path.isdir(abs_cwd):
+                                    home = os.path.expanduser("~")
+                                    effective_cwd = (
+                                        os.path.abspath(home)
+                                        if os.path.isdir(home)
+                                        else os.getcwd()
+                                    )
+                                else:
+                                    effective_cwd = abs_cwd
+                                boundary_res = check_boundary(
+                                    os.path.join(effective_cwd, "_"), agent_name
+                                )
+                                if (
+                                    boundary_res is not None
+                                    and boundary_res.action == PermissionAction.DENY
+                                ):
+                                    return {
+                                        "error": f"Tool '{function_name}' blocked by permission policy",
+                                        "permission_denied": True,
+                                    }
             except Exception as e:  # noqa: BLE001
                 logger.debug(
                     "could not build argument-scoped permission target for %s: %s",
