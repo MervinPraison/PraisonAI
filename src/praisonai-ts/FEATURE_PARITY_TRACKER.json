@@ -4,15 +4,15 @@
   "generatedBy": "praisonai._dev.parity.generator",
   "sourceOfTruth": "Python SDK (praisonaiagents)",
   "summary": {
-    "pythonCoreFeatures": 433,
+    "pythonCoreFeatures": 435,
     "pythonWrapperFeatures": 21,
     "typescriptFeatures": 2257,
-    "gapCount": 3,
+    "gapCount": 4,
     "stubCount": 0,
     "priorityP0": 0,
     "priorityP1": 0,
     "priorityP2": 0,
-    "priorityP3": 3
+    "priorityP3": 4
   },
   "pythonCoreSDK": {
     "path": "src/praisonai-agents/praisonaiagents",
@@ -296,6 +296,7 @@
       "TerminationReason",
       "TodoItem",
       "TodoList",
+      "ToolConfig",
       "ToolExecutionError",
       "ToolPluginProtocol",
       "ToolRegistry",
@@ -410,6 +411,7 @@
       "register_tool",
       "register_toolset",
       "repeat",
+      "require_approval",
       "resolve",
       "resolve_autonomy",
       "resolve_caching",
@@ -512,7 +514,8 @@
         "AgentOSConfig",
         "AgentOSProtocol",
         "AutoApproveBackend",
-        "ConsoleBackend"
+        "ConsoleBackend",
+        "require_approval"
       ],
       "bots": [
         "BotChannel",
@@ -579,6 +582,7 @@
         "RulesConfig",
         "SkillsConfig",
         "TemplateConfig",
+        "ToolConfig",
         "ToolSearchConfig",
         "WEB_PRESETS",
         "WebConfig",
@@ -7334,6 +7338,15 @@
         "category": "other"
       },
       {
+        "feature": "ToolConfig",
+        "python": true,
+        "typescript": true,
+        "priority": "P3",
+        "effort": "low",
+        "status": "DONE",
+        "category": "config"
+      },
+      {
         "feature": "ToolExecutionError",
         "python": true,
         "typescript": true,
@@ -8059,6 +8072,15 @@
         "effort": "low",
         "status": "DONE",
         "category": "other"
+      },
+      {
+        "feature": "require_approval",
+        "python": true,
+        "typescript": false,
+        "priority": "P3",
+        "effort": "low",
+        "status": "TODO",
+        "category": "app"
       },
       {
         "feature": "resolve",
