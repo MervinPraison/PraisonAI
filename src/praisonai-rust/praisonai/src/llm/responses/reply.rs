@@ -573,7 +573,12 @@ impl Answer {
                 let by_id = with_id
                     .next()
                     .filter(|_| !is_shared && with_id.next().is_none());
-                let old = by_id.or_else(at_place);
+                let words = new.text(PartKind::Text);
+                let by_words = || {
+                    let mut old = old.iter().copied();
+                    old.find(|old| !words.is_empty() && old.text(PartKind::Text) == words)
+                };
+                let old = by_id.or_else(at_place).or_else(by_words);
                 let Some(old) = old.filter(|old| old.is_done) else {
                     continue;
                 };
@@ -2059,10 +2064,21 @@ mod tests {
             done(0, phase("commentary", "Checking.")),
             done(1, phase("final_answer", "Result.")),
             done(2, call("a", "f", "{}")),
-            end(&response(output)),
+            end(&response(output.clone())),
         ]);
         let reply = reply.unwrap();
         assert_adds_up(&events, &reply, "one id for two messages");
+        assert_eq!(reply.content, "Result.");
+
+        // The answer comes only at the end.
+        let mut output = output;
+        output[1]["phase"] = json!("final_answer");
+        let (events, reply) = feed(&[
+            done(0, phase("commentary", "Checking.")),
+            end(&response(output)),
+        ]);
+        let reply = reply.unwrap();
+        assert_adds_up(&events, &reply, "a message more at the end");
         assert_eq!(reply.content, "Result.");
     }
 

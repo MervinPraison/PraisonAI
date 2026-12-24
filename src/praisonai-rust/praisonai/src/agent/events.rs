@@ -105,7 +105,8 @@ pub enum AgentEvent {
     ///
     /// Not what the model marks as commentary, as OpenAI's models can do before
     /// they call tools. It is in `reasoning_content` of the message in the
-    /// history. Only a reply with neither other text nor calls gives it as text.
+    /// history. It is given as text if the reply has neither other text nor calls,
+    /// or if the mark came after the text.
     ///
     /// With an output schema, an output guardrail, a policy, or a hook on
     /// `AfterLlm` or `AfterAgent`, text arrives in one piece once it passed them.

@@ -88,7 +88,7 @@ impl Api {
     /// Few other servers have the Responses API, and all have Chat Completions.
     fn at(server: Option<&str>, config: &LlmConfig) -> Self {
         let at_openai =
-            server.is_none_or(|url| Url::parse(url).is_ok_and(|url| OPENAI.is_at(&url)));
+            server.is_none_or(|url| Url::parse(url.trim()).is_ok_and(|url| OPENAI.is_at(&url)));
         let is_allowed = config
             .max_tokens
             .is_none_or(|limit| limit >= MIN_OUTPUT_TOKENS);

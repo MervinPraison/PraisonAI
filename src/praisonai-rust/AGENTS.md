@@ -375,7 +375,7 @@ pub struct Message {
 }
 ```
 
-An agent picks its provider with `provider_for(config)`: `anthropic/…` and `gemini/…` (or `google/…`) models use the vendor's own API, and OpenAI's models at OpenAI itself use `OpenAiResponsesProvider`, because Chat Completions has no reasoning beside tools from GPT-5.4 on. Every model at another base URL, and models of OpenAI without the Responses API, use `OpenAiProvider`. Code that only wants "this model" calls `provider_for`; `OpenAiProvider::new` always means Chat Completions. The effort is sent only if it is set, so `gpt-6-luna` reasons beside tools at its default, `medium`; `OpenAiProvider` has to send `none` there, and both send `none` beside a custom temperature. A new model API is one file with a `Wire` (`llm/driver.rs`), which has the retries, deadlines and streaming.
+An agent picks its provider with `provider_for(config)`: `anthropic/…` and `gemini/…` (or `google/…`) models use the vendor's own API, and OpenAI's models at OpenAI itself use `OpenAiResponsesProvider`, because Chat Completions has no reasoning beside tools from GPT-5.4 on. Every model at another base URL, and models of OpenAI without the Responses API, use `OpenAiProvider`. Code that only wants "this model" calls `provider_for`; `OpenAiProvider::new` always means Chat Completions. The effort is sent only if it is set, so `gpt-6-luna` reasons beside tools at its default, `medium`; `OpenAiProvider` has to send `none` there, and both send `none` beside a custom temperature unless an effort is set. A new model API is one file with a `Wire` (`llm/driver.rs`), which has the retries, deadlines and streaming.
 
 `LlmConfig` (for all of them, or `AgentBuilder::llm_config`) has the model, key, base URL, sampling options, and:
 
