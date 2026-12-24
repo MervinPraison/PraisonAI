@@ -103,3 +103,24 @@ def test_a_failed_step_reads_as_empty_in_a_later_prompt(tmp_path, monkeypatch, a
     else:
         mgr.execute("pipe", executor=run)
     assert calls == ["charge the card", "send [] []"]
+
+
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+def test_a_loop_over_the_output_of_a_failed_step_runs_once(tmp_path, monkeypatch, async_mode):
+    monkeypatch.chdir(tmp_path)
+    mgr = WorkflowManager(workspace_path=str(tmp_path))
+    mgr.create_workflow("pipe", steps=[
+        {"name": "charge", "action": "charge the card"},
+        {"name": "receipt", "action": "send"},
+    ])
+    first, second = mgr.get_workflow("pipe").steps
+    first.on_error, first.max_retries, first.output_variable = "continue", 0, "things"
+    second.loop_over = "things"
+    calls = []
+    run = _executor(calls, {"on": True})
+    if async_mode:
+        result = asyncio.run(mgr.aexecute("pipe", executor=run))
+    else:
+        result = mgr.execute("pipe", executor=run)
+    assert calls == ["charge the card", "send"]
+    assert [r["status"] for r in result["results"]] == ["failed", "success"]

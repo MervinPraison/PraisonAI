@@ -13,7 +13,7 @@ import time
 
 import pytest
 
-from praisonaiagents import StepResult, Workflow
+from praisonaiagents import Agent, StepResult, Workflow
 from praisonaiagents.task.task import Task
 from praisonaiagents.workflows import YAMLWorkflowParser, include, loop, parallel, repeat, route, when
 from praisonaiagents.workflows.workflows import Discussion, WorkflowStepError
@@ -269,6 +269,85 @@ def test_an_include_after_a_failed_step_is_not_sent_a_placeholder():
     first, second = _Agent("first"), _Agent("second")
     _run(_bad_continue(), include(workflow=Workflow(steps=[first, second]), input="{{previous_output}}"))
     assert (first.prompts, second.prompts) == ([NO_OUTPUT], ["first-out"])
+
+
+def test_a_flow_included_after_a_failed_branch_is_not_sent_a_placeholder():
+    first, second = _Agent("first"), _Agent("second")
+    sub = Workflow(steps=[first, Task(name="s", agent=second, action="[{{bad_output}}] {{input}}")])
+    result = _run(parallel([_raises(), _Agent("good")]), include(workflow=sub, input="{{bad_output}}"))
+    assert first.prompts == [NO_OUTPUT]
+    assert second.prompts[0].startswith(f"[] {NO_OUTPUT}")
+    assert "bad_output" not in result["variables"]
+
+
+def test_a_recipe_included_after_a_failed_branch_is_not_sent_a_placeholder(tmp_path, monkeypatch):
+    prompts = []
+    monkeypatch.setattr(Agent, "chat", lambda self, prompt, **kwargs: prompts.append(prompt) or "ok")
+    (tmp_path / "agents.yaml").write_text(
+        "name: r\nagents:\n  w: {role: r, goal: g, instructions: i}\n"
+        "steps:\n  - {agent: w, name: q, action: '[{{bad_output}}] {{input}}'}\n")
+    _run(parallel([_raises(), _Agent("good")]), include(str(tmp_path), input="IN [{{bad_output}}]"))
+    assert prompts == ["[] IN []"]
+
+
+@pytest.mark.parametrize("text", ["{{previous_output}}", "Explain {{previous_output}} and {{a_output}}"])
+@pytest.mark.parametrize("make_steps", [
+    lambda a: [a],
+    lambda a: [Task(name="a", agent=a, action="{{input}}")],
+    lambda a: [parallel([a])],
+    lambda a: [include(workflow=Workflow(steps=[a]))],
+    lambda a: [include(workflow=Workflow(steps=[a]), input="{{input}}")],
+], ids=["agent", "task", "parallel", "include", "include_input"])
+def test_placeholders_in_the_users_text_are_kept(make_steps, text):
+    agent = _Agent("a")
+    Workflow(steps=make_steps(agent)).run(text)
+    assert agent.prompts == [text]
+
+
+def test_placeholders_in_the_users_text_are_kept_after_a_failed_step():
+    after = _Agent("after")
+    Workflow(steps=[parallel([_raises(), _Agent("good")]),
+              Task(name="t", agent=after, action="[{{bad_output}}] {{input}}")]).run("Say {{bad_output}}")
+    assert after.prompts[0].startswith("[] Say {{bad_output}}")
+
+
+def test_a_loop_item_that_is_none_is_not_reported_as_missing_output():
+    agent = _Agent("a")
+    _run(loop(Task(name="t", agent=agent, action="{{item}}"), over="items"), items=[None])
+    assert agent.prompts == ["None"]
+
+
+@pytest.mark.parametrize("fails_first", [True, False])
+def test_a_branch_is_prompted_the_same_whenever_its_sibling_fails(fails_first):
+    failed, prompted = threading.Event(), threading.Event()
+    reader = _Agent("reader")
+
+    def bad(ctx):
+        if not fails_first:
+            prompted.wait(5)
+        raise RuntimeError("boom")
+
+    def gate(ctx):
+        if fails_first:
+            failed.wait(5)
+        return "go"
+
+    flow = Workflow(steps=[parallel([
+        Task(name="bad", handler=bad, max_retries=0, on_error="continue"),
+        route({"default": [gate, Task(name="r", agent=reader, action="[{{bad_output}}] {{previous_output}}"),
+                           lambda ctx: prompted.set()]}),
+    ])])
+
+    class Statuses(dict):
+        def __setitem__(self, name, status):
+            super().__setitem__(name, status)
+            if (name, status) == ("bad", "failed"):
+                # The run's own status is set right after this.
+                threading.Timer(0.1, failed.set).start()
+
+    flow.step_statuses = Statuses()
+    flow.run("INPUT")
+    assert reader.prompts == ["[{{bad_output}}] go"]
 
 
 def test_on_error_continue_keeps_looping_past_a_failed_item():
