@@ -5,7 +5,7 @@ from praisonaiagents import VideoAgent
 agent = VideoAgent(llm="vertex_ai/veo-3.1-generate-001")
 
 # Generate video
-video = agent.generate("A sunset timelapse", seconds="8", size="1920x1080")
+video = agent.generate("A sunset timelapse", seconds="8", size="1920x1080", resolution="1080p")
 print(f"Started: {video.id}")
 
 # Wait and download

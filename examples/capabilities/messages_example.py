@@ -10,7 +10,7 @@ from praisonai.capabilities import messages_create, count_tokens
 print("=== Messages Create ===")
 result = messages_create(
     messages=[{"role": "user", "content": "What is the meaning of life? Answer briefly."}],
-    model="gpt-6-luna",  # Works with any model via LiteLLM
+    model="openai/gpt-6-luna",  # Works with any model via LiteLLM
     max_tokens=None,
     max_completion_tokens=100,
     # gpt-6-luna reasons by default, and hidden reasoning counts towards the limit
