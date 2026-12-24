@@ -415,18 +415,18 @@ export class AgentTeam {
   /** The task whose rejected answer ended the run; only tasks that depend on it are still looked at. */
   private failedStop?: TeamTask;
   /** True once a run has finished, so the next one starts its Tasks afresh. */
-  private hasRun = false;
+  private _hasRun = false;
   /**
    * Runs under way: a cancelled run counts until everything it started has
    * stopped. A run that starts meanwhile gets {@link forOverlappingRun}.
    */
-  private active = 0;
+  private _active = 0;
   /** The run under way. */
-  private run: TeamRun<TeamTask> = { tasks: [] };
+  private _run: TeamRun<TeamTask> = { tasks: [] };
   /** The tasks as given; `tasks` holds the plan's steps while a planned run lasts. */
   private givenTasks: TeamTask[];
   /** Set for an overlapping run, whose tasks already refer to each other. */
-  private linked = false;
+  private _linked = false;
   /** The `content` the current run was started with, handed to task handlers. */
   private runContent?: string;
 
@@ -682,7 +682,7 @@ export class AgentTeam {
   private async runTask(entry: TeamTask, agent: Agent | undefined, prompt: string, previousResult?: string): Promise<string> {
     const index = this.tasks.indexOf(entry);
     const task = entry.task;
-    const { run } = this;
+    const { _run: run } = this;
     const source = this.sourceOf(entry);
     // Only a task with a `handler` can get here without an agent.
     const agentName = agent?.name ?? 'Agent';
@@ -1075,7 +1075,7 @@ export class AgentTeam {
     previousOutputs: readonly PreviousOutput[],
   ): Promise<string> {
     const entry = this.tasks[index];
-    const { run } = this;
+    const { _run: run } = this;
     throwIfCancelled(run.signal);
     try {
       return await this.prepareAndRun(entry, index, isFirst, content, previousResult, previousOutputs);
@@ -1121,11 +1121,11 @@ export class AgentTeam {
   }
 
   private sourceOf(entry: TeamTask): TeamEventSource {
-    return { agent: entry.ranOn, task: entry.name, taskId: this.run.tasks.indexOf(entry) };
+    return { agent: entry.ranOn, task: entry.name, taskId: this._run.tasks.indexOf(entry) };
   }
 
   private reportEnd(entry: TeamTask): void {
-    this.run.emit?.({
+    this._run.emit?.({
       type: 'task_finish', ...this.sourceOf(entry), status: entry.status, text: entry.result ?? '',
       ...(entry.error !== undefined && { error: entry.error }),
     });
@@ -1133,7 +1133,7 @@ export class AgentTeam {
 
   /** The tasks a cancelled run was working on. */
   private markCancelled(): void {
-    for (const entry of this.run.tasks) {
+    for (const entry of this._run.tasks) {
       if (entry.status !== 'in progress') continue;
       entry.status = 'cancelled';
       entry.task?.markCancelled();
@@ -1312,7 +1312,7 @@ export class AgentTeam {
       managerLlm,
       maxIter: this.maxIter,
       verbose: this.verbose,
-      signal: this.run.signal,
+      signal: this._run.signal,
       agentNames,
       snapshot: (): ManagerTaskView[] => this.tasks.map((task, index) => ({
         task_id: index,
@@ -1338,8 +1338,8 @@ export class AgentTeam {
 
     await Logger.debug(`Hierarchical process ended: ${outcome}`);
     if (outcome === 'max-iterations') {
-      this.run.problem = `The manager reached its limit of ${this.maxIter} rounds before every task was completed. Raise execution.maxIter.`;
-      await Logger.warn(this.run.problem);
+      this._run.problem = `The manager reached its limit of ${this.maxIter} rounds before every task was completed. Raise execution.maxIter.`;
+      await Logger.warn(this._run.problem);
     }
     return this.tasks.map((task) => task.result ?? '');
   }
@@ -1353,7 +1353,7 @@ export class AgentTeam {
    */
   private async applyPlanning(): Promise<'aborted' | 'skipped' | 'planned'> {
     const request = this.tasks.map((task) => task.task?.description ?? task.prompt).join(' AND ');
-    const plan = await createTeamPlan(this.planningSettings, request, this.verbose, this.run.signal);
+    const plan = await createTeamPlan(this.planningSettings, request, this.verbose, this._run.signal);
     if (!plan) {
       await Logger.warn('Planning produced no steps; falling back to normal execution.');
       return 'skipped';
@@ -1393,7 +1393,7 @@ export class AgentTeam {
       const status = task.task?.status;
       // The first run keeps what the caller set, such as a task already completed,
       // unless it asked for a `rerun`. Work that another run did not finish is not kept.
-      if (task.task && (this.hasRun || rerun || status === 'cancelled' || status === 'in progress')) {
+      if (task.task && (this._hasRun || rerun || status === 'cancelled' || status === 'in progress')) {
         task.task.status = 'not started';
         task.task.result = null;
         task.task.retryCount = 0;
@@ -1431,7 +1431,7 @@ export class AgentTeam {
     }));
     const run: AgentTeam = Object.create(this);
     return Object.assign(run, {
-      tasks, givenTasks: tasks, active: 0, hasRun: this.hasRun || this.active > 0, linked: true, currentPlan: undefined, todoList: undefined,
+      tasks, givenTasks: tasks, _active: 0, _hasRun: this._hasRun || this._active > 0, _linked: true, currentPlan: undefined, todoList: undefined,
       // A ContextManager the caller passed in is shared on purpose, and stays shared.
       contextManager: resolveTeamContext(this.context),
     });
@@ -1496,10 +1496,10 @@ export class AgentTeam {
     options: AgentTeamRunOptions,
     emit?: (event: TeamEvent) => void,
   ): Promise<{ result: TeamResult } | { result: TeamResult; error: unknown }> {
-    if (this.active > 0 || tasksInUse(this.givenTasks)) return this.forOverlappingRun().runOnce(content, options, emit);
+    if (this._active > 0 || tasksInUse(this.givenTasks)) return this.forOverlappingRun().runOnce(content, options, emit);
     const link = options.signal && linkAbortSignal(options.signal);
     const run: TeamRun<TeamTask> = { tasks: this.tasks, signal: link?.signal, emit };
-    this.run = run;
+    this._run = run;
     try {
       const running = traced('workflow', this.name ?? 'AgentTeam', () => ({
         attributes: { process: this.process },
@@ -1516,9 +1516,9 @@ export class AgentTeam {
   }
 
   private async runTasks(content: string | undefined, options: AgentTeamRunOptions): Promise<void> {
-    const printResults = resolveOutputPreset(options.output, 'AgentTeam.start') ?? (this.verbose && !this.run.emit);
+    const printResults = resolveOutputPreset(options.output, 'AgentTeam.start') ?? (this.verbose && !this._run.emit);
     const release = holdTasks(this.givenTasks);
-    this.active++;
+    this._active++;
 
     try {
       // Fresh run: clear stale status/results so a reused team does not skip
@@ -1536,8 +1536,8 @@ export class AgentTeam {
       this.stopRequested = false;
       this.failedStop = undefined;
       linkEntries(this.tasks);
-      if (!this.linked) this.taskList.link(this.tasks);
-      throwIfCancelled(this.run.signal);
+      if (!this._linked) this.taskList.link(this.tasks);
+      throwIfCancelled(this._run.signal);
 
       await Logger.debug('Starting AgentTeam execution...');
       await Logger.debug('Process mode:', this.process);
@@ -1546,11 +1546,11 @@ export class AgentTeam {
       if (this.planningSettings.enabled) {
         const outcome = await this.applyPlanning();
         if (outcome === 'aborted') {
-          this.run.tasks = [];
-          this.run.problem = 'The plan was rejected.';
+          this._run.tasks = [];
+          this._run.problem = 'The plan was rejected.';
           return;
         }
-        this.run.tasks = this.tasks;
+        this._run.tasks = this.tasks;
       }
 
       let results: string[];
@@ -1588,8 +1588,8 @@ export class AgentTeam {
       // tasks so the next run re-plans from the originals (Python parity:
       // `_run_with_planning` -> `self.tasks = original_tasks`).
       this.tasks = this.givenTasks;
-      this.hasRun = true;
-      this.active--;
+      this._hasRun = true;
+      this._active--;
       release();
     }
   }

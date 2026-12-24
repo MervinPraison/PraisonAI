@@ -1864,11 +1864,15 @@ class ChatMixin:
         if not tools:
             return []
         
-        # Check cache first - include tool_search config in cache key for safety
-        tools_key = self._get_tools_cache_key(tools)
-        tool_search_enabled = getattr(self, '_tool_search_config', None) is not None
-        cache_key = f"{tools_key}:tool_search={tool_search_enabled}"
-        cached_entry = self._cache_get(self._formatted_tools_cache, cache_key)
+        # A schema override can change the tool definition between requests.
+        from ..tools.schema import _has_dynamic_tool_schema
+
+        cache_key = cached_entry = None
+        if not _has_dynamic_tool_schema(tools):
+            tools_key = self._get_tools_cache_key(tools)
+            tool_search_enabled = getattr(self, '_tool_search_config', None) is not None
+            cache_key = f"{tools_key}:tool_search={tool_search_enabled}"
+            cached_entry = self._cache_get(self._formatted_tools_cache, cache_key)
         if cached_entry is not None:
             cached_tools, cached_metadata = cached_entry
             self._tool_search_metadata = cached_metadata
@@ -1919,8 +1923,8 @@ class ChatMixin:
                     formatted_tools.extend(openai_tools)
                 elif openai_tools is not None:
                     formatted_tools.append(openai_tools)
-            # Handle BaseTool-style instances (ClarifyTool, etc.)
-            elif getattr(tool, "name", None) and hasattr(tool, "run"):
+            # Handle foreign tool objects; a BaseTool describes itself (callable branch below)
+            elif getattr(tool, "name", None) and hasattr(tool, "run") and not hasattr(tool, "get_schema"):
                 tool_def = self._generate_tool_definition(tool.name)
                 if tool_def:
                     formatted_tools.append(tool_def)
@@ -1999,11 +2003,12 @@ class ChatMixin:
 
         # Cache the unpruned tools with LRU eviction, including tool search
         # metadata, so a later change to the deny/allow sets takes effect.
-        self._cache_put(
-            self._formatted_tools_cache,
-            cache_key,
-            (cleaned_tools, getattr(self, "_tool_search_metadata", None)),
-        )
+        if cache_key is not None:
+            self._cache_put(
+                self._formatted_tools_cache,
+                cache_key,
+                (cleaned_tools, getattr(self, "_tool_search_metadata", None)),
+            )
         # Prune permission-denied tools from the advertised set so the model is
         # only ever offered tools it can actually call. Mirrors the execution-time
         # enforcement in tool_execution.py (_perm_deny / _perm_allow). No-op when

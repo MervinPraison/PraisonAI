@@ -428,7 +428,7 @@ impl Answer {
 
     /// The reply has ended with this status.
     fn end(&mut self, status: Option<&str>, response: &Value) -> Result<(), LlmFailure> {
-        if let Some(error) = error_in(response) {
+        if let Some(error) = find_error(response) {
             return Err(failure_from_error(error, None));
         }
         let cut = filled(&response["incomplete_details"]["reason"]);
@@ -686,11 +686,6 @@ fn filled(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.trim().is_empty())
 }
 
-/// The error in a response or an event, below `error` or at the top level.
-fn error_in(value: &Value) -> Option<&Value> {
-    find_error(value).or_else(|| (value["type"] == "error").then_some(value))
-}
-
 fn contradicted(what: &str) {
     tracing::warn!("the finished reply differs from what was streamed of it: {what}");
 }
@@ -743,7 +738,7 @@ impl StreamReader for Answer {
             Some("response.incomplete") => self.end(Some("incomplete"), response)?,
             Some("response.failed") => self.end(Some("failed"), response)?,
             None | Some("error") => {
-                if let Some(error) = error_in(event) {
+                if let Some(error) = find_error(event) {
                     return Err(failure_from_error(error, None));
                 }
             }

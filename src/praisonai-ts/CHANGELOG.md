@@ -21,6 +21,8 @@ answers and limits you can rely on. Read
   `maxGuardrailRetries`. `stream()` with tools and a schema gives the structured
   answer too.
 - Cancelling a run ends it at once, also while a tool runs.
+- `JSON.stringify(agent)` and `console.log(agent)` do not show API keys. The same goes
+  for teams and provider clients.
 - `agent.costSummary` and `agent.totalCost` tell you the tokens, calls and cost of
   an agent so far. `maxBudget` counts a stream once when the server repeats its
   usage.
@@ -173,6 +175,9 @@ answers and limits you can rely on. Read
   set `context: true` to bound it.
 - `context: true` follows the window of the model. It was 8,000 tokens, for
   recording only.
+- Cancelling `stream()` or `chat()` in the middle of an answer throws an `AbortError`;
+  they used to end as if complete. Put `try`/`catch` around a loop that you cancel.
+- `agent.totalCost` and `agent.costSummary` are read-only getters.
 - An answer that does not fit its schema fails with the code `INVALID_OUTPUT`; the
   answer is in `partialText`. It is not asked for again unless you set
   `maxGuardrailRetries`, for example to 2. Do that for Claude, which gets the schema
@@ -207,7 +212,8 @@ answers and limits you can rely on. Read
 **Models and search**
 
 - A failing model call sends at most three requests on every provider. It was up to
-  nine. `retry: { maxRetries: 3 }` means four requests in all.
+  nine. `retry: { maxRetries: 3 }` means four requests in all, and the first wait is
+  then `baseDelay`, 5 seconds. Set it lower for quick retries.
 - OpenAI, Claude and Gemini use the built-in client even when `ai` is installed. Set
   `PRAISONAI_BACKEND=ai-sdk` for the old behaviour. For Claude and Gemini, errors
   then carry `status` and the provider's message instead of the `AISDKError` codes. A
@@ -256,6 +262,8 @@ answers and limits you can rely on. Read
 
 - Commands that did nothing now exit with 1, an unknown command with 2. Scripts that
   ignored this need a check. `eval reliability` needs `--input`.
+- `--help` after a command shows help and does not run the command. `guardrail check`
+  exits with 1 when the content fails.
 
 **Package**
 
@@ -273,6 +281,10 @@ answers and limits you can rely on. Read
   `npm uninstall praisonai && npm install praisonai` to remove them.
 - Errors about a missing package have a new wording. Check
   `error.code === 'MODULE_NOT_FOUND'`.
+- Known problem: `praisonai/core` in a browser page does not build while `ora` or `boxen`
+  is installed, for example left over from 1.10.0. Uninstall them.
+- Yarn 1 on Node 20 refuses `@hono/node-server` 2.2. Add
+  `"resolutions": { "@hono/node-server": "2.1.13" }` to your package.json.
 
 ## 1.11.0 (not published on npm: upgrade to 1.12.0)
 

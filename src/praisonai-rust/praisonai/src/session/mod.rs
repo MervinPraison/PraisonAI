@@ -799,7 +799,7 @@ impl Session {
     /// Messages have no identity, so this compares their text. If the memory is
     /// so small that a repeated turn leaves it looking exactly as before, that
     /// turn is not noticed: keep room for more than one turn
-    /// ([`MemoryConfig::max_messages`](crate::memory::MemoryConfig)).
+    /// ([`MemoryConfig::max_messages`](crate::MemoryConfig::max_messages)).
     pub fn sync_history(&mut self, history: &[Message]) -> Result<()> {
         let keys = history_keys(history);
         let new = new_since(&self.synced, &keys, history);

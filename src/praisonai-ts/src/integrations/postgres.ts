@@ -6,6 +6,7 @@
 
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import { optionalImport } from '../utils/optional-import';
+import { setHidden } from '../utils/hidden';
 
 export interface PostgresConfig {
   /** Database connection URL */
@@ -129,6 +130,7 @@ export class NLPostgresClient {
       timeout: 30000,
       ...config,
     };
+    setHidden(this, { config: this.config });
   }
 
   /**

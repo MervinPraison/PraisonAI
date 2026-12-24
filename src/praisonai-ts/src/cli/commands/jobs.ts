@@ -93,7 +93,8 @@ function remoteStringOption(options: Record<string, unknown>, name: string): str
 }
 
 function remotePageOption(options: Record<string, unknown>, name: string, max?: number): number | undefined {
-  const value = remoteStringOption(options, name);
+  const given = options[name];
+  const value = typeof given === 'number' ? String(given) : remoteStringOption(options, name);
   if (value === undefined) return undefined;
   const number = Number(value);
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(number) || number < 1 || (max !== undefined && number > max)) {
