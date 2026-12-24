@@ -10,7 +10,7 @@ import asyncio
 
 from ._lazy import create_lazy_getattr
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 def _rich():
     """Lazy-load Rich display classes (cached by sys.modules after first call)."""
@@ -711,7 +711,8 @@ async def adisplay_error(message: str, console=None):
     Console, Panel, Text, _Md = _rich()
     if console is None:
         console = Console()
-    message = _clean_display_content(str(message))
+    from .secrets import redact_outbound
+    message = redact_outbound(_clean_display_content(str(message)))  # as display_error
     
     # Execute callbacks
     await execute_callback('error', message=message)

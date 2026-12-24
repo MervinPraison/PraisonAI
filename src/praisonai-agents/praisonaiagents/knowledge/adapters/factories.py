@@ -15,11 +15,11 @@ out of the core Knowledge class while preserving backward compatibility.
 """
 
 import os
-import logging
+from praisonaiagents._logging import get_logger
 from typing import Any, Dict, List, Optional
 from ..protocols import KnowledgeStoreProtocol
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _default_chroma_path() -> str:

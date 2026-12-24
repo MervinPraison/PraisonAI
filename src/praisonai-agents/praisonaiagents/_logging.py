@@ -6,6 +6,7 @@ This module consolidates all logging configuration in one place to avoid duplica
 import os
 import sys
 import logging
+import traceback
 from typing import Any, Dict, List, Optional, Union
 
 # ========================================================================
@@ -240,6 +241,8 @@ class StructuredFormatter(logging.Formatter):
         # Include exception info if present
         if record.exc_info:
             log_data["exc_info"] = self.formatException(record.exc_info)
+        elif record.exc_text:
+            log_data["exc_info"] = record.exc_text
         if record.stack_info:
             log_data["stack_info"] = self.formatStack(record.stack_info)
 
@@ -298,6 +301,31 @@ class _ExtraDataAdapter(logging.LoggerAdapter):
         return msg, kwargs
 
 
+def _redact_record(record: logging.LogRecord) -> bool:
+    """Logger filter that masks credentials in a record; it never drops one.
+
+    Provider and tool errors can echo an API key. Records without a credential
+    pass through untouched.
+    """
+    try:
+        from .secrets import redact_outbound
+
+        message = record.getMessage()
+        masked = redact_outbound(message)
+        if masked != message:
+            record.msg, record.args = masked, ()
+        if record.exc_info and record.exc_info[0] is not None:
+            # The exception texts, chained ones included, without stack frames.
+            errors = "".join(traceback.format_exception(*record.exc_info, limit=0))
+            if redact_outbound(errors) != errors:
+                # Handlers print the cached text when there is no exc_info.
+                text = logging.Formatter().formatException(record.exc_info)
+                record.exc_info, record.exc_text = None, redact_outbound(text)
+    except Exception:
+        return True  # a malformed record is reported by its handler, as usual
+    return True
+
+
 def get_logger(
     name: Optional[str] = None,
     *,
@@ -305,8 +333,8 @@ def get_logger(
 ) -> Union[logging.Logger, logging.LoggerAdapter]:
     """Get a logger with consistent naming convention for PraisonAI modules.
     
-    This function ensures all loggers follow the 'praisonaiagents.<module>' pattern
-    and provides optional structured logging support.
+    This function ensures all loggers follow the 'praisonaiagents.<module>' pattern,
+    masks credentials in what they log, and provides optional structured logging support.
     
     Args:
         name: Logger name. If None, uses the calling module's __name__.
@@ -351,6 +379,7 @@ def get_logger(
             name = f'praisonaiagents.{name}'
 
     base_logger = logging.getLogger(name)
+    base_logger.addFilter(_redact_record)
 
     # Wrap with adapter when extra structured data is requested
     if extra_data:

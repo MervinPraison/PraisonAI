@@ -12,7 +12,7 @@ import logging
 from praisonaiagents._logging import get_logger
 import warnings
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 # Filter out Pydantic warning about fields
 warnings.filterwarnings("ignore", "Valid config keys have changed in V2", UserWarning)
 # dall-e-2/dall-e-3 were retired by OpenAI on 2026-05-12; gpt-image-1 on 2026-10-23.

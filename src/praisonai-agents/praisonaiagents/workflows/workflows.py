@@ -2510,7 +2510,8 @@ class AgentFlow:
                     if not is_retryable:
                         # Non-retryable error - break out of retry loop immediately
                         if verbose:
-                            print(f"❌ {step.name} failed with non-retryable error: {e}")
+                            from ..secrets import redact_outbound
+                            print(f"❌ {step.name} failed with non-retryable error: {redact_outbound(str(e))}")
                         break
                     
                     retry_count += 1
@@ -3799,7 +3800,8 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         """
         backoff_seconds = 2 ** (retry_count - 1)
         if verbose:
-            print(f"🔄 {step.name} failed (attempt {retry_count}/{max_retries}), retrying in {backoff_seconds}s: {error}")
+            from ..secrets import redact_outbound
+            print(f"🔄 {step.name} failed (attempt {retry_count}/{max_retries}), retrying in {backoff_seconds}s: {redact_outbound(str(error))}")
         time.sleep(backoff_seconds)
 
     def _apply_step_policies(self, step, run_body, all_variables, verbose):
