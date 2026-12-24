@@ -207,9 +207,11 @@ def test_newer_inherited_config_version_blocks_start_and_repair(tmp_path, monkey
 
 
 @pytest.mark.skipif(not os.path.isdir("/dev/fd"), reason="needs /dev/fd")
-def test_config_and_agent_files_can_come_from_a_pipe():
+def test_config_and_agent_files_can_come_from_a_pipe(tmp_path, monkeypatch):
     from praisonai_bot.bots._config_schema import load_and_validate_gateway_yaml
     from praisonai_bot.cli.features.bots_cli import BotHandler
+
+    monkeypatch.setenv("PRAISONAI_ENV_FILE", str(tmp_path / "no.env"))
 
     def piped(load, text):
         read, write = os.pipe()

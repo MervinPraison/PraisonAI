@@ -1,6 +1,7 @@
 """Commands that read or edit gateway.yaml honour its ``$include`` files."""
 
 import argparse
+import os
 
 import pytest
 import yaml
@@ -74,8 +75,8 @@ def test_secret_repair_overrides_the_included_token(make):
     path = make()
     admin._repair_gateway_secret(config_path=str(path))
     assert admin._check_gateway_secret_strength(str(path)) is None
-    token = load_composed_yaml(str(path))["gateway"]["auth_token"]
-    assert path.read_text() == ROOT + f"gateway:\n  auth_token: {token}\n"
+    # The minted token stays in the private env file, not in the root.
+    assert path.read_text() == ROOT + "gateway:\n  auth_token: ${GATEWAY_AUTH_TOKEN}\n"
     assert (path.parent / "shared.yaml").read_text() == SHARED
 
 
@@ -309,3 +310,29 @@ def test_include_through_a_symlinked_folder_can_be_edited(make, tmp_path):
     assert files_defining(str(path), ("schedules",)) == [
         str(path.resolve()), str((tmp_path / "v1" / "shared.yaml").resolve())
     ]
+
+
+def test_weak_token_in_the_root_is_replaced_in_place(make):
+    path = make(ROOT + "gateway:\n  auth_token: changeme  # rotate\n")
+    admin._repair_gateway_secret(config_path=str(path))
+    token = os.environ["GATEWAY_AUTH_TOKEN"]
+    assert path.read_text() == ROOT + f"gateway:\n  auth_token: {token}  # rotate\n"
+
+
+def test_flow_entries_after_an_alias_can_be_edited(make):
+    head = "$include: []\nx-base: &base {platform: local}\n"
+    path = make(head + "channels: {one: *base, two: {platform: local}}\n")
+    admin.edit_gateway_channel(str(path), "two", remove=True)
+    assert path.read_text() == head + "channels: {one: *base}\n"
+    admin.edit_gateway_channel(str(path), "three", {"platform": "local"})
+    assert path.read_text() == head + "channels: {one: *base, three: {platform: local}}\n"
+
+
+def test_an_included_file_is_not_replaced_by_the_backup(make):
+    path = make("$include: gateway.yaml.bak\n")
+    included = path.parent / "gateway.yaml.bak"
+    included.write_text(SHARED, encoding="utf-8")
+    with pytest.raises(ValueError, match="where its backup is saved"):
+        admin.edit_gateway_channel(str(path), "local", {"enabled": False})
+    assert included.read_text(encoding="utf-8") == SHARED
+    assert path.read_text() == "$include: gateway.yaml.bak\n"

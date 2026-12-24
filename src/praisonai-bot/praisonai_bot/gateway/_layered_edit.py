@@ -144,26 +144,26 @@ def _collect(text: str, node: Any, changes: dict, depth: int, edits: list) -> No
             if k is not None and node.flow_style:
                 at = [sub for sub, _ in node.value].index(k)
                 if any(changes.get(sub.value) is not _REMOVED for sub, _ in node.value[:at]):
-                    edits.append((_end(*node.value[at - 1]), -depth, _end(k, v), ""))
+                    edits.append((_end(text, *node.value[at - 1]), -depth, _end(text, k, v), ""))
                 elif at + 1 < len(node.value):
                     edits.append((k.start_mark.index, -depth, node.value[at + 1][0].start_mark.index, ""))
             elif k is not None:
                 start = k.start_mark.index - k.start_mark.column
-                edits.append((start, -depth, _next_line(text, _end(k, v)), ""))
+                edits.append((start, -depth, _next_line(text, _end(text, k, v)), ""))
         elif k is None:
             entry = {key: _without_removed(value)}
             if node.flow_style:
-                at = _end(*node.value[-1])
+                at = _end(text, *node.value[-1])
                 edits.append((at, -depth, at, ", " + _flow(entry)[1:-1]))
             else:
-                at = _next_line(text, _end(node))
+                at = _next_line(text, _end(text, node))
                 edits.append((at, -depth, at, _block(entry, column)))
         elif isinstance(value, dict) and isinstance(v, yaml.MappingNode) and v.value:
             if all(value.get(sub.value) is _REMOVED for sub, _ in v.value) and (
                 v.flow_style or len(value) == len(v.value)
             ):
                 # An empty block would read as null and hide the included keys.
-                edits.append((v.start_mark.index, -depth, _end(v), _flow(_without_removed(value))))
+                edits.append((v.start_mark.index, -depth, _end(text, v), _flow(_without_removed(value))))
             else:
                 _collect(text, v, value, depth + 1, edits)
         else:
@@ -175,17 +175,20 @@ def _collect(text: str, node: Any, changes: dict, depth: int, edits: list) -> No
             start = v.start_mark.index
             if text[start - 1] == " ":
                 start -= 1
-            edits.append((start, -depth, max(start, _end(k, v)), new))
+            edits.append((start, -depth, max(start, _end(text, k, v)), new))
 
 
-def _end(node: Any, value: Optional[Any] = None) -> int:
+def _end(text: str, node: Any, value: Optional[Any] = None) -> int:
     """Index just after the last content of *node*, before trailing comments."""
     if value is not None:
-        # An alias points back at its anchor; it ends on its key's line.
-        node = value if value.start_mark.index >= node.end_mark.index else node
+        if value.start_mark.index < node.end_mark.index:
+            # An alias points back at its anchor, so its own end is read from the text.
+            alias = re.compile(r"\s*:\s*\*[\w-]+").match(text, node.end_mark.index)
+            return alias.end() if alias else node.end_mark.index
+        node = value
     if isinstance(node, yaml.CollectionNode) and node.value and not node.flow_style:
         last = node.value[-1]
-        return _end(*last) if isinstance(last, tuple) else _end(last)
+        return _end(text, *last) if isinstance(last, tuple) else _end(text, last)
     return node.end_mark.index
 
 

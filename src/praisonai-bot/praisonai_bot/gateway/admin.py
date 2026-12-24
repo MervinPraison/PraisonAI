@@ -130,6 +130,18 @@ def _config_has_explicit_weak_token(config_path: str) -> bool:
     return is_weak_secret(raw_token)
 
 
+def _auth_token_is_included(config_path: str) -> bool:
+    """True when only ``$include`` files, not the root itself, set the auth token."""
+    from praisonai_bot.bots._config_compose import load_composed_yaml
+    from praisonai_bot.gateway._layered_edit import files_defining, is_layered
+
+    if not is_layered(config_path):
+        return False
+    nested = isinstance(load_composed_yaml(config_path).get("gateway"), dict)
+    keys = ("gateway", "auth_token") if nested else ("auth_token",)
+    return os.path.realpath(config_path) not in files_defining(config_path, keys)
+
+
 def _persist_yaml_auth_token(
     config_path: str, new_token: str, *, repair_backup: Optional[_RepairBackup] = None,
 ) -> None:
@@ -275,9 +287,23 @@ def _atomic_write_yaml(
     if repair_backup is not None and repair_backup.last_written is not None:
         with open(config_path, "rb") as fh:
             rotate_backup = fh.read() != repair_backup.last_written
+    if rotate_backup:
+        _keep_included_backup(config_path)
     _atomic_write_bytes(config_path, payload, backup=rotate_backup)
     if repair_backup is not None:
         repair_backup.last_written = payload
+
+
+def _keep_included_backup(config_path: str) -> None:
+    """Refuse an edit whose backup would overwrite a file that the config includes."""
+    from praisonai_bot.gateway._layered_edit import files_defining, is_layered
+
+    backup = os.path.realpath(_backup_path(config_path))
+    if os.path.exists(backup) and is_layered(config_path) and backup in files_defining(config_path, ()):
+        raise ValueError(
+            f"{config_path} includes {backup}, which is where its backup is saved. "
+            "Rename that file, update $include, and retry."
+        )
 
 
 def _backup_path(config_path: PathLike) -> str:
@@ -540,7 +566,9 @@ def _repair_gateway_secret(
     When gateway.yaml pins an explicit (non-``${ENV}``) weak ``auth_token``, that
     value wins over the env var at both startup and re-validation, so the same
     strong token is ALSO written back into the YAML — otherwise ``--fix`` would
-    report success while the weak YAML value stays active (#3554). When
+    report success while the weak YAML value stays active (#3554). A weak value
+    from an ``$include`` file is overridden with a reference to the env var, so
+    the root file does not start to hold a secret that it did not hold before. When
     ``dry_run`` is True no token is minted or written.
 
     Returns ``"would-repair"`` (dry-run preview) or ``"repaired"`` so the
@@ -556,7 +584,8 @@ def _repair_gateway_secret(
     _save_env_vars({"GATEWAY_AUTH_TOKEN": new_token})
     os.environ["GATEWAY_AUTH_TOKEN"] = new_token
     if config_path and _config_has_explicit_weak_token(config_path):
-        _persist_yaml_auth_token(config_path, new_token, repair_backup=repair_backup)
+        value = "${GATEWAY_AUTH_TOKEN}" if _auth_token_is_included(config_path) else new_token
+        _persist_yaml_auth_token(config_path, value, repair_backup=repair_backup)
     return "repaired"
 
 
