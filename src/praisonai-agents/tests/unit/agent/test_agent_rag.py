@@ -169,6 +169,21 @@ class TestAgentKnowledgeContext:
         assert result[0] == ""  # No knowledge, empty context
         assert result[1] is None  # No citations
 
+    @pytest.mark.parametrize("context_module_missing", [False, True])
+    def test_basic_retrieval_asks_the_store_for_top_k(self, monkeypatch, context_module_missing):
+        """Both basic searches pass top_k on, not the store's own default."""
+        import sys
+        from praisonaiagents import Agent
+
+        knowledge = MagicMock()
+        knowledge.search.return_value = {"results": [{"memory": "found"}]}
+        agent = Agent(name="A", instructions="x", knowledge=knowledge, retrieval_config={"top_k": 25})
+        if context_module_missing:
+            monkeypatch.setitem(sys.modules, "praisonaiagents.rag.context", None)
+
+        assert "found" in agent._get_knowledge_context("query", use_rag=False)[0]
+        assert knowledge.search.call_args.kwargs["limit"] == 25
+
 
 class TestAgentRAGIntegration:
     """Tests for Agent RAG integration."""

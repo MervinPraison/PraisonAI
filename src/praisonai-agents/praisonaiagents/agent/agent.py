@@ -5698,16 +5698,17 @@ Summary:"""
                 logger.warning(f"RAG retrieve failed, falling back to basic retrieval: {e}")
         
         # Fallback: basic retrieval with token-aware formatting
+        search_kwargs = {"agent_id": self.agent_id}
+        if self._retrieval_config is not None:
+            search_kwargs["limit"] = self._retrieval_config.top_k
         try:
             from praisonaiagents.rag.context import build_context
             
-            search_kwargs = {"agent_id": self.agent_id}
-            if self._retrieval_config is not None:
-                search_kwargs["limit"] = self._retrieval_config.top_k
             search_results = self.knowledge.search(query, **search_kwargs)
             if not search_results:
                 return "", None
             
+            # Normalize results format (filter out None values, handle None metadata)
             # Normalize results format (filter out None values, handle None metadata)
             if hasattr(search_results, "results") and isinstance(getattr(search_results, "results"), list):
                 search_results = getattr(search_results, "results")
@@ -5743,9 +5744,6 @@ Summary:"""
             
         except ImportError:
             # Fallback to simple concatenation if RAG context module not available
-            search_kwargs = {"agent_id": self.agent_id}
-            if self._retrieval_config is not None:
-                search_kwargs["limit"] = self._retrieval_config.top_k
             search_results = self.knowledge.search(query, **search_kwargs)
             if not search_results:
                 return "", None

@@ -149,18 +149,7 @@ class RAG:
                 self._llm_initialized = True
         
         return self._llm
-
-    def _resolve_retrieval_overrides(self, kwargs: Dict[str, Any]) -> tuple:
-        """Split ``top_k``/``rerank`` out of ``kwargs`` (avoid duplicate args).
-
-        ``rerank`` stays ``None`` when omitted, so the backend keeps its own default.
-        """
-        kw = dict(kwargs)
-        top_k = kw.pop("top_k", None)
-        rerank = kw.pop("rerank", None)
-        eff_top_k = self.config.top_k if top_k is None else top_k
-        return eff_top_k, rerank, kw
-
+    
     def _retrieve(
         self,
         query: str,
@@ -487,7 +476,7 @@ class RAG:
             RAGResult with answer and citations
         """
         start_time = time.time()
-        eff_top_k, rerank, llm_kwargs = self._resolve_retrieval_overrides(kwargs)
+        top_k, rerank = kwargs.pop("top_k", None), kwargs.pop("rerank", None)
 
         # 1. Retrieve
         results = self._retrieve(
@@ -495,13 +484,13 @@ class RAG:
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
-            top_k=eff_top_k,
+            top_k=top_k,
             rerank=rerank,
-            **llm_kwargs,
+            **kwargs,
         )
         
         # 2. Rerank (optional)
-        results = self._rerank(question, results, rerank=rerank, top_k=eff_top_k)
+        results = self._rerank(question, results, rerank=rerank, top_k=top_k)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -580,7 +569,7 @@ class RAG:
         Yields:
             Response tokens
         """
-        eff_top_k, rerank, llm_kwargs = self._resolve_retrieval_overrides(kwargs)
+        top_k, rerank = kwargs.pop("top_k", None), kwargs.pop("rerank", None)
 
         # 1. Retrieve
         results = self._retrieve(
@@ -588,13 +577,13 @@ class RAG:
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
-            top_k=eff_top_k,
+            top_k=top_k,
             rerank=rerank,
-            **llm_kwargs,
+            **kwargs,
         )
         
         # 2. Rerank
-        results = self._rerank(question, results, rerank=rerank, top_k=eff_top_k)
+        results = self._rerank(question, results, rerank=rerank, top_k=top_k)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -603,7 +592,7 @@ class RAG:
         prompt = self._build_prompt(question, context)
         
         # 5. Stream generation
-        yield from self._stream_generate(prompt, **llm_kwargs)
+        yield from self._stream_generate(prompt, **kwargs)
     
     def _stream_generate(self, prompt: str, **kwargs) -> Iterator[str]:
         """Synchronously stream the LLM answer for an already-built prompt."""
@@ -647,24 +636,22 @@ class RAG:
         stays responsive.
         """
         import asyncio
-
-        eff_top_k, rerank, llm_kwargs = self._resolve_retrieval_overrides(kwargs)
-
-        def _retrieve_rerank():
-            rows = self._retrieve(
-                query=question,
-                user_id=user_id,
-                agent_id=agent_id,
-                run_id=run_id,
-                top_k=eff_top_k,
-                rerank=rerank,
-                **llm_kwargs,
-            )
-            return self._rerank(
-                question, rows, rerank=rerank, top_k=eff_top_k
-            )
-
-        results = await asyncio.to_thread(_retrieve_rerank)
+        top_k, rerank = kwargs.pop("top_k", None), kwargs.pop("rerank", None)
+        
+        # 1. Retrieve (embedding + vector search are blocking)
+        results = await asyncio.to_thread(
+            self._retrieve,
+            query=question,
+            user_id=user_id,
+            agent_id=agent_id,
+            run_id=run_id,
+            top_k=top_k,
+            rerank=rerank,
+            **kwargs,
+        )
+        
+        # 2. Rerank
+        results = await asyncio.to_thread(self._rerank, question, results, rerank=rerank, top_k=top_k)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -685,12 +672,12 @@ class RAG:
                     messages.append({"role": "system", "content": self.config.system_prompt})
                 messages.append({"role": "user", "content": prompt})
                 
-                async for chunk in self.llm.astream(messages=messages, **llm_kwargs):
+                async for chunk in self.llm.astream(messages=messages, **kwargs):
                     yield chunk
             else:
                 # Fallback: pump the sync generator from a worker thread
                 # (reuses the context already retrieved above)
-                it = self._stream_generate(prompt, **llm_kwargs)
+                it = self._stream_generate(prompt, **kwargs)
                 sentinel = object()
                 while True:
                     chunk = await asyncio.to_thread(next, it, sentinel)
@@ -714,16 +701,16 @@ class RAG:
         
         Useful for retrieval-only workflows.
         """
-        eff_top_k, rerank, search_kwargs = self._resolve_retrieval_overrides(kwargs)
+        top_k, rerank = kwargs.pop("top_k", None), kwargs.pop("rerank", None)
 
         results = self._retrieve(
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
-            top_k=eff_top_k,
+            top_k=top_k,
             rerank=rerank,
-            **search_kwargs,
+            **kwargs,
         )
-        results = self._rerank(question, results, rerank=rerank, top_k=eff_top_k)
+        results = self._rerank(question, results, rerank=rerank, top_k=top_k)
         return self._format_citations(results)
