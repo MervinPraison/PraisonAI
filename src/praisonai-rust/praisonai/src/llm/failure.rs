@@ -6,7 +6,7 @@ use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{Response, StatusCode};
 use serde_json::Value;
 
-use super::http::read_error_body;
+use super::http::{read_error_body, unfollowed_redirect};
 use crate::error::{LlmErrorKind, LlmFailure};
 
 /// Longest provider message kept: some gateways answer with whole HTML pages.
@@ -18,6 +18,7 @@ pub(super) struct ResponseMeta {
     status: StatusCode,
     retry_after: Option<Duration>,
     request_id: Option<String>,
+    no_retry: bool,
 }
 
 impl ResponseMeta {
@@ -30,14 +31,19 @@ impl ResponseMeta {
                 .iter()
                 .find_map(|name| header(headers, name))
                 .map(str::to_string),
+            // As the SDKs of OpenAI and Anthropic do. `true` is not followed:
+            // the kind of failure says enough.
+            no_retry: header(headers, "x-should-retry") == Some("false"),
         }
     }
 
     /// Add the header details to a failure.
     pub fn stamp(&self, mut failure: LlmFailure) -> LlmFailure {
         failure.status = Some(self.status.as_u16());
-        failure.retry_after = self.retry_after;
+        // The body may name a wait too, as Google's does.
+        failure.retry_after = self.retry_after.or(failure.retry_after);
         failure.request_id = self.request_id.clone();
+        failure.no_retry = self.no_retry;
         failure
     }
 }
@@ -48,6 +54,9 @@ impl ResponseMeta {
 /// into a timeout.
 pub(crate) async fn failure_from_response(mut response: Response, limit: Duration) -> LlmFailure {
     let meta = ResponseMeta::new(&response);
+    if let Some(failure) = unfollowed_redirect(&response) {
+        return meta.stamp(failure);
+    }
     let body = read_error_body(&mut response, limit).await;
     let text = String::from_utf8_lossy(&body);
     let failure = match serde_json::from_str::<Value>(&text) {
@@ -71,6 +80,10 @@ pub(crate) fn find_error(body: &Value) -> Option<&Value> {
 
 /// The failure for a provider's error value. `status` is the HTTP status when
 /// it was an error itself, and `None` for an error inside a 2xx reply.
+///
+/// Google's `RetryInfo` sets `retry_after` for every provider, not only for
+/// Gemini's: Google's OpenAI-compatible API and proxies may pass it on too. A
+/// `Retry-After` header goes before it.
 pub(crate) fn failure_from_error(error: &Value, status: Option<StatusCode>) -> LlmFailure {
     let text = |name: &str| error.get(name)?.as_str().filter(|s| !s.is_empty());
     // LiteLLM writes the number as a string.
@@ -90,13 +103,57 @@ pub(crate) fn failure_from_error(error: &Value, status: Option<StatusCode>) -> L
         .or_else(|| text("detail"))
         .map_or_else(|| error.to_string(), str::to_string);
     let error_type = text("type").or_else(|| text("status"));
-    let code = text("code").map(str::to_string);
+    // Anthropic: `details.error_code`, beside a type that is less precise.
+    let precise = (error.get("details"))
+        .and_then(|details| details.get("error_code")?.as_str())
+        .filter(|code| !code.is_empty() && status.is_some());
+    // Google keeps the precise reason below a broad `status`.
+    let reason = detail_text(error, "ErrorInfo", "reason");
+    let code = text("code").or(precise).or(reason).map(str::to_string);
 
     let mut failure = describe(code.as_deref(), error_type, &message, status);
+    failure.retry_after = detail_text(error, "RetryInfo", "retryDelay").and_then(protobuf_duration);
+    // Google names a wait of seconds even when the quota of the day is used up.
+    if failure.kind == LlmErrorKind::RateLimited && is_daily_quota(error) {
+        failure.kind = LlmErrorKind::QuotaExceeded;
+        failure.retry_after = None;
+    }
     failure.code = code
         .or_else(|| error_type.map(str::to_string))
         .or_else(|| number.map(|n| n.to_string()));
     failure
+}
+
+/// Whether a Google error is about a quota per day, such as
+/// `GenerateRequestsPerDayPerProjectPerModel-FreeTier`.
+fn is_daily_quota(error: &Value) -> bool {
+    let violations = detail(error, "QuotaFailure", "violations").and_then(Value::as_array);
+    violations.into_iter().flatten().any(|violation| {
+        let id = violation.get("quotaId").and_then(Value::as_str);
+        id.is_some_and(|id| id.contains("PerDay"))
+    })
+}
+
+/// A text field of one of the typed `details`.
+fn detail_text<'a>(error: &'a Value, kind: &str, field: &str) -> Option<&'a str> {
+    let text = detail(error, kind, field)?.as_str()?;
+    Some(text).filter(|text| !text.is_empty())
+}
+
+/// A field of one of the typed `details` in a Google error
+/// (<https://google.aip.dev/193>).
+fn detail<'a>(error: &'a Value, kind: &str, field: &str) -> Option<&'a Value> {
+    let is_kind = |detail: &&Value| {
+        let name = detail.get("@type").and_then(Value::as_str);
+        name.is_some_and(|name| name.rsplit('.').next() == Some(kind))
+    };
+    let details = error.get("details")?.as_array()?;
+    details.iter().find(is_kind)?.get(field)
+}
+
+/// A duration as protobuf writes it in JSON: `"3.5s"`.
+fn protobuf_duration(text: &str) -> Option<Duration> {
+    seconds(text.trim().strip_suffix('s')?, 1.0)
 }
 
 fn describe(
@@ -148,12 +205,14 @@ fn classify(
     // The provider's own code is more precise than the HTTP status.
     for name in [code, error_type].into_iter().flatten() {
         match name {
-            "insufficient_quota" | "billing_hard_limit_reached" | "billing_not_active" => {
-                return QuotaExceeded
-            }
+            "insufficient_quota"
+            | "billing_hard_limit_reached"
+            | "billing_not_active"
+            | "enforced_spend_limit_reached"
+            | "contract_spend_limit_reached" => return QuotaExceeded,
             "context_length_exceeded" | "exceed_context_size_error" => return ContextLength,
             "content_filter" | "content_policy_violation" => return ContentFilter,
-            "invalid_api_key" => return Authentication,
+            "invalid_api_key" | "API_KEY_INVALID" => return Authentication,
             "model_not_found" => return NotFound,
             _ => {}
         }
@@ -171,13 +230,20 @@ fn classify(
         Some(_) => InvalidResponse,
         // An error inside a 2xx reply, with nothing but its type to go by.
         None => match code.or(error_type) {
-            Some("rate_limit_exceeded" | "rate_limit_error") => RateLimited,
-            Some("server_error" | "internal_error" | "api_error" | "overloaded_error") => Server,
-            Some("authentication_error") => Authentication,
-            Some("permission_error") => PermissionDenied,
-            Some("not_found_error") => NotFound,
+            Some("rate_limit_exceeded" | "rate_limit_error" | "RESOURCE_EXHAUSTED") => RateLimited,
+            Some(
+                "server_error" | "internal_error" | "api_error" | "overloaded_error"
+                | "conflict_error" | "INTERNAL" | "UNAVAILABLE" | "DEADLINE_EXCEEDED",
+            ) => Server,
+            Some("timeout_error") => Timeout,
+            Some("billing_error") => QuotaExceeded,
+            Some("authentication_error" | "UNAUTHENTICATED") => Authentication,
+            Some("permission_error" | "PERMISSION_DENIED") => PermissionDenied,
+            Some("not_found_error" | "NOT_FOUND") => NotFound,
             _ if says_context_is_full(message) => ContextLength,
-            Some("invalid_request_error") => InvalidRequest,
+            Some("invalid_request_error" | "request_too_large" | "INVALID_ARGUMENT") => {
+                InvalidRequest
+            }
             _ => InvalidResponse,
         },
     }
@@ -206,19 +272,21 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     (!value.is_empty()).then_some(value)
 }
 
-/// `retry-after-ms`, or `Retry-After` as seconds or as an HTTP date.
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+/// A number of which `per_second` make a second.
+fn seconds(value: &str, per_second: f64) -> Option<Duration> {
     // Callers may add this to a clock, so keep absurd values representable.
     const MAX_SECONDS: f64 = 365.0 * 24.0 * 3600.0;
-    let wait = |value: &str, per_second: f64| {
-        let number = value.parse::<f64>().ok().filter(|n| *n >= 0.0)?;
-        Duration::try_from_secs_f64((number / per_second).min(MAX_SECONDS)).ok()
-    };
-    if let Some(wait) = header(headers, "retry-after-ms").and_then(|ms| wait(ms, 1000.0)) {
+    let number = value.parse::<f64>().ok().filter(|n| *n >= 0.0)?;
+    Duration::try_from_secs_f64((number / per_second).min(MAX_SECONDS)).ok()
+}
+
+/// `retry-after-ms`, or `Retry-After` as seconds or as an HTTP date.
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    if let Some(wait) = header(headers, "retry-after-ms").and_then(|ms| seconds(ms, 1000.0)) {
         return Some(wait);
     }
     let value = header(headers, RETRY_AFTER.as_str())?;
-    wait(value, 1.0).or_else(|| {
+    seconds(value, 1.0).or_else(|| {
         let when = chrono::DateTime::parse_from_rfc2822(value).ok()?;
         let wait = when.signed_duration_since(chrono::Utc::now());
         Some(wait.to_std().unwrap_or_default())
@@ -283,11 +351,106 @@ mod tests {
             (None, json!({"code": "502", "message": "upstream"}), Server),
             (None, json!({"type": "server_error"}), Server),
             (None, json!({"message": "?"}), InvalidResponse),
+            // Anthropic.
+            (Some(529), json!({"type": "overloaded_error"}), Server),
+            (
+                Some(413),
+                json!({"type": "request_too_large"}),
+                InvalidRequest,
+            ),
+            (
+                Some(429),
+                json!({"type": "rate_limit_error",
+                       "details": {"error_code": "enforced_spend_limit_reached"}}),
+                QuotaExceeded,
+            ),
+            (
+                Some(429),
+                json!({"type": "rate_limit_error",
+                       "details": {"error_code": "contract_spend_limit_reached"}}),
+                QuotaExceeded,
+            ),
+            (
+                Some(429),
+                json!({"type": "rate_limit_error",
+                       "details": {"error_code": "schema_compilation_rate_limit_exceeded"}}),
+                RateLimited,
+            ),
+            (None, json!({"type": "overloaded_error"}), Server),
+            (
+                None,
+                json!({"type": "overloaded_error", "details": {"error_code": "new"}}),
+                Server,
+            ),
+            (None, json!({"type": "timeout_error"}), Timeout),
+            (None, json!({"type": "billing_error"}), QuotaExceeded),
+            (None, json!({"type": "request_too_large"}), InvalidRequest),
         ];
         for (status, error, expected) in cases {
             let status = status.map(|s| StatusCode::from_u16(s).unwrap());
             let failure = failure_from_error(&error, status);
             assert_eq!(failure.kind, expected, "{status:?} {error}");
+        }
+    }
+
+    #[test]
+    fn google_errors_give_their_reason_and_wait() {
+        let error = |status: &str, details: Value| json!({"code": 400, "message": "m", "status": status, "details": details});
+        let status = |code| Some(StatusCode::from_u16(code).unwrap());
+        let bad_key = json!([
+            {"@type": "type.googleapis.com/google.rpc.LocalizedMessage", "reason": "no"},
+            {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "API_KEY_INVALID"},
+        ]);
+        let failure = failure_from_error(&error("INVALID_ARGUMENT", bad_key), status(400));
+        assert_eq!(failure.kind, Authentication);
+        assert_eq!(failure.code.as_deref(), Some("API_KEY_INVALID"));
+
+        for (delay, wait) in [
+            (json!("38s"), Some(Duration::from_secs(38))),
+            (json!("0.5s"), Some(Duration::from_millis(500))),
+            (json!("soon"), None),
+            (json!("-1s"), None),
+            (json!(7), None),
+        ] {
+            let wait_for =
+                json!([{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay}]);
+            let failure = failure_from_error(&error("RESOURCE_EXHAUSTED", wait_for), status(429));
+            assert_eq!((failure.kind, failure.retry_after), (RateLimited, wait));
+            assert_eq!(failure.code.as_deref(), Some("RESOURCE_EXHAUSTED"));
+        }
+        // An empty prepaid balance has the same name and another number.
+        let failure = failure_from_error(&error("RESOURCE_EXHAUSTED", json!([])), status(402));
+        assert_eq!(failure.kind, QuotaExceeded);
+        for (name, kind) in [("UNAVAILABLE", Server), ("NOT_FOUND", NotFound)] {
+            assert_eq!(
+                failure_from_error(&json!({"status": name}), None).kind,
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn a_used_up_daily_quota_is_not_a_rate_limit() {
+        let error = |ids: &[&str]| {
+            let violations: Vec<_> = ids.iter().map(|id| json!({"quotaId": id})).collect();
+            json!({"code": 429, "message": "m", "status": "RESOURCE_EXHAUSTED", "details": [
+                {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": violations},
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "1s"},
+            ]})
+        };
+        let minute = "GenerateRequestsPerMinutePerProjectPerModel-FreeTier";
+        let day = "GenerateRequestsPerDayPerProjectPerModel-FreeTier";
+        let second = Some(Duration::from_secs(1));
+        for (ids, kind, wait) in [
+            (&[minute][..], RateLimited, second),
+            (&[], RateLimited, second),
+            (&[day], QuotaExceeded, None),
+            (&[minute, day], QuotaExceeded, None),
+        ] {
+            for status in [Some(StatusCode::TOO_MANY_REQUESTS), None] {
+                let failure = failure_from_error(&error(ids), status);
+                assert_eq!((failure.kind, failure.retry_after), (kind, wait), "{ids:?}");
+            }
         }
     }
 

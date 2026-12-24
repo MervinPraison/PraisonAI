@@ -18,7 +18,7 @@ const KEY: &str = "sk-very-secret-key";
 /// An OpenAI-compatible server that answers `<model> heard: <last message>`.
 ///
 /// Words in the message change what it does: `FAIL` is a rejected request,
-/// `CUT` a truncated answer, `SLOW` a pause of 5 s before the last word, `LOST`
+/// `CUT` a truncated answer, `NUMBER` the answer `{"n": 5}`, `SLOW` a pause of 5 s before the last word, `LOST`
 /// a connection that ends half a second after the first words.
 struct Model {
     url: String,
@@ -88,8 +88,13 @@ async fn answer(mut stream: TcpStream, seen: Arc<Mutex<Vec<Value>>>) -> std::io:
     reader.read_exact(&mut body).await?;
     let request: Value = serde_json::from_slice(&body).unwrap();
     let message = last_message(&request);
-    let reply = format!("{} heard: {message}", text(&request["model"]));
+    let reply = if message.contains("NUMBER") {
+        r#"{"n": 5}"#.to_string()
+    } else {
+        format!("{} heard: {message}", text(&request["model"]))
+    };
     let streamed = request["stream"] == json!(true);
+    let checked = request.get("response_format").is_some();
     seen.lock().unwrap().push(request);
 
     if message.contains("FAIL") {
@@ -100,7 +105,23 @@ async fn answer(mut stream: TcpStream, seen: Arc<Mutex<Vec<Value>>>) -> std::io:
         );
         return stream.write_all((head + body).as_bytes()).await;
     }
-    assert!(streamed, "the CLI should stream");
+    let reason = if message.contains("CUT") {
+        "length"
+    } else {
+        "stop"
+    };
+    // Nothing is shown before it is checked, so there is nothing to stream.
+    assert_eq!(streamed, !checked, "the CLI should stream");
+    if checked {
+        let choice = json!({"message": {"content": reply}, "finish_reason": reason});
+        let body = json!({"choices": [choice]}).to_string();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        );
+        return stream.write_all((head + &body).as_bytes()).await;
+    }
     stream
         .write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
@@ -124,11 +145,6 @@ async fn answer(mut stream: TcpStream, seen: Arc<Mutex<Vec<Value>>>) -> std::io:
             sleep(Duration::from_secs(5)).await;
         }
     }
-    let reason = if message.contains("CUT") {
-        "length"
-    } else {
-        "stop"
-    };
     let event = json!({
         "choices": [{"index": 0, "delta": {}, "finish_reason": reason}],
         "usage": {"prompt_tokens": 11, "completion_tokens": 22, "total_tokens": 33}
@@ -228,6 +244,69 @@ async fn a_cut_answer_warns_on_stderr() {
     assert!(output.status.success());
     assert_eq!(out(&output), "gpt-6-luna heard: CUT\n");
     assert!(err(&output).contains("cut off at the token limit"));
+}
+
+#[tokio::test]
+async fn an_output_schema_gives_json_or_nothing_on_stdout() {
+    let model = Model::start().await;
+    let schema = json!({
+        "type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"],
+        "additionalProperties": false,
+    });
+    let file = File::new(&schema.to_string());
+    for args in [
+        &["--output-schema", file.path(), "NUMBER"][..],
+        &["prompt", "NUMBER", "--output-schema", file.path()],
+    ] {
+        let output = model.run(args).await;
+        assert!(output.status.success(), "{args:?}: {}", err(&output));
+        assert_eq!(out(&output), "{\"n\": 5}\n");
+    }
+    let format = model.requests.lock().unwrap()[0]["response_format"].clone();
+    assert_eq!(format["json_schema"]["schema"], schema);
+
+    // A cut answer, one that never matches, and schemas that cannot work.
+    let bad = File::new(r#"{"if": {}}"#);
+    let broken = File::new("{");
+    for (args, code, expected) in [
+        (
+            &["CUT NUMBER", "--output-schema", file.path()][..],
+            1,
+            "token limit",
+        ),
+        (&["hello", "--output-schema", file.path()], 1, "JSON"),
+        (&["NUMBER", "--output-schema", bad.path()], 1, "/if"),
+        (
+            &["NUMBER", "--output-schema", broken.path()],
+            1,
+            broken.path(),
+        ),
+        (
+            &["NUMBER", "--output-schema", "/no/such/file"],
+            1,
+            "/no/such/file",
+        ),
+        (
+            &["chat", "--output-schema", file.path()],
+            2,
+            "single prompt",
+        ),
+        (&["--output-schema", file.path()], 2, "needs a prompt"),
+    ] {
+        let output = model.run(args).await;
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{args:?}: {}",
+            err(&output)
+        );
+        assert_eq!(out(&output), "", "{args:?}");
+        assert!(
+            err(&output).contains(expected),
+            "{args:?}: {}",
+            err(&output)
+        );
+    }
 }
 
 #[tokio::test]

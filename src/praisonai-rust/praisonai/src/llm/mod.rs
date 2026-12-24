@@ -1,13 +1,16 @@
 //! LLM Provider abstraction for PraisonAI
 //!
 //! This module provides the LLM provider trait and implementations.
-//! OpenAI-compatible endpoints are called directly over HTTP.
+//! OpenAI-compatible endpoints, Anthropic and Gemini are called directly over HTTP.
 //!
 //! The types shared by every provider live here. The rest is split by concern:
-//! `openai` (provider and request body), `endpoint` (URL, credentials, one
+//! `openai`, `anthropic` and `gemini` (providers and their request bodies),
+//! `driver` (what all of them do the same), `endpoint` (URL, credentials, one
 //! call), `http` (client, URL rules, bounded reads), `failure` (HTTP answer to
 //! typed error), `retry`, `reply` (reply JSON to [`LlmResponse`], whole or
-//! streamed) and `mock`. `embedding` uses the same transport.
+//! streamed), `output` (what an answer must be), `schema` (checks JSON against a
+//! schema), `strict` (OpenAI's rules for schemas) and `mock`. `embedding` uses
+//! the same transport.
 //!
 //! To use several models or keys with automatic switching, see
 //! [`FailoverProvider`](crate::failover::FailoverProvider).
@@ -18,27 +21,40 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::tools::ToolDefinition;
 
+mod anthropic;
+mod driver;
 mod endpoint;
 mod failure;
+mod gemini;
 mod http;
 mod mock;
 mod openai;
+mod output;
 mod reply;
 mod retry;
+mod route;
+mod schema;
+mod strict;
 #[cfg(test)]
 pub(crate) mod test_server;
 
+pub use anthropic::AnthropicProvider;
 pub(crate) use endpoint::{Deadline, Endpoint};
 pub(crate) use failure::{failure_from_error, failure_from_response, find_error, sanitize};
 pub(crate) use http::{
     http_client, is_openai_host, printable_url, read_reply, resolve_base_url, transport_failure,
     warn_if_unencrypted, DEFAULT_CONNECT_TIMEOUT,
 };
+pub use gemini::GeminiProvider;
 pub use mock::MockLlmProvider;
 pub use openai::OpenAiProvider;
+pub(crate) use output::without_fence;
+pub use output::OutputSchema;
+pub use route::provider_for;
+pub(crate) use route::{has_base_url, native_provider};
 pub(crate) use reply::parse_reply;
 pub(crate) use retry::{jittered, with_retries, DEFAULT_MAX_RETRIES, MAX_RETRY_AFTER};
 
@@ -130,6 +146,16 @@ impl Message {
             reasoning_content: None,
         }
     }
+}
+
+/// Take out of the calls of a message what holds only for the message as the model
+/// wrote it, and in that conversation. For a message whose reasoning was changed,
+/// or that is kept while something before it is not.
+///
+/// That is Claude's thinking. Gemini's thought signatures stay: its docs ask for
+/// them unchanged, and do not say that they depend on what came before.
+pub(crate) fn forget_context<'a>(calls: impl IntoIterator<Item = &'a mut ToolCall>) {
+    anthropic::forget_thinking(calls);
 }
 
 /// Function details within a tool call
@@ -226,7 +252,9 @@ pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 pub struct LlmConfig {
     /// Model name (e.g., "gpt-6-luna", "gpt-4o-mini", "claude-3-sonnet")
     pub model: String,
-    /// API key. When absent, `OPENAI_API_KEY` from the environment is used,
+    /// API key. When absent, `OPENAI_API_KEY` from the environment is used
+    /// (`ANTHROPIC_API_KEY` by [`AnthropicProvider`], `GEMINI_API_KEY` or
+    /// `GOOGLE_API_KEY` by [`GeminiProvider`]),
     /// **also for a custom `base_url`**, as in the official OpenAI SDKs:
     /// gateways and proxies rely on that. Set an empty key to send none.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -359,6 +387,13 @@ impl Default for LlmConfig {
 }
 
 impl LlmConfig {
+    /// Whether the caller chose the temperature. A choice is never dropped
+    /// silently, while the default is only a wish.
+    pub(crate) fn has_custom_temperature(&self) -> bool {
+        self.temperature_explicit
+            || (self.temperature - default_temperature()).abs() > f32::EPSILON
+    }
+
     /// Create a new LLM config with the given model
     pub fn new(model: impl Into<String>) -> Self {
         Self {
@@ -453,6 +488,9 @@ pub type LlmEventStream = futures::stream::BoxStream<'static, Result<LlmEvent>>;
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     /// Send a chat completion request
+    ///
+    /// If this calls [`respond`](Self::respond), implement `respond` too: its
+    /// default calls `chat`, and the two would call each other without end.
     async fn chat(
         &self,
         messages: &[Message],
@@ -478,8 +516,73 @@ pub trait LlmProvider: Send + Sync {
         Ok(events_from_response(self.chat(messages, tools).await?))
     }
 
+    /// Answer a request, with everything that a request can ask for.
+    ///
+    /// The default passes messages and tools to [`chat`](Self::chat), and
+    /// refuses an output schema. So `chat` must not call it.
+    async fn respond(&self, request: LlmRequest<'_>) -> Result<LlmResponse> {
+        request.refuse_output(self.model())?;
+        self.chat(request.messages, request.tools).await
+    }
+
+    /// Like [`respond`](Self::respond), as a stream of events.
+    ///
+    /// The default passes messages and tools to [`chat_events`](Self::chat_events),
+    /// and refuses an output schema.
+    async fn respond_events(&self, request: LlmRequest<'_>) -> Result<LlmEventStream> {
+        request.refuse_output(self.model())?;
+        self.chat_events(request.messages, request.tools).await
+    }
+
+    /// Whether [`respond`](Self::respond) takes the [`LlmRequest::output`] of this
+    /// request. An API may know only some schemas, or none beside tools. If not,
+    /// an agent asks for the JSON in words. It checks what comes back either way.
+    fn supports_output_schema(&self, _request: &LlmRequest<'_>) -> bool {
+        false
+    }
+
     /// Get the model name
     fn model(&self) -> &str;
+}
+
+/// One request to a model. Build it with [`LlmRequest::new`]; new fields can be
+/// added.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct LlmRequest<'a> {
+    /// The conversation so far.
+    pub messages: &'a [Message],
+    /// The tools the model may call.
+    pub tools: Option<&'a [ToolDefinition]>,
+    /// The JSON that the answer must be. The model can still call tools first.
+    pub output: Option<&'a OutputSchema>,
+}
+
+impl<'a> LlmRequest<'a> {
+    /// A request with these messages and tools.
+    pub fn new(messages: &'a [Message], tools: Option<&'a [ToolDefinition]>) -> Self {
+        Self {
+            messages,
+            tools,
+            output: None,
+        }
+    }
+
+    /// Ask for an answer that is JSON of this schema.
+    pub fn with_output(mut self, output: &'a OutputSchema) -> Self {
+        self.output = Some(output);
+        self
+    }
+
+    /// For providers that take no schema.
+    pub(crate) fn refuse_output(&self, model: &str) -> Result<()> {
+        match self.output {
+            None => Ok(()),
+            Some(_) => Err(Error::unsupported(format!(
+                "the provider of {model:?} takes no output schema; ask for the JSON in the prompt"
+            ))),
+        }
+    }
 }
 
 /// The text of an event stream, for [`LlmProvider::chat_stream`]. Tool calls
@@ -507,7 +610,6 @@ fn events_from_response(response: LlmResponse) -> LlmEventStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::Error;
 
     #[test]
     fn test_message_creation() {
