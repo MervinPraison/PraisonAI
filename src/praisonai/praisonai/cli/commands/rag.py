@@ -607,6 +607,28 @@ def rag_serve(
     print("\033[93m'praisonai rag serve' is deprecated and will be removed in a future version.\033[0m", file=sys.stderr)
     print("\033[93mPlease use 'praisonai serve rag' instead.\033[0m\n", file=sys.stderr)
     
+    _run_rag_server(
+        collection=collection, host=host, port=port, hybrid=hybrid, rerank=rerank,
+        openai_compat=openai_compat, config=config, verbose=verbose, profile=profile,
+        profile_out=profile_out, profile_top=profile_top, api_key=api_key,
+    )
+
+
+def _run_rag_server(
+    collection: str,
+    host: str,
+    port: int,
+    hybrid: bool = False,
+    rerank: bool = False,
+    openai_compat: bool = False,
+    config: Optional[Path] = None,
+    verbose: bool = False,
+    profile: bool = False,
+    profile_out: Optional[Path] = None,
+    profile_top: int = 20,
+    api_key: Optional[str] = None,
+) -> None:
+    """Serve the RAG API for ``praisonai serve rag`` and ``praisonai rag serve``."""
     from rich.console import Console
     
     console = Console()
@@ -862,9 +884,9 @@ def rag_serve(
             from praisonaiagents.agent.launch_security import require_bind_token
             from praisonaiagents.agent.origin_guard import guard_loopback_requests
 
-            if not isinstance(api_key, str):  # called as a function (praisonai serve rag)
+            if api_key is None:  # `praisonai serve rag` has no --api-key option
                 api_key = os.environ.get("PRAISONAI_SERVE_API_KEY")
-            require_bind_token(host, api_key, server="praisonai rag serve", hint="Pass --api-key")
+            require_bind_token(host, api_key, server="praisonai rag server", hint="Set PRAISONAI_SERVE_API_KEY (or pass --api-key to `rag serve`)")
             if api_key:
                 from praisonai._api_auth import build_api_key_middleware
 
