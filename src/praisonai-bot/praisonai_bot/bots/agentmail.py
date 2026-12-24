@@ -806,8 +806,7 @@ class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 return client.inboxes.messages.reply(
                     self._inbox_id,
                     reply_to,  # message_id of original message
-                    text=body,
-                    subject=subject,
+                    text=body,  # the subject comes from the original message
                     request_options=request_options,
                 )
             return client.inboxes.messages.send(

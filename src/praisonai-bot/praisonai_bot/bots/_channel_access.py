@@ -8,6 +8,7 @@ settings. ``BotConfig`` has no field for ``blocklist``, ``admin_users`` and
 
 import inspect
 import logging
+import re
 from typing import Any, Dict, Iterable, List, Mapping
 
 logger = logging.getLogger(__name__)
@@ -18,6 +19,9 @@ ACCESS_KEYS = (
 )
 # Ids are phone numbers here ("+1 555", "1555@s.whatsapp.net", "1555").
 _PHONE_PLATFORMS = ("whatsapp", "signal")
+_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_PREFIX = re.compile(r"^(?:whatsapp|signal):")
+_DEVICE_AND_SERVER = re.compile(r"(?<=\d)(?::\d+)?(?:@.*)?$")  # 1555[:12@s.whatsapp.net]
 
 
 def split_ids(value: Any) -> List[str]:
@@ -29,7 +33,15 @@ def split_ids(value: Any) -> List[str]:
     return list(dict.fromkeys(p for p in parts if p))
 
 
-def _user_ids(cfg: Mapping[str, Any]) -> List[str]:
+def top_level_access(cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    """The access settings a single-bot file has at its top level, as a channel block takes them."""
+    return {
+        key: [str(v) for v in value] if isinstance(value, list) else str(value)
+        for key in ACCESS_KEYS if (value := cfg.get(key)) is not None
+    }
+
+
+def user_ids(cfg: Mapping[str, Any]) -> List[str]:
     """Ids in ``allowed_users`` and ``allowlist`` (a second name for it: both admit)."""
     ids = split_ids([*split_ids(cfg.get("allowed_users")), *split_ids(cfg.get("allowlist"))])
     return [i for i in ids if not i.startswith("${")]  # an unset variable names nobody
@@ -44,7 +56,7 @@ def written_policy(cfg: Mapping[str, Any]) -> str:
     policy = cfg.get("unknown_user_policy")
     policy = policy.strip().lower() if isinstance(policy, str) else ""
     written = any(v or v == "" for v in (cfg.get("allowed_users"), cfg.get("allowlist")))
-    if policy or not written or _user_ids(cfg):
+    if policy or not written or user_ids(cfg):
         return policy
     logger.warning(
         "allowed_users/allowlist is set but names nobody (is an environment variable "
@@ -57,7 +69,7 @@ def written_policy(cfg: Mapping[str, Any]) -> str:
 def channel_access_kwargs(cfg: Mapping[str, Any]) -> Dict[str, Any]:
     """``BotConfig`` kwargs for the access settings in *cfg* (empty when none are set)."""
     kwargs: Dict[str, Any] = {}
-    if allowed := _user_ids(cfg):
+    if allowed := user_ids(cfg):
         kwargs["allowed_users"] = allowed
     if channels := split_ids(cfg.get("allowed_channels")):
         kwargs["allowed_channels"] = channels
@@ -92,19 +104,52 @@ def access_setting(config: Any, key: str) -> Any:
     return value
 
 
-def _id_key(value: Any, platform: str) -> str:
-    text = str(value or "").strip()
+def user_key(value: Any, platform: str = "") -> str:
+    """The form in which user ids compare; ``""`` when *value* can name nobody.
+
+    On WhatsApp and Signal: an account UUID as it is, a phone number by its
+    digits (``+1 555``, ``signal:+1555`` and ``1555:12@s.whatsapp.net`` are ``1555``).
+    """
+    text = str(value or "").strip().casefold()
+    if platform not in _PHONE_PLATFORMS:
+        return text
+    if uuid := _UUID.search(text):
+        return uuid.group()
+    return "".join(c for c in _DEVICE_AND_SERVER.sub("", text, count=1) if c.isdigit())
+
+
+def chat_key(value: Any, platform: str = "") -> str:
+    """Like ``user_key`` for a chat, whose id may also be a group's (``g1=``)."""
+    text = str(value or "").strip().casefold()
     if platform in _PHONE_PLATFORMS:
-        bare = text.split("@", 1)[0].split(":", 1)[0] if "@" in text else text
-        if not any(c.isalpha() for c in bare):  # a UUID or a name is not a number
-            return "".join(c for c in bare if c.isdigit())
-    return text.casefold()
+        bare = _DEVICE_AND_SERVER.sub("", _PREFIX.sub("", text), count=1)
+        if _UUID.search(bare) or not any(c.isalpha() for c in bare):
+            return user_key(bare, platform)
+    return text
 
 
 def is_listed(user_id: Any, ids: Iterable[Any], platform: str = "") -> bool:
     """Whether *user_id* is in *ids*, comparing phone ids by their digits."""
-    key = _id_key(user_id, platform)
-    return bool(key) and any(key == _id_key(i, platform) for i in ids)
+    key = user_key(user_id, platform)
+    return bool(key) and any(key == user_key(i, platform) for i in ids)
+
+
+def is_direct_chat(user_id: Any, channel_id: Any, platform: str) -> bool:
+    """Whether the chat is the user's own one: WhatsApp and Signal give it the user's id."""
+    key = user_key(user_id, platform)
+    return platform in _PHONE_PLATFORMS and bool(key) and key == chat_key(channel_id, platform)
+
+
+def warn_if_nobody_matches(ids: Iterable[Any], platform: str) -> None:
+    """Log one warning when a written user list holds no id that a sender can have."""
+    ids = [str(i) for i in ids]
+    if ids and platform in _PHONE_PLATFORMS and not any(user_key(i, platform) for i in ids):
+        logger.warning(
+            "%s: allowed_users/allowlist has no phone number%s, so none of its entries "
+            "matches a user: %s. List phone numbers, or set unknown_user_policy: allow "
+            "to admit everyone.",
+            platform, " or account UUID" if platform == "signal" else "", ", ".join(ids),
+        )
 
 
 def is_sender_blocked(config: Any, user_id: Any, platform: str = "") -> bool:

@@ -27,8 +27,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 import time
+from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 from urllib.parse import quote
 
@@ -45,7 +45,7 @@ from praisonaiagents.bots import (
 )
 from praisonaiagents.bots.protocols import ChannelField, PlatformCapabilities
 
-from ._channel_access import is_sender_blocked, split_ids
+from ._channel_access import is_sender_blocked, user_ids, warn_if_nobody_matches
 from ._commands import format_status, format_help, handle_stop_command
 from ._failure import failure_reply_text
 from ._rate_limit import RateLimiter
@@ -54,15 +54,6 @@ from ._outbound_resilience import OutboundResilienceMixin
 from ._unknown_user import is_chat_allowed, is_open_channel_sender_allowed
 
 logger = logging.getLogger(__name__)
-
-_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-
-
-def _user_key(value: Any) -> str:
-    """An account UUID as it is, a phone number by its digits (``+1 555`` = ``1555``)."""
-    text = str(value or "").casefold()
-    uuid = _UUID.search(text)
-    return uuid.group() if uuid else "".join(c for c in text if c.isdigit())
 
 
 class SignalDescriptor:
@@ -136,10 +127,11 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._allow_silence = getattr(self.config, "allow_silence", False)
         self._poll_interval = max(0.2, float(poll_interval))
 
-        # DM allowlist (normalised so "+1 555" and "1555" match).
-        self._allowed_users: set[str] = {
-            key for u in [*split_ids(allowed_users), *self.config.allowed_users] if (key := _user_key(u))
-        }
+        # DM allowlist: ``allowed_users`` adds to the config's own list.
+        listed = self.config.allowed_users
+        if more := [u for u in user_ids({"allowed_users": allowed_users}) if u not in listed]:
+            self.config = replace(self.config, allowed_users=[*listed, *more])
+        warn_if_nobody_matches(self.config.allowed_users, "signal")
 
         self._is_running = False
         self._started_at: Optional[float] = None
@@ -407,20 +399,14 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             logger.debug("Signal: sender %s is on the blocklist", source)
             return
 
-        if not any(is_chat_allowed(self, i, group_id or i) for i in ids):
-            logger.debug("Signal: chat %s not in allowed_channels", chat_id)
+        # The user list gates DMs; in a group, membership does.
+        if is_group:
+            allowed = any(is_chat_allowed(self, i, group_id) for i in ids)
+        else:
+            allowed = any(is_open_channel_sender_allowed(self, i, i) for i in ids)
+        if not allowed:
+            logger.debug("Signal: sender %s not allowed in chat %s", source, chat_id)
             return
-
-        # DM allowlist (groups pass through — group membership is the gate there).
-        # The owner needs no entry of their own.
-        if not is_group:
-            keys = {_user_key(i) for i in ids} - {""}
-            if not (
-                keys & {*self._allowed_users, _user_key(self.config.owner_user_id)} if self._allowed_users
-                else any(is_open_channel_sender_allowed(self, i, i) for i in ids)
-            ):
-                logger.debug("Signal: sender %s not in allowlist", source)
-                return
 
         # Issue #5929: transcribe only after the allowlist gate so rejected
         # senders trigger no download or STT work.

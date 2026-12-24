@@ -53,8 +53,8 @@ from ._session import BotSessionManager
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
-from ._channel_access import access_setting
-from ._unknown_user import is_chat_allowed, is_open_channel_sender_allowed, is_sender_allowed
+from ._channel_access import user_key, warn_if_nobody_matches
+from ._unknown_user import is_open_channel_sender_allowed, is_web_sender_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -201,11 +201,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._respond_to_all = respond_to_all
         self._allowed_numbers: set[str] = set()
         self._allowed_groups: set[str] = set()
-        for n in [*(allowed_numbers or []), *self.config.allowed_users]:
-            # Normalise: strip +, keep digits only
-            digits = "".join(c for c in str(n) if c.isdigit())
-            if digits:
-                self._allowed_numbers.add(digits)
+        listed = [*(allowed_numbers or []), *self.config.allowed_users]
+        self._allowed_numbers.update(key for n in listed if (key := user_key(n, "whatsapp")))
+        warn_if_nobody_matches(listed if self._mode == "web" else self.config.allowed_users, "whatsapp")
         if allowed_groups:
             for g in allowed_groups:
                 self._allowed_groups.add(g.strip())
@@ -481,39 +479,28 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 )
 
                 sender_num = _jid_user(sender_jid)
-                if not is_self_chat and not is_chat_allowed(self, sender_num, canonical_chat_jid):
-                    logger.debug("Filtered: chat %s not in allowed_channels", chat_jid)
+                if is_self_chat:
+                    pass  # always allow
+                elif is_from_me and not self._respond_to_all:
+                    # Outgoing message to someone else's chat — NEVER process.
+                    # This prevents the bot from responding when the user
+                    # sends messages to friends/groups.  Only self-chat
+                    # (user → own number) should trigger the bot.
+                    logger.debug(
+                        "Filtered: outgoing msg %s to chat %s (not self-chat)",
+                        msg_id, chat_jid,
+                    )
                     return
-
-                if not self._respond_to_all:
-                    if is_self_chat:
-                        pass  # true self-chat — always allow
-                    elif is_from_me:
-                        # Outgoing message to someone else's chat — NEVER process.
-                        # This prevents the bot from responding when the user
-                        # sends messages to friends/groups.  Only self-chat
-                        # (user → own number) should trigger the bot.
-                        logger.debug(
-                            "Filtered: outgoing msg %s to chat %s (not self-chat)",
-                            msg_id, chat_jid,
-                        )
-                        return
-                    elif is_group and self._allowed_groups:
-                        # Inbound group message — check if group is in allowlist
-                        chat_jid_str = chat_jid.split("@")[0] if "@" in chat_jid else chat_jid
-                        if not (chat_jid in self._allowed_groups
-                                or chat_jid_str in self._allowed_groups):
-                            logger.debug("Filtered: group %s not in allowlist", chat_jid)
-                            return
-                    elif not is_group and self._web_sender_allowed(sender_num, canonical_chat_jid):
-                        pass  # inbound DM from an admitted sender
-                    else:
-                        # Not self-chat, not admitted → ignore
-                        logger.debug(
-                            "Filtered: msg %s (from_me=%s, self_chat=%s, group=%s)",
-                            msg_id, is_from_me, is_self_chat, is_group,
-                        )
-                        return
+                # An inbound DM is the sender's own chat, whichever form its JID has.
+                elif not is_web_sender_allowed(
+                    self, sender_num,
+                    canonical_chat_jid if is_group or is_from_me else sender_num,
+                ):
+                    logger.debug(
+                        "Filtered: msg %s (from_me=%s, group=%s, chat=%s)",
+                        msg_id, is_from_me, is_group, chat_jid,
+                    )
+                    return
 
                 # Extract text content
                 content = ""
@@ -650,22 +637,6 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             except Exception:
                 pass
             await self.stop()
-
-    def _web_sender_allowed(self, number: str, chat: str) -> bool:
-        """Whether Web mode answers a DM from *number*.
-
-        Written access settings admit the same senders as in Cloud mode. Without
-        any, only the account itself and ``allowed_numbers`` get an answer.
-        """
-        config = self.config
-        if number in self._allowed_numbers:
-            return True
-        written = (
-            config.allowed_users or getattr(config, "owner_user_id", None)
-            or access_setting(config, "deny_unknown_users")
-            or getattr(config, "unknown_user_policy", "") == "allow"
-        )
-        return bool(written) and is_sender_allowed(self, number, chat)
 
     async def _web_send(self, to: Any, text: str) -> None:
         """Send message via Web mode adapter.

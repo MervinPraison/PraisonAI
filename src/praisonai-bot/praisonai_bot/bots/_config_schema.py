@@ -1382,13 +1382,9 @@ class GatewayConfigSchema(BaseModel):
             # the synthesised channel so ``praisonai bot start`` wires them into
             # BotConfig. Only forward when set so channel defaults/validation are
             # unaffected when the operator omits them.
-            from ._channel_access import ACCESS_KEYS
+            from ._channel_access import top_level_access
 
-            for key in ACCESS_KEYS:
-                if (value := getattr(self, key)) is not None:
-                    channel_kwargs[key] = (
-                        [str(v) for v in value] if isinstance(value, list) else str(value)
-                    )
+            channel_kwargs.update(top_level_access(vars(self)))
             self.channels = {
                 declared_platform: ChannelConfigSchema(**channel_kwargs)
             }

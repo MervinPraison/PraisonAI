@@ -12,7 +12,14 @@ from praisonaiagents.bots import BotMessage
 from praisonaiagents.bots.pairing_types import PairingReply, UnknownUserPolicy
 from praisonai_bot.gateway.pairing import PairingStore
 
-from ._channel_access import access_setting, is_listed, is_sender_blocked
+from ._channel_access import (
+    access_setting,
+    chat_key,
+    is_direct_chat,
+    is_listed,
+    is_sender_blocked,
+    user_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,14 +61,38 @@ class BotContext:
         self.adapter = adapter
 
 
+def _is_restricted(config: Any) -> bool:
+    """Whether the operator chose who may write: a user list or a written ``deny``."""
+    return bool(config.allowed_users or access_setting(config, "deny_unknown_users"))
+
+
+def _is_paired(adapter: Any, user_id: str) -> bool:
+    store = getattr(getattr(adapter, "_bot_context", None), "pairing_store", None)
+    store = store or getattr(adapter, "_pairing_store", None) or PairingStore()
+    return store.is_paired(user_id, getattr(adapter, "platform", ""))
+
+
 def is_chat_allowed(adapter: Any, user_id: Any, channel_id: Any) -> bool:
-    """Whether ``allowed_channels`` admits the chat. The owner may write in any chat."""
+    """Whether ``allowed_channels`` admits the chat. The owner may write in any chat.
+
+    On WhatsApp and Signal a direct chat has the user's own id, so there a user
+    list decides: listed and paired users need no second entry for their chat.
+    """
     config, platform = adapter.config, getattr(adapter, "platform", "")
     if config.is_channel_allowed(str(channel_id or "")):
         return True
-    if platform in ("whatsapp", "signal") and is_listed(channel_id, config.allowed_channels, platform):
+    if is_listed(user_id, [getattr(config, "owner_user_id", None)], platform):
         return True
-    return is_listed(user_id, [getattr(config, "owner_user_id", None)], platform)
+    if platform not in ("whatsapp", "signal"):
+        return False
+    chat = chat_key(channel_id, platform)
+    if chat and any(chat == chat_key(c, platform) for c in config.allowed_channels):
+        return True
+    return (
+        _is_restricted(config)
+        and is_direct_chat(user_id, channel_id, platform)
+        and (is_listed(user_id, config.allowed_users, platform) or _is_paired(adapter, str(user_id)))
+    )
 
 
 def is_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:
@@ -86,13 +117,11 @@ def is_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:
         return False
     if config.is_explicitly_allowed(uid):
         return True
-    if platform in ("whatsapp", "signal") and is_listed(uid, [*config.allowed_users, owner], platform):
+    if platform in ("whatsapp", "signal") and is_listed(uid, config.allowed_users, platform):
         return True
-    store = getattr(getattr(adapter, "_bot_context", None), "pairing_store", None)
-    store = store or getattr(adapter, "_pairing_store", None) or PairingStore()
-    if store.is_paired(uid, platform):
-        return True
-    return getattr(config, "unknown_user_policy", "deny") == "allow"
+    if platform == "signal" and any(user_key(i, platform) for i in config.allowed_users):
+        return False  # a Signal user list is complete: pairing and the policy add nobody
+    return _is_paired(adapter, uid) or getattr(config, "unknown_user_policy", "deny") == "allow"
 
 
 def is_open_channel_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:
@@ -101,11 +130,39 @@ def is_open_channel_sender_allowed(adapter: Any, user_id: Any, channel_id: Any =
     ``allowed_users`` or a written ``unknown_user_policy: deny`` restricts who may
     write, ``allowed_channels`` restricts where.
     """
-    if adapter.config.allowed_users or access_setting(adapter.config, "deny_unknown_users"):
+    if _is_restricted(adapter.config):
         return is_sender_allowed(adapter, user_id, channel_id)
     if is_sender_blocked(adapter.config, user_id, getattr(adapter, "platform", "")):
         return False
     return is_chat_allowed(adapter, user_id, channel_id)
+
+
+def is_web_sender_allowed(adapter: Any, user_id: Any, channel_id: Any) -> bool:
+    """Whether WhatsApp Web mode answers what *user_id* writes in a chat.
+
+    Written access settings admit the same senders as in Cloud mode. Without
+    any, only ``allowed_numbers``, ``allowed_groups`` and ``respond_to_all`` open
+    the account to others.
+    """
+    config = adapter.config
+    if is_sender_blocked(config, user_id, "whatsapp"):
+        return False
+    direct = is_direct_chat(user_id, channel_id, "whatsapp")
+    if direct and is_listed(user_id, adapter._allowed_numbers, "whatsapp"):
+        return True
+    if not is_chat_allowed(adapter, user_id, channel_id):
+        return False
+    if adapter._respond_to_all:
+        return True
+    if not direct:  # a group
+        if adapter._allowed_groups:
+            return bool({channel_id, str(channel_id).split("@")[0]} & {*adapter._allowed_groups})
+        return bool(config.allowed_channels) and is_open_channel_sender_allowed(
+            adapter, user_id, channel_id)
+    if config.allowed_channels or _is_restricted(config):
+        return is_open_channel_sender_allowed(adapter, user_id, channel_id)
+    opened = getattr(config, "owner_user_id", None) or config.unknown_user_policy == "allow"
+    return bool(opened) and is_sender_allowed(adapter, user_id, channel_id)
 
 
 class UnknownUserHandler:

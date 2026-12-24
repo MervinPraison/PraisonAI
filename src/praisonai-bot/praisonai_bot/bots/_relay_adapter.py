@@ -52,6 +52,9 @@ class RelayAdapter:
         self._platform = platform
         self._agent = agent
         self._config = config
+        from ._channel_access import warn_if_nobody_matches
+
+        warn_if_nobody_matches(getattr(config, "allowed_users", None) or [], platform)
 
         self._is_running = False
         self._capabilities: Optional[Any] = None
