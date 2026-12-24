@@ -773,11 +773,10 @@ class ContextCompactor:
         the larger older region, with tool-call pairs kept intact. It never
         mutates the transcript.
         """
-        other_messages = [
-            message
-            for message in messages
-            if not (self.preserve_system and message.get("role") == "system")
-        ]
+        preserved, other_messages = self._split_preserved_system(messages)
+        if self.strategy == CompactionStrategy.TRUNCATE and not self.preserve_system:
+            # _truncate may drop any message, earlier summaries included.
+            preserved, other_messages = [], list(messages)
         count_cut = max(0, len(other_messages) - self.preserve_recent)
 
         # TRUNCATE and sliding strategies can discard additional messages to
@@ -804,15 +803,8 @@ class ContextCompactor:
         # Token-budget boundary: mirror the sliding window's kept-from-the-end
         # accounting (system messages count toward the budget) so we also cover
         # older messages that budget-constrained truncation would drop.
-        system_tokens = (
-            self.count_total_tokens(
-                [m for m in messages if m.get("role") == "system"]
-            )
-            if self.preserve_system
-            else 0
-        )
         budget_kept = 0
-        running = system_tokens
+        running = self.count_total_tokens(preserved)
         for message in reversed(other_messages):
             running += self.count_message_tokens(message)
             if running <= self.target_tokens:
@@ -837,13 +829,26 @@ class ContextCompactor:
         When ``preserve_system`` is False, system messages are ordinary
         messages: they compete for the recent/budget window like any other
         turn instead of being always kept verbatim or always dropped,
-        matching ``_truncate`` and ``preview_older_slice``.
+        matching ``_truncate`` and ``preview_older_slice``. Summaries written
+        by an earlier pass stay preserved: summarizing them again would cut
+        them to an excerpt and lose the facts they carry.
         """
-        if not self.preserve_system:
-            return [], list(messages)
-        system = [m for m in messages if m.get("role") == "system"]
-        other = [m for m in messages if m.get("role") != "system"]
-        return system, other
+        preserved, other = [], []
+        for msg in messages:
+            keep = msg.get("role") == "system" and (
+                self.preserve_system or self._is_generated_summary(msg)
+            )
+            (preserved if keep else other).append(msg)
+        return preserved, other
+
+    @staticmethod
+    def _is_generated_summary(message: Dict[str, Any]) -> bool:
+        """Whether a system message is a summary written by an earlier pass."""
+        content = message.get("content")
+        return bool(message.get("_compacted")) or (
+            isinstance(content, str)
+            and content.startswith("[Previous conversation summary]")
+        )
 
     def _truncate(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Truncate oldest messages."""

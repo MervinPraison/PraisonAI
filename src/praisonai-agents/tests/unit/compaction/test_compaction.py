@@ -1039,7 +1039,6 @@ class TestToolPairPreservation:
         assert not self._has_orphan_tool(compacted)
 
 
-
 class TestPreserveSystemFalse:
     """preserve_system=False: system messages are ordinary messages.
 
@@ -1091,6 +1090,32 @@ class TestPreserveSystemFalse:
         ]
         compacted, _ = self._compactor(CompactionStrategy.PRUNE).compact(messages)
         assert [m["role"] for m in compacted] == ["user", "system", "user"]
+
+    @pytest.mark.parametrize("strategy", [
+        CompactionStrategy.SUMMARIZE, CompactionStrategy.LLM_SUMMARIZE,
+    ])
+    def test_repeated_passes_keep_facts_from_earlier_summaries(self, strategy):
+        compactor = self._compactor(strategy)
+        messages = []
+        for turn in range(4):
+            messages = messages + [
+                {"role": "user", "content": f"FACT-{turn}-{i} " + "y" * 200}
+                for i in range(4)
+            ] + [{"role": "user", "content": f"question {turn}"}]
+            messages, _ = compactor.compact(messages)
+            text = "\n".join(m["content"] for m in messages)
+            for i in range(4):
+                assert f"FACT-0-{i}" in text
+
+    def test_preview_covers_turns_dropped_behind_a_kept_summary(self):
+        summary = {"role": "system", "content": "[Previous conversation summary]\nuser: FACT"}
+        dropped = {"role": "user", "content": "old " + "y" * 400}
+        latest = {"role": "user", "content": "latest question"}
+        messages = [summary, dropped, latest]
+        compactor = self._compactor(CompactionStrategy.SLIDING)
+        assert compactor.preview_older_slice(messages) == [dropped]
+        compacted, _ = compactor.compact(messages)
+        assert compacted == [summary, latest]
 
     def test_preserve_system_true_still_keeps_system(self):
         compactor = ContextCompactor(
