@@ -52,18 +52,25 @@ impl SseDecoder {
     }
 
     /// Take the next chunk.
-    pub fn push(&mut self, chunk: &[u8]) -> Result<(), EventTooLarge> {
-        for &byte in chunk {
-            let after_cr = std::mem::replace(&mut self.after_cr, byte == b'\r');
-            match byte {
-                b'\n' if after_cr => {} // second half of CRLF
-                b'\n' | b'\r' => self.end_line(),
-                _ => self.line.push(byte),
-            }
+    pub fn push(&mut self, mut chunk: &[u8]) -> Result<(), EventTooLarge> {
+        while !chunk.is_empty() {
+            let end = chunk.iter().position(|byte| matches!(byte, b'\n' | b'\r'));
+            let (text, rest) = chunk.split_at(end.unwrap_or(chunk.len()));
+            self.after_cr &= text.is_empty();
+            self.line.extend_from_slice(text);
             let held = self.line.len() + self.data.as_ref().map_or(0, String::len);
             if held > self.max_event_bytes {
                 return Err(EventTooLarge(self.max_event_bytes));
             }
+            let Some((&byte, rest)) = rest.split_first() else {
+                break;
+            };
+            let after_cr = std::mem::replace(&mut self.after_cr, byte == b'\r');
+            // Else it is the second half of CRLF.
+            if byte == b'\r' || !after_cr {
+                self.end_line();
+            }
+            chunk = rest;
         }
         Ok(())
     }
