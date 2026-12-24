@@ -73,7 +73,7 @@ def is_intentional_silence_response(text: str | None) -> bool:
 _SILENCE_NARRATION_RE = re.compile(
     r"^[(\[*_]+\s*(?:silent|silence|staying\s+silent|"
     r"no\s+(?:reply|response|comment)(?:\s+(?:needed|required))?)"
-    r"\s*\.?\s*[)\]*_]+\.?$",
+    r"\s*(?:\.\s*)?[)\]*_]+\.?$",
     re.IGNORECASE,
 )
 _SILENCE_GLYPHS = frozenset({"🔇", "🤐", ".", "…"})

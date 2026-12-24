@@ -9,6 +9,7 @@ use super::driver::{Driver, Fallback, StreamReader, Wire};
 use super::endpoint::Endpoint;
 use super::failure::{failure_from_error, find_error};
 use super::http::Service;
+use super::noted::{replay, Notes, Part};
 use super::reply::{invalid, PartialCall, Reply};
 use super::{
     text_of, LlmConfig, LlmEvent, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, Message,
@@ -67,8 +68,7 @@ const MAX_TOKENS_STREAMED: u32 = 64_000;
 /// writing, which is also our default timeout.
 const MAX_TOKENS_WHOLE: u32 = 21_333;
 
-/// The key of ours in [`ToolCall::extra_content`]. A gateway has other names for
-/// what it wants back.
+/// The key of ours in [`ToolCall::extra_content`].
 pub(super) const EXTRA: &str = "praisonai_anthropic";
 
 /// The `stop_reason` of a reply that does not match the schema, which is rare.
@@ -290,48 +290,30 @@ fn tool_use(call: &ToolCall) -> Result<Value, LlmFailure> {
 /// The blocks of an earlier reply, in the order in which they came, as far as
 /// [`Answer::complete`] noted it.
 fn assistant_blocks(message: &Message) -> Result<Vec<Value>, LlmFailure> {
-    let text = message.content.as_str();
-    let calls = message.tool_calls.as_deref().unwrap_or_default();
-    let uses: Vec<Value> = calls.iter().map(tool_use).collect::<Result<_, _>>()?;
-    let noted = (calls.first())
-        .and_then(|call| call.extra_content.as_ref()?.get(EXTRA)?.get("content"))
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        // Whoever changed the reasoning had a reason to. The agent forgets the
-        // original then, but a caller with a history of its own may not.
-        .filter(|noted| {
-            let now = message.reasoning_content.as_deref();
-            now.is_none_or(|now| now == readable_thinking(*noted))
-        })
-        .unwrap_or_default();
-
-    if let Some(blocks) = in_order(noted, text, &uses) {
-        return Ok(blocks);
-    }
-    // The text is not what the model wrote. Only thinking from before it holds.
-    let leading = noted.iter().take_while(|block| is_thinking(block));
-    let blocks = leading.cloned().chain(text_block(text)).chain(uses);
-    Ok(blocks.collect())
+    let calls = message.tool_calls.iter().flatten();
+    let uses = calls.map(tool_use).collect::<Result<_, _>>()?;
+    Ok(replay::<Messages>(message, uses))
 }
 
-/// `None` if the text and the calls are not the ones that were noted.
-fn in_order(noted: &[Value], text: &str, uses: &[Value]) -> Option<Vec<Value>> {
-    let (mut text, mut uses) = (text, uses.iter());
-    let mut blocks = Vec::new();
-    for block in noted {
-        match block["type"].as_str()? {
-            "text" => {
-                let length = usize::try_from(block["length"].as_u64()?).ok()?;
-                let (this, rest) = text.split_at_checked(length)?;
-                blocks.extend(text_block(this));
-                text = rest;
-            }
-            "tool_use" => blocks.push(uses.next()?.clone()),
-            _ if is_thinking(block) => blocks.push(block.clone()),
-            _ => return None,
+impl Notes for Messages {
+    const KEY: &'static str = EXTRA;
+    const LIST: &'static str = "content";
+
+    fn part(noted: &Value) -> Option<Part> {
+        match noted["type"].as_str()? {
+            "text" => Some(Part::Text),
+            "tool_use" => Some(Part::Call),
+            _ => is_thinking(noted).then_some(Part::Reasoning),
         }
     }
-    (text.is_empty() && uses.next().is_none()).then_some(blocks)
+
+    fn text(text: &str, _: Option<&Value>) -> Option<Value> {
+        text_block(text)
+    }
+
+    fn readable(noted: &[Value]) -> String {
+        readable_thinking(noted)
+    }
 }
 
 fn is_thinking(block: &Value) -> bool {
@@ -345,18 +327,6 @@ fn readable_thinking<'a>(blocks: impl IntoIterator<Item = &'a Value>) -> String 
     let texts = blocks.into_iter().filter_map(|b| b["thinking"].as_str());
     let texts: Vec<_> = texts.filter(|text| !text.is_empty()).collect();
     texts.join("\n\n")
-}
-
-/// Take the thinking that was noted in the calls of a message out of them.
-pub(super) fn forget_thinking<'a>(calls: impl IntoIterator<Item = &'a mut ToolCall>) {
-    for call in calls {
-        if let Some(Value::Object(extra)) = &mut call.extra_content {
-            extra.remove(EXTRA);
-            if extra.is_empty() {
-                call.extra_content = None;
-            }
-        }
-    }
 }
 
 /// Take thinking out of a request: that from before the last words of the user,
@@ -1351,22 +1321,6 @@ mod tests {
             [sent(0), sent(1), sent(2)],
             [[true, true], [false, true], [false, false]]
         );
-    }
-
-    #[test]
-    fn forgetting_thinking_leaves_the_state_of_others() {
-        let mut message = Message::assistant("");
-        let mut both = ToolCall::new("a", "f", "{}");
-        both.extra_content = Some(json!({EXTRA: {"content": []},
-            "google": {"thought_signature": "s"}}));
-        let mut ours = ToolCall::new("b", "f", "{}");
-        ours.extra_content = Some(json!({EXTRA: {"content": []}}));
-        message.tool_calls = Some(vec![both, ours]);
-        forget_thinking(message.tool_calls.iter_mut().flatten());
-        let calls = message.tool_calls.unwrap();
-        let google = json!({"google": {"thought_signature": "s"}});
-        assert_eq!(calls[0].extra_content, Some(google));
-        assert_eq!(calls[1].extra_content, None);
     }
 
     #[tokio::test]

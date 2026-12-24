@@ -18,12 +18,12 @@ from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, get_type_hints
 import inspect
 import json
-import logging
+from praisonaiagents._logging import get_logger
 import copy
 
 from .schema import build_parameters_schema
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ToolValidationError(Exception):

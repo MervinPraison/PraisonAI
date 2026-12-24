@@ -39,6 +39,13 @@ def get_workspace() -> Optional[str]:
     return _workspace_root
 
 
+def _in_code_workspace(tool):
+    """Tell the agent's read rules which directory the paths of *tool* start from."""
+    tool.read_root = get_workspace
+    return tool
+
+
+@_in_code_workspace
 def code_read_file(
     path: str,
     start_line: Optional[int] = None,
@@ -113,6 +120,7 @@ def code_write_file(path: str, content: str) -> str:
         return f"Error writing {path}: {result['error']}"
 
 
+@_in_code_workspace
 def code_list_files(
     path: str = ".",
     recursive: bool = False,

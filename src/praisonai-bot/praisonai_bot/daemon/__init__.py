@@ -122,10 +122,9 @@ def stop_timeout_seconds(config_path: str) -> int:
 
     gw: Dict[str, Any] = {}
     try:
-        import yaml
+        from ..bots._config_compose import load_composed_yaml
 
-        with open(config_path, "r", encoding="utf-8") as fh:
-            doc = yaml.safe_load(fh) or {}
+        doc = load_composed_yaml(config_path) or {}
         if isinstance(doc, dict) and isinstance(doc.get("gateway"), dict):
             gw = doc["gateway"]
         if "${" in repr(gw):

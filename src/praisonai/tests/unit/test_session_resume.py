@@ -169,6 +169,66 @@ def test_accumulate_session_usage_is_cumulative_across_runs(temp_project_store, 
     assert second["requests"] == 2
 
 
+def test_accumulate_does_not_count_the_agents_own_save_twice(temp_project_store, reset_collector):
+    """The agent saves flat totals before the CLI accumulates the same run."""
+    from praisonai.cli.features.cost_tracker import get_pricing
+    from praisonai.cli.state.project_sessions import accumulate_session_usage
+
+    price = get_pricing("gpt-4o-mini").calculate_cost(1000, 10)
+    temp_project_store.add_user_message("u4", "hi")
+
+    for run in (1, 2):
+        _track(1000, 10)
+        temp_project_store.update_session_metadata("u4", total_tokens=1010, cost=price)
+        usage = accumulate_session_usage("u4", model="gpt-4o-mini")
+        assert usage["total_tokens"] == 1010 * run
+        assert usage["requests"] == run
+        assert usage["cost"] == pytest.approx(price * run, abs=2e-6)
+
+
+def test_accumulate_keeps_the_cost_the_provider_reported(temp_project_store, reset_collector):
+    from praisonai.cli.state.project_sessions import accumulate_session_usage
+
+    temp_project_store.add_user_message("u6", "hi")
+    _track(1000, 10)
+    temp_project_store.update_session_metadata("u6", total_tokens=1010, cost=0.01)
+
+    usage = accumulate_session_usage("u6", model="gpt-4o-mini")
+    assert usage["total_tokens"] == 1010
+    assert usage["cost"] == pytest.approx(0.01)
+
+
+def test_accumulate_keeps_earlier_flat_totals(temp_project_store, reset_collector):
+    """Flat totals larger than this run come from earlier use and are kept.
+
+    Smaller ones cannot be told apart from the agent's own save and are not
+    added; that is a known limit, not a goal.
+    """
+    from praisonai.cli.features.cost_tracker import get_pricing
+    from praisonai.cli.state.project_sessions import accumulate_session_usage
+
+    temp_project_store.add_user_message("u5", "hi")
+    temp_project_store.update_session_metadata("u5", total_tokens=5000, cost=0.5)
+
+    _track(100, 200)
+    usage = accumulate_session_usage("u5", model="gpt-4o-mini")
+    assert usage["total_tokens"] == 5300
+    price = get_pricing("gpt-4o-mini").calculate_cost(100, 200)
+    assert usage["cost"] == pytest.approx(0.5 + price, abs=2e-6)
+
+
+def test_accumulate_adds_a_yaml_run_to_earlier_flat_totals(temp_project_store, reset_collector):
+    """YAML agents write no totals, so a small earlier one is not this run."""
+    from praisonai.cli.state.project_sessions import accumulate_session_usage
+
+    temp_project_store.add_user_message("u7", "hi")
+    temp_project_store.update_session_metadata("u7", total_tokens=100, cost=0.5)
+    _track(1000, 10)
+    usage = accumulate_session_usage("u7", model="gpt-4o-mini", agent_saves_totals=False)
+    assert usage["total_tokens"] == 1110
+    assert usage["cost"] > 0.5
+
+
 def test_rehydrate_restores_usage(temp_project_store, reset_collector):
     from praisonai.cli.session.resume import rehydrate_session
     from praisonai.cli.state.project_sessions import accumulate_session_usage

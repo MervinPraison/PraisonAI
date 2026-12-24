@@ -27,6 +27,10 @@ class PolicyRule:
     name: Optional[str] = None
     priority: int = 0  # Higher priority rules are evaluated first
     
+    def __post_init__(self):
+        # Accept "deny" as well as PolicyAction.DENY; an unknown action raises.
+        self.action = PolicyAction(self.action)
+    
     def matches(self, resource: str, context: Dict[str, Any]) -> bool:
         """
         Check if this rule matches the given resource and context.

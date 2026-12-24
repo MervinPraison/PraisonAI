@@ -990,7 +990,7 @@ class OnboardWizard:
                         os.environ.pop(allowed_env, None)
                         env_to_save[allowed_env] = None
                         console.print(
-                            "  [yellow]✓ Allowlist cleared — open access restored[/yellow]"
+                            "  [yellow]✓ Allowlist cleared — nobody is admitted until you add a user or set unknown_user_policy: allow[/yellow]"
                         )
                     elif new_allow:
                         new_allow = new_allow.replace(" ", "")
@@ -1006,7 +1006,7 @@ class OnboardWizard:
                     )
                     allow_val = _prompt_ask(
                         prompt_cls,
-                        "  Allowed user IDs (comma-separated, empty = open access)",
+                        "  Allowed user IDs (comma-separated, empty = nobody yet)",
                         default="",
                         show_default=False,
                     )
@@ -1019,7 +1019,7 @@ class OnboardWizard:
                         )
                     else:
                         console.print(
-                            f"  [yellow]⚠  Warning:[/yellow] no allowlist set for {channel_key} — anyone who finds your bot can use it."
+                            f"  [yellow]⚠  Warning:[/yellow] no allowlist set for {channel_key} — nobody is admitted until you add a user or set unknown_user_policy: allow."
                         )
 
         return env_to_save
@@ -1137,14 +1137,14 @@ class OnboardWizard:
             if allowed_env and not os.environ.get(allowed_env):
                 print(f"\n  🔒 {info.get('user_id_help', 'Enter allowed user IDs')}")
                 allow = _plain_input(
-                    "  Allowed user IDs (comma-separated, empty = open): ",
+                    "  Allowed user IDs (comma-separated, empty = nobody yet): ",
                     default="",
                 ).strip().replace(" ", "")
                 if allow:
                     os.environ[allowed_env] = allow
                     env_to_save[allowed_env] = allow
                 else:
-                    print("  ⚠  No allowlist — anyone who finds your bot can use it.")
+                    print("  ⚠  No allowlist — nobody is admitted until you add a user or set unknown_user_policy: allow.")
 
             # Home-channel prompt intentionally removed — see PLATFORMS
             # docstring above. No code path consumes home_channel today.
