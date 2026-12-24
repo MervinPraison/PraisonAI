@@ -157,8 +157,17 @@ describe('handoffs made by the model', () => {
       expect(seen[1]).toMatchObject({ handedOffTo: 'Spec', response: 'spec heard <hi>' });
     });
 
+    it.each([[undefined, 8], [2, 2]])('with maxConcurrent %s, %i of 8 conversations hand over at once', async (maxConcurrent, together) => {
+      script.SPEC = () => ({ text: 'done', delayMs: 300 });
+      const askedBeforeAnswer: number[] = [];
+      const shared = handoff({ agent: agent('Spec'), maxConcurrent, onComplete: () => { askedBeforeAnswer.push(sentTo('SPEC').length); } });
+      await Promise.all(Array.from({ length: 8 }, () => agent('Triage', { handoffs: [shared] }).start('hi')));
+      expect(askedBeforeAnswer).toHaveLength(8);
+      expect(askedBeforeAnswer[0]).toBe(together);
+    });
+
     it('stops at timeoutSeconds, tells the model, and cancels the target\'s request', async () => {
-      script.SPEC = () => ({ text: 'late', delayMs: 150 });
+      script.SPEC = () => ({ text: 'late', delayMs: 300 });
       const errors: Error[] = [];
       const triage = agent('Triage', {
         handoffs: [handoff({ agent: agent('Spec'), timeoutSeconds: 0.04, onError: (e) => { errors.push(e); } })],
@@ -170,7 +179,7 @@ describe('handoffs made by the model', () => {
     });
 
     it('cancelling the caller cancels the target', async () => {
-      script.SPEC = () => ({ text: 'late', delayMs: 150 });
+      script.SPEC = () => ({ text: 'late', delayMs: 300 });
       const stop = new AbortController();
       const triage = agent('Triage', { handoffs: [agent('Spec')] });
       const run = triage.chat('hi', undefined, stop.signal);
