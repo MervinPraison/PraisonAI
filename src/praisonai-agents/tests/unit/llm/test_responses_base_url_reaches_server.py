@@ -408,3 +408,25 @@ def test_fallback_log_leaves_out_url_credentials(caplog):
         llm._mark_responses_fallback("https://user:hunter2@gw.invalid/v1?key=hunter3", 404)
     assert "gw.invalid" in caplog.text
     assert "hunter" not in caplog.text
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_responses_only_options_survive_on_every_chat_turn(missing_404, mode):
+    """The turn that falls back and the later ones must send the same options."""
+    def lookup(city: str) -> str:
+        """Look a city up."""
+        return city
+
+    base, hits = missing_404
+    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x")
+    for _ in range(2):
+        _run(llm, mode, tools=[lookup], max_output_tokens=10,
+             text={"format": {"type": "json_object"}},
+             tool_choice={"type": "function", "name": "lookup"})
+    chats = [body for path, body in zip(hits, hits.bodies) if path.endswith("/chat/completions")]
+    assert hits == ["/v1/responses", "/v1/chat/completions", "/v1/chat/completions"]
+    for body in chats:
+        assert body["max_tokens"] == 10
+        assert body["response_format"] == {"type": "json_object"}
+        assert body["tool_choice"] == {"type": "function", "function": {"name": "lookup"}}
+        assert not {"max_output_tokens", "text"} & set(body)

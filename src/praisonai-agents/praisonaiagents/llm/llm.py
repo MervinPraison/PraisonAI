@@ -7955,10 +7955,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Override with any provided parameters
         base_model = params.get("model")
         params.update(override_params)
-        # A turn sent here because its api_base has no /responses must stay on
-        # that server: completion() lets base_url win, responses() api_base.
-        if self._responses_fallback_marked(override_params.get("api_base")):
-            params["base_url"] = override_params["api_base"]
+        if self._responses_fallback_marked(self._responses_target_url(override_params)):
+            # This turn comes here because its endpoint has no /responses, so
+            # read its options as that route would. It must also stay on that
+            # server: completion() lets base_url win, responses() api_base.
+            params.update(self._chat_options_from_responses(override_params))
+            for key in ("max_output_tokens", "text"):
+                params.pop(key, None)
+            if override_params.get("api_base"):
+                params["base_url"] = override_params["api_base"]
 
         # A per-call or failover-profile model override bypasses
         # _resolve_openai_compatible_model, so route nvidia/ ids here too.
@@ -8477,6 +8482,22 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return {"type": "json_object"}
         return None
 
+    def _chat_options_from_responses(self, options: Dict[str, Any]) -> Dict[str, Any]:
+        """Chat Completions form of the options that only the Responses API spells differently."""
+        chat: Dict[str, Any] = {}
+        if options.get("max_output_tokens") is not None:
+            chat["max_tokens"] = options["max_output_tokens"]
+        text = options.get("text")
+        response_format = self._chat_response_format(text.get("format") if isinstance(text, dict) else None)
+        if response_format:
+            chat["response_format"] = response_format
+        choice = options.get("tool_choice")
+        if isinstance(choice, dict) and choice.get("type") == "function" and "function" not in choice:
+            choice = {"type": "function", "function": {"name": choice.get("name")}}
+        if choice is not None:
+            chat["tool_choice"] = choice
+        return chat
+
     def _chat_params_from_responses(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Chat Completions kwargs for one turn whose /responses call cannot run."""
         chat: Dict[str, Any] = {
@@ -8501,18 +8522,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # Send both so the retry reaches the same server either way.
             chat["base_url"] = url
             chat["api_base"] = url
-        if params.get("max_output_tokens") is not None:
-            chat["max_tokens"] = params["max_output_tokens"]
+        chat.update(self._chat_options_from_responses(params))
         tools = self._chat_tools_from_responses(params.get("tools"))
         if tools:
             chat["tools"] = tools
-            if params.get("tool_choice") is not None:
-                chat["tool_choice"] = params["tool_choice"]
-        text = params.get("text")
-        fmt = text.get("format") if isinstance(text, dict) else None
-        response_format = self._chat_response_format(fmt)
-        if response_format:
-            chat["response_format"] = response_format
+        else:
+            chat.pop("tool_choice", None)
         reasoning = params.get("reasoning")
         effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
         if effort is not None:
