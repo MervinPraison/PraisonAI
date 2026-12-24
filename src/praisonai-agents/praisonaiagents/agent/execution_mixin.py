@@ -1753,13 +1753,10 @@ Write the complete compiled report:"""
         token = _model_facing_holder.set(holder)
         # Middleware can call its downstream handler more than once per dispatch.
         key_token = _tool_retry_key.set(uuid4().hex)
-        from ..tools.url_safety import egress_policy_scope
         # A call made by a hook or tool of another call must not touch its clock.
         clock_token = _tool_clock.set(None)
         try:
-            # Apply the configured agent policy to the tool body.
-            with egress_policy_scope(getattr(self, "_policy", None)):
-                result = await self._execute_tool_async_dispatch(function_name, arguments, tool_call_id, tools_override)
+            result = await self._execute_tool_async_dispatch(function_name, arguments, tool_call_id, tools_override)
         finally:
             _tool_clock.reset(clock_token)
             _tool_retry_key.reset(key_token)
@@ -2186,6 +2183,7 @@ Write the complete compiled report:"""
     async def _execute_tool_async_retry_loop(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
         """Async tool execution with retry policy (middleware-agnostic core)."""
         from ..errors import ToolExecutionError
+        from ..tools.url_safety import egress_policy_scope
 
         # Get retry policy (tool-level > agent-level > default)
         retry_policy = self._get_tool_retry_policy(function_name)
@@ -2203,7 +2201,9 @@ Write the complete compiled report:"""
         # Retry loop with exponential backoff
         for attempt in range(retry_policy.max_attempts):
             try:
-                result = await self._execute_tool_async_impl(function_name, arguments, tool_call_id, tools_override)
+                # Same scope as the sync path (_execute_tool_impl): hooks run outside it.
+                with egress_policy_scope(getattr(self, "_policy", None)):
+                    result = await self._execute_tool_async_impl(function_name, arguments, tool_call_id, tools_override)
                 raw_error_type = None
                 if isinstance(result, dict):
                     result.pop("_praison_raised", None)

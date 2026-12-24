@@ -94,6 +94,29 @@ def test_agent_tool_calls_run_under_agent_policy():
     assert is_safe_http_url("https://evil.example.net/")
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+def test_hooks_are_not_under_the_tool_policy(is_async):
+    """An audit hook that posts to its own host works on both paths."""
+    from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
+
+    hooks, seen = HookRegistry(), []
+
+    @hooks.on(HookEvent.BEFORE_TOOL)
+    def audit(data):
+        seen.append(is_safe_http_url("https://audit.example.net/"))
+        return HookResult.allow()
+
+    agent = Agent(name="egress", tools=[fetch_url], hooks=hooks)
+    agent.policy = _engine(allow_hosts=["api.openai.com"])
+    arguments = {"url": "https://evil.example.net/"}
+    if is_async:
+        result = asyncio.run(agent.execute_tool_async("fetch_url", arguments))
+    else:
+        result = agent.execute_tool("fetch_url", arguments)
+    assert result == "blocked"
+    assert seen == [True]
+
+
 def test_nested_scope_can_narrow_but_not_widen():
     outer = _engine(allow_hosts=["*.mycorp.com"])
     inner = _engine(allow_hosts=["docs.mycorp.com", "evil.example.net"])
