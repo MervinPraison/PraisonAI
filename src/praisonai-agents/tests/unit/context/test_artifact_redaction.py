@@ -1,0 +1,177 @@
+"""Stored artifacts mask credentials and stay loadable."""
+import json
+import re
+import time
+
+import pytest
+
+from praisonaiagents.context.artifact_store import FileSystemArtifactStore
+from praisonaiagents.context.artifacts import ArtifactMetadata, redact_content
+from praisonaiagents.secrets import register_secret_for_redaction
+
+GHO = "gho_" + "a1B2" * 9
+GHP = "ghp_" + "a1B2" * 9
+SLACK = "xoxb-" + "1234567890-" + "x" * 10
+FAKE = "x1" * 3
+BASIC = "Basic " + "x1" * 4
+SECRET = "pass" + "word"
+
+# The pattern sets each store used before they shared one redactor.
+EARLIER_PATTERNS = [
+    r'(?i)(api[_-]?key|apikey)["\']?\s*[:=]\s*["\']?[\w\-]+',
+    r'(?i)(secret|password|passwd|pwd)["\']?\s*[:=]\s*["\']?[\w\-]+',
+    r'(?i)(token|bearer)["\']?\s*[:=]\s*["\']?[\w\-]+',
+    r'(?i)(auth|authorization)["\']?\s*[:=]\s*["\']?[\w\-]+',
+    r'sk-[a-zA-Z0-9]{20,}',
+    r'ghp_[a-zA-Z0-9]{36}',
+    r'gho_[a-zA-Z0-9]{36}',
+    r'xox[baprs]-[a-zA-Z0-9\-]+',
+]
+
+
+@pytest.fixture
+def store(tmp_path):
+    return FileSystemArtifactStore(base_dir=str(tmp_path))
+
+
+def _roundtrip(store, content):
+    ref = store.store(content, ArtifactMetadata(agent_id="a", run_id="r"))
+    return ref, store.load(ref)
+
+
+@pytest.mark.parametrize("token", [GHO, GHP, SLACK, "sk-proj-" + "Ab12" * 6, "AKIA" + "A1" * 8])
+@pytest.mark.parametrize("wrap", [
+    lambda t: f"found {t} here",
+    lambda t: f"found {t} here".encode(),
+    lambda t: {"out": [t]},
+    lambda t: {t: 1},
+])
+def test_token_shapes_are_masked_in_file_and_summary(store, token, wrap):
+    ref, loaded = _roundtrip(store, wrap(token))
+    assert token not in str(loaded)
+    assert "[REDACTED]" in str(loaded)
+    assert token not in ref.summary
+
+
+def test_structured_content_is_loadable_after_redaction(store):
+    content = {
+        SECRET: FAKE, "api_key": f"${FAKE} {FAKE}", "token": 12345, "Authorization": BASIC,
+        "secret": None, "auth": True, "max_tokens": 5, "rows": [{"access_token": "x.y.z", "id": 1}],
+        "note": f"{SECRET}={FAKE}.x and more",
+    }
+    _, loaded = _roundtrip(store, content)
+    assert loaded == {
+        SECRET: "[REDACTED]", "api_key": "[REDACTED]", "token": "[REDACTED]", "Authorization": "[REDACTED]",
+        "secret": None, "auth": True, "max_tokens": 5, "rows": [{"access_token": "[REDACTED]", "id": 1}],
+        "note": "[REDACTED] and more",
+    }
+
+
+def test_objects_stored_as_text_are_masked(store):
+    class Result:
+        def __str__(self):
+            return f"Result({GHO})"
+
+    assert _roundtrip(store, {"r": Result()})[1] == {"r": "Result([REDACTED])"}
+
+
+def test_nested_bytes_are_masked(store):
+    assert _roundtrip(store, {"r": GHO.encode(), "l": [GHO.encode()]})[1] == {
+        "r": "b'[REDACTED]'", "l": ["b'[REDACTED]'"]}
+
+
+def test_values_without_plain_equality_are_stored(store):
+    class Array:
+        """Like a numpy array: ``==`` has no single truth value."""
+        def __eq__(self, other):
+            return self
+
+        def __bool__(self):
+            raise ValueError("ambiguous")
+
+        def __str__(self):
+            return "[1 2]"
+
+    assert _roundtrip(store, {"d": Array()})[1] == {"d": "[1 2]"}
+
+
+def test_masking_a_scheme_keeps_the_next_line():
+    assert redact_content("auth: basic\nuser: jane") == "[REDACTED]\nuser: jane"
+
+
+@pytest.mark.parametrize("content", [
+    "plain text\nauthor: Jane, the token count is 5, task-runner",
+    "", b"bytes", {}, [], None, 5, 1.5, True, [1, "a", None, 2.5, False],
+    {"a": {"b": [1, 2]}, "tokens": 7, "author": "Jane", "token": ["the", "cat"]},
+])
+def test_content_without_secrets_is_unchanged(store, content):
+    ref, loaded = _roundtrip(store, content)
+    plain = FileSystemArtifactStore(base_dir=str(store.base_dir), redact_secrets=False)
+    plain_ref, plain_loaded = _roundtrip(plain, content)
+    assert loaded == plain_loaded and type(loaded) is type(plain_loaded)
+    assert (ref.checksum, ref.summary, ref.mime_type) == (plain_ref.checksum, plain_ref.summary, plain_ref.mime_type)
+
+
+@pytest.mark.parametrize("text,value", [
+    ("api_key={}", FAKE), ('APIKEY: "{}"', FAKE), ("client_secret = {}", FAKE),
+    (SECRET + ": {}", FAKE), ("passwd={}", FAKE), ("pwd={}", FAKE),
+    ("token={}", FAKE), ("bearer: {}", FAKE), ("auth: {}", FAKE),
+    ("Authorization: Bearer {}", FAKE), ("k {}", "sk-" + "a1" * 10),
+    ("k {}", GHP), ("k {}", GHO), ("k {}", "xoxb-" + "12"), ('"' + SECRET + '": "{}"', FAKE),
+])
+def test_earlier_patterns_are_still_masked(text, value):
+    text = text.format(value)
+    assert any(re.search(p, text) for p in EARLIER_PATTERNS)
+    assert value not in redact_content(text)
+
+
+def test_custom_patterns_apply_across_key_and_value():
+    patterns = [r'ssn["\']?\s*:\s*["\']?\d+', "("]  # an invalid pattern is skipped
+    assert redact_content({"ssn": 123, "id": 5, "at": GHO}, patterns) == {
+        "ssn": "[REDACTED]", "id": 5, "at": "[REDACTED]"}
+
+
+@pytest.mark.parametrize("pattern,content,expected", [
+    (r'(?<="ssn": ")[0-9-]+', {"ssn": "123-45", "id": "123-45"}, {"ssn": "[REDACTED]", "id": "123-45"}),
+    (r'session["\']?\s*:\s*["\']?[A-Z]{300}', {"session": "A" * 300}, {"session": "[REDACTED]"}),
+    (r'"pin": \d+', {"pin": 1234, "n": 5}, {"pin": "[REDACTED]", "n": 5}),
+    (r'"pin": "[^"]*"', {"pin": "a b"}, {"pin": "[REDACTED]"}),
+    (r'(?<=")\d{3}-\d{2}(?=")', {"ids": ["123-45", "x 123-45"]}, {"ids": ["[REDACTED]", "x 123-45"]}),
+    (r"\S+@\S+", {"note": "me@x.org wrote"}, {"note": "[REDACTED] wrote"}),
+    (r"ACCT-\d+", {"note": "for ACCT-12,\nthanks"}, {"note": "for [REDACTED],\nthanks"}),
+])
+def test_custom_patterns_see_the_key_and_the_whole_value(pattern, content, expected):
+    assert redact_content(content, [pattern]) == expected
+
+
+def test_masked_keys_do_not_replace_each_other():
+    for value in ("entry-one", "entry-two", "12345678"):
+        register_secret_for_redaction(value)
+    content = {"entry-one": 1, "[REDACTED] 2": 2, "entry-two": 3, 12345678: 4, "entry-one 2": 5, 7: 6}
+    masked = redact_content(content)
+    assert list(masked.values()) == [1, 2, 3, 4, 5, 6]
+    assert masked["[REDACTED]"] == 1 and masked["[REDACTED] 2"] == 2 and masked[7] == 6
+    assert not any(value in json.dumps(masked) for value in ("entry", "12345678"))
+
+
+@pytest.mark.parametrize("redact", [True, False])
+def test_bytes_keep_their_summary(tmp_path, redact):
+    store = FileSystemArtifactStore(base_dir=str(tmp_path), redact_secrets=redact)
+    for data in (b"hello", b"", "caf\u00e9".encode(), b"\xff"):
+        ref = store.store(data, ArtifactMetadata(agent_id="a", run_id="r"))
+        assert ref.summary == str(data) and open(ref.path, "rb").read() == data
+
+
+def test_binary_content_is_stored_as_is(store):
+    data = b"\xff\xfe\x00"
+    ref = store.store(data, ArtifactMetadata(agent_id="a", run_id="r"))
+    assert open(ref.path, "rb").read() == data
+
+
+def test_large_content_is_redacted_quickly():
+    unterminated = "-----BEGIN PRIVATE KEY-----\n" * 40_000
+    rows = [{"id": i, "name": f"user {i}", "ok": True} for i in range(10_000)]
+    start = time.perf_counter()
+    redact_content(unterminated)
+    assert json.dumps(redact_content(rows)) == json.dumps(rows)
+    assert time.perf_counter() - start < 10

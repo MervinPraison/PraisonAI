@@ -25,6 +25,22 @@ from praisonaiagents.context.artifacts import (
     generate_summary,
 )
 
+try:
+    from praisonaiagents.context.artifacts import redact_content
+except ImportError:  # praisonaiagents 1.9.12 and older
+    def redact_content(content: Any, patterns: List[str]) -> Any:
+        """Mask the patterns in the serialized text; a result that is no longer JSON stays text."""
+        masked = content if isinstance(content, str) else json.dumps(content, default=str)
+        for pattern in patterns:
+            try:
+                masked = re.sub(pattern, "[REDACTED]", masked, flags=re.IGNORECASE)
+            except re.error:
+                logger.warning("Invalid regex pattern: %s", pattern)
+        try:
+            return masked if isinstance(content, str) else json.loads(masked)
+        except ValueError:
+            return masked
+
 logger = logging.getLogger(__name__)
 
 
@@ -133,19 +149,11 @@ class FileSystemArtifactStore:
         else:
             return data.decode("utf-8")
     
-    def _redact_secrets(self, content: str) -> str:
-        """Redact secrets from content."""
+    def _redact_secrets(self, content: Any) -> Any:
+        """Redact secrets from content, keeping its structure."""
         if not self.config.redact_secrets:
             return content
-        
-        redacted = content
-        for pattern in self.config.secret_patterns:
-            try:
-                redacted = re.sub(pattern, "[REDACTED]", redacted, flags=re.IGNORECASE)
-            except re.error:
-                logger.warning(f"Invalid regex pattern: {pattern}")
-        
-        return redacted
+        return redact_content(content, self.config.secret_patterns)
     
     def store(
         self,
@@ -168,20 +176,20 @@ class FileSystemArtifactStore:
         # Detect MIME type
         mime_type = self._detect_mime_type(content)
         
-        # Serialize content
-        data = self._serialize_content(content, mime_type)
-        
-        # Redact secrets if text-based
-        if mime_type != "application/octet-stream":
-            data_str = data.decode("utf-8")
-            data_str = self._redact_secrets(data_str)
-            data = data_str.encode("utf-8")
+        # Redact before serializing, so that structured data stays loadable.
+        # Binary data is stored as it is; only its summary is redacted.
+        if mime_type != "application/json":
+            summary_source = self._redact_secrets(str(content))
+            stored = content if isinstance(content, bytes) else summary_source
+        else:
+            summary_source = stored = self._redact_secrets(content)
+        data = self._serialize_content(stored, mime_type)
         
         # Compute checksum
         checksum = compute_checksum(data, self.config.checksum_algorithm)
         
         # Generate summary
-        summary = generate_summary(content, self.config.summary_max_chars)
+        summary = generate_summary(summary_source, self.config.summary_max_chars)
         
         # Determine file path
         run_id = metadata.run_id or "default"

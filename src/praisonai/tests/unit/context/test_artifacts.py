@@ -290,6 +290,45 @@ class TestFileSystemArtifactStore:
         assert "secret123" not in loaded
         assert "[REDACTED]" in loaded
 
+    @pytest.mark.parametrize("token", ["gho_" + "a1B2" * 9, "xoxb-" + "1234567890-" + "x" * 10])
+    @pytest.mark.parametrize("wrap", [
+        lambda t: f"found {t} here", lambda t: {t: 1}, lambda t: f"found {t}".encode(),
+    ])
+    def test_summary_is_redacted(self, temp_store, token, wrap):
+        """The summary is built from the redacted content."""
+        from praisonaiagents.context.artifacts import ArtifactMetadata
+
+        ref = temp_store.store(wrap(token), ArtifactMetadata(agent_id="agent1", run_id="run1"))
+        assert token not in ref.summary
+        assert "[REDACTED]" in ref.summary
+
+    def test_structured_content_is_loadable_after_redaction(self, temp_store):
+        """Redaction masks values and keeps the JSON structure."""
+        from praisonaiagents.context.artifacts import ArtifactMetadata
+
+        content = {"password": "x" * 3, "id": 1, "rows": [{"token": "x"}]}
+        ref = temp_store.store(content, ArtifactMetadata(agent_id="agent1", run_id="run1"))
+        assert temp_store.load(ref) == {
+            "password": "[REDACTED]", "id": 1, "rows": [{"token": "[REDACTED]"}]}
+
+    def test_store_works_with_a_core_without_redact_content(self, tmp_path, monkeypatch):
+        """An older praisonaiagents has no redact_content(); secrets are still masked."""
+        import runpy
+        from praisonai.context import artifact_store
+        from praisonaiagents.context import artifacts
+
+        monkeypatch.delattr(artifacts, "redact_content")
+        patterns = [r'(password|token)["\']?\s*[:=]\s*["\']?[\w\-]+', "("]
+        store = runpy.run_path(artifact_store.__file__, run_name="praisonai.context.older_core")[
+            "FileSystemArtifactStore"](str(tmp_path), artifacts.QueueConfig(secret_patterns=patterns))
+        metadata = artifacts.ArtifactMetadata(agent_id="agent1", run_id="run1")
+
+        assert store.load(store.store({"id": 1, "tokens": 5}, metadata)) == {"id": 1, "tokens": 5}
+        fake = "x1" * 4
+        for content in (f"password={fake} x", {"password": fake}, {"token": 5}):
+            loaded = store.load(store.store(content, metadata))
+            assert "[REDACTED]" in str(loaded) and fake not in str(loaded)
+
 
 class TestOutputQueue:
     """Tests for OutputQueue."""

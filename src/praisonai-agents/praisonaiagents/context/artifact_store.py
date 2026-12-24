@@ -22,6 +22,7 @@ from .artifacts import (
     GrepMatch,
     compute_checksum,
     generate_summary,
+    redact_content,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,13 +64,6 @@ class FileSystemArtifactStore:
         
         self.retention_days = retention_days
         self.redact_secrets = redact_secrets
-        self._secret_patterns = [
-            r'(?i)(api[_-]?key|apikey)["\']?\s*[:=]\s*["\']?[\w\-]+',
-            r'(?i)(secret|password|passwd|pwd)["\']?\s*[:=]\s*["\']?[\w\-]+',
-            r'(?i)(token|bearer)["\']?\s*[:=]\s*["\']?[\w\-]+',
-            r'sk-[a-zA-Z0-9]{20,}',  # OpenAI keys
-            r'ghp_[a-zA-Z0-9]{36}',  # GitHub tokens
-        ]
         
         # Ensure base directory exists
         self.base_dir.mkdir(parents=True, exist_ok=True)
@@ -89,7 +83,15 @@ class FileSystemArtifactStore:
         Returns:
             ArtifactRef pointing to the stored artifact
         """
-        # Serialize content and prepare for redaction
+        # Redact before serializing, so that structured data stays loadable
+        if self.redact_secrets and isinstance(content, bytes):
+            try:
+                content = redact_content(content.decode("utf-8")).encode("utf-8")
+            except UnicodeDecodeError:
+                pass  # binary data is stored as it is
+        elif self.redact_secrets:
+            content = redact_content(content)
+        
         if isinstance(content, (str, bytes)):
             content_str = content if isinstance(content, str) else None
             content_bytes = content.encode("utf-8") if isinstance(content, str) else content
@@ -99,12 +101,6 @@ class FileSystemArtifactStore:
             content_str = json.dumps(content, indent=2, default=str)
             content_bytes = content_str.encode("utf-8")
             mime_type = "application/json"
-        
-        # Redact secrets if enabled (for text and JSON content)
-        if self.redact_secrets and content_str:
-            for pattern in self._secret_patterns:
-                content_str = re.sub(pattern, "[REDACTED]", content_str)
-            content_bytes = content_str.encode("utf-8")
         
         # Compute checksum
         checksum = compute_checksum(content_bytes)
@@ -131,6 +127,8 @@ class FileSystemArtifactStore:
         
         # Generate summary (use redacted content if available)
         summary_source = content_str if content_str else str(content)
+        if content_str is None and self.redact_secrets:
+            summary_source = redact_content(summary_source)
         summary = generate_summary(summary_source, max_chars=200)
         
         # Create and return reference

@@ -26,10 +26,15 @@ Usage:
         def load(self, ref): ...
 """
 
+import re
 import time
 import hashlib
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, Union, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Union, runtime_checkable
+
+from praisonaiagents._logging import get_logger
+
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -478,6 +483,110 @@ class TerminalLoggerProtocol(Protocol):
         ...
 
 
+# Patterns masked in stored artifacts, on top of the credential shapes known to
+# ``praisonaiagents.secrets``. All are matched case-insensitively.
+DEFAULT_SECRET_PATTERNS = (
+    r'(?:api[_-]?key|secret|password|passwd|pwd|token|bearer|auth|authorization)'
+    r'["\']?\s*[:=]\s*["\']?(?:(?:Bearer|Basic|Token|Digest)[ \t]+)?'
+    r'[\w\-][^\s"\'<>,;&()\[\]{}\\]*',
+    r'sk-[a-zA-Z0-9]{20,}',  # OpenAI keys
+    r'gh[po]_[a-zA-Z0-9]{36}',  # GitHub tokens
+    r'xox[baprs]-[a-zA-Z0-9\-]+',  # Slack tokens
+)
+
+
+def redact_content(content: Any, patterns: Optional[Sequence[str]] = None) -> Any:
+    """Mask secrets in artifact content, keeping its structure.
+
+    Containers are walked and their values masked one by one, so the result can
+    still be serialized. ``patterns`` replaces :data:`DEFAULT_SECRET_PATTERNS`;
+    the credential shapes of :func:`praisonaiagents.secrets.redact_outbound`
+    always apply. A pattern sees each value on its own and after its key, as in
+    ``"key": "value"``; if it needs the key or the quotes, the whole value is
+    masked. Keys that become equal by masking are numbered.
+    Content that is itself bytes is returned as it is.
+    """
+    from ..secrets import redact_outbound
+
+    mask = "[REDACTED]"
+    compiled = []
+    for pattern in DEFAULT_SECRET_PATTERNS if patterns is None else patterns:
+        try:
+            compiled.append(re.compile(pattern, re.IGNORECASE))
+        except re.error:
+            logger.warning("Invalid regex pattern: %s", pattern)
+    seen: Dict[str, Any] = {}  # keys repeat across rows
+
+    def text(value: str) -> str:
+        value = redact_outbound(value)
+        for regex in compiled:
+            value = regex.sub(mask, value)
+        return value
+
+    def spans(head: str, value: str, tail: str = "") -> bool:
+        """Whether a pattern covers a part of the value only next to ``head`` or ``tail``."""
+        first, last = len(head), len(head) + len(value)
+        for regex in compiled:
+            alone = None
+            for m in regex.finditer(head + value + tail):
+                start, end = max(m.start(), first) - first, min(m.end(), last) - first
+                if start >= end:
+                    continue
+                if alone is None:
+                    alone = [found.span() for found in regex.finditer(value)]
+                if not any(a <= start and end <= b for a, b in alone):
+                    return True
+        return False
+
+    def field(head: str, value: Any) -> Any:
+        """Mask one value of a container; ``head`` is its key as JSON writes it."""
+        if value is None or isinstance(value, (bool, dict, list, tuple)) or (isinstance(value, str) and not value):
+            return walk(value)
+        if head not in seen:
+            seen[head] = spans(head + '"', "x")
+        if seen[head]:
+            return mask
+        if custom:
+            quote = "" if isinstance(value, (int, float)) else '"'
+            if spans(head + quote, str(value), quote):
+                return mask
+        return walk(value)
+
+    def rename(keys: Any) -> Dict[Any, str]:
+        """The masked keys; a number keeps them apart from each other and from the rest."""
+        renamed: Dict[Any, str] = {}
+        taken, count = {str(key) for key in keys}, {}
+        for key in keys:
+            plain = str(key)
+            new = masked = text(plain)
+            if masked == plain:
+                continue
+            while new in taken:
+                count[masked] = count.get(masked, 1) + 1
+                new = f"{masked} {count[masked]}"
+            taken.add(new)
+            renamed[key] = new
+        return renamed
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, str):
+            return text(value)
+        if isinstance(value, dict):
+            renamed = rename(value)
+            return {renamed.get(k, k): field(f'"{k}": ', v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            items = [field("", item) for item in value]
+            return tuple(items) if isinstance(value, tuple) else items
+        if value is None or isinstance(value, bool):
+            return value
+        plain = str(value)  # numbers, and objects that JSON stores as text (bytes too)
+        masked = text(plain)
+        return value if masked == plain else masked
+
+    custom = patterns is not None and tuple(patterns) != DEFAULT_SECRET_PATTERNS
+    return content if isinstance(content, bytes) else walk(content)
+
+
 @dataclass
 class QueueConfig:
     """
@@ -493,16 +602,7 @@ class QueueConfig:
     checksum_algorithm: str = "sha256"
     
     # Secret patterns to redact (regex)
-    secret_patterns: List[str] = field(default_factory=lambda: [
-        r'(?i)(api[_-]?key|apikey)["\']?\s*[:=]\s*["\']?[\w\-]+',
-        r'(?i)(secret|password|passwd|pwd)["\']?\s*[:=]\s*["\']?[\w\-]+',
-        r'(?i)(token|bearer)["\']?\s*[:=]\s*["\']?[\w\-]+',
-        r'(?i)(auth|authorization)["\']?\s*[:=]\s*["\']?[\w\-]+',
-        r'sk-[a-zA-Z0-9]{20,}',  # OpenAI keys
-        r'ghp_[a-zA-Z0-9]{36}',  # GitHub tokens
-        r'gho_[a-zA-Z0-9]{36}',  # GitHub OAuth
-        r'xox[baprs]-[a-zA-Z0-9\-]+',  # Slack tokens
-    ])
+    secret_patterns: List[str] = field(default_factory=lambda: list(DEFAULT_SECRET_PATTERNS))
     
     def to_dict(self) -> Dict[str, Any]:
         return {
