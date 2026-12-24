@@ -121,6 +121,16 @@ def create(
             output.print_error(str(exc))
             raise typer.Exit(1)
 
+        # Same for a taken name: do not ask questions or pay for a draft that
+        # the write below would refuse.
+        agents_dir = resolve_agents_dir(global_)
+        existing = agents_dir / f"{name}.md"
+        if existing.exists() and not force:
+            output.print_error(
+                f"Agent already exists: {existing}. Use --force to overwrite."
+            )
+            raise typer.Exit(1)
+
         # Description.
         description = describe
         if not description:
@@ -165,7 +175,6 @@ def create(
         if body is None:
             output.print_warning("Could not draft a system prompt via the LLM; wrote an editable stub instead.")
 
-        agents_dir = resolve_agents_dir(global_)
         try:
             path = write_agent_definition(
                 name=name,
