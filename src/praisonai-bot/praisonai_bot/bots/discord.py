@@ -564,6 +564,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                 channel_id=channel_id,
                                 config=self._streaming_config,
                                 platform="discord",
+                                send_message=self._reply_sender(message),
                             )
                             await streamer.start()
                             try:
@@ -769,14 +770,27 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         """Get the current agent."""
         return self._agent
     
+    def _reply_sender(self, message: Any) -> Callable[[str, str], Any]:
+        """A ``send_message`` whose first message points at *message*."""
+        reference = message
+
+        async def send(channel_id: str, content: str) -> BotMessage:
+            nonlocal reference
+            first, reference = reference, None
+            return await self.send_message(channel_id, content, reference=first)
+
+        return send
+
     async def send_message(
         self,
         channel_id: str,
         content: Union[str, Dict[str, Any]],
         reply_to: Optional[str] = None,
         thread_id: Optional[str] = None,
+        *,
+        reference: Any = None,
     ) -> BotMessage:
-        """Send a message to a channel."""
+        """Send a message to a channel, as a reply to *reference* when given."""
         if not self._client:
             raise RuntimeError("Bot not started")
         
@@ -793,8 +807,9 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         
         # Durable delivery: retry transient failures with backoff and park the
         # reply in the outbound DLQ on permanent failure instead of dropping it.
+        send_kwargs = {"reference": reference} if reference is not None else {}
         sent = await self.deliver_outbound(
-            lambda: channel.send(text),
+            lambda: channel.send(text, **send_kwargs),
             channel_id=channel_id,
             reply_text=text,
             thread_id=thread_id,

@@ -238,3 +238,29 @@ def test_fit_prefix_utf16_is_bounded():
     assert _fit_prefix("\U0001F600" * 5, 5, "utf16") == "\U0001F600" * 2
     assert _fit_prefix("abc", 10, "utf16") == "abc"
     assert _fit_prefix("abcdef", 3, "codepoints") == "abc"
+
+
+@pytest.mark.asyncio
+async def test_discord_streamed_reply_points_at_the_question():
+    """Only the first message carries the reference, as in ``_send_long_message``."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from praisonai_bot.bots._streaming import DraftStreamer
+
+    bot = DiscordBot(token="t", config=BotConfig(token="t", streaming=True))
+    channel = SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(id=7)))
+    bot._client = SimpleNamespace(get_channel=Mock(return_value=channel))
+    bot.edit_message = AsyncMock(return_value=None)
+    question = SimpleNamespace(id=1)
+
+    streamer = DraftStreamer(
+        adapter=bot, channel_id="42", config=bot._streaming_config, platform="discord",
+        send_message=bot._reply_sender(question),
+    )
+    await streamer.start()
+    await streamer.finalize("\n\n".join("x" * 900 for _ in range(6)))
+
+    first, *rest = channel.send.await_args_list
+    assert first.kwargs == {"reference": question}
+    assert rest and all(call.kwargs == {} for call in rest)
