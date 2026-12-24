@@ -11,7 +11,6 @@ import pytest
 SCRIPT = """
 import builtins, sys, threading, time
 import praisonaiagents
-from praisonaiagents import Agent
 
 assert PACKAGE not in sys.modules  # importing the core stays light
 importing, errors = threading.Event(), []
@@ -50,15 +49,15 @@ assert not errors, errors
 
 
 @pytest.mark.parametrize("package, second", [
-    ("approval", 'Agent(instructions="hi")'),
-    ("approval", 'Agent(instructions="hi", approval="read_only")'),
+    ("approval", 'praisonaiagents.Agent(instructions="hi")'),
+    ("approval", 'praisonaiagents.Agent(instructions="hi", approval="read_only")'),
     ("approval", "praisonaiagents.AutoApproveBackend"),
-    ("memory.adapters", 'Agent(instructions="hi", memory=True)'),
+    ("memory.adapters", 'praisonaiagents.Agent(instructions="hi", memory=True)'),
     ("memory.adapters", 'praisonaiagents.MemoryConfig(backend="sqlite")'),
     ("memory.adapters", "praisonaiagents.add_memory_adapter"),
-    ("utils", 'Agent(instructions="hi")'),
-    ("tools", 'Agent(instructions="hi", tools=[print])'),
-    ("tools", 'Agent(instructions="hi", toolsets=["files"])'),
+    ("utils", 'praisonaiagents.Agent(instructions="hi")'),
+    ("tools", 'praisonaiagents.Agent(instructions="hi", tools=[print])'),
+    ("tools", 'praisonaiagents.Agent(instructions="hi", toolsets=["files"])'),
 ])
 def test_first_use_while_another_thread_imports_the_package(package, second):
     script = SCRIPT.replace("PACKAGE", repr(f"praisonaiagents.{package}")).replace("SECOND", second)
