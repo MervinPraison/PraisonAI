@@ -328,6 +328,8 @@ def detect_tool_loop(
     critical = config.critical_threshold
 
     is_poll_tool = _known_poll_tool(tool_name)
+    # A critical verdict from a later detector outranks an earlier warning.
+    warning: Optional[LoopDetectionResult] = None
     streak = None
     if tool_name.lower() == "get_command_output":
         # Hooks that only observe calls still need the generic repeat limit.
@@ -354,7 +356,7 @@ def detect_tool_loop(
                 f"This looks like a stuck poll. Increase wait time or report failure."
             )
             logger.warning(f"[loop_detection] {msg}")
-            return LoopDetectionResult(
+            warning = LoopDetectionResult(
                 stuck=True, level="warning",
                 detector="poll_no_progress", message=msg, count=streak,
             )
@@ -375,13 +377,13 @@ def detect_tool_loop(
                 stuck=True, level="critical",
                 detector="ping_pong", message=msg, count=pp_count,
             )
-        if pp_count >= warn:
+        if warning is None and pp_count >= warn:
             msg = (
                 f"WARNING: Alternating tool pattern detected ({pp_count} calls). "
                 f"Stop ping-pong and try a different approach."
             )
             logger.warning(f"[loop_detection] {msg}")
-            return LoopDetectionResult(
+            warning = LoopDetectionResult(
                 stuck=True, level="warning",
                 detector="ping_pong", message=msg, count=pp_count,
             )
@@ -399,7 +401,7 @@ def detect_tool_loop(
                 stuck=True, level="critical",
                 detector="generic_repeat", message=msg, count=count,
             )
-        if count >= warn:
+        if warning is None and count >= warn:
             msg = (
                 f"WARNING: '{tool_name}' called {count} times with identical args. "
                 f"If not making progress, stop and report failure."
@@ -410,4 +412,4 @@ def detect_tool_loop(
                 detector="generic_repeat", message=msg, count=count,
             )
 
-    return _NOT_STUCK
+    return warning or _NOT_STUCK

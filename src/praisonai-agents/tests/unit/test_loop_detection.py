@@ -130,6 +130,26 @@ class TestDetectToolLoop:
             assert result["level"] == level
             assert result["count"] == len(calls)
 
+    @pytest.mark.parametrize("calls", ["AAAACABABA", "AAAACBABABA"])
+    def test_repeat_critical_outranks_ping_pong_warning(self, calls):
+        cfg = self.Config(enabled=True, warn_threshold=4, critical_threshold=7)
+        history = []
+        for arg in calls:
+            self.record(history, "search", {"q": arg}, cfg)
+        result = self.detect(history, "search", {"q": "A"}, cfg)
+        assert (result["level"], result["detector"], result["count"]) == ("critical", "generic_repeat", 7)
+
+    def test_ping_pong_critical_outranks_poll_warning(self):
+        from praisonaiagents.agent.loop_detection import record_tool_outcome
+        cfg = self.Config(enabled=True, warn_threshold=2, critical_threshold=6)
+        history = []
+        for arg in "ABABA":
+            self.record(history, "job_status", {"id": arg}, cfg)
+            record_tool_outcome(history, "job_status", {"id": arg}, "pending", cfg)
+        self.record(history, "job_status", {"id": "B"}, cfg)
+        result = self.detect(history, "job_status", {"id": "B"}, cfg)
+        assert (result["level"], result["detector"], result["count"]) == ("critical", "ping_pong", 6)
+
     # --- generic_repeat ---
 
     def test_below_warn_threshold_not_stuck(self):
