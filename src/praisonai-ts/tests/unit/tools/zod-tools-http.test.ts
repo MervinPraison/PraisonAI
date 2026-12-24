@@ -124,3 +124,16 @@ describe.each(flavours)('an Agent with a %s tool', (_name, z) => {
     expect(requests[0].response_format.json_schema).toEqual({ name: 'response', schema: expected, strict: false });
   });
 });
+
+it('sends the inputSchema of a tool object, as MCP clients give it', async () => {
+  const inputSchema = { type: 'object', properties: { a: { type: 'number' } }, required: ['a'] };
+  const agent = new Agent({
+    instructions: 'test', llm: 'gpt-4o-mini', apiKey: 'test', baseURL, stream: false, verbose: false,
+    tools: [{ name: 'double', description: 'd', inputSchema, execute: async ({ a }: any) => a * 2 }],
+  } as any);
+  replies = [callOf('double', { a: 2 })];
+
+  await agent.chat('go');
+  expect(requests[0].tools[0].function.parameters).toEqual(inputSchema);
+  expect(requests[1].messages.at(-1)).toMatchObject({ role: 'tool', content: '4' });
+});
