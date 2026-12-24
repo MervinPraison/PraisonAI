@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from praisonaiagents.llm.llm import LLMResponseError
 from praisonaiagents.llm.openai_client import OpenAIClient
 from praisonaiagents.llm.unified_adapters import OpenAIAdapter
 
@@ -70,4 +71,22 @@ async def test_reports_earlier_call_when_a_later_round_returns_nothing(mode):
     client, kwargs, reported, _ = _run(mode, iter([first, None]))
     result = await _call(client, kwargs, mode)
     assert result is None
+    assert reported == [first]
+
+
+@pytest.mark.asyncio
+async def test_reports_earlier_call_once_when_a_later_stream_is_cut(monkeypatch):
+    first = _resp([_tool()])
+    client, kwargs, reported, _ = _run('async', iter([]))
+    rounds = iter([first, LLMResponseError('cut')])
+
+    async def stream(**_):
+        outcome = next(rounds)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(client, 'process_stream_response_async', stream)
+    with pytest.raises(LLMResponseError, match='cut'):
+        await client.achat_completion_with_tools(**{**kwargs, 'stream': True})
     assert reported == [first]

@@ -57,8 +57,16 @@ def litellm_sentinel(monkeypatch):
             ],
         )
 
+    def record_responses(**kwargs):
+        seen.append(kwargs)
+        response = {"id": "sentinel", "status": "completed", "output": []}
+        return iter([
+            {"type": "response.output_text.delta", "delta": "sentinel reply"},
+            {"type": "response.completed", "response": response},
+        ])
+
     monkeypatch.setattr(litellm, "completion", record)
-    monkeypatch.setattr(litellm, "responses", record)
+    monkeypatch.setattr(litellm, "responses", record_responses)
     return seen
 
 

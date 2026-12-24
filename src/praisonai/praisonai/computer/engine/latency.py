@@ -1122,7 +1122,7 @@ class LatencyEngine:
         else:
             pill_res = self.overlay.request_confirmation(req)
 
-        if not getattr(pill_res, "approved", False):
+        if getattr(pill_res, "approved", False) is not True:
             timed_out = bool(getattr(pill_res, "timed_out", False))
             pill_reason = str(getattr(pill_res, "reason", "") or "")
             return ActionResult(

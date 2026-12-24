@@ -88,6 +88,7 @@ def llm(monkeypatch, tmp_path):
     monkeypatch.setattr(openai_client, "_global_client_params", None)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.chdir(tmp_path)  # no AGENTS.md from the checkout
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.setenv("OPENAI_API_KEY", "k")
     monkeypatch.setenv("OPENAI_MAX_RETRIES", "0")  # count the agent's requests only

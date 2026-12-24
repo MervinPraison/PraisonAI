@@ -263,6 +263,7 @@ def test_credential_gate_avoids_ranking_when_model_is_unspecified(clean_env, tmp
 
     clean_env.chdir(tmp_path)
     clean_env.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    clean_env.setenv("PRAISONAI_AUTH_CONTENT", "{}")  # not the real credential store
     clean_env.setenv("OPENAI_API_KEY", "test-key")
     clean_env.setattr(
         ModelCatalogue,
@@ -278,6 +279,7 @@ def test_legacy_config_captures_model_at_construction(clean_env, tmp_path):
 
     clean_env.chdir(tmp_path)
     clean_env.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    clean_env.setenv("PRAISONAI_AUTH_CONTENT", "{}")  # not the real credential store
     clean_env.setenv("MODEL_NAME", "gpt-during-construction")
     praison = PraisonAI()
     clean_env.setenv("MODEL_NAME", "gpt-later")

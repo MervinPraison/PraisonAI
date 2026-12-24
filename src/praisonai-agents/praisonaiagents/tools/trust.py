@@ -83,6 +83,23 @@ except Exception:  # pragma: no cover
     get_registry = None  # type: ignore[assignment]
 
 
+# The flags of the framework's own error dicts. Any other key is external text.
+_ERROR_FLAGS = frozenset({
+    "approval_denied", "approval_error", "circuit_open", "guardrail_denied", "loop_blocked", "mcp_error",
+    "permission_denied", "policy_denied", "timeout", "tool_pool_exhausted",
+    "_praison_raised", "_praison_retryable",
+})
+
+
+def _fence(text: str) -> str:
+    """Mark ``text`` as external data, with any fence markers inside it escaped."""
+    safe_text = (
+        text.replace(EXTERNAL_CONTENT_FENCE_OPEN, "&lt;external_tool_result&gt;")
+            .replace(EXTERNAL_CONTENT_FENCE_CLOSE, "&lt;/external_tool_result&gt;")
+    )
+    return f"{EXTERNAL_CONTENT_FENCE_OPEN}\n{safe_text}\n{EXTERNAL_CONTENT_FENCE_CLOSE}"
+
+
 def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Union[str, dict, list, None]:
     """
     Wrap tool result in security markers if it comes from an untrusted source.
@@ -101,6 +118,15 @@ def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Un
     if isinstance(result, (dict, list, tuple)):
         if _is_tool_external(tool_name):
             import json
+            if isinstance(result, dict) and result.get("error"):
+                # Keep an error dict a dict: retry, breaker and loop-guard checks
+                # key off ``error`` and the flags. All its text goes in the fence.
+                flags = {k: v for k, v in result.items()
+                         if k in _ERROR_FLAGS and isinstance(v, (bool, int, float))}
+                text = result["error"]
+                if len(flags) < len(result) - 1 or not isinstance(text, str):
+                    text = json.dumps(result, ensure_ascii=False, separators=(',', ':'), default=str)
+                return {**flags, "error": _fence(text)}  # however short
             result = json.dumps(result, ensure_ascii=False, separators=(',', ':'))
         else:
             return result
@@ -118,14 +144,7 @@ def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Un
     if len(result) < MIN_CONTENT_LENGTH_FOR_WRAPPING:
         return result
     
-    # Escape fence markers in the result to prevent injection breakout
-    safe_result = (
-        result.replace(EXTERNAL_CONTENT_FENCE_OPEN, "&lt;external_tool_result&gt;")
-              .replace(EXTERNAL_CONTENT_FENCE_CLOSE, "&lt;/external_tool_result&gt;")
-    )
-    
-    # Wrap external content with security markers
-    return f"{EXTERNAL_CONTENT_FENCE_OPEN}\n{safe_result}\n{EXTERNAL_CONTENT_FENCE_CLOSE}"
+    return _fence(result)
 
 
 def wrap_request_payload(payload: str) -> str:

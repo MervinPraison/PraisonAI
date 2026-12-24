@@ -758,6 +758,11 @@ impl GuardrailChain {
         GuardrailVerdict::Accept { content, ignored }
     }
 
+    /// How often an answer may be asked for again.
+    pub(crate) fn max_retries(&self) -> usize {
+        self.config.max_retries
+    }
+
     /// Get guardrail count
     pub fn len(&self) -> usize {
         self.guardrails.len()

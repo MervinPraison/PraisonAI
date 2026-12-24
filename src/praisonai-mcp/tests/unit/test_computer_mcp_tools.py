@@ -738,6 +738,18 @@ def test_computer_set_mode_drive_escalation_requires_host_policy_and_approval():
     assert res_low["error"] == "mode_escalation_blocked"
     assert res_low["max_mode"] == "guide"
 
+    # Any answer other than True -> blocked
+    for answer in ("false", "yes", {"approved": False}, 1):
+        s_unclear = MCPServer(name="unclear-cb", tool_registry=MCPToolRegistry())
+        register_computer_mcp_tools(
+            s_unclear,
+            mode="guide",
+            driver=pc.MockComputerDriver(),
+            max_mode="drive",
+            mode_approval_cb=lambda cur, nxt, answer=answer: answer,
+        )
+        assert asyncio.run(_set_mode(s_unclear, "drive"))["ok"] is False
+
     # 4. max_mode='drive' AND mode_approval_cb returning True -> allowed
     seen_approved = []
     s_allow = MCPServer(name="allow-cb", tool_registry=MCPToolRegistry())
