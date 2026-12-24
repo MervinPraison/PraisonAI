@@ -245,8 +245,10 @@ def test_auto_room_routes_and_replays_after_store_restart(tmp_path, monkeypatch,
     mgr.seed_history("alice", history)
     assert mgr._add_mirror_entry_sync("alice", {"role": "assistant", "content": "Job finished", "mirror": True})
     asyncio.run(mgr.chat(fresh, "alice", "@critic continue"))
-    assert "critic: critic says hi\n\nJob finished" in fresh.agents["critic"].prompts[-1]
-    assert "researcher: researcher says hi" in fresh.agents["critic"].prompts[-1]
+    prompt = fresh.agents["critic"].prompts[-1]
+    # The mirror keeps its text while remaining inside the member's turn.
+    assert "critic: critic says hi\n    \n    Job finished\nuser: @critic continue" in prompt
+    assert "researcher: researcher says hi" in prompt
     select.assert_awaited_once()
 
 
