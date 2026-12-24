@@ -18,13 +18,13 @@ logger = logging.getLogger(__name__)
 
 # Retry configuration
 MAX_RETRIES = 3
+RETRIES_LIMIT = 5  # the model can set retries, and each one waits longer
 RETRY_DELAY = 1.0  # seconds
 
 from praisonaiagents.utils.resilience import retry_with_backoff
 
-@retry_with_backoff(retries=3, backoff_in_seconds=1.0, exceptions=(Exception,), jitter_factor=0.25)
-def _do_duckduckgo_search(query: str, max_results: int) -> List[Dict]:
-    """Inner core logic wrapped by resilience decorator."""
+def _search_once(query: str, max_results: int) -> List[Dict]:
+    """Run a single DuckDuckGo text search."""
     from ddgs import DDGS
     results = []
     ddgs = DDGS()
@@ -46,13 +46,25 @@ def _do_duckduckgo_search(query: str, max_results: int) -> List[Dict]:
     raise Exception("DuckDuckGo returned empty results")
 
 
+def _do_duckduckgo_search(query: str, max_results: int, retries: int = MAX_RETRIES) -> List[Dict]:
+    """Run the search, retrying up to ``retries`` times with backoff."""
+    retries = MAX_RETRIES if retries is None else min(max(0, int(retries)), RETRIES_LIMIT)
+    search = retry_with_backoff(
+        retries=retries,
+        backoff_in_seconds=RETRY_DELAY,
+        exceptions=(Exception,),
+        jitter_factor=0.25,
+    )(_search_once)
+    return search(query, max_results)
+
+
 def internet_search(query: str, max_results: int = 5, retries: int = MAX_RETRIES) -> List[Dict]:
     """Perform an internet search using DuckDuckGo with retry logic.
     
     Args:
         query: Search query string
         max_results: Maximum number of results to return (default: 5)
-        retries: Number of retry attempts on failure (default: 3)
+        retries: Number of retry attempts on failure (default: 3, at most 5)
         
     Returns:
         List of search results with title, url, and snippet
@@ -64,7 +76,7 @@ def internet_search(query: str, max_results: int = 5, retries: int = MAX_RETRIES
         return [{"error": error_msg}]
 
     try:
-        return _do_duckduckgo_search(query, max_results)
+        return _do_duckduckgo_search(query, max_results, retries)
     except Exception as e:
         error_msg = f"DuckDuckGo search failed: {str(e)}"
         logger.warning(error_msg)
