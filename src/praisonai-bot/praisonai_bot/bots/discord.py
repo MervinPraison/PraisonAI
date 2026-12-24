@@ -771,15 +771,21 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         return self._agent
     
     def _reply_sender(self, message: Any) -> Callable[[str, str], Any]:
-        """A ``send_message`` whose first message points at *message*."""
-        reference = message
+        """A ``send_message`` whose first delivered message points at *message*."""
+        # The answer is still sent if the question was deleted meanwhile.
+        reference = message.to_reference(fail_if_not_exists=False)
 
         async def send(channel_id: str, content: str) -> BotMessage:
             nonlocal reference
-            first, reference = reference, None
-            return await self.send_message(channel_id, content, reference=first)
+            sent = await self.send_message(channel_id, content, reference=reference)
+            reference = None  # Kept when the send fails, for the next attempt.
+            return sent
 
         return send
+
+    async def _resolve_channel(self, channel_id: str) -> Any:
+        """The channel from the cache, or from the API: DM channels are not cached."""
+        return self._client.get_channel(int(channel_id)) or await self._client.fetch_channel(int(channel_id))
 
     async def send_message(
         self,
@@ -795,10 +801,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             raise RuntimeError("Bot not started")
         
         text = content if isinstance(content, str) else str(content)
-        channel = self._client.get_channel(int(channel_id))
-        
-        if not channel:
-            raise ValueError(f"Channel not found: {channel_id}")
+        channel = await self._resolve_channel(channel_id)
         
         if thread_id:
             thread = channel.get_thread(int(thread_id))
@@ -904,10 +907,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             raise RuntimeError("Bot not started")
         
         text = content if isinstance(content, str) else str(content)
-        channel = self._client.get_channel(int(channel_id))
-        
-        if not channel:
-            raise ValueError(f"Channel not found: {channel_id}")
+        channel = await self._resolve_channel(channel_id)
         
         message = await channel.fetch_message(int(message_id))
         await message.edit(content=text)
@@ -929,11 +929,10 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             raise RuntimeError("Bot not started")
         
         try:
-            channel = self._client.get_channel(int(channel_id))
-            if channel:
-                message = await channel.fetch_message(int(message_id))
-                await message.delete()
-                return True
+            channel = await self._resolve_channel(channel_id)
+            message = await channel.fetch_message(int(message_id))
+            await message.delete()
+            return True
         except Exception as e:
             logger.error(f"Delete message error: {e}")
         return False

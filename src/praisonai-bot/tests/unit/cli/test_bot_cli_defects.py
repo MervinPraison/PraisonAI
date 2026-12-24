@@ -748,6 +748,8 @@ class TestSecurityBannerMatchesPolicy:
         ("progress", "show_todos", True),
         ("draft", "stream_min_initial_chars", 20),
         ("draft", "stream_min_preview_dwell_ms", 1000),
+        ("off", None, None),
+        (None, None, None),
     ],
 )
 def test_bot_start_passes_streaming_to_builtin_adapter(platform, mode, option, value, clean_env, tmp_path):
@@ -755,10 +757,11 @@ def test_bot_start_passes_streaming_to_builtin_adapter(platform, mode, option, v
     from praisonai_bot.cli.features import bots_cli
 
     configs = []
+    bot_configs = []
 
     class Bot:
         def __init__(self, **kwargs):
-            pass
+            bot_configs.append(kwargs["config"])
 
         def configure_streaming(self, config):
             configs.append(config)
@@ -772,14 +775,19 @@ def test_bot_start_passes_streaming_to_builtin_adapter(platform, mode, option, v
     clean_env.setenv("SLACK_APP_TOKEN", "test-app-token")
     config_file = tmp_path / "bot.yaml"
     option_yaml = f"      {option}: {value}\n" if option is not None else ""
+    streaming_yaml = f"    streaming:\n      mode: '{mode}'\n      min_interval: 0.7\n{option_yaml}" if mode else ""
     config_file.write_text(
         f"channels:\n  {platform}:\n    platform: {platform}\n    token: test-token\n"
-        f"    streaming:\n      mode: {mode}\n      min_interval: 0.7\n{option_yaml}"
+        f"{streaming_yaml}"
         "agent:\n  name: assistant\n  instructions: Be helpful.\n"
     )
 
     result = CliRunner().invoke(bot_app, ["start", "--config", str(config_file)])
     assert result.exit_code == 0, result.output
+    if mode in (None, "off"):
+        assert configs == []
+        assert [config.streaming for config in bot_configs] == [False]
+        return
     assert len(configs) == 1
     if option is not None:
         assert getattr(configs[0], option) == value
