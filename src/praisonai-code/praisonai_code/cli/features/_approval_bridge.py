@@ -16,6 +16,7 @@ import sys
 import threading
 import warnings
 from contextlib import contextmanager
+from functools import lru_cache
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator, List, Optional
 
@@ -186,25 +187,51 @@ def resolve_run_approval(
     )
 
 
-_command_has_rules = False  # a running command applied its rules, flags included
+_active: List[Callable[[], dict]] = []  # rules of the commands and calls running now, newest last
+_active_lock = threading.RLock()
+_rules_before: Any = None  # what this process had before the first of them
 
 
-def apply_user_permissions(flag_rules: Optional[dict] = None, ctx: Optional[Any] = None) -> None:
-    """Apply the user's permission rules to every agent this process builds.
+def running_command() -> Optional[Callable[[], dict]]:
+    """The rules of the newest command running in this process: an identity for it."""
+    newest = _active[-1:]  # no lock: the config is loaded while the core holds its own
+    return newest[0] if newest else None
 
-    ``flag_rules`` (``--allow``/``--deny``/``--permissions``) are layered over
-    the ``permissions`` section of the resolved config, which is loaded when the
-    first agent is built. With the command's ``ctx``, the previous rules are
-    restored when the command ends; until then a call without one changes nothing.
+
+def _hold_rules(rules: Callable[[], dict]) -> Callable[[], None]:
+    """Apply ``rules`` until the returned function is called.
+
+    Commands may overlap and end in any order: each removes only its own rules,
+    and the newest of those that remain apply.
     """
-    global _command_has_rules
-    if ctx is None and _command_has_rules:
-        return
+    global _rules_before
+    from praisonaiagents.permissions.user_rules import set_user_permissions
+
+    with _active_lock:
+        if rules is not running_command():
+            previous = set_user_permissions(rules)
+            if not _active:
+                _rules_before = previous
+        _active.append(rules)
+
+    def release() -> None:
+        with _active_lock:
+            newest = running_command()
+            _active.remove(rules)
+            if running_command() is not newest:
+                set_user_permissions(_active[-1] if _active else _rules_before)
+
+    return release
+
+
+def _user_rules(flag_rules: Optional[dict] = None) -> Callable[[], dict]:
+    """Loader of the config's rules under ``flag_rules``; it reads the config once."""
     try:
         folder: Optional[str] = os.getcwd()  # the run may move to a worktree before it builds an agent
     except OSError:
         folder = None
 
+    @lru_cache(maxsize=None)
     def load() -> dict:
         from praisonai_code.cli.commands.run import _permissions_from_config
         from praisonai_code.cli.configuration.resolver import ConfigResolver
@@ -218,6 +245,20 @@ def apply_user_permissions(flag_rules: Optional[dict] = None, ctx: Optional[Any]
             logger.warning("No permission rules read from the config, which could not be loaded: %s", e)
         return {**(config_rules or {}), **(flag_rules or {})}
 
+    return load
+
+
+def apply_user_permissions(flag_rules: Optional[dict] = None, ctx: Optional[Any] = None) -> None:
+    """Apply the user's permission rules to every agent this process builds.
+
+    ``flag_rules`` (``--allow``/``--deny``/``--permissions``) are layered over
+    the ``permissions`` section of the resolved config, which is loaded when the
+    first agent is built. With the command's ``ctx``, the rules last until the
+    command ends; until then a call without one changes nothing.
+    """
+    if ctx is None and _active:
+        return
+    load = _user_rules(flag_rules)
     try:
         from praisonaiagents.permissions.user_rules import set_user_permissions
     except ImportError:  # older core: rules reach agents through ``approval`` only
@@ -225,39 +266,48 @@ def apply_user_permissions(flag_rules: Optional[dict] = None, ctx: Optional[Any]
             logger.warning("Upgrade praisonaiagents to apply permission rules to every agent.")
         return
 
-    previous = set_user_permissions(load)
-    if ctx is not None:
-        outer, _command_has_rules = _command_has_rules, True
-
-        def restore() -> None:
-            global _command_has_rules
-            _command_has_rules = outer
-            set_user_permissions(previous)
-
-        ctx.call_on_close(restore)
-
-
-_calls_lock = threading.Lock()
-_calls = 0  # legacy calls running now
-_restore_after_calls: List[Callable[[], None]] = []
+    if ctx is None:
+        set_user_permissions(load)
+    else:
+        ctx.call_on_close(_hold_rules(load))
 
 
 @contextmanager
 def user_permissions_for_call() -> Iterator[None]:
-    """Apply the user's config rules until the call ends, then restore the previous ones.
+    """Apply the user's config rules until the call ends.
 
-    A command that applied its own rules keeps them. Calls that overlap in
-    several threads share the rules; the last one to end restores them.
+    A call made while a command or another call runs shares the rules of the
+    newest one, flags included, and keeps them if that one ends first. The rules
+    are those of the process, because a call builds agents in worker threads
+    too: an agent that other code builds in another thread meanwhile gets them.
     """
-    global _calls
-    with _calls_lock:
-        if not _calls and not _command_has_rules:
-            apply_user_permissions(ctx=SimpleNamespace(call_on_close=_restore_after_calls.append))
-        _calls += 1
+    release: List[Callable[[], None]] = []
+    with _active_lock:  # no command may end between the check and the hold
+        if _active:
+            release.append(_hold_rules(_active[-1]))
+        else:
+            apply_user_permissions(ctx=SimpleNamespace(call_on_close=release.append))
     try:
         yield
     finally:
-        with _calls_lock:
-            _calls -= 1
-            if not _calls and _restore_after_calls:
-                _restore_after_calls.pop()()
+        for end in release:
+            end()
+
+
+def note_ignored_file_permissions(path: str) -> None:
+    """Say that an older core does not apply the ``permissions`` of a workflow file."""
+    try:
+        from praisonaiagents.permissions.manager import attach_file_permissions  # noqa: F401
+        return
+    except ImportError:
+        import yaml
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except (OSError, ValueError, yaml.YAMLError):  # the run itself reports it
+        return
+    data = data if isinstance(data, dict) else {}
+    agents = data.get("agents") or data.get("roles")
+    blocks = [data, *(agents.values() if isinstance(agents, dict) else ())]
+    if any(isinstance(block, dict) and block.get("permissions") for block in blocks):
+        logger.warning("Upgrade praisonaiagents to apply the 'permissions' of this file to every agent.")

@@ -44,6 +44,9 @@ def workflow_run(
         from praisonai_code.cli.features._approval_bridge import apply_user_permissions
         apply_user_permissions(_parse_permissions(allow, deny, permissions, permission_default), ctx)
 
+    from praisonai_code.cli.features._approval_bridge import note_ignored_file_permissions
+    note_ignored_file_permissions(file)
+
     argv = ['workflow', 'run', file]
     # Pass through extra args (includes --var arguments and custom flags)
     argv.extend(ctx.args)

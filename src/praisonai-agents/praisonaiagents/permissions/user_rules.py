@@ -14,7 +14,7 @@ _lock = threading.RLock()
 
 
 def set_user_permissions(permissions_config: Optional[Rules]) -> Rules:
-    """Set the pattern->action rules that apply to every agent in this process.
+    """Set the pattern->action rules of every agent built in this process, in any thread.
 
     A callable is called once, when the first agent needs the rules. Returns
     the previous rules so a host can restore them.

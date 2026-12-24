@@ -1,11 +1,15 @@
 """Config and flag permission rules apply to every agent a CLI command builds."""
 
 import sys
+import threading
+import time
 
 import pytest
 from praisonaiagents.permissions.manager import get_user_permissions, set_user_permissions
 
-from praisonai_code.cli.features._approval_bridge import apply_user_permissions, resolve_run_approval
+from praisonai_code.cli.features._approval_bridge import (
+    apply_user_permissions, resolve_run_approval, user_permissions_for_call,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -217,6 +221,178 @@ def test_a_refused_managed_url_is_still_reported_to_the_command(monkeypatch):
     apply_user_permissions()
     with pytest.warns(UserWarning, match="unsafe managed config URL"):
         resolver.ConfigResolver().resolve()
+
+
+def _in_thread(target, *args):
+    thread = threading.Thread(target=target, args=args, daemon=True)
+    thread.start()
+    return thread
+
+
+@pytest.mark.parametrize("first_to_end", ["older", "newer"])
+def test_overlapping_run_commands_each_remove_their_own_rules(tmp_path, monkeypatch, first_to_end):
+    import typer
+
+    from praisonai_code.cli.app import app, register_commands
+
+    register_commands()
+    command = typer.main.get_command(app)
+    _config(tmp_path, "home", '  "read:*.txt": deny\n')
+    started, end = ({name: threading.Event() for name in ("older", "newer")} for _ in range(2))
+
+    def run_prompt(prompt, *args, **kwargs):
+        started[prompt].set()
+        assert end[prompt].wait(20)
+
+    monkeypatch.setattr("praisonai_code.cli.commands.run._run_prompt", run_prompt)
+    set_user_permissions({"host:*": "ask"})
+    threads = {}
+    for name in ("older", "newer"):
+        threads[name] = _in_thread(
+            lambda name=name: command.main(["run", "--deny", f"{name}:*", name], standalone_mode=False))
+        assert started[name].wait(20)
+    assert get_user_permissions() == {"read:*.txt": "deny", "newer:*": "deny"}
+
+    last_to_end = {"older": "newer", "newer": "older"}[first_to_end]
+    end[first_to_end].set()
+    threads[first_to_end].join(20)
+    assert get_user_permissions() == {"read:*.txt": "deny", f"{last_to_end}:*": "deny"}
+    end[last_to_end].set()
+    threads[last_to_end].join(20)
+    assert get_user_permissions() == {"host:*": "ask"}
+
+
+def test_a_legacy_call_keeps_its_rules_when_the_command_beside_it_ends(tmp_path, loads):
+    import click
+
+    _config(tmp_path, "home", '  "read:*.txt": deny\n')
+    rules = {"read:*.txt": "deny", "web:*": "deny"}
+    command = click.Context(click.Command("run"))
+    apply_user_permissions({"web:*": "deny"}, command)
+    with user_permissions_for_call():
+        assert get_user_permissions() == rules
+        command.close()
+        assert get_user_permissions() == rules
+    assert get_user_permissions() == {} and len(loads) == 1
+
+
+def test_a_legacy_call_keeps_rules_set_inside_the_command():
+    import click
+
+    with click.Context(click.Command("run")) as ctx:
+        apply_user_permissions(None, ctx)
+        set_user_permissions({"web:*": "deny"})
+        with user_permissions_for_call():
+            assert get_user_permissions() == {"web:*": "deny"}
+        assert get_user_permissions() == {"web:*": "deny"}
+    assert get_user_permissions() == {}
+
+
+def test_a_command_may_start_while_another_one_loads_a_managed_config(managed_url, monkeypatch):
+    import click
+
+    from praisonai_code.cli.configuration import resolver
+
+    loading = threading.Event()
+
+    def fetch(self, url, timeout):
+        loading.set()
+        time.sleep(0.2)  # the other command asks for the rules meanwhile
+        return {"permissions": {"bash:x": "deny"}}
+
+    monkeypatch.setattr(resolver.ConfigResolver, "_fetch_managed_url", fetch)
+    first, second = (click.Context(click.Command("run")) for _ in range(2))
+    apply_user_permissions(None, first)
+    thread = _in_thread(get_user_permissions)
+    assert loading.wait(20)
+    other = _in_thread(apply_user_permissions, {"web:*": "ask"}, second)
+    thread.join(20)
+    other.join(20)
+    assert not thread.is_alive() and not other.is_alive()
+    assert get_user_permissions() == {"bash:x": "deny", "web:*": "ask"}
+    first.close()
+    second.close()
+    assert get_user_permissions() == {}
+
+
+@pytest.fixture
+def managed_url(monkeypatch):
+    from praisonai_code.cli.configuration import resolver
+
+    monkeypatch.setattr(resolver, "_managed_fetches", {})
+    monkeypatch.setattr(resolver, "_is_safe_managed_url", lambda url: True)
+    monkeypatch.setenv("PRAISONAI_MANAGED_CONFIG_URL", "https://config.example/m.yaml")
+
+
+@pytest.mark.parametrize("last_good", [None, {"permissions": {"bash:old": "deny"}}])
+def test_a_failed_managed_fetch_is_repeated_by_the_next_command(managed_url, monkeypatch, last_good):
+    import io
+    import json
+
+    import click
+
+    from praisonai_code.cli.configuration.resolver import ConfigResolver
+
+    requests, online = [], False
+
+    def urlopen(url, timeout):
+        requests.append(url)
+        if not online:
+            raise OSError("offline")
+        return io.BytesIO(b'permissions: {"bash:x": deny}')
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    if last_good:
+        copy = ConfigResolver()._managed_cache_path("https://config.example/m.yaml")
+        copy.parent.mkdir(parents=True)
+        copy.write_text(json.dumps(last_good))
+    offline = last_good["permissions"] if last_good else {}
+    with click.Context(click.Command("run")) as ctx:
+        apply_user_permissions(None, ctx)
+        assert get_user_permissions() == offline
+        assert ConfigResolver().resolve().permissions == offline
+        assert len(requests) == 1  # one wait for a server that does not answer
+    online = True
+    for _ in range(2):
+        with click.Context(click.Command("run")) as ctx:
+            apply_user_permissions(None, ctx)
+            assert get_user_permissions() == {"bash:x": "deny"}
+        assert ConfigResolver().resolve().permissions == {"bash:x": "deny"}
+    assert len(requests) == 2
+
+
+def test_a_failed_managed_fetch_is_repeated_without_a_command(managed_url, monkeypatch):
+    from praisonai_code.cli.configuration.resolver import ConfigResolver
+
+    replies = iter([None, {"permissions": {"bash:x": "deny"}}])
+    monkeypatch.setattr(ConfigResolver, "_fetch_managed_url", lambda self, url, timeout: next(replies))
+    assert ConfigResolver().resolve().permissions == {}
+    assert ConfigResolver().resolve().permissions == {"bash:x": "deny"}
+
+
+@pytest.mark.parametrize("text, noted", [
+    ("permissions: {'read:*': deny}\n", True),
+    ("agents: {a: {role: r, permissions: {'read:*': deny}}}\n", True),
+    ("agents: {a: {role: r}}\n", False),
+    ("- a\n", False),
+    ("a: [\n", False),
+])
+@pytest.mark.parametrize("older_core", [True, False])
+def test_workflow_run_notes_file_permissions_an_older_core_ignores(monkeypatch, caplog, text, noted, older_core):
+    from typer.testing import CliRunner
+
+    from praisonai_code.cli.app import app, register_commands
+
+    register_commands()
+    with open("w.yaml", "w") as f:
+        f.write(text)
+    if older_core:
+        monkeypatch.delattr("praisonaiagents.permissions.manager.attach_file_permissions")
+    ran = []
+    monkeypatch.setattr("praisonai_code._wrapper_bridge.run_wrapper_command", lambda argv, **k: ran.append(argv))
+    result = CliRunner().invoke(app, ["workflow", "run", "w.yaml"])
+    assert ran, result.output
+    assert ("Upgrade praisonaiagents" in caplog.text) is (noted and older_core)
 
 
 @pytest.fixture

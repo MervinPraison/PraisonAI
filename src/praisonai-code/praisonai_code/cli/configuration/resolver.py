@@ -77,7 +77,8 @@ _MANAGED_ALLOWED_SCHEMES = ("https", "http")
 
 
 # Data and warnings of each managed URL fetched in this process, so that a command
-# that resolves its config several times fetches it once.
+# that resolves its config several times fetches it once. The third item names the
+# command that a failed or empty fetch is remembered for; the next one fetches again.
 _managed_fetches: Dict[str, tuple] = {}
 
 
@@ -471,6 +472,7 @@ class ConfigResolver:
         self.cwd = Path(cwd) if cwd else Path.cwd()
         self.strict = strict
         self._cache: Optional[ResolvedConfig] = None
+        self._managed_fetch_failed = False  # the last fetch served no data or the last good copy
 
     def _validate(self, data: Dict[str, Any], source: Optional[str] = None) -> None:
         """Validate a loaded config dict; warn (or raise in strict mode)."""
@@ -773,6 +775,7 @@ class ConfigResolver:
         failure falls back to the last good on-disk cache, else ``None`` so the
         managed layer is simply skipped (offline == local-only behaviour).
         """
+        self._managed_fetch_failed = False
         cache_path = self._managed_cache_path(url)
         data: Optional[Dict[str, Any]] = None
 
@@ -809,6 +812,7 @@ class ConfigResolver:
             return data
 
         # Fetch failed: fall back to the cached last-good copy if present.
+        self._managed_fetch_failed = True
         if cache_path.exists():
             try:
                 cached = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -861,12 +865,18 @@ class ConfigResolver:
         url = spec.get("url")
         if url:
             timeout = float(spec.get("timeout", 3.0))
-            if str(url) not in _managed_fetches:
+            from ..features._approval_bridge import running_command
+            command = running_command()
+            known = _managed_fetches.get(str(url))
+            if known is None or known[2] not in (None, command):
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
                     fetched = self._fetch_managed_url(str(url), timeout)
-                _managed_fetches[str(url)] = fetched, [str(w.message) for w in caught]
-            url_data, messages = copy.deepcopy(_managed_fetches[str(url)])
+                failed = not fetched or self._managed_fetch_failed
+                only_for = (command or object()) if failed else None
+                known = fetched, [str(w.message) for w in caught], only_for
+                _managed_fetches[str(url)] = known
+            url_data, messages = copy.deepcopy(known[:2])
             for message in messages:
                 warnings.warn(message, UserWarning, stacklevel=2)
             if url_data:
