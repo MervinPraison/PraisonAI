@@ -1711,8 +1711,8 @@ def _edit_channel(
 ) -> None:
     """Run one validated channel edit, mapping failures to CLI exits (#6079)."""
     import os
-    import yaml
 
+    from praisonai_bot.bots._config_compose import load_composed_yaml
     from praisonai_bot.gateway.admin import _editable_channels, edit_gateway_channel
 
     # ``gateway channels --config X <cmd>`` applies to the subcommand too.
@@ -1720,8 +1720,11 @@ def _edit_channel(
     if not os.path.exists(config):
         print(f"Error: Config file not found: {config}")
         raise typer.Exit(1)
-    with open(config) as fh:
-        exists = name in _editable_channels(yaml.safe_load(fh) or {})
+    try:
+        exists = name in _editable_channels(load_composed_yaml(config) or {})
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        raise typer.Exit(1) from exc
     if must_exist and not exists:
         print(f"Error: channel {name!r} is not configured in {config}")
         raise typer.Exit(1)

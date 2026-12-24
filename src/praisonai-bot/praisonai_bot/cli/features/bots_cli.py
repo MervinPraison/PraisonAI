@@ -1203,9 +1203,8 @@ class BotHandler:
             )
         
         try:
-            import yaml
-            with open(resolved_path, "r") as f:
-                config = yaml.safe_load(f)
+            from ...bots._config_compose import load_composed_yaml
+            config = load_composed_yaml(resolved_path)
             
             # Support both list-style and dict-style YAML agents
             agent_config = None
