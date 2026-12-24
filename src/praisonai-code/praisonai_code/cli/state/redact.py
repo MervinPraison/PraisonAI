@@ -94,6 +94,8 @@ _QUOTES = {q: re.compile(rf"(?<!\\)(\\*){q}|[\r\n]") for q in "'\""}
 # What may follow a closing quote, and what may stand before an opening one.
 _SEPARATOR = re.compile(r"[\s,;:)\]}>|&`'\"\\]|\.(?:\s|\Z)|\Z")
 _BEFORE_OPENER = re.compile(r"[\s,(\[{<]")
+_REST = re.compile(r"[^\r\n]*")
+_LAST_LINE = re.compile(r'\\.|"')
 _MIN_VALUE = 8
 
 # Extra high-signal shapes only masked under ``strict`` — broader by design, so
@@ -256,19 +258,28 @@ def _pattern_spans(
 def _lines_spans(text: str) -> List[Tuple[int, int, str]]:
     """Return the pairs with a value in double quotes that goes over more than one line."""
     spans: List[Tuple[int, int, str]] = []
-    pos = 0
+    pos = line = 0
     while match := _LINES_VALUE.search(text, pos):
         pos = match.start("value")
         value = match["value"]
         if len(value) < _MIN_VALUE or not ("\n" in value or "\r" in value):
             continue
-        # In ``input("Password: ")`` the quote after the name closes a text. In the
-        # same way, a quote before a word opens the next one.
-        line = max(text.rfind("\n", 0, match.start()), text.rfind("\r", 0, match.start())) + 1
-        if text.count('"', line, match.start()) % 2 or not _SEPARATOR.match(text, match.end()):
+        # In ``input("Password: ")`` the quote after the name closes a text.
+        line = max(line, *(text.rfind(c, line, match.start()) + 1 for c in "\r\n"))
+        if text.count('"', line, match.start()) % 2:
             continue
-        spans.append((*match.span(), "secret"))
-        pos = match.end()
+        # Other quotes on the last line: in ``name=" x"`` they are a value of their own,
+        # in ``a "b" c"`` the last one closes this value.
+        end = match.end()
+        others = [m.end() for m in _LAST_LINE.finditer(text, end, _REST.match(text, end).end()) if m[0] == '"']
+        if not _SEPARATOR.match(text, end):
+            if not others or len(others) % 2:
+                continue
+            end = others[-1]
+        elif value.endswith(("=", ":")) and len(others) % 2:
+            continue
+        spans.append((match.start(), end, "secret"))
+        pos = end
     return spans
 
 

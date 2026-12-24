@@ -463,7 +463,11 @@ def test_long_quoted_values_are_scanned_in_linear_time(unit):
     ("pwd=x\nPublic notice", "pwd=x\nPublic notice"),
     ("token: |+\nhunter2secret9\ndone", "[redacted:secret:1]\ndone"),
     ("token: `\nhunter2secret9\ndone", "[redacted:secret:1]\ndone"),
+    ('password="hunter\nnotes\nHe said "hi" to all" done', "[redacted:secret:1] done"),
+    ('secret_key="MIIBhunter\nabcdefg=" done', "[redacted:secret:1] done"),
+    ('password="hunter\nnotes" name="x"', '[redacted:secret:1] name="x"'),
     *[(text, text) for text in (
+        'token="abcdefg\nuser=" bob"',
         'pw = input("Password: ")\nhost = input("Host: ")',
         'if line.startswith("token="):\n    user = parse(line)\n    log("ok")',
         'echo -n "Enter password: "\nread pw; echo "" "done"',
