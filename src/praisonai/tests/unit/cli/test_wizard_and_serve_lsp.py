@@ -56,6 +56,24 @@ def test_wizard_files_are_valid_whatever_is_typed(monkeypatch, tmp_path):
     assert "praisonaiagents[llm]" in (tmp_path / "demo" / "README.md").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("provider, key, typed, expected", [
+    ("1", "sk-typed\n", "gpt-6-luna", "gpt-6-luna"),
+    ("2", "sk-typed\n", "claude-opus-5-6", "anthropic/claude-opus-5-6"),
+    ("3", "sk-typed\n", "gemini-3.8-flash", "gemini/gemini-3.8-flash"),
+    ("4", "", "qwen3:8b", "ollama/qwen3:8b"),
+    ("4", "", "ollama_chat/qwen3:8b", "ollama_chat/qwen3:8b"),
+])
+def test_wizard_sends_a_typed_model_to_the_chosen_provider(monkeypatch, tmp_path, provider, key, typed, expected):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f"demo\n{provider}\n{key}{typed}\n\n\n\n\n"))
+
+    assert _run(monkeypatch, "wizard") == 0
+
+    agent = yaml.safe_load((tmp_path / "demo" / "agents.yaml").read_text(encoding="utf-8"))["agents"][0]
+    assert agent["llm"] == expected
+    assert f"model={expected!r}" in (tmp_path / "demo" / "main.py").read_text(encoding="utf-8")
+
+
 def test_generated_main_uses_the_typed_key(monkeypatch, tmp_path):
     from praisonai_code.cli.features.wizard import OnboardingWizard
 

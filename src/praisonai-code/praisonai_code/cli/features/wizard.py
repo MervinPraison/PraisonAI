@@ -96,10 +96,12 @@ class OnboardingWizard:
             "litellm": "gpt-6-luna",
         }
         
-        model = Prompt.ask(
-            "Model",
-            default=model_defaults.get(self.config["provider"], "gpt-6-luna"),
-        )
+        default_model = model_defaults[self.config["provider"]]
+        model = Prompt.ask("Model", default=default_model)
+        # A name typed without its provider needs the same prefix.
+        prefix, slash, _ = default_model.partition("/")
+        if slash and "/" not in model:
+            model = f"{prefix}/{model}"
         self.config["model"] = model
         
         console.print("\n[bold]Agent Configuration:[/bold]")
@@ -220,7 +222,7 @@ def main():
     agent = Agent(
         name={self.config['agent_name']!r},
         instructions={self.config['agent_role']!r},
-        llm={self.config['model']!r},
+        model={self.config['model']!r},
         memory={self.config.get('use_memory', True)},
     )
     
