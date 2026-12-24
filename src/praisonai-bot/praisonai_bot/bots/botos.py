@@ -1320,7 +1320,9 @@ class BotOS:
                 session = self._find_session_manager(bot)
                 if session is not None and hasattr(session, "_delivery_router"):
                     session._delivery_router = self._delivery_router
-                acct = getattr(bot, "_account", None)
+                acct = getattr(bot, "_routing_account", None)
+                if acct is None and isinstance(bot, Bot):
+                    acct = getattr(bot, "_account", None)
                 if acct is None and "/" in platform:
                     acct = platform.split("/", 1)[1] or None
                 if acct and session is not None and hasattr(session, "_account"):

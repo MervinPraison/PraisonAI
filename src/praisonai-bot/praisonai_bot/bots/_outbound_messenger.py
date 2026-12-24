@@ -36,6 +36,7 @@ from praisonaiagents.gateway import (
 from .delivery import (
     DeliveryRouter,
     SessionSource,
+    _format_route_key,
     _split_platform_account,
 )
 from ._outbound_media import (
@@ -254,14 +255,16 @@ class BotOutboundMessenger:
         if origin is not None and str(origin.channel_id) == str(channel_id):
             orig_plat, orig_parsed_acct = _split_platform_account(origin.platform or "")
             orig_acct = getattr(origin, "account", None) or orig_parsed_acct
-            if orig_plat == target_plat:
-                if (orig_acct or "").lower() == (target_acct or "").lower():
+            orig_bot = self._router.adapter_for(origin)
+            target_bot = self._router._lookup_bot(target_plat, target_acct)
+            if orig_bot is not None and target_bot is not None:
+                if target_bot is orig_bot:
                     return True
-                if not target_acct and orig_acct:
-                    orig_bot = self._router.adapter_for(origin)
-                    target_bot = self._router._lookup_bot(target_plat, None)
-                    if orig_bot is not None and target_bot is orig_bot:
-                        return True
+            elif orig_bot is None and orig_plat == target_plat:
+                orig_key = _format_route_key(orig_plat, orig_acct).lower()
+                target_key = _format_route_key(target_plat, target_acct).lower()
+                if orig_key == target_key:
+                    return True
         try:
             return bool(self._router.directory.has_channel(platform, str(channel_id)))
         except Exception as e:  # pragma: no cover — defensive, fail closed

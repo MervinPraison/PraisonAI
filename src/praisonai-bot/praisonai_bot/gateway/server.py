@@ -256,6 +256,31 @@ class _ChannelBotOS:
     def list_bots(self) -> List[str]:
         return list(self._channel_bots.keys())
 
+    def _get_origin_bot(
+        self, platform: str, account: Optional[str] = None
+    ) -> Optional[Any]:
+        """Resolve a receiving channel by its exact stamped registry key before
+        falling back to standard lookup, so conflicting bare (``work``) and
+        qualified (``telegram/work``) siblings can both reply to their own
+        ``origin`` (#7863)."""
+        plat_low = platform.strip().lower()
+        if account:
+            acct_low = account.strip().lower()
+            for name, candidate in self._channel_bots.items():
+                if name.lower() != acct_low:
+                    continue
+                bot_plat = getattr(candidate, "platform", None)
+                if bot_plat and str(bot_plat).lower() != plat_low:
+                    continue
+                return candidate
+            return self.get_bot(platform, account=account)
+        for name, candidate in self._channel_bots.items():
+            if name.lower() == plat_low:
+                bot_plat = getattr(candidate, "platform", None)
+                if not bot_plat or str(bot_plat).lower() == plat_low:
+                    return candidate
+        return self.get_bot(platform)
+
     def get_bot(
         self, platform: str, *, account: Optional[str] = None
     ) -> Optional[Any]:
@@ -8836,15 +8861,51 @@ class WebSocketGateway:
 
     # ── Scheduled delivery ────────────────────────────────────────────
 
-    @staticmethod
-    def _qualify_delivery_channel(channel: str, account: Optional[str]) -> str:
-        """Combine ``channel`` and ``account`` without doubling a ``<channel>/`` prefix."""
+    def _qualify_delivery_channel(self, channel: str, account: Optional[str]) -> str:
+        """Combine ``channel`` and ``account`` into an unambiguous delivery head.
+
+        Avoids doubling a ``<channel>/`` prefix for nested channels like
+        ``telegram/team/work``, while keeping conflicting bare (``work``) and
+        qualified (``telegram/work``) siblings distinct and reusable
+        (``work`` vs ``telegram/telegram/work``).
+        """
         if not account or not channel or "/" in channel:
             return channel
         acct = str(account).strip()
         if not acct:
             return channel
-        if acct.lower().startswith(f"{channel.strip().lower()}/"):
+        chan_low = channel.strip().lower()
+        prefix = f"{chan_low}/"
+        if acct.lower().startswith(prefix):
+            bare_low = acct[len(prefix):].lower()
+            if "/" not in bare_low and any(
+                name.lower() == bare_low
+                and (
+                    not getattr(cand, "platform", None)
+                    or str(getattr(cand, "platform", "")).strip().lower() == chan_low
+                )
+                for name, cand in self._channel_bots.items()
+            ):
+                return f"{channel}/{acct}"
+            return acct
+        qual_low = f"{prefix}{acct.lower()}"
+        has_bare = any(
+            name.lower() == acct.lower()
+            and (
+                not getattr(cand, "platform", None)
+                or str(getattr(cand, "platform", "")).strip().lower() == chan_low
+            )
+            for name, cand in self._channel_bots.items()
+        )
+        has_qual = any(
+            name.lower() == qual_low
+            and (
+                not getattr(cand, "platform", None)
+                or str(getattr(cand, "platform", "")).strip().lower() == chan_low
+            )
+            for name, cand in self._channel_bots.items()
+        )
+        if has_bare and has_qual:
             return acct
         return f"{channel}/{acct}"
 

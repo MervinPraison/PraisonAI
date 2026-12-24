@@ -615,9 +615,13 @@ class DeliveryRouter:
 
         When ``account`` is specified, resolves that exact account and fails
         closed (returns ``None``) rather than falling back to a sibling account
-        on the same platform. An unnamed receiving account can use its exact
-        registration without making a bare platform target unambiguous.
+        on the same platform. An unnamed or bare-conflicting receiving account
+        can use its exact registration without making ambiguous targets resolve.
         """
+        if receiving:
+            get_origin = getattr(self._botos, "_get_origin_bot", None)
+            if callable(get_origin):
+                return get_origin(platform, account)
         if account:
             # Prefer registries whose get_bot accepts ``account=`` (BotOS, _ChannelBotOS).
             try:
@@ -638,6 +642,56 @@ class DeliveryRouter:
             if callable(get_default_origin):
                 return get_default_origin(platform)
         return self._botos.get_bot(platform)
+
+    def _reusable_route_key(
+        self,
+        platform: str,
+        account: Optional[str],
+        bot: Optional[Any] = None,
+    ) -> str:
+        """Return a route head that resolves back to ``bot`` via ``_lookup_bot``.
+
+        Normally ``_format_route_key(platform, account)`` is already reusable
+        (e.g. ``telegram/team/work``). When conflicting bare (``work``) and
+        qualified (``telegram/work``) gateway channels exist on one platform,
+        or an unnamed default bot shares a platform with a named sibling,
+        this returns an exact, unambiguous head (``work``,
+        ``telegram/telegram/work``, or ``telegram/telegram``) that resolves
+        directly back to ``bot``.
+        """
+        default_key = _format_route_key(platform, account)
+        if bot is None:
+            return default_key
+        def_plat, def_acct = _split_platform_account(default_key)
+        if self._lookup_bot(def_plat, def_acct) is bot:
+            return default_key
+
+        candidates: list[str] = []
+        for raw in (
+            account,
+            getattr(bot, "_routing_account", None),
+            getattr(bot, "_channel_name", None),
+        ):
+            if not raw:
+                continue
+            val = str(raw).strip()
+            if not val:
+                continue
+            candidates.append(val)
+            candidates.append(f"{platform}/{val}")
+        if account is None:
+            candidates.append(f"{platform}/{platform}")
+
+        seen: set[str] = set()
+        for cand in candidates:
+            low = cand.lower()
+            if low in seen:
+                continue
+            seen.add(low)
+            c_plat, c_acct = _split_platform_account(cand)
+            if c_plat and self._lookup_bot(c_plat, c_acct) is bot:
+                return cand
+        return default_key
 
     def adapter_for(self, source: SessionSource) -> Optional[Any]:
         """Return the exact bot/adapter that received ``source`` (Issue #7863)."""
@@ -871,11 +925,13 @@ class DeliveryRouter:
         Resolve a target string to (platform, channel_id, thread_id).
 
         When an account is named (``platform/account:channel``) or carried on
-        ``origin.account``, the first element is ``platform/account``; single-
-        account targets continue to return bare ``platform``.
+        ``origin.account``, the first element is ``platform/account`` (or an
+        exact unambiguous registry head when bare and qualified siblings share
+        one name); single-account targets continue to return bare ``platform``.
         """
         platform, account, channel_id, thread_id = self._resolve_target(target, origin)
-        return (_format_route_key(platform, account), channel_id, thread_id)
+        bot = self._lookup_bot(platform, account, receiving=target == "origin")
+        return (self._reusable_route_key(platform, account, bot), channel_id, thread_id)
     
     async def _outbox_chunks(self, bot, text, payload, checkpoint):
         from ._chunk import _calculate_length, chunk_message, enforce_hard_cap
@@ -968,6 +1024,12 @@ class DeliveryRouter:
                 logger.warning(f"DeliveryRouter: platform '{route_key}' not available")
                 return False
             dead_key = _bot_scope_key(platform, account, bot)
+            dead_plat, dead_acct = _split_platform_account(dead_key)
+            if self._lookup_bot(dead_plat, dead_acct) is not bot:
+                reusable_key = self._reusable_route_key(platform, account, bot)
+                r_plat, r_acct = _split_platform_account(reusable_key)
+                if self._lookup_bot(r_plat, r_acct) is bot:
+                    dead_key = reusable_key
 
             # Outbound secret redaction (Issue #5055): the proactive/scheduled
             # path (agent ``send_message``, continuable deliveries) does NOT pass
@@ -1183,7 +1245,7 @@ class DeliveryRouter:
                 # MESSAGE_UNDELIVERED hook so operators can route the failure.
                 if permanent and self._notify_on_undelivered:
                     await self._notify_undelivered(
-                        platform, channel_id, text, send_err, account=account
+                        platform, channel_id, text, send_err, account=account, bot=bot
                     )
                 # Release the durable reservation (#4541) so a failed send stays
                 # retryable: with a durable store the key was claimed ``inflight``
@@ -1233,6 +1295,7 @@ class DeliveryRouter:
         error: BaseException,
         *,
         account: Optional[str] = None,
+        bot: Optional[Any] = None,
     ) -> None:
         """Close the loop on a permanently-undeliverable reply (issue #3297).
 
@@ -1247,9 +1310,11 @@ class DeliveryRouter:
         template = self._undelivered_template
         if template:
             try:
-                bot = self._lookup_bot(platform, account)
-                if bot is not None:
-                    result = await bot.send_message(channel_id, template)
+                resolved_bot = (
+                    bot if bot is not None else self._lookup_bot(platform, account)
+                )
+                if resolved_bot is not None:
+                    result = await resolved_bot.send_message(channel_id, template)
                     notice_delivered = result is not False
             except Exception:
                 logger.debug(
@@ -1407,9 +1472,8 @@ class DeliveryRouter:
             logger.debug("DeliveryRouter.react: cannot resolve '%s': %s", target, e)
             return ("no_route", target)
 
-        resolved = f"{_format_route_key(platform, account)}:{channel_id}"
-
         bot = self._lookup_bot(platform, account, receiving=target == "origin")
+        resolved = f"{self._reusable_route_key(platform, account, bot)}:{channel_id}"
         if not bot:
             return ("no_route", resolved)
 
@@ -1464,22 +1528,10 @@ class DeliveryRouter:
             )
             return ("no_route", target, "")
 
-        resolved = f"{_format_route_key(platform, account)}:{channel_id}"
-
         bot = self._lookup_bot(platform, account, receiving=target == "origin")
+        resolved = f"{self._reusable_route_key(platform, account, bot)}:{channel_id}"
         if not bot:
             return ("no_route", resolved, "")
-
-        if account is None and self._lookup_bot(platform, None) is not bot:
-            candidate_acct = (
-                getattr(bot, "_routing_account", None)
-                or getattr(bot, "_channel_name", None)
-                or platform
-            )
-            if candidate_acct:
-                cand_str = str(candidate_acct).strip()
-                if self._lookup_bot(platform, cand_str) is bot:
-                    resolved = f"{_format_route_key(platform, cand_str)}:{channel_id}"
 
         # Native thread primitives live on the underlying adapter, not the
         # user-facing ``Bot`` wrapper — unwrap it before dispatch (as react and
@@ -1617,8 +1669,8 @@ class DeliveryRouter:
             )
             return (None, "", target, "no_route")
 
-        resolved = f"{_format_route_key(platform, account)}:{channel_id}"
         bot = self._lookup_bot(platform, account, receiving=target == "origin")
+        resolved = f"{self._reusable_route_key(platform, account, bot)}:{channel_id}"
         if not bot:
             return (None, channel_id, resolved, "no_route")
 
