@@ -1187,7 +1187,7 @@ mod tests {
             let mut asked = Message::assistant("");
             asked.tool_calls = Some(vec![call]);
             let config = LlmConfig::new("m").base_url("http://gateway.local/v1");
-            let body = prepare(config, &[asked]).body;
+            let (_, body) = prepare(config, &[asked]);
             let call = &body["messages"][0]["tool_calls"][0];
             assert_eq!(call.get("extra_content"), expected);
         }
