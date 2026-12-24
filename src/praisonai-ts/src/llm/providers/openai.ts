@@ -11,6 +11,7 @@ import {
   isUnverifiedStreamError,
   warnUnverifiedStreamFallback,
 } from '../openai';
+import { isSchemaObject, toJsonSchema } from '../../schema/to-json-schema';
 import { BaseProvider } from './base';
 import type {
   ProviderConfig,
@@ -228,8 +229,10 @@ export class OpenAIProvider extends BaseProvider {
           type: 'json_schema',
           json_schema: {
             name: 'response',
-            schema: this.normalizeSchema(options.schema),
-            strict: true,
+            schema: isSchemaObject(options.schema) ? toJsonSchema(options.schema) : options.schema,
+            // Strict mode refuses optional fields and open objects, which a
+            // converted zod schema may have; your own JSON Schema stays strict.
+            strict: !isSchemaObject(options.schema),
           },
         },
       }, { signal: options.signal });
@@ -298,15 +301,5 @@ export class OpenAIProvider extends BaseProvider {
       case 'content_filter': return 'content_filter';
       default: return 'stop';
     }
-  }
-
-  private normalizeSchema(schema: any): any {
-    // If it's a Zod schema, convert to JSON schema
-    if (schema && typeof schema.parse === 'function' && typeof schema._def === 'object') {
-      // This is a Zod schema - we need zod-to-json-schema
-      // For now, throw an error suggesting to use JSON schema directly
-      throw new Error('Zod schemas require zod-to-json-schema. Please use JSON schema directly or install zod-to-json-schema.');
-    }
-    return schema;
   }
 }
