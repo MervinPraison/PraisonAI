@@ -158,6 +158,7 @@ export enum GatewayEventType {
   HEALTH = 'health',
   ERROR = 'error',
   BROADCAST = 'broadcast',
+  GATEWAY_DRAINING = 'gateway_draining',
 
   // Liveness events (application-level heartbeat, transport-agnostic)
   PING = 'ping',

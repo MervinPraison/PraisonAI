@@ -2,7 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -61,35 +61,16 @@ def test_failed_chunk_is_parked_without_the_sent_one(tmp_path):
     assert [(e.channel_id, e.reply_text) for e in bot._outbound_dlq.list()] == [("15550100", "efg")]
 
 
-class _Jid:
-    """Prints like neonize's JID protobuf."""
-
-    def __init__(self, user, server):
-        self.User, self.Server = user, server
-
-    def __str__(self):
-        return (f'User: "{self.User}"\nRawAgent: 0\nDevice: 0\nIntegrator: 0\n'
-                f'Server: "{self.Server}"\nIsEmpty: false\n')
+@pytest.mark.parametrize("server", ["g.us", "lid", "s.whatsapp.net"])
+def test_stored_jid_field_dump_is_read_as_its_address(server):
+    # Older versions stored str() of neonize's JID; its digits are no number.
+    dump = f'User: "15550100"\nRawAgent: 0\nDevice: 0\nIntegrator: 0\nServer: "{server}"\nIsEmpty: false\n'
+    assert WhatsAppWebAdapter._normalize_jid(dump) == f"15550100@{server}"
 
 
-@pytest.mark.parametrize("user, server", [
-    ("120363012345678901", "g.us"), ("987654321", "lid"), ("15550100", "s.whatsapp.net")])
-def test_chat_id_of_an_incoming_message_is_an_address(user, server):
-    bot, chat = WhatsAppBot(mode="web", respond_to_all=True), _Jid(user, server)
-    bot._agent, bot._session_mgr = object(), SimpleNamespace(chat=AsyncMock(return_value=""))
-
-    async def connect():
-        source = SimpleNamespace(Sender=chat, SenderAlt="", Chat=chat, IsFromMe=True, IsGroup=server == "g.us")
-        await adapter.call_args.kwargs["on_message"](SimpleNamespace(
-            Info=SimpleNamespace(MessageSource=source, ID="m", Timestamp=None),
-            Message=SimpleNamespace(conversation="hi")))
-        bot._is_running = False
-
-    with patch("praisonai_bot.bots._whatsapp_web_adapter.WhatsAppWebAdapter") as adapter:
-        adapter.return_value = SimpleNamespace(
-            has_saved_session=lambda: True, connect=connect, disconnect=AsyncMock(),
-            connected_at=0, is_connected=True)
-        asyncio.run(bot._start_web_mode())
-    assert bot._session_mgr.chat.await_args.kwargs["chat_id"] == f"{user}@{server}"
-    # A field dump stored by an older version is not read as a phone number.
-    assert WhatsAppWebAdapter._normalize_jid(str(chat)) == f"{user}@{server}"
+@pytest.mark.parametrize("name", ["team-2024", "family", ""])
+def test_a_name_is_not_sent_to_as_a_number(name):
+    adapter = WhatsAppWebAdapter()
+    adapter._client, adapter._is_connected = SimpleNamespace(send_message=AsyncMock()), True
+    assert asyncio.run(adapter.send_message(name, "report")) is None
+    adapter._client.send_message.assert_not_called()

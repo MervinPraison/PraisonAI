@@ -59,192 +59,34 @@ class TestCliBackendMigrationRule(unittest.TestCase):
         self.assertEqual(len(findings), 0)
     
     def test_top_level_cli_backend(self):
-        """Test detection of top-level cli_backend."""
-        config = {
-            "framework": "praisonai", 
-            "cli_backend": "claude-code",
-            "topic": "testing"
-        }
-        
-        findings = self.rule.collect_findings(config)
-        self.assertEqual(len(findings), 1)
-        
-        finding = findings[0]
+        """A top-level cli_backend is read by nothing: say so and where it belongs."""
+        config = {"framework": "praisonai", "cli_backend": "claude-code", "topic": "testing"}
+
+        finding, = self.rule.collect_findings(config)
         self.assertEqual(finding.rule_id, "cli_backend_migration")
         self.assertEqual(finding.severity, "warning")
         self.assertIn("cli_backend: claude-code", finding.message)
-        self.assertEqual(finding.context["field"], "cli_backend")
-        self.assertEqual(finding.context["value"], "claude-code")
-        self.assertEqual(finding.context["location"], "root")
-    
-    def test_role_level_cli_backend(self):
-        """Test detection of role-level cli_backend."""
-        config = {
-            "framework": "praisonai",
-            "topic": "testing",
-            "roles": {
-                "coder": {
-                    "role": "Code refactorer",
-                    "goal": "Refactor code",
-                    "backstory": "Expert coder",
-                    "cli_backend": "claude-code"
-                },
-                "reviewer": {
-                    "role": "Code reviewer",
-                    "goal": "Review code", 
-                    "backstory": "Expert reviewer"
-                }
-            }
-        }
-        
-        findings = self.rule.collect_findings(config)
-        self.assertEqual(len(findings), 1)
-        
-        finding = findings[0]
-        self.assertEqual(finding.rule_id, "cli_backend_migration")
-        self.assertEqual(finding.severity, "warning")
-        self.assertIn("cli_backend: claude-code", finding.message)
-        self.assertIn("role 'coder'", finding.message)
-        self.assertEqual(finding.context["location"], "roles.coder")
-    
-    def test_multiple_cli_backends(self):
-        """Test detection of multiple cli_backend configurations."""
-        config = {
-            "framework": "praisonai",
-            "cli_backend": "claude-code", 
-            "topic": "testing",
-            "roles": {
-                "coder": {
-                    "role": "Code refactorer",
-                    "cli_backend": "openai-gpt"
-                },
-                "reviewer": {
-                    "role": "Code reviewer",
-                    "cli_backend": "anthropic"
-                }
-            }
-        }
-        
-        findings = self.rule.collect_findings(config)
-        self.assertEqual(len(findings), 3)
-        
-        # Check all findings are from the same rule
-        for finding in findings:
-            self.assertEqual(finding.rule_id, "cli_backend_migration")
-            self.assertEqual(finding.severity, "warning")
-    
-    def test_apply_fix_top_level(self):
-        """Test applying fix to top-level cli_backend."""
-        config = {
-            "framework": "praisonai",
-            "cli_backend": "claude-code",
-            "topic": "testing"
-        }
-        
-        result = self.rule.apply_fix(config)
-        
-        # cli_backend should be removed
-        self.assertNotIn("cli_backend", result)
-        
-        # models.default.runtime should be set
-        self.assertIn("models", result)
-        self.assertIn("default", result["models"])
-        self.assertEqual(result["models"]["default"]["runtime"], "claude-code")
-        
-        # Other fields should remain
-        self.assertEqual(result["framework"], "praisonai")
-        self.assertEqual(result["topic"], "testing")
-    
-    def test_apply_fix_role_level(self):
-        """Test applying fix to role-level cli_backend."""
-        config = {
-            "framework": "praisonai", 
-            "topic": "testing",
-            "roles": {
-                "coder": {
-                    "role": "Code refactorer",
-                    "cli_backend": "claude-code",
-                    "goal": "Refactor code"
-                }
-            }
-        }
-        
-        result = self.rule.apply_fix(config)
-        
-        # Role cli_backend should be removed
-        self.assertNotIn("cli_backend", result["roles"]["coder"])
-        
-        # Role models.default.runtime should be set
-        role = result["roles"]["coder"]
-        self.assertIn("models", role)
-        self.assertIn("default", role["models"])
-        self.assertEqual(role["models"]["default"]["runtime"], "claude-code")
-        
-        # Other role fields should remain
-        self.assertEqual(role["role"], "Code refactorer")
-        self.assertEqual(role["goal"], "Refactor code")
-    
-    def test_apply_fix_preserves_existing_models(self):
-        """Test that existing models config is preserved when applying fix."""
-        config = {
-            "framework": "praisonai",
-            "cli_backend": "claude-code",
-            "models": {
-                "default": {
-                    "provider": "anthropic",
-                    "model": "claude-3-sonnet"
-                }
-            }
-        }
-        
-        result = self.rule.apply_fix(config)
-        
-        # Existing models config should be preserved
-        models = result["models"]["default"]
-        self.assertEqual(models["provider"], "anthropic")
-        self.assertEqual(models["model"], "claude-3-sonnet")
-        
-        # Runtime should be added
-        self.assertEqual(models["runtime"], "claude-code")
-        
-        # cli_backend should be removed
-        self.assertNotIn("cli_backend", result)
-    
-    def test_backend_mapping(self):
-        """Test that backend values are mapped correctly."""
-        test_cases = [
-            ("claude-code", "claude-code"),
-            ("openai-gpt", "openai-gpt"),
-            ("anthropic", "anthropic"),
-            ("unknown-backend", "unknown-backend")  # Unmapped values pass through
-        ]
-        
-        for input_backend, expected_runtime in test_cases:
-            config = {"cli_backend": input_backend}
-            result = self.rule.apply_fix(config)
-            
-            actual_runtime = result["models"]["default"]["runtime"]
-            self.assertEqual(actual_runtime, expected_runtime)
-    
-    def test_idempotent_fix(self):
-        """Test that applying fix multiple times is idempotent."""
-        config = {
-            "framework": "praisonai",
-            "cli_backend": "claude-code"
-        }
-        
-        # Apply fix once
-        result1 = self.rule.apply_fix(config)
-        
-        # Apply fix again
-        result2 = self.rule.apply_fix(result1)
-        
-        # Should be identical
-        self.assertEqual(result1, result2)
-        
-        # Should have no findings after migration
-        findings = self.rule.collect_findings(result2)
-        self.assertEqual(len(findings), 0)
+        self.assertIn("each role or agent", finding.fix_description)
+        self.assertEqual(finding.context, {"field": "cli_backend", "value": "claude-code", "location": "root"})
+
+    def test_working_cli_backend_is_not_reported(self):
+        """On a role or agent the setting works and has no replacement."""
+        for section in ("roles", "agents"):
+            config = {section: {"coder": {"role": "Coder", "cli_backend": "claude-code"}}}
+            self.assertEqual(self.rule.collect_findings(config), [])
+
+    def test_fix_never_changes_a_cli_backend(self):
+        """The fix neither removes a setting nor writes a runtime that nothing reads."""
+        role = {"role": "Coder", "llm": "gpt-4o-mini", "cli_backend": {"id": "claude-code"}}
+        for config in (
+            {"cli_backend": "claude-code"},
+            {"roles": {"coder": role}},
+            {"agents": {"coder": role}},
+            {"cli_backend": "codex-cli", "roles": {"coder": role}, "models": {"default": {"model": "m"}}},
+        ):
+            fixed = self.rule.apply_fix(config)
+            self.assertEqual(fixed, config)
+            self.assertIsNot(fixed, config)
 
 
 class TestDoctorRulesRegistry(unittest.TestCase):
@@ -289,7 +131,7 @@ class TestDoctorRulesRegistry(unittest.TestCase):
         self.registry.register_rule(rule)
         
         findings = self.registry.collect_all_findings(config)
-        self.assertEqual(len(findings), 2)
+        self.assertEqual([f.context["location"] for f in findings], ["root"])
     
     def test_apply_all_fixes(self):
         """Test applying fixes from all rules."""
@@ -300,11 +142,7 @@ class TestDoctorRulesRegistry(unittest.TestCase):
         rule = CliBackendMigrationRule()
         self.registry.register_rule(rule)
         
-        result = self.registry.apply_all_fixes(config)
-        
-        # Should be migrated
-        self.assertNotIn("cli_backend", result)
-        self.assertEqual(result["models"]["default"]["runtime"], "claude-code")
+        self.assertEqual(self.registry.apply_all_fixes(config), config)
 
 
 class _RaisingRule:
@@ -354,16 +192,30 @@ class _CollectRaisingRule:
         return config
 
 
+class _RenameRule:
+    """A rule that renames a field, to exercise a normal repair."""
+
+    rule_id = "rename_rule"
+
+    def collect_findings(self, config: Dict[str, Any]):
+        if "old_name" in config:
+            return [Finding(rule_id=self.rule_id, severity="warning", message="old name")]
+        return []
+
+    def apply_fix(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        return {("name" if key == "old_name" else key): value for key, value in config.items()}
+
+
 class TestRepairPlanSafetyRails(unittest.TestCase):
     """Test the RepairPlan safety contract on the registry."""
 
     def setUp(self):
         self.registry = DoctorRulesRegistry()
-        self.registry.register_rule(CliBackendMigrationRule())
+        self.registry.register_rule(_RenameRule())
 
     def test_dry_run_does_not_mutate_input(self):
         """Dry-run must never mutate the caller's config."""
-        config = {"cli_backend": "claude-code"}
+        config = {"old_name": "x"}
         original = dict(config)
 
         plan = self.registry.plan_fixes(config, dry_run=True)
@@ -371,29 +223,27 @@ class TestRepairPlanSafetyRails(unittest.TestCase):
         self.assertEqual(config, original)
         self.assertIsInstance(plan, RepairPlan)
         self.assertFalse(plan.applied)
-        self.assertNotIn("cli_backend", plan.config)
-        self.assertEqual(plan.config["models"]["default"]["runtime"], "claude-code")
+        self.assertEqual(plan.config, {"name": "x"})
 
     def test_plan_records_diffs(self):
         """Every applied rule records a before/after diff."""
-        config = {"cli_backend": "claude-code"}
+        config = {"old_name": "x"}
         plan = self.registry.plan_fixes(config)
 
         self.assertTrue(plan.has_changes)
         self.assertEqual(len(plan.diffs), 1)
         diff = plan.diffs[0]
         self.assertIsInstance(diff, ConfigDiff)
-        self.assertEqual(diff.rule_id, "cli_backend_migration")
-        self.assertIn("cli_backend", diff.before)
-        self.assertNotIn("cli_backend", diff.after)
+        self.assertEqual(diff.rule_id, "rename_rule")
+        self.assertEqual((diff.before, diff.after), ({"old_name": "x"}, {"name": "x"}))
 
     def test_unified_diff_renders(self):
         """Diff preview renders a non-empty unified diff."""
-        config = {"cli_backend": "claude-code"}
+        config = {"old_name": "x"}
         plan = self.registry.plan_fixes(config)
         rendered = plan.render_diffs()
-        self.assertIn("cli_backend", rendered)
-        self.assertIn("runtime", rendered)
+        self.assertIn('-  "old_name": "x"', rendered)
+        self.assertIn('+  "name": "x"', rendered)
 
     def test_no_findings_no_changes(self):
         """Clean config yields an empty plan with no diffs."""
@@ -405,9 +255,9 @@ class TestRepairPlanSafetyRails(unittest.TestCase):
 
     def test_re_validation_reports_residuals(self):
         """After applying, residual findings are re-collected."""
-        config = {"cli_backend": "claude-code"}
+        config = {"old_name": "x"}
         plan = self.registry.plan_fixes(config)
-        # cli_backend migration is idempotent -> no residuals left
+        # the rename is idempotent -> no residuals left
         self.assertEqual(plan.residual_findings, [])
 
     def test_refuse_on_unrecoverable(self):
@@ -432,7 +282,7 @@ class TestRepairPlanSafetyRails(unittest.TestCase):
         import os
         import tempfile
 
-        config = {"cli_backend": "claude-code"}
+        config = {"old_name": "x"}
         with tempfile.TemporaryDirectory() as tmp:
             backup_path = os.path.join(tmp, "cfg.bak.json")
 
@@ -453,11 +303,10 @@ class TestRepairPlanSafetyRails(unittest.TestCase):
 
     def test_apply_all_fixes_backward_compatible(self):
         """apply_all_fixes still returns a plain dict."""
-        config = {"cli_backend": "claude-code"}
+        config = {"old_name": "x"}
         result = self.registry.apply_all_fixes(config)
         self.assertIsInstance(result, dict)
-        self.assertNotIn("cli_backend", result)
-        self.assertEqual(result["models"]["default"]["runtime"], "claude-code")
+        self.assertEqual(result, {"name": "x"})
 
     def test_in_place_rule_change_recorded(self):
         """A rule that mutates-and-returns its arg still records a diff/change."""
@@ -499,7 +348,7 @@ class TestRepairPlanSafetyRails(unittest.TestCase):
 
     def test_apply_with_changes_marked_applied(self):
         """apply mode that changes config reports applied=True."""
-        config = {"cli_backend": "claude-code"}
+        config = {"old_name": "x"}
         plan = self.registry.plan_fixes(config, dry_run=False)
         self.assertTrue(plan.has_changes)
         self.assertTrue(plan.applied)
@@ -513,7 +362,7 @@ class TestRepairPlanSafetyRails(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             os.chdir(tmp)
             try:
-                config = {"cli_backend": "claude-code"}
+                config = {"old_name": "x"}
                 p1 = self.registry.plan_fixes(config, dry_run=False, backup=True)
                 p2 = self.registry.plan_fixes(config, dry_run=False, backup=True)
                 self.assertIsNotNone(p1.backup_path)

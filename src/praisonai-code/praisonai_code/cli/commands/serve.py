@@ -390,24 +390,19 @@ def serve_acp(
 
 @app.command("lsp")
 def serve_lsp(
-    language: str = typer.Option("python", "--language", "-l", help="Language server type"),
+    language: Optional[str] = typer.Option(None, "--language", "-l", help="Language server type"),
 ):
-    """Start Language Server Protocol server.
+    """Start Language Server Protocol server (same as ``praisonai lsp start``).
     
     Examples:
         praisonai serve lsp
         praisonai serve lsp --language python
     """
-    output = get_output_controller()
-    
-    try:
-        from praisonai_code.cli.features.lsp_cli import handle_lsp_command
-        import argparse
-        args = argparse.Namespace(lsp_command="start", language=language)
-        handle_lsp_command(args)
-    except ImportError as e:
-        output.print_error(f"LSP module not available: {e}")
-        raise typer.Exit(4)
+    from .lsp import lsp_start
+
+    # Pass every option: called directly, Typer defaults would arrive as
+    # OptionInfo objects.
+    lsp_start(workspace=".", language=language, json_output=False)
 
 
 @app.command("ui")

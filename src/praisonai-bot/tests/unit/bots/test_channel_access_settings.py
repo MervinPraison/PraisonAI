@@ -15,8 +15,13 @@ UUID_1, UUID_2 = "9b2f0c1e-0000-4000-8000-00000000000a", "9b2f0c1e-0000-4000-800
 
 @pytest.fixture(autouse=True)
 def _isolated_home(monkeypatch, tmp_path):
+    from praisonai_bot.gateway import pairing
+
     monkeypatch.setenv("HOME", str(tmp_path))
+    # Resolved when the module is imported, which may be before this fixture runs.
+    monkeypatch.setattr(pairing, "_DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "fixture")  # else a gateway saves and exports a new one
     # Platform settings that a file may leave to the environment.
     for key, value in {"SLACK_APP_TOKEN": "xapp-t", "SIGNAL_ACCOUNT": "+1", "WHATSAPP_PHONE_NUMBER_ID": "1",
                        "WHATSAPP_VERIFY_TOKEN": "v"}.items():
@@ -44,8 +49,7 @@ def _assert_applied(bot):
     from praisonai_bot.bots._unknown_user import is_sender_allowed
 
     assert is_sender_allowed(bot, "1", "c")
-    # On Signal a user list takes precedence over ``allow``.
-    assert is_sender_allowed(bot, "55", "c") is (bot.platform != "signal")
+    assert is_sender_allowed(bot, "55", "c")  # ``allow`` admits users who are not listed
     assert not is_sender_allowed(bot, "2", "c") and not is_sender_allowed(bot, "9", "c")
     assert bot.fire_message_received(_message("9"))["drop"]
     assert not bot.fire_message_received(_message("55"))["drop"]
@@ -732,7 +736,11 @@ def test_signal_allowed_channels_cover_groups_and_listed_users(access):
     ({"allowed_users": ["15550009"]}, False),
     ({"allowed_users": ["15550009"], "owner_user_id": "+15550001"}, True),
     ({"allowed_users": ["15550009"], "owner_user_id": UUID_1}, True),
-    ({"allowed_users": ["15550009"], "unknown_user_policy": "allow"}, False),
+    ({"allowed_users": ["15550009"], "unknown_user_policy": "allow"}, True),
+    ({"allowed_users": ["15550009"], "unknown_user_policy": "allow",
+      "metadata": {"blocklist": ["15550001"]}}, False),
+    ({"allowed_users": ["15550009"], "unknown_user_policy": "pair"}, False),
+    ({"allowed_users": ["15550009"], "metadata": {"deny_unknown_users": True}}, False),
     ({"allowed_users": ["15550009"], "owner_user_id": "+15550001",
       "metadata": {"blocklist": ["15550001"]}}, False),
     ({"owner_user_id": "+15550001", "metadata": {"deny_unknown_users": True}}, True),
@@ -812,3 +820,125 @@ def test_command_buttons_tell_the_user_about_a_refusal(platform):
         sent = event.followup.send.await_args
         assert "not permitted" in sent.args[0] and sent.kwargs["ephemeral"]
     bot._command_handlers["deploy"].assert_not_awaited()
+
+
+def _telegram_admits(bot, sender, chat):
+    from praisonai_bot.bots.telegram import process_inbound_telegram_message
+
+    message = BotMessage(
+        message_id="m", content="hi", message_type=MessageType.TEXT,
+        sender=BotUser(user_id=sender, username=sender, display_name=sender),
+        channel=BotChannel(channel_id=chat, name=chat, channel_type="dm"))
+    update = SimpleNamespace(message=SimpleNamespace(
+        voice=None, audio=None, text="hi", reply_to_message=None, quote=None, external_reply=None))
+    with patch.object(bot, "_convert_update_to_message", return_value=message):
+        return asyncio.run(process_inbound_telegram_message(update, bot)) is not None
+
+
+def _mail_reaches_agent(bot, sender, chat):
+    bot._agent, bot._session = object(), _Session()
+    message = _message(sender)
+    message.channel = BotChannel(channel_id=chat, name=chat, channel_type="dm")
+    asyncio.run(bot._handle_message(message))
+    return bool(bot._session.seen)
+
+
+JID = "@s.whatsapp.net"
+MESSAGES = {  # mode -> (send, sender id and chat id of the run it starts)
+    "telegram": [(_telegram_admits, u, c) for u in ("15550001", "15550002", "15550003") for c in (u, "g1")],
+    "email": [(_mail_reaches_agent, u, u) for u in ("15550001", "15550002", "15550003")],
+    "whatsapp": [(lambda bot, u, c: _reaches_agent(bot, u), u, u) for u in ("15550001", "15550002", "15550003")],
+    "signal": [
+        (lambda bot, u, c: _reaches_agent(bot, u[1:], "" if c == u else c), u, c)
+        for u in ("+15550001", "+15550002", "+15550003") for c in (u, "g1=")],
+    "whatsapp-web": [
+        (lambda bot, u, c: _web_reaches_agent(bot, u.split("@")[0], c if "@g.us" in c else ""), u + JID, c or u + JID)
+        for u in ("15550001", "15550002", "15550003") for c in ("", "g1@g.us", "g2@g.us")
+    ] + [  # what the account itself writes: to itself, to a friend, to a group
+        (lambda bot, u, c: _web_reaches_agent(bot, u.split("@")[0], c, from_me=True), u + JID, c)
+        for u, c in (("15557777", "15557777" + JID), ("15550001", "15558888" + JID), ("15557777", "g1@g.us"))],
+}
+
+
+@pytest.mark.parametrize("channel", [
+    {},
+    {"unknown_user_policy": "allow"},
+    {"unknown_user_policy": "deny", "owner_user_id": "15550001"},
+    {"allowed_users": ["15550001"]},
+    {"allowed_users": "15550001, 15550003", "blocklist": ["15550003"]},
+    {"allowed_users": ["${UNSET}"]},
+    {"allowlist": ["+1 555-0001"], "unknown_user_policy": "allow"},
+    {"allowed_users": ["15550001"], "allowed_channels": ["g1", "g1=", "g1@g.us"]},
+    {"allowed_channels": ["15550001", "g1", "g1=", "g1@g.us"]},
+    {"allowed_numbers": ["15550003"], "allowed_groups": ["g2"]},
+    {"respond_to_all": True, "blocklist": ["+1 555-0001"]},
+])
+@pytest.mark.parametrize("mode", list(MESSAGES))
+def test_the_reload_check_gives_the_answer_of_the_message_handler(mode, channel):
+    from praisonai_bot.bots._channel_access import channel_access_kwargs
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    platform = mode.split("-")[0]
+    channel = {"platform": platform, **channel}
+    if platform == "whatsapp":
+        channel["mode"] = "web" if mode.endswith("web") else "cloud"
+    gateway = WebSocketGateway()
+    config = BotConfig(token="t", **channel_access_kwargs(channel))
+    bot = gateway._build_channel_adapter(platform, "t", None, config, channel)
+    bot._pairing_store = SimpleNamespace(is_paired=lambda uid, _: uid.lstrip("+") == "15550002")
+    gateway._channel_bots[platform] = bot
+    for send, sender, chat in MESSAGES[mode]:
+        reached = send(bot, sender, chat)
+        assert gateway._channel_gate(platform, channel)(sender, chat)[1] is reached, (sender, chat)
+
+
+def _single_bot_file(platform, channel, tmp_path, monkeypatch):
+    return _started_by_cli(platform, channel, tmp_path, monkeypatch, single=True)
+
+
+@pytest.mark.parametrize("platform", ["telegram", "discord", "slack", "email", "whatsapp", "signal"])
+@pytest.mark.parametrize("start", [
+    _started_by_gateway, _started_by_cli, _single_bot_file, _started_by_bot_class])
+def test_start_reports_that_only_listed_chats_are_answered(start, platform, tmp_path, monkeypatch, caplog):
+    start(platform, {"token": "t", "unknown_user_policy": "allow", "allowed_channels": ["-100"]},
+          tmp_path, monkeypatch)
+    notice = f"{platform}: allowed_channels is set, so the bot answers only in the chats it lists: -100. " \
+             "Direct messages get no answer unless their chat id is listed"
+    assert caplog.text.count(notice) == 1
+    assert "EVERYONE" not in caplog.text and "from everyone." not in caplog.text
+
+
+@pytest.mark.parametrize("start", [_started_by_gateway, _started_by_cli, _single_bot_file])
+def test_start_without_allowed_channels_reports_an_open_bot(start, tmp_path, monkeypatch, caplog):
+    start("telegram", {"token": "t", "unknown_user_policy": "allow"}, tmp_path, monkeypatch)
+    assert "Bot will respond to EVERYONE" in caplog.text
+    assert "allowed_channels is set" not in caplog.text
+
+
+@pytest.mark.parametrize("policy, admitted", [("allow", True), ("", False), ("deny", False), ("pair", False)])
+@pytest.mark.parametrize("platform", ["telegram", "discord", "slack", "email", "whatsapp", "signal"])
+@pytest.mark.parametrize("start", [_started_by_gateway, _started_by_cli])
+def test_every_channel_applies_the_policy_beside_a_user_list(
+    start, platform, policy, admitted, tmp_path, monkeypatch
+):
+    from praisonai_bot.bots._unknown_user import is_sender_allowed
+
+    channel = {"token": "t", "allowed_users": ["15550001"]}
+    if policy:
+        channel["unknown_user_policy"] = policy
+    bot = start(platform, channel, tmp_path, monkeypatch)
+    for sender, reached in ("15550001", True), ("15550002", admitted):
+        if platform in ("whatsapp", "signal"):
+            assert _reaches_agent(bot, sender) is reached
+        else:
+            assert is_sender_allowed(bot, sender, sender) is reached
+
+
+@pytest.mark.parametrize("policy, admitted", [("allow", True), ("", False), ("deny", False), ("pair", False)])
+def test_whatsapp_web_applies_the_policy_beside_a_user_list(policy, admitted, tmp_path, monkeypatch):
+    channel = {"token": "t", "mode": "web", "allowed_users": ["15550001"]}
+    if policy:
+        channel["unknown_user_policy"] = policy
+    bot = _started_by_bot_class("whatsapp", channel, tmp_path, monkeypatch)
+    assert _web_reaches_agent(bot, "15550001")
+    assert _web_reaches_agent(bot, "15550002") is admitted

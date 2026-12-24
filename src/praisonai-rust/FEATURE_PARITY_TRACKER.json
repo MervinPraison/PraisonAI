@@ -1,12 +1,12 @@
 {
   "version": "1.7.6",
-  "lastUpdated": "2026-12-23",
+  "lastUpdated": "2026-12-24",
   "generatedBy": "praisonai._dev.parity.generator",
   "sourceOfTruth": "Python SDK (praisonaiagents)",
   "status": "IN_PROGRESS",
   "summary": {
     "pythonCoreFeatures": 433,
-    "rustFeatures": 731,
+    "rustFeatures": 732,
     "gapCount": 150,
     "parityPercentage": 65.4
   },
@@ -768,6 +768,7 @@
       "ObsCollector",
       "OnError",
       "OpenAiProvider",
+      "OpenAiResponsesProvider",
       "OptimizerStrategy",
       "Output",
       "OutputConfig",
@@ -1923,6 +1924,7 @@
         "Message",
         "MockLlmProvider",
         "OpenAiProvider",
+        "OpenAiResponsesProvider",
         "OutputSchema",
         "Role",
         "ToolCall",

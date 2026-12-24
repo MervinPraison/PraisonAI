@@ -1,8 +1,8 @@
 """
 Runtime configuration migration checks.
 
-Checks for legacy cli_backend configuration and provides migration to
-the new model-scoped runtime configuration.
+Reports runtime settings that need attention, such as a cli_backend written
+where nothing reads it, and applies the fixes that the doctor rules offer.
 """
 
 import os
@@ -68,12 +68,12 @@ def _save_config(config_path: Path, config: Dict, create_backup: bool = True) ->
 @register_check(
     id="runtime.config_migration",
     title="Runtime Configuration Migration",
-    description="Check for legacy cli_backend configuration and migrate to model-scoped runtime",
+    description="Check for runtime settings that have no effect or have moved",
     category=CheckCategory.RUNTIME
 )
 def check_runtime_config_migration(config: DoctorConfig) -> CheckResult:
     """
-    Check for legacy cli_backend configuration and provide migration path.
+    Check for runtime settings that have no effect or have moved.
     
     Args:
         config: DoctorConfig instance with fix and execute flags
@@ -117,7 +117,7 @@ def check_runtime_config_migration(config: DoctorConfig) -> CheckResult:
         
         # Import the migration functionality from praisonaiagents
         try:
-            from praisonaiagents.runtime import collect_findings, apply_fixes
+            from praisonaiagents.runtime import collect_findings, plan_fixes
         except ImportError as e:
             return CheckResult(
                 id="runtime.config_migration",
@@ -139,66 +139,49 @@ def check_runtime_config_migration(config: DoctorConfig) -> CheckResult:
                 category=CheckCategory.RUNTIME,
                 status=CheckStatus.PASS,
                 message=f"Configuration is up to date: {config_path.name}",
-                details="No legacy cli_backend fields found",
+                details="No runtime setting needs a change",
                 severity=CheckSeverity.INFO
             )
         
-        # Prepare details about findings
-        details = []
-        for finding in findings:
-            details.append(f"• {finding.description}")
-            if finding.details:
-                details.append(f"  {finding.details}")
-        
-        # If not fixing, just report findings
-        if not config.fix:
+        def describe(items):
+            lines = []
+            for finding in items:
+                lines.append(f"• {finding.message}")
+                if finding.fix_description:
+                    lines.append(f"  {finding.fix_description}")
+            return lines
+
+        def report(message, lines, remaining, remediation):
             return CheckResult(
                 id="runtime.config_migration",
                 title="Runtime Configuration Migration",
                 category=CheckCategory.RUNTIME,
-                status=CheckStatus.WARN,
-                message=f"Found {len(findings)} legacy configuration(s) in {config_path.name}",
-                details="\n".join(details),
-                severity=CheckSeverity.MEDIUM,
-                fix_suggestion="Run 'praisonai doctor runtime --fix' to migrate automatically"
+                status=CheckStatus.WARN if remaining else CheckStatus.PASS,
+                message=message,
+                details="\n".join(lines),
+                severity=CheckSeverity.MEDIUM if remaining else CheckSeverity.INFO,
+                remediation=remediation if remaining else None,
             )
-        
-        # Apply fixes (dry-run or execute)
+
+        by_hand = "Change these settings by hand; no automatic fix is safe"
         try:
-            migrated_config = apply_fixes(yaml_config)
-            
-            # Show what would be changed
-            if config.fix and not config.execute:
-                # Dry-run mode
-                preview = []
-                preview.append(f"Would migrate {len(findings)} legacy configuration(s):")
-                preview.extend(details)
-                preview.append("\nTo apply changes, run with --fix --execute")
-                
-                return CheckResult(
-                    id="runtime.config_migration",
-                    title="Runtime Configuration Migration (Dry-Run)",
-                    category=CheckCategory.RUNTIME,
-                    status=CheckStatus.INFO,
-                    message=f"Preview of changes for {config_path.name}",
-                    details="\n".join(preview),
-                    severity=CheckSeverity.INFO
-                )
-            
-            # Execute the migration
-            if config.fix and config.execute:
-                backup_info = _save_config(config_path, migrated_config)
-                
-                return CheckResult(
-                    id="runtime.config_migration",
-                    title="Runtime Configuration Migration",
-                    category=CheckCategory.RUNTIME,
-                    status=CheckStatus.PASS,
-                    message=f"Successfully migrated {len(findings)} legacy configuration(s)",
-                    details=f"Updated: {config_path.name}{backup_info}",
-                    severity=CheckSeverity.INFO
-                )
-            
+            plan = plan_fixes(yaml_config)  # writes nothing
+            found = f"{len(findings)} setting(s) in {config_path.name}"
+
+            if not plan.has_changes:
+                return report(f"Found {found} to change by hand", describe(findings), findings, by_hand)
+            if not config.fix:
+                return report(f"Found {found} to migrate", describe(findings), findings,
+                              "Run 'praisonai doctor runtime --fix' to preview the migration")
+            if not config.execute:
+                return report(f"Preview of changes for {config_path.name}",
+                              describe(findings) + [plan.render_diffs()], findings,
+                              "To apply the changes, run with --fix --execute")
+
+            backup_info = _save_config(config_path, plan.config)
+            return report(f"Migrated {config_path.name}{backup_info}",
+                          describe(plan.residual_findings), plan.residual_findings, by_hand)
+
         except Exception as e:
             return CheckResult(
                 id="runtime.config_migration",

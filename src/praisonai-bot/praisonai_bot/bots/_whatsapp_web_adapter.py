@@ -27,16 +27,16 @@ logger = logging.getLogger(__name__)
 DEFAULT_CREDS_DIR = os.path.join(str(Path.home()), ".praisonai", "whatsapp")
 
 
-def jid_address(jid: Any) -> str:
-    """The ``user@server`` address of a neonize JID; any other string as it is.
+def jid_text(jid: Any) -> str:
+    """A JID as ``user@server``, the same for all devices of a person.
 
-    ``str()`` of the JID protobuf gives its field dump, which is no address.
-    Schedules and parked replies saved by older versions hold such a dump.
+    neonize hands out protobuf objects, whose ``str()`` is a field dump. An
+    unset one is ``""``; text is returned as it is.
     """
-    if not isinstance(jid, str):
-        return f"{jid.User}@{jid.Server}"
-    dump = re.search(r'User:\s*"([^"]+)".*Server:\s*"([^"]+)"', jid, re.DOTALL)
-    return "@".join(dump.groups()) if dump else jid
+    user, server = getattr(jid, "User", None), getattr(jid, "Server", None)
+    if not (isinstance(user, str) and isinstance(server, str)):
+        return str(jid or "")
+    return f"{user}@{server}" if user else server
 
 
 class WhatsAppWebAdapter:
@@ -180,7 +180,8 @@ class WhatsAppWebAdapter:
             # Extract self JID from client.me (set by neonize on Device event)
             try:
                 if client.me is not None:
-                    self._self_jid = str(client.me)
+                    # a Device, which holds the JID
+                    self._self_jid = jid_text(getattr(client.me, "JID", client.me))
             except Exception:
                 self._self_jid = None
             logger.info("WhatsApp Web: connected")
@@ -301,11 +302,18 @@ class WhatsAppWebAdapter:
     @staticmethod
     def _normalize_jid(phone_or_jid: str) -> str:
         """Normalize a phone number to WhatsApp JID format."""
-        jid = jid_address(phone_or_jid).strip()
+        jid = phone_or_jid.strip()
+        # Older versions stored the field dump of a JID in schedules and queues.
+        dump = re.search(r'User:\s*"([^"]+)".*Server:\s*"([^"]+)"', jid, re.DOTALL)
+        if dump:
+            return "@".join(dump.groups())
         if "@" in jid:
             return jid
         # Remove + prefix and non-digits
         digits = "".join(c for c in jid if c.isdigit())
+        if not digits or any(c.isalpha() for c in jid):
+            # The digits of a name would be the number of somebody else.
+            raise ValueError("a WhatsApp recipient is a phone number or a JID")
         return f"{digits}@s.whatsapp.net"
 
     @staticmethod

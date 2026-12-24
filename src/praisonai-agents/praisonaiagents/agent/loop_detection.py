@@ -277,33 +277,21 @@ def _ping_pong_streak(
     Detect alternating pattern: A, B, A, B, ...
     Returns count of consecutive alternating tail entries, 0 if not ping-pong.
     """
-    if len(history) < 2:
+    # The current call is the last record (see detect_tool_loop's call_recorded).
+    if len(history) < 2 or history[-1]["args_hash"] != current_hash:
         return 0
 
-    last = history[-1]
-    # Find the "other" hash in history (most recent != last)
-    other_hash: Optional[str] = None
-    for rec in reversed(history[:-1]):
-        if rec["args_hash"] != last["args_hash"]:
-            other_hash = rec["args_hash"]
-            break
-
-    if other_hash is None:
+    other_hash = history[-2]["args_hash"]
+    if other_hash == current_hash:
         return 0
 
-    # Count tail alternation
     count = 0
     for i, rec in enumerate(reversed(history)):
-        expected = last["args_hash"] if i % 2 == 0 else other_hash
+        expected = current_hash if i % 2 == 0 else other_hash
         if rec["args_hash"] != expected:
             break
         count += 1
-
-    # Current call must continue the ping-pong pattern
-    if current_hash != (other_hash if count % 2 == 1 else last["args_hash"]):
-        return 0
-
-    return count + 1  # include current call
+    return count
 
 # ---------------------------------------------------------------------------
 # Main detection function
@@ -314,6 +302,8 @@ def detect_tool_loop(
     tool_name: str,
     args: Any,
     config: Optional[LoopDetectionConfig] = None,
+    *,
+    call_recorded: bool = True,
 ) -> LoopDetectionResult:
     """
     Detect if agent is stuck in a tool call loop.
@@ -323,6 +313,8 @@ def detect_tool_loop(
         tool_name: Tool being called now
         args: Arguments for this call
         config: Loop detection configuration
+        call_recorded: Whether this call is already the last entry in history.
+            Pass False when detecting before record_tool_call.
 
     Returns:
         LoopDetectionResult with stuck=False (safe) or stuck=True (warning/critical)
@@ -336,6 +328,8 @@ def detect_tool_loop(
     critical = config.critical_threshold
 
     is_poll_tool = _known_poll_tool(tool_name)
+    # A critical verdict from a later detector outranks an earlier warning.
+    warning: Optional[LoopDetectionResult] = None
     streak = None
     if tool_name.lower() == "get_command_output":
         # Hooks that only observe calls still need the generic repeat limit.
@@ -362,14 +356,17 @@ def detect_tool_loop(
                 f"This looks like a stuck poll. Increase wait time or report failure."
             )
             logger.warning(f"[loop_detection] {msg}")
-            return LoopDetectionResult(
+            warning = LoopDetectionResult(
                 stuck=True, level="warning",
                 detector="poll_no_progress", message=msg, count=streak,
             )
 
     # --- ping_pong detector ---
     if detectors.get("ping_pong", True):
-        pp_count = _ping_pong_streak(history, args_hash)
+        pp_history = history if call_recorded else [
+            *history, ToolCallRecord(tool_name=tool_name, args_hash=args_hash)
+        ]
+        pp_count = _ping_pong_streak(pp_history, args_hash)
         if pp_count >= critical:
             msg = (
                 f"CRITICAL: Ping-pong loop detected ({pp_count} alternating calls). "
@@ -380,13 +377,13 @@ def detect_tool_loop(
                 stuck=True, level="critical",
                 detector="ping_pong", message=msg, count=pp_count,
             )
-        if pp_count >= warn:
+        if warning is None and pp_count >= warn:
             msg = (
                 f"WARNING: Alternating tool pattern detected ({pp_count} calls). "
                 f"Stop ping-pong and try a different approach."
             )
             logger.warning(f"[loop_detection] {msg}")
-            return LoopDetectionResult(
+            warning = LoopDetectionResult(
                 stuck=True, level="warning",
                 detector="ping_pong", message=msg, count=pp_count,
             )
@@ -404,7 +401,7 @@ def detect_tool_loop(
                 stuck=True, level="critical",
                 detector="generic_repeat", message=msg, count=count,
             )
-        if count >= warn:
+        if warning is None and count >= warn:
             msg = (
                 f"WARNING: '{tool_name}' called {count} times with identical args. "
                 f"If not making progress, stop and report failure."
@@ -415,4 +412,4 @@ def detect_tool_loop(
                 detector="generic_repeat", message=msg, count=count,
             )
 
-    return _NOT_STUCK
+    return warning or _NOT_STUCK

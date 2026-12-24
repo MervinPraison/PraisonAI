@@ -4,16 +4,16 @@
  * Provides tool definition utilities compatible with AI SDK.
  */
 
-export interface ToolDefinition<TInput = unknown, TOutput = unknown> {
+export interface ToolDefinition<TInput = any, TOutput = any> {
   /** Tool description */
   description: string;
-  /** Input parameters schema (Zod or JSON schema) */
+  /** Input parameters schema (Zod or JSON schema), sent to the model as the tool's input schema */
   parameters: any;
   /** Execute function */
   execute: ToolExecuteFunction<TInput, TOutput>;
 }
 
-export type ToolExecuteFunction<TInput = unknown, TOutput = unknown> = (
+export type ToolExecuteFunction<TInput = any, TOutput = any> = (
   args: TInput,
   options?: ToolExecutionOptions
 ) => Promise<TOutput> | TOutput;
@@ -66,7 +66,7 @@ export type ToolOutput<T extends ToolDefinition> = T extends ToolDefinition<any,
  * });
  * ```
  */
-export function defineTool<TInput = unknown, TOutput = unknown>(
+export function defineTool<TInput = any, TOutput = any>(
   definition: ToolDefinition<TInput, TOutput>
 ): ToolDefinition<TInput, TOutput> {
   return definition;
@@ -108,7 +108,7 @@ export function createToolSet<T extends Record<string, ToolDefinition>>(
  * );
  * ```
  */
-export function functionToTool<TInput = unknown, TOutput = unknown>(
+export function functionToTool<TInput = any, TOutput = any>(
   name: string,
   description: string,
   parameters: any,

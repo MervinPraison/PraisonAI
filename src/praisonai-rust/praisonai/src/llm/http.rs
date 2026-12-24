@@ -153,11 +153,16 @@ pub(crate) static OPENAI: Service = Service {
     host: "api.openai.com",
 };
 
+/// A variable of the process environment.
+pub(super) fn from_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 impl Service {
     /// The explicit base URL, else the one from the environment, else the
     /// service's own, without a trailing `/`.
     pub fn base_url(&self, explicit: Option<&str>) -> String {
-        self.base_url_with(explicit, |name| std::env::var(name).ok())
+        self.base_url_with(explicit, from_env)
     }
 
     fn base_url_with(
@@ -170,14 +175,8 @@ impl Service {
         url.trim().trim_end_matches('/').to_string()
     }
 
-    /// Whether a base URL is set, in code or in the environment, even if it is
-    /// the default one.
-    pub fn has_base_url(&self, explicit: Option<&str>) -> bool {
-        let env = |name: &str| std::env::var(name).ok();
-        self.configured_url_with(explicit, env).is_some()
-    }
-
-    fn configured_url_with(
+    /// The base URL that is set, in code or in the environment, if any.
+    pub fn configured_url_with(
         &self,
         explicit: Option<&str>,
         env: impl Fn(&str) -> Option<String>,
@@ -194,7 +193,7 @@ impl Service {
         let key = match explicit {
             Some(key) => key.to_string(),
             None => (self.key_env.iter())
-                .filter_map(|name| std::env::var(name).ok())
+                .filter_map(|name| from_env(name))
                 .find(|key| !key.trim().is_empty())?,
         };
         Some(key.trim().to_string()).filter(|key| !key.is_empty())

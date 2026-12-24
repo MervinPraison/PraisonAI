@@ -13,6 +13,8 @@
  * the skip into a hard failure for CI.
  */
 
+import { spawn } from 'child_process';
+import { once } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -499,6 +501,29 @@ describeSqlite(sqliteSuiteName, () => {
     const messages = await reading.getMessages('via-factory');
     expect(messages.map((m) => m.content)).toEqual(['kept']);
     await reading.disconnect();
+  });
+
+  const itWithNodeSqlite = (() => {
+    try { return require('node:sqlite') && it; } catch { return it.skip; }
+  })();
+  itWithNodeSqlite('waits for another process that is writing instead of losing the row (node:sqlite)', async () => {
+    const file = tmpFile('busy');
+    const adapter = new SqliteDbAdapter({ filename: file, driver: 'node' });
+    await adapter.connect();
+    const other = spawn(process.execPath, ['-e', `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec('BEGIN IMMEDIATE');
+      process.stdout.write('writing');
+      setTimeout(() => db.exec('COMMIT'), 300);
+    `, file], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const ended = once(other, 'exit');
+    await once(other.stdout!, 'data');
+
+    await adapter.saveMessage(message({ id: 'm1', sessionId: 's', content: 'kept' }));
+    expect((await adapter.getMessages('s')).map((m) => m.content)).toEqual(['kept']);
+    await ended;
+    await adapter.disconnect();
   });
 
   it('sqlite ":memory:" is real SQLite but, like memory:, is process-local', async () => {

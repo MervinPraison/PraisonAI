@@ -14,8 +14,8 @@
 //!
 //! // `knowledge` is a `Knowledge` with documents in it.
 //! let rag = RAG::new().build()?;
-//! let llm = OpenAiProvider::new(LlmConfig::new(&rag.model));
-//! let result = rag.aquery("What is the main finding?", &knowledge, &llm).await?;
+//! let llm = provider_for(LlmConfig::new(&rag.model));
+//! let result = rag.aquery("What is the main finding?", &knowledge, &*llm).await?;
 //! println!("{}", result.answer);
 //! for citation in &result.citations {
 //!     println!("{} {}", citation.id, citation.source);

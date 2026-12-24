@@ -4,6 +4,8 @@
  * Python parity with praisonaiagents/planning module
  */
 
+import type { LLMProvider } from '../llm/providers/types';
+
 // ============================================================================
 // READ_ONLY_TOOLS & RESTRICTED_TOOLS (Python parity)
 // ============================================================================
@@ -540,7 +542,8 @@ export function createPlanStorage(): PlanStorage {
 export interface PlanningAgentConfig {
   instructions?: string;
   name?: string;
-  llm?: string;
+  /** Model name, or a model object (such as ScriptedModel) to plan with. */
+  llm?: string | LLMProvider;
   verbose?: boolean;
   maxSteps?: number;
 }

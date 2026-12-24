@@ -276,11 +276,12 @@ class TestTheRealRepository:
         cat = C.load_surfaces()
         assert set(self.findings()) == {s.key for s in cat.surfaces}
 
-    def test_task_init_validates_a_task_no_caller_can_import(self):
+    def test_task_init_validates_the_team_task_behind_the_exported_task(self):
+        # The exported Task builds a team task or a flow step, by its config.
         finding = self.findings()['Task.__init__']
         assert finding.status == E.STATUS_MISMATCH
         assert finding.validated.file.endswith('agent/types.ts')
-        assert finding.exported.file.endswith('workflows/index.ts')
+        assert finding.exported.file.endswith('agent/public-task.ts')
 
     def test_agent_init_is_the_control_and_matches(self):
         finding = self.findings()['Agent.__init__']
@@ -296,7 +297,7 @@ class TestIdentityCli:
         out = capsys.readouterr().out
         assert code == C.EXIT_PARITY, out
         assert 'Task.__init__' in out
-        assert 'workflows/index.ts' in out
+        assert 'agent/public-task.ts' in out
 
     def test_identity_mode_needs_no_node(self, monkeypatch, capsys):
         """The barrel walk is pure Python; only the method inventory shells out."""

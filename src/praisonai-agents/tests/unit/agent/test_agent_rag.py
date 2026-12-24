@@ -169,6 +169,31 @@ class TestAgentKnowledgeContext:
         assert result[0] == ""  # No knowledge, empty context
         assert result[1] is None  # No citations
 
+    def test_basic_retrieval_asks_the_store_for_top_k(self):
+        """The basic search passes top_k on, not the store's own default."""
+        from praisonaiagents import Agent
+
+        knowledge = MagicMock()
+        knowledge.search.return_value = {"results": [{"memory": "found"}]}
+        agent = Agent(name="A", instructions="x", knowledge=knowledge, retrieval_config={"top_k": 25})
+
+        assert "found" in agent._get_knowledge_context("query", use_rag=False)[0]
+        assert knowledge.search.call_args.kwargs["limit"] == 25
+
+    @pytest.mark.parametrize("use_rag", [True, False])
+    def test_a_store_that_takes_only_query_and_agent_id_still_answers(self, use_rag):
+        from praisonaiagents import Agent
+
+        class Store:
+            def add(self, *args, **kwargs):
+                pass
+
+            def search(self, query, agent_id):
+                return [{"memory": f"{query} for {agent_id}"}]
+
+        agent = Agent(name="A", instructions="x", knowledge=Store())
+        assert f"office for {agent.agent_id}" in agent._get_knowledge_context("office", use_rag=use_rag)[0]
+
 
 class TestAgentRAGIntegration:
     """Tests for Agent RAG integration."""

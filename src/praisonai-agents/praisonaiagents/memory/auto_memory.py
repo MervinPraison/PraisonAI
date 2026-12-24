@@ -42,6 +42,22 @@ _PLACE = (
 )
 _CASE_SENSITIVE = ("name", "location")
 
+
+def _to_period(head: str, word: str = "", optional: str = "") -> str:
+    """Pattern for ``head [word] [optional] <text up to a period or the end>``.
+
+    Text that reaches a line break instead is no fact, nor is any later phrase on
+    that line except one that continues on the next line. The match then runs up to
+    there with an empty group, which is skipped, so a long line is read only once.
+    """
+    follows = word or optional
+    follows = rf"(?:[^\S\n]+(?:{follows}))?" if follows else ""
+    word = rf"(?:{word})\s+(?!\s)" if word else ""
+    if optional:
+        optional = rf"(?:(?:{optional})\s*(?!\s)|(?!(?:{optional})[^\S\n]+(?:\.|$)))"
+    return rf"{head}\s+(?!\s){word}(?:{optional}(.+?)(?:\.|$)|.*?(?=\n|{head}{follows}[^\S\n]*\n))"
+
+
 class AutoMemoryExtractor:
     """
     Automatically extracts memorable content from conversations.
@@ -75,13 +91,16 @@ class AutoMemoryExtractor:
         ],
         # Preference patterns
         "preference": [
-            r"i (?:prefer|like|love|enjoy|use)\s+(.+?)(?:\.|$)",
-            r"(?:my favorite|i always use)\s+(.+?)(?:\.|$)",
+            _to_period("i (?:prefer|like|love|enjoy|use)"),
+            _to_period("(?:my favorite|i always use)"),
         ],
         # Role/job patterns
         "role": [
-            r"i (?:am|work as|'m)\s+(?:a|an)\s+([a-z\s]+?)(?:\.|,|$)",
-            r"(?:my job|my role|i do)\s+(?:is|as)?\s*(.+?)(?:\.|$)",
+            # Words that end in another character are taken with an empty group,
+            # up to a possible "i 'm", so they are read only once.
+            r"i (?:am|work as|'m)\s+(?:a|an)\s+(?!\s)"
+            r"(?:([a-z\s]+?)(?:\.|,|$)|[a-z\s]*?(?=i 'm|[^a-z\s]))",
+            _to_period("(?:my job|my role|i do)", optional="is|as"),
         ],
         # Location patterns. Not "I work in ...": that can be IT as well as Berlin.
         "location": [
@@ -90,13 +109,13 @@ class AutoMemoryExtractor:
         ],
         # Project/task patterns
         "project": [
-            r"(?:working on|building|developing|creating)\s+(?:a|an|the)?\s*(.+?)(?:\.|$)",
-            r"(?:my project|the project)\s+(?:is|called)?\s*(.+?)(?:\.|$)",
+            _to_period("(?:working on|building|developing|creating)", optional="a|an|the"),
+            _to_period("(?:my project|the project)", optional="is|called"),
         ],
         # Technology preferences
         "technology": [
             r"(?:using|use|prefer)\s+(Python|JavaScript|TypeScript|Go|Rust|Java|C\+\+|Ruby|PHP)",
-            r"(?:framework|library|tool)(?:s)?\s+(?:like|such as|including)\s+(.+?)(?:\.|$)",
+            _to_period("(?:framework|library|tool)s?", word="like|such as|including"),
         ],
     }
     
@@ -148,6 +167,7 @@ class AutoMemoryExtractor:
             List of extracted memories with type, content, and importance
         """
         memories = []
+        seen = set()
         
         # Fast pattern-based extraction
         for category, patterns in self._compiled_patterns.items():
@@ -174,7 +194,8 @@ class AutoMemoryExtractor:
                     }
                     
                     # Avoid duplicates
-                    if not any(m["content"].lower() == match.lower() for m in memories):
+                    if match.lower() not in seen:
+                        seen.add(match.lower())
                         memories.append(memory)
         
         # Optional LLM enhancement
@@ -296,14 +317,15 @@ class AutoMemory:
         # worker threads) with the same interaction store exactly once.
         self._processed_hashes: set = set()
         self._processing_lock = threading.RLock()
-        self._pending_memories: Dict[str, List[Dict[str, Any]]] = {}
+        self._pending_memories: Dict[str, tuple] = {}  # hash -> (memories, metadata)
         self._stored_offsets: Dict[str, int] = {}
     
     def process_interaction(
         self,
         user_message: str,
         assistant_response: Optional[str] = None,
-        store: bool = True
+        store: bool = True,
+        metadata: Optional[Dict[str, Any]] = None
     ) -> List[Dict[str, Any]]:
         """
         Process an interaction and extract memories.
@@ -313,11 +335,15 @@ class AutoMemory:
             assistant_response: Not searched: only the user can state facts
                 about the user. It only tells two turns with the same message apart.
             store: Whether to store extracted memories
+            metadata: Used instead of the wrapper's own metadata for this
+                interaction, e.g. when one agent serves several users
             
         Returns:
             List of extracted memories
         """
-        result = self._process_interaction(user_message, assistant_response, store)
+        result = self._process_interaction(
+            user_message, assistant_response, store, self.metadata if metadata is None else metadata
+        )
         if not store:
             from copy import deepcopy
             return deepcopy(result)
@@ -333,7 +359,7 @@ class AutoMemory:
             return
         pending_hash = next(iter(self._pending_memories))
         try:
-            self._store_memories(self._pending_memories[pending_hash], pending_hash)
+            self._store_memories(*self._pending_memories[pending_hash], pending_hash)
         except Exception as exc:
             raise RuntimeError("AutoMemory pending interaction limit reached; pending retry failed") from exc
         self._processed_hashes.add(pending_hash)
@@ -341,12 +367,15 @@ class AutoMemory:
         self._stored_offsets.pop(pending_hash, None)
 
     def _process_interaction(
-        self, text: str, assistant_response: Optional[str], store: bool
+        self, text: str, assistant_response: Optional[str], store: bool, metadata: Dict[str, Any]
     ) -> List[Dict[str, Any]]:
         if not self.enabled:
             return []
         
         turn = f"{text}\n{assistant_response}" if assistant_response else text
+        # Two users can say the same thing; each keeps their own fact.
+        if metadata.get("user_id"):
+            turn = f"{metadata['user_id']}\n{turn}"
         
         # Previews must not consume dedup, so only the hash is checked (not
         # recorded) when store is False.
@@ -355,7 +384,7 @@ class AutoMemory:
         with self._processing_lock:
             if text_hash in self._processed_hashes:
                 return []
-            memories = self._pending_memories.get(text_hash)
+            memories = self._pending_memories.get(text_hash, (None,))[0]
 
         if memories is None:
             # Quick filter
@@ -371,11 +400,11 @@ class AutoMemory:
                     return []
                 pending = self._pending_memories.get(text_hash)
                 if pending is not None:
-                    memories = pending
+                    memories = pending[0]
                 elif len(self._pending_memories) >= _MAX_PENDING_INTERACTIONS:
                     self._make_pending_room()
-                self._pending_memories[text_hash] = memories
-                self._store_memories(memories, text_hash)
+                self._pending_memories[text_hash] = (memories, metadata)
+                self._store_memories(memories, metadata, text_hash)
                 # Keep partial progress on failure; do not evict it to admit
                 # another interaction and duplicate its successful writes.
                 self._processed_hashes.add(text_hash)
@@ -384,14 +413,16 @@ class AutoMemory:
         
         return memories
     
-    def _remember(self, text: str, importance: float) -> None:
+    def _remember(self, text: str, importance: float, metadata: Dict[str, Any]) -> None:
         """Store one fact in long-term memory, on FileMemory and on Memory."""
         if hasattr(self.memory, "add_long_term"):
-            self.memory.add_long_term(text, metadata=dict(self.metadata), importance=importance)
+            self.memory.add_long_term(text, metadata=dict(metadata), importance=importance)
         else:
-            self.memory.store_long_term(text, metadata={**self.metadata, "importance": importance})
+            self.memory.store_long_term(text, metadata={**metadata, "importance": importance})
 
-    def _store_memories(self, memories: List[Dict[str, Any]], text_hash: Optional[str] = None):
+    def _store_memories(
+        self, memories: List[Dict[str, Any]], metadata: Dict[str, Any], text_hash: Optional[str] = None
+    ):
         """Store extracted memories in the base memory."""
         for index, mem in enumerate(memories):
             if text_hash is not None and index < self._stored_offsets.get(text_hash, 0):
@@ -413,10 +444,10 @@ class AutoMemory:
                 )
             elif mem_type in ("name", "role", "location"):
                 # Store as entity attribute
-                self._remember(f"User's {mem_type}: {content}", importance)
+                self._remember(f"User's {mem_type}: {content}", importance, metadata)
             else:
                 # Store as long-term memory
-                self._remember(content, importance)
+                self._remember(content, importance, metadata)
             
             if text_hash is not None:
                 self._stored_offsets[text_hash] = index + 1
