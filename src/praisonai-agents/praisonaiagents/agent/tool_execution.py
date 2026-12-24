@@ -6,7 +6,6 @@ cost tracking, and hook integration. Extracted from agent.py
 for maintainability.
 """
 
-import re
 import sys
 import os
 import copy
@@ -3589,7 +3588,7 @@ class ToolExecutionMixin:
                     # through the executor's own helpers. ``acp_execute_command``
                     # is not included: it resolves and contains cwd itself.
                     from ..tools import shell_tools
-                    from ..permissions.command_parser import runs_shell_text
+                    from ..permissions.command_parser import expand_nested_home
                     call = {
                         k.strip().rstrip('=').strip().lower(): v
                         for k, v in arguments.items() if isinstance(k, str)
@@ -3602,14 +3601,15 @@ class ToolExecutionMixin:
                     command, cwd = call.get("command"), call.get("cwd")
                     if isinstance(command, str):
                         command = shell_tools._strip_command_quotes(command)
-                        command = shell_tools._expandvars(command, env).strip()
+                        # A list such as PATH must not read as one path here.
+                        values = {
+                            k: v.replace("/", "") if shell_tools._is_path_list(v) else v
+                            for k, v in env.items()
+                        }
+                        command = shell_tools._expandvars(command, values).strip()
                         run["also"] = [f"bash:{command}"]
-                        if "~" in command and env.get("HOME") and runs_shell_text(command):
-                            # An inner shell reads ``~`` from the call's HOME.
-                            run["also"].append("bash:" + re.sub(
-                                r"(?<![^\s'\"=:;&|(<>])~(?=[/\s'\";&|)]|$)",
-                                lambda _: env["HOME"], command,
-                            ))
+                        if "~" in command and env.get("HOME"):
+                            run["also"].append(f"bash:{expand_nested_home(command, env['HOME'])}")
                     if cwd and isinstance(cwd, str):
                         cwd = shell_tools._resolve_cwd(cwd, shell_tools._build_subprocess_env(env))
                         # Follow symlinks before ``..``, as the OS does.

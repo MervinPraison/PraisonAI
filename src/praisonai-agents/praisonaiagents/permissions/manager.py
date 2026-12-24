@@ -9,11 +9,12 @@ import fnmatch
 import json
 import posixpath
 import re
+from collections import Counter
+from dataclasses import replace
 from glob import escape as _glob_escape
 from praisonaiagents._logging import get_logger
 import os
 import threading
-from dataclasses import replace
 from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -137,9 +138,9 @@ class _RunDirs:
         from ..tools.path_safety import is_within_root
 
         self.dirs: Dict[str, set] = {start: set()}  # each with the words needed to get there
-        self.outside: List[str] = []  # where the command moves to
+        self.outside: Dict[str, None] = {}  # where the command moves to, in order
         self.unknown = moves = False
-        self._seen: List[str] = []
+        self._seen: Counter = Counter()
         # Quotes and backslashes go; a quoted name with spaces stays one word.
         hidden = "\\" in command
         command = re.sub(r"\\(\s)|\\", lambda m: "\0" if m[1] else "", command)
@@ -182,6 +183,9 @@ class _RunDirs:
                 names = {os.path.expanduser(word)}
                 if word[0] == "~":
                     names.add(env.get("HOME", "~") + word[1:])
+                if full:  # follow no more, but judge paths from the root too
+                    names.clear()
+                    self.dirs[root or start] = set()
                 for path, via in [(os.path.join(d, n), v) for d, v in self.dirs.items() for n in names]:
                     # The shell folds ``link/..`` as text, other programs do not.
                     fold = posixpath.normpath(path)
@@ -189,11 +193,11 @@ class _RunDirs:
                         continue
                     for new in {fold, _real(path)}:
                         if moving:
-                            self.outside.append(new)
-                        elif full or (root and not is_within_root(new, root)):
-                            new, via = root or start, set()  # named, not known to be entered
+                            self.outside[new] = None
+                        elif root and not is_within_root(new, root):
+                            new, via = root, set()  # named, not known to be entered
                         self.dirs[new] = self.dirs.get(new, via | {key}) & (via | {key})
-                self._seen.append(key)
+                self._seen[key] += 1
                 moving = False
         if moves and (
             env.get("CDPATH") or env.get("OLDPWD") or re.search(r"\bCDPATH=[^\s;&|]", command)
@@ -206,7 +210,7 @@ class _RunDirs:
     def of(self, path: str) -> List[str]:
         """Return where *path* may start from: not from a place only it leads to."""
         key = posixpath.normpath(path)
-        return [d for d, via in self.dirs.items() if key not in via or self._seen.count(key) > 1]
+        return [d for d, via in self.dirs.items() if key not in via or self._seen[key] > 1]
 
 
 class PermissionManager:
@@ -889,6 +893,8 @@ class PermissionManager:
 
     def _external_dirs(self, path: str, dirs: List[str]) -> List[str]:
         """Return the distinct ``external_dir:`` targets of *path* from *dirs*."""
+        if os.path.isabs(path):
+            dirs = dirs[:1]  # the same place from all of them
         return list(dict.fromkeys(filter(None, (self._external_dir_target(path, d) for d in dirs))))
 
     def _moved_outside(self, run: _RunDirs) -> List[str]:
@@ -1127,7 +1133,9 @@ class PermissionManager:
                 self._approvals = approvals
             return result
 
-    def is_denied(self, tool_name: str, agent_name: Optional[str] = None) -> bool:
+    def is_denied(
+        self, tool_name: str, agent_name: Optional[str] = None, *, consume: bool = True
+    ) -> bool:
         """Return ``True`` if *tool_name* resolves to a hard ``deny``.
 
         Cheap exposure-time helper used to shape the advertised tool surface:
@@ -1145,6 +1153,7 @@ class PermissionManager:
         Args:
             tool_name: The tool name to evaluate (native or MCP-namespaced).
             agent_name: Optional agent name for per-agent rule filtering.
+            consume: Whether a matching one-time approval is used up.
 
         Returns:
             ``True`` only when a matching rule/approval yields ``DENY``.
@@ -1153,7 +1162,7 @@ class PermissionManager:
             return False
         for target in (tool_name, f"tool:{tool_name}"):
             try:
-                result = self.check(target, agent_name)
+                result = (self.check if consume else self._preview)(target, agent_name)
             except TypeError as e:  # the policy itself cannot be evaluated
                 logger.warning("Permission check failed for '%s': %s. Denying it.", target, e)
                 return True

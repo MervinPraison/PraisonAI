@@ -321,6 +321,25 @@ def test_variables_come_from_the_call(box):
     assert denied(pm, command="sh -c 'cat ~/note'", env={"HOME": box.home + "/private"})
 
 
+def test_a_path_list_from_the_call_is_not_a_path(box):
+    pm = box.manager(("bash:*", ALLOW), ("external_dir:*", DENY), workspace=True)
+    for command in ("echo $PATH", "sh -c 'echo $PATH'"):
+        assert not denied(pm, command=command, env={"PATH": "/usr/bin:/bin"})
+    # Other values are judged as the text they stand for.
+    for value in (f"{box.outside}/note", f"cat {box.outside}/note", f"{box.outside}/run;x:/y"):
+        assert denied(pm, command="sh -c 'cat $A; $A'", env={"A": value}), value
+
+
+def test_only_a_nested_shell_reads_home_from_the_call(box, monkeypatch):
+    monkeypatch.setenv("HOME", box.ws)
+    pm = box.manager(("bash:*", ALLOW), ("external_dir:*", DENY), workspace=True)
+    env = {"HOME": box.outside}
+    for command in ("grep bash ~/notes", "cat ~/notes", "bash ~/run.sh"):  # expanded by the executor
+        assert not denied(pm, command=command, env=env), command
+    for command in ("bash -c 'cat ~/notes'", "sudo sh -c \"ls; cat ~/notes\""):
+        assert denied(pm, command=command, env=env), command
+
+
 @pytest.mark.parametrize("rule", ["$HOME/private/*", "~/private/*"])
 def test_call_variables_do_not_move_a_rule(box, rule):
     pm = box.manager((f"bash:cat {rule}", DENY))
@@ -479,3 +498,43 @@ def test_a_read_keeps_its_one_time_grants_until_its_paths_are_resolved(box):
     assert not pm.is_call_denied([target], consume=False)
     assert not pm.is_call_denied([target])
     assert pm.is_call_denied([target])
+
+
+def test_consume_keyword_of_is_denied(box):
+    pm = box.manager(("tool_x", DENY))
+    pm.approve("tool_x", True, scope="once")
+    assert not pm.is_denied("tool_x", consume=False)
+    assert not pm.is_denied("tool_x")
+    assert pm.is_denied("tool_x")
+
+
+@pytest.mark.parametrize("words, refused", [
+    ("sh -c '{cds}; cat ./f'", True),  # more moves than are followed
+    ("ls {names}", False),
+    ("ls {names} {files}", False),
+])
+def test_the_work_for_many_directories_is_bounded(box, monkeypatch, words, refused):
+    from praisonaiagents.permissions import manager as module
+
+    def calls(count):
+        names = [f"{box.ws}/d{i}" for i in range(count)]
+        for name in names:
+            Path(name).mkdir(exist_ok=True)
+        command = words.format(
+            cds="; ".join(f"cd {n}" for n in names), names=" ".join(names),
+            files=" ".join(f"{n}/f" for n in names),
+        )
+        seen = []
+        with monkeypatch.context() as patch:
+            real, target = module._real, PermissionManager._external_dir_target
+            patch.setattr(module, "_real", lambda path: seen.append(path) or real(path))
+            patch.setattr(
+                PermissionManager, "_external_dir_target",
+                lambda self, *args: seen.append(args) or target(self, *args),
+            )
+            assert denied(pm, command=command) is refused
+        return len(seen)
+
+    pm = box.manager(("bash:*", ALLOW), ("external_dir:*", DENY), workspace=True)
+    few, many = calls(50), calls(200)
+    assert many <= 4 * few

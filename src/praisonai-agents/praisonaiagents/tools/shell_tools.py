@@ -153,6 +153,11 @@ def _expandvars(value: str, env: Dict[str, str]) -> str:
     return _ENV_REF.sub(_sub, value) if "$" in value else value
 
 
+def _is_path_list(value: str) -> bool:
+    """Whether *value* lists paths, as ``PATH`` does, and holds no shell syntax."""
+    return f"{os.pathsep}/" in value and re.fullmatch(r"[\w./+~:-]+", value) is not None
+
+
 def _strip_command_quotes(command: str) -> str:
     """Drop one pair of quotes wrapped around a whole command line."""
     if command and len(command) >= 2 and command[0] == command[-1] and command[0] in ("'", '"'):
