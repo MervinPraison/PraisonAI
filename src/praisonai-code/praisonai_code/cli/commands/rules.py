@@ -40,6 +40,22 @@ def _fallback(argv: list[str]) -> None:
     run_wrapper_command(argv, feature="rules")
 
 
+@app.command("reload")
+def rules_reload():
+    """Reload project instruction files from disk."""
+    manager = _rules_manager()
+    if manager is None:
+        _fallback(["rules", "reload"])
+        return
+    try:
+        manager.reload(force=True)
+        all_rules = manager.get_all_rules()
+    except Exception as exc:  # noqa: BLE001
+        typer.echo(f"Failed to reload rules: {exc}", err=True)
+        raise typer.Exit(1)
+    typer.echo(f"Rules reloaded ({len(all_rules)} rule(s) active).")
+
+
 @app.command("list")
 def rules_list():
     """List active rules."""

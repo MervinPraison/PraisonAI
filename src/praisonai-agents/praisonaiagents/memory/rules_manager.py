@@ -351,6 +351,7 @@ class RulesManager:
         # Bumped on every change to the loaded rules so callers that cache a
         # prompt built from them (e.g. Agent) know when to rebuild it.
         self._revision = 0
+        self._source_stats: Dict[str, tuple] = {}
         self._load_all_rules()
     
     def _log(self, msg: str, level: int = logging.INFO):
@@ -765,7 +766,94 @@ class RulesManager:
 
         if previous_rules != self._rules:
             self._revision += 1
+        self._source_stats = self._collect_source_stats()
         self._log(f"Loaded {len(self._rules)} rules total")
+
+    @staticmethod
+    def _stat_key(path: Union[str, Path]) -> Optional[tuple]:
+        """Return ``(norm_path, (mtime_ns, size))`` or ``None`` if missing."""
+        try:
+            resolved = Path(path).resolve()
+            st = resolved.stat()
+            return os.path.normcase(str(resolved)), (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _note_rule_file(self, entries: Dict[str, tuple], path: Union[str, Path]) -> None:
+        item = self._stat_key(path)
+        if item is not None:
+            entries[item[0]] = item[1]
+
+    def _scan_rules_tree(self, entries: Dict[str, tuple], rules_dir: Path) -> None:
+        """Record every file under a rules directory (new/deleted files affect staleness)."""
+        if not rules_dir.is_dir():
+            return
+        try:
+            children = sorted(rules_dir.rglob("*"))
+        except OSError:
+            return
+        for child in children:
+            if child.is_file():
+                self._note_rule_file(entries, child)
+
+    def _collect_source_stats(self) -> Dict[str, tuple]:
+        """Cheap snapshot of on-disk rule sources (mtime + size only)."""
+        entries: Dict[str, tuple] = {}
+        for rule in self._rules.values():
+            if rule.file_path:
+                self._note_rule_file(entries, rule.file_path)
+
+        workspace = _resolve(self.workspace_path)
+        git_root = self._find_git_root()
+        if git_root is not None:
+            git_root = git_root.resolve()
+
+        chain = [workspace]
+        if git_root and git_root != workspace and workspace.is_relative_to(git_root):
+            while chain[-1] != git_root:
+                chain.append(chain[-1].parent)
+        elif git_root and git_root != workspace:
+            chain.append(git_root)
+
+        for directory in chain:
+            for filename in self.ROOT_INSTRUCTION_FILES:
+                self._note_rule_file(entries, directory / filename)
+            self._scan_rules_tree(entries, directory / self.RULES_DIR_NAME.replace("/", os.sep))
+            for rules_dir_name in self.ADDITIONAL_RULES_DIRS:
+                self._scan_rules_tree(
+                    entries, directory / rules_dir_name.replace("/", os.sep)
+                )
+
+        self._scan_rules_tree(entries, self.global_rules_path)
+
+        for path in self._extra_rule_files:
+            candidate = Path(path)
+            if candidate.is_absolute():
+                if candidate.is_file():
+                    self._note_rule_file(entries, candidate)
+                else:
+                    try:
+                        for match in candidate.parent.glob(candidate.name):
+                            if match.is_file():
+                                self._note_rule_file(entries, match)
+                    except OSError:
+                        pass
+            else:
+                for base in (workspace, workspace / path):
+                    if base.is_file():
+                        self._note_rule_file(entries, base)
+                try:
+                    for match in workspace.glob(path):
+                        if match.is_file():
+                            self._note_rule_file(entries, match)
+                except OSError:
+                    pass
+
+        return entries
+
+    def is_stale(self) -> bool:
+        """True when a watched rule file changed since the last load/reload."""
+        return self._collect_source_stats() != self._source_stats
     
     def add_rule_file(self, path: str) -> int:
         """
@@ -833,9 +921,16 @@ class RulesManager:
         self._log(f"Added {added} extra rule file(s) from '{path}'")
         return added
 
-    def reload(self):
-        """Reload all rules from disk."""
+    def reload(self, *, force: bool = False) -> bool:
+        """Reload all rules from disk.
+
+        Returns:
+            ``True`` when the on-disk snapshot changed (always ``True`` when
+            *force* is set so callers can refresh injected prompts on demand).
+        """
+        before = self._source_stats
         self._load_all_rules()
+        return force or self._source_stats != before
     
     def get_all_rules(self) -> List[Rule]:
         """Get all loaded rules, sorted by priority."""

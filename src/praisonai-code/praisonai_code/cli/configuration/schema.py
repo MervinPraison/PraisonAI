@@ -111,6 +111,7 @@ class RulesConfig:
     """Rules/instructions configuration."""
     auto: bool = True  # Auto-inject project instruction files
     max_chars: int = 32000  # Maximum total characters from rules
+    auto_reload: bool = True  # Re-read rule files each interactive turn (#7954)
 
 
 @dataclass
@@ -191,6 +192,7 @@ class ConfigSchema:
             "rules": {
                 "auto": self.rules.auto,
                 "max_chars": self.rules.max_chars,
+                "auto_reload": self.rules.auto_reload,
             },
             "ship": {
                 "enabled": self.ship.enabled,
@@ -319,6 +321,7 @@ class ConfigSchema:
             rules=RulesConfig(
                 auto=rules_data.get("auto", True),
                 max_chars=rules_data.get("max_chars", 32000),
+                auto_reload=rules_data.get("auto_reload", True),
             ),
             ship=ShipConfig(
                 enabled=ship_data.get("enabled", True) if isinstance(ship_data, dict) else True,

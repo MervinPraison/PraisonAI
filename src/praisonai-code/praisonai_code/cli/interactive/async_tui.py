@@ -457,6 +457,7 @@ class AsyncTUI:
         # wired to that session's store + prior turns for real conversational
         # continuity — not just display-only scrollback (Issue #4910).
         self._resume_session_id: Optional[str] = None
+        self._rules_session = None  # Warm RulesManager for in-session reload (#7954)
         self._workspace_files: List[str] = []  # Files in workspace for @ completion
         self._runtime = None  # InteractiveRuntime for ACP/LSP
         self._runtime_started = False
@@ -773,10 +774,49 @@ class AsyncTUI:
         if read_only:
             if self._review_agent is None:
                 self._review_agent = self._build_agent(read_only=True)
+            else:
+                self._maybe_refresh_agent_rules(self._review_agent)
             return self._review_agent
         if self._agent is None:
             self._agent = self._build_agent(read_only=False)
+        else:
+            self._maybe_refresh_agent_rules(self._agent)
         return self._agent
+
+    def _ensure_rules_session(self):
+        from praisonai_code.cli.interactive.session_rules import create_rules_session
+
+        if self._rules_session is None:
+            self._rules_session = create_rules_session(
+                workspace=self.config.workspace,
+                no_rules=self.config.no_rules,
+            )
+        return self._rules_session
+
+    def _maybe_refresh_agent_rules(self, agent) -> None:
+        from praisonai_code.cli.interactive.session_rules import refresh_rules_on_agent
+
+        session = self._rules_session
+        if session is None or agent is None:
+            return
+        notice = refresh_rules_on_agent(session, agent)
+        if notice:
+            self.messages.append(ChatMessage(role="system", content=notice))
+
+    def _force_reload_rules(self) -> str:
+        from praisonai_code.cli.interactive.session_rules import (
+            RULES_RELOAD_NOTICE,
+            apply_rules_to_agent,
+        )
+
+        session = self._ensure_rules_session()
+        if session is None:
+            return "Project rules are disabled (--no-rules) or unavailable."
+        session.manager.reload(force=True)
+        for agent in (self._agent, self._review_agent):
+            if agent is not None:
+                apply_rules_to_agent(agent, session)
+        return RULES_RELOAD_NOTICE
 
     def _build_agent(self, read_only: bool = False):
         """Construct an Agent, optionally with a read-only tool set."""
@@ -793,35 +833,21 @@ class AsyncTUI:
                     ]
                 logger.debug(f"Tools for agent: {len(tools) if tools else 0}")
                 
-                # Auto-inject project instruction files unless disabled
-                instructions = "You are Praison AI, a helpful assistant. Be concise and helpful. You have access to tools for file operations, code execution, and web search."
-                max_chars = 32000  # Default cap
-                
-                # Check config for rules settings with proper precedence
-                try:
-                    from praisonai_code.cli.configuration.loader import load_config
-                    config = load_config()
-                    if self.config.no_rules:
-                        should_load_rules = False
-                    else:
-                        should_load_rules = config.rules.auto
-                        max_chars = config.rules.max_chars
-                except Exception:
-                    # Config not available, use defaults
-                    should_load_rules = not self.config.no_rules
-                
-                if should_load_rules:
-                    try:
-                        from praisonaiagents.memory import RulesManager
-                        rules_manager = RulesManager(workspace_path=self.config.workspace or os.getcwd(), verbose=0)
-                        rules_context = rules_manager.build_rules_context(max_chars=max_chars)
-                        if rules_context:
-                            instructions = f"{rules_context}\n\n{instructions}"
-                            logger.debug("Project instruction files loaded")
-                    except ImportError:
-                        pass  # RulesManager not available
-                    except Exception as e:
-                        logger.debug(f"Error loading rules: {e}")
+                from praisonai_code.cli.interactive.session_rules import (
+                    DEFAULT_BASE_INSTRUCTIONS,
+                    build_instructions,
+                )
+
+                session = self._ensure_rules_session()
+                if session and session.manager.is_stale():
+                    session.manager.reload()
+                instructions = (
+                    build_instructions(session)
+                    if session
+                    else DEFAULT_BASE_INSTRUCTIONS
+                )
+                if session:
+                    logger.debug("Project instruction files loaded")
 
                 # Build agent config
                 agent_config = {
@@ -1191,6 +1217,7 @@ class AsyncTUI:
         "steward": "Run one PR steward cycle (status/CI/review check; --once)",
         "approvals": "Check a PR against .praisonai/approvals.yml",
         "map": "Show a ranked repository map (operator overview)",
+        "rules": "Reload project rules (/rules reload)",
     }
 
     def _get_registry(self):
@@ -1497,6 +1524,20 @@ Tips:
                 self.messages.append(ChatMessage(role="system", content=f"Model changed to: {args}"))
             else:
                 self.messages.append(ChatMessage(role="system", content=f"Current model: {self.config.model}"))
+            return True
+
+        elif cmd == "rules":
+            if args.strip().startswith("reload"):
+                self.messages.append(
+                    ChatMessage(role="system", content=self._force_reload_rules())
+                )
+            else:
+                self.messages.append(
+                    ChatMessage(
+                        role="system",
+                        content="Usage: /rules reload — refresh PRAISON.md/AGENTS.md without restarting",
+                    )
+                )
             return True
         
         elif cmd == "session":
