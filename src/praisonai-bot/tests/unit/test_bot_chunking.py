@@ -103,6 +103,36 @@ class TestChunkMessage:
             shown += lines[1:-1]
         assert shown == code
 
+    @pytest.mark.parametrize("opening", ["-\t```python", "1.\t```python", "  -\t```python"])
+    @pytest.mark.parametrize("indent", ["    ", "\t"])
+    def test_tab_after_a_list_marker_counts_as_columns(self, opening, indent):
+        """The code and the close stay in the list item, at column four."""
+        from praisonai_bot.bots._chunk import enforce_hard_cap
+
+        code = [line for i in range(8) for line in (f"def step_{i}():", f"    return {i}")]
+        text = "\n".join([opening, *(indent + line for line in code), indent + "```"])
+        first, *rest = enforce_hard_cap(self._chunk(text, max_length=80), 80)
+
+        start, *shown, end = first.split("\n")
+        assert (start, end) == (opening.lstrip(), "    ```")
+        assert all(line.startswith("    ") for line in shown)
+        shown = [line[4:] for line in shown]
+        assert rest
+        for piece in rest:
+            lines = piece.split("\n")
+            assert lines[0] == "```python" and lines[-1] == "```" and len(piece) <= 80
+            shown += lines[1:-1]
+        assert shown == code
+
+    def test_tab_in_code_is_kept(self):
+        """Only the indentation of the list is removed, not a tab in the code."""
+        from praisonai_bot.bots._chunk import enforce_hard_cap
+
+        text = "\n".join(["- ```make", *(f"  step{i}:\n  \techo {i}" for i in range(8)), "  ```"])
+        _, *rest = enforce_hard_cap(self._chunk(text, max_length=60), 60)
+        assert rest
+        assert all(line == "\t" + line.strip() for p in rest for line in p.split("\n") if "echo" in line)
+
     def test_long_code_fence_with_blank_lines_is_split_into_valid_fences(self):
         """A fence over the cap keeps its lines, and every piece is a fence."""
         from praisonai_bot.bots._chunk import enforce_hard_cap

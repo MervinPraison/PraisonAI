@@ -199,11 +199,12 @@ def _split_fence_block(
     if not opener:
         return _split_long_paragraph(text, max_length, length_unit)
     marker = opener.group(1).lstrip()  # "- " for a fence on a list item's line.
+    width = len(marker.expandtabs(4))
     fence = opener.group(2)
     reopen = fence + opener.group(3).strip()
 
     # Reserve room for the wrapping fences on each emitted piece.
-    wrapper = f"{marker}{reopen}\n\n{' ' * len(marker)}{fence}"
+    wrapper = f"{marker}{reopen}\n\n{' ' * width}{fence}"
     inner_cap = max_length - _calculate_length(wrapper, length_unit)
     if inner_cap < 1:
         # The opening line alone fills the cap, so it cannot be repeated.
@@ -216,17 +217,26 @@ def _split_fence_block(
     # As in Markdown, code indented along with its fence loses that indentation.
     # The first piece keeps the marker's width, because it stays in the list.
     indent = len(opener.group(1).expandtabs(4))
-    body = "\n".join(_dedent(line, indent - len(marker)) for line in body_lines)
+    body = "\n".join(_dedent(_expand_indent(line, indent), indent - width) for line in body_lines)
 
     pieces = [p for p in _split_lines(body, inner_cap, length_unit) if p.strip()]
     pieces = pieces or [""]  # An all-blank block still gives one piece to send.
     blocks = [
-        "\n".join([reopen, *(_dedent(line, len(marker)) for line in piece.split("\n")), fence])
+        "\n".join([reopen, *(_dedent(line, width) for line in piece.split("\n")), fence])
         for piece in pieces
     ]
     if marker:
-        blocks[0] = f"{marker}{reopen}\n{pieces[0]}\n{' ' * len(marker)}{fence}"
+        blocks[0] = f"{marker}{reopen}\n{pieces[0]}\n{' ' * width}{fence}"
     return blocks
+
+
+def _expand_indent(line: str, width: int) -> str:
+    """Turn tabs that begin in the first *width* columns of *line* into spaces."""
+    end = column = 0
+    while end < len(line) and column < width and line[end] in " \t":
+        column += 4 - column % 4 if line[end] == "\t" else 1
+        end += 1
+    return " " * column + line[end:]
 
 
 def _dedent(line: str, width: int) -> str:
