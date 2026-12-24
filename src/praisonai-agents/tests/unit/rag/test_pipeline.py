@@ -273,6 +273,13 @@ class TestRAGPipeline:
             assert result.metadata["reranked"] is True
             assert result.metadata["num_results"] == 5
 
+    def test_stream_keeps_the_search_options_from_the_model(self):
+        llm = MagicMock()
+        rag, knowledge = self._backend_rerank_rag(True, llm=llm)
+        list(rag.stream("q", top_k=7, rerank=False))
+        assert knowledge.search.call_args.kwargs["limit"] == 7
+        assert llm.mock_calls and not any({"top_k", "rerank"} & set(call.kwargs) for call in llm.mock_calls)
+
     @pytest.mark.parametrize("method", ["query", "retrieve"])
     @pytest.mark.parametrize("rerank", [True, False])
     def test_metadata_follows_a_per_call_rerank(self, method, rerank):

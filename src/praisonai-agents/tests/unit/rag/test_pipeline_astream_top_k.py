@@ -24,7 +24,7 @@ async def test_astream_passes_top_k_through_retrieval():
     ]
     rag = RAG(knowledge=mock_knowledge, config=RAGConfig(top_k=5), llm=_EchoLLM())
 
-    prompt = "".join([token async for token in rag.astream("q", top_k=20)])
+    prompt = "".join([token async for token in rag.astream("q", top_k=20, rerank=False)])
 
     assert mock_knowledge.search.call_args.kwargs.get("limit") == 20
     assert [i for i in range(30) if f"chunk-{i:02d}" in prompt] == list(range(20))

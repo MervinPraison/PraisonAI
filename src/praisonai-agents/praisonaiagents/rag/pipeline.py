@@ -177,7 +177,7 @@ class RAG:
         return search_knowledge(
             self.knowledge,
             query,
-            # Fetch a wider pool when it is reranked; _rerank cuts it to top_k.
+            # Fetch a wider pool when it is reranked; _search cuts it to top_k.
             top_k=want * 4 if self._reranked(rerank) else want,
             min_score=self.config.min_score,
             user_id=user_id,
@@ -186,6 +186,12 @@ class RAG:
             rerank=rerank,
             **kwargs,
         )
+    
+    def _search(self, query: str, top_k: Optional[int] = None, rerank: Optional[bool] = None, **kwargs) -> List[Any]:
+        """Retrieve, then rerank; ``top_k`` and ``rerank`` apply to this call only."""
+        results = self._retrieve(query=query, top_k=top_k, rerank=rerank, **kwargs)
+        results = self._rerank(query, results, rerank=rerank)
+        return results[:self.config.top_k if top_k is None else top_k]
     
     def _reranked(self, rerank: Optional[bool]) -> bool:
         """Whether a reranker runs for the caller's ``rerank`` (``None`` if
@@ -204,7 +210,6 @@ class RAG:
         query: str,
         results: List[Dict[str, Any]],
         rerank: Optional[bool] = None,
-        top_k: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
         Rerank results if reranker is configured.
@@ -218,21 +223,19 @@ class RAG:
         """
         if rerank is None:
             rerank = self.config.rerank
-        want = self.config.top_k if top_k is None else top_k
         if not rerank or not self.reranker:
-            return results[:want]
-
-        rerank_cap = self.config.rerank_top_k or want
+            return results
+        
         try:
             reranked = self.reranker.rerank(
                 query=query,
                 results=results,
-                top_k=rerank_cap,
+                top_k=self.config.rerank_top_k,
             )
-            return reranked[:want]
+            return reranked
         except Exception as e:
             logger.warning(f"Reranking failed: {e}, using original order")
-            return results[:want]
+            return results
     
     def _build_context(
         self,
@@ -366,8 +369,8 @@ class RAG:
         # would otherwise see (and permanently "restore") each other's values.
         eff_top_k = self.config.top_k if top_k is None else top_k
         
-        # 1. Retrieve
-        results = self._retrieve(
+        # 1-2. Retrieve, then rerank (optional)
+        results = self._search(
             query=query,
             user_id=user_id,
             agent_id=agent_id,
@@ -377,9 +380,6 @@ class RAG:
             rerank=rerank,
             **kwargs,
         )
-        
-        # 2. Rerank (optional)
-        results = self._rerank(query, results, rerank=rerank, top_k=eff_top_k)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -457,21 +457,15 @@ class RAG:
             RAGResult with answer and citations
         """
         start_time = time.time()
-        top_k, rerank = kwargs.pop("top_k", None), kwargs.pop("rerank", None)
-
-        # 1. Retrieve
-        results = self._retrieve(
+        
+        # 1-2. Retrieve, then rerank (optional)
+        results = self._search(
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
-            top_k=top_k,
-            rerank=rerank,
             **kwargs,
         )
-        
-        # 2. Rerank (optional)
-        results = self._rerank(question, results, rerank=rerank, top_k=top_k)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -499,7 +493,7 @@ class RAG:
                 "num_results": len(results),
                 "num_citations": len(citations),
                 "retrieval_strategy": self.config.retrieval_strategy.value,
-                "reranked": self._reranked(rerank),
+                "reranked": self._reranked(kwargs.get("rerank")),
             },
         )
     
@@ -550,21 +544,16 @@ class RAG:
         Yields:
             Response tokens
         """
-        top_k, rerank = kwargs.pop("top_k", None), kwargs.pop("rerank", None)
-
-        # 1. Retrieve
-        results = self._retrieve(
+        # 1-2. Retrieve, then rerank (optional)
+        results = self._search(
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
-            top_k=top_k,
-            rerank=rerank,
             **kwargs,
         )
-        
-        # 2. Rerank
-        results = self._rerank(question, results, rerank=rerank, top_k=top_k)
+        for option in ("top_k", "rerank"):  # for the search, not for the model
+            kwargs.pop(option, None)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -617,22 +606,18 @@ class RAG:
         stays responsive.
         """
         import asyncio
-        top_k, rerank = kwargs.pop("top_k", None), kwargs.pop("rerank", None)
         
-        # 1. Retrieve (embedding + vector search are blocking)
+        # 1-2. Retrieve, then rerank (embedding + vector search are blocking)
         results = await asyncio.to_thread(
-            self._retrieve,
+            self._search,
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
-            top_k=top_k,
-            rerank=rerank,
             **kwargs,
         )
-        
-        # 2. Rerank
-        results = await asyncio.to_thread(self._rerank, question, results, rerank=rerank, top_k=top_k)
+        for option in ("top_k", "rerank"):  # for the search, not for the model
+            kwargs.pop(option, None)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -682,16 +667,11 @@ class RAG:
         
         Useful for retrieval-only workflows.
         """
-        top_k, rerank = kwargs.pop("top_k", None), kwargs.pop("rerank", None)
-
-        results = self._retrieve(
+        results = self._search(
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
-            top_k=top_k,
-            rerank=rerank,
             **kwargs,
         )
-        results = self._rerank(question, results, rerank=rerank, top_k=top_k)
         return self._format_citations(results)

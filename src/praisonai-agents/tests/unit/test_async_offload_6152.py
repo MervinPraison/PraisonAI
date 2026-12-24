@@ -75,7 +75,7 @@ class _BlockingRAG(RAG):
         time.sleep(BLOCK)
         return []
 
-    def _rerank(self, question, results, rerank=None, top_k=None):
+    def _rerank(self, question, results, rerank=None):
         return results
 
     def _build_context(self, results):
