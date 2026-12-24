@@ -6,6 +6,8 @@ Provides agent management commands.
 
 import typer
 
+from ..output.console import get_output_controller
+
 app = typer.Typer(help="Agent management")
 
 
@@ -32,10 +34,9 @@ def agents_create(
     from .agent import create
 
     if template:
-        typer.echo(
-            "Error: agent templates are not supported. "
-            f"Run 'praisonai agent create {name} --describe \"...\"' instead.",
-            err=True,
+        get_output_controller().print_error(
+            "Agent templates are not supported.",
+            remediation=f"Run 'praisonai agent create {name} --describe \"...\"' instead.",
         )
         raise typer.Exit(1)
 

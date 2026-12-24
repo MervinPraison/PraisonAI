@@ -4,11 +4,15 @@ Both forwarded to the legacy ``agents`` parser, which only has ``run`` and
 ``list``, so every call ended in "invalid choice" (exit 2).
 """
 
+import json
+
 import pytest
 from typer.testing import CliRunner
 
+from praisonai_code.cli.commands import agents
 from praisonai_code.cli.commands.agents import app
 from praisonai_code.cli.features import agent_scaffold
+from praisonai_code.cli.output.console import OutputController, OutputMode
 
 
 @pytest.fixture(autouse=True)
@@ -51,9 +55,13 @@ def test_info_reports_an_unknown_agent_once(capfd):
     assert output.count("❌") == 1, output
 
 
-def test_create_rejects_a_template_instead_of_ignoring_it(tmp_path):
+def test_create_rejects_a_template_instead_of_ignoring_it(tmp_path, capfd, monkeypatch):
+    monkeypatch.setattr(
+        agents, "get_output_controller", lambda: OutputController(mode=OutputMode.JSON)
+    )
     result = CliRunner().invoke(app, ["create", "reviewer", "--template", "x"])
 
     assert result.exit_code == 1, result.output
-    assert "templates are not supported" in result.output
+    error = json.loads(result.output + capfd.readouterr().err)
+    assert "templates are not supported" in error["message"]
     assert not (tmp_path / ".praisonai").exists()
