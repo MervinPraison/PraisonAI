@@ -31,6 +31,29 @@ describe('schedules further away than one timer can wait', () => {
     expect(task).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps to the date when a wait ends late, as after the computer slept', async () => {
+    const id = scheduler.add({ name: 'monthly', interval: 30 * DAY, task });
+    scheduler.start();
+    const due = scheduler.getTask(id)!.nextRun!.getTime();
+    jest.setSystemTime(Date.now() + 2 * DAY); // the clock went on, the timer did not
+    await jest.advanceTimersByTimeAsync(due - Date.now() - 1000);
+    expect(task).toHaveBeenCalledTimes(0);
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(task).toHaveBeenCalledTimes(1);
+
+    jest.setSystemTime(Date.now() + 40 * DAY); // past the next run
+    await jest.advanceTimersByTimeAsync(25 * DAY);
+    expect(task).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not stretch a short interval when the clock is set back', async () => {
+    scheduler.add({ name: 'often', interval: 1000, task });
+    scheduler.start();
+    jest.setSystemTime(Date.now() - DAY);
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(task).toHaveBeenCalledTimes(1);
+  });
+
   it('runs a cron job due months away once, on its date', async () => {
     const id = scheduler.add({ name: 'june', cron: '0 0 1 6 *', task });
     scheduler.start();
