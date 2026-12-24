@@ -173,10 +173,15 @@ def _step_output_name(step: Any) -> str:
 def _step_cache_keys(
     step: Any, previous_output: Any, input_text: str, variables: Dict[str, Any], *, linear: bool = False,
 ) -> tuple[str, str]:
+    previous = previous_output if isinstance(previous_output, str) else str(previous_output)
+    if previous == "None" and (previous_output is None or isinstance(previous_output, str)):
+        # Either value may have populated the released shared key.
+        previous = [previous_output]
+
     payload = {
         "step": _identify(step),
         "definition": _definition(step),
-        "previous": previous_output if isinstance(previous_output, str) else str(previous_output),
+        "previous": previous,
         "input": input_text,
         # Tag each variable with its type so True and "True" (or 1 and "1") do
         # not collapse to the same key and serve one call's answer to another.
