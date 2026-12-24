@@ -50,7 +50,7 @@ def test_stream_does_not_block_event_loop():
     class _Waits:
         def chat(self, x):
             together.wait(30)
-            return "done" if looped.wait(30) else "the event loop was blocked"
+            return "the loop went on" if looped.wait(30) else "the loop was blocked"
 
     async def main():
         streams = [asyncio.create_task(_consume(stream_agent_response(_Waits(), "hi", name))) for name in "ab"]
@@ -59,7 +59,7 @@ def test_stream_does_not_block_event_loop():
         return await asyncio.gather(*streams)
 
     for events in asyncio.run(main()):
-        assert any("done" in e for e in events)
+        assert any("the loop went on" in e for e in events), events
 
 
 def test_stream_updates_task_store_and_supports_team():
