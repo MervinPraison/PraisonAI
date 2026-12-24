@@ -60,10 +60,15 @@ INSTRUCTIONS = (
 
 
 def build_mcp():
-    """Connect to the arena MCP server, restricted to the read-only tools."""
+    """Connect to the arena MCP server, restricted to the read-only tools.
+
+    ``oauth=False`` keeps the connection anonymous: the arena reads are
+    public, so the transport must not attach (or refresh, or clear) any
+    saved OAuth credential for this endpoint.
+    """
     from praisonaiagents.mcp import MCP
 
-    return MCP(MCP_URL, allowed_tools=READ_ONLY_TOOLS)
+    return MCP(MCP_URL, allowed_tools=READ_ONLY_TOOLS, oauth=False)
 
 
 def build_agent(mcp=None):
@@ -88,6 +93,33 @@ def list_tools(mcp) -> list[str]:
     return names
 
 
+def print_answer(result) -> None:
+    """Print an agent result, consuming it first if it streams.
+
+    With streaming output (``PRAISONAI_OUTPUT=stream``) ``Agent.start()``
+    returns a lazy generator: printing it directly would show the
+    generator object and the model would never run. Iterate it and
+    print each chunk as it arrives instead.
+    """
+    if isinstance(result, str) or result is None:
+        print(result)
+        return
+    try:
+        chunks = iter(result)
+    except TypeError:
+        print(result)
+        return
+    printed = False
+    for chunk in chunks:
+        printed = True
+        if isinstance(chunk, str):
+            print(chunk, end="", flush=True)
+        else:
+            print(chunk)
+    if printed:
+        print()
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     mcp = build_mcp()
@@ -97,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     question = " ".join(argv) or "Which ladders are live right now, and who is leading each one?"
     agent = build_agent(mcp)
-    print(agent.start(question))
+    print_answer(agent.start(question))
     return 0
 
 
