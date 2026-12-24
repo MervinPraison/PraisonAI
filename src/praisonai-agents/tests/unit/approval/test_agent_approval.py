@@ -287,6 +287,9 @@ class TestVerdictParser:
         "<think>It only reads a file.</think>I refuse to approve",
         "<think>APPROVE</think>",
         "APPROVE? I cannot.",
+        "APPROVE? I won't.",
+        "APPROVE isn\u2019t the right answer",
+        "APPROVE - this won't change anything",
         "<think>It looks like a DENY.</think>APPROVE",
     ])
     def test_reply_that_does_not_open_with_approve_or_negates_it_denies(self, reply):
@@ -311,7 +314,6 @@ class TestVerdictParser:
         "Yes, approve",
         "<think>It only reads a file.</think>\n\nAPPROVE",
         "It only reads a file.</think>\n**APPROVE**",
-        "APPROVE - this won't change anything",
     ])
     def test_common_ways_to_write_approve_still_approve(self, reply):
         from praisonaiagents.approval.backends import _parse_verdict

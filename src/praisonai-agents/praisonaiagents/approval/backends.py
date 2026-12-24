@@ -130,6 +130,8 @@ def _sanitise_arguments(arguments: dict) -> dict:
 
 _VERDICT_TOKEN_RE = re.compile(r"[A-Z]+")
 _NEGATIONS = frozenset({"NOT", "NO", "NEVER", "DONT", "DON", "CANT", "CAN", "CANNOT"})
+# "won't", "isn't": the word tokens drop the apostrophe, so match these on the text.
+_NEGATED_CONTRACTION_RE = re.compile(r"n['\u2019]t\b", re.IGNORECASE)
 # Words that may introduce the verdict: "Verdict: APPROVE", "I approve".
 _VERDICT_LEAD_IN = frozenset({
     "I", "YES", "MY", "THE", "FINAL", "IS",
@@ -180,7 +182,9 @@ def _parse_verdict(response_text: str) -> str:
     first_word = next((t for t in answer_tokens if t not in _VERDICT_LEAD_IN), None)
     has_deny = "DENY" in token_set
     has_escalate = "ESCALATE" in token_set
-    has_negation = bool(token_set & _NEGATIONS)
+    has_negation = bool(
+        token_set & _NEGATIONS or _NEGATED_CONTRACTION_RE.search(response_text or "")
+    )
     if first_word == "APPROVE" and not has_deny and not has_escalate and not has_negation:
         return "APPROVE"
     if has_escalate and not has_deny and not has_approve:
