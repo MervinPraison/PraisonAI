@@ -1789,8 +1789,8 @@ class ChatMixin:
                     formatted_tools.extend(openai_tools)
                 elif openai_tools is not None:
                     formatted_tools.append(openai_tools)
-            # Handle BaseTool-style instances (ClarifyTool, etc.)
-            elif getattr(tool, "name", None) and hasattr(tool, "run"):
+            # Handle foreign tool objects; a BaseTool describes itself (callable branch below)
+            elif getattr(tool, "name", None) and hasattr(tool, "run") and not hasattr(tool, "get_schema"):
                 tool_def = self._generate_tool_definition(tool.name)
                 if tool_def:
                     formatted_tools.append(tool_def)

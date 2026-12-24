@@ -42,3 +42,21 @@ def test_key_still_changes_when_a_function_is_edited_in_place():
 
     tool.__code__ = other.__code__
     assert schema.tools_cache_key([tool]) != before
+
+
+def test_key_tells_instances_of_one_tool_class_apart():
+    """Same class and signature: only the declared fields differ."""
+    from praisonaiagents.tools import BaseTool
+
+    class Named(BaseTool):
+        description = "d"
+
+        def run(self, q: str) -> str:
+            return q
+
+    tool = Named()
+    keys = []
+    for name in ("first", "second"):
+        tool.name = name  # one object, so id() cannot tell the two apart
+        keys.append(schema.tools_cache_key([tool]))
+    assert keys[0] != keys[1]

@@ -287,6 +287,47 @@ def test_timeout_proxy_preserves_isinstance_and_schema():
         executor.shutdown()
 
 
+def test_timeout_proxy_keeps_what_a_base_tool_sets_on_itself():
+    # BaseTool.__init__ fills in name, description and parameters on the
+    # instance; the class still holds "" and None. The model must get the former.
+    from concurrent.futures import ThreadPoolExecutor
+
+    from praisonaiagents import BaseTool, tool
+    from praisonai.agents_generator import _wrap_with_timeout
+
+    class LookupTool(BaseTool):
+        """Look something up."""
+
+        def run(self, query: str) -> str:
+            return f"found {query}"
+
+    @tool
+    def search(query: str) -> str:
+        """Search something."""
+        return f"found {query}"
+
+    executor = ThreadPoolExecutor(max_workers=2)
+    try:
+        for inner in (LookupTool(), search):
+            submitted = []
+
+            def factory():
+                submitted.append(1)
+                return executor
+
+            proxy = _wrap_with_timeout(
+                inner, 5.0, factory, owner_key=uuid.uuid4(), native_delegates_to_core=True
+            )
+            assert proxy is not inner
+            assert proxy.name == inner.name
+            assert proxy.get_schema() == inner.get_schema()
+            assert proxy.get_schema()["function"]["parameters"]["required"] == ["query"]
+            assert proxy.run(query="x") == "found x"
+            assert submitted, "run() must still go through the timeout wrapper"
+    finally:
+        executor.shutdown()
+
+
 def test_timeout_proxy_isolated_across_generators():
     # One generator's executor must never leak into another's calls. After the
     # first generator's pool is shut down, a second generator's proxy (built on

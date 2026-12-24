@@ -496,6 +496,20 @@ def build_tool_definition(
     Returns:
         dict: The tool definition, or None if ``func`` is not callable.
     """
+    # A BaseTool instance (or ``@tool(name=...)``) declares its own schema; its
+    # call signature is only ``(**kwargs)``.
+    if (
+        not inspect.isclass(func)
+        and hasattr(func, "get_schema")
+        and getattr(func, "name", None) != getattr(func, "__name__", None)
+    ):
+        tool_def = func.get_schema()
+        function = tool_def.get("function") if isinstance(tool_def, dict) else None
+        if fix_array_items and isinstance(function, dict):
+            parameters = fix_array_schemas(function.get("parameters"))
+            tool_def = {**tool_def, "function": {**function, "parameters": parameters}}
+        return tool_def
+
     # Unwrap Langchain and CrewAI tool classes
     if inspect.isclass(func) and hasattr(func, 'run') and not hasattr(func, '_run'):
         original_func = func
@@ -621,6 +635,8 @@ def _callable_fingerprint(tool: Any) -> str:
         sig = ""
     name = getattr(tool, "__qualname__", None) or type(tool).__qualname__
     doc = inspect.getdoc(tool) or ""
+    if hasattr(tool, "get_schema"):  # instances of one tool class can differ
+        doc += repr([getattr(tool, a, None) for a in ("name", "description", "parameters")])
     return f"c:{getattr(tool, '__module__', '')}.{name}:{id(tool)}:{sig}:{hash(doc)}"
 
 
