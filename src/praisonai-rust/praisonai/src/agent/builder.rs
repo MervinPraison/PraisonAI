@@ -320,7 +320,8 @@ impl AgentBuilder {
     /// Without an [`approver`](Self::approver) the callback set with
     /// [`register_approval_callback`](crate::display::register_approval_callback)
     /// decides, and without that the call is denied. The name must match
-    /// exactly; it may belong to a tool that is added later.
+    /// exactly; it may belong to a tool that is added later. `build` refuses an
+    /// empty name and patterns such as `delete_*`.
     pub fn require_approval(mut self, tool: impl Into<String>, risk: RiskLevel) -> Self {
         self.controls.approvals.insert(tool.into(), risk);
         self
@@ -446,6 +447,11 @@ impl AgentBuilder {
         }
 
         for tool in self.controls.approvals.keys().filter(|t| !tools.has(t)) {
+            if tool.is_empty() || tool.contains('*') {
+                return Err(Error::config(format!(
+                    "require_approval needs the exact name of a tool, not {tool:?}"
+                )));
+            }
             tracing::warn!(%tool, "a tool that needs approval is not registered (yet)");
         }
         self.controls.add_policies(self.policies)?;

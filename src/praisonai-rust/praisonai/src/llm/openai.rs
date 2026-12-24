@@ -34,6 +34,7 @@ const FALLBACKS: &[Fallback] = &[
         signs: &["stream_options", "include_usage"],
         change: |_, body| body.remove("stream_options").is_some(),
     },
+    NO_STREAMING,
     NO_TEMPERATURE,
     // The same limit under its newer name.
     Fallback {
@@ -54,6 +55,24 @@ const FALLBACKS: &[Fallback] = &[
 pub(super) const NO_TEMPERATURE: Fallback = Fallback {
     signs: &["temperature"],
     change: |config, body| !config.has_custom_temperature() && body.remove("temperature").is_some(),
+};
+
+/// OpenAI streams some models only for organizations that it has verified, and
+/// some gateways cannot stream. The whole reply then comes as one event.
+pub(super) const NO_STREAMING: Fallback = Fallback {
+    signs: &[
+        "to stream this model",
+        "'stream' does not support",
+        "does not support streaming",
+        "doesn't support streaming",
+        "in streaming mode",
+        "streaming is not supported",
+        "Streaming is not supported",
+    ],
+    change: |_, body| {
+        body.remove("stream_options");
+        body.remove("stream").is_some()
+    },
 };
 
 /// Models and servers without structured outputs, or without them beside tools,
@@ -435,7 +454,7 @@ impl LlmProvider for OpenAiProvider {
 #[cfg(test)]
 mod tests {
     use super::super::endpoint::Deadline;
-    use super::super::test_server::{Reply, TestServer};
+    use super::super::test_server::{Reply, Request, TestServer};
     use super::super::LlmEvent;
     use super::*;
     use crate::error::Error;
@@ -921,6 +940,33 @@ mod tests {
             [true, false, false],
             "remembered for the second call"
         );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_stream_is_asked_for_the_whole_reply() {
+        let refusals = [
+            "Your organization must be verified to stream this model.",
+            "Unsupported value: 'stream' does not support true with this model.",
+            "streaming is not supported",
+        ];
+        for message in refusals {
+            let refuse = failing("400 Bad Request", json!({"error": {"message": message}}));
+            let good = || {
+                let message = json!({"content": "ok"});
+                Reply::json(json!({"choices": [{"message": message, "finish_reason": "stop"}]}))
+            };
+            let server = TestServer::start([refuse, good(), good()]).await;
+            let provider = OpenAiProvider::new(config(&server).max_retries(0));
+            for _ in 0..2 {
+                let (_, reply) = stream(&provider).await;
+                assert_eq!(reply.unwrap().content, "ok", "{message}");
+            }
+            let requests = server.requests();
+            let asked =
+                |r: &Request| [&r.body["stream"], &r.body["stream_options"]].map(|v| !v.is_null());
+            let asked: Vec<_> = requests.iter().map(asked).collect();
+            assert_eq!(asked, [[true; 2], [false; 2], [false; 2]], "{message}");
+        }
     }
 
     /// The request is built anew each time, so nothing that a server refused
