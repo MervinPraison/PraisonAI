@@ -13,8 +13,11 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
 import warnings
-from typing import Any, Optional
+from contextlib import contextmanager
+from types import SimpleNamespace
+from typing import Any, Callable, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -225,3 +228,29 @@ def apply_user_permissions(flag_rules: Optional[dict] = None, ctx: Optional[Any]
             set_user_permissions(previous)
 
         ctx.call_on_close(restore)
+
+
+_calls_lock = threading.Lock()
+_calls = 0  # legacy calls running now
+_restore_after_calls: List[Callable[[], None]] = []
+
+
+@contextmanager
+def user_permissions_for_call() -> Iterator[None]:
+    """Apply the user's config rules until the call ends, then restore the previous ones.
+
+    A command that applied its own rules keeps them. Calls that overlap in
+    several threads share the rules; the last one to end restores them.
+    """
+    global _calls
+    with _calls_lock:
+        if not _calls and not _command_has_rules:
+            apply_user_permissions(ctx=SimpleNamespace(call_on_close=_restore_after_calls.append))
+        _calls += 1
+    try:
+        yield
+    finally:
+        with _calls_lock:
+            _calls -= 1
+            if not _calls and _restore_after_calls:
+                _restore_after_calls.pop()()

@@ -186,12 +186,16 @@ def test_unreadable_permissions_file_is_reported_once(
     ["run", *DENY, "--profile", "go"],
     ["run", *DENY, "w.yaml"],
     ["run", *DENY, "agents.yaml"],
+    ["workflow", "run", "w.yaml", *DENY],
+    ["workflow", "run", *DENY, "w.yaml", "--var", "a=b"],
+    ["workflow", "run", "w.yaml", "--permissions", "rules.yaml"],
 ], ids=" ".join)
 def test_flag_rules_apply(built, tmp_path, monkeypatch, argv):
     from praisonaiagents.permissions.manager import get_user_permissions
 
     (tmp_path / "work/w.yaml").write_text("process: workflow\n" + WORKFLOW)
     (tmp_path / "work/agents.yaml").write_text(AGENTS)
+    (tmp_path / "work/rules.yaml").write_text('"read:*.txt": deny\n')
     result = _invoke(monkeypatch, argv)
     assert _all_deny(built), result.output
     assert all(agent._permission_manager._user_rules for agent in built)
@@ -295,19 +299,75 @@ def test_without_rules_no_manager_is_attached(built, tmp_path, monkeypatch, argv
     assert built and all(agent._permission_manager is None for agent in built)
 
 
-@pytest.mark.parametrize("started_by_a_run", [False, True])
-def test_legacy_entry_applies_config_rules(built, tmp_path, monkeypatch, started_by_a_run):
+@pytest.fixture
+def legacy(built, tmp_path, monkeypatch):
+    """Run the legacy entry point with config rules and the given prompt handler."""
     from praisonai.cli.main import PraisonAI
-    from praisonaiagents.permissions.manager import get_user_permissions
 
     (tmp_path / "home/.praisonai/config.yaml").write_text(RULE)
+    monkeypatch.setattr(sys, "argv", ["praisonai", "go"])
+
+    def run(handler):
+        monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+        monkeypatch.setattr(PraisonAI, "handle_direct_prompt", lambda self, prompt: handler())
+        return PraisonAI().run()
+
+    return run
+
+
+@pytest.mark.parametrize("started_by_a_run", [False, True])
+@pytest.mark.parametrize("host_rules", [{}, {"bash:*": "ask"}], ids=["no host rules", "host rules"])
+@pytest.mark.parametrize("error", [None, ValueError, SystemExit])
+def test_legacy_entry_applies_config_rules_during_the_call(legacy, monkeypatch, started_by_a_run, host_rules, error):
+    from praisonaiagents.permissions.manager import get_user_permissions, set_user_permissions
+
+    set_user_permissions(host_rules)
     if started_by_a_run:  # a tool of that run started this process
         monkeypatch.setenv("PRAISONAI_IN_MODERN_RUN", "1")
-    monkeypatch.setattr(sys, "argv", ["praisonai", "go"])
-    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    monkeypatch.setattr(PraisonAI, "handle_direct_prompt", lambda self, prompt: "DONE")
-    PraisonAI().main()
-    assert get_user_permissions() == {"read:*.txt": "deny"}
+    seen = []
+
+    def handler():
+        seen.append(get_user_permissions())
+        if error:
+            raise error("stop")
+        return "DONE"
+
+    for _ in range(2):
+        if error:
+            with pytest.raises(error):
+                legacy(handler)
+        else:
+            legacy(handler)
+        assert get_user_permissions() == host_rules
+    assert seen == [{"read:*.txt": "deny"}] * 2
+
+
+def test_overlapping_legacy_calls_share_the_rules_until_the_last_ends(legacy):
+    import threading
+
+    from praisonaiagents.permissions.manager import get_user_permissions
+    from praisonai_code.cli.features._approval_bridge import user_permissions_for_call
+
+    first_in, first_may_end = threading.Event(), threading.Event()
+
+    def first():
+        with user_permissions_for_call():
+            first_in.set()
+            first_may_end.wait(10)
+
+    thread = threading.Thread(target=first)
+    thread.start()
+    assert first_in.wait(10)
+    seen = []
+
+    def handler():
+        first_may_end.set()
+        thread.join(10)
+        seen.append(get_user_permissions())
+
+    legacy(handler)
+    assert seen == [{"read:*.txt": "deny"}] and not thread.is_alive()
+    assert get_user_permissions() == {}
 
 
 def test_a_mode_set_in_a_file_keeps_user_denials(built, tmp_path):

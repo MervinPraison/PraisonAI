@@ -393,9 +393,12 @@ class PraisonAI:
         _ensure_availability_flags()
 
         # Without effect inside a command that applied the config plus its flags.
-        from ..features._approval_bridge import apply_user_permissions
-        apply_user_permissions()
+        from ..features._approval_bridge import user_permissions_for_call
+        with user_permissions_for_call():
+            return self._main()
 
+    def _main(self):
+        """Parse the arguments and run the command; ``main`` prepares the process."""
         # Warning filters now installed via Typer callback for CLI-only usage
         
         # Telemetry defaults now handled in PraisonAI.__init__ with Langfuse awareness
