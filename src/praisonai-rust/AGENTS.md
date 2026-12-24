@@ -158,7 +158,7 @@ Section 8 has complete implementations.
 tokio = { version = "1.49", features = ["full"] } # Async runtime (1.49+: runtime::Id)
 async-trait = "0.1"                                # Async trait support
 serde = { version = "1", features = ["derive"] }  # Serialization
-serde_json = "1"                                   # JSON
+serde_json = { version = "1", features = ["float_roundtrip"] }  # JSON, floats as in Python
 serde_yaml = "0.9"                                 # YAML config
 thiserror = "2"                                    # Error handling
 anyhow = "1"                                       # Error context
