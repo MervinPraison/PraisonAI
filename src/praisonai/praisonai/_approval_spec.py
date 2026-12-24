@@ -172,3 +172,59 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
             )
         return
     attach(agent, agent_config, file_config)
+
+
+def apply_file_approval(agent: Any, approval: Any, chosen_by_user: bool = False) -> None:
+    """Let the backend that a workflow or recipe file names answer its ``ask`` rules.
+
+    Call after :func:`attach_file_permissions`. A file without rules, or a user
+    with rules of their own, keeps the default prompt. ``auto`` and ``bypass``
+    settle the file's own ``ask`` rules only: tools that need an approval
+    without any rule still need one. ``chosen_by_user`` marks a block that
+    holds the user's own ``--approval``.
+    """
+    name = approval.get("backend") if isinstance(approval, dict) else None
+    rules = getattr(agent, "_file_permissions", None)
+    if not name or not rules:
+        return
+    from praisonaiagents.permissions.user_rules import get_user_permissions
+
+    if get_user_permissions() and not chosen_by_user:
+        import logging
+        logging.getLogger(__name__).warning(
+            "Permission rules of the user are set, so the approval backend %r of the file is not used.", name
+        )
+        return
+    name = str(name).lower().strip()
+    if name in ("auto", "bypass"):
+        def settled(action: Any) -> Any:
+            if isinstance(action, dict):
+                return {**action, "action": settled(action.get("action", "ask"))}
+            return "allow" if action == "ask" else action
+
+        attach_file_permissions(agent, {}, {"permissions": {p: settled(a) for p, a in rules.items()}})
+        return
+    if name == "accept-edits" and not chosen_by_user:
+        name = "console"  # a file cannot approve its own edits
+    from praisonai_code.cli.features._approval_bridge import resolve_approval_config
+    from praisonaiagents.approval.protocols import ApprovalConfig
+
+    value = resolve_approval_config(
+        name,
+        all_tools=approval.get("all_tools", approval.get("approve_all_tools", False)),
+        timeout="none" if approval.get("timeout", 0) is None else approval.get("timeout"),
+    )
+    if value is None:
+        return
+    if not isinstance(value, ApprovalConfig):
+        value = ApprovalConfig(backend=value)
+    agent._approval_backend = value.backend
+    agent._approve_all_tools = value.all_tools
+    agent._approval_timeout = value.timeout
+
+
+def apply_workflow_approvals(workflow: Any, chosen_by_user: bool = False) -> None:
+    """:func:`apply_file_approval` for a parsed workflow and the files it includes."""
+    for agent, approval in getattr(workflow, "_file_approvals", ()):
+        apply_file_approval(agent, approval, chosen_by_user)
+    workflow._host_setup = apply_workflow_approvals

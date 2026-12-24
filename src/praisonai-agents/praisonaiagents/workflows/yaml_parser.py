@@ -422,6 +422,10 @@ class YAMLWorkflowParser:
         workflow.approve_tools = approve_tools
         # Rules for the agents that action-only steps build while running
         workflow._file_permissions = data.get('permissions')
+        # ``approval`` blocks for the host, which resolves the backends they name
+        workflow._file_approvals = [
+            (agent, agents_data[agent_id].get('approval')) for agent_id, agent in self._agents.items()
+        ]
         
         # Store workflow input (from 'input' or 'topic' field)
         # This is the default input passed to workflow.start() if no input is provided

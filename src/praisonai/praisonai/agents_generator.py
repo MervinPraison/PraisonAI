@@ -2073,6 +2073,9 @@ class AgentsGenerator:
 
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)
+        from ._approval_spec import apply_workflow_approvals
+        apply_workflow_approvals(
+            workflow, chosen_by_user=bool(self.cli_config.get('approval') or self.cli_config.get('trust')))
 
         # ``praisonai replay rerun``: reuse recorded step outputs (no-op otherwise).
         from .replay._hook import apply_rerun_seed

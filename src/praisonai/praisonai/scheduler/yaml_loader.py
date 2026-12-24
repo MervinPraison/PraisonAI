@@ -151,22 +151,26 @@ def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:
     from ..framework_adapters.base import (
         _SAFETY_FIELDS, _is_active_gate, warn_unsupported_fields,
     )
+    declared = dict(agent_config)
+    if isinstance(declared.get('approval'), dict) and set(declared['approval']) == {'permissions'}:
+        del declared['approval']  # rules only: attached below
     try:
         warn_unsupported_fields(
             SimpleNamespace(name="scheduler", SUPPORTED_YAML_FIELDS=_SCHEDULED_AGENT_FIELDS),
-            agent_config,
+            declared,
         )
     except ValueError:
         # The shared message suggests "framework: praisonai", which does not
         # exist on this path; give a scheduler-specific remediation hint.
         fields = sorted(
             f for f in _SAFETY_FIELDS
-            if f in agent_config and _is_active_gate(f, agent_config[f])
+            if f in declared and _is_active_gate(f, declared[f])
         )
+        hint = " Permission rules work here: put them under `permissions:` on the agent." if 'approval' in fields else ""
         raise ValueError(
             f"Scheduled agents cannot enforce {fields} yet (agent "
             f"{agent_config.get('role')!r}); remove the field(s) to run ungated, "
-            f"or run the agent with `praisonai run` instead."
+            f"or run the agent with `praisonai run` instead.{hint}"
         ) from None
 
     # Extract agent parameters

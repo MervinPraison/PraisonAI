@@ -5427,6 +5427,9 @@ CONCISE SUMMARY:"""
             with open(recipe_yaml, 'r') as recipe_file:
                 recipe_content = recipe_file.read()
             included_workflow = parser.parse_string(recipe_content)
+            host_setup = getattr(self, "_host_setup", None)
+            if host_setup is not None:
+                host_setup(included_workflow)
             parent_cache = getattr(self, "_step_cache", None)
             if parent_cache is not None:
                 from .step_cache import _ScopedStepCache
