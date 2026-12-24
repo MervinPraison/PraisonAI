@@ -847,16 +847,16 @@ def _title_in_background(store, session_id: str, primary_model: Optional[str]) -
     """Title the session from a detached process; False when none was started.
 
     The run's working directory can be a temporary worktree that is removed on
-    exit. So whatever depends on it, the store and the project's configured
-    small model, is resolved here and the process runs in the session folder.
+    exit. So whatever depends on it, the store and the model from the project's
+    configuration, is resolved here and the process runs in the session folder.
     """
     from ..utils.detached import spawn_detached_python
 
     try:
         session_dir = os.path.abspath(store.session_dir)
-        from praisonaiagents.config.loader import get_small_model
+        from praisonaiagents.session.title import _resolve_small_model
 
-        llm_model = get_small_model(primary_model=primary_model)
+        llm_model = _resolve_small_model(None, primary_model)
     except Exception:
         return False
     return spawn_detached_python(
@@ -864,7 +864,7 @@ def _title_in_background(store, session_id: str, primary_model: Optional[str]) -
         "_title_saved_session as title; title(*sys.argv[1:])",
         session_dir,
         session_id,
-        llm_model or "",
+        llm_model,
         cwd=session_dir,
     )
 

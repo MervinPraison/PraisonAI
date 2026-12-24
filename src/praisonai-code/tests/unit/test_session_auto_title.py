@@ -367,6 +367,20 @@ def test_background_title_uses_the_small_model_and_an_absolute_folder(project, m
     assert seen["llm_model"] == "small"
 
 
+def test_background_title_gets_its_model_from_this_project(project, monkeypatch):
+    """The child must not search for a configuration around the session folder."""
+    from praisonai_code.cli.state import project_sessions
+    from praisonaiagents.config import loader
+    from praisonaiagents.session import title as title_mod
+
+    monkeypatch.setattr(loader, "get_small_model", lambda fallback=None, **k: fallback)
+    monkeypatch.setattr(title_mod, "default_auxiliary_model", lambda: "last-resort")
+    calls = _capture_spawn(monkeypatch)
+    _store("sess-model", ["hi", "hello"])
+    project_sessions.maybe_auto_title_session("sess-model", background=True)
+    assert calls[0][2] == "last-resort"
+
+
 def test_background_title_does_not_apply_its_own_retention(project, monkeypatch):
     from praisonai_code.cli.state import project_sessions
     from praisonaiagents.session.store import DefaultSessionStore
