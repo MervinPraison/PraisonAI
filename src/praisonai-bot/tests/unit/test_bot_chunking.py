@@ -79,8 +79,29 @@ class TestChunkMessage:
 
         assert chunks[-1] == ("This is prose. " * 5).strip()
         lines = [line for piece in chunks[:-1] for line in piece.split("\n")]
-        assert [line for line in lines if "```" not in line] == code
+        assert [line.strip() for line in lines if "```" not in line] == [c.strip() for c in code]
         assert all(len(piece) <= 80 and piece.count("```") == 2 for piece in chunks[:-1])
+
+    @pytest.mark.parametrize(
+        "opening, indent, in_list",
+        [("- ```python", 2, 2), ("10. ```python", 4, 4), ("  - ```python", 4, 2), ("  ```python", 2, 0)],
+    )
+    def test_indented_python_can_be_copied_from_every_piece(self, opening, indent, in_list):
+        """A piece shows the code without the indentation of the list it was in."""
+        from praisonai_bot.bots._chunk import enforce_hard_cap
+
+        code = [line for i in range(8) for line in (f"def step_{i}():", f"    return {i}")]
+        body = [" " * indent + line for line in code]
+        text = "\n".join([opening, *body, " " * indent + "```"])
+        first, *rest = enforce_hard_cap(self._chunk(text, max_length=80), 80)
+
+        shown = [line[in_list:] for line in first.split("\n")[1:-1]]
+        assert rest
+        for piece in rest:
+            lines = piece.split("\n")
+            assert lines[0] == "```python" and lines[-1] == "```" and len(piece) <= 80
+            shown += lines[1:-1]
+        assert shown == code
 
     def test_long_code_fence_with_blank_lines_is_split_into_valid_fences(self):
         """A fence over the cap keeps its lines, and every piece is a fence."""

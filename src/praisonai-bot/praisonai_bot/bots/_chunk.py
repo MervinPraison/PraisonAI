@@ -213,14 +213,25 @@ def _split_fence_block(
     body_lines = lines[1:]
     if body_lines and _closes_fence(body_lines[-1], opener):
         body_lines = body_lines[:-1]
-    body = "\n".join(body_lines)
+    # As in Markdown, code indented along with its fence loses that indentation.
+    # The first piece keeps the marker's width, because it stays in the list.
+    indent = len(opener.group(1).expandtabs(4))
+    body = "\n".join(_dedent(line, indent - len(marker)) for line in body_lines)
 
     pieces = [p for p in _split_lines(body, inner_cap, length_unit) if p.strip()]
     pieces = pieces or [""]  # An all-blank block still gives one piece to send.
-    blocks = [f"{reopen}\n{piece}\n{fence}" for piece in pieces]
+    blocks = [
+        "\n".join([reopen, *(_dedent(line, len(marker)) for line in piece.split("\n")), fence])
+        for piece in pieces
+    ]
     if marker:
         blocks[0] = f"{marker}{reopen}\n{pieces[0]}\n{' ' * len(marker)}{fence}"
     return blocks
+
+
+def _dedent(line: str, width: int) -> str:
+    """Remove up to *width* leading spaces from *line*."""
+    return line[min(width, len(line) - len(line.lstrip(" "))):]
 
 
 def _split_lines(text: str, max_length: int, length_unit: str = "codepoints") -> List[str]:
