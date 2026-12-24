@@ -22,9 +22,8 @@ RETRY_DELAY = 1.0  # seconds
 
 from praisonaiagents.utils.resilience import retry_with_backoff
 
-@retry_with_backoff(retries=3, backoff_in_seconds=1.0, exceptions=(Exception,), jitter_factor=0.25)
-def _do_duckduckgo_search(query: str, max_results: int) -> List[Dict]:
-    """Inner core logic wrapped by resilience decorator."""
+def _search_once(query: str, max_results: int) -> List[Dict]:
+    """Run a single DuckDuckGo text search."""
     from ddgs import DDGS
     results = []
     ddgs = DDGS()
@@ -46,6 +45,17 @@ def _do_duckduckgo_search(query: str, max_results: int) -> List[Dict]:
     raise Exception("DuckDuckGo returned empty results")
 
 
+def _do_duckduckgo_search(query: str, max_results: int, retries: int = MAX_RETRIES) -> List[Dict]:
+    """Run the search, retrying up to ``retries`` times with backoff."""
+    search = retry_with_backoff(
+        retries=max(0, int(retries)),
+        backoff_in_seconds=RETRY_DELAY,
+        exceptions=(Exception,),
+        jitter_factor=0.25,
+    )(_search_once)
+    return search(query, max_results)
+
+
 def internet_search(query: str, max_results: int = 5, retries: int = MAX_RETRIES) -> List[Dict]:
     """Perform an internet search using DuckDuckGo with retry logic.
     
@@ -64,7 +74,7 @@ def internet_search(query: str, max_results: int = 5, retries: int = MAX_RETRIES
         return [{"error": error_msg}]
 
     try:
-        return _do_duckduckgo_search(query, max_results)
+        return _do_duckduckgo_search(query, max_results, retries)
     except Exception as e:
         error_msg = f"DuckDuckGo search failed: {str(e)}"
         logger.warning(error_msg)
