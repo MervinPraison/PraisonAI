@@ -126,3 +126,21 @@ def test_failure_message_reports_actual_attempts():
     with patch.object(scheduler._stop_event, "wait", return_value=False):
         scheduler._execute_with_retry(3)
     on_failure.assert_called_once_with("Failed after 1 attempts")
+
+
+def test_a_stopped_agent_is_not_run_again():
+    """Out of its own time limit, or cancelled: its undeclared tools may have run too."""
+    agent = _agent(_tool("lookup"))
+    agent.start.side_effect = InterruptedError("OpenAI request cancelled: timeout")
+    assert _run_sync(agent)._failure_count == 1
+    assert agent.start.call_count == 1
+
+    del agent.astart
+    scheduler = AsyncAgentScheduler(agent, "task")
+
+    async def run():
+        with patch.object(scheduler, "_sleep_or_stop", side_effect=lambda _: asyncio.sleep(0, result=False)):
+            await scheduler._execute_with_retry(3)
+
+    asyncio.run(run())
+    assert (agent.start.call_count, scheduler._failure_count) == (2, 1)
