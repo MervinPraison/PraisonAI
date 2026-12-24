@@ -49,7 +49,7 @@ import {
 import { TeamTaskList, agentsOfTasks, chosenInput, type AgentTeamTaskInput, type PreparedTask, type TaskClass } from './team-tasks';
 import { cacheKey } from './engine/task-features';
 import { renderValidationFeedback, type PreviousOutput } from './engine/task-context';
-import { checkTaskOutput } from './engine/task-guardrail';
+import { checkTaskOutput, judgeOf } from './engine/task-guardrail';
 import type { RoutingContext } from './engine/task-routing';
 
 /**
@@ -763,7 +763,7 @@ export class AgentTeam {
       // `guardrails`: the answer counts only once the check accepts it
       // (Python `_apply_task_guardrail`).
       const parseErrors = task.nonFatalErrors.length;
-      const checked = await checkTaskOutput(task, task.buildOutput(result, agentName), agent?.getModel?.());
+      const checked = await checkTaskOutput(task, task.buildOutput(result, agentName), judgeOf(agent));
       if (checked.rejection === undefined) {
         output = checked.output;
         result = output.raw;

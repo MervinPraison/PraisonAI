@@ -33,7 +33,7 @@ import {
 } from './engine/task-memory';
 import { buildKnowledgeContext, resolveTaskCache, resolveTaskHooks } from './engine/task-features';
 import type { ResponseCache, TaskHooks } from './engine/types';
-import { runTaskGuardrail } from './engine/task-guardrail';
+import { runTaskGuardrail, type GuardrailJudge } from './engine/task-guardrail';
 import { isTeamTask, registerTaskClass } from './team-tasks';
 
 /**
@@ -836,7 +836,7 @@ export class Task {
      * A team calls this for you after every answer. A string guardrail is
      * judged by a model, so it needs `judge`; without it, it passes.
      */
-    async runGuardrail(output: TaskOutput, judge?: { model?: string }): Promise<[boolean, unknown]> {
+    async runGuardrail(output: TaskOutput, judge?: GuardrailJudge): Promise<[boolean, unknown]> {
         const [ok, payload] = await runTaskGuardrail(this, output, judge);
         this.validationFeedback = ok ? undefined : payload;
         return [ok, payload];

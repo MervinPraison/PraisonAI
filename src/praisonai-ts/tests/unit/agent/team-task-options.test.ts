@@ -120,6 +120,15 @@ describe('guardrails', () => {
     expect(server.seen[2].all).toContain('it does not rhyme');
   });
 
+  it("asks the judge of a written rule at the agent's own endpoint", async () => {
+    answer = (request) => (request.all.includes('Must rhyme') ? '{"score": 1, "passed": true}' : 'draft');
+    process.env.OPENAI_BASE_URL = 'http://127.0.0.1:9/v1';
+    const own = new Agent({ name: 'W', instructions: 'W', llm: 'gpt-4o-mini', baseURL: server.url, apiKey: 'own', verbose: false, stream: false });
+    const team = new AgentTeam({ tasks: [{ description: 'Write.', agent: own, guardrails: 'Must rhyme', maxRetries: 1 }], ...quiet });
+    expect(await team.start()).toEqual(['draft']);
+    expect(server.seen.map((request) => request.model)).toEqual(['gpt-4o-mini', 'gpt-4o-mini']);
+  });
+
   it('stops the run after a task that never passed, unless a later task opted in', async () => {
     const build = (over: object) => new AgentTeam({
       tasks: [
