@@ -38,3 +38,14 @@ def test_default_retries_unchanged(failing_ddgs):
     calls, _ = failing_ddgs
     duckduckgo_tools.internet_search("python")
     assert len(calls) == duckduckgo_tools.MAX_RETRIES + 1
+
+
+@pytest.mark.parametrize("retries, attempts", [
+    (None, duckduckgo_tools.MAX_RETRIES + 1),
+    (50, duckduckgo_tools.RETRIES_LIMIT + 1),
+    (-1, 1),
+])
+def test_retries_outside_the_range(failing_ddgs, retries, attempts):
+    calls, _ = failing_ddgs
+    duckduckgo_tools.internet_search("python", retries=retries)
+    assert len(calls) == attempts

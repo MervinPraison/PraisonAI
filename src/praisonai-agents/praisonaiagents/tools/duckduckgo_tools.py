@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 # Retry configuration
 MAX_RETRIES = 3
+RETRIES_LIMIT = 5  # the model can set retries, and each one waits longer
 RETRY_DELAY = 1.0  # seconds
 
 from praisonaiagents.utils.resilience import retry_with_backoff
@@ -47,8 +48,9 @@ def _search_once(query: str, max_results: int) -> List[Dict]:
 
 def _do_duckduckgo_search(query: str, max_results: int, retries: int = MAX_RETRIES) -> List[Dict]:
     """Run the search, retrying up to ``retries`` times with backoff."""
+    retries = MAX_RETRIES if retries is None else min(max(0, int(retries)), RETRIES_LIMIT)
     search = retry_with_backoff(
-        retries=max(0, int(retries)),
+        retries=retries,
         backoff_in_seconds=RETRY_DELAY,
         exceptions=(Exception,),
         jitter_factor=0.25,
@@ -62,7 +64,7 @@ def internet_search(query: str, max_results: int = 5, retries: int = MAX_RETRIES
     Args:
         query: Search query string
         max_results: Maximum number of results to return (default: 5)
-        retries: Number of retry attempts on failure (default: 3)
+        retries: Number of retry attempts on failure (default: 3, at most 5)
         
     Returns:
         List of search results with title, url, and snippet
