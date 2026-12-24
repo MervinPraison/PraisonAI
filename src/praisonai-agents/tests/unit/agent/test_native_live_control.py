@@ -105,6 +105,7 @@ def test_steering_is_kept_when_the_turn_is_cancelled(stub, mode):
 def test_streamed_steering_passes_the_before_llm_gate(stub):
     """A hook that redacts the messages also sees a steering note."""
     from praisonaiagents.hooks import HookEvent, HookResult
+    from praisonaiagents.hooks.registry import HookRegistry
 
     def redact(event):
         for message in event.messages:
@@ -112,7 +113,7 @@ def test_streamed_steering_passes_the_before_llm_gate(stub):
                 message.update(content=message["content"].replace("s3cret", "[redacted]"))
         return HookResult.allow()
 
-    agent = _steered_agent(stub, ["the key is s3cret"])
+    agent = _steered_agent(stub, ["the key is s3cret"], hooks=HookRegistry())
     agent.steer("also s3cret")
     agent._hook_runner.registry.register_function(event=HookEvent.BEFORE_LLM, func=redact)
     assert _turn(agent, "stream") == "hello"
