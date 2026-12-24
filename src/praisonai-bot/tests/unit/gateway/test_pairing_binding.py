@@ -1,5 +1,6 @@
 """Requester-bound pairing and cross-writer persistence regressions (#6022)."""
 import asyncio
+import shlex
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -109,6 +110,7 @@ def test_gateway_pair_lists_approves_and_revokes(tmp_path):
     waiting = pair("list", "--pending")
     assert "telegram" in waiting and "requester" in waiting
     assert gateway._hash(code) not in waiting
+    assert f"--store-dir {shlex.quote(str(tmp_path))}" in waiting  # the hint names the listed store
     assert "requester" not in pair("list")
 
     pair("approve", "telegram", code)

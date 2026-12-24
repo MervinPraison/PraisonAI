@@ -10,6 +10,7 @@ Provides commands to manage bot user pairing:
 
 import logging
 import os
+import shlex
 from typing import Optional
 
 import typer
@@ -36,7 +37,9 @@ def list_cmd(
             requests = store.list_pending()
             for item in requests:
                 typer.echo(f"{item['channel_type']}  {item['channel_id']!a}  {item['age_seconds']}s ago")
-            typer.echo("Approve with the code shown in the chat: praisonai pairing approve <platform> <code>"
+            where = f" --store-dir {shlex.quote(store_dir)}" if store_dir else ""
+            typer.echo("Approve with the code shown in the chat: "
+                       f"praisonai pairing approve <platform> <code>{where}"
                        if requests else "No pending pairing requests.")
             return
         paired = store.list_paired()

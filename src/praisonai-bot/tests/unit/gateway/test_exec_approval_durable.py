@@ -544,6 +544,35 @@ def test_cancellation_settles_durable_row(tmp_path):
     assert store.get(rid)["status"] == "denied"
 
 
+@pytest.mark.parametrize("bridge_timeout", [None, 0.2], ids=["own-timeout", "cancelled"])
+def test_unanswered_approval_is_settled_before_the_loop_closes(tmp_path, bridge_timeout):
+    """A sync agent asks on a loop that closes at once; the denial is still saved."""
+    from praisonaiagents.approval.protocols import ApprovalRequest
+    from praisonaiagents.approval.utils import run_coroutine_safely
+    from praisonai_bot.gateway.gateway_approval import GatewayApprovalBackend
+
+    class SlowStore(ApprovalStore):
+        async def resolve(self, *args, **kwargs):
+            await asyncio.sleep(0.05)
+            return await super().resolve(*args, **kwargs)
+
+    store = SlowStore(path=tmp_path / "approvals.sqlite")
+    mgr = ExecApprovalManager(
+        ttl=300, store=store, allowlist_path=tmp_path / "allow.sqlite"
+    )
+    backend = GatewayApprovalBackend(manager=mgr, timeout=5 if bridge_timeout else 0.05)
+    ask = backend.request_approval(
+        ApprovalRequest(tool_name="rm", arguments={}, risk_level="high")
+    )
+    if bridge_timeout:
+        with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+            run_coroutine_safely(ask, timeout=bridge_timeout)
+    else:
+        assert run_coroutine_safely(ask).approved is False
+    assert store.size() == 1
+    assert store.pending_count() == 0
+
+
 def test_cancellation_while_saving_settles_durable_row(tmp_path):
     """A turn cancelled before its approval is saved leaves nothing pending."""
     from praisonaiagents.approval.protocols import ApprovalRequest

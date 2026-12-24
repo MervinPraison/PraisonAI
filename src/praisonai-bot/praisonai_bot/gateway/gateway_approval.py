@@ -193,6 +193,7 @@ class GatewayApprovalBackend:
                            resolver="gateway:cancel"),
                 system=True,
             )
+            await self.manager.flush()
             raise
         except asyncio.TimeoutError:
             # Settle the durable row as a terminal denial (fail-closed) so a
@@ -203,6 +204,7 @@ class GatewayApprovalBackend:
                            resolver="gateway:timeout"),
                 system=True,
             )
+            await self.manager.flush()
             logger.warning(
                 "Approval timeout for request %s (tool=%s) — DENIED",
                 request_id, request.tool_name,

@@ -827,12 +827,16 @@ class ExecApprovalManager:
                 # this request. Let the write land first, then deny it.
                 self._bg_tasks.add(save)
                 save.add_done_callback(self._on_bg_task_done)
-                save.add_done_callback(lambda _: self.resolve(
-                    request_id,
-                    Resolution(approved=False, reason="cancelled",
-                               resolver="gateway:cancel"),
-                    system=True,
-                ))
+                try:
+                    await self.flush()
+                finally:
+                    self.resolve(
+                        request_id,
+                        Resolution(approved=False, reason="cancelled",
+                                   resolver="gateway:cancel"),
+                        system=True,
+                    )
+                await self.flush()
                 raise
             except Exception:
                 logger.exception(
@@ -1018,6 +1022,17 @@ class ExecApprovalManager:
             logger.exception(
                 "Failed to persist resolution for %s to durable store", request_id
             )
+
+    async def flush(self, timeout: float = 5.0) -> None:
+        """Wait for the store writes started on this event loop.
+
+        A sync agent asks for approval on a loop that closes as soon as the
+        answer is in, which would drop a write that has not started yet.
+        """
+        loop = asyncio.get_running_loop()
+        writes = [t for t in list(self._bg_tasks) if t.get_loop() is loop]
+        if writes:
+            await asyncio.wait(writes, timeout=timeout)
 
     def _on_bg_task_done(self, task: "asyncio.Task") -> None:
         """Drop the task ref and surface any error from the durable write."""
