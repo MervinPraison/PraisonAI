@@ -16,6 +16,7 @@ from ._wrapper_checks import (
     skip_if_no_wrapper,
     skip_if_no_bot_package,
     bots_config_schema as _bots_config_schema,
+    load_bot_yaml,
 )
 
 
@@ -261,10 +262,8 @@ def check_gateway_config_migration(config: DoctorConfig) -> CheckResult:
         )
         
     try:
-        import yaml
         import copy
-        with open(config_path) as f:
-            raw = yaml.safe_load(f) or {}
+        raw = load_bot_yaml(config_path) or {}
         
         # Deep copy to preserve original for comparison
         original = copy.deepcopy(raw)
@@ -355,6 +354,7 @@ def check_gateway_env_substitution(config: DoctorConfig) -> CheckResult:
         
     try:
         import re
+        import yaml
         from praisonai_code.cli.utils.env_utils import load_env_file
         
         # Load .env file first to ensure all env vars are available
@@ -366,8 +366,11 @@ def check_gateway_env_substitution(config: DoctorConfig) -> CheckResult:
         with open(config_path) as f:
             content = f.read()
             
-        # Find all ${VAR} references
+        # Find all ${VAR} references, those from $include files too
         env_refs = re.findall(r'\$\{([^}]+)\}', content)
+        root = yaml.safe_load(content) if "$include" in content else None
+        if isinstance(root, dict) and "$include" in root:
+            env_refs = re.findall(r'\$\{([^}]+)\}', repr(load_bot_yaml(config_path)))
         
         if not env_refs:
             return CheckResult(
