@@ -16,6 +16,8 @@ Example:
     print(result.success)      # True
 """
 
+import asyncio
+import inspect
 import time
 import math
 from praisonaiagents._logging import get_logger
@@ -144,11 +146,11 @@ class EvaluationLoop:
 
     async def _score_async(self, output: str):
         """Async twin of :meth:`_score`."""
-        if self.metric is not None:
-            return _MetricScore(score=self._sanitize_score(self.metric(output)))
-        if hasattr(self.judge, 'run_async'):
-            return await self.judge.run_async(output=output, criteria=self.criteria)
-        return self.judge.run(output=output, criteria=self.criteria)
+        if self.metric is None:
+            score_async = getattr(self.judge, "run_async", None)
+            if callable(score_async):
+                return await score_async(output=output, criteria=self.criteria)
+        return await asyncio.to_thread(self._score, output)
 
     def _get_agent_output(self, prompt: str, iteration: int, feedback: str = "") -> str:
         """Get output from agent, optionally including feedback from previous iteration."""
@@ -159,16 +161,17 @@ class EvaluationLoop:
         return str(self.agent.chat(improved_prompt))
     
     async def _get_agent_output_async(self, prompt: str, iteration: int, feedback: str = "") -> str:
-        """Async version of _get_agent_output."""
-        if iteration == 1 or not feedback:
-            if hasattr(self.agent, 'chat_async'):
-                return str(await self.agent.chat_async(prompt))
-            return str(self.agent.chat(prompt))
-        
-        improved_prompt = f"{prompt}\n\nPrevious feedback to address:\n{feedback}"
-        if hasattr(self.agent, 'chat_async'):
-            return str(await self.agent.chat_async(improved_prompt))
-        return str(self.agent.chat(improved_prompt))
+        """Async version of _get_agent_output; never blocks the event loop."""
+        if iteration > 1 and feedback:
+            prompt = f"{prompt}\n\nPrevious feedback to address:\n{feedback}"
+        # Agent exposes ``achat``; ``chat_async`` is kept for custom agents.
+        method = getattr(self.agent, "achat", None)
+        declared = inspect.getattr_static(self.agent, "achat", None)
+        if not callable(method) or (declared is None and not inspect.iscoroutinefunction(method)):
+            method = getattr(self.agent, "chat_async", None)
+        if callable(method):
+            return str(await method(prompt))
+        return str(await asyncio.to_thread(self.agent.chat, prompt))
     
     def run(self, prompt: str) -> "EvaluationLoopResult":
         """

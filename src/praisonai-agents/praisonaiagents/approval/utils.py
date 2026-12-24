@@ -11,6 +11,38 @@ from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar
 
 T = TypeVar('T')
 
+# Explicit approval tokens. ``bool("false")`` is True, so approval gates must
+# not use truthiness on reviewer/classifier/webhook values.
+_TRUE_TOKENS = {"true", "yes", "1", "on", "approve", "approved"}
+
+
+def explicit_approval(value: Any) -> bool:
+    """Return True only when ``value`` is an explicit approval.
+
+    Booleans are honoured as-is. Strings are matched case-insensitively against
+    a small allow-list. Every other value, including the string ``"false"``,
+    denies. Callbacks with a Boolean-only contract can require ``value is True``.
+    """
+    if value is True:
+        return True
+    if value is False or value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUE_TOKENS
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value == 1
+    return False
+
+
+def get_active_approval_turn(backend: object) -> Optional[int]:
+    """Return an opaque, process-local key for the current turn's configured backend."""
+    from ..agent.tool_execution import _active_turn_cancel
+
+    turn = _active_turn_cancel.get()
+    if turn is not None and backend is not None and getattr(turn[0], "_approval_backend", None) is backend:
+        return id(turn)
+    return None
+
 
 def hash_tool_args(arguments: Optional[Dict[str, Any]]) -> str:
     """Return the canonical 16-char identity hash of a tool call's arguments.

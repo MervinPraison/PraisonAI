@@ -4,6 +4,9 @@
 //! Enables agents to communicate through messaging platforms like
 //! Telegram, Discord, Slack, etc.
 //!
+//! No platform is implemented here: a bot is a type of yours that implements
+//! [`BotProtocol`], which lists what it has to take care of.
+//!
 //! # Example
 //!
 //! ```rust,ignore
@@ -157,7 +160,8 @@ pub struct BotChannel {
 }
 
 impl BotChannel {
-    /// Create a new bot channel.
+    /// Create a new bot channel, of the type "dm". Set the real type with
+    /// [`channel_type`](Self::channel_type) before trusting it as private.
     pub fn new(channel_id: impl Into<String>) -> Self {
         Self {
             channel_id: channel_id.into(),
@@ -305,46 +309,62 @@ impl BotMessage {
         self.content.as_str()
     }
 
-    /// Check if message is a command.
+    /// Check if message is a command: one of the type `Command`, or a text that
+    /// starts with a command name such as `/help`.
     pub fn is_command(&self) -> bool {
-        self.message_type == MessageType::Command
-            || self
-                .content
-                .as_str()
-                .map(|s| s.starts_with('/'))
-                .unwrap_or(false)
+        self.message_type == MessageType::Command || self.parse_command("/").is_some()
     }
 
     /// Extract command name if this is a command message.
+    ///
+    /// Without the bot name that Telegram adds in groups: `/help@my_bot` is
+    /// `help`. See [`command_target`](Self::command_target).
     pub fn command(&self) -> Option<String> {
-        if !self.is_command() {
-            return None;
-        }
-        self.content.as_str().and_then(|text| {
-            if text.starts_with('/') {
-                text.split_whitespace()
-                    .next()
-                    .map(|s| s[1..].to_string())
-            } else {
-                None
-            }
-        })
+        self.command_with_prefix("/").map(|(name, _)| name)
     }
 
     /// Extract command arguments if this is a command message.
     pub fn command_args(&self) -> Vec<String> {
-        if !self.is_command() {
-            return Vec::new();
+        self.command_with_prefix("/").map(|(_, args)| args).unwrap_or_default()
+    }
+
+    /// The command name and arguments, for a bot whose commands start with
+    /// `prefix` ([`BotConfig::command_prefix`]).
+    pub fn command_with_prefix(&self, prefix: &str) -> Option<(String, Vec<String>)> {
+        let (name, _, args) = self.parse_command(prefix)?;
+        Some((name.to_string(), args.map(String::from).collect()))
+    }
+
+    /// The bot that a command is meant for, if it names one: `my_bot` in
+    /// `/help@my_bot`. In a group, ignore commands for another bot.
+    pub fn command_target(&self) -> Option<&str> {
+        self.parse_command("/")?.1
+    }
+
+    /// Name, target and arguments.
+    fn parse_command(
+        &self,
+        prefix: &str,
+    ) -> Option<(&str, Option<&str>, std::str::SplitWhitespace<'_>)> {
+        let text = self.content.as_str()?;
+        let line = match text.strip_prefix(prefix) {
+            Some(line) => line,
+            // Platforms with native commands may deliver them without a prefix.
+            None if self.message_type == MessageType::Command => text,
+            None => return None,
+        };
+        if line.starts_with(char::is_whitespace) {
+            return None;
         }
-        self.content
-            .as_str()
-            .map(|text| {
-                text.split_whitespace()
-                    .skip(1)
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default()
+        let mut words = line.split_whitespace();
+        let word = words.next()?;
+        let (name, target) = match word.split_once('@') {
+            Some((name, target)) => (name, Some(target)),
+            None => (word, None),
+        };
+        // Not a path or a comment.
+        let valid = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '.');
+        (!name.is_empty() && name.chars().all(valid)).then_some((name, target, words))
     }
 
     /// Convert to dictionary.
@@ -371,7 +391,10 @@ impl Default for BotMessage {
 }
 
 /// Configuration for a bot.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` output hides the token, the webhook URL and the values in `extra`,
+/// which can all hold secrets. Serialized output contains them.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BotConfig {
     /// Bot token for authentication
     pub token: String,
@@ -383,10 +406,35 @@ pub struct BotConfig {
     pub webhook_url: Option<String>,
     /// Polling interval in seconds
     pub polling_interval: u64,
-    /// Command prefix (default: "/")
+    /// Command prefix (default: "/"), for
+    /// [`BotMessage::command_with_prefix`]
     pub command_prefix: String,
     /// Additional platform-specific configuration
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for BotConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured so that a new field cannot be forgotten here.
+        let Self {
+            token,
+            platform,
+            use_webhooks,
+            webhook_url,
+            polling_interval,
+            command_prefix,
+            extra,
+        } = self;
+        f.debug_struct("BotConfig")
+            .field("token", if token.is_empty() { &"" } else { &"[redacted]" })
+            .field("platform", platform)
+            .field("use_webhooks", use_webhooks)
+            .field("webhook_url", &webhook_url.as_ref().map(|_| "[redacted]"))
+            .field("polling_interval", polling_interval)
+            .field("command_prefix", command_prefix)
+            .field("extra_keys", &extra.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl Default for BotConfig {
@@ -446,6 +494,18 @@ impl BotConfig {
 /// - Command handling
 /// - Webhook/polling management
 /// - User and channel management
+///
+/// This crate has no implementation. One has to handle these itself, because
+/// nothing here does:
+/// - Who may use the bot. An empty allow-list has to mean nobody, unless the
+///   operator opened the bot to everyone on purpose.
+/// - Sessions. Key them by platform, channel, thread and, in groups, sender:
+///   IDs are unique only within a platform, and people must not share history.
+/// - Commands in groups that name another bot, see
+///   [`BotMessage::command_target`].
+/// - The platform's message length limit. Split between characters, and reopen a
+///   code block that is split.
+/// - `start` must fail when the bot cannot connect.
 #[async_trait]
 pub trait BotProtocol: Send + Sync {
     /// Whether the bot is currently running.
@@ -590,6 +650,18 @@ mod tests {
         assert_eq!(msg.reply_to, Some("msg-123".to_string()));
         assert_eq!(msg.thread_id, Some("thread-1".to_string()));
         assert_eq!(msg.attachments.len(), 1);
+    }
+
+    #[test]
+    fn commands_can_have_another_prefix_and_a_target() {
+        let message = |text: &str| BotMessage::new(serde_json::json!(text));
+        let roll = Some(("roll".to_string(), vec!["2d6".to_string()]));
+        assert_eq!(message("!roll 2d6").command_with_prefix("!"), roll);
+        assert_eq!(message("/roll 2d6").command_with_prefix("!"), None);
+        assert_eq!(message("roll 2d6").command_with_prefix(""), roll);
+        assert_eq!(message("/help@other_bot").command_target(), Some("other_bot"));
+        assert_eq!(message("/help a@b").command_target(), None);
+        assert_eq!(message("mail a@b").command_target(), None);
     }
 
     #[test]

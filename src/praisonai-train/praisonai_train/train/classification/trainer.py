@@ -151,7 +151,9 @@ def decode(logits: Sequence[Sequence[float]], names: Sequence[str],
     """Predicted class name per row, or the list of names over ``threshold``."""
     cut = math.log(threshold / (1 - threshold))  # sigmoid(x) >= threshold
     out: List[Any] = []
-    for row in logits:
+    for index, row in enumerate(logits, 1):
+        if len(row) != len(names):
+            raise ValueError(f"Logit row {index} has {len(row)} values; expected {len(names)} labels.")
         if multi_label:
             out.append([n for n, x in zip(names, row) if x >= cut])
         else:
@@ -259,6 +261,8 @@ class ClassificationTrainer:
 
     # -- eval -------------------------------------------------------------
     def predict_logits(self, texts: Sequence[str], pairs: Optional[Sequence[str]] = None):
+        if pairs is not None and len(texts) != len(pairs):
+            raise ValueError("texts and pairs must have the same number of rows.")
         import torch
         model, tok, cfg = self.model, self.tokenizer, self.config
         bs = int(cfg["eval_batch_size"])
@@ -266,13 +270,16 @@ class ClassificationTrainer:
         was_training = model.training
         model.eval()
         out: List[List[float]] = []
-        with torch.no_grad():
-            for i in range(0, len(texts), bs):
-                enc = tok(list(texts[i:i + bs]), list(pairs[i:i + bs]) if pairs else None,
-                          truncation=True, max_length=int(cfg["max_seq_length"]),
-                          padding=True, return_tensors="pt").to(device)
-                out.extend(model(**enc).logits.float().cpu().tolist())
-        model.train(was_training)
+        try:
+            with torch.no_grad():
+                for i in range(0, len(texts), bs):
+                    pair_batch = list(pairs[i:i + bs]) if pairs is not None else None
+                    enc = tok(list(texts[i:i + bs]), pair_batch,
+                              truncation=True, max_length=int(cfg["max_seq_length"]),
+                              padding=True, return_tensors="pt").to(device)
+                    out.extend(model(**enc).logits.float().cpu().tolist())
+        finally:
+            model.train(was_training)
         return out
 
     def predict(self, texts: Sequence[str], pairs: Optional[Sequence[str]] = None):

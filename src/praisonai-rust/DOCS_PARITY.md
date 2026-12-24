@@ -1,6 +1,6 @@
 # Documentation Parity Tracker (Rust)
 
-> **Categories:** 68 | **Documented:** 68 | **Parity:** 100.0%
+> **Categories:** 69 | **Documented:** 69 | **Parity:** 100.0%
 
 This report compares **Rust SDK feature categories** against **Rust documentation** (docs/rust/).
 
@@ -8,8 +8,8 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 
 | Metric | Count |
 |--------|-------|
-| Feature Categories | 68 |
-| **Documented Categories** | **68** |
+| Feature Categories | 69 |
+| **Documented Categories** | **69** |
 | **Undocumented Categories** | **0** |
 | **Parity** | **100.0%** |
 
@@ -18,54 +18,55 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 6 | 1 | 53 |
-| ✅ Agent | 39 | 5 | 635 |
+| ✅ Agent | 44 | 5 | 636 |
 | ✅ Agent-to-Agent (A2A) | 6 | 1 | 85 |
-| ✅ Approval | 2 | 1 | 163 |
+| ✅ Approval | 4 | 1 | 163 |
 | ✅ Audio | 3 | 1 | 101 |
 | ✅ Auto Generation | 5 | 1 | 62 |
 | ✅ Autonomy | 4 | 1 | 161 |
 | ✅ Bots | 10 | 1 | 66 |
 | ✅ Budget | 2 | 1 | 76 |
-| ✅ Callbacks | 1 | 1 | 178 |
+| ✅ Callbacks | 2 | 1 | 178 |
 | ✅ Chunking | 3 | 1 | 103 |
 | ✅ Citations | 2 | 1 | 71 |
 | ✅ Code Execution | 5 | 1 | 104 |
 | ✅ Conditions | 1 | 1 | 132 |
-| ✅ Configuration | 2 | 1 | 128 |
-| ✅ Context Management | 21 | 1 | 83 |
+| ✅ Configuration | 2 | 1 | 142 |
+| ✅ Context Management | 21 | 1 | 96 |
 | ✅ Criteria | 4 | 1 | 70 |
 | ✅ Database | 2 | 1 | 198 |
-| ✅ Display | 12 | 1 | 64 |
+| ✅ Display | 13 | 1 | 64 |
 | ✅ Documents | 1 | 1 | 71 |
-| ✅ Embeddings | 8 | 2 | 143 |
+| ✅ Embeddings | 9 | 2 | 145 |
 | ✅ Evaluation | 5 | 1 | 100 |
 | ✅ Events | 3 | 1 | 114 |
 | ✅ Execution | 3 | 1 | 105 |
-| ✅ Failover | 3 | 1 | 115 |
+| ✅ Failover | 4 | 1 | 115 |
 | ✅ Files | 3 | 1 | 187 |
 | ✅ Flow | 2 | 1 | 118 |
 | ✅ Gateway | 8 | 1 | 76 |
-| ✅ Guardrails | 10 | 1 | 291 |
-| ✅ Handoffs | 13 | 1 | 276 |
-| ✅ Hooks | 12 | 1 | 339 |
+| ✅ Guardrails | 11 | 1 | 291 |
+| ✅ Handoffs | 14 | 1 | 276 |
+| ✅ Hooks | 14 | 1 | 339 |
 | ✅ Image | 4 | 1 | 85 |
+| ✅ Jobs | 11 | 1 | 233 |
 | ✅ Knowledge | 12 | 1 | 150 |
-| ✅ LLM | 10 | 1 | 151 |
+| ✅ LLM | 16 | 1 | 241 |
 | ✅ Loops | 7 | 1 | 134 |
-| ✅ MCP | 11 | 1 | 200 |
+| ✅ MCP | 12 | 1 | 200 |
 | ✅ Memory | 11 | 1 | 273 |
 | ✅ OCR | 5 | 1 | 70 |
 | ✅ Optimizer | 1 | 1 | 317 |
-| ✅ Output | 3 | 1 | 120 |
+| ✅ Output | 5 | 1 | 120 |
 | ✅ Parallel Execution | 4 | 1 | 115 |
 | ✅ Planning | 10 | 1 | 193 |
 | ✅ Plugins | 11 | 1 | 62 |
 | ✅ Process | 2 | 1 | 257 |
 | ✅ Prompts | 4 | 1 | 80 |
-| ✅ Providers | 3 | 1 | 74 |
+| ✅ Providers | 6 | 1 | 87 |
 | ✅ Query | 5 | 1 | 57 |
 | ✅ RAG | 6 | 1 | 78 |
-| ✅ Realtime | 3 | 1 | 66 |
+| ✅ Realtime | 3 | 1 | 87 |
 | ✅ Reflection | 4 | 1 | 129 |
 | ✅ Retrieval | 4 | 1 | 72 |
 | ✅ Routing | 1 | 1 | 78 |
@@ -73,24 +74,24 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Security | 2 | 1 | 74 |
 | ✅ Sessions | 7 | 1 | 169 |
 | ✅ Skills | 5 | 1 | 66 |
-| ✅ Streaming | 6 | 1 | 128 |
+| ✅ Streaming | 7 | 1 | 128 |
 | ✅ Tasks | 8 | 1 | 68 |
 | ✅ Telemetry | 4 | 1 | 104 |
 | ✅ Templates | 1 | 1 | 66 |
 | ✅ Token Management | 2 | 1 | 189 |
-| ✅ Tools | 16 | 1 | 334 |
+| ✅ Tools | 17 | 1 | 334 |
 | ✅ Tracing | 8 | 1 | 310 |
 | ✅ Vector Store | 2 | 1 | 222 |
 | ✅ Video | 5 | 1 | 60 |
-| ✅ Vision | 3 | 1 | 65 |
+| ✅ Vision | 3 | 1 | 66 |
 | ✅ Web | 5 | 2 | 185 |
-| ✅ Workflows | 5 | 1 | 69 |
+| ✅ Workflows | 6 | 1 | 69 |
 
 ## Documentation Without Features
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ CLI (1 docs, 122 lines)
+- ℹ️ CLI (1 docs, 162 lines)
 
 ---
 

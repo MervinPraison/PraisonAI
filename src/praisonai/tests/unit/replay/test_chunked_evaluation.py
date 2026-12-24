@@ -5,6 +5,9 @@ Tests the chunked evaluation approach that splits large outputs into
 multiple chunks, evaluates each separately, and aggregates scores.
 """
 
+import subprocess
+import sys
+
 import pytest
 from unittest.mock import Mock, patch, MagicMock
 
@@ -61,6 +64,34 @@ class TestChunkSplitter:
             # Chunks shouldn't start/end mid-word
             assert not chunk.startswith(" ")
     
+    def test_chunk_split_terminates_when_overlap_exceeds_chunk_size(self):
+        """An overlap at least as large as a chunk must not stall the splitter."""
+        script = """
+from praisonai.replay.judge import chunk_split
+
+text = " ".join(f"word{n}" for n in range(200))
+chunks = chunk_split(text, max_chars=100, max_chunks=5, overlap=200)
+assert 1 < len(chunks) <= 5
+assert chunks[0].startswith("word0 word1")
+assert len(set(chunks)) == len(chunks)
+"""
+        subprocess.run([sys.executable, "-c", script], check=True, timeout=10)
+
+    def test_chunk_split_rejects_nonpositive_size(self):
+        """An invalid size fails before the splitter starts iterating."""
+        script = """
+from praisonai.replay.judge import chunk_split
+
+for size in (0, -1):
+    try:
+        chunk_split("some words", max_chars=size)
+    except ValueError as error:
+        assert "max_chars must be positive" in str(error)
+    else:
+        raise AssertionError(f"Accepted invalid max_chars: {size}")
+"""
+        subprocess.run([sys.executable, "-c", script], check=True, timeout=10)
+
     def test_chunk_split_with_overlap(self):
         """Chunk split should support overlap for context continuity."""
         from praisonai.replay.judge import chunk_split

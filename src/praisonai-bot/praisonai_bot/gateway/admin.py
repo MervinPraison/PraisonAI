@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +26,13 @@ from typing import Dict, List, Optional, Union
 from praisonai_bot.gateway.preflight import resolve_env_token as _resolve_env_token
 
 PathLike = Union[str, "os.PathLike[str]"]
+
+
+@dataclass
+class _RepairBackup:
+    """Track the last config published by this health check run."""
+
+    last_written: Optional[bytes] = None
 
 
 def _check_gateway_secret_strength(config_path: str):
@@ -124,43 +132,72 @@ def _config_has_explicit_weak_token(config_path: str) -> bool:
     return is_weak_secret(raw_token)
 
 
-def _persist_yaml_auth_token(config_path: str, new_token: str) -> None:
+def _persist_yaml_auth_token(
+    config_path: str, new_token: str, *, repair_backup: Optional[_RepairBackup] = None,
+) -> None:
     """Rewrite the ``gateway.auth_token`` in gateway.yaml in place (#3554)."""
     import yaml
 
-    with open(config_path) as fh:
-        cfg = yaml.safe_load(fh) or {}
+    config_path = os.path.realpath(config_path)
+    with _config_edit_lock(config_path):
+        with open(config_path) as fh:
+            cfg = yaml.safe_load(fh) or {}
 
-    if isinstance(cfg.get("gateway"), dict):
-        cfg["gateway"]["auth_token"] = new_token
-    else:
-        cfg["auth_token"] = new_token
+        if isinstance(cfg.get("gateway"), dict):
+            cfg["gateway"]["auth_token"] = new_token
+        else:
+            cfg["auth_token"] = new_token
 
-    with open(config_path, "w") as fh:
-        yaml.safe_dump(cfg, fh, default_flow_style=False, sort_keys=False)
+        _atomic_write_yaml(config_path, cfg, repair_backup=repair_backup)
+
+
+def _migration_overrides(before: dict, after: dict) -> dict:
+    """Return the changes a higher-priority YAML layer can express."""
+    if before.keys() - after.keys():
+        raise ValueError(
+            "This gateway migration removes a setting. Please edit the source YAML "
+            "that defines it and retry."
+        )
+
+    overrides = {}
+    for key, value in after.items():
+        if key not in before:
+            overrides[key] = value
+        elif isinstance(before[key], dict) and isinstance(value, dict):
+            nested = _migration_overrides(before[key], value)
+            if nested:
+                overrides[key] = nested
+        elif before[key] != value:
+            overrides[key] = value
+    return overrides
+
+
+def _plan_config_migration(config_path: str, root: dict) -> tuple[dict, List[str], Union[int, str]]:
+    """Plan a migration of the effective config without flattening included files."""
+    from praisonaiagents.gateway.config import migrate_config_with_doctor
+    from praisonai_bot.bots._config_compose import INCLUDE_KEY, deep_merge, load_composed_yaml
+
+    if INCLUDE_KEY in root:
+        from copy import deepcopy
+
+        effective = load_composed_yaml(config_path)
+        migrated, reasons = migrate_config_with_doctor(deepcopy(effective))
+        # Keep shared files unchanged. Pin only the migrated values in the root.
+        updated_root = deep_merge(root, _migration_overrides(effective, migrated))
+        return updated_root, reasons, effective.get("config_version", "unstamped")
+
+    migrated, reasons = migrate_config_with_doctor(root)
+    return migrated, reasons, root.get("config_version", "unstamped")
 
 
 def _check_config_version(config_path: str):
-    """Return applied-migration reasons if gateway.yaml is out of date (#3841).
-
-    Reads the raw YAML and asks the canonical core migrator whether any
-    declarative rule fires or the ``config_version`` stamp is missing/stale.
-    Returns ``(reasons, from_version, to_version)`` when a migration would run,
-    else ``None`` — so ``doctor`` can surface "your config is out of date, run
-    --fix" without writing anything. A single ``str`` error is returned when the
-    config was written by a newer build or carries a malformed stamp, so doctor
-    can warn without attempting a (downgrading) migration.
-
-    Older core installs that predate the migration API (praisonaiagents without
-    ``migrate_config_with_doctor``) make this a graceful no-op rather than
-    crashing ``doctor`` with an ``ImportError``.
-    """
+    """Return the planned migration, an error message, or None when current."""
     import yaml
 
     if not os.path.exists(config_path):
         return None
     try:
-        with open(config_path) as fh:
+        with open(config_path, encoding="utf-8") as fh:
             cfg = yaml.safe_load(fh) or {}
     except Exception:  # pragma: no cover — defensive
         return None
@@ -168,73 +205,166 @@ def _check_config_version(config_path: str):
         return None
 
     try:
-        from praisonaiagents.gateway.config import (
-            GATEWAY_CONFIG_VERSION,
-            ConfigVersionError,
-            is_config_current,
-            migrate_config_with_doctor,
-        )
+        updated_root, reasons, from_version = _plan_config_migration(config_path, cfg)
     except ImportError:
         # Core too old to know about config versioning; nothing to migrate.
         return None
-
-    try:
-        current = is_config_current(cfg)
-        _, reasons = migrate_config_with_doctor(cfg)
-    except ConfigVersionError as exc:
+    except (OSError, ValueError) as exc:
         return str(exc)
-    if current and not reasons:
+    if updated_root == cfg:
         return None
-    from_version = cfg.get("config_version", "unstamped")
-    return reasons, from_version, GATEWAY_CONFIG_VERSION
+    return reasons, from_version, updated_root.get("config_version", from_version)
 
 
-def _repair_config_version(config_path: str):
-    """Migrate gateway.yaml forward once and stamp ``config_version`` (#3841).
+def _repair_config_version(config_path: str, *, repair_backup: Optional[_RepairBackup] = None):
+    """Apply the migration to the root with an atomic write and backup."""
+    import yaml
 
-    Applies the canonical declarative migration rules via the core executor and
-    rewrites the YAML, preserving key order. Returns the list of operator-facing
-    reasons for the applied rules (may be empty when only the version stamp
-    needed writing).
+    config_path = os.path.realpath(config_path)
+    with _config_edit_lock(config_path):
+        with open(config_path, encoding="utf-8") as fh:
+            cfg = yaml.safe_load(fh) or {}
 
-    The rewrite is atomic: the migrated YAML is serialised to a temporary file
-    in the same directory and ``os.replace``'d over the live ``gateway.yaml``, so
-    an interruption, full disk, or I/O error during ``doctor --fix`` can never
-    leave the config truncated or half-written.
+        updated_root, reasons, _ = _plan_config_migration(config_path, cfg)
+        if updated_root != cfg:
+            _atomic_write_yaml(config_path, updated_root, repair_backup=repair_backup)
+        return reasons
+
+
+def _atomic_write_yaml(
+    config_path: str, data: dict, *, repair_backup: Optional[_RepairBackup] = None,
+) -> None:
+    """Replace YAML and keep the bytes from before the current repair.
+
+    The caller holds the edit lock. If another writer changed the file since
+    our last repair step, preserve that version before replacing it.
     """
     import yaml
 
-    with open(config_path) as fh:
-        cfg = yaml.safe_load(fh) or {}
+    payload = yaml.safe_dump(data, default_flow_style=False, sort_keys=False).encode("utf-8")
+    rotate_backup = True
+    if repair_backup is not None and repair_backup.last_written is not None:
+        with open(config_path, "rb") as fh:
+            rotate_backup = fh.read() != repair_backup.last_written
+    _atomic_write_bytes(config_path, payload, backup=rotate_backup)
+    if repair_backup is not None:
+        repair_backup.last_written = payload
 
-    from praisonaiagents.gateway.config import migrate_config_with_doctor
 
-    migrated, reasons = migrate_config_with_doctor(cfg)
-    _atomic_write_yaml(config_path, migrated)
-    return reasons
+def _backup_path(config_path: PathLike) -> str:
+    return os.fspath(config_path) + ".bak"
 
 
-def _atomic_write_yaml(config_path: str, data: dict) -> None:
-    """Serialise ``data`` to a temp file and ``os.replace`` it over the config."""
+def _stage_config_bytes(config_path: str, payload: bytes) -> str:
+    """Write and flush a private temp file beside the target before publication."""
     import tempfile
-    import yaml
 
     directory = os.path.dirname(os.path.abspath(config_path))
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=".gateway.", suffix=".yaml.tmp", dir=directory
-    )
+    fd, tmp_path = tempfile.mkstemp(prefix=".gateway.", suffix=".yaml.tmp", dir=directory)
     try:
-        with os.fdopen(fd, "w") as fh:
-            yaml.safe_dump(data, fh, default_flow_style=False, sort_keys=False)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, config_path)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp_path)
-        except OSError:
-            pass
         raise
+    return tmp_path
+
+
+def _atomic_write_bytes(config_path: str, payload: bytes, *, backup: bool = True) -> None:
+    """Publish the backup before replacing the live config under the edit lock."""
+    pending = _stage_config_bytes(config_path, payload)
+    previous = None
+    saved_backup = None
+    rollback = None
+    backup_path = _backup_path(config_path)
+    try:
+        mode = None
+        if os.path.isfile(config_path):
+            mode = stat.S_IMODE(os.stat(config_path).st_mode)
+            os.chmod(pending, mode)
+            if backup:
+                previous = _stage_config_bytes(config_path, Path(config_path).read_bytes())
+                if os.path.isfile(backup_path):
+                    saved_backup = _stage_config_bytes(config_path, Path(backup_path).read_bytes())
+
+        try:
+            if previous is not None:
+                os.replace(previous, backup_path)
+            os.replace(pending, config_path)
+        except BaseException:
+            # If publication started, the visible backup contains the prior live bytes.
+            if previous is not None and not os.path.exists(previous):
+                try:
+                    if not os.path.exists(pending):
+                        rollback = _stage_config_bytes(config_path, Path(backup_path).read_bytes())
+                        os.chmod(rollback, mode)
+                        os.replace(rollback, config_path)
+                    if saved_backup is None:
+                        os.unlink(backup_path)
+                    else:
+                        os.replace(saved_backup, backup_path)
+                except OSError as rollback_error:
+                    recovery_path = saved_backup or backup_path
+                    saved_backup = None
+                    raise OSError(
+                        f"Could not roll back {config_path}; recovery copy at {recovery_path}"
+                    ) from rollback_error
+            raise
+    finally:
+        for path in (pending, previous, saved_backup, rollback):
+            if path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+
+
+def _replace_gateway_config(config_path: PathLike, content: str) -> None:
+    """Publish a complete generated config under the normal backup lock."""
+    target = os.path.realpath(config_path)
+    with _config_edit_lock(target):
+        _atomic_write_bytes(target, content.encode("utf-8"))
+
+
+def restore_config(config_path: PathLike) -> str:
+    """Restore ``gateway.yaml`` from the backup taken before its last rewrite.
+
+    The backup's bytes are written back atomically (comments preserved), and
+    the config being replaced becomes the new ``.bak`` so a restore can itself
+    be undone. The backup must pass the gateway configuration schema.
+
+    Returns:
+        The path of the backup that was restored.
+
+    Raises:
+        FileNotFoundError: If no backup exists for ``config_path``.
+        ValueError: If the backup is unreadable or fails the config schema.
+    """
+    import yaml
+
+    from praisonai_bot._code_bridge import code_available
+    from praisonai_bot.bots._config_schema import validate_gateway_config
+
+    config_path = os.path.realpath(config_path)
+    src = _backup_path(config_path)
+    if not os.path.isfile(src):
+        raise FileNotFoundError(f"no backup available to restore: {src}")
+    with _config_edit_lock(config_path):
+        with open(src, "rb") as fh:
+            payload = fh.read()
+        try:
+            parsed = yaml.safe_load(payload)
+        except yaml.YAMLError:
+            raise ValueError(f"backup {src} is not valid YAML") from None
+        if not isinstance(parsed, dict):
+            raise ValueError(f"backup {src} is not a YAML mapping")
+        try:
+            validate_gateway_config(parsed, apply_env_substitution=code_available())
+        except ValueError:
+            raise ValueError(f"backup {src} does not match the gateway config schema") from None
+        _atomic_write_bytes(config_path, payload, backup=True)
+    return src
 
 
 def edit_gateway_channel(
@@ -264,7 +394,7 @@ def edit_gateway_channel(
     """
     import yaml
 
-    config_path = os.fspath(config_path)
+    config_path = os.path.realpath(config_path)
     if not os.path.isfile(config_path):
         raise FileNotFoundError(config_path)
     # Hold a sidecar lock across read-modify-write so concurrent edits of
@@ -359,7 +489,9 @@ def _config_edit_lock(config_path: str):
         yield  # released when ``fh`` closes
 
 
-def _repair_gateway_secret(dry_run: bool = False, config_path: str = ""):
+def _repair_gateway_secret(
+    dry_run: bool = False, config_path: str = "", *, repair_backup: Optional[_RepairBackup] = None,
+):
     """Mint a strong gateway auth token to repair a weak/missing one.
 
     The safe, idempotent repair behind ``gateway doctor --fix``: the caller has
@@ -389,7 +521,7 @@ def _repair_gateway_secret(dry_run: bool = False, config_path: str = ""):
     _save_env_vars({"GATEWAY_AUTH_TOKEN": new_token})
     os.environ["GATEWAY_AUTH_TOKEN"] = new_token
     if config_path and _config_has_explicit_weak_token(config_path):
-        _persist_yaml_auth_token(config_path, new_token)
+        _persist_yaml_auth_token(config_path, new_token, repair_backup=repair_backup)
     return "repaired"
 
 
@@ -425,6 +557,7 @@ class _GatewaySecretHealthCheck:
         action = _repair_gateway_secret(
             dry_run=bool(context.get("dry_run")),
             config_path=str(config_path),
+            repair_backup=context.get("_gateway_repair_backup"),
         )
         if action == "would-repair":
             return HealthRepairResult(
@@ -460,13 +593,13 @@ class _GatewayConfigVersionHealthCheck:
                 context={"unsupported": True},
             )]
         reasons, from_version, to_version = migration
+        message = "gateway config is out of date"
+        if from_version != to_version:
+            message += f" (config_version {from_version} -> {to_version})"
         return [Finding(
             rule_id=self.check_id,
             severity="warning",
-            message=(
-                "gateway config is out of date "
-                f"(config_version {from_version} -> {to_version})"
-            ),
+            message=message,
             fix_description="Apply safe migrations and stamp config_version",
             context={
                 "reasons": list(reasons),
@@ -487,25 +620,26 @@ class _GatewayConfigVersionHealthCheck:
         if details.get("unsupported"):
             return HealthRepairResult(
                 changed=False,
-                message=(
-                    "config: written by a newer build; left untouched to avoid "
-                    "a downgrade"
-                ),
+                message=f"config: {findings[0].message} Version migration made no changes.",
             )
         reasons = list(details.get("reasons", []))
         from_version = details.get("from_version", "unstamped")
         to_version = details.get("to_version", "current")
         if context.get("dry_run"):
             lines = [f"config: would {reason}" for reason in reasons]
-            lines.append(
-                "config: would stamp config_version "
-                f"{from_version} -> {to_version} (--dry-run)"
-            )
+            if from_version != to_version:
+                lines.append(
+                    "config: would stamp config_version "
+                    f"{from_version} -> {to_version} (--dry-run)"
+                )
             return HealthRepairResult(changed=False, message="\n".join(lines))
 
-        applied = _repair_config_version(str(config_path))
+        applied = _repair_config_version(
+            str(config_path), repair_backup=context.get("_gateway_repair_backup"),
+        )
         lines = [f"config: {reason}" for reason in applied]
-        lines.append(f"config: config_version {from_version} -> {to_version}")
+        if from_version != to_version:
+            lines.append(f"config: config_version {from_version} -> {to_version}")
         return HealthRepairResult(changed=True, message="\n".join(lines))
 
 
@@ -521,7 +655,11 @@ def _run_gateway_health_checks(config_path: str, *, fix: bool, dry_run: bool):
         if check.check_id not in registry.protected_ids():
             registry.register_check(check, protected=True)
     return registry.run(
-        {"config_path": config_path, "dry_run": dry_run},
+        {
+            "config_path": config_path,
+            "dry_run": dry_run,
+            "_gateway_repair_backup": _RepairBackup() if fix and not dry_run else None,
+        },
         fix=fix,
     )
 
@@ -701,5 +839,5 @@ def provision_gateway_config(
     else:
         target = _praison_home() / "bot.yaml"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(yaml_content, encoding="utf-8")
+    _replace_gateway_config(target, yaml_content)
     return target

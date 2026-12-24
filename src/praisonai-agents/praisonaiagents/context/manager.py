@@ -52,37 +52,53 @@ class SessionDeduplicationCache:
         Args:
             max_size: Maximum number of hashes to cache (LRU eviction)
         """
-        self._cache: Dict[str, str] = {}  # hash -> agent_name
+        self._cache: Dict[str, object] = {}  # hash -> owner
         self._lock = threading.Lock()
         self._max_size = max_size
         self._stats = {"duplicates_prevented": 0, "tokens_saved": 0}
     
-    def check_and_add(self, content_hash: str, agent_name: str, tokens: int = 0) -> bool:
+    def check_and_add(self, content_hash: str, agent_name: object, tokens: int = 0) -> bool:
         """
-        Check if content hash exists and add if new.
+        Check whether this hash was registered by another owner.
         
         Args:
             content_hash: Hash of the content
-            agent_name: Name of the agent adding this content
+            agent_name: Identity of the owner adding this content
             tokens: Estimated tokens in this content
             
         Returns:
-            True if duplicate (already exists), False if new
+            True if another owner registered the hash, False otherwise
         """
+        return self._check_and_add(content_hash, agent_name, tokens, count_hit=True)
+
+    def _record_savings(self, count: int, tokens: int) -> None:
         with self._lock:
-            if content_hash in self._cache:
-                self._stats["duplicates_prevented"] += 1
-                self._stats["tokens_saved"] += tokens
-                return True  # Duplicate
-            
-            # LRU eviction if at capacity
-            if len(self._cache) >= self._max_size:
-                # Remove oldest entry
-                oldest_key = next(iter(self._cache))
-                del self._cache[oldest_key]
-            
+            self._stats["duplicates_prevented"] += count
+            self._stats["tokens_saved"] += tokens
+
+    def _check_and_add(self, content_hash, agent_name, tokens, *, count_hit):
+        with self._lock:
+            owner = self._cache.get(content_hash)
+            if owner is not None and owner != agent_name:
+                if count_hit:
+                    self._stats["duplicates_prevented"] += 1
+                    self._stats["tokens_saved"] += tokens
+                return True  # Duplicate from another agent
+
+            if owner is None:
+                # LRU eviction if at capacity
+                if not self._max_size:
+                    return False
+                if len(self._cache) >= self._max_size:
+                    # Remove oldest entry
+                    oldest_key = next(iter(self._cache))
+                    del self._cache[oldest_key]
+            else:
+                # Refresh recency when the same agent re-sees its own history
+                del self._cache[content_hash]
+
             self._cache[content_hash] = agent_name
-            return False  # New content
+            return False  # New content (or already owned by this agent)
     
     def get_stats(self) -> Dict[str, int]:
         """Get deduplication statistics."""
@@ -279,6 +295,7 @@ class ContextManager:
         
         # Session-level deduplication cache (shared across agents in workflow)
         self._session_cache = session_cache
+        self._session_cache_owner = object()
         
         # Core components
         self._budgeter = ContextBudgeter(
@@ -296,6 +313,11 @@ class ContextManager:
         
         # Budget allocation
         self._budget = self._budgeter.allocate()
+        # The fixed segment budgets total ~27k tokens, so the dynamic history
+        # remainder is 0 for small-window models. Floor it at history_ratio.
+        history_floor = int(self._budget.usable * self.config.history_ratio)
+        if self._budget.history_budget < history_floor:
+            self._budget.history = history_floor
         self._ledger.set_budget(self._budget)
         
         # Optimization history
@@ -376,39 +398,42 @@ class ContextManager:
                 details={"utilization": utilization, "threshold": self.config.compact_threshold},
             )
         
-        # Step 1: Deduplicate messages before optimization
-        deduped_messages = self._deduplicate_messages(messages)
-        dedup_saved = estimate_messages_tokens(messages) - estimate_messages_tokens(deduped_messages)
-        if dedup_saved > 0:
-            self._add_history_event(
-                OptimizationEventType.CAP_OUTPUTS,
-                tokens_before=estimate_messages_tokens(messages),
-                tokens_after=estimate_messages_tokens(deduped_messages),
-                tokens_saved=dedup_saved,
-                details={"reason": "deduplication", "messages_removed": len(messages) - len(deduped_messages)},
-            )
-            messages = deduped_messages
-            result["tokens_before"] = estimate_messages_tokens(messages)
-        
-        # Step 2: Auto-compact if needed
+        # Record shared history even for fitting requests. Count savings only
+        # when the deduplicated candidate is actually sent to the model.
+        session_savings: List[int] = []
+        candidate = self._deduplicate_messages(messages, session_savings=session_savings)
         if self.config.auto_compact and needs_optimization:
-            optimized_messages, opt_result = self._optimize_with_benefit_check(
-                messages,
-                self._budget.history_budget,
-            )
-            
-            if opt_result and opt_result.tokens_saved > 0:
+            before_dedup = estimate_messages_tokens(messages)
+            after_dedup = estimate_messages_tokens(candidate)
+            target = self._budget.history_budget
+            opt_result = None
+            dedup_fits = after_dedup < before_dedup and after_dedup <= target
+            if dedup_fits:
+                optimized_messages = candidate
+            else:
+                optimized_messages, opt_result = self._optimize_with_benefit_check(candidate, target)
+
+            if dedup_fits or (opt_result and opt_result.tokens_saved > 0):
+                if after_dedup < before_dedup:
+                    self._add_history_event(
+                        OptimizationEventType.CAP_OUTPUTS,
+                        tokens_before=before_dedup,
+                        tokens_after=after_dedup,
+                        tokens_saved=before_dedup - after_dedup,
+                        details={"reason": "deduplication", "messages_removed": len(messages) - len(candidate)},
+                    )
+                    if self._session_cache and session_savings:
+                        self._session_cache._record_savings(len(session_savings), sum(session_savings))
                 result["messages"] = optimized_messages
                 result["optimized"] = True
-                result["tokens_after"] = opt_result.optimized_tokens
-                result["tokens_saved"] = opt_result.tokens_saved
                 result["optimization_result"] = opt_result
-                
-                # Update ledger
+
                 self._ledger.track_history(optimized_messages)
+                result["tokens_after"] = self._ledger.get_total()
+                result["tokens_saved"] = result["tokens_before"] - result["tokens_after"]
                 result["utilization"] = self._ledger.get_utilization()
                 result["warnings"] = self._ledger.get_warnings()
-        
+
         # Pre-optimization snapshot
         if self.config.snapshot_timing in ("pre_optimization", "both"):
             self._take_snapshot(messages, tools, trigger, "pre_optimization")
@@ -460,7 +485,21 @@ class ContextManager:
         
         # Try optimization
         optimized, result = optimizer.optimize(messages, target_tokens, self._ledger.get_ledger())
-        
+
+        # Invariant: never send a request without the current user prompt.
+        last_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+        if last_user is not None and not any(
+            m.get("role") == "user" and m.get("content") == last_user.get("content")
+            for m in optimized
+        ):
+            self._add_history_event(
+                OptimizationEventType.REVERT,
+                tokens_before=result.optimized_tokens,
+                tokens_after=original_tokens,
+                details={"reason": "dropped_latest_user_message"},
+            )
+            return messages, None
+
         # Benefit check
         min_gain = self.config.compression_min_gain_pct / 100.0
         actual_gain = (original_tokens - result.optimized_tokens) / original_tokens if original_tokens > 0 else 0
@@ -503,27 +542,36 @@ class ContextManager:
     def _deduplicate_messages(
         self,
         messages: List[Dict[str, Any]],
+        *,
+        session_savings: Optional[List[int]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Remove duplicate content from messages.
         
         Detects and removes messages with identical content hashes,
-        keeping only the first occurrence. Preserves message order.
+        keeping only the most recent occurrence. Preserves message order.
+        The latest user message is never removed.
         Uses session-level cache for cross-agent deduplication if available.
-        
+
         Args:
             messages: List of messages to deduplicate
-            
+
         Returns:
             Deduplicated list of messages
         """
         if not messages:
             return messages
-        
+
         seen_hashes: set = set()
         result: List[Dict[str, Any]] = []
-        
-        for msg in messages:
+        last_user_idx = next(
+            (i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"),
+            -1,
+        )
+
+        # Walk newest-to-oldest so the latest occurrence is the one kept.
+        for idx in range(len(messages) - 1, -1, -1):
+            msg = messages[idx]
             role = msg.get("role", "")
             content = msg.get("content", "")
             
@@ -539,10 +587,20 @@ class ContextManager:
             
             # For user/assistant content, check for duplicates
             if isinstance(content, str) and len(content) > 100:
-                # Hash the content (first 2000 chars to avoid hashing huge content)
-                content_key = content[:2000]
-                content_hash = hashlib.sha256(content_key.encode()).hexdigest()[:16]
-                
+                # Hash the whole content: a shared prefix is not a duplicate.
+                content_hash = hashlib.sha256(content.encode()).hexdigest()[:16]
+
+                # The current prompt is always kept.
+                if idx == last_user_idx:
+                    if self._session_cache:
+                        # Register for cross-agent dedup, but never skip it here.
+                        self._session_cache._check_and_add(
+                            content_hash, self._session_cache_owner, 0, count_hit=False
+                        )
+                    seen_hashes.add(content_hash)
+                    result.append(msg)
+                    continue
+
                 # Check local seen hashes first
                 if content_hash in seen_hashes:
                     logger.debug(f"[Context] Dedup: skipping local duplicate (hash={content_hash[:8]}, agent={self.agent_name})")
@@ -551,15 +609,20 @@ class ContextManager:
                 # Check session-level cache for cross-agent deduplication
                 if self._session_cache:
                     tokens = estimate_message_tokens(msg)
-                    if self._session_cache.check_and_add(content_hash, self.agent_name, tokens):
+                    if self._session_cache._check_and_add(
+                        content_hash, self._session_cache_owner, tokens, count_hit=session_savings is None
+                    ):
+                        if session_savings is not None:
+                            session_savings.append(tokens)
                         # Duplicate found in session cache - skip
                         logger.debug(f"[Context] Dedup: skipping session duplicate (hash={content_hash[:8]}, agent={self.agent_name}, tokens={tokens})")
                         continue
                 
                 seen_hashes.add(content_hash)
-            
+
             result.append(msg)
-        
+
+        result.reverse()
         return result
     
     def _take_snapshot(
@@ -846,6 +909,7 @@ class ContextManager:
         # Separate system and non-system messages
         system_msgs = [m for m in messages if m.get("role") == "system"]
         other_msgs = [m for m in messages if m.get("role") != "system"]
+        latest_user = next((m for m in reversed(other_msgs) if m.get("role") == "user"), None)
         
         # Keep system messages (they're usually small)
         result = list(system_msgs)
@@ -854,22 +918,28 @@ class ContextManager:
         
         if remaining_budget <= 0:
             # Even system messages exceed budget - truncate system content
-            for msg in result:
+            for index, msg in enumerate(result):
                 if isinstance(msg.get("content"), str) and len(msg["content"]) > 500:
                     content = msg["content"]
                     tail_size = min(50, len(content) // 10)
-                    msg["content"] = f"{content[:450]}\n...[{len(content):,} chars, showing first/last portions]...\n{content[-tail_size:] if tail_size > 0 else ''}"
-            return result
+                    shortened = (
+                        f"{content[:450]}\n...[{len(content):,} chars, showing first/last portions]...\n"
+                        f"{content[-tail_size:]}"
+                    )
+                    result[index] = {**msg, "content": shortened}
+            remaining_budget = target_tokens - estimate_messages_tokens(result)
         
         # Keep most recent messages that fit
         kept_msgs = []
         tokens_used = 0
+        kept_latest_user = latest_user is None
         
         for msg in reversed(other_msgs):
             msg_tokens = estimate_message_tokens(msg)
             if tokens_used + msg_tokens <= remaining_budget:
                 kept_msgs.insert(0, msg)
                 tokens_used += msg_tokens
+                kept_latest_user |= msg is latest_user
             else:
                 # Try to fit a truncated version
                 if msg.get("role") == "user" and isinstance(msg.get("content"), str):
@@ -882,8 +952,14 @@ class ContextManager:
                         tail_size = min(max_chars // 10, 100)
                         truncated_msg["content"] = f"{content[:max_chars - tail_size]}\n...[{len(content):,} chars, showing first/last portions]...\n{content[-tail_size:] if tail_size > 0 else ''}"
                         kept_msgs.insert(0, truncated_msg)
+                        kept_latest_user |= msg is latest_user
                 break
         
+        # Keep the current request if the system prompt or a recent tool turn
+        # consumed the history budget.
+        if not kept_latest_user:
+            kept_msgs = [latest_user]
+
         # The budget cut can leave a tool result without its tool_calls message.
         result.extend(_skip_leading_tool_messages(kept_msgs))
         
@@ -1047,21 +1123,18 @@ class MultiAgentContextManager:
             non_system = [m for m in messages if m.get("role") != "system"]
             
             if policy.preserve_recent_turns > 0:
-                result.extend(non_system[-policy.preserve_recent_turns * 2:])
-            else:
-                result.extend(non_system)
-        
-        # Apply token limit
-        if policy.max_tokens > 0:
-            total_tokens = estimate_messages_tokens(result)
-            while total_tokens > policy.max_tokens and len(result) > 1:
-                # Remove oldest non-system message
-                for i, msg in enumerate(result):
-                    if msg.get("role") != "system":
-                        result.pop(i)
+                non_system = non_system[-policy.preserve_recent_turns * 2:]
+
+            # Both the turn window and budget eviction can split a parallel
+            # tool exchange. Keep the protected system prefix out of the cut.
+            non_system = _skip_leading_tool_messages(non_system)
+            if policy.max_tokens > 0:
+                while non_system and len(result) + len(non_system) > 1:
+                    if estimate_messages_tokens(result + non_system) <= policy.max_tokens:
                         break
-                total_tokens = estimate_messages_tokens(result)
-        
+                    non_system = _skip_leading_tool_messages(non_system[1:])
+            result.extend(non_system)
+
         return result
     
     def get_combined_stats(self) -> Dict[str, Any]:

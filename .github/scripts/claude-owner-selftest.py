@@ -14,6 +14,7 @@ SCRIPT = Path(__file__).resolve().with_name("claude-owner.sh")
 WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "claude.yml"
 
 GH = r"""
+import subprocess
 import json
 import os
 from pathlib import Path
@@ -41,9 +42,20 @@ elif command == ["api", "--paginate"]:
     elif "/actions/workflows/claude.yml/runs?" in args[2]:
         if os.environ.get("GH_DAILY_RUNS_FAILURE"):
             raise SystemExit(3)
-        ids = os.environ.get("GH_DAILY_RUN_IDS", "")
-        if ids:
-            print(ids)
+        if "GH_RUNS" in os.environ:
+            subprocess.run(["jq", "-r", args[-1]], input=os.environ["GH_RUNS"], text=True, check=True)
+        elif os.environ.get("GH_DAILY_RUN_IDS"):
+            print(os.environ["GH_DAILY_RUN_IDS"])
+    elif "/actions/runs/" in args[2] and "/jobs?" in args[2]:
+        if os.environ.get("GH_JOBS_FAILURE"):
+            raise SystemExit(3)
+        run_id = args[2].split("/")[-2]
+        steps = json.loads(os.environ.get("GH_STEPS", "{}")).get(run_id)
+        if steps is None:
+            print("Run Claude")
+        else:
+            data = {"jobs": [{"name": "prepare", "steps": steps}]}
+            subprocess.run(["jq", "-r", args[-1]], input=json.dumps(data), text=True, check=True)
 elif args[1].endswith("/pulls/17"):
     head = os.environ["PR_HEAD"]
     if "--jq" in args:
@@ -424,6 +436,68 @@ class OwnerClaudeTest(unittest.TestCase):
             GH_DAILY_RUN_IDS=twenty_five_ids,
         )
         self.assertNotIn("skip=true", out_path.read_text())
+
+    def test_review_limit_counts_only_started_claude_runs(self):
+        def run(run_id, repo="MervinPraison/PraisonAI", conclusion="success"):
+            return {"id": run_id, "event": "pull_request", "conclusion": conclusion,
+                    "head_repository": {"full_name": repo}}
+
+        def step(conclusion):
+            return {"name": "Run Claude", "started_at": "2026-12-12T08:00:00Z",
+                    "conclusion": conclusion}
+
+        # Jobless failure, duplicate, early cancellation, and two actual invocations.
+        runs = [run(1, conclusion="failure"), run(2), run(3, conclusion="cancelled"),
+                run(4), run(5), run(42), run(6, "fork/PraisonAI", "failure"),
+                run(7, conclusion="skipped")]
+        steps = {1: [], 2: [step("skipped")], 3: [dict(step("cancelled"), started_at=None)],
+                 4: [step("success"), step("success")], 5: [step(None)]}
+        env = dict(GITHUB_EVENT_NAME="pull_request", GH_RUNS=json.dumps({"workflow_runs": runs}),
+                   GH_STEPS=json.dumps(steps))
+        self.run_handler("review-pr", "prepare", CLAUDE_MAX_DAILY_PR_REVIEWS="3", **env)
+        self.assertNotIn("skip=true", (self.root / "output").read_text())
+        self.assertFalse(any(f"/runs/{n}/" in " ".join(call) for call in self.calls() for n in (6, 7, 42)))
+        result = self.run_handler("review-pr", "prepare", CLAUDE_MAX_DAILY_PR_REVIEWS="2", **env)
+        self.assertIn("::notice::Daily automatic Claude limit reached (2/2", result.stdout)
+
+    def test_review_last_slot_is_reserved_until_setup_finishes(self):
+        run = {"id": 41, "event": "pull_request", "status": "in_progress",
+               "head_repository": {"full_name": "MervinPraison/PraisonAI"}}
+        env = dict(GITHUB_EVENT_NAME="pull_request", CLAUDE_MAX_DAILY_PR_REVIEWS="1",
+                   GH_STEPS=json.dumps({41: [], 43: []}))
+
+        def check(**changes):
+            history = json.dumps({"workflow_runs": [{**run, **changes}]})
+            return self.run_handler("review-pr", "prepare", GH_RUNS=history, **env).stdout
+
+        self.assertIn("limit reached", check())
+        self.assertIn("limit reached", check(status="queued"))
+        self.assertNotIn("limit reached", check(id=43))
+        env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.assertIn("limit reached", check(id=43))
+        self.assertNotIn("limit reached", check(id=43, status="completed", conclusion="failure"))
+
+    def test_review_quota_skips_when_filtered_history_is_saturated(self):
+        result = self.run_handler(
+            "review-pr", "prepare", GITHUB_EVENT_NAME="pull_request",
+            GH_RUNS=json.dumps({"total_count": 1050, "workflow_runs": []}),
+        )
+        self.assertIn("Could not verify", result.stdout)
+        self.assertIn("skip=true", (self.root / "output").read_text())
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_review_quota_default_and_lookup_failure(self):
+        self.assertIn("vars.CLAUDE_MAX_DAILY_PR_REVIEWS || '75'", WORKFLOW.read_text())
+        ids = [str(3000 + i) for i in range(75)]
+        env = dict(GITHUB_EVENT_NAME="pull_request", GH_DAILY_RUN_IDS="\n".join(ids[:-1]))
+        self.run_handler("review-pr", "prepare", **env)
+        self.assertNotIn("skip=true", (self.root / "output").read_text())
+        self.assertFalse(any("/jobs?" in " ".join(call) for call in self.calls()))
+        env["GH_DAILY_RUN_IDS"] = "\n".join(ids)
+        result = self.run_handler("review-pr", "prepare", GH_JOBS_FAILURE="1", **env)
+        self.assertIn("Could not verify", result.stdout)
+        result = self.run_handler("review-pr", "prepare", **env)
+        self.assertIn("75/75 pull_request runs", result.stdout)
 
     def test_pull_request_daily_limit_and_review_dedupe(self):
         out_path = self.root / "output"

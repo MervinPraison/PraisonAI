@@ -3,8 +3,13 @@
 //! Unified parameter resolution following precedence rules:
 //! Instance > Config > Dict > Array > String > Bool > Default
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::{json, Value};
 use std::collections::HashMap;
+
+use crate::presets;
+
+pub use super::parse_utils::{detect_url_scheme, is_path_like};
 
 // =============================================================================
 // Array Modes
@@ -142,6 +147,10 @@ pub enum StringMode {
 /// Resolve a parameter value following precedence rules
 ///
 /// Precedence: Instance > Config > Array > Dict > String > Bool > Default
+///
+/// This cannot fail. A value that does not fit `options`, such as an unknown
+/// preset with overrides or a list of mixed types, is returned as it was given,
+/// so that nothing is lost and the config it is for can refuse it.
 pub fn resolve(value: &serde_json::Value, options: &ResolveOptions) -> ResolvedValue {
     // 1. None/null -> Default
     if value.is_null() {
@@ -183,101 +192,71 @@ pub fn resolve(value: &serde_json::Value, options: &ResolveOptions) -> ResolvedV
 }
 
 /// Resolve array value based on array_mode
-fn resolve_array(arr: &[serde_json::Value], options: &ResolveOptions) -> ResolvedValue {
+fn resolve_array(arr: &[Value], options: &ResolveOptions) -> ResolvedValue {
     // Empty array -> disabled
-    if arr.is_empty() {
+    let Some(first) = arr.first() else {
         return ResolvedValue::None;
+    };
+    let as_given = || ResolvedValue::Json(Value::Array(arr.to_vec()));
+    let resolved = match options.array_mode {
+        ArrayMode::Passthrough => None,
+        ArrayMode::Sources | ArrayMode::StepNames => strings(arr).map(ResolvedValue::List),
+        ArrayMode::SourcesWithConfig => sources_with_config(arr),
+        ArrayMode::SingleOrList if arr.len() == 1 => Some(resolve(first, options)),
+        ArrayMode::SingleOrList => strings(arr).map(ResolvedValue::List),
+        ArrayMode::PresetOverride => preset_with_overrides(arr, options),
+    };
+    resolved.unwrap_or_else(as_given)
+}
+
+/// The items as strings, or `None` if one is something else.
+fn strings<'a>(items: impl IntoIterator<Item = &'a Value>) -> Option<Vec<String>> {
+    items.into_iter().map(|v| v.as_str().map(String::from)).collect()
+}
+
+/// Sources, and config maps among them
+fn sources_with_config(arr: &[Value]) -> Option<ResolvedValue> {
+    let (maps, sources): (Vec<_>, Vec<_>) = arr.iter().partition(|v| v.is_object());
+    let sources = strings(sources)?;
+    if maps.is_empty() {
+        return Some(ResolvedValue::List(sources));
     }
+    let mut config: HashMap<String, Value> =
+        maps.into_iter().filter_map(Value::as_object).flat_map(|map| map.clone()).collect();
+    config.insert("sources".to_string(), json!(sources));
+    Some(ResolvedValue::Dict(config))
+}
 
-    match options.array_mode {
-        ArrayMode::Passthrough => {
-            // Return as JSON array
-            ResolvedValue::Json(serde_json::Value::Array(arr.to_vec()))
-        }
-        ArrayMode::Sources | ArrayMode::StepNames => {
-            // Convert to list of strings
-            let strings: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect();
-            ResolvedValue::List(strings)
-        }
-        ArrayMode::SourcesWithConfig => {
-            // Sources + optional config dict at end
-            let mut sources = Vec::new();
-            let mut config = HashMap::new();
+/// Two names of one setting of a parameter: in its presets, and in the config
+/// that they are for. A config with both cannot be read, so an override replaces
+/// either.
+fn same_setting(param_name: &str) -> Option<[&'static str; 2]> {
+    match param_name {
+        "execution" => Some(["max_iter", "max_iterations"]),
+        "web" => Some(["provider", "search_provider"]),
+        _ => None,
+    }
+}
 
-            for item in arr {
-                if let Some(obj) = item.as_object() {
-                    // Dict item - merge into config
-                    for (k, v) in obj {
-                        config.insert(k.clone(), v.clone());
-                    }
-                } else if let Some(s) = item.as_str() {
-                    sources.push(s.to_string());
+/// `[preset]` or `[preset, {overrides}]`
+fn preset_with_overrides(arr: &[Value], options: &ResolveOptions) -> Option<ResolvedValue> {
+    match arr {
+        [Value::String(name)] => Some(resolve_string(name, options)),
+        [Value::String(name), Value::Object(overrides)] => {
+            // Also merges with what a string alone stands for, e.g. a model name.
+            let mut config = match resolve_string(name, options).to_json() {
+                Value::Object(config) => config,
+                _ => return None,
+            };
+            if let Some(names) = same_setting(&options.param_name) {
+                if names.iter().any(|name| overrides.contains_key(*name)) {
+                    names.iter().for_each(|name| drop(config.remove(*name)));
                 }
             }
-
-            if config.is_empty() {
-                ResolvedValue::List(sources)
-            } else {
-                config.insert("sources".to_string(), serde_json::json!(sources));
-                ResolvedValue::Dict(config)
-            }
+            config.extend(overrides.clone());
+            Some(ResolvedValue::Dict(config.into_iter().collect()))
         }
-        ArrayMode::SingleOrList => {
-            if arr.len() == 1 {
-                // Single item - resolve as scalar
-                resolve(&arr[0], options)
-            } else {
-                // Multiple items - return as list
-                let strings: Vec<String> = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect();
-                ResolvedValue::List(strings)
-            }
-        }
-        ArrayMode::PresetOverride => {
-            // [preset, {overrides}] or [preset]
-            if arr.is_empty() {
-                return ResolvedValue::None;
-            }
-
-            let first = &arr[0];
-            if let Some(preset_name) = first.as_str() {
-                // Look up preset
-                let base = options
-                    .presets
-                    .get(preset_name)
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-
-                // Apply overrides if present
-                if arr.len() >= 2 {
-                    if let Some(overrides) = arr.last().and_then(|v| v.as_object()) {
-                        if let Some(base_obj) = base.as_object() {
-                            let mut merged: HashMap<String, serde_json::Value> = base_obj
-                                .iter()
-                                .map(|(k, v)| (k.clone(), v.clone()))
-                                .collect();
-                            for (k, v) in overrides {
-                                merged.insert(k.clone(), v.clone());
-                            }
-                            return ResolvedValue::Dict(merged);
-                        }
-                    }
-                }
-
-                if base.is_null() {
-                    ResolvedValue::String(preset_name.to_string())
-                } else {
-                    ResolvedValue::Json(base)
-                }
-            } else {
-                ResolvedValue::Json(serde_json::Value::Array(arr.to_vec()))
-            }
-        }
+        _ => None,
     }
 }
 
@@ -293,10 +272,10 @@ fn resolve_string(s: &str, options: &ResolveOptions) -> ResolvedValue {
         }
     }
 
-    // Check for preset (case-insensitive)
-    let s_lower = s.to_lowercase();
+    // Check for preset, as `presets` does: case and separators do not count
+    let key = presets::preset_key(s);
     for (preset_name, preset_value) in &options.presets {
-        if preset_name.to_lowercase() == s_lower {
+        if presets::preset_key(preset_name) == key {
             return ResolvedValue::Json(preset_value.clone());
         }
     }
@@ -327,289 +306,132 @@ fn resolve_string(s: &str, options: &ResolveOptions) -> ResolvedValue {
 }
 
 // =============================================================================
-// URL Detection
-// =============================================================================
-
-/// Detect URL scheme from a string
-pub fn detect_url_scheme(value: &str) -> Option<String> {
-    if !value.contains("://") {
-        return None;
-    }
-
-    let idx = value.find("://")?;
-    if idx > 0 {
-        let scheme = &value[..idx];
-        // Validate scheme contains only valid characters
-        if scheme.chars().all(|c| c.is_alphanumeric() || c == '+' || c == '-' || c == '.') {
-            return Some(scheme.to_lowercase());
-        }
-    }
-
-    None
-}
-
-/// Check if a string looks like a file path
-pub fn is_path_like(value: &str) -> bool {
-    // Check for path indicators
-    if value.starts_with("./")
-        || value.starts_with("../")
-        || value.starts_with('/')
-        || value.starts_with("~/")
-    {
-        return true;
-    }
-
-    // Check for directory indicator
-    if value.ends_with('/') {
-        return true;
-    }
-
-    // Check for common file extensions
-    if value.contains('.') {
-        let ext = value.rsplit('.').next().unwrap_or("").to_lowercase();
-        if matches!(
-            ext.as_str(),
-            "pdf" | "txt" | "md" | "csv" | "json" | "yaml" | "yml" | "docx" | "doc" | "html" | "xml"
-        ) {
-            return true;
-        }
-    }
-
-    false
-}
-
-// =============================================================================
 // Convenience Resolver Functions
 // =============================================================================
 
-/// Resolve memory parameter
-pub fn resolve_memory(value: &serde_json::Value) -> ResolvedValue {
-    let mut options = ResolveOptions {
-        param_name: "memory".to_string(),
-        array_mode: ArrayMode::SingleOrList,
+/// The presets of [`crate::presets`] as JSON, by name.
+pub(super) fn preset_values<T: Serialize>(
+    presets: &HashMap<&'static str, T>,
+) -> HashMap<String, Value> {
+    presets.iter().map(|(name, preset)| (name.to_string(), json!(preset))).collect()
+}
+
+fn options_for<T: Serialize>(
+    param_name: &str,
+    array_mode: ArrayMode,
+    presets: &HashMap<&'static str, T>,
+) -> ResolveOptions {
+    ResolveOptions {
+        param_name: param_name.to_string(),
+        array_mode,
+        presets: preset_values(presets),
         ..Default::default()
-    };
+    }
+}
 
-    // Add memory presets
-    options.presets.insert(
-        "default".to_string(),
-        serde_json::json!({"enabled": true}),
-    );
-    options.presets.insert(
-        "long_term".to_string(),
-        serde_json::json!({"enabled": true, "use_long_term": true}),
-    );
+/// Options for a parameter without presets
+fn plain_options(param_name: &str, array_mode: ArrayMode) -> ResolveOptions {
+    options_for(param_name, array_mode, &HashMap::<&'static str, Value>::new())
+}
 
-    // Add URL schemes
-    options.url_schemes.insert("postgresql".to_string(), "postgres".to_string());
-    options.url_schemes.insert("postgres".to_string(), "postgres".to_string());
-    options.url_schemes.insert("redis".to_string(), "redis".to_string());
-    options.url_schemes.insert("sqlite".to_string(), "sqlite".to_string());
-
+/// Resolve memory parameter
+pub fn resolve_memory(value: &Value) -> ResolvedValue {
+    let mut options =
+        options_for("memory", ArrayMode::SingleOrList, &presets::MEMORY_PRESETS);
+    options.presets.extend([
+        ("default".to_string(), json!({"enabled": true})),
+        ("long_term".to_string(), json!({"enabled": true, "use_long_term": true})),
+    ]);
+    options.url_schemes = presets::MEMORY_URL_SCHEMES
+        .iter()
+        .map(|(scheme, backend)| (scheme.trim_end_matches("://").to_string(), backend.to_string()))
+        .collect();
     resolve(value, &options)
 }
 
 /// Resolve knowledge parameter
-pub fn resolve_knowledge(value: &serde_json::Value) -> ResolvedValue {
-    let options = ResolveOptions {
-        param_name: "knowledge".to_string(),
-        array_mode: ArrayMode::SourcesWithConfig,
-        string_mode: Some(StringMode::PathAsSource),
-        ..Default::default()
-    };
-
+pub fn resolve_knowledge(value: &Value) -> ResolvedValue {
+    let mut options =
+        options_for("knowledge", ArrayMode::SourcesWithConfig, &presets::KNOWLEDGE_PRESETS);
+    options.string_mode = Some(StringMode::PathAsSource);
     resolve(value, &options)
 }
 
 /// Resolve output parameter
-pub fn resolve_output(value: &serde_json::Value) -> ResolvedValue {
-    let mut options = ResolveOptions {
-        param_name: "output".to_string(),
-        array_mode: ArrayMode::PresetOverride,
-        ..Default::default()
-    };
-
-    // Add output presets
-    options.presets.insert(
-        "silent".to_string(),
-        serde_json::json!({"verbose": false, "stream": false}),
-    );
-    options.presets.insert(
-        "verbose".to_string(),
-        serde_json::json!({"verbose": true, "stream": true}),
-    );
-    options.presets.insert(
-        "markdown".to_string(),
-        serde_json::json!({"markdown": true}),
-    );
-
+pub fn resolve_output(value: &Value) -> ResolvedValue {
+    let mut options =
+        options_for("output", ArrayMode::PresetOverride, &presets::OUTPUT_PRESETS);
+    options.presets.insert("markdown".to_string(), json!({"markdown": true}));
     resolve(value, &options)
 }
 
 /// Resolve execution parameter
-pub fn resolve_execution(value: &serde_json::Value) -> ResolvedValue {
-    let mut options = ResolveOptions {
-        param_name: "execution".to_string(),
-        array_mode: ArrayMode::PresetOverride,
-        ..Default::default()
-    };
-
-    // Add execution presets
-    options.presets.insert(
-        "fast".to_string(),
-        serde_json::json!({"max_iter": 5, "max_execution_time": 60}),
-    );
-    options.presets.insert(
-        "thorough".to_string(),
-        serde_json::json!({"max_iter": 25, "max_execution_time": 300}),
-    );
-
-    resolve(value, &options)
+pub fn resolve_execution(value: &Value) -> ResolvedValue {
+    resolve(value, &options_for("execution", ArrayMode::PresetOverride, &presets::EXECUTION_PRESETS))
 }
 
 /// Resolve planning parameter
-pub fn resolve_planning(value: &serde_json::Value) -> ResolvedValue {
-    let mut options = ResolveOptions {
-        param_name: "planning".to_string(),
-        array_mode: ArrayMode::PresetOverride,
-        string_mode: Some(StringMode::LlmModel),
-        ..Default::default()
-    };
-
-    options.presets.insert(
-        "default".to_string(),
-        serde_json::json!({"enabled": true}),
-    );
-
+pub fn resolve_planning(value: &Value) -> ResolvedValue {
+    let mut options =
+        options_for("planning", ArrayMode::PresetOverride, &presets::PLANNING_PRESETS);
+    options.string_mode = Some(StringMode::LlmModel);
     resolve(value, &options)
 }
 
 /// Resolve reflection parameter
-pub fn resolve_reflection(value: &serde_json::Value) -> ResolvedValue {
-    let mut options = ResolveOptions {
-        param_name: "reflection".to_string(),
-        array_mode: ArrayMode::PresetOverride,
-        ..Default::default()
-    };
-
-    options.presets.insert(
-        "default".to_string(),
-        serde_json::json!({"enabled": true, "max_reflect": 3}),
-    );
-
-    resolve(value, &options)
+pub fn resolve_reflection(value: &Value) -> ResolvedValue {
+    resolve(value, &options_for("reflection", ArrayMode::PresetOverride, &presets::REFLECTION_PRESETS))
 }
 
-/// Resolve context parameter
-pub fn resolve_context(value: &serde_json::Value) -> ResolvedValue {
-    let options = ResolveOptions {
-        param_name: "context".to_string(),
-        array_mode: ArrayMode::StepNames,
-        ..Default::default()
-    };
-
-    resolve(value, &options)
+/// Resolve context parameter: a preset, or a list of step names
+pub fn resolve_context(value: &Value) -> ResolvedValue {
+    resolve(value, &options_for("context", ArrayMode::StepNames, &presets::CONTEXT_PRESETS))
 }
 
 /// Resolve routing parameter
-pub fn resolve_routing(value: &serde_json::Value) -> ResolvedValue {
-    let options = ResolveOptions {
-        param_name: "routing".to_string(),
-        array_mode: ArrayMode::StepNames,
-        ..Default::default()
-    };
-
-    resolve(value, &options)
+pub fn resolve_routing(value: &Value) -> ResolvedValue {
+    resolve(value, &plain_options("routing", ArrayMode::StepNames))
 }
 
 /// Resolve hooks parameter
-pub fn resolve_hooks(value: &serde_json::Value) -> ResolvedValue {
-    let options = ResolveOptions {
-        param_name: "hooks".to_string(),
-        array_mode: ArrayMode::Passthrough,
-        ..Default::default()
-    };
-
-    resolve(value, &options)
+pub fn resolve_hooks(value: &Value) -> ResolvedValue {
+    resolve(value, &plain_options("hooks", ArrayMode::Passthrough))
 }
 
 /// Resolve guardrails parameter
-pub fn resolve_guardrails(value: &serde_json::Value) -> ResolvedValue {
-    let mut options = ResolveOptions {
-        param_name: "guardrails".to_string(),
-        array_mode: ArrayMode::PresetOverride,
-        string_mode: Some(StringMode::LlmPrompt),
-        ..Default::default()
-    };
-
-    options.presets.insert(
-        "strict".to_string(),
-        serde_json::json!({"enabled": true, "max_retries": 3}),
-    );
-
+pub fn resolve_guardrails(value: &Value) -> ResolvedValue {
+    let mut options =
+        options_for("guardrails", ArrayMode::PresetOverride, &presets::GUARDRAIL_PRESETS);
+    options.string_mode = Some(StringMode::LlmPrompt);
     resolve(value, &options)
 }
 
 /// Resolve web parameter
-pub fn resolve_web(value: &serde_json::Value) -> ResolvedValue {
-    let mut options = ResolveOptions {
-        param_name: "web".to_string(),
-        array_mode: ArrayMode::PresetOverride,
-        ..Default::default()
-    };
-
-    options.presets.insert(
-        "default".to_string(),
-        serde_json::json!({"enabled": true, "search": true, "fetch": true}),
-    );
-
-    resolve(value, &options)
+pub fn resolve_web(value: &Value) -> ResolvedValue {
+    resolve(value, &options_for("web", ArrayMode::PresetOverride, &presets::WEB_PRESETS))
 }
 
 /// Resolve autonomy parameter
-pub fn resolve_autonomy(value: &serde_json::Value) -> ResolvedValue {
-    let mut options = ResolveOptions {
-        param_name: "autonomy".to_string(),
-        array_mode: ArrayMode::PresetOverride,
-        ..Default::default()
-    };
-
-    options.presets.insert(
-        "full".to_string(),
-        serde_json::json!({"enabled": true, "max_steps": 100}),
-    );
-    options.presets.insert(
-        "limited".to_string(),
-        serde_json::json!({"enabled": true, "max_steps": 10, "approval_required": true}),
-    );
-
+pub fn resolve_autonomy(value: &Value) -> ResolvedValue {
+    let mut options =
+        options_for("autonomy", ArrayMode::PresetOverride, &presets::AUTONOMY_PRESETS);
+    for (alias, name) in [("full", "full_auto"), ("limited", "auto_edit")] {
+        if let Some(preset) = options.presets.get(name).cloned() {
+            options.presets.insert(alias.to_string(), preset);
+        }
+    }
     resolve(value, &options)
 }
 
 /// Resolve caching parameter
-pub fn resolve_caching(value: &serde_json::Value) -> ResolvedValue {
-    let mut options = ResolveOptions {
-        param_name: "caching".to_string(),
-        ..Default::default()
-    };
-
-    options.presets.insert(
-        "default".to_string(),
-        serde_json::json!({"enabled": true, "prompt_caching": true}),
-    );
-
-    resolve(value, &options)
+pub fn resolve_caching(value: &Value) -> ResolvedValue {
+    resolve(value, &options_for("caching", ArrayMode::Passthrough, &presets::CACHING_PRESETS))
 }
 
 /// Resolve skills parameter
-pub fn resolve_skills(value: &serde_json::Value) -> ResolvedValue {
-    let options = ResolveOptions {
-        param_name: "skills".to_string(),
-        array_mode: ArrayMode::Sources,
-        string_mode: Some(StringMode::PathAsSource),
-        ..Default::default()
-    };
-
+pub fn resolve_skills(value: &Value) -> ResolvedValue {
+    let mut options = plain_options("skills", ArrayMode::Sources);
+    options.string_mode = Some(StringMode::PathAsSource);
     resolve(value, &options)
 }
 
@@ -696,6 +518,73 @@ mod tests {
         } else {
             panic!("Expected Dict");
         }
+    }
+
+    #[test]
+    fn lists_of_mixed_types_are_returned_as_given() {
+        for value in [json!(["a.md", 3]), json!(["a.md", {"k": 1}, 3])] {
+            assert_eq!(resolve_knowledge(&value).to_json(), value);
+        }
+        let with_config = resolve_knowledge(&json!(["a.md", {"rerank": true}])).to_json();
+        assert_eq!(with_config, json!({"rerank": true, "sources": ["a.md"]}));
+        let model = resolve_planning(&json!(["gpt-x", {"read_only": true}])).to_json();
+        assert_eq!(model, json!({"llm": "gpt-x", "read_only": true}));
+    }
+
+    /// "read-only" used to be taken for the name of a model, which lost the
+    /// restriction.
+    #[test]
+    fn preset_names_ignore_separators_as_in_presets() {
+        for name in ["read-only", " Read Only ", "READ_ONLY"] {
+            let planning = resolve_planning(&json!(name)).to_json();
+            assert_eq!(planning["read_only"], true, "{name}: {planning}");
+        }
+        let guardrails = resolve_guardrails(&json!(["pii-safe", {"max_retries": 1}])).to_json();
+        assert_eq!(guardrails["policies"][0], "pii:redact");
+        let model = resolve_planning(&json!("gpt-6-luna")).to_json();
+        assert_eq!(model, json!({"llm": "gpt-6-luna"}));
+    }
+
+    /// What a preset says must arrive in the config that it is for.
+    #[test]
+    fn resolved_presets_can_be_read_as_configs() {
+        use crate::config::*;
+        fn read<T: serde::de::DeserializeOwned>(value: ResolvedValue) -> T {
+            serde_json::from_value(value.to_json()).unwrap()
+        }
+        let memory: MemoryConfig = read(resolve_memory(&json!("sqlite")));
+        assert_eq!(memory.provider, "sqlite");
+        let execution: ExecutionConfig = read(resolve_execution(&json!("fast")));
+        assert_eq!(execution.max_iterations, 5);
+        let web: WebConfig = read(resolve_web(&json!("tavily")));
+        assert_eq!(web.search_provider, WebSearchProvider::Tavily);
+    }
+
+    /// Reading the config used to fail with "duplicate field".
+    #[test]
+    fn an_override_replaces_the_preset_under_either_name() {
+        use crate::config::{ExecutionConfig, WebConfig, WebSearchProvider};
+        for name in ["max_iter", "max_iterations"] {
+            let value = resolve_execution(&json!(["fast", {name: 7}])).to_json();
+            assert_eq!(value["timeout_secs"], 60, "the rest of the preset stays");
+            let execution: ExecutionConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(execution.max_iterations, 7, "{name}");
+        }
+        for name in ["provider", "search_provider"] {
+            let value = resolve_web(&json!(["tavily", {name: "bing"}])).to_json();
+            let web: WebConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(web.search_provider, WebSearchProvider::Bing, "{name}");
+            assert_eq!(web.max_results, 10);
+        }
+    }
+
+    #[test]
+    fn settings_that_only_share_a_name_elsewhere_are_kept() {
+        let mut options = plain_options("mine", ArrayMode::PresetOverride);
+        let preset = json!({"provider": "openai", "search_provider": "tavily"});
+        options.presets.insert("both".to_string(), preset);
+        let value = resolve(&json!(["both", {"provider": "groq"}]), &options).to_json();
+        assert_eq!(value, json!({"provider": "groq", "search_provider": "tavily"}));
     }
 
     #[test]

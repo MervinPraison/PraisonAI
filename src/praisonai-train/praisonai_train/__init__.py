@@ -4,7 +4,7 @@ Extracted from the ``praisonai`` wrapper (C10). Two training modes:
 
 - **LLM fine-tuning** (``praisonai-train llm``): Unsloth-based fine-tuning of
   open models, driven by a ``config.yaml``. Heavy ML deps are lazy — install
-  with ``pip install "praisonai-train[llm]"`` or the conda script in
+  with ``pip install "praisonai-train[cuda]"`` or the conda script in
   ``praisonai_train/setup/``.
 - **Agent training** (``praisonai-train agents``): iterative LLM-as-judge or
   human-in-the-loop feedback loops. Needs only ``praisonaiagents``.

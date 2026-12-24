@@ -323,15 +323,19 @@ def build_cli_memory_config(
     return MemoryConfig(session_id=sid, auto_save=auto_save, history=True)
 
 
-def apply_cli_session_continuity(agent, session_id: str, project_path: Optional[str] = None, auto_save: Optional[str] = None) -> None:
-    """Wire an agent to the project session store and restore prior history."""
+def apply_cli_session_continuity(
+    agent, session_id: str, project_path: Optional[str] = None,
+    auto_save: Optional[str] = None, *, persist: bool = True,
+) -> None:
+    """Restore prior history and optionally wire the agent to write through."""
     store = get_project_session_store(project_path)
-    agent._session_store = store
-    agent._session_id = session_id
-    agent._history_enabled = True
-    agent._history_session_id = session_id
-    if auto_save is not None:
-        agent.auto_save = auto_save
+    if persist:
+        agent._session_store = store
+        agent._session_id = session_id
+        agent._history_enabled = True
+        agent._history_session_id = session_id
+        if auto_save is not None:
+            agent.auto_save = auto_save
 
     history = store.get_chat_history(session_id) or []
     if history:
@@ -351,6 +355,9 @@ def apply_cli_session_continuity(agent, session_id: str, project_path: Optional[
         if current != stored:
             agent.chat_history.extend(stored)
         agent._auto_save_last_index = len(agent.chat_history)
+
+    if not persist:
+        return
 
     # Persist model/agent so a later resume is deterministic regardless of the
     # flags/config in effect at resume time (Issue #2274).

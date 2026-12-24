@@ -250,6 +250,7 @@ class BotOS:
         self._idle_policy = idle_policy
         self._last_inbound_ts: float = time.time()
         self._running_turns: int = 0
+        self._running_schedules: int = 0
         self._is_dormant: bool = False
         # Issue #2454: opt-in gateway-wide inbound admission control. Default
         # off — when ``max_concurrent_runs <= 0`` and no ``admission_policy`` is
@@ -433,6 +434,9 @@ class BotOS:
         # identity resolver. No-op without a resolver (single-adapter behaviour).
         self._wire_turn_locks()
 
+        # Issue #7730: expose ``handoff()`` as a ``/handoff <target>`` chat command.
+        self._wire_handoff_command()
+
         # Start health monitoring if enabled
         if self._enable_supervision and self._supervisor:
             await self._supervisor.start_health_monitoring()
@@ -536,8 +540,9 @@ class BotOS:
         recorded activity (``self._running_turns`` / ``self._last_inbound_ts``)
         is merged in, so adapters that do call the hooks still win and any
         adapter that exposes neither degrades to the construction-time value.
+        Scheduled runs contribute to the total while they are executing.
         """
-        running = self._running_turns
+        running = self._running_turns + self._running_schedules
         last_ts = self._last_inbound_ts
         now_wall = time.time()
         now_mono = time.monotonic()
@@ -780,7 +785,7 @@ class BotOS:
                     _delivered = False
                     # Count the run as an in-flight turn so a graceful drain
                     # waits for it instead of cancelling it (#7126).
-                    self._running_turns = getattr(self, "_running_turns", 0) + 1
+                    self._running_schedules = getattr(self, "_running_schedules", 0) + 1
                     try:
                         _result, _delivered = await self._execute_schedule_job(
                             job, followups=followups
@@ -791,42 +796,36 @@ class BotOS:
                         _exc = e
                         logger.warning(f"BotOS: schedule job {job.name} failed: {e}")
                     finally:
-                        self._running_turns = max(0, self._running_turns - 1)
-                    # A cancelled run skips completion so the store can
-                    # recover the abandoned lease after expiry.
-                    if atomic_claim:
-                        try:
-                            runner.complete_run(job.id, owner_id)
-                            # complete_run clears the lease on disk; also
-                            # clear it in-memory so the mark_run ->
-                            # store.update(job) below does not re-write the
-                            # stale lease and block crash-recovery for
-                            # sub-lease-interval jobs.
-                            job._lease_until = 0.0
-                            job._lease_owner = None
-                        except Exception as e:
-                            logger.warning(
-                                f"BotOS: failed to release lease for job "
-                                f"{job.name}: {e}"
-                            )
+                        self._running_schedules -= 1
                     _duration = _time.time() - _start
-                    # Provider-quota hold: park a job past a 429/quota reset
-                    # window so this loop stops re-firing and re-failing every
-                    # tick against a benched provider — the same core decision
-                    # the gateway executor applies (issue #5386). A success
-                    # clears any prior park (the window reopened); the hold is
-                    # written by the mark_run below.
-                    self._apply_schedule_quota_hold(
-                        job, succeeded=_status == "succeeded", error=_exc,
-                    )
-                    runner.mark_run(
-                        job,
-                        status=_status,
-                        result=_result,
-                        error=_error,
-                        duration=_duration,
-                        delivered=_delivered,
-                    )
+                    try:
+                        # Apply quota changes as part of the recorded outcome.
+                        self._apply_schedule_quota_hold(
+                            job, succeeded=_status == "succeeded", error=_exc,
+                        )
+                        runner.mark_run(
+                            job,
+                            status=_status,
+                            result=_result,
+                            error=_error,
+                            duration=_duration,
+                            delivered=_delivered,
+                        )
+                    finally:
+                        # Cancelled execution skips here so the store can
+                        # recover the abandoned reservation after expiry.
+                        if atomic_claim:
+                            try:
+                                complete = getattr(runner, "complete_claim", None)
+                                if callable(complete):
+                                    complete(job, owner_id)
+                                else:
+                                    runner.complete_run(job.id, owner_id)
+                            except Exception as e:
+                                logger.warning(
+                                    f"BotOS: failed to release lease for job "
+                                    f"{job.name}: {e}"
+                                )
                     # Keep the append pending without holding the run's lease
                     # or waiting for unrelated jobs in the same tick.
                     for followup in followups:
@@ -1525,6 +1524,89 @@ class BotOS:
             status="ok",
         )
 
+    def _wire_handoff_command(self) -> None:
+        """Register ``/handoff <target>`` on every managed bot (Issue #7730).
+
+        A handler the user already registered under ``handoff`` is kept.
+        """
+        for platform, bot in self._bots.items():
+            pending = getattr(bot, "_pending_command_handlers", None) or {}
+            adapter = getattr(bot, "_adapter", None)
+            existing = getattr(adapter, "_command_handlers", None) or {}
+            if "handoff" in pending or "handoff" in existing:
+                continue
+            on_command = getattr(bot, "on_command", None)
+            if callable(on_command):
+                on_command("handoff")(partial(self._handle_handoff_command, platform))
+
+    async def _handle_handoff_command(self, platform: str, message: Any) -> None:
+        """Move the sender's conversation to the target named after ``/handoff``.
+
+        Replies in the origin chat with where the conversation continued, or
+        why it could not move (the :class:`ThreadRef` status). Returns ``None``
+        so adapters that send a handler's return value don't reply twice.
+        """
+        text = (getattr(message, "text", "") or "").strip()
+        if text.startswith("/"):
+            # "/handoff telegram"; Slack slash commands pass only "telegram".
+            parts = text.split(maxsplit=1)
+            target = parts[1].strip() if len(parts) > 1 else ""
+        else:
+            target = text
+        sender = getattr(message, "sender", None)
+        channel = getattr(message, "channel", None)
+        user_id = str(getattr(sender, "user_id", "") or "")
+        channel_id = str(getattr(channel, "channel_id", "") or "")
+        thread_id = getattr(message, "thread_id", None)
+        origin = SessionSource(
+            platform=platform,
+            channel_id=channel_id,
+            user_id=user_id or None,
+            thread_id=thread_id,
+            message_id=getattr(message, "message_id", None),
+        )
+        bot = self.get_bot(platform)
+        # Check the privileged-command policy here as well as at dispatch.
+        adapter = getattr(bot, "_adapter", None) or getattr(bot, "adapter", None)
+        policy = getattr(adapter, "_command_policy", None)
+        if policy is None:
+            # No policy on the adapter: build one from its config.
+            from ._commands import build_command_access_policy
+
+            policy = build_command_access_policy(getattr(adapter, "config", None))
+        if not policy.is_configured:
+            # The built-in handler copies a conversation elsewhere, so it is
+            # off until the operator names who may run it. Only this handler
+            # is gated: a user's own /handoff handler keeps working.
+            reply = "/handoff is off. Set admin_users in the bot config to enable it."
+        elif not policy.can_run(user_id, "handoff"):
+            reply = "You are not permitted to run /handoff."
+        elif not target:
+            reply = "Usage: /handoff <platform | platform:channel | alias>"
+        else:
+            session = self._find_session_manager(bot) if bot else None
+            session_key = user_id
+            if session is not None and hasattr(session, "_storage_key"):
+                session_key = session._storage_key(
+                    user_id,
+                    chat_id=channel_id,
+                    thread_id=thread_id or "",
+                    chat_type=getattr(channel, "channel_type", "") or "",
+                )
+            ref = await self.handoff(
+                session_key, target, announce=False, origin=origin
+            )
+            reply = (
+                f"Continued on {ref.target}."
+                if ref.ok
+                else f"Couldn't hand off to {target}: {ref.status}."
+            )
+        try:
+            await self._delivery_router.deliver("origin", reply, origin)
+        except Exception as e:  # pragma: no cover — defensive
+            logger.warning("handoff reply delivery failed: %s", e)
+        return None
+
     def _export_session_history(self, session_key: str) -> List[Dict[str, Any]]:
         """Read a session's transcript from whichever bot owns *session_key*.
 
@@ -1619,8 +1701,10 @@ class BotOS:
         abandoned = max(0, running)
         if abandoned:
             logger.warning(
-                "BotOS: drain timeout — %d turn(s) abandoned: %s",
+                "BotOS: drain timeout — %d turn(s) abandoned (agent_turns=%d, scheduled_runs=%d): %s",
                 abandoned,
+                abandoned - self._running_schedules,
+                self._running_schedules,
                 decision.reason,
             )
         else:
@@ -1756,13 +1840,14 @@ class BotOS:
         import os
         import re
 
-        try:
-            import yaml
-        except ImportError:
-            raise ImportError("PyYAML required: pip install pyyaml")
+        from ._config_compose import load_composed_yaml
 
-        with open(path, "r") as f:
-            raw = yaml.safe_load(f)
+        try:
+            raw = load_composed_yaml(path)
+        except ImportError as exc:
+            if exc.name != "yaml":
+                raise
+            raise ImportError("PyYAML required: pip install pyyaml") from exc
 
         if not raw or not isinstance(raw, dict):
             raise ValueError(f"Invalid BotOS config: {path}")

@@ -350,6 +350,8 @@ class YAMLWorkflowParser:
             try:
                 from ..context.models import ContextConfig
                 context_value = ContextConfig(**normalized_config)
+            except ValueError:
+                raise
             except Exception:
                 # Fallback: just enable with True if ContextConfig fails
                 context_value = True
@@ -942,8 +944,13 @@ class YAMLWorkflowParser:
     
     def _parse_agent_step(
         self, step_data: Dict, index: int = 0, step_names: Optional[set[str]] = None,
+        position: Optional[int] = None,
     ) -> Union[Agent, Task]:
-        """Bind step settings to a Task while retaining the configured agent."""
+        """Bind step settings to a Task while retaining the configured agent.
+
+        ``position`` picks the default prompt when it differs from ``index``
+        (a parallel branch's prompt must not depend on its branch number).
+        """
         agent_id = step_data["agent"]
         if agent_id not in self._agents:
             raise ValueError(f"Agent '{agent_id}' not defined in agents section")
@@ -969,7 +976,7 @@ class YAMLWorkflowParser:
         if not (name or action or options):
             return agent
 
-        default_action = "{{previous_output}}" if index > 0 else "{{input}}"
+        default_action = "{{previous_output}}" if (index if position is None else position) > 0 else "{{input}}"
         task = Task(
             name=name or default_name,
             agent=agent,
@@ -979,6 +986,8 @@ class YAMLWorkflowParser:
         )
         if action:
             task._yaml_has_action = True
+        else:
+            task._yaml_default_action = True
         return task
 
     def _parse_include_step(self, step_data: Dict) -> Include:
@@ -1089,7 +1098,9 @@ class YAMLWorkflowParser:
         parallel_steps = []
         for item in parallel_config:
             if isinstance(item, dict) and item.get('agent') in self._agents:
-                parallel_steps.append(self._parse_agent_step(item, len(parallel_steps)))
+                # position 0: only the run knows whether earlier output exists, so
+                # a specialized agent's default prompt is settled there.
+                parallel_steps.append(self._parse_agent_step(item, len(parallel_steps), position=0))
 
         # Forward optional fan-out controls so YAML has parity with the Python
         # API. context defaults to "full" (exact pass-through, no data loss);
@@ -1281,6 +1292,15 @@ class YAMLWorkflowParser:
         Returns:
             Callable condition function
         """
+        if "{{" in condition_str:
+            from ..conditions.evaluator import evaluate_condition
+
+            def expression(ctx) -> bool:
+                return evaluate_condition(
+                    condition_str, ctx.variables, previous_output=ctx.previous_result
+                )
+            return expression
+
         def condition(ctx) -> bool:
             result = str(ctx.previous_result).lower()
             return condition_str.lower() in result

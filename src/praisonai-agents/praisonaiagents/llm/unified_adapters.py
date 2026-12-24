@@ -62,9 +62,10 @@ class LiteLLMAdapter:
             if len(conversation_messages) > 1:
                 chat_history = conversation_messages[:-1]
         
+        # Agent may already own the response shape and billing for this request.
+        raw_answer = kwargs.pop("_return_raw_answer", False)
         # Extract verbose before passing kwargs to avoid duplicate parameter
         verbose = kwargs.pop('verbose', False)
-        max_tokens = kwargs.pop('max_tokens', None)
         
         # Call existing async method
         response = await self.llm.get_response_async(
@@ -79,6 +80,8 @@ class LiteLLMAdapter:
             **kwargs
         )
         
+        if raw_answer:
+            return response
         # Convert response to standard format
         if stream:
             # For streaming, wrap in async iterator that yields standard chunks
@@ -113,6 +116,7 @@ class LiteLLMAdapter:
             if len(conversation_messages) > 1:
                 chat_history = conversation_messages[:-1]
         
+        raw_answer = kwargs.pop("_return_raw_answer", False)
         # Extract parameters to avoid kwargs conflicts
         tools = kwargs.get('tools')
         temperature = kwargs.get('temperature', 0.0)
@@ -140,7 +144,7 @@ class LiteLLMAdapter:
             **{k: v for k, v in kwargs.items() if k not in ['tools', 'temperature', 'stream', 'verbose', 'max_tokens']}
         )
         
-        return self._convert_response_to_standard_format(response)
+        return response if raw_answer else self._convert_response_to_standard_format(response)
     
     async def _convert_stream_response(self, response_stream) -> AsyncIterator[Dict[str, Any]]:
         """Convert LLM stream response to standard format."""

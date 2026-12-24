@@ -366,6 +366,8 @@ class FileMemory:
             raise TimeoutError("Memory batch deadline expired before preparation")
 
         memory_type = normalized[0][0]
+        if memory_type == "short_term" and self.config["short_term_limit"] <= 0:
+            raise ValueError("Short-term memory has no capacity for this atomic batch")
         filepath = (
             self.short_term_file
             if memory_type == "short_term"
@@ -489,7 +491,7 @@ class FileMemory:
     def _save_short_term(self):
         """Save short-term memory to file."""
         data = [item.to_dict() for item in self._short_term]
-        self._write_json(self.short_term_file, data)
+        return self._write_json(self.short_term_file, data)
     
     def _save_long_term(self):
         """Save long-term memory to file."""
@@ -541,26 +543,75 @@ class FileMemory:
                 importance=importance
             )
             
-            self._short_term.append(item)
-            
-            # Enforce limit (rolling buffer)
+            previous_items = self._short_term
             limit = self.config["short_term_limit"]
-            if len(self._short_term) > limit:
-                # Before removing, check if should promote to long-term
-                if self.config["auto_promote"]:
-                    self._auto_promote_to_long_term()
-                
-                # Remove oldest items
-                self._short_term = self._short_term[-limit:]
-            
-            self._save_short_term()
-            self._log(f"Added short-term memory: {content[:50]}...")
-            
-            # Emit trace event
-            self._emit_memory_event("store", "short_term", len(content), metadata=metadata)
-            
+            if limit <= 0:
+                if not self.config["auto_promote"] or importance < self.config["importance_threshold"]:
+                    raise ValueError("Short-term memory has no capacity for this item")
+                # Promote eligible retained records before clearing the old
+                # short-term file when switching to zero capacity.
+                self._short_term = previous_items + [item]
+                try:
+                    retained_ids = self._auto_promote_to_long_term()
+                    if item.id not in retained_ids:
+                        raise ValueError("Long-term memory has no capacity for this item")
+                except Exception:
+                    self._short_term = previous_items
+                    raise
+
+                self._short_term = []
+                try:
+                    if previous_items and self._save_short_term() is False:
+                        raise OSError("Could not clear the previous short-term memory")
+                except OSError as exc:
+                    # The new item is already durable in long-term. Do not
+                    # report a failed insert and cause it to be written twice.
+                    self._short_term = previous_items
+                    logger.warning("Stored memory in long-term, but short-term cleanup is pending: %s", exc)
+                stored_type = "long_term"
+            else:
+                self._short_term = previous_items + [item]
+                promoted_ids = set()
+                try:
+                    if len(self._short_term) > limit:
+                        if self.config["auto_promote"]:
+                            try:
+                                promoted_ids = self._auto_promote_to_long_term()
+                            except OSError as exc:
+                                # Make room only by discarding records that
+                                # could not have been promoted. Preserve the
+                                # new insert and eligible existing records.
+                                required = len(self._short_term) - limit
+                                threshold = self.config["importance_threshold"]
+                                candidates = [
+                                    i for i, existing in enumerate(previous_items)
+                                    if existing.importance < threshold
+                                ][:required]
+                                if len(candidates) != required:
+                                    raise
+                                excluded = set(candidates)
+                                self._short_term = [
+                                    existing for i, existing in enumerate(self._short_term)
+                                    if i not in excluded
+                                ]
+                                logger.warning("Could not auto-promote short-term memory: %s", exc)
+                        self._short_term = self._short_term[-limit:]
+                    if self._save_short_term() is False:
+                        raise OSError("Failed to persist short-term memory")
+                    stored_type = "short_term"
+                except OSError:
+                    self._short_term = previous_items
+                    if item.id not in promoted_ids:
+                        raise
+                    stored_type = "long_term"
+                except Exception:
+                    self._short_term = previous_items
+                    raise
+
+            self._log(f"Added {stored_type} memory: {content[:50]}...")
+            self._emit_memory_event("store", stored_type, len(content), metadata=metadata)
             return item.id
-    
+
     def get_short_term(self, limit: Optional[int] = None) -> List[MemoryItem]:
         """Get short-term memories, most recent first."""
         with self._lock:
@@ -578,28 +629,34 @@ class FileMemory:
             MemoryItem.from_dict(i)
             for i in self._read_json(self.long_term_file, [])
         ]
+        previous_items = self._long_term
         threshold = self.config["importance_threshold"]
+        existing_ids = {item.id for item in previous_items}
         promoted = []
-        
         for item in self._short_term:
-            if item.importance >= threshold:
-                # Check if not already in long-term
-                existing_ids = {m.id for m in self._long_term}
-                if item.id not in existing_ids:
-                    self._long_term.append(item)
-                    promoted.append(item.id)
-        
+            if item.importance >= threshold and item.id not in existing_ids:
+                promoted.append(item)
+                existing_ids.add(item.id)
+
         if promoted:
-            # Promotion writes the same store as add_long_term, so retain the
-            # same highest-importance, newest-first items within its capacity.
+            # Apply the long-term limit to the proposed view before committing it.
             limit = self.config["long_term_limit"]
-            if len(self._long_term) > limit:
-                self._long_term.sort(
-                    key=lambda item: (item.importance, item.created_at), reverse=True
-                )
-                self._long_term = self._long_term[:limit]
-            self._save_long_term()
-            self._log(f"Auto-promoted {len(promoted)} items to long-term memory")
+            items = previous_items + promoted
+            if len(items) > limit:
+                items.sort(key=lambda item: (item.importance, item.created_at), reverse=True)
+                items = items[:limit]
+            self._long_term = items
+            try:
+                if self._save_long_term() is False:
+                    raise OSError("Failed to persist auto-promoted long-term memory")
+            except Exception:
+                self._long_term = previous_items
+                raise
+            retained = {item.id for item in items}
+            promoted_ids = {item.id for item in promoted if item.id in retained}
+            self._log(f"Auto-promoted {len(promoted_ids)} items to long-term memory")
+            return promoted_ids
+        return set()
     
     # -------------------------------------------------------------------------
     #                          Long-Term Memory
@@ -669,9 +726,11 @@ class FileMemory:
             return item.id
     
     def get_long_term(self, limit: Optional[int] = None) -> List[MemoryItem]:
-        """Get long-term memories, sorted by importance."""
+        """Get long-term memories, sorted by importance, newest first on ties."""
         with self._lock:
-            items = sorted(self._long_term, key=lambda x: x.importance, reverse=True)
+            items = sorted(
+                self._long_term, key=lambda x: (x.importance, x.created_at), reverse=True
+            )
             if limit:
                 items = items[:limit]
             return items
@@ -1386,7 +1445,10 @@ class FileMemory:
         **kwargs
     ) -> str:
         """Protocol-compliant alias for add_short_term."""
-        return self.add_short_term(text, metadata)
+        importance = kwargs.get("importance")
+        return self.add_short_term(
+            text, metadata, importance=0.5 if importance is None else float(importance)
+        )
     
     def store_long_term(
         self,
@@ -1395,7 +1457,10 @@ class FileMemory:
         **kwargs
     ) -> str:
         """Protocol-compliant alias for add_long_term."""
-        return self.add_long_term(text, metadata)
+        importance = kwargs.get("importance")
+        return self.add_long_term(
+            text, metadata, importance=0.8 if importance is None else float(importance)
+        )
     
     def search_short_term(
         self,

@@ -267,10 +267,13 @@ class ChannelDescriptor(Protocol):
     ``(target: DeliveryTarget, text: str) -> None`` that raises on failure — so
     scheduled ``deliver:`` targets reach the channel even when no gateway is
     resident (``praisonai schedule tick`` from OS cron / CI / scale-to-zero).
-    Because these are optional, a minimal descriptor (like the example
-    below) omits it — so this Protocol is intentionally *not* used as an
-    ``isinstance`` type guard; consumers read attributes with ``getattr``
-    fallbacks instead.
+    A descriptor MAY also set ``display_tier`` to ``"edit"``, ``"work"``,
+    ``"noedit"``, or ``"batch"`` to suggest reply defaults for its adapter.
+    Adapters that implement ``configure_streaming`` receive those defaults.
+    Operators can override these defaults through ``display`` or an explicit
+    channel ``streaming.mode`` in the gateway config.
+    Because these members are optional, consumers read them with ``getattr``
+    fallbacks instead of an ``isinstance`` check.
 
     Example (implementation ships in a ``praisonai.channels`` plugin)::
 
@@ -531,11 +534,16 @@ class QuotedRef:
         message_id: Platform-specific id of the quoted message.
         text: Resolved text of the quoted message ("" if unavailable).
         author: ``"bot"`` when quoting the bot's own message, else ``"user"``.
+        source: Provenance of the quoted message. ``""`` for an ordinary
+            message; ``"scheduled"`` or ``"proactive"`` when it was a
+            proactive delivery (scheduled report, push). A proactive referent
+            is rendered as a past delivery, not a new instruction.
     """
 
     message_id: str = ""
     text: str = ""
     author: str = ""  # "bot" | "user"
+    source: str = ""  # "" | "scheduled" | "proactive"
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -543,6 +551,7 @@ class QuotedRef:
             "message_id": self.message_id,
             "text": self.text,
             "author": self.author,
+            "source": self.source,
         }
 
     @classmethod
@@ -552,6 +561,7 @@ class QuotedRef:
             message_id=data.get("message_id", ""),
             text=data.get("text", ""),
             author=data.get("author", ""),
+            source=data.get("source", ""),
         )
 
 
@@ -663,6 +673,11 @@ class BotMessage:
         With no quote this is identical to :attr:`text`. The quoted content is
         injected as context only, never as a control frame — consistent with
         the ``allow_control`` primitive.
+
+        When the referent was a proactive delivery (``quoted.source`` is
+        ``"scheduled"`` or ``"proactive"``) the block is framed as a past
+        report rather than an instruction, so a benign reply ("thanks") does
+        not re-run the reported work.
         """
         body = self.text
         quoted = self.quoted
@@ -671,7 +686,16 @@ class BotMessage:
         snippet = " ".join(quoted.text.split())
         if len(snippet) > 500:
             snippet = snippet[:497] + "…"
-        block = f'[In reply to: "{snippet}"]'
+        source = getattr(quoted, "source", "")
+        if source in ("scheduled", "proactive"):
+            kind = "scheduled report" if source == "scheduled" else "proactive message"
+            block = (
+                f"[Replying to an earlier {kind} — a past delivery, not a new "
+                "instruction; act on it only if the message below asks you to. "
+                f'Quoted: "{snippet}"]'
+            )
+        else:
+            block = f'[In reply to: "{snippet}"]'
         return f"{block}\n{body}" if body else block
     
     @property

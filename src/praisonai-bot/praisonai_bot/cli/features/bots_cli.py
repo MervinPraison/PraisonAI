@@ -331,8 +331,11 @@ class BotHandler:
             bot_loop_protection=getattr(channel, "bot_loop_protection", None),
         )
         
-        if channel.streaming and channel.streaming.show_todos and capabilities.stream:
-            capabilities.streaming_config = StreamingConfig.from_dict(channel.streaming.model_dump())
+        streaming = channel.streaming
+        if capabilities.stream and streaming and (
+            streaming.show_todos or streaming.stream_min_initial_chars or streaming.stream_min_preview_dwell_ms
+        ):
+            capabilities.streaming_config = StreamingConfig.from_dict(streaming.model_dump())
 
         # Start bot based on platform
         if platform == "telegram":
@@ -407,6 +410,7 @@ class BotHandler:
                 capabilities=capabilities,
                 agent_config_dict=agent_config_dict,
                 channel=channel,
+                display_policy=validated_config.display,
             )
 
     def start_generic(
@@ -417,6 +421,7 @@ class BotHandler:
         capabilities: Optional[BotCapabilities] = None,
         agent_config_dict: Optional[Dict[str, Any]] = None,
         channel: Optional[Any] = None,
+        display_policy: Optional[Dict[str, Any]] = None,
         **extra: Any,
     ) -> None:
         """Start any registered platform through the generic ``Bot`` facade.
@@ -435,6 +440,7 @@ class BotHandler:
             capabilities: Optional capabilities configuration.
             agent_config_dict: Optional agent config dict from bot YAML.
             channel: Optional validated channel schema to source extra kwargs.
+            display_policy: Optional display defaults from bot YAML.
             **extra: Additional platform-specific adapter kwargs.
         """
         self._load_dotenv()
@@ -464,7 +470,8 @@ class BotHandler:
             _fail(f"Error: Bot adapter import failed. {e}")
 
         kwargs: Dict[str, Any] = dict(extra)
-        if capabilities and capabilities.streaming_config is not None:
+        streaming = getattr(channel, "streaming", None)
+        if streaming is None and capabilities and capabilities.streaming_config is not None:
             kwargs.setdefault("streaming", capabilities.streaming_config)
         if channel is not None:
             # Forward the validated channel's adapter-specific configuration so
@@ -500,6 +507,20 @@ class BotHandler:
             agent_file, capabilities, agent_config_dict=agent_config_dict
         )
         try:
+            if (streaming is not None or display_policy) and "streaming" not in kwargs:
+                from praisonai_bot.bots._registry import resolve_adapter
+                from praisonai_bot.bots._streaming import channel_streaming_defaults
+
+                adapter = resolve_adapter(platform)
+                if callable(getattr(adapter, "configure_streaming", None)):
+                    # Keep omitted fields available for display defaults to fill.
+                    options = streaming.model_dump(exclude_unset=True) if streaming is not None else None
+                    if display_policy:
+                        options = channel_streaming_defaults(
+                            platform, options, display={"display": display_policy},
+                        ) or options
+                    if options is not None:
+                        kwargs["streaming"] = options
             bot = Bot(platform, agent=agent, token=token or None, **kwargs)
         except Exception as e:
             _fail(f"Error: Could not build the '{platform}' channel. {e}")

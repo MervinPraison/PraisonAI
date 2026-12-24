@@ -4,6 +4,11 @@ within sync callers and within one event loop (sync vs async can still overlap).
 inside the agent's own turn sees it held through a context variable and does not
 wait. A stream holds the lock from its first chunk until it ends, raises or is
 closed (close() or GC), maybe on another thread: so a plain Lock, not an RLock.
+
+A nested call that would close a cycle of waiting turns raises AgentTurnDeadlockError,
+if every wait in it is certain: made in the turn's own thread or asyncio task, or in a
+worker started through awaited(), with no time limit to end it when it begins. All other
+calls just queue.
 """
 
 import asyncio
@@ -11,9 +16,185 @@ import contextvars
 import functools
 import threading
 import weakref
+from contextlib import contextmanager
+from uuid import uuid4
 
+from ..errors import PraisonAIError
+
+
+class AgentTurnDeadlockError(RuntimeError, PraisonAIError):
+    """A nested call would wait for a turn that is itself waiting for the caller."""
+
+
+class _Turn:
+    place = None  # the thread or task it runs in now; None once it has ended
+    wants = None  # the lock it waits for
+
+    @contextmanager
+    def here(self):
+        before, self.place = self.place, _place()
+        try:
+            yield
+        finally:
+            self.place = before
+
+
+_turn = contextvars.ContextVar("praisonai_agent_turn", default=None)
+# lock -> the _Turn running under it (none while a stream is paused). Weak, so that a task
+# nobody holds can still be collected, which frees its lock.
+_owners = weakref.WeakValueDictionary()
+_graph_guard = threading.RLock()
 _create_guard = threading.Lock()
 _held = contextvars.ContextVar("praisonai_agent_turn_held", default=frozenset())
+_turn_ids = contextvars.ContextVar("praisonai_agent_turn_ids", default={})
+
+
+def _place():
+    try:
+        return asyncio.current_task() or threading.current_thread()
+    except RuntimeError:  # no running loop
+        return threading.current_thread()
+
+
+def _attribute(obj, name):
+    """``obj.name`` or None. Timers of other libraries may hold any kind of object."""
+    try:
+        return getattr(obj, name, None)
+    except Exception:
+        return None
+
+
+def _futures(call, args=()):
+    """The futures and tasks that an asyncio callback acts on."""
+    held = [*args, call]
+    while isinstance(call, functools.partial):
+        call = call.func
+        held.append(call)
+    for owner in held[len(args):]:
+        bound = _attribute(owner, "args")
+        held += [_attribute(owner, "__self__"), *(bound if isinstance(bound, tuple) else ())]
+    for cell in _attribute(call, "__closure__") or ():
+        try:
+            held.append(cell.cell_contents)
+        except ValueError:  # not set yet
+            pass
+    # asyncio.timeout(), anyio's CancelScope and TaskGroup keep their task in an attribute
+    held += [_attribute(o, name) for o in held for name in ("_task", "_host_task", "_parent_task")]
+    return [o for o in held if asyncio.isfuture(o)]
+
+
+def _has_time_limit(task, timers):
+    """Whether a pending timer, or one that just ended a wait, acts on ``task`` or its waiters."""
+    timed = {f for t in timers for f in _futures(getattr(t, "_callback", None), getattr(t, "_args", None) or ())}
+    todo, seen = [task], set()
+    while todo:
+        future = todo.pop()
+        if future in timed or future.done():
+            return True
+        if future not in seen:
+            seen.add(future)
+            for callback, *_ in getattr(future, "_callbacks", None) or ():
+                todo += _futures(callback)
+    return False
+
+
+def _stops_a_task(handle):
+    """Whether a callback that is due now is a cancel or a timeout, not progress."""
+    call = getattr(handle, "_callback", None)
+    while isinstance(call, functools.partial):
+        call = call.func
+    name = str(_attribute(call, "__name__")).lower()
+    return any(word in name for word in ("cancel", "timeout", "release_waiter"))  # the last: asyncio.wait
+
+
+def _blocked_turn():
+    """The enclosing turn if it surely cannot go on until this call returns, else None."""
+    turn, place = _turn.get(), _place()
+    if turn is None or turn.place is not place:
+        return None
+    if not isinstance(place, threading.Thread):
+        # Not certain if a cancel is on its way (asked for, due now or timed), or if
+        # uvloop hides its timers.
+        loop = place.get_loop()
+        timers = getattr(loop, "_scheduled", None)
+        if timers is None or getattr(place, "_must_cancel", False) or _has_time_limit(
+                place, [*timers, *filter(_stops_a_task, list(getattr(loop, "_ready", ())))]):
+            return None
+    return turn
+
+
+def awaited(work):
+    """Wrap a function for a worker thread, or a coroutine for another task, that the
+    caller waits for without a time limit."""
+    turn = _blocked_turn()
+    if turn is None:
+        return work
+    if not asyncio.iscoroutine(work):
+        return turn.here()(work)
+
+    async def run():
+        with turn.here():
+            return await work
+
+    return run()
+
+
+@contextmanager
+def _waiting(agent, lock):
+    """Let the enclosing turn wait for ``lock`` and its turn; raise if that closes a cycle."""
+    turn = _blocked_turn()
+    if turn is None:
+        yield None
+        return
+    # Declare, then look: no cycle is missed. The guard only keeps two calls from both
+    # being refused, so it has a limit: a stream collected inside it may hold it up.
+    guarded = _graph_guard.acquire(timeout=1)
+    try:
+        turn.wants, owner = lock, _owners.get(lock)
+        while owner is not None and owner is not turn:
+            owner = _owners.get(owner.wants)
+        if owner is turn:
+            turn.wants = None
+            raise AgentTurnDeadlockError(
+                f"Agent {getattr(agent, 'name', None)!r} is busy with a turn that is waiting for "
+                "this one, so this call could never finish. Continue without it."
+            )
+    finally:
+        if guarded:
+            _graph_guard.release()
+    try:
+        yield turn
+    finally:
+        turn.wants = None
+
+
+@contextmanager
+def _running(lock, waiter=None):
+    turn = _owners[lock] = _Turn()
+    token = _turn.set(turn)
+    try:
+        with turn.here():
+            yield
+    finally:
+        _owners.pop(lock, None)
+        _turn.reset(token)
+        if waiter is not None:
+            waiter.wants = None  # before the lock is free for a turn that may call the waiter
+
+
+def _current_turn_id(agent):
+    return _turn_ids.get().get(id(agent))
+
+
+@contextmanager
+def _bind_turn_id(agent, run_id=None):
+    active = _turn_ids.get()
+    run_id = run_id or active.get(id(agent)) or uuid4().hex
+    token = _turn_ids.set({**active, id(agent): run_id})
+    try:
+        yield
+    finally:
+        _turn_ids.reset(token)
 
 
 def _thread_lock(agent) -> threading.Lock:
@@ -44,8 +225,10 @@ def serial_turn(method):
     def wrapper(self, *args, **kwargs):
         held = _held.get()
         if id(self) in held:
-            return method(self, *args, **kwargs)
-        with _thread_lock(self):
+            with _bind_turn_id(self):
+                return method(self, *args, **kwargs)
+        lock = _thread_lock(self)
+        with _waiting(self, lock) as waiter, lock, _running(lock, waiter), _bind_turn_id(self):
             token = _held.set(held | {id(self)})
             try:
                 return method(self, *args, **kwargs)
@@ -60,13 +243,17 @@ def serial_aturn(method):
     async def wrapper(self, *args, **kwargs):
         held = _held.get()
         if id(self) in held:
-            return await method(self, *args, **kwargs)
-        async with _loop_lock(self):
-            token = _held.set(held | {id(self)})
-            try:
+            with _bind_turn_id(self):
                 return await method(self, *args, **kwargs)
-            finally:
-                _held.reset(token)
+        lock = _loop_lock(self)
+        with _waiting(self, lock):
+            async with lock:
+                token = _held.set(held | {id(self)})
+                try:
+                    with _running(lock), _bind_turn_id(self):
+                        return await method(self, *args, **kwargs)
+                finally:
+                    _held.reset(token)
 
     return wrapper
 
@@ -77,8 +264,10 @@ def serial_stream_turn(method):
         held = _held.get()
         if id(self) in held:
             return (yield from method(self, *args, **kwargs))
+        run_id = uuid4().hex
         lock = _thread_lock(self)
-        lock.acquire()
+        with _waiting(self, lock):
+            lock.acquire()
         gen = method(self, *args, **kwargs)
         try:
             sent = None
@@ -87,12 +276,14 @@ def serial_stream_turn(method):
                 # (thread pool), where a nested chat() would wait on itself.
                 _held.set(_held.get() | {id(self)})
                 try:
-                    chunk = gen.send(sent)
+                    with _waiting(self, lock), _running(lock), _bind_turn_id(self, run_id):
+                        chunk = gen.send(sent)
                 except StopIteration as stop:
                     return stop.value
                 sent = yield chunk
         finally:
-            gen.close()
+            with _running(lock), _bind_turn_id(self, run_id):
+                gen.close()
             # Not reset(token): streams can end out of order, and a token
             # restore would drop or revive another agent's mark.
             _held.set(_held.get() - {id(self)})

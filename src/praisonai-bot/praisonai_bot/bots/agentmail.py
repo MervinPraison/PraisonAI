@@ -63,6 +63,7 @@ class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
     """
     
     _outbound_platform = "agentmail"
+    _checks_narration_on_send = False
     
     def __init__(
         self,
@@ -713,7 +714,7 @@ class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     account=getattr(self.config, "account", "default"),
                 )
                 
-                if response:
+                if response and not self._is_narrated_silence(response):
                     # Reply to sender
                     reply_subject = f"Re: {subject}" if subject else "Re: Your message"
                     await self.send_message(

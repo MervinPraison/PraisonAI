@@ -27,6 +27,21 @@ logger = get_logger(__name__)
 
 _MAX_PENDING_INTERACTIONS = 1000
 
+# A name or a place is told from other words by its capital letter. [^\W\d_] is
+# any letter, so "José" is not cut to "Jos".
+_CAPITALIZED = r"[A-ZÀ-ÖØ-Þ][^\W\d_]+"
+# "Call me ASAP" and "call me Monday" ask for a call, and "in Berlin on Mon."
+# ends after Berlin.
+_NOT_A_NAME = (
+    r"(?!(?i:asap|(?:mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:days?)?)\b)"
+)
+# "New York", and also "Rio de Janeiro", "Bradford on Avon" or "Baden-Baden".
+_PLACE = (
+    rf"{_CAPITALIZED}(?:[\s-](?:(?:am|da|de|del|di|do|of|on|upon)[\s-])?"
+    rf"{_NOT_A_NAME}{_CAPITALIZED})*"
+)
+_CASE_SENSITIVE = ("name", "location")
+
 class AutoMemoryExtractor:
     """
     Automatically extracts memorable content from conversations.
@@ -51,10 +66,12 @@ class AutoMemoryExtractor:
     
     # Patterns for fast extraction (no LLM needed)
     PATTERNS = {
-        # Name patterns
+        # Name patterns. Not "I'm ...": "I'm Maria" looks the same as "I'm Senior".
         "name": [
-            r"(?:my name is|i'm|i am|call me)\s+([A-Z][a-z]+)",
-            r"(?:name|Name):\s*([A-Z][a-z]+)",
+            rf"\b(?i:my name is)\s+({_CAPITALIZED})",
+            rf"\b(?i:call me)\s+{_NOT_A_NAME}({_CAPITALIZED})",
+            # Not "file name: Dockerfile".
+            rf"(?<!\w\s)\b(?i:(?:my )?name):\s*({_CAPITALIZED})",
         ],
         # Preference patterns
         "preference": [
@@ -66,10 +83,10 @@ class AutoMemoryExtractor:
             r"i (?:am|work as|'m)\s+(?:a|an)\s+([a-z\s]+?)(?:\.|,|$)",
             r"(?:my job|my role|i do)\s+(?:is|as)?\s*(.+?)(?:\.|$)",
         ],
-        # Location patterns
+        # Location patterns. Not "I work in ...": that can be IT as well as Berlin.
         "location": [
-            r"i (?:live|work|am based|am located)\s+(?:in|at)\s+([A-Z][a-z\s]+)",
-            r"(?:from|based in)\s+([A-Z][a-z\s,]+)",
+            rf"\b(?i:i live (?:in|at)|i(?: am|'m) (?:from|(?:based|located) (?:in|at)))(?:\s+the)?"
+            rf"\s+({_PLACE})",
         ],
         # Project/task patterns
         "project": [
@@ -117,9 +134,8 @@ class AutoMemoryExtractor:
         # Compile patterns for performance
         self._compiled_patterns = {}
         for category, patterns in self.PATTERNS.items():
-            self._compiled_patterns[category] = [
-                re.compile(p, re.IGNORECASE) for p in patterns
-            ]
+            flags = 0 if category in _CASE_SENSITIVE else re.IGNORECASE
+            self._compiled_patterns[category] = [re.compile(p, flags) for p in patterns]
     
     def extract(self, text: str) -> List[Dict[str, Any]]:
         """
@@ -214,8 +230,8 @@ JSON array (no markdown, just the array):"""
         """
         # Quick keyword check
         keywords = [
-            "my name", "i am", "i'm", "i prefer", "i like", "i use",
-            "i work", "i live", "working on", "building", "my project",
+            "my name", "call me", "i am", "i'm", "i prefer", "i like", "i love", "i enjoy",
+            "i use", "i work", "i live", "my role", "my job", "working on", "building", "my project",
             "favorite", "always use"
         ]
         
@@ -224,7 +240,7 @@ JSON array (no markdown, just the array):"""
 
 class AutoMemory:
     """
-    Wrapper that adds auto-generation capabilities to FileMemory.
+    Wrapper that adds auto-generation capabilities to FileMemory or Memory.
     
     Intercepts interactions and automatically extracts/stores memories.
     Designed to be lightweight - only processes when enabled.
@@ -250,19 +266,22 @@ class AutoMemory:
         enabled: bool = True,
         extractor: Optional[AutoMemoryExtractor] = None,
         min_importance: float = 0.6,
-        verbose: int = 0
+        verbose: int = 0,
+        metadata: Optional[Dict[str, Any]] = None
     ):
         """
         Initialize AutoMemory wrapper.
         
         Args:
-            memory: Base FileMemory instance
+            memory: Base FileMemory or Memory instance
             enabled: Whether auto-generation is enabled
             extractor: Custom extractor (or use default)
             min_importance: Minimum importance to auto-store
             verbose: Verbosity level
+            metadata: Stored with every fact, e.g. the user_id that recall filters by
         """
         self.memory = memory
+        self.metadata = metadata or {}
         self.enabled = enabled
         self.min_importance = min_importance
         self.verbose = verbose
@@ -291,7 +310,8 @@ class AutoMemory:
         
         Args:
             user_message: User's message
-            assistant_response: Optional assistant response
+            assistant_response: Not searched: only the user can state facts
+                about the user. It only tells two turns with the same message apart.
             store: Whether to store extracted memories
             
         Returns:
@@ -321,20 +341,17 @@ class AutoMemory:
         self._stored_offsets.pop(pending_hash, None)
 
     def _process_interaction(
-        self, user_message: str, assistant_response: Optional[str], store: bool
+        self, text: str, assistant_response: Optional[str], store: bool
     ) -> List[Dict[str, Any]]:
         if not self.enabled:
             return []
         
-        # Combine messages for extraction
-        text = user_message
-        if assistant_response:
-            text += "\n" + assistant_response
+        turn = f"{text}\n{assistant_response}" if assistant_response else text
         
         # Previews must not consume dedup, so only the hash is checked (not
         # recorded) when store is False.
         import hashlib
-        text_hash = hashlib.sha256(text.encode()).hexdigest()[:16]
+        text_hash = hashlib.sha256(turn.encode()).hexdigest()[:16]
         with self._processing_lock:
             if text_hash in self._processed_hashes:
                 return []
@@ -367,6 +384,13 @@ class AutoMemory:
         
         return memories
     
+    def _remember(self, text: str, importance: float) -> None:
+        """Store one fact in long-term memory, on FileMemory and on Memory."""
+        if hasattr(self.memory, "add_long_term"):
+            self.memory.add_long_term(text, metadata=dict(self.metadata), importance=importance)
+        else:
+            self.memory.store_long_term(text, metadata={**self.metadata, "importance": importance})
+
     def _store_memories(self, memories: List[Dict[str, Any]], text_hash: Optional[str] = None):
         """Store extracted memories in the base memory."""
         for index, mem in enumerate(memories):
@@ -380,22 +404,19 @@ class AutoMemory:
                 continue
             
             # Store based on type
-            if mem_type == "name":
+            if mem_type == "name" and hasattr(self.memory, "add_entity"):
                 # Store as entity
                 self.memory.add_entity(
                     name=content,
                     entity_type="person",
                     attributes={"relationship": "user"}
                 )
-            elif mem_type in ("role", "location"):
+            elif mem_type in ("name", "role", "location"):
                 # Store as entity attribute
-                self.memory.add_long_term(
-                    f"User's {mem_type}: {content}",
-                    importance=importance
-                )
+                self._remember(f"User's {mem_type}: {content}", importance)
             else:
                 # Store as long-term memory
-                self.memory.add_long_term(content, importance=importance)
+                self._remember(content, importance)
             
             if text_hash is not None:
                 self._stored_offsets[text_hash] = index + 1

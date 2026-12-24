@@ -451,6 +451,59 @@ async def test_concurrent_agents_sharing_one_llm_do_not_misattribute_tokens(monk
     assert by_agent["FastAgent"]["input_tokens"] == 5
 
 
+@pytest.mark.parametrize("stop", ["close", "wrapped-close", "read-error", "exhausted"])
+def test_sync_response_stream_closes_provider_on_early_exit(monkeypatch, tmp_path, stop):
+    import litellm
+    from praisonaiagents.telemetry import token_collector
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    collector = token_collector.TokenCollector()
+    monkeypatch.setattr(token_collector, "_token_collector", collector)
+    read_error = RuntimeError("provider read failed")
+    events = []
+
+    class ProviderStream:
+        def __iter__(self):
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="hello"))],
+                usage=SimpleNamespace(prompt_tokens=12, completion_tokens=3),
+            )
+            events.append("read")
+            if stop == "read-error":
+                raise read_error
+
+        def close(self):
+            events.append("close")
+            if stop == "read-error":
+                raise OSError("cleanup failed")
+
+    class WrappedStream:
+        # LiteLLM can expose the sync transport only on completion_stream.
+        completion_stream = ProviderStream()
+
+        def __iter__(self):
+            return iter(self.completion_stream)
+
+    provider = WrappedStream() if stop == "wrapped-close" else ProviderStream()
+    monkeypatch.setattr(litellm, "completion", lambda **kwargs: provider)
+    stream = LLM(model="custom/test-model", api_key="test").get_response_stream(prompt="hi")
+    assert next(stream) == "hello"
+    if stop == "exhausted":
+        assert list(stream) == []
+        assert collector.get_session_summary()["total_interactions"] == 1
+        return
+    if stop == "read-error":
+        with pytest.raises(RuntimeError) as caught:
+            next(stream)
+        assert caught.value is read_error
+        assert events == ["read", "close"]
+    else:
+        stream.close()
+        assert events == ["close"]
+    assert collector.get_session_summary()["total_interactions"] == 0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("close_at", ["unread", "partial-usage", "pending-read"])
 async def test_async_completion_stream_closes_without_recording_partial_usage(monkeypatch, close_at):

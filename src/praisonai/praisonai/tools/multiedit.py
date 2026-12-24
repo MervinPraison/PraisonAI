@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from praisonai.code.utils.file_utils import atomic_write as _atomic_write
 from praisonai.code.utils.file_utils import is_path_within_directory
+from praisonai.code.utils.file_utils import normalize_line_endings
 
 
 
@@ -154,17 +155,20 @@ def _run_edits(
     result: Dict[str, Any],
 ) -> None:
     """Read, apply edits, and atomically write ``filepath`` (mutates ``result``)."""
-    # Read file
-    with open(filepath, 'r') as f:
-        original_content = f.read()
+    # Read file. newline='' keeps '\r\n' visible so the file's line ending can
+    # be restored on write; edits are matched against '\n'-normalized text.
+    with open(filepath, 'r', newline='') as f:
+        raw_content = f.read()
+        line_ending = f.newlines
+    original_content = normalize_line_endings(raw_content)
 
     content = original_content
     lines = content.split('\n')
 
     # Apply edits
     for edit in edits:
-            old_text = edit["old"]
-            new_text = edit["new"]
+            old_text = normalize_line_endings(edit["old"])
+            new_text = normalize_line_endings(edit["new"])
             line_hint = edit.get("line")
             
             # Try to find and replace
@@ -211,7 +215,11 @@ def _run_edits(
 
     # Write file atomically if not dry run (crash-safe: no zero-byte truncation)
     if not dry_run and result["edits_applied"] > 0:
-        _atomic_write(filepath, content, encoding=None)  # match locale-default read above
+        # Mixed-ending files retain the legacy native text-write behavior.
+        newline = None if isinstance(line_ending, tuple) else ''
+        if isinstance(line_ending, str):
+            content = normalize_line_endings(content, line_ending)
+        _atomic_write(filepath, content, encoding=None, newline=newline)
 
     result["success"] = result["edits_failed"] == 0
 

@@ -8,7 +8,13 @@ import logging
 from typing import Dict, List, Any, Optional, Tuple
 from abc import ABC, abstractmethod
 from .models import ContextLedger, OptimizerStrategy, OptimizationResult
-from .tokens import estimate_messages_tokens, get_estimator
+from .tokens import (
+    _INLINE_IMAGE_TYPES,
+    estimate_image_tokens,
+    estimate_messages_tokens,
+    estimate_tokens_heuristic,
+    get_estimator,
+)
 from .compressor import ContextCompressor
 from ..llm.model_providers import DEFAULT_MODEL, default_auxiliary_model
 
@@ -28,6 +34,119 @@ def _skip_leading_tool_messages(
     while start < len(messages) and messages[start].get("role") == "tool":
         start += 1
     return messages[start:]
+
+
+def evict_old_images(
+    messages: List[Dict[str, Any]],
+    max_retained_images: int = 3,
+    anchor_prefix_count: int = 1,
+    high_water_ratio: float = 0.90,
+    low_water_ratio: float = 0.65,
+    token_budget: Optional[int] = None,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Evict old multimodal image parts while preserving the immutable prefix.
+
+    Protects all leading ``role="system"`` messages plus ``anchor_prefix_count``
+    non-system messages immediately following them so the KV-cache prefix stays
+    intact. Any ``role="system"`` message anywhere in the transcript is also
+    never modified.
+
+    When ``token_budget`` is ``None``, enforces a rolling window retaining at
+    most ``max_retained_images`` newest evictable images.
+
+    When ``token_budget`` is provided, applies hysteresis compaction:
+    - If current tokens ``<= token_budget * high_water_ratio``, performs zero
+      evictions to avoid KV-cache churn.
+    - Once ``> token_budget * high_water_ratio``, evicts oldest evictable
+      images in chronological order until tokens drop to
+      ``<= token_budget * low_water_ratio`` and retained evictable images are
+      ``<= max_retained_images`` (or no evictable images remain).
+
+    Each evicted image part is replaced with
+    ``{"type": "text", "text": "[screenshot evicted — seq=<n>]"}``.
+
+    Returns:
+        Tuple of ``(updated_messages, evicted_count)``. Input messages are never
+        mutated in place; untouched messages keep object identity.
+    """
+    if not messages:
+        return [], 0
+
+    # Compute immutable prefix boundary: leading system messages + anchor_prefix_count
+    prefix_end = 0
+    while prefix_end < len(messages) and messages[prefix_end].get("role") == "system":
+        prefix_end += 1
+    prefix_end = min(len(messages), prefix_end + max(0, int(anchor_prefix_count)))
+
+    # Collect all image parts in chronological order; only indices >= prefix_end
+    # in non-system messages are eligible for eviction.
+    evictable: List[Tuple[int, int, int, Dict[str, Any]]] = []
+    seq = 0
+    for msg_idx, msg in enumerate(messages):
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        is_protected = msg_idx < prefix_end or msg.get("role") == "system"
+        for part_idx, part in enumerate(content):
+            if isinstance(part, dict) and part.get("type") in _INLINE_IMAGE_TYPES:
+                seq += 1
+                if not is_protected:
+                    evictable.append((msg_idx, part_idx, seq, part))
+
+    if not evictable:
+        return list(messages), 0
+
+    retain_cap = max(0, int(max_retained_images))
+    to_evict: Dict[Tuple[int, int], int] = {}
+
+    if token_budget is None:
+        excess = len(evictable) - retain_cap
+        if excess <= 0:
+            return list(messages), 0
+        for msg_idx, part_idx, img_seq, _part in evictable[:excess]:
+            to_evict[(msg_idx, part_idx)] = img_seq
+    else:
+        current_tokens = estimate_messages_tokens(messages)
+        high_water = int(token_budget * high_water_ratio)
+        low_water = int(token_budget * low_water_ratio)
+        if current_tokens <= high_water:
+            return list(messages), 0
+        remaining = len(evictable)
+        for msg_idx, part_idx, img_seq, part in evictable:
+            if current_tokens <= low_water and remaining <= retain_cap:
+                break
+            placeholder_text = f"[screenshot evicted — seq={img_seq}]"
+            img_tokens = estimate_image_tokens(part)
+            placeholder_tokens = estimate_tokens_heuristic(placeholder_text)
+            to_evict[(msg_idx, part_idx)] = img_seq
+            current_tokens -= max(0, img_tokens - placeholder_tokens)
+            remaining -= 1
+
+    if not to_evict:
+        return list(messages), 0
+
+    affected_msg_indices = {m_idx for m_idx, _p_idx in to_evict}
+    updated: List[Dict[str, Any]] = []
+    for msg_idx, msg in enumerate(messages):
+        if msg_idx not in affected_msg_indices:
+            updated.append(msg)
+            continue
+        new_msg = dict(msg)
+        old_content = msg.get("content", [])
+        new_content = []
+        for part_idx, part in enumerate(old_content):
+            evicted_seq = to_evict.get((msg_idx, part_idx))
+            if evicted_seq is not None:
+                new_content.append({
+                    "type": "text",
+                    "text": f"[screenshot evicted — seq={evicted_seq}]",
+                })
+            else:
+                new_content.append(part)
+        new_msg["content"] = new_content
+        updated.append(new_msg)
+
+    return updated, len(to_evict)
 
 
 class BaseOptimizer(ABC):
@@ -99,6 +218,9 @@ class TruncateOptimizer(BaseOptimizer):
                 if msg.get("role") != "system":
                     result.pop(i)
                     break
+            else:
+                # Only system messages remain. Another pass cannot free space.
+                break
 
         # The budget loop above pops the first non-system message, which can be
         # an assistant ``tool_calls`` message whose ``role="tool"`` result stays
@@ -153,13 +275,20 @@ class SlidingWindowOptimizer(BaseOptimizer):
         # Add messages from end until target reached
         non_system = [m for m in messages if m.get("role") != "system"]
         
+        kept_any = False
         for msg in reversed(non_system):
             test_result = result + [msg]
             if estimate_messages_tokens(test_result) <= target_tokens:
                 result.insert(len([m for m in result if m.get("role") == "system"]), msg)
+                kept_any = True
             else:
                 break
-        
+
+        # Never return an empty tail: an oversized newest message (e.g. the
+        # user's current prompt) is kept rather than silently dropped.
+        if not kept_any and non_system:
+            result.append(non_system[-1])
+
         # Ensure order (skip a leading orphaned tool result in the tail).
         system_msgs = [m for m in result if m.get("role") == "system"]
         other_msgs = _skip_leading_tool_messages(
@@ -211,8 +340,8 @@ class PruneToolsOptimizer(BaseOptimizer):
         result.extend(system_msgs)
         
         # Keep recent messages intact
-        recent = other_msgs[-self.preserve_recent:]
-        older = other_msgs[:-self.preserve_recent] if len(other_msgs) > self.preserve_recent else []
+        boundary = max(0, len(other_msgs) - self.preserve_recent)
+        older, recent = other_msgs[:boundary], other_msgs[boundary:]
         
         # Prune older tool outputs
         for msg in older:
@@ -228,15 +357,20 @@ class PruneToolsOptimizer(BaseOptimizer):
                     continue
                 
                 # Get per-tool limit or use default
-                limit = self.tool_limits.get(tool_name, self.max_output_chars)
+                # Normalize before comparing so an already empty result stays untouched.
+                limit = max(0, self.tool_limits.get(tool_name, self.max_output_chars))
                 
                 # Truncate if too long (use smart format)
                 if isinstance(content, str) and len(content) > limit:
                     pruned_msg = msg.copy()
-                    tail_size = min(limit // 5, 500)
-                    head = content[:limit - tail_size]
-                    tail = content[-tail_size:] if tail_size > 0 else ""
-                    pruned_msg["content"] = f"{head}\n...[{len(content):,} chars, showing first/last portions]...\n{tail}"
+                    marker = f"\n...[{len(content):,} chars, showing first/last portions]...\n"
+                    remaining = limit - len(marker)
+                    if remaining < 5:
+                        pruned_msg["content"] = content[:limit]
+                    else:
+                        tail_size = min(remaining // 5, 500)
+                        head = content[:remaining - tail_size]
+                        pruned_msg["content"] = head + marker + content[-tail_size:]
                     pruned_msg["_pruned"] = True
                     pruned_msg["_original_length"] = len(content)
                     result.append(pruned_msg)
@@ -294,8 +428,12 @@ class NonDestructiveOptimizer(BaseOptimizer):
         system_msgs = [m for m in messages if m.get("role") == "system"]
         other_msgs = [m for m in messages if m.get("role") != "system"]
         
-        # Keep recent, tag older
+        # Keep recent, tag older. Don't start the kept window on a tool result
+        # whose assistant ``tool_calls`` message would be tagged: the effective
+        # history would then begin on an orphaned tool message (Issue #3089).
         keep_start = max(0, len(other_msgs) - self.preserve_recent)
+        while 0 < keep_start < len(other_msgs) and other_msgs[keep_start].get("role") == "tool":
+            keep_start -= 1
         
         result = []
         tagged_count = 0
@@ -378,10 +516,13 @@ class SummarizeOptimizer(BaseOptimizer):
         
         result = list(system_msgs)
         
-        # Keep recent messages
-        recent = other_msgs[-self.preserve_recent:]
-        older = other_msgs[:-self.preserve_recent] if len(other_msgs) > self.preserve_recent else []
-        
+        # Keep a parallel group of tool results with the assistant call that
+        # requested them, even when the recent window cuts through the group.
+        split = max(0, len(other_msgs) - self.preserve_recent) if self.preserve_recent else 0
+        while 0 < split < len(other_msgs) and other_msgs[split].get("role") == "tool":
+            split -= 1
+        older, recent = other_msgs[:split], other_msgs[split:]
+
         if older:
             # Try LLM summarization first
             summary = self._create_summary(older)
@@ -717,13 +858,9 @@ class LLMContextCompressorOptimizer(BaseOptimizer):
             enable_session_tracking=False,
         )
         
-        # Apply compression logic
-        head = compressor._protect_head(messages)
-        tail = compressor._find_tail_by_tokens(messages, self.protect_last_n_tokens)
-        
-        head_count = len(head)
-        tail_start = len(messages) - len(tail)
-        middle = messages[head_count:tail_start] if tail_start > head_count else []
+        head, middle, tail = compressor._partition_messages(
+            messages, self.protect_last_n_tokens
+        )
         
         if middle:
             # Create enhanced deterministic summary
@@ -855,12 +992,14 @@ class SmartOptimizer(BaseOptimizer):
         llm_summarize_fn: Optional[callable] = None,
         smart_tool_summarize: bool = True,
         tool_summarize_limits: Optional[Dict[str, int]] = None,
+        max_retained_images: Optional[int] = None,
     ):
         self.preserve_recent = preserve_recent
         self.protected_tools = protected_tools or []
         self.tool_limits = tool_limits or {}
         self.smart_tool_summarize = smart_tool_summarize
         self.tool_summarize_limits = tool_summarize_limits or {}
+        self.max_retained_images = max_retained_images
         
         # Tool output summarization (LLM-powered, applied first when available)
         self._summarize_tools = SummarizeToolOutputsOptimizer(
@@ -894,12 +1033,29 @@ class SmartOptimizer(BaseOptimizer):
                 tokens_saved=0,
                 strategy_used=OptimizerStrategy.SMART,
             )
-        
+
+        # Step 0 (opt-in): Evict old multimodal images before pruning/summarizing text
+        working_messages = messages
+        if self.max_retained_images is not None:
+            working_messages, evicted_images = evict_old_images(
+                working_messages,
+                max_retained_images=self.max_retained_images,
+            )
+            if evicted_images > 0:
+                after_evict_tokens = estimate_messages_tokens(working_messages)
+                if after_evict_tokens <= target_tokens:
+                    return working_messages, OptimizationResult(
+                        original_tokens=original_tokens,
+                        optimized_tokens=after_evict_tokens,
+                        tokens_saved=original_tokens - after_evict_tokens,
+                        strategy_used=OptimizerStrategy.SMART,
+                    )
+
         # Step 1: Summarize tool outputs (LLM-powered, if available)
         tool_summarized_count = 0
         tokens_saved_by_summarization = 0
         if self._summarize_tools.llm_summarize_fn:
-            result, tool_summary_result = self._summarize_tools.optimize(messages, target_tokens, ledger)
+            result, tool_summary_result = self._summarize_tools.optimize(working_messages, target_tokens, ledger)
             tool_summarized_count = tool_summary_result.tool_outputs_summarized
             tokens_saved_by_summarization = tool_summary_result.tokens_saved_by_summarization
             
@@ -913,7 +1069,7 @@ class SmartOptimizer(BaseOptimizer):
                     tokens_saved_by_summarization=tokens_saved_by_summarization,
                 )
         else:
-            result = messages
+            result = working_messages
         
         # Step 2: Prune tool outputs (fallback truncation)
         result, prune_result = self._prune.optimize(result, target_tokens, ledger)

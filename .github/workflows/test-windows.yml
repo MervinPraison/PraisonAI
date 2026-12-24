@@ -71,6 +71,13 @@ jobs:
         python -m pip install pytest
         python -m pytest tests/unit/test_issue_6318_regressions.py -k artifact -q
 
+    - name: Test checkpoint save and restore on Windows
+      working-directory: src/praisonai-agents
+      run: |
+        python -m pip install pytest-asyncio
+        git --version
+        python -m pytest -q -rs -p no:cacheprovider tests/unit/checkpoints/test_checkpoints.py
+
     - name: Test remote skill cache on Windows
       working-directory: src/praisonai-agents
       run: python -m pytest tests/unit/skills/test_remote.py -k "junction or older_checkout" -q
@@ -78,6 +85,10 @@ jobs:
     - name: Test bot PID liveness
       working-directory: src/praisonai-bot
       run: python -m pytest tests/unit/gateway/test_pid_lock_windows.py -q
+
+    - name: Test MCP stdio probe on Windows
+      working-directory: src/praisonai-mcp
+      run: python -m pytest tests/unit/test_probe_windows_command.py tests/mcp_server/test_connect.py -k "resolve_argv or batch or verify_stdio" -q
 
     # ==================== AGENT FEATURES ====================
     - name: Test Agent instantiation

@@ -233,6 +233,75 @@ describe('IgnoreMatcher', () => {
     expect(m.shouldIgnore('logs/notes.txt')).toBe(false);
   });
 
+  it('** matches zero or more directories, anchored (Python parity)', () => {
+    const logs = new IgnoreMatcher(['**/*.log']);
+    expect(logs.shouldIgnore('audit.log')).toBe(true);
+    expect(logs.shouldIgnore('x/audit.log')).toBe(true);
+    expect(logs.shouldIgnore('x/audit.log.bak')).toBe(false);
+    const docs = new IgnoreMatcher(['docs/**']);
+    expect(docs.shouldIgnore('docs/a.txt')).toBe(true);
+    expect(docs.shouldIgnore('mydocs/a.txt')).toBe(false);
+    expect(docs.shouldIgnore('./docs/a.txt')).toBe(true);
+    // **/ after literal text keeps its separator
+    const exc = new IgnoreMatcher(['*.txt', '!public**/report.txt']);
+    expect(exc.shouldIgnore('publicreport.txt')).toBe(true);
+    expect(exc.shouldIgnore('public/report.txt')).toBe(false);
+    // absolute paths match at component boundaries
+    const priv = new IgnoreMatcher(['private/**']);
+    expect(priv.shouldIgnore('/workspace/private/report.txt')).toBe(true);
+    expect(priv.shouldIgnore('/workspace/privatex/report.txt')).toBe(false);
+    // directory-only + matched-directory exclusion
+    const cache = new IgnoreMatcher(['**/cache/']);
+    expect(cache.shouldIgnore('a/cache/data.json')).toBe(true);
+    expect(cache.shouldIgnore('a/cache')).toBe(false);
+    const nm = new IgnoreMatcher(['**/node_modules']);
+    expect(nm.shouldIgnore('a/node_modules/pkg/index.js')).toBe(true);
+    expect(nm.shouldIgnore('a/node_modules2/pkg/index.js')).toBe(false);
+    // a class never matches the separator, positive range included
+    const rng = new IgnoreMatcher(['**/a[.-0]b.txt']);
+    expect(rng.shouldIgnore('a/b.txt')).toBe(false);
+    expect(rng.shouldIgnore('a.b.txt')).toBe(true);
+    expect(rng.shouldIgnore('a0b.txt')).toBe(true);
+    const neg = new IgnoreMatcher(['**/a[!x]b.txt']);
+    expect(neg.shouldIgnore('a/b.txt')).toBe(false);
+    expect(neg.shouldIgnore('aab.txt')).toBe(true);
+  });
+
+  it('anchors recursive patterns against relative paths', () => {
+    const pattern = new IgnoreMatcher(['reports/**/meeting-?.txt']);
+    expect(pattern.shouldIgnore('reports/meeting-😀.txt')).toBe(true);
+    expect(pattern.shouldIgnore('reports/2026/meeting-a.txt')).toBe(true);
+    expect(pattern.shouldIgnore('C:\\workspace\\reports\\meeting-a.txt')).toBe(true);
+    expect(pattern.shouldIgnore('archive/reports/meeting-a.txt')).toBe(false);
+    expect(pattern.shouldIgnore('reports/meeting-a.txt\n')).toBe(false);
+
+    const adjacent = new IgnoreMatcher(['**/**/notes.txt']);
+    expect(adjacent.shouldIgnore('notes.txt')).toBe(true);
+    expect(adjacent.shouldIgnore('a/b/notes.txt')).toBe(true);
+    expect(adjacent.shouldIgnore('a/b/notes.txt.bak')).toBe(false);
+  });
+
+  it('matches literal caret and bracket members inside recursive paths', () => {
+    const caret = new IgnoreMatcher(['**/[^a].txt']);
+    expect(caret.shouldIgnore('notes/a.txt')).toBe(true);
+    expect(caret.shouldIgnore('notes/^.txt')).toBe(true);
+    expect(caret.shouldIgnore('notes/b.txt')).toBe(false);
+
+    const bracket = new IgnoreMatcher(['**/[!]].txt']);
+    expect(bracket.shouldIgnore('notes/a.txt')).toBe(true);
+    expect(bracket.shouldIgnore('notes/].txt')).toBe(false);
+  });
+
+  it('matches one Unicode code point in recursive patterns', () => {
+    const wildcard = new IgnoreMatcher(['**/team-?.txt']);
+    expect(wildcard.shouldIgnore('notes/team-😀.txt')).toBe(true);
+    expect(wildcard.shouldIgnore('notes/team-😀a.txt')).toBe(false);
+
+    const globClass = new IgnoreMatcher(['**/team-[😀].txt']);
+    expect(globClass.shouldIgnore('team-😀.txt')).toBe(true);
+    expect(globClass.shouldIgnore('team-😃.txt')).toBe(false);
+  });
+
   it('normalises Windows separators and matches path segments', () => {
     const m = new IgnoreMatcher(['tmp']);
     expect(m.shouldIgnore('a\\tmp\\file.txt')).toBe(true);

@@ -51,7 +51,7 @@ def test_stdio_discovers_tools_from_every_page(tmp_path, caplog):
     script = tmp_path / "paged_server.py"
     script.write_text(PAGED_SERVER)
 
-    mcp = MCP(sys.executable, args=[str(script)], timeout=30)
+    mcp = MCP(f'"{sys.executable}"', args=[str(script)], timeout=30)
     try:
         assert [tool.__name__ for tool in mcp] == ["first", "second", "third"]
     finally:

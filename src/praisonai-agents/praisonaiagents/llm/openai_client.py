@@ -6,9 +6,11 @@ supporting both synchronous and asynchronous operations.
 """
 
 import os
+import sys as _sys
 import base64
 import logging
 import mimetypes
+import re
 from praisonaiagents._logging import get_logger
 from ._helpers import (
     _RequestLimitCancelled, _StreamToolCalls, _captured_tool_turns,
@@ -19,17 +21,69 @@ import json
 import asyncio
 import threading
 from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, NoReturn, TYPE_CHECKING
-from pydantic import BaseModel
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
+from types import SimpleNamespace
+from datetime import date, time as datetime_time
 import inspect
+from urllib.parse import urlsplit
 from pathlib import Path
 
+from .._lazy import LazyModule as _LazyModule, create_lazy_getattr as _create_lazy_getattr
 from ..errors import ToolExecutionError
+from ..secrets import redact_outbound
 from ..model_harness.guard import check_model_request
 from ..tools.call_executor import _durable_iteration_kwargs
 from .model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
+
+# pydantic loads on first use: a plain text task never needs it, and it is a
+# large share of that task's first answer.
+if TYPE_CHECKING:
+    import pydantic as _pydantic
+    from pydantic import BaseModel, ConfigDict
+else:  # Hidden from type checkers: a visible __getattr__ makes them accept any name.
+    _pydantic = _LazyModule("pydantic")
+    __getattr__ = _create_lazy_getattr({
+        'BaseModel': ('pydantic', 'BaseModel'),
+        'ConfigDict': ('pydantic', 'ConfigDict'),
+    }, __name__, lock=False)
+
+
+def _loaded_base_model():
+    """``BaseModel`` for isinstance/issubclass, or ``()`` (matches nothing) while
+    pydantic is not loaded: no value can be a model before then."""
+    return getattr(_sys.modules.get("pydantic.main"), "BaseModel", ())
+
+
+def _responses_error_should_fallback(error: Exception) -> bool:
+    """Return False when Chat Completions cannot recover from a Responses error.
+
+    Authentication failures (401/403, invalid API key) fail the same way on
+    both OpenAI APIs. Falling back only doubles the error and hides the cause.
+    Compatibility and availability failures may still fall back.
+    """
+    from .error_classifier import _extract_status_code
+
+    status_code = _extract_status_code(error)
+    if status_code in (401, 403) or getattr(error, "code", None) == "invalid_api_key":
+        return False
+    if status_code not in (None, 400):
+        return True
+
+    # A 400 may carry an explicit provider credential error. Isolated digits
+    # in a request ID or other diagnostic text do not describe an HTTP status.
+    message = str(error)
+    if status_code is None and re.match(
+        r"(?:Error code:\s*|HTTP(?: status)?\s+)(?:401|403)\b", message, re.IGNORECASE
+    ):
+        return False
+    return not re.search(
+        r"\b(?:invalid_api_key|(?:invalid|incorrect) api key|authentication failed|unauthorized)\b",
+        message,
+        re.IGNORECASE,
+    )
+
 
 # Graceful "wrap-up" instruction injected when the step budget is nearly
 # exhausted, so the model produces a coherent final answer instead of being
@@ -145,9 +199,217 @@ def _get_openai_classes():
     return openai.OpenAI, openai.AsyncOpenAI
 
 
+_SDK_CLASS_GETTERS = (_get_openai, _get_openai_classes)
+
+
+def _native_flag():
+    """True when PRAISONAI_NATIVE turns the fast path on (unset: no import)."""
+    if not os.environ.get("PRAISONAI_NATIVE"):
+        return False
+    from ._fast_client import native_flag_on
+    return native_flag_on()
+
+
+def _fast_or_sdk(owner, build, is_async):
+    """The opt-in fast client (PRAISONAI_NATIVE=1 with a transport), else ``build()``."""
+    if not _native_flag():
+        return build()
+    from . import _fast_client
+    transport = _fast_client.get_llm_transport()
+    if transport is None or (_get_openai, _get_openai_classes) != _SDK_CLASS_GETTERS:
+        return build()  # flag off, no transport, or a test replaced the SDK classes
+    cls = _fast_client.AsyncFastOpenAIClient if is_async else _fast_client.FastOpenAIClient
+    return cls(owner.api_key, owner.base_url, owner.max_retries, getattr(owner, "timeout", None), build)
+
+
 from ..agent.tool_execution import (
+    _content_part_to_data_uri,
+    _coerce_parts,
     try_append_multimodal_tool_result as _try_append_multimodal_tool_result,
 )
+
+def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
+    if isinstance(value, (date, datetime_time)):
+        return value.isoformat()
+    if not isinstance(value, _loaded_base_model()) and not (is_dataclass(value) and not isinstance(value, type)):
+        raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+    content = getattr(value, "content", None) if media else None
+    if isinstance(value, _loaded_base_model()):
+        if not isinstance(content, list) or not any(_is_binary_image(p) for p in content):
+            return value.model_dump(mode="json")
+        model_type = type(value)
+        if "content" not in model_type.model_fields and not model_type.__pydantic_decorators__.model_serializers:
+            if value.model_extra and "content" in value.model_extra:
+                value = value.model_copy(update={"content": [_json_media_part(p) for p in content]})
+            return value.model_dump(mode="json")
+        return _dump_media_model(value)
+    result = {field.name: getattr(value, field.name) for field in fields(value)
+              if hasattr(value, field.name)}
+    if media and isinstance(result.get("content"), list):
+        result = {**result, "content": [_json_media_part(p) for p in result["content"]]}
+    return result
+
+
+def _contains_image_parts(parts: Any) -> bool:
+    return isinstance(parts, (list, tuple)) and any(
+        isinstance(part, dict) and part.get("type") in ("image", "image_url")
+        for part in parts
+    )
+
+
+def _media_content_key(model_type: type, serialized: dict) -> str:
+    if issubclass(model_type, _loaded_base_model()) and model_type.model_config.get("serialize_by_alias"):
+        field = model_type.model_fields.get("content")
+        if field is not None and field.serialization_alias and field.serialization_alias in serialized:
+            alias = field.serialization_alias
+            # Custom serializers can return both keys. Keep the configured
+            # alias unless only the canonical field carries the image.
+            if (
+                model_type.__pydantic_decorators__.model_serializers
+                and _contains_image_parts(serialized.get("content"))
+                and not _contains_image_parts(serialized[alias])
+            ):
+                return "content"
+            return alias
+    return "content"
+
+
+def _dump_media_model(value: '_pydantic.BaseModel') -> Any:
+    from pydantic_core import core_schema
+
+    model_type = type(value)
+    content_field = model_type.model_fields.get("content")
+    media_keys = {"content"}
+    if content_field is not None and model_type.model_config.get("serialize_by_alias"):
+        alias = content_field.serialization_alias
+        if alias:
+            media_keys.add(alias)
+
+    def encode_images(parts):
+        if isinstance(parts, (list, tuple)):
+            return [_json_media_part(part) for part in parts]
+        return parts
+
+    def encode_extra_content(candidate):
+        if isinstance(candidate, _loaded_base_model()) and candidate.model_extra and "content" in candidate.model_extra:
+            return candidate.model_copy(update={"content": encode_images(candidate.model_extra["content"])})
+        return candidate
+
+    # Adapt content before JSON encoding, including when a model serializer
+    # supplies its own result instead of delegating to the field serializer.
+    class MediaResult(model_type):
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source, handler):
+            schema = handler(source)
+            model_serializer = schema.get("serialization", {})
+            render_model = model_serializer.get("function")
+            if render_model is not None:
+                def serialize_model(*args):
+                    if content_field is None and model_serializer["type"] == "function-wrap":
+                        instance, delegate, *rest = args
+                        # Adapt only the handler input so the custom serializer sees its original bytes.
+
+                        def encode_handler_input(candidate, *tail):
+                            return delegate(encode_extra_content(candidate), *tail)
+
+                        args = (instance, encode_handler_input, *rest)
+                    result = render_model(*args)
+                    if isinstance(result, dict):
+                        return {key: encode_images(part) if key in media_keys else part
+                                for key, part in result.items()}
+                    return result
+
+                schema["serialization"] = {**model_serializer, "function": serialize_model}
+            if content_field is None:
+                return schema
+
+            model = schema["schema"]
+            while "schema" in model and model["type"] != "model-fields":
+                model = model["schema"]
+            field = model["fields"]["content"]["schema"]
+            serializer = field.get("serialization", {})
+            original = serializer.get("function")
+            if original is not None:
+                # Custom serializers see the raw bytes and choose the final order.
+                def serialize(*args):
+                    if serializer["type"] == "function-wrap":
+                        # The delegate encodes bytes before the wrapper returns.
+                        # Keep raw input available to the wrapper itself.
+                        args = list(args)
+                        index = -2 if serializer.get("info_arg") else -1
+                        delegate = args[index]
+                        args[index] = lambda parts, *rest: delegate(encode_images(parts), *rest)
+                    return encode_images(original(*args))
+
+                field["serialization"] = {**serializer, "function": serialize}
+            else:
+                field["serialization"] = core_schema.wrap_serializer_function_ser_schema(
+                    lambda parts, render: render(encode_images(parts)), when_used="json"
+                )
+            return schema
+
+    # Match model_dump() on Pydantic versions that predate serialize_by_alias.
+    by_alias = None if "serialize_by_alias" in _pydantic.ConfigDict.__annotations__ else False
+    return MediaResult.__pydantic_serializer__.to_python(value, mode="json", by_alias=by_alias)
+
+
+def _is_binary_image(part):
+    return (isinstance(part, dict) and part.get("type") == "image"
+            and isinstance(part.get("data"), (bytes, bytearray)))
+
+
+def _json_media_part(part):
+    if not _is_binary_image(part):
+        return part
+    image = _content_part_to_data_uri(_coerce_parts([part])[0])
+    return {**part, "data": image["image_url"]["url"] if image else None}
+
+
+def _has_multimodal_tool_content(value: Any) -> bool:
+    """Return True when a tool result carries structured multimodal parts."""
+    if value is None:
+        return False
+    if getattr(value, "is_multimodal", False):
+        return True
+    content = getattr(value, "content", None)
+    if isinstance(content, list) and content:
+        return any(
+            isinstance(p, dict) and p.get("type") in ("image", "image_url", "file", "resource")
+            for p in content
+        )
+    return False
+
+
+def _serialize_tool_result(value: Any) -> str:
+    # Only the top-level result gets a separate media follow-up.
+    if isinstance(value, _loaded_base_model()) or is_dataclass(value):
+        value = _encode_structured_tool_result(value, media=True)
+    return json.dumps(value, default=_encode_structured_tool_result)
+
+def _with_media_metadata(value: Any, serialized: str) -> Any:
+    """Keep sibling fields and non-media entries alongside recognized parts."""
+    if not (is_dataclass(value) or isinstance(value, _loaded_base_model())):
+        return value
+    content = getattr(value, "content", None)
+    if not isinstance(content, list) or not content:
+        return value
+    metadata = json.loads(serialized)
+    if not isinstance(metadata, dict):
+        return None
+    key = _media_content_key(type(value), metadata)
+    parts = metadata.pop(key, None)
+    if not isinstance(parts, list):
+        return None
+    # The media formatter skips unrecognized entries once it finds an image and
+    # renders file/resource entries as a name/MIME placeholder only.
+    remaining = [part for part in parts
+                 if not any(p["type"] in ("text", "image", "image_url") for p in _coerce_parts([part]))]
+    if remaining:
+        metadata[key] = remaining
+    if not metadata:
+        return SimpleNamespace(content=parts)
+    return SimpleNamespace(content=[{"type": "text", "text": json.dumps(metadata)}, *parts])
+
 
 def _get_rich_console():
     """Lazy import rich Console."""
@@ -197,17 +459,19 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
         key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS
     )
     if has_reasoning_params or bool(params.get("tools")) or "reasoning_effort" in params:
-        from .model_capabilities import is_gpt6_luna_model, is_reasoning_model
+        from .model_capabilities import (
+            _normalize_gpt6_reasoning_effort,
+            is_gpt6_luna_model,
+            is_reasoning_model,
+        )
+        effort = params.get("reasoning_effort")
+        if isinstance(effort, str):
+            effort = _normalize_gpt6_reasoning_effort(effort, model)
+            if effort is None:
+                params.pop("reasoning_effort")
+            else:
+                params["reasoning_effort"] = effort
         if is_gpt6_luna_model(model):
-            effort = params.get("reasoning_effort")
-            if isinstance(effort, str):
-                effort_lower = effort.strip().lower()
-                if effort_lower == "off":
-                    params["reasoning_effort"] = "none"
-                    effort = "none"
-                elif effort_lower == "minimal":
-                    params["reasoning_effort"] = "low"
-                    effort = "low"
             has_non_default_sampling = (
                 ("temperature" in params and params["temperature"] != 1.0)
                 or ("top_p" in params and params["top_p"] is not None and params["top_p"] != 1.0)
@@ -293,6 +557,14 @@ class ToolCall:
     type: str
     function: Dict[str, Any]
 
+def parse_tool_arguments(raw: Any) -> Dict[str, Any]:
+    """Decode a tool call's JSON arguments. JSON that is not an object raises, as broken JSON does."""
+    arguments = json.loads(raw)
+    if not isinstance(arguments, dict):
+        raise TypeError(f"tool arguments must be a JSON object, got {type(arguments).__name__}")
+    return arguments
+
+
 def _extract_tool_call_name_and_args(tool_call):
     """Parse a tool call's function name and JSON arguments.
 
@@ -309,7 +581,7 @@ def _extract_tool_call_name_and_args(tool_call):
         else:
             function_name = tool_call.function.name
             raw_arguments = tool_call.function.arguments
-        return function_name, json.loads(raw_arguments), tool_call_id, None
+        return function_name, parse_tool_arguments(raw_arguments), tool_call_id, None
     except (json.JSONDecodeError, KeyError, AttributeError, TypeError) as e:
         return function_name, None, tool_call_id, e
 
@@ -384,6 +656,43 @@ async def _async_single_chunk(response: Any):
     yield _completion_to_stream_chunk(response)
 
 
+def check_stream_end(chunks: List[Any], client: Any) -> None:
+    """Raise ``LLMResponseError`` for a chat stream that was cut or sent no events.
+
+    A finish_reason, or a last chunk with usage or without choices, ends a stream.
+    OpenAI always sends one. Some compatible servers never do, so there a missing
+    one only warns.
+    """
+    from .llm import LLMResponseError
+    if not chunks:
+        raise LLMResponseError("The model server sent no stream events; it may have sent an error or web page instead.")
+    if getattr(chunks[-1], "usage", None) or not getattr(chunks[-1], "choices", None) or any(
+            getattr(chunk.choices[0], "finish_reason", None) for chunk in chunks if getattr(chunk, "choices", None)):
+        return
+    base_url = getattr(client, "base_url", "unknown")
+    host = urlsplit(str(base_url)).hostname or ""
+    if not base_url or host == "api.openai.com" or host.endswith(".api.openai.com"):
+        raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
+    logger.warning("The model stream ended without a finish_reason; the answer may be incomplete.")
+
+
+def _field(obj: Any, name: str) -> Any:
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def response_failed(response: Any) -> bool:
+    """True when a Responses API result holds no usable answer.
+
+    Some gateways leave a finished result marked in_progress: its output decides.
+    """
+    status, items = _field(response, "status"), _field(response, "output") or []
+    if status not in ("queued", "in_progress"):
+        return status in ("failed", "cancelled")
+    answers = [item for item in items if _field(item, "type") == "function_call"
+               or (_field(item, "type") == "message" and _field(item, "content"))]
+    return not answers or any(_field(item, "status") in ("in_progress", "incomplete") for item in answers)
+
+
 def process_stream_chunks(chunks):
     """Process streaming chunks into combined response"""
     if not chunks:
@@ -406,6 +715,7 @@ def process_stream_chunks(chunks):
         
         content_list = []
         reasoning_list = []
+        refusal_list = []
         stream_tool_calls = _StreamToolCalls()
         finish_reason = None
 
@@ -436,9 +746,14 @@ def process_stream_chunks(chunks):
             if not delta:
                 continue
 
-            # Handle content and reasoning
+            # Handle content, refusal and reasoning. A safety refusal arrives
+            # on delta.refusal with content left null (including the synthetic
+            # chunk from a non-streaming completion).
             if hasattr(delta, "content") and delta.content:
                 content_list.append(delta.content)
+            refusal_delta = getattr(delta, "refusal", None)
+            if refusal_delta:
+                refusal_list.append(refusal_delta)
             if hasattr(delta, "reasoning_content") and delta.reasoning_content:
                 reasoning_list.append(delta.reasoning_content)
             
@@ -449,6 +764,7 @@ def process_stream_chunks(chunks):
 
         combined_content = "".join(content_list) if content_list else ""
         combined_reasoning = "".join(reasoning_list) if reasoning_list else None
+        combined_refusal = "".join(refusal_list) if refusal_list else None
 
         # Create ToolCall objects
         processed_tool_calls = []
@@ -470,6 +786,7 @@ def process_stream_chunks(chunks):
         message = ChatCompletionMessage(
             content=combined_content,
             role="assistant",
+            refusal=combined_refusal,
             reasoning_content=combined_reasoning,
             tool_calls=processed_tool_calls if processed_tool_calls else None
         )
@@ -611,13 +928,16 @@ class OpenAIClient:
         """
         check_model_request(getattr(self, "model", None), "openai.chat.completions")
         if self._sync_client is None:
-            OpenAI, _ = _get_openai_classes()
             client_kwargs = {"api_key": self.api_key, "base_url": self.base_url}
             if self.max_retries is not None:
                 client_kwargs["max_retries"] = self.max_retries
             if getattr(self, "timeout", None) is not None:
                 client_kwargs["timeout"] = self.timeout
-            self._sync_client = OpenAI(**client_kwargs)
+
+            def build():
+                OpenAI, _ = _get_openai_classes()
+                return OpenAI(**client_kwargs)
+            self._sync_client = _fast_or_sdk(self, build, is_async=False)
         return self._sync_client
     
     @property
@@ -655,7 +975,6 @@ class OpenAIClient:
             ):
                 self._async_client = None
             if self._async_client is None:
-                _, AsyncOpenAI = _get_openai_classes()
                 client_kwargs = {"api_key": self.api_key, "base_url": self.base_url}
                 if self.max_retries is not None:
                     client_kwargs["max_retries"] = self.max_retries
@@ -668,9 +987,11 @@ class OpenAIClient:
                 # dropped above, that is the *new* loop, so the orphan task
                 # fails with "Event loop is closed" and is logged as
                 # "Task exception was never retrieved".
-                from openai import DefaultAsyncHttpxClient
-                client_kwargs["http_client"] = DefaultAsyncHttpxClient()
-                self._async_client = AsyncOpenAI(**client_kwargs)
+                def build():
+                    _, AsyncOpenAI = _get_openai_classes()
+                    from openai import DefaultAsyncHttpxClient
+                    return AsyncOpenAI(**client_kwargs, http_client=DefaultAsyncHttpxClient())
+                self._async_client = _fast_or_sdk(self, build, is_async=True)
                 self._async_client_loop = running_loop
                 self._async_client_owned = True
             elif (
@@ -693,8 +1014,8 @@ class OpenAIClient:
         prompt: Union[str, List[Dict]], 
         system_prompt: Optional[str] = None,
         chat_history: Optional[List[Dict]] = None,
-        output_json: Optional[BaseModel] = None,
-        output_pydantic: Optional[BaseModel] = None
+        output_json: Optional['_pydantic.BaseModel'] = None,
+        output_pydantic: Optional['_pydantic.BaseModel'] = None
     ) -> Tuple[List[Dict], Union[str, List[Dict]]]:
         """
         Build messages list for OpenAI completion.
@@ -1080,15 +1401,11 @@ class OpenAIClient:
         # Chat Completions takes ``reasoning_effort``; the Responses API takes
         # the same level as ``reasoning: {"effort": ...}``.
         reasoning_effort = kwargs.get("reasoning_effort")
+        if isinstance(reasoning_effort, str):
+            from .model_capabilities import _normalize_gpt6_reasoning_effort
+
+            reasoning_effort = _normalize_gpt6_reasoning_effort(reasoning_effort, model)
         if reasoning_effort:
-            if isinstance(reasoning_effort, str):
-                from .model_capabilities import is_gpt6_luna_model
-                if is_gpt6_luna_model(model):
-                    effort_lower = reasoning_effort.strip().lower()
-                    if effort_lower == "off":
-                        reasoning_effort = "none"
-                    elif effort_lower == "minimal":
-                        reasoning_effort = "low"
             params["reasoning"] = {"effort": reasoning_effort}
 
         # Chat Completions takes ``response_format``; the Responses API takes it
@@ -1267,18 +1584,18 @@ class OpenAIClient:
         so that all downstream code (tool loop, display, callbacks)
         works without modification.
         """
-        status = response.get("status") if isinstance(response, dict) else getattr(response, "status", None)
-        if status == "failed":
+        output_items = _field(response, "output")
+        # No output at all: an error body, HTML or other non-response sent with status 200.
+        if response_failed(response) or output_items is None:
             from .llm import LLMResponseError
-            error = response.get("error") if isinstance(response, dict) else getattr(response, "error", None)
-            code = error.get("code") if isinstance(error, dict) else getattr(error, "code", None)
-            message = error.get("message") if isinstance(error, dict) else getattr(error, "message", None)
+            error = _field(response, "error")
+            code = _field(error, "code")
+            message = _field(error, "message") or f"Provider returned a {_field(response, 'status') or 'malformed'} response."
             label = f"Responses API failed ({code})" if code else "Responses API failed"
-            raise LLMResponseError(f"{label}: {message or 'Provider returned a failed response.'}")
+            raise LLMResponseError(f"{label}: {message}")
         response_text = ""
         tool_calls_list: List[ToolCall] = []
 
-        output_items = (response.get('output') if isinstance(response, dict) else getattr(response, 'output', None)) or []
         for item in output_items:
             item_type = getattr(item, "type", "") if not isinstance(item, dict) else item.get("type", "")
 
@@ -1523,10 +1840,9 @@ class OpenAIClient:
                 except (FileNotFoundError, ValueError):
                     raise
                 except Exception as e:
-                    status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
-                    if status == "failed":
+                    if response_failed(raw):
                         raise
-                    self.logger.warning(f"Responses API streaming failed, falling back: {e}")
+                    self.logger.warning(f"Responses API streaming failed, falling back: {redact_outbound(str(e))}")
                     # Fall through to Chat Completions streaming
             
             # ── Chat Completions streaming path ─────────────────────────
@@ -1689,6 +2005,7 @@ class OpenAIClient:
                                 }
                             ))
             
+            check_stream_end(chunks, self)
             # Emit LAST_TOKEN and STREAM_END events
             if _emit:
                 if last_content_time:
@@ -1706,9 +2023,9 @@ class OpenAIClient:
             return final_response
             
         except Exception as e:
-            status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
             from .error_classifier import _is_fatal_model_error
-            if status == "failed" or _is_fatal_model_error(e):
+            from .llm import LLMResponseError
+            if isinstance(e, LLMResponseError) or response_failed(raw) or _is_fatal_model_error(e):
                 raise
             self.logger.error(f"Error in stream processing: {e}")
             return None
@@ -1747,6 +2064,7 @@ class OpenAIClient:
             ChatCompletion object or None if error
         """
         before_request = kwargs.pop("_before_request", None)
+        wrap_create = kwargs.pop("_wrap_create", lambda create: create)
         raw = None
         # Lazy import StreamEvent types only when needed
         _emit = emit_events and stream_callback is not None
@@ -1780,7 +2098,7 @@ class OpenAIClient:
                         messages, model, temperature, tools, **kwargs
                     )
                     raw = await self._astream_or_fallback(
-                        self.async_client.responses.create,
+                        wrap_create(self.async_client.responses.create),
                         resp_params,
                         model,
                         wrap=False,
@@ -1822,10 +2140,9 @@ class OpenAIClient:
                 except (FileNotFoundError, InterruptedError, ValueError):
                     raise
                 except Exception as e:
-                    status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
-                    if status == "failed":
+                    if response_failed(raw):
                         raise
-                    self.logger.warning(f"Responses API async streaming failed, falling back: {e}")
+                    self.logger.warning(f"Responses API async streaming failed, falling back: {redact_outbound(str(e))}")
                     # Fall through to Chat Completions streaming
             
             # ── Chat Completions streaming path ─────────────────────────
@@ -1836,7 +2153,7 @@ class OpenAIClient:
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             # Create the response stream
             response_stream = await self._astream_or_fallback(
-                self.async_client.chat.completions.create,
+                wrap_create(self.async_client.chat.completions.create),
                 _normalize_chat_params(dict(
                     model=model,
                     messages=messages,
@@ -1985,6 +2302,7 @@ class OpenAIClient:
                                 }
                             ))
             
+            check_stream_end(chunks, self)
             # Emit LAST_TOKEN and STREAM_END events
             if _emit:
                 if last_content_time:
@@ -2004,9 +2322,9 @@ class OpenAIClient:
         except InterruptedError:
             raise
         except Exception as e:
-            status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
             from .error_classifier import _is_fatal_model_error
-            if status == "failed" or _is_fatal_model_error(e):
+            from .llm import LLMResponseError
+            if isinstance(e, LLMResponseError) or response_failed(raw) or _is_fatal_model_error(e):
                 raise
             self.logger.error(f"Error in async stream processing: {e}")
             return None
@@ -2105,10 +2423,15 @@ class OpenAIClient:
             except (FileNotFoundError, ValueError):
                 raise
             except Exception as e:
-                status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
-                if status == "failed":
+                if response_failed(raw):
                     raise
-                self.logger.warning(f"Responses API failed, falling back to Chat Completions: {e}")
+                if not _responses_error_should_fallback(e):
+                    self.logger.error(
+                        "Responses API authentication failed: %s",
+                        redact_outbound(str(e)),
+                    )
+                    raise
+                self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions
 
         # ── Chat Completions path ─────────────────────────────────────
@@ -2132,7 +2455,7 @@ class OpenAIClient:
         try:
             return self.sync_client.chat.completions.create(**_normalize_chat_params(params))
         except Exception as e:
-            self.logger.error(f"Error creating completion: {e}")
+            self.logger.error("Error creating completion: %s", redact_outbound(str(e)))
             raise
     
     async def acreate_completion(
@@ -2161,6 +2484,7 @@ class OpenAIClient:
             ChatCompletion object or async stream iterator
         """
         before_request = kwargs.pop("_before_request", None)
+        wrap_create = kwargs.pop("_wrap_create", lambda create: create)
         # ── Responses API path (non-streaming only) ────────────────────
         if not stream and self._use_responses_api(model):
             raw = None
@@ -2171,15 +2495,20 @@ class OpenAIClient:
                 )
                 if before_request is not None:
                     await before_request()
-                raw = await self.async_client.responses.create(**resp_params)
+                raw = await wrap_create(self.async_client.responses.create)(**resp_params)
                 return self._responses_to_chat_completion(raw)
             except (FileNotFoundError, InterruptedError, ValueError):
                 raise
             except Exception as e:
-                status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
-                if status == "failed":
+                if response_failed(raw):
                     raise
-                self.logger.warning(f"Responses API failed, falling back to Chat Completions: {e}")
+                if not _responses_error_should_fallback(e):
+                    self.logger.error(
+                        "Responses API authentication failed: %s",
+                        redact_outbound(str(e)),
+                    )
+                    raise
+                self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions
 
         # ── Chat Completions path ─────────────────────────────────────
@@ -2203,11 +2532,11 @@ class OpenAIClient:
         try:
             if before_request is not None:
                 await before_request()
-            return await self.async_client.chat.completions.create(**_normalize_chat_params(params))
+            return await wrap_create(self.async_client.chat.completions.create)(**_normalize_chat_params(params))
         except InterruptedError:
             raise
         except Exception as e:
-            self.logger.error(f"Error creating async completion: {e}")
+            self.logger.error("Error creating async completion: %s", redact_outbound(str(e)))
             raise
     
     def chat_completion_with_tools(
@@ -2302,10 +2631,30 @@ class OpenAIClient:
         # Opt-in concurrent execution of a batch of tool calls
         # (ExecutionConfig.parallel_tool_calls); a loop setting, not an API param.
         parallel_tool_calls = bool(kwargs.pop("parallel_tool_calls", False))
+        # Per-turn tool-call budget (ExecutionConfig.max_tool_calls_per_turn);
+        # None keeps the previous unbounded behaviour for direct callers.
+        max_tool_calls_per_turn = kwargs.pop("max_tool_calls_per_turn", None)
+        tool_call_count = 0
         # Agent hook: report each billed call except the final one (F-07).
         usage_callback = kwargs.pop("usage_callback", None)
         rate_limiter = kwargs.pop("rate_limiter", None)
         use_sync_rate_limiter = kwargs.pop("_use_sync_rate_limiter", False)
+        followup_backoff = kwargs.pop("_followup_backoff", None)
+
+        def _wrap_followup(create):
+            # Only retry opening the request. Never replay tools or a partial stream.
+            async def send(**params):
+                attempt = 0
+                while True:
+                    try:
+                        return await create(**params)
+                    except Exception as exc:
+                        if not await followup_backoff(exc, attempt, cancel_token):
+                            raise
+                        if rate_limiter is not None:
+                            await _before_request()
+                        attempt += 1
+            return send
 
         # The verbose display streams even when the caller requested a regular
         # response. Keep its options out of the non-streaming fallback.
@@ -2316,11 +2665,11 @@ class OpenAIClient:
         def _is_cancelled() -> bool:
             return cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()
 
-        def _cancel_with_pending_usage(error: BaseException) -> NoReturn:
-            # The agent accounts for the final response. When cancellation
-            # prevents returning one, report the last billed response here.
+        def _raise_with_pending_usage(error: BaseException) -> NoReturn:
+            # The agent accounts for the final response. When cancellation or a
+            # failed stream prevents returning one, report the last billed response here.
             # A usage callback can raise (for example on a budget breach).
-            # Keep cancellation as the turn outcome and retain the cause.
+            # Keep the error as the turn outcome and retain the cause.
             if usage_callback is not None and _unreported_usage is not None:
                 try:
                     usage_callback(_unreported_usage)
@@ -2343,11 +2692,11 @@ class OpenAIClient:
                         else:
                             await acquire_async()
                     except asyncio.CancelledError as cancelled:
-                        _cancel_with_pending_usage(_RequestLimitCancelled(*cancelled.args))
+                        _raise_with_pending_usage(_RequestLimitCancelled(*cancelled.args))
                 if _is_cancelled():
                     self._last_stop_reason = "cancelled"
                     reason = getattr(cancel_token, "reason", None) or "cancelled"
-                    _cancel_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
+                    _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
 
             kwargs["_before_request"] = _before_request
 
@@ -2383,6 +2732,13 @@ class OpenAIClient:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
                 break
+            # Charge the previous round before acquiring more tokens. Do this
+            # outside the transport fallback so a budget stop ends the turn.
+            if (getattr(rate_limiter, "tokens_per_minute", None) is not None
+                    and usage_callback is not None and _unreported_usage is not None):
+                preceding, _unreported_usage = _unreported_usage, None
+                usage_callback(preceding)
+
             # G2: Mid-run steering - inject pending steering notes before next call.
             _inject_steering(messages)
             # Trigger LLM callback for status/trace output (mirrors the sync
@@ -2404,23 +2760,29 @@ class OpenAIClient:
 
             if stream:
                 # Process as streaming response with formatted tools
-                final_response = await self.process_stream_response_async(
-                    messages=messages,
-                    model=model,
-                    temperature=temperature,
-                    tools=formatted_tools,
-                    start_time=start_time,
-                    console=console,
-                    display_fn=display_fn,
-                    reasoning_steps=reasoning_steps,
-                    stream_callback=stream_callback,
-                    emit_events=emit_events,
-                    **kwargs
-                )
+                try:
+                    final_response = await self.process_stream_response_async(
+                        messages=messages,
+                        model=model,
+                        temperature=temperature,
+                        tools=formatted_tools,
+                        start_time=start_time,
+                        console=console,
+                        display_fn=display_fn,
+                        reasoning_steps=reasoning_steps,
+                        stream_callback=stream_callback,
+                        emit_events=emit_events,
+                        **kwargs
+                    )
+                except InterruptedError:
+                    raise
+                except Exception as error:
+                    _raise_with_pending_usage(error)
             else:
                 # Process as regular non-streaming response
                 if display_fn and console:
                     # When verbose (display_fn provided), use streaming for better UX
+                    response_stream = None
                     try:
                         Live = _get_rich_live()
                         with Live(display_fn("", start_time), console=console, refresh_per_second=4, transient=True) as live:
@@ -2445,6 +2807,7 @@ class OpenAIClient:
                                     full_response_text += chunk.choices[0].delta.content
                                     _live_update(live, display_fn, full_response_text, start_time)
                             
+                            check_stream_end(chunks, self)
                             # Process final response from chunks
                             final_response = process_stream_chunks(chunks)
                         
@@ -2453,7 +2816,12 @@ class OpenAIClient:
                     except InterruptedError:
                         raise
                     except Exception as e:
-                        self.logger.error(f"Error in Live display for async non-streaming: {e}")
+                        # The agent retries a failed request itself. Fall back only for a
+                        # display fault, a broken stream or a server that rejects streaming.
+                        if (followup_backoff and response_stream is None and isinstance(e, _get_openai().APIError)
+                                and getattr(e, "status_code", None) not in (400, 404, 405, 406, 415, 422, 501)):
+                            raise
+                        self.logger.error(f"Error in Live display for async non-streaming: {redact_outbound(str(e))}")
                         # Fallback to regular completion without display
                         final_response = await self.acreate_completion(
                             messages=messages,
@@ -2574,34 +2942,47 @@ class OpenAIClient:
                 # JSON is reported back to the model instead of aborting
                 # the whole run (matches chat_completion_with_tools_stream).
                 _parsed = [(tc, *_extract_tool_call_name_and_args(tc)) for tc in tool_calls]
+                # Same per-turn cap as the LiteLLM loop. Calls over the budget are
+                # not run but still get a tool reply, so no tool_call_id is orphaned.
+                _over_budget = []
+                if max_tool_calls_per_turn is not None:
+                    _room = max(int(max_tool_calls_per_turn) - tool_call_count, 0)
+                    _parsed, _over_budget = _parsed[:_room], _parsed[_room:]
+                    if _over_budget:
+                        self._last_stop_reason = "max_steps"
+                        logger.warning(
+                            f"Tool call limit reached ({max_tool_calls_per_turn}); "
+                            f"skipping {len(_over_budget)} tool call(s)."
+                        )
+                tool_call_count += len(_parsed)
                 _specs = [(n, a, t) for _, n, a, t, e in _parsed if e is None]
 
                 async def _arun_tool(name, args, tcid, _iteration=iteration_count):
-                    # Always trigger callback for tool call tracking (even when verbose=False)
-                    _get_display_tool_call()(f"Calling function: {name}", console=console if verbose else None)
-                    if verbose and console:
-                        console.print(f"[dim]Arguments:[/dim] {args}")
                     # Execute the tool (async) - pass tool_call_id for event correlation.
                     # Capture failures and report them back to the model instead of
                     # aborting the whole run (safe-by-default, matching the streaming
                     # path chat_completion_with_tools_stream).
                     _kw = _durable_iteration_kwargs(execute_tool_fn, _iteration)
+                    _t0 = time.perf_counter()
                     try:
                         if asyncio.iscoroutinefunction(execute_tool_fn):
-                            return await execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
-                        # Run sync function in executor (preserve ContextVars e.g. SessionContext)
-                        from ..trace.context_events import copy_context_to_callable
-                        return await asyncio.get_running_loop().run_in_executor(
-                            None,
-                            copy_context_to_callable(
-                                lambda: execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
-                            ),
-                        )
+                            _res = await execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
+                        else:
+                            # Run sync function in executor (preserve ContextVars e.g. SessionContext)
+                            from ..agent.turn_lock import awaited
+                            from ..trace.context_events import copy_context_to_callable
+                            _res = await asyncio.get_running_loop().run_in_executor(
+                                None,
+                                copy_context_to_callable(awaited(
+                                    lambda: execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
+                                )),
+                            )
+                        return _res, time.perf_counter() - _t0, True
                     except ToolExecutionError:
                         raise
                     except Exception as tool_error:
                         logger.warning(f"Tool '{name}' failed: {tool_error}")
-                        return {"error": str(tool_error)}
+                        return {"error": str(tool_error)}, time.perf_counter() - _t0, False
 
                 if _native_batch_parallel_ok(parallel_tool_calls, _specs):
                     _sem = asyncio.Semaphore(_NATIVE_PARALLEL_TOOL_WORKERS)
@@ -2634,13 +3015,28 @@ class OpenAIClient:
                     
                     # Always trigger callback for tool call tracking (even when verbose=False)
                     display_tool_call_fn = _get_display_tool_call()
-                    tool_result = (
+                    _raw_outcome = (
                         next(_results) if _results is not None
                         else await _arun_tool(function_name, arguments, _tool_call_id)
                     )
-                    if isinstance(tool_result, ToolExecutionError):
-                        _batch_error = _batch_error or tool_result
+                    if isinstance(_raw_outcome, ToolExecutionError):
+                        _batch_error = _batch_error or _raw_outcome
                         continue
+                    if isinstance(_raw_outcome, BaseException):
+                        logger.warning(f"Tool '{function_name}' failed: {_raw_outcome}")
+                        tool_result, _tool_elapsed, _tool_success = (
+                            {"error": str(_raw_outcome)},
+                            0.0,
+                            False,
+                        )
+                    else:
+                        tool_result, _tool_elapsed, _tool_success = _raw_outcome
+                    if (
+                        _tool_success
+                        and isinstance(tool_result, dict)
+                        and tool_result.get("error") is not None
+                    ):
+                        _tool_success = False
 
                     # Parity with the LiteLLM loop: register a deferred handle so
                     # its eventual background value is re-injected, not lost.
@@ -2648,18 +3044,40 @@ class OpenAIClient:
                         tool_result, messages, _tool_call_id, function_name,
                         history_sink=deferred_history_sink,
                     )
+                    _serialized_ok = True
                     try:
-                        results_str = json.dumps(tool_result) if tool_result is not None else "Function returned an empty output"
+                        results_str = (
+                            _serialize_tool_result(tool_result)
+                            if tool_result is not None else "Function returned an empty output"
+                        )
                     except (TypeError, ValueError):
-                        tool_result = {"result": str(tool_result)}
-                        results_str = json.dumps(tool_result)
+                        _serialized_ok = False
+                        if not _has_multimodal_tool_content(tool_result):
+                            tool_result = {"result": str(tool_result)}
+                            results_str = json.dumps(tool_result)
+                        else:
+                            results_str = json.dumps({"result": str(tool_result)})
                     
-                    # Trigger callback with result
-                    display_tool_call_fn(f"Function {function_name} returned: {results_str[:200]}{'...' if len(results_str) > 200 else ''}", console=console if verbose else None)
+                    # Trigger single structured callback with result, timing, and status
+                    _output_preview = f"{results_str[:200]}{'...' if len(results_str) > 200 else ''}"
+                    display_tool_call_fn(
+                        f"Function {function_name} returned: {_output_preview}",
+                        console=console if verbose else None,
+                        tool_name=function_name,
+                        tool_input=arguments if isinstance(arguments, dict) else None,
+                        tool_output=_output_preview,
+                        elapsed_time=_tool_elapsed,
+                        success=_tool_success,
+                    )
                     
                     _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
+                    _tool_result_for_mm = (
+                        _with_media_metadata(tool_result, results_str)
+                        if _serialized_ok
+                        else tool_result
+                    )
                     if not _try_append_multimodal_tool_result(
-                        messages, tool_result, _tc_id,
+                        messages, _tool_result_for_mm, _tc_id,
                         function_name=function_name,
                         deferred_followups=_deferred_media_followups,
                     ):
@@ -2669,11 +3087,21 @@ class OpenAIClient:
                             "content": results_str
                         })
 
+                for _, _skipped_name, _, _skipped_id, _ in _over_budget:
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": _skipped_id,
+                        "content": json.dumps({
+                            "error": f"Tool call limit reached ({max_tool_calls_per_turn} calls); "
+                                     f"'{_skipped_name}' was not run."
+                        }),
+                    })
+
                 if _batch_error is not None:
                     raise _batch_error
                 if _deferred_media_followups:
                     messages.extend(_deferred_media_followups)
-                
+
                 # Continue the loop to allow more tool calls
                 # The model will see tool results and can make additional tool calls
                 # A forcing tool_choice ("required" or a named function) applies to
@@ -2681,7 +3109,14 @@ class OpenAIClient:
                 # round until max_iterations and never produce an answer.
                 if kwargs.get("tool_choice") not in (None, "auto", "none"):
                     kwargs["tool_choice"] = "auto"
+                if max_tool_calls_per_turn is not None and tool_call_count >= int(max_tool_calls_per_turn):
+                    # Budget spent: ask the model to answer from the results so far.
+                    kwargs["tool_choice"] = "none"
 
+                # Either the SDK or the agent owns retrying the next request.
+                # Stacking both budgets retries the same follow-up too many times.
+                if followup_backoff and self.max_retries == 0:
+                    kwargs["_wrap_create"] = _wrap_followup
                 iteration_count += 1
                 if iteration_count >= max_iterations:
                     self._last_stop_reason = "max_steps"
@@ -2817,6 +3252,7 @@ class OpenAIClient:
                                     is_reasoning=True
                                 ))
                 
+                check_stream_end(chunks, self)
                 # Process the complete response to check for tool calls
                 final_response = process_stream_chunks(chunks)
                 
@@ -2852,23 +3288,27 @@ class OpenAIClient:
                         # Handle both ToolCall dataclass and OpenAI object
                         function_name, arguments, _, err = _extract_tool_call_name_and_args(tool_call)
                         if err is not None:
-                            # Preserve original behaviour: only malformed JSON is
-                            # reported to the caller; other errors propagate.
-                            if not isinstance(err, json.JSONDecodeError):
+                            # The model gets bad arguments back; other errors propagate.
+                            if not isinstance(err, (json.JSONDecodeError, TypeError)):
                                 raise err
+                            messages.append({
+                                "role": "tool", "tool_call_id": _field(tool_call, "id"),
+                                "content": json.dumps({"error": f"Invalid arguments JSON: {err}"}),
+                            })
                             if verbose:
                                 yield f"\n[Error parsing arguments for {function_name if function_name is not None else 'unknown function'}: {str(err)}]"
                             continue
                         
                         # Always trigger callback for tool call tracking (even when verbose=False)
                         display_tool_call_fn = _get_display_tool_call()
-                        display_tool_call_fn(f"Calling function: {function_name}", console=None)
                         
                         if verbose:
                             yield f"\n[Calling function: {function_name}]"
                         
                         # Execute the tool with error handling (pass tool_call_id for event correlation)
                         _tool_call_id = tool_call.id if hasattr(tool_call, 'id') else tool_call.get('id')
+                        _tool_t0 = time.perf_counter()
+                        _tool_success = True
                         try:
                             tool_result = execute_tool_fn(
                                 function_name,
@@ -2887,29 +3327,58 @@ class OpenAIClient:
                         except ToolExecutionError:
                             raise
                         except Exception as e:
+                            _tool_success = False
                             tool_result = {"error": str(e)}
                             if verbose:
                                 yield f"\n[Function error: {str(e)}]"
+                        _tool_elapsed = time.perf_counter() - _tool_t0
+                        if (
+                            _tool_success
+                            and isinstance(tool_result, dict)
+                            and tool_result.get("error") is not None
+                        ):
+                            _tool_success = False
                         # Serialize the result separately from execution so a tool
                         # that SUCCEEDS but returns a non-JSON-serializable value
-                        # (datetime, set, bytes, DataFrame, custom object) is not
+                        # (such as bytes or a custom object) is not
                         # misreported as an execution error -- parity with the
                         # sync/async non-streaming loops' (TypeError, ValueError)
                         # fallback.
+                        _serialized_ok = True
                         try:
-                            results_str = json.dumps(tool_result) if tool_result is not None else "Function returned an empty output"
+                            results_str = (
+                                _serialize_tool_result(tool_result)
+                                if tool_result is not None else "Function returned an empty output"
+                            )
                         except (TypeError, ValueError):
-                            tool_result = {"result": str(tool_result)}
-                            results_str = json.dumps(tool_result)
+                            _serialized_ok = False
+                            if not _has_multimodal_tool_content(tool_result):
+                                tool_result = {"result": str(tool_result)}
+                                results_str = json.dumps(tool_result)
+                            else:
+                                results_str = json.dumps({"result": str(tool_result)})
                         
-                        # Trigger callback with result
-                        display_tool_call_fn(f"Function {function_name} returned: {results_str[:200]}{'...' if len(results_str) > 200 else ''}", console=None)
+                        # Trigger single structured callback with result, timing, and status
+                        _output_preview = f"{results_str[:200]}{'...' if len(results_str) > 200 else ''}"
+                        display_tool_call_fn(
+                            f"Function {function_name} returned: {_output_preview}",
+                            console=None,
+                            tool_name=function_name,
+                            tool_input=arguments if isinstance(arguments, dict) else None,
+                            tool_output=_output_preview,
+                            elapsed_time=_tool_elapsed,
+                            success=_tool_success,
+                        )
                         
                         if verbose:
                             yield f"\n[Function result: {results_str}]"
                         
                         _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
-                        _tool_result_for_mm = locals().get('tool_result')
+                        _tool_result_for_mm = (
+                            _with_media_metadata(tool_result, results_str)
+                            if _serialized_ok
+                            else tool_result
+                        )
                         if not _try_append_multimodal_tool_result(
                             messages, _tool_result_for_mm, _tc_id,
                             function_name=function_name,
@@ -2933,13 +3402,14 @@ class OpenAIClient:
             except ToolExecutionError:
                 raise
             except Exception as e:
-                yield f"Error: {str(e)}"
-                break
+                # Error text would pass for the model's answer.
+                logger.error("Tool stream failed: %s", redact_outbound(str(e)))
+                raise
     
     def parse_structured_output(
         self,
         messages: List[Dict[str, Any]],
-        response_format: BaseModel,
+        response_format: '_pydantic.BaseModel',
         model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         **kwargs
@@ -2974,7 +3444,7 @@ class OpenAIClient:
     async def aparse_structured_output(
         self,
         messages: List[Dict[str, Any]],
-        response_format: BaseModel,
+        response_format: '_pydantic.BaseModel',
         model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         **kwargs
@@ -3055,7 +3525,8 @@ def get_openai_client(api_key: Optional[str] = None, base_url: Optional[str] = N
                 normalized_max_retries = int(_env_retries)
             except (TypeError, ValueError):
                 normalized_max_retries = None
-    current_params = (normalized_api_key, normalized_base_url, normalized_max_retries, _env_timeout())
+    current_params = (normalized_api_key, normalized_base_url, normalized_max_retries, _env_timeout(),
+                      _native_flag())
     
     # Thread-safe client creation
     with _global_client_lock:
@@ -3064,3 +3535,7 @@ def get_openai_client(api_key: Optional[str] = None, base_url: Optional[str] = N
             _global_client = OpenAIClient(api_key=api_key, base_url=base_url, max_retries=max_retries)
             _global_client_params = current_params
         return _global_client
+
+
+# Preserve wildcard exports while loading Pydantic on explicit use.
+__all__ = [name for name in globals() if not name.startswith("_")] + ["BaseModel", "ConfigDict"]

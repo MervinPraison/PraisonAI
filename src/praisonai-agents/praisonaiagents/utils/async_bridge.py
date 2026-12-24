@@ -53,6 +53,11 @@ def run_coroutine_from_any_context(coro: Awaitable[T], timeout: Optional[float] 
         >>> result = run_coroutine_from_any_context(my_async_function())
         >>> print(result)  # "hello"
     """
+    from ..agent.turn_lock import awaited
+
+    if timeout is None:
+        coro = awaited(coro)
+
     def _wrapped() -> Awaitable[T]:
         return asyncio.wait_for(coro, timeout) if timeout is not None else coro
 
@@ -138,8 +143,23 @@ def run_coroutine_on_thread_loop(coro: Awaitable[T], timeout: Optional[float] = 
         if not _atexit_registered and threading.current_thread() is threading.main_thread():
             atexit.register(_close_thread_runner)
             _atexit_registered = True
-    wrapped = asyncio.wait_for(coro, timeout) if timeout is not None else coro
+    from ..agent.turn_lock import awaited
+
+    wrapped = asyncio.wait_for(coro, timeout) if timeout is not None else awaited(coro)
     return runner.run(wrapped, context=contextvars.copy_context())
+
+
+def _sync_caller_alone() -> bool:
+    """True inside :func:`run_coroutine_on_thread_loop` while the calling coroutine is
+    the loop's only task, i.e. one sync caller waiting for one result."""
+    runner = getattr(_thread_loop, "runner", None)
+    if runner is None or getattr(_thread_loop, "pid", None) != os.getpid():
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+        return runner.get_loop() is loop and len(asyncio.all_tasks(loop)) == 1
+    except RuntimeError:  # no running loop, or a closed runner
+        return False
 
 
 def is_async_context() -> bool:

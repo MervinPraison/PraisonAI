@@ -36,10 +36,14 @@ Usage:
 
 from __future__ import annotations
 
+import io
 import threading
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Union
 
 from praisonaiagents._logging import get_logger
+
+if TYPE_CHECKING:
+    from .base import ToolResult
 
 logger = get_logger(__name__)
 
@@ -68,15 +72,36 @@ def set_computer_approval(callback: Optional[Callable[[str], bool]]) -> None:
         _approval_callback = callback
 
 
-def _approve(action: str) -> bool:
+def _approve(
+    action: str,
+    tool_name: Optional[str] = None,
+    arguments: Optional[Dict[str, Any]] = None,
+) -> bool:
     with _approval_lock:
         callback = _approval_callback
-    if callback is None:
-        return False
+    if callback is not None:
+        try:
+            return bool(callback(action))
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Computer Use approval callback errored: %s", exc)
+            return False
+
     try:
-        return bool(callback(action))
+        from ..approval import get_approval_registry
+
+        registry = get_approval_registry()
+        if registry._configured_backend(None) is None:
+            return False
+        decision = registry.approve_sync(
+            agent_name=None,
+            tool_name=tool_name or "computer_control",
+            arguments=dict(arguments) if arguments is not None else {"action": action},
+            force=True,
+            interactive=False,
+        )
+        return decision.approved is True
     except Exception as exc:  # pragma: no cover - defensive
-        logger.warning("Computer Use approval callback errored: %s", exc)
+        logger.warning("Computer Use approval registry check errored: %s", exc)
         return False
 
 
@@ -93,7 +118,7 @@ def _get_backend():
 
 # ── tools ────────────────────────────────────────────────────────────────────
 
-def computer_screenshot(path: str = "") -> str:
+def computer_screenshot(path: str = "", return_image: bool = False) -> Union[str, "ToolResult"]:
     """Take a screenshot of the current screen.
 
     Capturing the screen is read-only and never gated.  Saving to disk is a
@@ -104,10 +129,15 @@ def computer_screenshot(path: str = "") -> str:
     Args:
         path: Optional file path to save the screenshot to. When empty, the
             screenshot is captured but not written to disk.
+        return_image: When ``True``, return a multimodal :class:`ToolResult`
+            carrying the captured PNG image bytes alongside the summary text.
+            Defaults to ``False`` (returns a plain ``str`` for backward
+            compatibility).
 
     Returns:
-        A message describing the screenshot size and save path, or an error
-        message when the backend is unavailable or the write is denied.
+        A message describing the screenshot size and save path (or a multimodal
+        ``ToolResult`` when ``return_image=True``), or an error message when
+        the backend is unavailable or the write is denied.
     """
     if path:
         from .path_safety import resolve_inside
@@ -116,7 +146,7 @@ def computer_screenshot(path: str = "") -> str:
         except ValueError as exc:
             return f"Action denied: {exc}"
         action = f"screenshot_save({path!r})"
-        if not _approve(action):
+        if not _approve(action, tool_name="computer_screenshot", arguments={"path": path}):
             return f"Action denied: {action}"
     backend = _get_backend()
     if backend is None:
@@ -126,8 +156,21 @@ def computer_screenshot(path: str = "") -> str:
         width, height = image.size
         if path:
             image.save(path)
-            return f"Screenshot captured ({width}x{height}) and saved to {path}"
-        return f"Screenshot captured ({width}x{height})"
+            msg = f"Screenshot captured ({width}x{height}) and saved to {path}"
+        else:
+            msg = f"Screenshot captured ({width}x{height})"
+        if return_image:
+            buf = io.BytesIO()
+            image.save(buf, format="PNG")
+            png_bytes = buf.getvalue()
+            from .base import image_part, multimodal_content, text_part
+
+            return multimodal_content(
+                text_part(msg),
+                image_part(png_bytes, mime="image/png"),
+                output=msg,
+            )
+        return msg
     except Exception as exc:
         return f"Screenshot failed: {exc}"
 
@@ -152,7 +195,7 @@ def computer_move(x: int, y: int) -> str:
         y: Target Y coordinate in pixels.
     """
     action = f"move({x}, {y})"
-    if not _approve(action):
+    if not _approve(action, tool_name="computer_move", arguments={"x": x, "y": y}):
         return f"Action denied: {action}"
     backend = _get_backend()
     if backend is None:
@@ -173,7 +216,11 @@ def computer_click(x: int, y: int, button: str = "left") -> str:
         button: Mouse button — ``"left"``, ``"right"`` or ``"middle"``.
     """
     action = f"click({x}, {y}, {button})"
-    if not _approve(action):
+    if not _approve(
+        action,
+        tool_name="computer_click",
+        arguments={"x": x, "y": y, "button": button},
+    ):
         return f"Action denied: {action}"
     backend = _get_backend()
     if backend is None:
@@ -192,7 +239,7 @@ def computer_type(text: str) -> str:
         text: The text to type at the current focus.
     """
     action = f"type({text!r})"
-    if not _approve(action):
+    if not _approve(action, tool_name="computer_type", arguments={"text": text}):
         return f"Action denied: {action}"
     backend = _get_backend()
     if backend is None:
@@ -217,7 +264,7 @@ def computer_key(key: str) -> str:
             (e.g. ``"ctrl+c"``).
     """
     action = f"key({key})"
-    if not _approve(action):
+    if not _approve(action, tool_name="computer_key", arguments={"key": key}):
         return f"Action denied: {action}"
     backend = _get_backend()
     if backend is None:
@@ -243,7 +290,11 @@ def computer_scroll(direction: str = "down", amount: int = 3) -> str:
         amount: Number of scroll clicks (positive integer).
     """
     action = f"scroll({direction}, {amount})"
-    if not _approve(action):
+    if not _approve(
+        action,
+        tool_name="computer_scroll",
+        arguments={"direction": direction, "amount": amount},
+    ):
         return f"Action denied: {action}"
     backend = _get_backend()
     if backend is None:

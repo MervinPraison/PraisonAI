@@ -196,3 +196,39 @@ def test_slack_debounce_isolates_conversations_and_clears_ack(monkeypatch, other
     }
     assert bot._session.chat.await_count == bot._send_response_with_media.await_count == 2
     bot._client.reactions_remove.assert_any_await(channel="C1", timestamp="10.1", name="hourglass")
+
+
+@pytest.mark.parametrize("listener", ["message", "app_mention"])
+@pytest.mark.parametrize("is_bot", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+def test_slack_turn_failure_notice_only_replies_to_humans(
+    monkeypatch, tmp_path, listener, is_bot, fails,
+):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    bot, events = _slack_handlers(monkeypatch, "respond_all")
+    bot.config.allow_bots = True
+    bot._self_bot_id = "BSELF"
+    bot._debouncer.debounce = AsyncMock(return_value=SimpleNamespace(final="hello"))
+    if fails:
+        bot._session.chat.side_effect = RuntimeError("offline agent")
+    event = {
+        "user": "U1", "channel": "C1", "channel_type": "im",
+        "ts": "1.0", "text": "<@UBOT> hello",
+    }
+    if is_bot:
+        event["bot_id"] = "BPEER"
+    say = AsyncMock()
+    asyncio.run(events[listener](event, say))
+    bot._session.chat.assert_awaited_once()
+    if fails:
+        bot._send_response_with_media.assert_not_awaited()
+        assert say.await_count == int(not is_bot)
+        if not is_bot:
+            assert say.await_args.kwargs["thread_ts"] == "1.0"
+    else:
+        bot._send_response_with_media.assert_awaited_once()
+        say.assert_not_awaited()

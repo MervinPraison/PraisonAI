@@ -138,6 +138,13 @@ class Resolution:
     # anonymous ``"gateway"`` attribution.
     resolver: Optional[str] = None
 
+    def __post_init__(self) -> None:
+        # Wire adapters can parse external verdicts before constructing a decision.
+        self.approved = self.approved is True
+        self.allow_always = self.approved and self.allow_always is True
+        self.scope_to_agent = self.scope_to_agent is not False
+        self.scope_to_args = self.scope_to_args is not False
+
 
 # ── Durable, scoped allow-list store ─────────────────────────────────
 
@@ -695,6 +702,13 @@ class ExecApprovalManager:
 
     # ── Registration ──────────────────────────────────────────────────
 
+    def _is_always_allowed(self, tool_name: str, arguments: Dict[str, Any], agent_name: str) -> bool:
+        return self.allowlist.allows(
+            agent_id=agent_name or ANY_AGENT,
+            tool_name=tool_name,
+            arg_signature=make_arg_signature(arguments),
+        )
+
     async def register(
         self,
         tool_name: str,
@@ -723,11 +737,7 @@ class ExecApprovalManager:
         """
         # Fast path: already permanently allowed (scoped to this agent, its
         # argument signature, or a legacy global grant).
-        agent_id = agent_name or ANY_AGENT
-        arg_sig = make_arg_signature(arguments)
-        if self.allowlist.allows(
-            agent_id=agent_id, tool_name=tool_name, arg_signature=arg_sig,
-        ):
+        if self._is_always_allowed(tool_name, arguments, agent_name):
             loop = asyncio.get_running_loop()
             future: asyncio.Future = loop.create_future()
             future.set_result(Resolution(approved=True, reason="allow-always"))
@@ -880,7 +890,7 @@ class ExecApprovalManager:
 
         approver = resolution.resolver or "gateway"
 
-        if resolution.allow_always:
+        if resolution.allow_always is True and resolution.approved is True:
             # Scope the grant safely-by-default: to the requesting agent unless
             # the resolver explicitly widened it, and optionally to its
             # argument signature. ``ANY_AGENT`` (a global grant) is only used

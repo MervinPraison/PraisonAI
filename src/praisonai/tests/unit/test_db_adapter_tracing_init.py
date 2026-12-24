@@ -91,7 +91,7 @@ class TestPraisonAIDBTracingInit(unittest.TestCase):
         self.assertFalse(db._initialized)
         
         # Mock _init_stores to simulate successful initialization
-        def mock_init():
+        def mock_init(*_kinds):
             db._state_store = Mock()
             db._initialized = True
         

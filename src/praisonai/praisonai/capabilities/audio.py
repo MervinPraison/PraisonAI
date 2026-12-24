@@ -149,11 +149,12 @@ async def atranscribe(
     See transcribe() for full documentation.
     """
     import litellm
-    
-    # Handle file path
+    from ._file_io import open_binary_file
+
+    # Handle file path (opened off the event loop)
     file_obj = audio
     if isinstance(audio, str):
-        file_obj = open(audio, 'rb')
+        file_obj = await open_binary_file(audio, open)
     
     try:
         # Build kwargs for litellm

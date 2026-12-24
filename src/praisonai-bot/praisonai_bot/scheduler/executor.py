@@ -56,7 +56,7 @@ from typing import (
 if TYPE_CHECKING:
     from praisonaiagents.scheduler import ScheduleRunner, ScheduleJob
     from praisonaiagents.scheduler.models import DeliveryTarget
-    from praisonaiagents.scheduler.protocols import JobConditionProtocol
+    from praisonaiagents.scheduler.protocols import JobConditionProtocol, SessionActivityProtocol
 
     RunPolicy = Any  # optional wrapper ``praisonai.scheduler.run_policy.RunPolicy``
 
@@ -154,6 +154,10 @@ class ScheduledAgentExecutor:
             (or a resolver returning ``None``) to disable gating entirely.
             This is a *cost/efficiency* gate, complementary to the *safety*
             ``run_policy``.
+        session_activity: Optional ``SessionActivityProtocol`` consulted for
+            jobs with ``idle_only``. When the target session is busy or was
+            recently active, the tick is recorded as ``skipped`` with reason
+            ``"session_active"``. ``None`` (default) never skips.
     """
 
     def __init__(
@@ -168,8 +172,12 @@ class ScheduledAgentExecutor:
         condition_resolver: Any = None,
         owner_id: Optional[str] = None,
         lease_seconds: float = 300.0,
+        session_activity: Any = None,
+        _delivery_activity: Optional[Callable[["DeliveryTarget"], "SessionActivityProtocol"]] = None,
     ) -> None:
         self._runner = runner
+        self._session_activity = session_activity
+        self._delivery_activity = _delivery_activity
         self._resolve = agent_resolver
         self._deliver = delivery_handler
         self._on_success = on_success
@@ -221,7 +229,11 @@ class ScheduledAgentExecutor:
                 if atomic_claim:
                     # Release the lease so it does not linger until expiry.
                     try:
-                        self._runner.complete_run(job.id, self._owner_id)
+                        complete = getattr(self._runner, "complete_claim", None)
+                        if callable(complete):
+                            complete(job, self._owner_id)
+                        else:
+                            self._runner.complete_run(job.id, self._owner_id)
                     except Exception as e:  # pragma: no cover - defensive
                         logger.warning(
                             "Failed to release lease for job '%s': %s", job.id, e,
@@ -338,6 +350,12 @@ class ScheduledAgentExecutor:
                 duration=duration,
             )
 
+        # Idle-only gate: do not start a proactive turn while the target
+        # session has a turn in flight or recent activity.
+        skipped = self._skip_active_session(job, started)
+        if skipped is not None:
+            return skipped
+
         # Model-free external-backend action: when the job names a CLI
         # backend, the message runs as one headless turn through that backend
         # — no native agent is resolved and no in-process model turn is taken.
@@ -407,6 +425,44 @@ class ScheduledAgentExecutor:
             if _restore_pin is not None:
                 _restore_pin()
 
+    def _skip_active_session(self, job: "ScheduleJob", started: float) -> Optional[JobResult]:
+        if not self._session_is_idle(job):
+            logger.info("Job '%s' skipped: target session is active", job.id)
+            duration = time.time() - started
+            self._runner.mark_run(
+                job, status="skipped", error="session_active", duration=duration,
+            )
+            return JobResult(
+                job=job, status="skipped", error="session_active", duration=duration,
+            )
+        return None
+
+    def _session_is_idle(self, job: "ScheduleJob") -> bool:
+        """Apply the core idle-only rule, requiring evidence for explicit targets."""
+        if not getattr(job, "idle_only", False):
+            return True
+        bound = getattr(job, "session_target", None) == "main" and bool(getattr(job, "session_id", None))
+        try:
+            from praisonaiagents.scheduler.due import is_session_idle
+        except ImportError:
+            logger.warning(
+                "Job '%s' sets idle_only but praisonaiagents is too old to "
+                "enforce it", job.id,
+            )
+            return not bound
+        try:
+            probe = self._session_activity
+            delivery = getattr(job, "delivery", None)
+            if not bound and self._delivery_activity and getattr(delivery, "session_id", None):
+                probe = self._delivery_activity(delivery)
+            return is_session_idle(job, probe)
+        except Exception as e:
+            logger.warning(
+                "Session activity probe failed for job '%s': %s",
+                job.id, e,
+            )
+            return not bound
+
     async def _run_pinned(
         self, job: "ScheduleJob", agent: Any, message: str, started: float,
     ) -> "JobResult":
@@ -459,6 +515,10 @@ class ScheduledAgentExecutor:
                     job.id, e,
                 )
                 decision = None
+            # A user may have started a turn while the condition ran off-loop.
+            skipped = self._skip_active_session(job, started)
+            if skipped is not None:
+                return skipped
             if decision is not None and not getattr(decision, "run", True):
                 reason = getattr(decision, "reason", None) or "pre-run gate: nothing to do"
                 logger.info("Job '%s' skipped by pre-run gate: %s", job.id, reason)
@@ -535,10 +595,14 @@ class ScheduledAgentExecutor:
         try:
             session_target = getattr(job, "session_target", "isolated")
             delivery = getattr(job, "delivery", None)
-            session_id = (
-                getattr(delivery, "session_id", None)
-                if delivery else None
-            )
+            # Older core releases store a main session on the delivery target.
+            session_id = None
+            explicit_session = None
+            if session_target == "main":
+                explicit_session = getattr(job, "session_id", None)
+                session_id = getattr(
+                    job, "execution_session_id", getattr(delivery, "session_id", None),
+                )
 
             # Build chat kwargs — only pass session_id if the agent
             # actually accepts it (Core SDK's Agent.chat signature does
@@ -549,16 +613,29 @@ class ScheduledAgentExecutor:
                 chat_params = inspect.signature(agent.chat).parameters
             except (TypeError, ValueError):  # C-callable or builtin
                 chat_params = {}
-            supports_session_id = (
-                "session_id" in chat_params
-                or any(p.kind == inspect.Parameter.VAR_KEYWORD
-                       for p in chat_params.values())
+            # Generic kwargs do not establish that an adapter can switch sessions.
+            supports_session_id = "session_id" in chat_params or (
+                not explicit_session and any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in chat_params.values()
+                )
             )
             if supports_session_id:
-                if session_target == "main" and session_id:
-                    chat_kwargs["session_id"] = session_id
-                else:
-                    chat_kwargs["session_id"] = f"cron_{job.id}"
+                chat_kwargs["session_id"] = session_id or f"cron_{job.id}"
+            elif explicit_session:
+                current_session = getattr(agent, "session_id", None)
+                if callable(current_session):
+                    current_session = current_session()
+                elif current_session is None:
+                    current_session = getattr(agent, "_session_id", None)
+                if session_id != current_session:
+                    raise RuntimeError(
+                        f"Session '{session_id}' is unavailable: agent "
+                        f"'{getattr(job, 'agent_id', None) or 'default'}' cannot switch "
+                        "sessions. Use an agent configured with "
+                        "memory=MemoryConfig(session_id=...) for that session, or "
+                        "set session_target='isolated'."
+                    )
 
             chat = agent.chat
             if session_target == "main":
@@ -743,6 +820,10 @@ class ScheduledAgentExecutor:
                     job.id, e,
                 )
                 decision = None
+            # A user may have started a turn while the condition ran off-loop.
+            skipped = self._skip_active_session(job, started)
+            if skipped is not None:
+                return skipped
             if decision is not None and not getattr(decision, "run", True):
                 reason = getattr(decision, "reason", None) or "pre-run gate: nothing to do"
                 logger.info("Backend job '%s' skipped by pre-run gate: %s", job.id, reason)

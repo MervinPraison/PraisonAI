@@ -46,8 +46,9 @@ def test_serve_logs_bound_host(monkeypatch, caplog):
 
 
 def test_cli_default_host_is_loopback():
-    from praisonai.cli.commands.app import app_command
-    host = next(p for p in app_command.params if p.name == "host")
+    from typer.main import get_command
+    from praisonai.cli.commands.app import app
+    host = next(p for p in get_command(app).params if p.name == "host")
     assert host.default == "127.0.0.1"
 
 

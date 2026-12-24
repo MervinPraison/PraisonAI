@@ -1,9 +1,10 @@
 //! Comprehensive Parity Feature Integration Tests
 //!
-//! This example tests all parity features implemented in the Rust SDK.
+//! This example checks that the parity types can be made and the simple functions
+//! answer. It is not proof that every feature works like in Python.
 //! Run with: cargo run --example parity_integration_test
 //!
-//! Set OPENAI_API_KEY environment variable for real API tests.
+//! Set OPENAI_API_KEY to also call the embeddings API.
 
 use praisonai::{
     // Deep Research Types
@@ -356,50 +357,35 @@ fn main() {
     println!("🔢 Test 8: Embedding Functions");
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
-    // Test embed function
-    match embed("Hello, world!", None) {
-        Ok(vec) => {
-            if vec.len() == 1536 {
-                println!("  ✅ embed(): Returns {} dimensional vector", vec.len());
+    // These call the embeddings API, so without a key they must fail.
+    if std::env::var("OPENAI_API_KEY").is_ok_and(|key| !key.is_empty()) {
+        for (name, result) in [
+            ("embed", embed("Hello, world!", None)),
+            ("embedding", embedding("Test text", Some("text-embedding-3-small"))),
+        ] {
+            match result {
+                Ok(vector) if vector.iter().any(|x| *x != 0.0) => {
+                    println!("  ✅ {name}(): {} dimensions", vector.len());
+                    passed += 1;
+                }
+                other => {
+                    println!("  ❌ {name}(): {other:?}");
+                    failed += 1;
+                }
+            }
+        }
+        match embeddings(&["text1", "text2", "text3"], None) {
+            Ok(vectors) if vectors.len() == 3 => {
+                println!("  ✅ embeddings(): Batch of {} vectors", vectors.len());
                 passed += 1;
-            } else {
-                println!("  ❌ embed(): Wrong dimension");
+            }
+            other => {
+                println!("  ❌ embeddings(): {:?}", other.map(|v| v.len()));
                 failed += 1;
             }
         }
-        Err(e) => {
-            println!("  ❌ embed(): Error - {}", e);
-            failed += 1;
-        }
-    }
-
-    // Test embedding function (alias)
-    match embedding("Test text", Some("text-embedding-3-small")) {
-        Ok(vec) => {
-            println!("  ✅ embedding(): Alias works, {} dimensions", vec.len());
-            passed += 1;
-        }
-        Err(e) => {
-            println!("  ❌ embedding(): Error - {}", e);
-            failed += 1;
-        }
-    }
-
-    // Test embeddings function (batch)
-    match embeddings(&["text1", "text2", "text3"], None) {
-        Ok(vecs) => {
-            if vecs.len() == 3 {
-                println!("  ✅ embeddings(): Batch of {} vectors", vecs.len());
-                passed += 1;
-            } else {
-                println!("  ❌ embeddings(): Wrong batch size");
-                failed += 1;
-            }
-        }
-        Err(e) => {
-            println!("  ❌ embeddings(): Error - {}", e);
-            failed += 1;
-        }
+    } else {
+        println!("  ⏭️ Skipped: OPENAI_API_KEY is not set");
     }
 
     // =========================================================================
@@ -515,12 +501,12 @@ fn main() {
 
     match load_plugin("/path/to/plugin") {
         Ok(()) => {
-            println!("  ✅ load_plugin(): Function callable (placeholder)");
-            passed += 1;
+            println!("  ❌ load_plugin(): Claims to have loaded a missing file");
+            failed += 1;
         }
         Err(e) => {
-            println!("  ❌ load_plugin(): Error - {}", e);
-            failed += 1;
+            println!("  ✅ load_plugin(): Refused - {}", e);
+            passed += 1;
         }
     }
 

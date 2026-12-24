@@ -222,53 +222,8 @@ class RecipeHandler:
     
     def _parse_args(self, args: List[str], spec: Dict[str, Any]) -> Dict[str, Any]:
         """Parse command arguments based on spec."""
-        result = {k: v.get("default") for k, v in spec.items()}
-        # Initialize multi-value options as empty lists
-        for k, v in spec.items():
-            if v.get("multi"):
-                result[k] = []
-        positional_keys = [k for k, v in spec.items() if v.get("positional")]
-        positional_idx = 0
-        
-        i = 0
-        while i < len(args):
-            arg = args[i]
-            
-            if arg.startswith("--"):
-                key = arg[2:].replace("-", "_")
-                if key in spec:
-                    if spec[key].get("flag"):
-                        result[key] = True
-                    elif i + 1 < len(args):
-                        # Support multi-value options (--var can be used multiple times)
-                        if spec[key].get("multi"):
-                            result[key].append(args[i + 1])
-                        else:
-                            result[key] = args[i + 1]
-                        i += 1
-                i += 1
-            elif arg.startswith("-") and len(arg) == 2:
-                # Short flag
-                for key, val in spec.items():
-                    if val.get("short") == arg:
-                        if val.get("flag"):
-                            result[key] = True
-                        elif i + 1 < len(args):
-                            if val.get("multi"):
-                                result[key].append(args[i + 1])
-                            else:
-                                result[key] = args[i + 1]
-                            i += 1
-                        break
-                i += 1
-            else:
-                # Positional argument
-                if positional_idx < len(positional_keys):
-                    result[positional_keys[positional_idx]] = arg
-                    positional_idx += 1
-                i += 1
-        
-        return result
+        from ._argspec import parse_spec_args
+        return parse_spec_args(args, spec)
     
     def _parse_agents_spec(self, spec_str: str) -> Dict[str, Dict[str, Any]]:
         """Parse agents specification string.
@@ -649,7 +604,9 @@ class RecipeHandler:
         """Run a recipe."""
         spec = {
             "recipe": {"positional": True, "default": ""},
+            "positional_input": {"positional": True, "default": None},
             "input": {"short": "-i", "default": None},
+            "model": {"default": None},
             "config": {"short": "-c", "default": None},
             "session": {"short": "-s", "default": None},
             "var": {"multi": True},  # --var key=value, can be used multiple times
@@ -693,11 +650,8 @@ class RecipeHandler:
                 input_data = {"input": parsed["input"]}
             else:
                 input_data = {"input": parsed["input"]}
-        
-        # Check for positional input after recipe name
-        remaining_positional = [a for a in args[1:] if not a.startswith("-")]
-        if remaining_positional and not parsed["input"]:
-            input_data = {"input": remaining_positional[0]}
+        elif parsed["positional_input"] is not None:
+            input_data = {"input": parsed["positional_input"]}
         
         # Merge --var key=value pairs into input_data (variables)
         if parsed.get("var"):
@@ -1379,7 +1333,7 @@ OPENAI_API_KEY=your-api-key
             return self.EXIT_SUCCESS
             
         except ImportError:
-            self._print_error("Serve dependencies not installed. Run: pip install praisonai[serve]")
+            self._print_error("Serve dependencies not installed. Run: pip install praisonai[api]")
             return self.EXIT_MISSING_DEPS
         except Exception as e:
             self._print_error(str(e))

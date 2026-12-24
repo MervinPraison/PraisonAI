@@ -1,0 +1,646 @@
+//! Runs the built binary against a local model server.
+
+mod support;
+
+use std::process::Output;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use support::{cli, finish, finish_with_input};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::Command;
+use tokio::time::sleep;
+
+const KEY: &str = "sk-very-secret-key";
+
+/// An OpenAI-compatible server that answers `<model> heard: <last message>`.
+///
+/// Words in the message change what it does: `FAIL` is a rejected request,
+/// `CUT` a truncated answer, `NUMBER` the answer `{"n": 5}`, `SLOW` a pause of 5 s before the last word, `LOST`
+/// a connection that ends half a second after the first words.
+struct Model {
+    url: String,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Model {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(answer(stream, Arc::clone(&seen)));
+            }
+        });
+        Self { url, requests }
+    }
+
+    fn cli(&self, args: &[&str]) -> Command {
+        let mut command = cli(args);
+        command
+            .env("OPENAI_BASE_URL", &self.url)
+            .env("OPENAI_API_KEY", KEY);
+        command
+    }
+
+    async fn run(&self, args: &[&str]) -> Output {
+        finish(self.cli(args).spawn().unwrap()).await
+    }
+
+    /// `(model, last message)` of every request, in order of arrival.
+    fn requests(&self) -> Vec<(String, String)> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| (text(&request["model"]), last_message(request)))
+            .collect()
+    }
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_string()
+}
+
+fn last_message(request: &Value) -> String {
+    text(&request["messages"].as_array().unwrap().last().unwrap()["content"])
+}
+
+/// A client that goes away early is part of some tests, so errors end the reply.
+async fn answer(mut stream: TcpStream, seen: Arc<Mutex<Vec<Value>>>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(&mut stream);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+        if line.trim().is_empty() {
+            break;
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).await?;
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    let message = last_message(&request);
+    let reply = if message.contains("NUMBER") {
+        r#"{"n": 5}"#.to_string()
+    } else {
+        format!("{} heard: {message}", text(&request["model"]))
+    };
+    let streamed = request["stream"] == json!(true);
+    let checked = request.get("response_format").is_some();
+    seen.lock().unwrap().push(request);
+
+    if message.contains("FAIL") {
+        let body = r#"{"error":{"message":"rejected"}}"#;
+        let head = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        return stream.write_all((head + body).as_bytes()).await;
+    }
+    let reason = if message.contains("CUT") {
+        "length"
+    } else {
+        "stop"
+    };
+    // Nothing is shown before it is checked, so there is nothing to stream.
+    assert_eq!(streamed, !checked, "the CLI should stream");
+    if checked {
+        let choice = json!({"message": {"content": reply}, "finish_reason": reason});
+        let body = json!({"choices": [choice]}).to_string();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        );
+        return stream.write_all((head + &body).as_bytes()).await;
+    }
+    stream
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+    let (start, end) = reply.rsplit_once(' ').unwrap();
+    for (piece, pause) in [
+        (start, message.contains("SLOW")),
+        (" ", false),
+        (end, false),
+    ] {
+        let event = json!({"choices": [{"index": 0, "delta": {"content": piece}}]});
+        stream
+            .write_all(format!("data: {event}\n\n").as_bytes())
+            .await?;
+        if message.contains("LOST") {
+            sleep(Duration::from_millis(500)).await;
+            return Ok(());
+        }
+        if pause {
+            sleep(Duration::from_secs(5)).await;
+        }
+    }
+    let event = json!({
+        "choices": [{"index": 0, "delta": {}, "finish_reason": reason}],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 22, "total_tokens": 33}
+    });
+    stream
+        .write_all(format!("data: {event}\n\ndata: [DONE]\n\n").as_bytes())
+        .await
+}
+
+fn out(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n")
+}
+
+fn err(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// A workflow file that is removed with the value.
+struct File(std::path::PathBuf);
+
+impl File {
+    fn new(content: &str) -> Self {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("praisonai-cli-test-{}-{number}.yaml", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, content).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_prints_only_the_answer_on_stdout() {
+    let model = Model::start().await;
+    for args in [
+        &["--model", "m1", "prompt", "hello you"][..],
+        &["prompt", "hello you", "-m", "m1"],
+        &["hello", "you", "-m", "m1"],
+        &["-m", "m1", "-v", "hello you"],
+    ] {
+        let output = model.run(args).await;
+        assert!(output.status.success(), "{args:?}: {}", err(&output));
+        assert_eq!(out(&output), "m1 heard: hello you\n", "{args:?}");
+        let verbose = args.contains(&"-v");
+        assert_eq!(err(&output).contains("22 completion tokens"), verbose);
+        assert_eq!(err(&output).is_empty(), !verbose, "{}", err(&output));
+        assert!(!err(&output).contains(KEY));
+    }
+}
+
+#[tokio::test]
+async fn logs_go_to_stderr_and_rust_log_decides_about_them() {
+    let model = Model::start().await;
+    let mut command = model.cli(&["hello"]);
+    command.env("RUST_LOG", "trace");
+    let output = finish(command.spawn().unwrap()).await;
+    assert!(err(&output).contains("TRACE"), "{}", err(&output));
+    assert!(!err(&output).contains('\u{1b}'), "colour codes in a pipe");
+    assert!(!err(&output).contains(KEY));
+    assert_eq!(out(&output), "gpt-6-luna heard: hello\n");
+}
+
+#[tokio::test]
+async fn a_prompt_that_fails_exits_with_1() {
+    let model = Model::start().await;
+    let output = model.run(&["prompt", "FAIL"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(out(&output), "");
+    assert!(err(&output).contains("rejected"), "{}", err(&output));
+
+    // Nothing to ask, no key, wrong option.
+    let output = model.run(&["prompt", "  "]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(err(&output).contains("prompt is empty"));
+    let output = finish(cli(&["hello"]).spawn().unwrap()).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(err(&output).contains("OPENAI_API_KEY"));
+    let output = model.run(&["--modle", "x", "hello"]).await;
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(model.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_cut_answer_warns_on_stderr() {
+    let model = Model::start().await;
+    let output = model.run(&["CUT"]).await;
+    assert!(output.status.success());
+    assert_eq!(out(&output), "gpt-6-luna heard: CUT\n");
+    assert!(err(&output).contains("cut off at the token limit"));
+}
+
+#[tokio::test]
+async fn an_output_schema_gives_json_or_nothing_on_stdout() {
+    let model = Model::start().await;
+    let schema = json!({
+        "type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"],
+        "additionalProperties": false,
+    });
+    let file = File::new(&schema.to_string());
+    for args in [
+        &["--output-schema", file.path(), "NUMBER"][..],
+        &["prompt", "NUMBER", "--output-schema", file.path()],
+    ] {
+        let output = model.run(args).await;
+        assert!(output.status.success(), "{args:?}: {}", err(&output));
+        assert_eq!(out(&output), "{\"n\": 5}\n");
+    }
+    let format = model.requests.lock().unwrap()[0]["response_format"].clone();
+    assert_eq!(format["json_schema"]["schema"], schema);
+
+    // A cut answer, one that never matches, and schemas that cannot work.
+    let bad = File::new(r#"{"if": {}}"#);
+    let broken = File::new("{");
+    for (args, code, expected) in [
+        (
+            &["CUT NUMBER", "--output-schema", file.path()][..],
+            1,
+            "token limit",
+        ),
+        (&["hello", "--output-schema", file.path()], 1, "JSON"),
+        (&["NUMBER", "--output-schema", bad.path()], 1, "/if"),
+        (
+            &["NUMBER", "--output-schema", broken.path()],
+            1,
+            broken.path(),
+        ),
+        (
+            &["NUMBER", "--output-schema", "/no/such/file"],
+            1,
+            "/no/such/file",
+        ),
+        (
+            &["chat", "--output-schema", file.path()],
+            2,
+            "single prompt",
+        ),
+        (&["--output-schema", file.path()], 2, "needs a prompt"),
+    ] {
+        let output = model.run(args).await;
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{args:?}: {}",
+            err(&output)
+        );
+        assert_eq!(out(&output), "", "{args:?}");
+        assert!(
+            err(&output).contains(expected),
+            "{args:?}: {}",
+            err(&output)
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_answer_is_shown_while_it_arrives() {
+    let model = Model::start().await;
+    let mut child = model.cli(&["SLOW answer"]).spawn().unwrap();
+    let mut start = [0; 16];
+    let stdout = child.stdout.as_mut().unwrap();
+    tokio::time::timeout(Duration::from_secs(4), stdout.read_exact(&mut start))
+        .await
+        .expect("nothing was shown before the answer was complete")
+        .unwrap();
+    assert_eq!(&start, b"gpt-6-luna heard");
+}
+
+#[tokio::test]
+async fn a_closed_stdout_ends_the_command_quietly() {
+    let model = Model::start().await;
+    for args in [&["hello"][..], &["chat"], &["--help"], &[]] {
+        let mut child = model
+            .cli(args)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // As `| head -0` does. The input comes later, so chat meets it too.
+        drop(child.stdout.take());
+        let _ = child.stdin.take().unwrap().write_all(b"hello\n").await;
+        let output = finish(child).await;
+        assert!(output.status.success(), "{args:?}: {:?}", output.status);
+        assert_eq!(err(&output), "", "{args:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_closed_stdout_does_not_hide_a_failure() {
+    let model = Model::start().await;
+    // The run fails after its reader has left in the middle of a line.
+    let mut child = model.cli(&["LOST answer"]).spawn().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut [0; 5]).await.unwrap();
+    drop(stdout);
+    let output = finish(child).await;
+    assert_eq!(output.status.code(), Some(1), "{}", err(&output));
+    assert!(err(&output).starts_with("Error: "), "{}", err(&output));
+
+    // A line of a chat failed before the closed stdout was noticed.
+    let mut command = model.cli(&["chat"]);
+    let mut child = command.stdin(std::process::Stdio::piped()).spawn().unwrap();
+    drop(child.stdout.take());
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"\xff\nhello\n").await.unwrap();
+    drop(stdin);
+    let output = finish(child).await;
+    assert_eq!(output.status.code(), Some(1), "{}", err(&output));
+    assert!(err(&output).contains("1 line(s)"), "{}", err(&output));
+}
+
+#[tokio::test]
+async fn chat_ends_with_its_input() {
+    let model = Model::start().await;
+    let output = model.run(&["chat"]).await;
+    assert!(output.status.success());
+    assert_eq!((out(&output), err(&output)), (String::new(), String::new()));
+
+    // The last line needs no line break, and blank lines are not sent.
+    let output = finish_with_input(&mut model.cli(&["chat"]), b"\n  \r\none\n\ntwo").await;
+    assert!(output.status.success());
+    assert_eq!(
+        out(&output),
+        "gpt-6-luna heard: one\ngpt-6-luna heard: two\n"
+    );
+}
+
+#[tokio::test]
+async fn chat_remembers_clears_and_exits() {
+    let model = Model::start().await;
+    for word in ["exit", "quit", "/exit", "/quit"] {
+        let input = format!("one\ntwo\n/help\n/clear\nthree\n{word}\nnever\n");
+        let output =
+            finish_with_input(&mut model.cli(&["chat", "-m", "m"]), input.as_bytes()).await;
+        assert!(output.status.success());
+        assert_eq!(out(&output), "m heard: one\nm heard: two\nm heard: three\n");
+    }
+    let lengths: Vec<_> = model.requests.lock().unwrap()[..3]
+        .iter()
+        .map(|request| request["messages"].as_array().unwrap().len())
+        .collect();
+    // System message and question; plus one turn; nothing after /clear.
+    assert_eq!(lengths, [2, 4, 2]);
+}
+
+#[tokio::test]
+async fn a_failed_turn_does_not_end_the_chat() {
+    let model = Model::start().await;
+    let output = finish_with_input(&mut model.cli(&["chat"]), b"\xff\xfe\nFAIL\nlast\n").await;
+    assert_eq!(out(&output), "gpt-6-luna heard: last\n");
+    assert!(err(&output).contains("not valid UTF-8"), "{}", err(&output));
+    assert!(err(&output).contains("rejected"), "{}", err(&output));
+    // A script must be able to tell that something is missing.
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_ends_a_chat_without_a_terminal() {
+    let model = Model::start().await;
+    let mut child = model
+        .cli(&["chat"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Kept open: the program must not wait for more input to end.
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"SLOW answer\n").await.unwrap();
+    while model.requests().is_empty() {
+        sleep(Duration::from_millis(20)).await;
+    }
+    interrupted(child).await;
+}
+
+/// Send Ctrl-C, which has to end the program soon.
+#[cfg(unix)]
+async fn interrupted(child: tokio::process::Child) {
+    let pid = child.id().unwrap().to_string();
+    let killed = Command::new("kill").args(["-INT", &pid]).status().await;
+    assert!(killed.unwrap().success());
+    let started = std::time::Instant::now();
+    let output = finish(child).await;
+    assert_eq!(output.status.code(), Some(130), "{}", err(&output));
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// The readers keep their pipes open but stop reading, like a paused pager.
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_ends_a_chat_whose_output_is_stuck() {
+    let model = Model::start().await;
+    // Both are more than a pipe holds: a long answer, and many error messages.
+    let question = [b"x ".repeat(200_000), b"\n".to_vec()].concat();
+    for (input, on_stdout) in [(question, true), (b"\xff\n".repeat(20_000), false)] {
+        let mut child = model
+            .cli(&["chat"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // Kept open, and in the background: the program may not read it all.
+        let writing = tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+            std::future::pending::<()>().await;
+        });
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let first = if on_stdout {
+            stdout.read_u8().await
+        } else {
+            stderr.read_u8().await
+        };
+        first.unwrap();
+        // Enough to fill the pipe.
+        sleep(Duration::from_millis(500)).await;
+        interrupted(child).await;
+        writing.abort();
+    }
+}
+
+const TWO_AGENTS: &str = "
+agents:
+  - name: writer
+    role: Content writer
+    instructions: Write clearly.
+  - name: researcher
+    model: big
+";
+
+#[tokio::test]
+async fn steps_run_in_order_with_their_agent_and_the_previous_output() {
+    let model = Model::start().await;
+    for (steps, step, action) in [("steps", "name", "action"), ("workflow", "step", "task")] {
+        let file = File::new(&format!(
+            "{TWO_AGENTS}
+{steps}:
+  - {step}: research
+    agent: researcher
+    {action}: Find facts
+  - agent: writer
+    {action}: Write it
+"
+        ));
+        model.requests.lock().unwrap().clear();
+        let output = model.run(&["run", file.path(), "-m", "small"]).await;
+        assert!(output.status.success(), "{}", err(&output));
+
+        let second = "Write it\n\nPrevious output:\nbig heard: Find facts";
+        assert_eq!(
+            model.requests(),
+            [
+                ("big".to_string(), "Find facts".to_string()),
+                ("small".to_string(), second.to_string()),
+            ]
+        );
+        assert_eq!(out(&output), format!("small heard: {second}\n"));
+        assert_eq!(err(&output), "");
+        let system = text(&model.requests.lock().unwrap()[1]["messages"][0]["content"]);
+        assert!(system.contains("Content writer") && system.contains("Write clearly."));
+    }
+}
+
+#[tokio::test]
+async fn a_failed_step_ends_the_workflow() {
+    let model = Model::start().await;
+    let file = File::new(&format!(
+        "{TWO_AGENTS}
+steps:
+  - {{agent: researcher, action: FAIL}}
+  - {{agent: writer, action: never}}
+"
+    ));
+    let output = model.run(&["run", file.path()]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(out(&output), "");
+    assert!(
+        err(&output).contains("step 1 (researcher) failed"),
+        "{}",
+        err(&output)
+    );
+    assert_eq!(model.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn parallel_steps_are_independent_and_a_failure_is_not_hidden() {
+    let model = Model::start().await;
+    let file = File::new(&format!(
+        "process: parallel
+{TWO_AGENTS}
+steps:
+  - {{agent: researcher, action: FAIL}}
+  - {{agent: writer, action: Write it}}
+"
+    ));
+    let output = model.run(&["run", file.path()]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(out(&output), "## writer\ngpt-6-luna heard: Write it\n\n");
+    assert!(
+        err(&output).contains("step 1 (researcher) failed"),
+        "{}",
+        err(&output)
+    );
+}
+
+#[tokio::test]
+async fn agents_without_steps_each_run_once() {
+    let model = Model::start().await;
+    let file = File::new(TWO_AGENTS);
+    let output = model.run(&["run", file.path()]).await;
+    assert!(output.status.success(), "{}", err(&output));
+    let models: Vec<_> = model
+        .requests()
+        .into_iter()
+        .map(|(model, _)| model)
+        .collect();
+    assert_eq!(models, ["gpt-6-luna", "big"]);
+}
+
+#[tokio::test]
+async fn a_wrong_workflow_file_is_rejected_before_any_model_call() {
+    let model = Model::start().await;
+    let step = "steps: [{agent: writer, action: go}]";
+    for (content, expected) in [
+        (String::new(), "the file is empty"),
+        ("# nothing\n---\n".to_string(), "the file is empty"),
+        ("name: x".to_string(), "missing field `agents`"),
+        ("agents: []".to_string(), "`agents` is empty"),
+        (format!("process: paralell\n{TWO_AGENTS}"), "`paralell`"),
+        (format!("process: paralell\n{TWO_AGENTS}"), "line 1"),
+        (
+            format!("process: hierarchical\n{TWO_AGENTS}"),
+            "not supported",
+        ),
+        (format!("{TWO_AGENTS}\nstep: []"), "unknown field `step`"),
+        (format!("agents: [{{name: a, goal: b}}]\n{step}"), "`goal`"),
+        (
+            format!("{TWO_AGENTS}\nsteps: [{{agent: writer}}]"),
+            "`action`",
+        ),
+        (
+            format!("{TWO_AGENTS}\nsteps: [{{agent: editor, action: go}}]"),
+            "no agent \"editor\"",
+        ),
+        (
+            format!("{TWO_AGENTS}{step}\nworkflow: []"),
+            "duplicate field",
+        ),
+        (
+            "agents: [{name: a}, {name: a}]".to_string(),
+            "defined twice",
+        ),
+        ("agents: [{name: ' '}]".to_string(), "`name` is blank"),
+        ("agents: [{name: a, model: ''}]".to_string(), "model name"),
+        (
+            "agents: [{name: a, tools: [web]}]".to_string(),
+            "tools [\"web\"]",
+        ),
+    ] {
+        let file = File::new(&content);
+        let output = model.run(&["run", file.path()]).await;
+        assert_eq!(output.status.code(), Some(1), "{content}");
+        assert!(
+            err(&output).contains(expected),
+            "{expected}: {}",
+            err(&output)
+        );
+        assert_eq!(out(&output), "");
+    }
+    let output = model.run(&["run", "no-such-file.yaml"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(err(&output).contains("no-such-file.yaml"));
+    assert!(model.requests().is_empty());
+}
+
+#[tokio::test]
+async fn the_documented_workflow_files_run() {
+    let model = Model::start().await;
+    let example = include_str!("../../examples/workflow.yaml");
+    // Git may check the file out with CRLF.
+    let guide = include_str!("../../AGENTS.md").replace("\r\n", "\n");
+    let guide = guide
+        .split("```yaml\n# agents.yaml\n")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .expect("AGENTS.md documents the workflow format");
+    for content in [example, guide] {
+        let file = File::new(content);
+        let output = model.run(&["run", file.path()]).await;
+        assert!(output.status.success(), "{}", err(&output));
+    }
+}

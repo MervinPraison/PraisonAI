@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { XMLParser } from 'fast-xml-parser';
+import type { XMLParser } from 'fast-xml-parser';
 import { BaseTool } from './base';
 
 export interface ArxivPaper {
@@ -15,14 +15,19 @@ export interface ArxivPaper {
 export class ArxivSearchTool extends BaseTool<{ query: string; maxResults?: number }, ArxivPaper[]> {
   name = 'arxiv-search';
   description = 'Search for academic papers on arXiv';
-  private parser: XMLParser;
+  private _parser: Promise<XMLParser> | null = null;
 
-  constructor() {
-    super();
-    this.parser = new XMLParser({
-      ignoreAttributes: false,
-      attributeNamePrefix: '@_'
-    });
+  /** The XML parser is loaded on the first search, not when the package is imported. */
+  private getParser(): Promise<XMLParser> {
+    if (!this._parser) {
+      this._parser = import('fast-xml-parser').then(({ XMLParser: Parser }) => new Parser({
+        ignoreAttributes: false,
+        attributeNamePrefix: '@_'
+      }));
+      // A failed load is retried on the next search instead of being cached.
+      this._parser.catch(() => { this._parser = null; });
+    }
+    return this._parser;
   }
 
   async run(params: { query: string; maxResults?: number }): Promise<ArxivPaper[]> {
@@ -37,7 +42,7 @@ export class ArxivSearchTool extends BaseTool<{ query: string; maxResults?: numb
         }
       });
 
-      const parsed = this.parser.parse(response.data);
+      const parsed = (await this.getParser()).parse(response.data);
       const entries = parsed.feed.entry;
 
       if (!entries) {

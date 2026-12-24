@@ -8,6 +8,16 @@ import pytest
 
 from praisonaiagents import Agent
 
+
+@pytest.fixture(autouse=True)
+def litellm_installed(monkeypatch):
+    """These cases pin the litellm route; with litellm absent a bare model with
+    base_url= takes the built-in client instead (test_base_url_without_litellm)."""
+    import importlib.util
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name, *a, **k: object() if name == "litellm" else real(name, *a, **k))
+
 OPTS = {"metrics": False, "max_iter": 20, "web_search": None, "web_fetch": None,
         "prompt_caching": None, "claude_memory": None}
 

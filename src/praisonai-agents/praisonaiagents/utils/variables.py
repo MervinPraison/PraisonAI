@@ -161,8 +161,10 @@ class VariableProviderRegistry:
             
             if isinstance(provider, DynamicVariableProvider):
                 self._providers[name] = provider
+                self._functions.pop(name, None)
             elif callable(provider):
                 self._functions[name] = provider
+                self._providers.pop(name, None)
             else:
                 raise TypeError(f"Expected DynamicVariableProvider or callable, got {type(provider)}")
     
@@ -247,8 +249,8 @@ def substitute_variables(text: str, variables: Dict[str, Any]) -> str:
     This is the canonical, DRY implementation used by all workflow modules.
     
     Resolution order:
-    1. Dynamic variable providers ({{now}}, {{today}}, {{uuid}}, etc.)
-    2. Static variables from the provided variables dict
+    1. Static variables from the provided variables dict (explicit wins)
+    2. Dynamic variable providers ({{now}}, {{today}}, {{uuid}}, etc.)
     3. Keep original placeholder if not found
     
     Args:
@@ -269,21 +271,23 @@ def substitute_variables(text: str, variables: Dict[str, Any]) -> str:
     def replace(match):
         var_name = match.group(1).strip()
         
-        # First check dynamic providers (only simple names, not dot notation)
-        if "." not in var_name and provider_registry.has(var_name):
-            return str(provider_registry.resolve(var_name))
-        
-        # Then check static variables with dot notation traversal
+        # First check the caller's variables, with dot notation traversal
         # e.g. {{user.name}} -> variables["user"]["name"]
-        parts = var_name.split(".")
         value = variables
-        for part in parts:
+        for part in var_name.split("."):
             if isinstance(value, dict) and part in value:
                 value = value[part]
             else:
-                # Keep original if any segment is not found
-                return match.group(0)
-        return str(value)
+                break
+        else:
+            return str(value)
+
+        # Then fall back to dynamic providers (only simple names)
+        if "." not in var_name and provider_registry.has(var_name):
+            return str(provider_registry.resolve(var_name))
+
+        # Keep original placeholder if not found
+        return match.group(0)
     
     # Support both {{var}} and {{var.property}} patterns  
     return re.sub(r'\{\{([\w.]+)\}\}', replace, text)

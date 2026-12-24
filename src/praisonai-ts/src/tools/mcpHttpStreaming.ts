@@ -1,7 +1,8 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+// Types only: the SDK (and the zod/ajv it pulls in) is loaded when a client connects.
+import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { MCPTool, MCPToolInfo } from './mcpSse';
-import { createToolDiscoveryClient } from '../utils/mcp-pagination';
+import { createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools } from '../utils/mcp-pagination';
 
 interface ToolDefinition {
   name: string;
@@ -95,17 +96,18 @@ export class MCPHttpStreaming implements Iterable<MCPTool> {
     }
   }
 
-  async initialize(): Promise<void> {
-    if (this.client) {
-      if (this.debug) console.log('MCP HTTP-Streaming client already initialized');
-      return;
-    }
-    
+  private readonly setConnected = createMcpLifecycle(signal => this.openClient(signal), () => this.closeClient());
+
+  initialize(): Promise<void> {
+    return this.setConnected(true);
+  }
+
+  private async openClient(signal: AbortSignal): Promise<void> {
     try {
+      const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
       this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
       const transport = new HTTPStreamingTransport(new URL(this.url));
-      await this.client.connect(transport);
-      const { tools } = await this.client.listTools();
+      const { tools } = await discoverMcpTools(this.client, transport, signal);
       this.tools = tools.map((t: ToolDefinition) => new MCPTool({
         name: t.name,
         description: t.description,
@@ -130,17 +132,21 @@ export class MCPHttpStreaming implements Iterable<MCPTool> {
     return this.tools.map(t => t.toOpenAITool());
   }
 
-  async close(): Promise<void> {
-    if (this.client) {
+  close(): Promise<void> {
+    return this.setConnected(false);
+  }
+
+  private async closeClient(): Promise<void> {
+    const client = this.client;
+    this.client = null;
+    this.tools = [];
+    if (client) {
       try {
-        await this.client.close();
+        await client.close();
       } catch (error) {
         if (this.debug) {
           console.warn('Error closing MCP HTTP-Streaming client:', error);
         }
-      } finally {
-        this.client = null;
-        this.tools = [];
       }
     }
   }

@@ -9,9 +9,10 @@ from typing import Optional, Dict, Any
 
 from praisonai_code.cli.configuration.credentials import CredentialStore
 from praisonai_code.llm.env import (
-    resolve_llm_endpoint,
+    DEFAULT_FALLBACK_MODEL,
     LLMEndpoint,
-    default_model_for_available_provider,
+    _first_configured_provider,
+    resolve_llm_endpoint,
 )
 
 
@@ -293,7 +294,9 @@ def is_configured(model: Optional[str] = None) -> bool:
 
     explicit_model = model is not None
     if model is None:
-        model = default_model_for_available_provider()
+        # Credential availability depends on the provider, independent of model ranking.
+        configured = _first_configured_provider()
+        model = configured[1] if configured else DEFAULT_FALLBACK_MODEL
 
     ollama_host = _ollama_host_for_model(model) if explicit_model else None
     if ollama_host is not None:

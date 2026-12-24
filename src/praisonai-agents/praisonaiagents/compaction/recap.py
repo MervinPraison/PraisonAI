@@ -82,8 +82,8 @@ def build_recap(
 
     The rendered block is bounded to ``max_chars`` so a large persisted summary
     can never overflow a delivery channel (e.g. Telegram's 4096-char message
-    limit) or flood a terminal; the recent tail is always preserved and the
-    (older) summary is what gets trimmed, keeping the most relevant context.
+    limit) or flood a terminal; the older summary is trimmed first,
+    followed by the oldest tail entries if the tail itself exceeds the cap.
 
     Args:
         history: The conversation messages (not modified).
@@ -95,7 +95,8 @@ def build_recap(
         A short, human-readable recap block, or a "nothing yet" note.
     """
     if not history:
-        return "Nothing to recap yet — this session has no messages."
+        note = "Nothing to recap yet — this session has no messages."
+        return note[:max_chars] if max_chars and max_chars > 0 else note
 
     summary_text = _persisted_summary(history) or _naive_summary(history)
 
@@ -110,6 +111,21 @@ def build_recap(
             tail_lines.append(f"• {role}: {snippet}")
 
     header = f"📌 {RECAP_HEADER}"
+
+    if max_chars and max_chars > 0 and tail_lines:
+        # Even without a summary, a large tail can exhaust the entire cap.
+        # Retain a contiguous suffix, preferring the newest complete turns.
+        remaining = max_chars - len(header) - len("\nRecent:")
+        start = len(tail_lines)
+        for line in reversed(tail_lines):
+            if len(line) + 1 > remaining:
+                break
+            remaining -= len(line) + 1
+            start -= 1
+        if start == len(tail_lines):
+            # No complete turn fits. Prefer recent content over framing.
+            return tail_lines[-1][:max_chars]
+        tail_lines = tail_lines[start:]
 
     if max_chars and max_chars > 0 and summary_text:
         # Reserve room for the header, the recent tail, and joining newlines so
@@ -132,4 +148,5 @@ def build_recap(
     if tail_lines:
         parts.append("Recent:")
         parts.extend(tail_lines)
-    return "\n".join(parts)
+    rendered = "\n".join(parts)
+    return rendered[:max_chars] if max_chars and max_chars > 0 else rendered

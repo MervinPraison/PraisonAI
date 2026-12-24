@@ -103,7 +103,7 @@ export async function embed(
       try {
         return await embedWithAISDK(text, modelString, options);
       } catch (error: any) {
-        if (preferredBackend === 'ai-sdk') {
+        if (preferredBackend === 'ai-sdk' || options.abortSignal?.aborted) {
           throw error;
         }
         // Fall through to native
@@ -137,7 +137,7 @@ export async function embedMany(
       try {
         return await embedManyWithAISDK(texts, modelString, options);
       } catch (error: any) {
-        if (preferredBackend === 'ai-sdk') {
+        if (preferredBackend === 'ai-sdk' || options.abortSignal?.aborted) {
           throw error;
         }
         // Fall through to native
@@ -326,6 +326,10 @@ async function embedWithNative(
     model: modelId,
     input: text,
     ...(options.dimensions !== undefined ? { dimensions: options.dimensions } : {}),
+  }, {
+    signal: options.abortSignal,
+    headers: options.headers,
+    maxRetries: options.maxRetries,
   });
   
   return {
@@ -352,6 +356,10 @@ async function embedManyWithNative(
     model: modelId,
     input: texts,
     ...(options.dimensions !== undefined ? { dimensions: options.dimensions } : {}),
+  }, {
+    signal: options.abortSignal,
+    headers: options.headers,
+    maxRetries: options.maxRetries,
   });
   
   // Sort by index to ensure correct order

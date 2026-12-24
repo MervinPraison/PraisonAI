@@ -208,6 +208,19 @@ class MemoryMixin:
                 owned.append(msg)
             return True
 
+    def _remove_unanswered_prompt(self, start, content):
+        """Remove a stream's own user message, added at ``start`` or later.
+
+        Everything else stays: another turn, or a deferred tool result, may have
+        added messages since.
+        """
+        with self._history_lock:
+            for i in range(start, len(self.chat_history)):
+                message = self.chat_history[i]
+                if message.get("role") == "user" and message.get("content") == content:
+                    del self.chat_history[i]
+                    return
+
     def _get_chat_history_length(self):
         """Thread-safe method to get chat history length."""
         with self._history_lock:
@@ -330,6 +343,10 @@ class MemoryMixin:
             self.chat_history = []
             # Reset auto-save index to prevent stale index causing message loss
             self._auto_save_last_index = 0
+            # A new conversation starts a fresh tool-loop window: identical tool
+            # calls in earlier, independent conversations are not a loop.
+            if getattr(self, "_loop_detector_history", None):
+                self._loop_detector_history.clear()
 
     def prune_history(self, keep_last: int = 5) -> int:
         """
@@ -478,6 +495,10 @@ class MemoryMixin:
     def _is_ephemeral(self) -> bool:
         """True while this agent is inside an ``ephemeral()`` block."""
         return any(a is self for a in _ephemeral_agents.get())
+
+    def _memory_writes_disabled(self) -> bool:
+        """True for eval copies and inside ``ephemeral()``: recall works, writes do not."""
+        return bool(getattr(self, "_memory_read_only", False)) or self._is_ephemeral()
 
     def _init_db_session(self):
         """Initialize DB session if db adapter is provided (lazy, first chat only)."""
@@ -1059,6 +1080,16 @@ class MemoryMixin:
         except Exception as e:
             logger.debug(f"Session stats persist skipped: {e}")
 
+    def _bind_channel_session(self, session_id: str) -> None:
+        """Bind a fresh channel clone before it opens any conversation state."""
+        if self._session_store_initialized or self._db_initialized or self.chat_history:
+            raise RuntimeError("Cannot bind a channel session after the agent has started")
+        self._session_id = session_id
+        if self._history_enabled:
+            self._history_session_id = session_id
+        if self.auto_save:
+            self.auto_save = session_id
+
     def session_id(self) -> Optional[str]:
         """Get the current session ID."""
         return self._session_id
@@ -1083,9 +1114,9 @@ class MemoryMixin:
             user_message: The user's input message
             assistant_response: The agent's response
         """
-        if not self._auto_memory or not self._memory_instance:
+        if not self._auto_memory or not self._memory_instance or self._memory_writes_disabled():
             return
-        
+
         try:
             from ..memory.auto_memory import AutoMemory
             # Lazy-create AutoMemory wrapper on first use
@@ -1094,7 +1125,8 @@ class MemoryMixin:
                     self._auto_memory_instance = AutoMemory(
                         self._memory_instance,
                         enabled=True,
-                        verbose=1 if getattr(self, 'verbose', False) else 0
+                        verbose=1 if getattr(self, 'verbose', False) else 0,
+                        metadata=self._turn_memory_metadata(),
                     )
             self._auto_memory_instance.process_interaction(
                 user_message=str(user_message),
@@ -1102,6 +1134,13 @@ class MemoryMixin:
             )
         except Exception as e:
             logger.warning("Auto-memory extraction failed for agent %s: %s", getattr(self, "name", None), e)
+
+    def _turn_memory_metadata(self) -> dict:
+        """Agent, user and session of records written after a turn, as recall filters them."""
+        return _memory_write_metadata(
+            getattr(self, "_memory_config", None),
+            {"agent_id": getattr(self, "agent_id", getattr(self, "name", None))},
+        )
 
     def _persist_memory_turn(self, user_message: str, assistant_response: str):
         """Persist a raw conversation turn to the memory store.
@@ -1125,17 +1164,14 @@ class MemoryMixin:
         (AGENTS.md §4.5). On the sync path (no running loop) it writes inline.
         """
         memory = getattr(self, "_memory_instance", None)
-        if memory is None or not assistant_response:
+        if memory is None or not assistant_response or self._memory_writes_disabled():
             return
         long_store = getattr(memory, "store_long_term", None) or getattr(memory, "add_long_term", None)
         short_store = getattr(memory, "store_short_term", None) or getattr(memory, "add_short_term", None)
         if long_store is None and short_store is None:
             return
         text = f"User: {user_message}\nAssistant: {assistant_response}"
-        metadata = _memory_write_metadata(
-            getattr(self, "_memory_config", None),
-            {"agent_id": getattr(self, "agent_id", getattr(self, "name", None))},
-        )
+        metadata = self._turn_memory_metadata()
 
         def _do_store():
             # Write each tier under its own guard. The two tiers are independent
@@ -1178,8 +1214,7 @@ class MemoryMixin:
         (persona, insights, patterns) from the conversation. No-op when learning
         is disabled or mode is not AGENTIC.
         """
-        # Quick exit if no learn config or mode is not AGENTIC
-        if not self._learn_config:
+        if not self._learn_config or self._memory_writes_disabled():
             return
         
         # Check if mode is AGENTIC (auto-extract learnings)

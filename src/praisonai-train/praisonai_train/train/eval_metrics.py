@@ -39,6 +39,7 @@ precision, recall, F1 and support.
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -159,11 +160,30 @@ def token_f1(pred: Any, ref: Any) -> float:
     return 2 * precision * recall / (precision + recall)
 
 
+def _has_finite_numbers(value: Any) -> bool:
+    pending = [value]
+    visited = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, float) and not math.isfinite(item):
+            return False
+        if isinstance(item, (dict, list, tuple)) and id(item) not in visited:
+            visited.add(id(item))
+            pending.extend(item.values() if isinstance(item, dict) else item)
+    return True
+
+
+def _parse_finite_float(literal: str) -> float:
+    value = float(literal)
+    if not math.isfinite(value):
+        raise ValueError("JSON numbers must be finite")
+    return value
+
+
 def parse_json(text: Any, allow_fence: bool = True) -> Tuple[bool, Any]:
-    """(parsed?, value). A ```json fence around the text is allowed unless
-    `allow_fence` is False."""
+    """(parsed?, value). Allow JSON fences unless disabled, and require finite numbers."""
     if isinstance(text, (dict, list)):
-        return True, text
+        return (True, text) if _has_finite_numbers(text) else (False, None)
     if not isinstance(text, str):
         return False, None
     s = text.strip()
@@ -171,20 +191,31 @@ def parse_json(text: Any, allow_fence: bool = True) -> Tuple[bool, Any]:
     if m:
         s = m.group(1).strip()
     try:
-        return True, json.loads(s)
-    except (ValueError, TypeError):
+        # Check tokens before the decoder can discard an earlier duplicate key.
+        value = json.loads(s, parse_float=_parse_finite_float, parse_constant=_parse_finite_float)
+    except (ValueError, TypeError, RecursionError):
         return False, None
+    return True, value
+
+
+def _object_key_segment(key: Any) -> str:
+    """Encode a key without colliding with path separators, list indices, or markers."""
+    segment = str(key)
+    if segment in ("$", "*") or (segment.isascii() and segment.isdecimal()):
+        return f"\\{segment}"
+    return segment.replace("\\", "\\\\").replace(".", "\\.")
 
 
 def flatten_fields(value: Any, prefix: str = "") -> Dict[str, Any]:
     """Leaf values by dotted path: {"a": {"b": 1}, "c": [2]} -> {"a.b": 1, "c.0": 2}.
 
+    Object keys escape backslashes, dots, and reserved path segments with a backslash.
     An empty dict or list is itself a leaf, so it is still compared.
     """
     out: Dict[str, Any] = {}
     if isinstance(value, dict) and value:
         for k, v in value.items():
-            out.update(flatten_fields(v, f"{prefix}{k}."))
+            out.update(flatten_fields(v, f"{prefix}{_object_key_segment(k)}."))
     elif isinstance(value, list) and value:
         for i, v in enumerate(value):
             out.update(flatten_fields(v, f"{prefix}{i}."))
@@ -198,7 +229,8 @@ def _grouped_paths(value: Any, path: str = "", grouped: str = "") -> Dict[str, s
     out: Dict[str, str] = {}
     if isinstance(value, dict) and value:
         for k, v in value.items():
-            out.update(_grouped_paths(v, f"{path}{k}.", f"{grouped}{k}."))
+            segment = _object_key_segment(k)
+            out.update(_grouped_paths(v, f"{path}{segment}.", f"{grouped}{segment}."))
     elif isinstance(value, list) and value:
         for i, v in enumerate(value):
             out.update(_grouped_paths(v, f"{path}{i}.", f"{grouped}*."))
@@ -251,9 +283,10 @@ def compute_metrics(predictions: Sequence[Any], references: Sequence[Any], *,
     per_cer: List[float] = []
     for p, r in zip(predictions, references):
         ps, rs = _text(p).strip(), _text(r).strip()
-        dist += edit_distance(ps, rs)
+        edits = edit_distance(ps, rs)
+        dist += edits
         ref_chars += len(rs)
-        per_cer.append(char_error_rate(ps, rs))
+        per_cer.append(edits / len(rs) if rs else float(bool(ps)))
     out.update(
         exact_match=_ratio(em, n),
         normalized_exact_match=_ratio(nem, n),

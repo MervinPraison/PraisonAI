@@ -46,7 +46,7 @@ def run_server():
         )
     except ImportError as e:
         print(f"Error: Missing dependency - {e}")
-        print("Install with: pip install praisonai[serve]")
+        print("Install with: pip install praisonai[api]")
         sys.exit(1)
     
     app = FastAPI(title="PraisonAI A2U Server")

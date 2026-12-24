@@ -36,6 +36,7 @@ files.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -143,6 +144,14 @@ def _pass_threshold(attempt: Any) -> Optional[float]:
     return None
 
 
+def _finite_score(attempt: Any) -> Optional[float]:
+    try:
+        value = float(_get(attempt, "score"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def _passed(attempt: Any) -> bool:
     """A verifier-passed attempt.
 
@@ -152,14 +161,12 @@ def _passed(attempt: Any) -> bool:
     carried does it fall back to treating a positive score as a pass, matching the
     "keep what passed" rejection-sampling contract for bare score-only reports.
     """
+    score_f = _finite_score(attempt)
+    if score_f is None:
+        return False
     passed = _get(attempt, "passed")
     if passed is not None:
         return bool(passed)
-    score = _get(attempt, "score")
-    try:
-        score_f = float(score)
-    except (TypeError, ValueError):
-        return False
     threshold = _pass_threshold(attempt)
     if threshold is not None:
         return score_f >= threshold
@@ -248,6 +255,9 @@ def _classify(attempt: Any, only_passed: bool, summary: ExportSummary):
         if only_passed:
             summary.skipped_unscored += 1
             return None
+    elif _finite_score(attempt) is None:
+        summary.skipped_unscored += 1
+        return None
     elif only_passed and not _passed(attempt):
         summary.skipped_failed += 1
         return None
@@ -262,7 +272,7 @@ def _classify(attempt: Any, only_passed: bool, summary: ExportSummary):
 
 
 def _pass_rate(attempts: list[Any]) -> Optional[float]:
-    scored = [a for a in attempts if _get(a, "score") is not None]
+    scored = [a for a in attempts if _finite_score(a) is not None]
     if not scored:
         return None
     return sum(1 for a in scored if _passed(a)) / len(scored)

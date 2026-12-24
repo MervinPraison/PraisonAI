@@ -1747,6 +1747,73 @@ author: override-author
 class TestCLIToolsDoctor:
     """CLI tests for tools doctor command."""
     
+    @pytest.fixture
+    def doctor_result(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        return {
+            "praisonai_tools_installed": False,
+            "praisonaiagents_installed": True,
+            "builtin_tools": ["calculator"],
+            "praisonai_tools_available": [],
+            "custom_tools_dirs": [],
+            "tool_dependencies": {},
+            "issues": [{"severity": "warning", "message": "Optional tools unavailable"}],
+        }
+
+    @pytest.mark.parametrize("flags", [[], ["--json"]])
+    def test_console_tools_doctor_diagnoses_once(self, flags, doctor_result, monkeypatch, capsys):
+        import sys
+
+        from praisonai.__main__ import main
+        from praisonai.templates.tools_doctor import ToolsDoctor
+
+        diagnose = Mock(return_value=doctor_result)
+        monkeypatch.setattr(ToolsDoctor, "diagnose", diagnose)
+        monkeypatch.setattr(sys, "argv", ["praisonai", "tools", "doctor", *flags])
+
+        with pytest.raises(SystemExit) as exc:
+            main()
+
+        assert exc.value.code == 0
+        diagnose.assert_called_once_with()
+        output = capsys.readouterr().out
+        if flags:
+            assert json.loads(output) == doctor_result
+        else:
+            assert "PraisonAI Tools Doctor" in output
+            assert "calculator" in output
+            assert "Optional tools unavailable" in output
+
+    def test_tools_doctor_reports_missing_wrapper(self, monkeypatch):
+        import sys
+
+        from praisonai_code.cli.commands.tools import app
+        from typer.testing import CliRunner
+
+        monkeypatch.setitem(sys.modules, "praisonai.cli.features.tools", None)
+
+        result = CliRunner().invoke(app, ["doctor"])
+
+        assert result.exit_code == 1
+        assert "Install the full wrapper: pip install praisonai" in result.stderr
+
+    def test_tools_doctor_exits_nonzero_when_diagnosis_fails(self, monkeypatch, tmp_path):
+        from praisonai.templates.tools_doctor import ToolsDoctor
+        from praisonai_code.cli.commands.tools import app
+        from typer.testing import CliRunner
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        diagnose = Mock(side_effect=RuntimeError("diagnostic probe failed"))
+        monkeypatch.setattr(ToolsDoctor, "diagnose", diagnose)
+
+        result = CliRunner().invoke(app, ["doctor"])
+
+        assert result.exit_code == 1
+        assert "Error running diagnostics: diagnostic probe failed" in result.stdout
+        diagnose.assert_called_once_with()
+
     def test_cli_doctor_runs(self):
         """Test that CLI doctor command runs."""
         from praisonai.cli.features.tools import ToolsHandler
@@ -1782,11 +1849,96 @@ class TestCLIToolsDoctor:
             # If not JSON, check for expected content
             assert "tools" in output.lower()
 
+    @pytest.mark.parametrize("args", [[], ["--json"]])
+    def test_cli_doctor_diagnoses_once(self, args, doctor_result, monkeypatch, capsys):
+        """The doctor probe runs once; output and return value share it."""
+        from praisonai.cli.features.tools import ToolsHandler
+        from praisonai.templates.tools_doctor import ToolsDoctor
+
+        diagnose = Mock(return_value=doctor_result)
+        monkeypatch.setattr(ToolsDoctor, "diagnose", diagnose)
+
+        result = ToolsHandler().action_doctor(args)
+
+        diagnose.assert_called_once_with()
+        assert result is doctor_result
+        output = capsys.readouterr().out
+        doctor = ToolsDoctor()
+        expected = (
+            doctor.diagnose_json(result) if args else doctor.diagnose_human(result)
+        )
+        assert output == expected + "\n"
+
 
 # Run tests
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
+
+
+@pytest.mark.parametrize(
+    ("requested", "registered"),
+    [
+        ("Issue7506Tool", "issue7506tool"),
+        ("issue-7506-tool", "issue_7506_tool"),
+        ("issue_7506_tool", "issue-7506-tool"),
+        ("issue7506", "issue7506_tool"),
+        ("issue7506", "issue7506Tool"),
+    ],
+)
+def test_yaml_tool_names_match_template_overrides(
+    requested, registered, tmp_path, monkeypatch, caplog
+):
+    from praisonai.templates.tool_override import resolve_tools
+    from praisonai.tool_registry import ToolRegistry
+    from praisonai.tool_resolver import ToolResolver, ToolSourceRegistry
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.delenv("PRAISONAI_ALLOW_LOCAL_TOOLS", raising=False)
+    monkeypatch.delenv("PRAISONAI_ALLOW_TEMPLATE_TOOLS", raising=False)
+
+    def fallback():
+        return "fallback"
+
+    def exact():
+        return "exact"
+
+    config = {"agents": {"example": {"tools": [requested]}}}
+    registry = ToolRegistry()
+    registry.register_function(registered, fallback)
+    resolver = ToolResolver(registry=registry, source_registry=ToolSourceRegistry())
+
+    assert resolve_tools([requested], registry={registered: fallback}) == [fallback]
+    assert resolver.resolve_all_from_yaml(config) == {requested: fallback}
+    assert resolver.validate_yaml_tools(config) == []
+    assert not [
+        record.getMessage()
+        for record in caplog.records
+        if record.name in {
+            "praisonai_code.tool_resolver",
+            "praisonai.templates.tool_override",
+        }
+        and "not found" in record.getMessage()
+    ]
+
+    registry.register_function(requested, exact)
+    assert resolver.resolve_all_from_yaml(config) == {requested: exact}
+    assert resolve_tools(
+        [requested], registry={registered: fallback, requested: exact}
+    ) == [exact]
+
+
+def test_template_tool_variations_with_older_code_resolver(monkeypatch):
+    from praisonai.templates import tool_override
+
+    class OlderResolver:
+        def resolve(self, name, instantiate=False):
+            return len if name == "issue_7506_tool" else None
+
+    monkeypatch.setattr(tool_override, "_get_resolver", lambda *args: OlderResolver())
+
+    assert tool_override.resolve_tools(["issue-7506-tool"]) == [len]
 
 
 def test_tool_override_extract_callables_delegates_to_canonical_walk():

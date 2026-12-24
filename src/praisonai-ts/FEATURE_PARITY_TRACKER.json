@@ -1,12 +1,12 @@
 {
   "version": "1.7.6",
-  "lastUpdated": "2026-11-28",
+  "lastUpdated": "2026-12-23",
   "generatedBy": "praisonai._dev.parity.generator",
   "sourceOfTruth": "Python SDK (praisonaiagents)",
   "summary": {
     "pythonCoreFeatures": 433,
     "pythonWrapperFeatures": 21,
-    "typescriptFeatures": 2115,
+    "typescriptFeatures": 2127,
     "gapCount": 3,
     "stubCount": 0,
     "priorityP0": 0,
@@ -660,7 +660,6 @@
         "ProviderStatus"
       ],
       "main": [
-        "ReflectionOutput",
         "TaskOutput",
         "async_display_callbacks",
         "clean_triple_backticks",
@@ -742,6 +741,7 @@
         "ObservabilityHooks",
         "PraisonAIConfigError",
         "PraisonAIError",
+        "ReflectionOutput",
         "RetryBackoffConfig",
         "RunOutcome",
         "RunStatus",
@@ -1215,6 +1215,8 @@
       "InsightStore",
       "InteractiveTUI",
       "JobQueue",
+      "JobsApiError",
+      "JobsClient",
       "Judge",
       "KNOWLEDGE_PRESETS",
       "KNOWN_DECISION_MODELS",
@@ -3538,6 +3540,18 @@
         "IdleTimeoutBreaker",
         "InMemoryCallbackPayloadStore",
         "InMemoryCallbackPayloadStoreOptions",
+        "JobListOptions",
+        "JobListResponse",
+        "JobProgress",
+        "JobResultResponse",
+        "JobRunStatus",
+        "JobStatusResponse",
+        "JobSubmitOptions",
+        "JobSubmitRequest",
+        "JobSubmitResponse",
+        "JobsApiError",
+        "JobsClient",
+        "JobsClientOptions",
         "KNOWLEDGE_PRESETS",
         "KNOWN_DECISION_MODELS",
         "KnowledgeConfig",
@@ -6910,7 +6924,7 @@
         "priority": "P3",
         "effort": "high",
         "status": "DONE",
-        "category": "main"
+        "category": "other"
       },
       {
         "feature": "ResourceLimits",

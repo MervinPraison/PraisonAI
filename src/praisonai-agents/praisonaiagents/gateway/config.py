@@ -597,6 +597,22 @@ class SessionConfig:
         }
 
 
+_MASKED = "***"
+
+
+class _InvalidGatewayValueError(ValueError, PraisonAIError):
+    """Raised when a gateway setting has an invalid value."""
+
+
+def _require_unmasked(value: Optional[str], field_name: str) -> Optional[str]:
+    """Reject diagnostic placeholders in runtime settings."""
+    if value == _MASKED:
+        raise _InvalidGatewayValueError(
+            f"{field_name} was redacted; supply its configured value"
+        )
+    return value
+
+
 # ---------------------------------------------------------------------------
 # Push notification configuration
 # ---------------------------------------------------------------------------
@@ -893,7 +909,7 @@ class TurnLockConfig:
         return {
             "backend": self.backend,
             "ttl": self.ttl,
-            "url": "***" if self.url else None,
+            "url": _MASKED if self.url else None,
         }
 
     @classmethod
@@ -904,7 +920,7 @@ class TurnLockConfig:
         return cls(
             backend=str(data.get("backend") or "local"),
             ttl=float(data.get("ttl") or 60.0),
-            url=data.get("url"),
+            url=_require_unmasked(data.get("url"), "turn_lock.url"),
         )
 
 
@@ -1176,6 +1192,37 @@ def _parse_watchdog_timeout_scalar(value: Any) -> Optional[float]:
     return parsed if parsed > 0 else None
 
 
+def _parse_gateway_origins(value: Any, field_name: str, *, strict: bool) -> Any:
+    """Normalize a single origin or a sequence without changing its entries."""
+    if value is None:
+        return []
+    origins = [value] if isinstance(value, str) else value
+    if not isinstance(origins, (list, tuple)) or any(
+        not isinstance(origin, str) or not origin.strip() for origin in origins
+    ):
+        if strict:
+            raise _InvalidGatewayValueError(
+                f"gateway.{field_name} must contain non-empty origin strings"
+            )
+        return value
+    return list(origins)
+
+
+def _parse_gateway_session(data: Any) -> SessionConfig:
+    if not isinstance(data, dict):
+        return SessionConfig()
+    return SessionConfig(
+        timeout=data.get("timeout", 3600),
+        max_messages=data.get("max_messages", 1000),
+        persist=data.get("persist", True),
+        persist_path=data.get("persist_path"),
+        store=data.get("store", "sqlite"),
+        resume_window=data.get("resume_window", 86400),
+        max_inbox=data.get("max_inbox", 256),
+        metadata=data.get("metadata", {}),
+    )
+
+
 @dataclass
 class GatewayConfig:
     """Configuration for the gateway server.
@@ -1438,7 +1485,7 @@ class GatewayConfig:
             "trust_operator_header": self.trust_operator_header,
             "cors_origins": self.cors_origins,
             "allowed_origins": self.allowed_origins,
-            "auth_token": "***" if self.auth_token else None,
+            "auth_token": _MASKED if self.auth_token else None,
             "max_connections": self.max_connections,
             "max_sessions_per_agent": self.max_sessions_per_agent,
             "session_config": self.session_config.to_dict(),
@@ -1472,7 +1519,81 @@ class GatewayConfig:
                 else "inprocess"
             ),
         }
-    
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "GatewayConfig":
+        """Create from the contents of a parsed ``gateway`` section.
+
+        Origin values must be non-empty strings or sequences of such strings.
+        Supply configured credentials in place of diagnostic masks. Unknown
+        keys and diagnostic fields are ignored, and ``None`` uses defaults.
+        Use the dataclass constructors for explicit bind overrides, push,
+        session mirroring, or a custom executor. For a whole multi-channel file,
+        use :meth:`MultiChannelGatewayConfig.from_dict`.
+        """
+        if not isinstance(data, dict):
+            return cls()
+        return cls._from_mapping(data, strict_origins=True)
+
+    @classmethod
+    def _from_mapping(
+        cls, data: Dict[str, Any], *, strict_origins: bool
+    ) -> "GatewayConfig":
+        raw_trusted = data.get("trusted_proxies", [])
+        trusted_proxies = (
+            [str(p).strip() for p in raw_trusted if str(p).strip()]
+            if isinstance(raw_trusted, (list, tuple))
+            else []
+        )
+        return cls(
+            host=data.get("host", "127.0.0.1"),
+            port=data.get("port", 8765),
+            trusted_proxies=trusted_proxies,
+            trust_operator_header=data.get("trust_operator_header") is True,
+            cors_origins=_parse_gateway_origins(
+                data.get("cors_origins"), "cors_origins", strict=strict_origins
+            ),
+            allowed_origins=_parse_gateway_origins(
+                data.get("allowed_origins"), "allowed_origins", strict=strict_origins
+            ),
+            auth_token=_require_unmasked(data.get("auth_token"), "auth_token"),
+            max_connections=data.get("max_connections", 1000),
+            max_sessions_per_agent=data.get("max_sessions_per_agent", 0),
+            session_config=_parse_gateway_session(data.get("session_config")),
+            heartbeat_interval=data.get("heartbeat_interval", 30),
+            reconnect_timeout=data.get("reconnect_timeout", 60),
+            per_turn_timeout=float(data.get("per_turn_timeout", 0.0) or 0.0),
+            ssl_cert=data.get("ssl_cert"),
+            ssl_key=data.get("ssl_key"),
+            max_buffered_bytes=int(data.get("max_buffered_bytes", 1024 * 1024)),
+            max_queued_frames=int(data.get("max_queued_frames", 1000)),
+            max_concurrent_runs=int(data.get("max_concurrent_runs", 0) or 0),
+            queue_depth=int(data.get("queue_depth", 0) or 0),
+            overflow_policy=str(data.get("overflow_policy", "reject") or "reject"),
+            drain_timeout=_parse_drain_timeout(data.get("drain_timeout")),
+            watchdog=_parse_watchdog_enabled(data.get("watchdog")),
+            # Prefer an explicit ``watchdog_timeout`` scalar (as emitted by
+            # ``to_dict``); otherwise derive it from the ``watchdog`` block.
+            watchdog_timeout=(
+                _parse_watchdog_timeout_scalar(data.get("watchdog_timeout"))
+                if data.get("watchdog_timeout") is not None
+                else _parse_watchdog_timeout(data.get("watchdog"))
+            ),
+            max_concurrent_runs_per_scope=int(
+                data.get("max_concurrent_runs_per_scope", 0) or 0
+            ),
+            preauth_max_connections_per_ip=int(
+                data.get("preauth_max_connections_per_ip", 32)
+            ),
+            max_unauthorized_frames=int(data.get("max_unauthorized_frames", 10)),
+            auth_scopes=_parse_auth_scopes(data),
+            api=ApiConfig.from_dict(data.get("api")),
+            liveness=LivenessConfig.from_dict(data.get("liveness")),
+            turn_lock=TurnLockConfig.from_dict(data.get("turn_lock")),
+            control=EmergencyStopConfig.from_dict(data.get("control")),
+            attachments=AttachmentConfig.from_dict(data.get("attachments")),
+        )
+
     @property
     def is_secure(self) -> bool:
         """Whether SSL/TLS is enabled."""
@@ -1634,93 +1755,11 @@ class MultiChannelGatewayConfig:
                 gw_data, set(cls._KNOWN_GATEWAY_KEYS), "gateway", strict
             )
         
-        # Parse session config if provided
-        session_config = SessionConfig()
-        if "session_config" in gw_data:
-            sc_data = gw_data["session_config"]
-            if isinstance(sc_data, dict):
-                session_config = SessionConfig(
-                    timeout=sc_data.get("timeout", 3600),
-                    max_messages=sc_data.get("max_messages", 1000),
-                    persist=sc_data.get("persist", True),
-                    persist_path=sc_data.get("persist_path"),
-                    store=sc_data.get("store", "sqlite"),
-                    resume_window=sc_data.get("resume_window", 86400),
-                    max_inbox=sc_data.get("max_inbox", 256),
-                    metadata=sc_data.get("metadata", {}),
-                )
-        
-        # Parse optional operator scope policy. Two supported shapes:
-        #   gateway:
-        #     auth:
-        #       tokens:
-        #         - token: "${VIEWER_TOKEN}"
-        #           scopes: [read]
-        # or a flat mapping:
-        #   gateway:
-        #     auth_scopes:
-        #       "${VIEWER_TOKEN}": [read]
-        # Either shape may add ``agents: [...]`` per token (Issue #6253):
-        #     auth_scopes:
-        #       "${SUPPORT_TOKEN}": {scopes: [read, write], agents: [support]}
-        auth_scopes = _parse_auth_scopes(gw_data)
-
-        raw_trusted = gw_data.get("trusted_proxies", [])
-        trusted_proxies = (
-            [str(p).strip() for p in raw_trusted if str(p).strip()]
-            if isinstance(raw_trusted, (list, tuple))
-            else []
+        gateway_config = GatewayConfig._from_mapping(
+            gw_data if isinstance(gw_data, dict) else {},
+            strict_origins=strict,
         )
 
-        gateway_config = GatewayConfig(
-            host=gw_data.get("host", "127.0.0.1"),
-            port=gw_data.get("port", 8765),
-            trusted_proxies=trusted_proxies,
-            trust_operator_header=gw_data.get("trust_operator_header") is True,
-            cors_origins=gw_data.get("cors_origins", []),
-            allowed_origins=gw_data.get("allowed_origins", []),
-            auth_token=gw_data.get("auth_token"),
-            max_connections=gw_data.get("max_connections", 1000),
-            max_sessions_per_agent=gw_data.get("max_sessions_per_agent", 0),
-            session_config=session_config,
-            heartbeat_interval=gw_data.get("heartbeat_interval", 30),
-            reconnect_timeout=gw_data.get("reconnect_timeout", 60),
-            per_turn_timeout=float(gw_data.get("per_turn_timeout", 0.0) or 0.0),
-            ssl_cert=gw_data.get("ssl_cert"),
-            ssl_key=gw_data.get("ssl_key"),
-            max_buffered_bytes=int(gw_data.get("max_buffered_bytes", 1024 * 1024)),
-            max_queued_frames=int(gw_data.get("max_queued_frames", 1000)),
-            max_concurrent_runs=int(gw_data.get("max_concurrent_runs", 0) or 0),
-            queue_depth=int(gw_data.get("queue_depth", 0) or 0),
-            overflow_policy=str(gw_data.get("overflow_policy", "reject") or "reject"),
-            drain_timeout=_parse_drain_timeout(gw_data.get("drain_timeout")),
-            watchdog=_parse_watchdog_enabled(gw_data.get("watchdog")),
-            # Prefer an explicit ``gateway.watchdog_timeout`` scalar (as emitted
-            # by ``to_dict`` and settable directly, matching the CLI
-            # ``--watchdog-timeout`` flag); otherwise derive the budget from the
-            # ``watchdog`` block so both round-trip and block forms work (#5362).
-            watchdog_timeout=(
-                _parse_watchdog_timeout_scalar(gw_data.get("watchdog_timeout"))
-                if gw_data.get("watchdog_timeout") is not None
-                else _parse_watchdog_timeout(gw_data.get("watchdog"))
-            ),
-            max_concurrent_runs_per_scope=int(
-                gw_data.get("max_concurrent_runs_per_scope", 0) or 0
-            ),
-            preauth_max_connections_per_ip=int(
-                gw_data.get("preauth_max_connections_per_ip", 32)
-            ),
-            max_unauthorized_frames=int(
-                gw_data.get("max_unauthorized_frames", 10)
-            ),
-            auth_scopes=auth_scopes,
-            api=ApiConfig.from_dict(gw_data.get("api")),
-            liveness=LivenessConfig.from_dict(gw_data.get("liveness")),
-            turn_lock=TurnLockConfig.from_dict(gw_data.get("turn_lock")),
-            control=EmergencyStopConfig.from_dict(gw_data.get("control")),
-            attachments=AttachmentConfig.from_dict(gw_data.get("attachments")),
-        )
-        
         # Parse agents section (pass through as dicts)
         agents = data.get("agents", {})
         

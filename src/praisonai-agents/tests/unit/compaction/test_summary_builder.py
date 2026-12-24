@@ -74,6 +74,41 @@ def test_assistant_question_is_pending_not_completed():
     assert "read_file" in completed
 
 
+def test_statement_after_question_is_not_pending():
+    # Text after the last "?" is a statement, not an open question.
+    builder = DefaultSummaryBuilder()
+    out = builder.build_structured_summary(
+        [{"role": "user", "content": "Can you fix the login bug? It fails on Safari."}]
+    )
+    pending = out.split("## Pending Questions", 1)[1].split("##", 1)[0]
+    assert "Can you fix the login bug?" in pending
+    assert "It fails on Safari" not in pending
+    assert ".?" not in out
+
+
+def test_compactor_preserves_context_after_questions_in_earlier_turns():
+    compactor = ContextCompactor(config=CompactionConfig(structured_template=True))
+    summary = compactor._build_structured_summary([
+        {"role": "user", "content": "Investigate the login failure."},
+        {"role": "assistant", "content": "Which browser? The browser logs are unavailable."},
+        {"role": "user", "content": "Which version? Safari 17 is affected."},
+        {"role": "assistant", "content": "I will check the release."},
+        {"role": "user", "content": "Continue with the login issue."},
+    ])
+
+    in_progress = summary.split("## In Progress", 1)[1].split("##", 1)[0]
+    pending = summary.split("## Pending Questions", 1)[1].split("##", 1)[0]
+    assert [line for line in in_progress.splitlines() if line.startswith("- ")] == [
+        "- Continue with the login issue.",
+        "- The browser logs are unavailable.",
+        "- Safari 17 is affected.",
+    ]
+    assert "Which browser?" in pending
+    assert "Which version?" in pending
+    assert "logs are unavailable" not in pending
+    assert "Safari 17" not in pending
+
+
 def test_never_raises_falls_back_to_plain_summary():
     builder = DefaultSummaryBuilder()
     # Malformed messages (None content, non-dict entries) must not raise.

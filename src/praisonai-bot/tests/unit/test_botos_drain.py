@@ -104,7 +104,7 @@ async def test_drain_waits_for_admitted_scheduled_jobs(atomic, monkeypatch):
     release = asyncio.Event()
     started = asyncio.Event()
     executed = []
-    marked = []
+    finalized = []
     claims = []
 
     async def execute(job, **kwargs):
@@ -122,8 +122,8 @@ async def test_drain_waits_for_admitted_scheduled_jobs(atomic, monkeypatch):
     monkeypatch.setattr(botos, "_apply_schedule_quota_hold", lambda *a, **k: None)
     runner = SimpleNamespace(
         claim_due_jobs=claim,
-        complete_run=lambda *a: None,
-        mark_run=lambda job, **kwargs: marked.append(job.id),
+        complete_run=lambda job_id, owner_id: finalized.append(("release", job_id)),
+        mark_run=lambda job, **kwargs: finalized.append(("record", job.id)),
     )
 
     scheduler = asyncio.create_task(botos._poll_due_schedules(runner, "owner", atomic, set()))
@@ -141,7 +141,13 @@ async def test_drain_waits_for_admitted_scheduled_jobs(atomic, monkeypatch):
         finally:
             draining.cancel()
             await asyncio.gather(draining, return_exceptions=True)
-        assert executed == marked == (["j1", "j2"] if atomic else ["j1"])
+        assert executed == (["j1", "j2"] if atomic else ["j1"])
+        expected = []
+        for job_id in executed:
+            expected.append(("record", job_id))
+            if atomic:
+                expected.append(("release", job_id))
+        assert finalized == expected
         assert botos._running_turns == 0
     finally:
         scheduler.cancel()
@@ -190,3 +196,13 @@ def test_drain_timeout_from_constructor_used_by_default():
     botos._bots = {"fake": _FakeBot(_FakeSession(active_runs={"u1": object()}))}
     abandoned = asyncio.run(botos.drain())  # no explicit timeout -> use ctor value
     assert abandoned == 1
+
+
+@pytest.mark.asyncio
+async def test_drain_timeout_distinguishes_scheduled_and_session_work(caplog):
+    botos = BotOS()
+    botos._running_schedules = 1
+    botos._bots = {"fake": _FakeBot(_FakeSession(active_runs={"u1": object()}))}
+
+    assert await botos.drain(timeout=0.01) == 2
+    assert "agent_turns=1, scheduled_runs=1" in caplog.text

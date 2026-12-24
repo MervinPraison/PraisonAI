@@ -660,6 +660,7 @@ def resolve_tools(
     # memoised resolver preserves its per-instance caches and avoids
     # re-executing local tools.py once per agent.
     resolver = _get_resolver(registry, template_dir)
+    resolve_with_variations = getattr(resolver, "_resolve_with_name_variations", None)
     
     for tool in tool_names:
         if callable(tool):
@@ -667,13 +668,17 @@ def resolve_tools(
             resolved.append(tool)
         elif isinstance(tool, str):
             tool_name = tool.strip()
-            
-            # FIX from Gemini: Use instantiate=False and handle instantiation manually
-            # This prevents crashes if a class requires constructor arguments
-            fn = resolver.resolve(tool_name, instantiate=False)
-            
-            # If not found, try name variations (backward compat)
-            if fn is None:
+
+            # Instantiate below to preserve classes that require arguments.
+            if resolve_with_variations is not None:
+                fn = resolve_with_variations(tool_name)
+                if fn is None and tool_name:
+                    logger.warning("Tool %r not found", tool_name)
+            else:
+                fn = resolver.resolve(tool_name, instantiate=False)
+
+            # Older supported praisonai-code releases need the template fallback.
+            if fn is None and resolve_with_variations is None:
                 variations = [
                     tool_name.lower(),
                     tool_name.replace("-", "_"),

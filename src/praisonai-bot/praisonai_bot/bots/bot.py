@@ -221,12 +221,14 @@ class Bot:
             agent = self._apply_smart_defaults(
                 self._agent, session_key=session_key
             )
-            return RelayAdapter(
+            relay = RelayAdapter(
                 transport=self._transport,
                 platform=self._platform,
                 agent=agent,
                 config=self._config,
             )
+            self._apply_pending_commands(relay)
+            return relay
 
         from ._registry import resolve_adapter
 
@@ -256,22 +258,30 @@ class Bot:
 
         # Merge user kwargs (override defaults)
         init_kwargs.update(self._kwargs)
-        streaming = None
-        if callable(getattr(adapter_cls, "configure_streaming", None)):
-            streaming = init_kwargs.pop("streaming", None)
+        supports_streaming = callable(getattr(adapter_cls, "configure_streaming", None))
+        streaming = init_kwargs.pop("streaming", None) if supports_streaming else None
 
         adapter = adapter_cls(**init_kwargs)
 
-        if streaming is not None:
-            from ._streaming import StreamingConfig
-            config = StreamingConfig.from_dict(streaming) if isinstance(streaming, dict) else streaming
-            adapter.configure_streaming(config)
+        if supports_streaming:
+            from ._streaming import configure_channel_streaming
+            configure_channel_streaming(adapter, self._platform, streaming, self._config)
 
         self._verify_capability_contract(adapter)
 
         self._attach_gateway_runtime(adapter)
+        self._apply_pending_commands(adapter)
 
         return adapter
+
+    def _apply_pending_commands(self, adapter: Any) -> None:
+        """Register command handlers queued by :meth:`on_command` before start."""
+        pending = getattr(self, "_pending_command_handlers", None) or {}
+        register = getattr(adapter, "on_command", None)
+        if not callable(register):
+            return
+        for name, func in pending.items():
+            register(name)(func)
 
     @staticmethod
     def _verify_capability_contract(adapter: Any) -> None:

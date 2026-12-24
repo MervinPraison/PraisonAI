@@ -205,11 +205,14 @@ class ConfigValidator:
                 if task.tools:
                     tool_refs.update(task.tools)
         
-        # Validate each tool reference
+        # Older praisonai-code versions only support exact lookup.
+        resolve_tool = getattr(self.tool_resolver, "_resolve_with_name_variations", None)
+        if resolve_tool is None:
+            resolve_tool = self.tool_resolver.resolve
+
         for tool_name in tool_refs:
             try:
-                # Try to resolve the tool
-                resolved = self.tool_resolver.resolve(tool_name)
+                resolved = resolve_tool(tool_name)
                 if resolved is None:
                     # Check if it might be a valid tool that's not installed
                     if self._is_known_optional_tool(tool_name):
