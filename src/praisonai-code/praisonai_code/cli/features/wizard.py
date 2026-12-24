@@ -50,6 +50,11 @@ class OnboardingWizard:
             default="my-agent-project",
         )
         self.config["project_name"] = project_name
+        project_dir = os.path.join(output_dir, project_name)
+        # The files written below would replace the user's own.
+        if os.path.exists(project_dir) and (not os.path.isdir(project_dir) or os.listdir(project_dir)):
+            console.print(f"[red]{project_dir} already exists and is not empty.[/red] Choose another project name.")
+            return False
         
         console.print("\n[bold]Select your LLM provider:[/bold]")
         console.print("  1. OpenAI (GPT-4, GPT-3.5)")
@@ -122,7 +127,6 @@ class OnboardingWizard:
         
         console.print("\n[bold]Creating project files...[/bold]")
         
-        project_dir = os.path.join(output_dir, project_name)
         os.makedirs(project_dir, exist_ok=True)
         
         self._create_env_file(project_dir)

@@ -34,6 +34,17 @@ def test_wizard_creates_a_project(monkeypatch, tmp_path):
     assert {"agents.yaml", "main.py", "README.md", ".gitignore"} <= created
 
 
+def test_wizard_leaves_an_existing_project_alone(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "demo").mkdir()
+    (tmp_path / "demo" / "main.py").write_text("mine")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("demo\n4\n\n\n\n\n\n"))
+
+    assert _run(monkeypatch, "wizard") == 1
+    assert [path.name for path in (tmp_path / "demo").iterdir()] == ["main.py"]
+    assert (tmp_path / "demo" / "main.py").read_text() == "mine"
+
+
 def test_wizard_reports_failure(monkeypatch):
     from praisonai_code.cli.features.wizard import OnboardingWizard
 
