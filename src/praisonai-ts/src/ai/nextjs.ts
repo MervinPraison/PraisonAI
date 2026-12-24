@@ -59,6 +59,9 @@ export function createRouteHandler(config: RouteHandlerConfig) {
   const run = resolveRun(config);
   return async (request: Request): Promise<Response> => {
     const visitor = new AbortController();
+    // Some hosts report a visitor who left here only, others only through the stream's `cancel()`.
+    if (request.signal?.aborted) visitor.abort();
+    else request.signal?.addEventListener('abort', () => visitor.abort(), { once: true });
     try {
       // Parse request body
       const body = await request.json();

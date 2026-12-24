@@ -162,6 +162,13 @@ describe('Agent approval option', () => {
 });
 
 describe('a run cancelled while its approval is being decided', () => {
+  it('is denied when the rule that approves it has cancelled it', async () => {
+    const manager = new ApprovalManager();
+    const controller = new AbortController();
+    manager.addAutoApprove('wipe', () => { controller.abort(); return true; });
+    await expect(manager.requestApproval({ toolName: 'wipe', input: {}, signal: controller.signal })).resolves.toBe(false);
+  });
+
   it.each(['a rule', 'a handler'])('is denied at once when %s cancels it', async (which) => {
     const manager = new ApprovalManager({ defaultTimeout: 200 });
     const controller = new AbortController();

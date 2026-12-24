@@ -273,6 +273,18 @@ describe('createRouteHandler', () => {
       expect(await soon(closed)).toBe('stopped');
     });
 
+    it('createRouteHandler stops it too when the host only aborts the request', async () => {
+      const visitor = new AbortController();
+      const response = await createRouteHandler({ agent: quiet, streaming: true })(new Request('http://localhost/api/chat', {
+        method: 'POST', body: JSON.stringify({ message: 'Hi' }), signal: visitor.signal,
+      }));
+      const text = response.text().catch(() => '');
+      await asked;
+      visitor.abort();
+      expect(await soon(closed)).toBe('stopped');
+      await text;
+    });
+
     it('createPagesHandler stops the model request at once', async () => {
       const res = Object.assign(new EventEmitter(), { setHeader: jest.fn(), write: jest.fn(), end: jest.fn() });
       const handled = createPagesHandler({ agent: quiet, streaming: true })({ method: 'POST', body: { message: 'Hi' } }, res);

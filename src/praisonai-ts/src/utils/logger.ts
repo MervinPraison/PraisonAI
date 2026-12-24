@@ -312,6 +312,8 @@ export class Logger {
 
     private static get silent(): boolean {
         if (!this.verbose) return true;
+        // Without an async store (Node 18) overlapping runs cannot be told apart: print rather than lose a warning.
+        if (this.runVerbosity === null && this.runs.verbose > 0) return false;
         const verbose = this.runVerbosity?.getStore();
         return verbose === undefined ? this.mutes > 0 : !verbose;
     }

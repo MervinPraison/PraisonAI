@@ -92,3 +92,22 @@ it('setVerbose(false) still silences everything but errors', async () => {
   await Promise.all(runs);
   expect(lines).toEqual([]);
 });
+
+it('loses no warning of a loud run where there is no async store (Node 18)', async () => {
+  const before = (Logger as any).runVerbosity;
+  (Logger as any).runVerbosity = null;
+  try {
+    const [quiet, loud] = [start('quiet', false), start('loud', true)];
+    const first = quiet.run();
+    await quiet.model.running;
+    const second = loud.run();
+    await loud.model.running;
+    loud.model.release();
+    await second;
+    quiet.model.release();
+    await first;
+    expect(lines).toEqual(['loud before', 'loud after']);
+  } finally {
+    (Logger as any).runVerbosity = before;
+  }
+});

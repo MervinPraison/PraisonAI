@@ -155,7 +155,7 @@ function decideUnlessAborted(decision: Promise<boolean>, signal: AbortSignal): P
     const onAbort = () => resolve(false);
     // An 'abort' listener added after the abort is never called.
     if (signal.aborted) onAbort();
-    signal.addEventListener('abort', onAbort, { once: true });
+    else signal.addEventListener('abort', onAbort, { once: true });
     decision.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
   });
 }
@@ -298,7 +298,10 @@ export class ApprovalManager extends SimpleEventEmitter {
     }
     
     // Check auto-approve
-    if (this.checkAutoApprove(options.toolName, options.input)) {
+    const autoApproved = this.checkAutoApprove(options.toolName, options.input);
+    // A rule's own check may have cancelled the run.
+    if (signal?.aborted) return false;
+    if (autoApproved) {
       this.emit('auto-approved', { toolName: options.toolName, input: options.input });
       return true;
     }
@@ -311,9 +314,6 @@ export class ApprovalManager extends SimpleEventEmitter {
       timestamp: Date.now(),
       reason: options.reason,
     };
-
-    // A rule's own check may have cancelled the run.
-    if (signal?.aborted) return false;
 
     // If we have handlers, use them
     const handlers = this.handlers.length === 0 && fallback && !this.listeners.has('approval-request')
