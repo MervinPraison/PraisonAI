@@ -3479,13 +3479,19 @@ class ToolExecutionMixin:
                     function_name, e,
                 )
         try:
-            if manager.is_call_denied(targets, agent_name, **run):
-                return {
-                    "error": f"Tool '{function_name}' blocked by permission policy",
-                    "permission_denied": True,
-                }
-        except Exception as e:
-            logger.debug("permission manager check failed for %s: %s", function_name, e)
+            # A manager of another type may only have ``is_denied``.
+            judge = getattr(manager, "is_call_denied", None)
+            denied = judge(targets, agent_name, **run) if judge else any(
+                manager.is_denied(t, agent_name) for t in targets
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Permission check failed for %s, refusing it: %s", function_name, e)
+            denied = True
+        if denied:
+            return {
+                "error": f"Tool '{function_name}' blocked by permission policy",
+                "permission_denied": True,
+            }
         return None
 
     def _check_permission_manager_doom_loop(self, function_name, arguments=None):

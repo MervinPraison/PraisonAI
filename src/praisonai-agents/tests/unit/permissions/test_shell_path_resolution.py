@@ -12,6 +12,7 @@ from praisonaiagents.agent.tool_execution import ToolExecutionMixin
 from praisonaiagents.permissions import (
     PermissionAction,
     PermissionManager,
+    PermissionResult,
     PermissionRule,
 )
 from praisonaiagents.tools.shell_tools import execute_command
@@ -250,9 +251,9 @@ def test_workspace_check_starts_from_the_run_directory(linked, monkeypatch, comm
     monkeypatch.setenv("PRAISONAI_SHELL_ENV_ALLOWLIST", "UP,HERE")
     pm = linked.manager(("bash:*", ALLOW), ("write:*", ALLOW), ("external_dir:*", DENY), workspace=True)
     command = command.format(ws=linked.ws, outside=linked.outside)
-    full = f"{linked.ws}/{cwd}" if cwd else None
-    assert (pm.check("bash:" + command, cwd=full).action == DENY) is refused
-    assert pm.is_denied("bash:" + command, cwd=full) is refused
+    if not cwd:
+        assert (pm.check("bash:" + command).action == DENY) is refused
+        assert pm.is_denied("bash:" + command) is refused
     assert denied(pm, command=command, **({"cwd": cwd} if cwd else {})) is refused
 
 
@@ -277,9 +278,9 @@ def test_agent_reads_up_from_a_subfolder(linked, is_async):
 def test_home_run_directory_is_expanded(linked):
     (Path(linked.home) / "link").symlink_to(Path(linked.outside) / "deep", target_is_directory=True)
     pm = linked.manager((f"bash:cat {linked.outside}/*", DENY))
-    assert pm.check("bash:cat link/../secret", cwd="~").action == DENY
+    assert denied(pm, command="cat link/../secret", cwd="~")
     pm = linked.manager(("external_dir:*", DENY), workspace=True)
-    assert pm.check("bash:cat ./public", cwd="~").action == DENY
+    assert denied(pm, command="cat ./public", cwd="~")
 
 
 def test_last_cwd_spelling_wins_in_the_order_dispatch_reads_them(box):
@@ -345,6 +346,16 @@ def test_call_variables_do_not_move_a_rule(box, rule):
     ("sh -c 'cd \"$(cat where)\"; cat f'", None, True),
     # A move that failed leaves the command where it was.
     ("sh -c 'cd missing; cat ../f'", None, True),
+    # Any option, before or after the path, or a plain argument may name the directory.
+    ("unshare -w .. cat ../outside/secret", "sub", True),
+    ("unshare -w.. cat ../outside/secret", "sub", True),
+    ("tool --cwd=.. --in ../outside/secret", "sub", True),
+    ("npm --prefix .. exec cat ../outside/secret", "sub", True),
+    ("in-dir .. cat ../outside/secret", "sub", True),
+    ("tool --in=../outside/secret --workdir ..", "sub", True),
+    ("env -C '.'. cat ../outside/secret", "sub", True),
+    ("env -C 'a b' cat ../../outside/secret", None, True),
+    ("sh -c 'cd \"a b\"; cat ./up/secret'", None, True),
     # Moves inside the workspace are fine.
     ("cd sub && ls", None, False),
     ("cd sub && cat ./f", None, False),
@@ -353,11 +364,19 @@ def test_call_variables_do_not_move_a_rule(box, rule):
     ("sh -c 'cd ../sub && cat ./f'", "sub", False),
     ("git -C .. status", "sub", False),
     ("make -C sub", None, False),
+    ("npm --prefix sub test", None, False),
+    ("git -C sub status", None, False),
+    ("cd 'a b' && cat ./f", None, False),
     # Not a move.
+    ("git commit -m 'cd /tmp and .. first'", None, False),
+    ("cp ./f 'a b'", None, False),
+    ("ruff check --check *.py", None, False),
     ("git commit -m 'say cd .. here'", "sub", False),
     ("grep -C 3 word ../note", "sub", False),
 ])
 def test_workspace_check_follows_directory_changes(linked, command, cwd, refused):
+    (Path(linked.ws) / "a b").mkdir()
+    (Path(linked.ws) / "a b" / "up").symlink_to(linked.outside, target_is_directory=True)
     pm = linked.manager(("bash:*", ALLOW), ("write:*", ALLOW), ("external_dir:*", DENY), workspace=True)
     arguments = {"command": command.format(), "env": {"UP": ".."}, **({"cwd": cwd} if cwd else {})}
     assert denied(pm, **arguments) is refused
@@ -366,6 +385,65 @@ def test_workspace_check_follows_directory_changes(linked, command, cwd, refused
 def test_link_dotdot_starts_from_the_directory_moved_to(linked):
     pm = linked.manager((f"bash:cat {linked.outside}/*", DENY))
     assert denied(pm, command="sh -c 'cd sub; cat up/../secret'")
+
+
+class CheckOverride(PermissionManager):
+    def check(self, target, agent_name=None):
+        if "blocked" in target:
+            return PermissionResult(action=DENY, target=target)
+        return super().check(target, agent_name)
+
+
+class IsDeniedOverride(PermissionManager):
+    def is_denied(self, tool_name, agent_name=None):
+        return "blocked" in tool_name or super().is_denied(tool_name, agent_name)
+
+
+class BrokenOverride(PermissionManager):
+    def check(self, target):
+        return super().check(target)
+
+
+@pytest.mark.parametrize("kind", [CheckOverride, IsDeniedOverride])
+def test_overridden_methods_keep_deciding(linked, tmp_path, kind):
+    pm = kind(storage_dir=str(tmp_path / "own"), workspace_root=linked.ws)
+    pm.add_rule(PermissionRule(pattern="external_dir:*", action=DENY))
+    for extra in ({}, {"cwd": "sub"}, {"env": {"A": "b"}}):
+        assert denied(pm, command="echo blocked", **extra)
+        assert not denied(pm, command="echo fine", **extra)
+    # The run directory still reaches the built-in check.
+    assert denied(pm, command="cat up/f", cwd="sub")
+    assert not denied(pm, command="cat up/f")
+
+
+def test_a_check_that_cannot_be_called_refuses(tmp_path):
+    pm = BrokenOverride(storage_dir=str(tmp_path / "own"))
+    assert pm.is_denied("execute_command")
+    assert denied(pm, command="ls")
+
+
+def test_a_manager_with_only_is_denied_still_works():
+    pm = types.SimpleNamespace(is_denied=lambda tool, agent=None: tool == "bash:ls")
+    assert denied(pm, command="ls", cwd=".")
+    assert not denied(pm, command="pwd", cwd=".")
+
+
+@pytest.mark.parametrize("rules, workspace, builds", [
+    ([], False, 0), ([("bash:cat ~/private/*", DENY)], False, 1), ([("external_dir:*", DENY)], True, 1),
+])
+def test_the_environment_is_read_at_most_once(box, monkeypatch, rules, workspace, builds):
+    from praisonaiagents.permissions import command_parser
+    from praisonaiagents.tools import shell_tools
+
+    calls = []
+    build = shell_tools._build_subprocess_env
+    monkeypatch.setattr(shell_tools, "_build_subprocess_env", lambda *a: calls.append(a) or build(*a))
+    if not rules:  # nothing to match, so the command is not even parsed
+        monkeypatch.setattr(command_parser, "parse_command", None)
+        monkeypatch.setattr(command_parser, "has_parse_error", None)
+    pm = box.manager(*rules, workspace=workspace)
+    assert pm.check("bash:cat $HOME/x ~/y ../z && cd ..").action in (PermissionAction.ASK, DENY)
+    assert len(calls) == builds
 
 
 def test_moving_outside_asks_when_no_rule_covers_it(linked):
