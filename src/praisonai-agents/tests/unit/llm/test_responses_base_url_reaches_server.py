@@ -175,6 +175,11 @@ def test_official_openai_404_is_not_a_chat_fallback():
     inner.status_code = 405
     wrapped.__cause__ = inner
     assert llm._custom_responses_missing(wrapped, {"api_base": "http://127.0.0.1:9/v1"})
+    # A server error raised while an earlier 404 was being handled is not a missing route.
+    outage = Exception("upstream down")
+    outage.status_code = 500
+    outage.__context__ = inner
+    assert not llm._custom_responses_missing(outage, {"api_base": "http://127.0.0.1:9/v1"})
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -225,46 +230,6 @@ def test_custom_base_url_falls_back_when_responses_missing(missing, mode):
     assert hits[before:] == ["/v1/chat/completions"]
 
 
-def test_tool_limit_falls_back_to_chat_completions(missing):
-    base, hits = missing
-    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x")
-    messages = [{"role": "user", "content": "hi"}]
-    answer, _response = llm._answer_after_tool_limit(
-        messages, 1, ["observed"], 0, None, {}, responses=True)
-    assert answer == "hello"
-    assert hits == ["/v1/responses", "/v1/chat/completions"]
-    hits.clear()
-    answer, _response = asyncio.run(llm._aanswer_after_tool_limit(
-        messages, 1, ["observed"], 0, None, {}, responses=True))
-    assert answer == "hello"
-    # The sync call already marked this endpoint.
-    assert hits == ["/v1/chat/completions"]
-
-
-def test_chat_fallback_keeps_schema_passthrough_and_reasoning():
-    """json_object, copied kwargs, and reasoning survive the chat translation."""
-    llm = LLM(model="gpt-5", base_url="http://gw.local/v1")
-    params = llm._build_responses_params(
-        [{"role": "user", "content": "hi"}],
-        response_format={"type": "json_object"},
-        stop=["END"],
-        seed=3,
-        extra_body={"keep": True},
-        reasoning_effort="low",
-    )
-    params["stream"] = True
-    chat = llm._chat_params_from_responses(params)
-    assert chat["response_format"] == {"type": "json_object"}
-    assert chat["stop"] == ["END"]
-    assert chat["seed"] == 3
-    assert chat["extra_body"] == {"keep": True}
-    assert chat["reasoning_effort"] == "low"
-    assert "stream" not in chat
-    assert "text" not in chat
-    assert "reasoning" not in chat
-    assert "input" not in chat
-
-
 def test_fallback_chat_request_carries_response_format(missing_404):
     """A 404 with output_pydantic must send response_format to /chat/completions."""
     from pydantic import BaseModel
@@ -298,18 +263,6 @@ def test_missing_responses_cache_is_scoped_to_one_route():
     assert llm._responses_fallback_marked("https://example.invalid:443/legacy/v1")
     assert not llm._responses_fallback_marked("https://example.invalid/modern/v1")
     assert not llm._responses_fallback_marked("http://example.invalid/legacy/v1")
-
-
-@pytest.mark.parametrize("finish_reason,expected", [
-    ("length", "max_output_tokens"), ("content_filter", "content_filter"),
-])
-def test_chat_fallback_preserves_incomplete_reason(finish_reason, expected):
-    llm = LLM(model="gpt-4o-mini")
-    response = llm._as_responses_response({
-        "choices": [{"message": {"content": "partial"}, "finish_reason": finish_reason}],
-    })
-    assert response["status"] == "incomplete"
-    assert response["incomplete_details"] == {"reason": expected}
 
 
 @pytest.mark.parametrize("mode", ["sync", "async", "stream", "async-stream"])
@@ -368,43 +321,75 @@ def test_per_call_api_base_keeps_its_server_after_falling_back(mixed_gateway, mo
     assert hits == ["/v1/responses", "/v1/chat/completions", "/v1/chat/completions"]
 
 
-def test_stream_selected_before_the_mark_still_falls_back(missing_404):
-    base, hits = missing_404
-    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x")
-    params = llm._build_responses_params([{"role": "user", "content": "hi"}])
-    llm._mark_responses_fallback(base)
-    text, _calls, _response = llm._stream_responses_api(dict(params))
-    assert text == "hello"
-    text, _calls, _response = asyncio.run(llm._stream_responses_api_async(dict(params)))
-    assert text == "hello"
-    assert hits == ["/v1/chat/completions"] * 2
-
-
-def test_chat_fallback_keeps_image_detail_and_files():
-    content = [
-        {"type": "image_url", "image_url": {"url": "https://example.invalid/a.png", "detail": "high"}},
-        {"type": "file", "file": {"filename": "a.pdf", "file_data": "data:application/pdf;base64,AA=="}},
-    ]
-    llm = LLM(model="gpt-4o-mini")
-    params = llm._build_responses_params([{"role": "user", "content": content}])
-    assert [part["type"] for part in params["input"][0]["content"]] == ["input_image", "input_file"]
-    assert llm._chat_params_from_responses(params)["messages"][0]["content"] == content
-
-
-def test_chat_fallback_keeps_token_details():
-    llm = LLM(model="gpt-4o-mini")
-    usage = llm._as_responses_response({"choices": [], "usage": {
-        "prompt_tokens": 10, "completion_tokens": 5,
-        "prompt_tokens_details": {"cached_tokens": 4},
-        "completion_tokens_details": {"reasoning_tokens": 3},
-    }})["usage"]
-    assert usage["prompt_tokens_details"] == {"cached_tokens": 4}
-    assert usage["completion_tokens_details"] == {"reasoning_tokens": 3}
-
-
 def test_fallback_log_leaves_out_url_credentials(caplog):
     llm = LLM(model="gpt-4o-mini")
     with caplog.at_level("INFO", logger="praisonaiagents.llm.llm"):
-        llm._mark_responses_fallback("https://user:hunter2@gw.invalid/v1?key=hunter3", 404)
+        llm._mark_responses_fallback("https://user:hunter2@gw.invalid/v1?key=hunter3")
     assert "gw.invalid" in caplog.text
     assert "hunter" not in caplog.text
+
+
+def test_fallback_request_is_the_ordinary_chat_request(missing_404):
+    """Attachments and call options reach the server as the caller wrote them."""
+    content = [
+        {"type": "text", "text": "hi"},
+        {"type": "image_url", "image_url": {"url": "https://example.invalid/a.png", "detail": "high"}},
+        {"type": "file", "file": {"filename": "a.pdf", "file_data": "data:application/pdf;base64,AA=="}},
+    ]
+    base, hits = missing_404
+    llm = LLM(model="gpt-5", base_url=base, api_key="x")
+    assert _run(llm, "sync", prompt=content, reasoning_effort="low",
+                response_format={"type": "json_object"}) == "hello"
+    assert hits == ["/v1/responses", "/v1/chat/completions"]
+    body = hits.bodies[1]
+    assert body["messages"][-1]["content"] == content
+    assert body["reasoning_effort"] == "low"
+    assert body["response_format"] == {"type": "json_object"}
+
+
+def test_first_fallback_turn_reports_detailed_usage(missing_404, monkeypatch):
+    base, _hits = missing_404
+    monkeypatch.setitem(_CHAT, "usage", {
+        "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
+        "prompt_tokens_details": {"cached_tokens": 4},
+        "completion_tokens_details": {"reasoning_tokens": 3},
+    })
+    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x")
+    _text, usage = _run(llm, "sync", return_token_usage=True)
+    assert (usage.prompt_tokens, usage.cached_tokens, usage.reasoning_tokens) == (10, 4, 3)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_tool_loop_runs_on_chat_completions_after_the_fallback(missing_404, monkeypatch, mode):
+    base, hits = missing_404
+    call = {"id": "t1", "type": "function", "function": {"name": "look", "arguments": '{"q": "a"}'}}
+    monkeypatch.setitem(_CHAT["choices"][0], "message",
+                        {"role": "assistant", "content": None, "tool_calls": [call]})
+    monkeypatch.setitem(_CHAT["choices"][0], "finish_reason", "tool_calls")
+    seen = []
+
+    def look(q: str) -> str:
+        """Look something up."""
+
+    def execute(name, arguments, **_kwargs):
+        seen.append((name, arguments))
+        _CHAT["choices"][0]["message"] = {"role": "assistant", "content": "hello"}
+        _CHAT["choices"][0]["finish_reason"] = "stop"
+        return "found"
+
+    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x")
+    assert _run(llm, mode, tools=[look], execute_tool_fn=execute) == "hello"
+    assert seen == [("look", {"q": "a"})]
+    assert hits == ["/v1/responses", "/v1/chat/completions", "/v1/chat/completions"]
+    assert [m["role"] for m in hits.bodies[-1]["messages"]][-2:] == ["assistant", "tool"]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async", "stream", "async-stream"])
+def test_turn_tries_responses_only_once_when_the_server_is_not_the_instance_one(
+        missing_404, monkeypatch, mode):
+    """A failover profile sets its own URL, which the route check cannot see."""
+    base, hits = missing_404
+    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x")
+    monkeypatch.setattr(llm, "_responses_fallback_marked", lambda _url: False)
+    assert _run(llm, mode) == "hello"
+    assert hits == ["/v1/responses", "/v1/chat/completions"]
