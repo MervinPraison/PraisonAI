@@ -359,7 +359,7 @@ class TtsConfigSchema(BaseModel):
     """
     enabled: bool = False
     mode: str = "off"  # off | always | match_inbound
-    model: Optional[str] = None  # Optional TTS model override (default tts-1)
+    model: Optional[str] = None  # Optional TTS model override (default openai/gpt-audio-1.5)
     voice: Optional[str] = None  # Optional voice name (e.g. "alloy")
     speed: Optional[float] = None  # Optional speaking-rate multiplier
     format: str = "ogg"  # Voice-note native formats: ogg/opus

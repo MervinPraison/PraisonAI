@@ -507,8 +507,22 @@ def build_default_tts_fn(
             if not cleaned:
                 return b""
             from openai import OpenAI
+            from praisonaiagents.llm.speech import (
+                chat_audio_bytes,
+                chat_audio_request,
+                default_speech_model,
+                uses_chat_audio,
+            )
 
             client = OpenAI(**client_kwargs)
+            model = default_speech_model(str(client.base_url))
+            if uses_chat_audio(model, str(client.base_url)):
+                resp = client.chat.completions.create(
+                    model=model.removeprefix("openai/"),
+                    **chat_audio_request(cleaned, response_format="pcm"),
+                )
+                return chat_audio_bytes(resp, cleaned)
+            # A server that copies OpenAI's API, set through the base URL.
             try:
                 resp = client.audio.speech.create(
                     model="gpt-4o-mini-tts",

@@ -4,6 +4,6 @@
 
 from praisonaiagents import AudioAgent
 
-agent = AudioAgent(llm="openai/tts-1")
+agent = AudioAgent(llm="openai/gpt-audio-1.5")
 agent.say("Hello world!", output="hello.mp3")
 print("Saved to hello.mp3")

@@ -142,7 +142,7 @@ SPECIALIZED AGENT TYPES
 
 ## AudioAgent - Text-to-Speech / Speech-to-Text
 - Use `agent: AudioAgent` in agent definition
-- TTS: llm: openai/tts-1 or openai/tts-1-hd
+- TTS: llm: openai/gpt-audio-1.5
 - STT: llm: openai/whisper-1 or groq/whisper-large-v3
 
 ## ImageAgent - Image Generation
