@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from pydantic import BaseModel
 
-from praisonaiagents import Agent
+from praisonaiagents import Agent, BaseTool
 from praisonaiagents.tools.result_encoding import EMPTY_TOOL_RESULT, serialize_tool_result
 
 
@@ -237,6 +237,32 @@ def test_every_path_sends_the_same_content(stub, route, mode, value, expected):
         list(agent.iter_stream("go"))
     sent = [m["content"] for r in REQUESTS for m in r["messages"] if m.get("role") == "tool"]
     assert sent and sent[-1] == expected
+
+
+class Greeter(BaseTool):
+    name = "greet"
+    description = "Greet someone."
+
+    def run(self, who: str = "you") -> str:
+        return f"hello {who}"
+
+
+@pytest.mark.parametrize("mode, per_turn", [
+    ("chat", False), ("chat", True), ("achat", False), ("achat", True), ("iter_stream", False)])
+def test_native_route_offers_and_runs_base_tool_instances(stub, mode, per_turn):
+    tools = [Greeter()]
+    agent = Agent(name="m", instructions="hi", llm="gpt-4o-mini", output="silent",
+                  tools=None if per_turn else tools)
+    kw = {"tools": tools} if per_turn else {}
+    if mode == "chat":
+        agent.chat("go", **kw)
+    elif mode == "achat":
+        asyncio.run(agent.achat("go", **kw))
+    else:
+        list(agent.iter_stream("go"))
+    assert REQUESTS[0]["tools"] == [tools[0].get_schema()]
+    sent = [m["content"] for r in REQUESTS for m in r["messages"] if m.get("role") == "tool"]
+    assert sent and sent[-1] == '"hello you"'
 
 
 def test_image_in_a_content_field_hidden_from_repr_still_reaches_the_model(stub):

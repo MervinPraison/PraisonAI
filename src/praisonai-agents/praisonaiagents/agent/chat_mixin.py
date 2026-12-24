@@ -1735,6 +1735,9 @@ class ChatMixin:
             # Handle BaseTool-style instances (ClarifyTool, etc.)
             elif getattr(tool, "name", None) and hasattr(tool, "run"):
                 tool_def = self._generate_tool_definition(tool.name)
+                if not tool_def and hasattr(tool, "get_schema"):
+                    # The lookup above finds functions only; ask the tool itself.
+                    tool_def = tool.get_schema()
                 if tool_def:
                     formatted_tools.append(tool_def)
                 else:
