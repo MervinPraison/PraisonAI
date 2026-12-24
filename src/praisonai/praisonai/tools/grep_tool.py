@@ -43,6 +43,8 @@ def grep_search(
             - count: Total number of matches
             - files_searched: Number of files searched
             - truncated: Whether results were truncated
+            - files_skipped_by_read_rules: Files left out by the agent's read
+              rules, if any (a minimum when the results were truncated)
             - error: Error message if any
     
     Example:

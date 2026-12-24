@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from praisonai_code.cli.features.agent_tools import _run_sync
-from praisonai_code.cli.features.code_intelligence import CodeIntelligenceRouter, _may_show
+from praisonai_code.cli.features.code_intelligence import CodeIntelligenceRouter, _grep_rn
 
 path_safety = pytest.importorskip("praisonaiagents.tools.path_safety")
 if not hasattr(path_safety, "read_filter_scope"):
@@ -38,10 +38,23 @@ def test_results_leave_out_covered_files(router, search):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="needs POSIX file names")
-@pytest.mark.parametrize("name", ["closed:1:a.py", "closed:a.py"])
-def test_paths_may_hold_colons(tmp_path, name):
+@pytest.mark.parametrize("name", [
+    "closed:1:a.py", "closed:a.py", "open.py:1:closed.py", "x\nopen.py:1:closed.py"])
+def test_paths_may_hold_colons_and_line_breaks(tmp_path, name):
+    (tmp_path / "open.py").write_text("target a\rb: 4:\n")
     path = tmp_path / name
-    path.write_text("x")
+    path.write_text("target\n")
     with path_safety.read_filter_scope(lambda p: p != str(path)):
-        assert not _may_show(f"{path}:3: text:4:")
-        assert _may_show(f"{tmp_path}/open.py:3: text:4:")
+        found = _grep_rn("target", str(tmp_path), timeout=10)
+    assert found == [{"file": str(tmp_path / "open.py"), "line": 1, "content": "target a\rb: 4:"}]
+    with path_safety.read_filter_scope(lambda p: p == str(path)):
+        found = _grep_rn("target", str(tmp_path), timeout=10)
+    assert found == [{"file": str(path), "line": 1, "content": "target"}]
+
+
+@pytest.mark.parametrize("rules", [None, lambda path: True])
+def test_a_single_file_can_be_searched(router, rules):
+    path = os.path.join(router.runtime.config.workspace, "open.py")
+    with path_safety.read_filter_scope(rules):
+        found = router._fallback_grep("return", path)
+    assert found == [{"file": path, "line": 2, "content": "    return target"}]
