@@ -602,7 +602,7 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
     # Old entries stay readable until the new ones are stored. mem0 may instead
     # merge new text into an old entry, so there they have to go first. So does what
     # a cut-short run left: two such halves would count as a whole.
-    merges = getattr(knowledge.memory, "merges_entries", False)
+    merges = getattr(getattr(knowledge, "memory", None), "merges_entries", False)
     first, later = [], []
     for e in entries:
         cut_short = not is_cloud and e.metadata.get("source_hash") == source_hash
