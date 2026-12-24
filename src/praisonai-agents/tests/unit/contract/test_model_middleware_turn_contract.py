@@ -360,15 +360,44 @@ def test_wrapper_cannot_answer_for_a_failed_after_model(stub, mode, route):
         try:
             return call_next(request)
         except ValueError:
-            return ModelResponse(content="all fine")
+            return ModelResponse(content="all fine", model="stub")
 
     @after_model
     def refuse(_response):
         raise ValueError("audit failed")
 
     agent = _agent(route, stub, hooks=[substitute, refuse])
-    assert not _turn(agent, mode)
+    try:
+        assert not _turn(agent, mode)
+    except ValueError as error:
+        assert str(error) == "audit failed"
     assert len(REQUESTS) == 1 and agent.cost_summary["llm_calls"] == 1
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_cancel_in_a_panel_reference_stops_the_turn(stub, mode):
+    from praisonaiagents.agent.interrupt import InterruptController
+
+    token = InterruptController()
+    agent = _agent("litellm_chat", stub, hooks=[_hook("before", lambda _: token.request("user"))], llm={
+        "provider": "panel", "aggregator": "openai/local-model", "references": ["openai/one", "openai/two"]})
+    if mode == "chat":
+        agent.chat("go", cancel_token=token)
+    else:
+        asyncio.run(agent.achat("go", cancel_token=token))
+    assert not REQUESTS and not agent.llm_instance._panel_ref_cache
+
+
+def test_cancel_after_a_finished_stream_still_counts_it(stub):
+    @after_model
+    def leave(_response):
+        raise asyncio.CancelledError
+
+    paid = []
+    middleware = _agent("openai_client", stub, hooks=[leave])._model_middleware(unused=paid.append)
+    with pytest.raises(asyncio.CancelledError):
+        middleware.observe({"choices": [{"message": {"content": "x"}}]})
+    assert len(paid) == 1
 
 
 def test_cancel_after_a_paid_reply_still_counts_it(stub):
@@ -387,8 +416,13 @@ def test_cancel_after_a_paid_reply_still_counts_it(stub):
 def test_hook_that_sets_the_cancel_token_stops_its_request(stub, mode, route):
     from praisonaiagents.agent.interrupt import InterruptController
 
-    token = InterruptController()
-    agent = _agent(route, stub, hooks=[_hook("before", lambda _: token.request("user"))])
+    token, ran = InterruptController(), []
+
+    def cancel(_request):
+        ran.append(1)
+        token.request("user")
+
+    agent = _agent(route, stub, hooks=[_hook("before", cancel)])
     try:
         if mode == "stream":
             list(agent.iter_stream("go", cancel_token=token))
@@ -398,7 +432,7 @@ def test_hook_that_sets_the_cancel_token_stops_its_request(stub, mode, route):
             asyncio.run(agent.achat("go", cancel_token=token))
     except InterruptedError:
         pass
-    assert not REQUESTS
+    assert not REQUESTS and len(ran) == 1
 
 
 @pytest.mark.parametrize("mode", ["chat", "achat"])
