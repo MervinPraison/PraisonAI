@@ -576,10 +576,12 @@ def _with_additional_context(result: Any, context: str) -> Any:
     if isinstance(result, dict):
         result.setdefault("_additional_context", context)
         return result
-    if isinstance(result, DeferredToolResult):
+    multimodal = _normalize_multimodal_result(result) is not None
+    if multimodal and isinstance(result, list):
+        return [*result, {"type": "text", "text": context}]
+    if multimodal or isinstance(result, DeferredToolResult):
+        logger.debug("AFTER_TOOL additional_context cannot be added to a %s", type(result).__name__)
         return result
-    if _normalize_multimodal_result(result) is not None:
-        return [*result, {"type": "text", "text": context}] if isinstance(result, list) else result
     return {"value": result, "_additional_context": context}
 
 

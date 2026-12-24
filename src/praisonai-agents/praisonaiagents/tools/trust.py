@@ -91,6 +91,15 @@ _ERROR_FLAGS = frozenset({
 })
 
 
+def _fence(text: str) -> str:
+    """Mark ``text`` as external data, with any fence markers inside it escaped."""
+    safe_text = (
+        text.replace(EXTERNAL_CONTENT_FENCE_OPEN, "&lt;external_tool_result&gt;")
+            .replace(EXTERNAL_CONTENT_FENCE_CLOSE, "&lt;/external_tool_result&gt;")
+    )
+    return f"{EXTERNAL_CONTENT_FENCE_OPEN}\n{safe_text}\n{EXTERNAL_CONTENT_FENCE_CLOSE}"
+
+
 def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Union[str, dict, list, None]:
     """
     Wrap tool result in security markers if it comes from an untrusted source.
@@ -114,9 +123,10 @@ def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Un
                 # key off ``error`` and the flags. All its text goes in the fence.
                 flags = {k: v for k, v in result.items()
                          if k in _ERROR_FLAGS and isinstance(v, (bool, int, float))}
-                text = result["error"] if len(flags) == len(result) - 1 else json.dumps(
-                    result, ensure_ascii=False, separators=(',', ':'), default=str)
-                return {**flags, "error": wrap_if_external(tool_name, str(text))}
+                text = result["error"]
+                if len(flags) < len(result) - 1 or not isinstance(text, str):
+                    text = json.dumps(result, ensure_ascii=False, separators=(',', ':'), default=str)
+                return {**flags, "error": _fence(text)}  # however short
             result = json.dumps(result, ensure_ascii=False, separators=(',', ':'))
         else:
             return result
@@ -134,14 +144,7 @@ def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Un
     if len(result) < MIN_CONTENT_LENGTH_FOR_WRAPPING:
         return result
     
-    # Escape fence markers in the result to prevent injection breakout
-    safe_result = (
-        result.replace(EXTERNAL_CONTENT_FENCE_OPEN, "&lt;external_tool_result&gt;")
-              .replace(EXTERNAL_CONTENT_FENCE_CLOSE, "&lt;/external_tool_result&gt;")
-    )
-    
-    # Wrap external content with security markers
-    return f"{EXTERNAL_CONTENT_FENCE_OPEN}\n{safe_result}\n{EXTERNAL_CONTENT_FENCE_CLOSE}"
+    return _fence(result)
 
 
 def wrap_request_payload(payload: str) -> str:

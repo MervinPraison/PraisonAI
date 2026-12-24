@@ -152,7 +152,7 @@ def test_reported_errors_open_the_breaker(mode):
         record=lambda *a, **k: None,
     )
     for i in range(5):
-        assert _call(agent, mode, q=i)["error"] == "backend down"
+        assert _call(agent, mode, q=i)["error"] == f"{FENCE}\nbackend down\n</external_tool_result>"  # short, still fenced
         assert _breaker(agent).failure_count == i + 1
     try:
         assert _call(agent, mode, q=9)["circuit_open"] is True
