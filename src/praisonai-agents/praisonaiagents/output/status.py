@@ -432,7 +432,7 @@ def enable_status_output(
     # Register callbacks with the display system
     from ..main import register_display_callback
     
-    def on_tool_call(message: str = None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, **kwargs):
+    def on_tool_call(message: str = None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, success: bool = True, **kwargs):
         """Callback for tool calls."""
         if not _status_output_enabled or _status_output is None:
             return
@@ -442,10 +442,12 @@ def enable_status_output(
             _status_output.tool_start(tool_name, tool_input)
             # Emit tool_end immediately since we have the output
             if tool_output is not None:
+                summary = str(tool_output)[:200] if tool_output else None
                 _status_output.tool_end(
                     tool_name,
-                    status="ok",
-                    result_summary=str(tool_output)[:200] if tool_output else None,
+                    status="ok" if success else "error",
+                    result_summary=summary if success else None,
+                    error_message=None if success else summary or "failed",
                 )
     
     def on_interaction(message: str = None, response: str = None, agent_name: str = None, generation_time: float = None, **kwargs):
