@@ -1827,9 +1827,11 @@ def run_main(
                 raise typer.Exit(1)
 
     is_yaml_target = bool(target and _is_yaml_file(target))
+    declared_session = None
     if is_yaml_target and not (agent or command):
         from ..state.yaml_run_session import apply_yaml_session_defaults
 
+        explicit_session = session is not None or continue_session
         try:
             session, create_session = apply_yaml_session_defaults(
                 target,
@@ -1838,7 +1840,10 @@ def run_main(
                 cli_continue=continue_session,
                 cli_fork=fork,
                 cli_no_save=no_save,
+                cli_framework=framework,
             )
+            if not explicit_session:
+                declared_session = session
         except ValueError as exc:
             if _yaml_json_stdout(output_mode, output):
                 typer.echo(str(exc), err=True)
@@ -2250,6 +2255,10 @@ def run_main(
             no_checkpoint=no_checkpoint,
             workspace_dir=os.path.dirname(os.path.abspath(target)) or None,
         )
+        if declared_session and not fork and not no_save:
+            from ..state.yaml_run_session import begin_declared_run
+
+            begin_declared_run(declared_session)
     
     # Handle profiling
     if profile or profile_deep:
