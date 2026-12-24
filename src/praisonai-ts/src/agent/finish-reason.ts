@@ -12,6 +12,9 @@ export function stopReasonFor(finishReason: string | undefined, text: string): S
     return 'length_truncated';
   }
   if (finishReason === 'content_filter') return 'content_filtered';
-  if (finishReason === 'error' && !text) throw new Error('The model stopped with an error before answering.');
+  if (finishReason === 'error') {
+    if (!text) throw new Error('The model stopped with an error before answering.');
+    return 'error';
+  }
   return 'completed';
 }
