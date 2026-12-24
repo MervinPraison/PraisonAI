@@ -157,6 +157,22 @@ describe('guardrails', () => {
     expect(String(errors.mock.calls[0][0])).toContain('must return [passed, valueOrReason]');
   });
 
+  it('an answer that no try got accepted is not a result, whichever check said no last', async () => {
+    const task: TeamTask = new Task({
+      name: 'a', description: 'A.', agent: agent('A'), maxRetries: 2, guardrails: () => [false, 'no'],
+    });
+    const team = new AgentTeam({
+      tasks: [task, { name: 'b', description: 'B.', agent: agent('B') }],
+      hooks: { completionChecker: (_task: unknown, text: string) => text === 'answer1' },
+      ...quiet,
+    });
+    expect(await team.start()).toEqual(['', '']);
+    expect(task.status).toBe('failed');
+    expect(task.result).toBeNull();
+    expect(prompts().every((prompt) => prompt.startsWith('A.'))).toBe(true);
+    expect(String(errors.mock.calls[0][0])).toContain('completion check');
+  });
+
   it.each([
     ['balanced', 5],
     [['thorough', { maxIter: 3 }], 5],

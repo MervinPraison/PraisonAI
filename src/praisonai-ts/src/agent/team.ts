@@ -802,8 +802,8 @@ export class AgentTeam {
       if (checked.final) break;
     }
 
-    // A rejected answer is never a result: nothing after this task may use it.
-    if (task && rejection !== undefined) return this.failRejected(entry, task, rejection, tried);
+    // An answer that was never accepted is no result: nothing after this task may use it.
+    if (task && !completed && needsCheck(task)) return this.failRejected(entry, task, rejection, tried);
     if (completed && !task?.handler && key && task?.cache) task.cache.set(key, result);
 
     entry.result = result;
@@ -856,19 +856,22 @@ export class AgentTeam {
   }
 
   /**
-   * A task whose guardrail or reviewer rejected every attempt. Python parity
+   * A checked task without an accepted answer: its guardrail or reviewer
+   * rejected the last one, or the completion check did (no `reason`). Python parity
    * (`_apply_task_guardrail`, `_enforce_on_error`): the task fails without a
    * result, and the run stops there unless the task says otherwise with
    * `onError` or `skipOnFailure`, or a manager is in charge. A task that allowed
    * no retry (`maxRetries: 0`) throws instead.
    */
-  private async failRejected(entry: TeamTask, task: Task, reason: string, attempts: number): Promise<string> {
+  private async failRejected(entry: TeamTask, task: Task, reason: string | undefined, attempts: number): Promise<string> {
     entry.status = 'failed';
     entry.result = '';
     task.result = null;
     task.markFailed();
-    const message = `Task "${entry.name}" failed: its ${task.guardrail === undefined ? 'reviewer' : 'guardrail'} rejected ${attempts === 1 ? 'the answer' : `all ${attempts} answers`}. Last reason: ${reason}`;
-    if (task.maxRetries === 0 && !task.continuesOnDependencyFailure()) throw new Error(message);
+    const message = reason === undefined
+      ? `Task "${entry.name}" failed: its last answer did not pass the completion check.`
+      : `Task "${entry.name}" failed: its ${task.guardrail === undefined ? 'reviewer' : 'guardrail'} rejected ${attempts === 1 ? 'the answer' : `all ${attempts} answers`}. Last reason: ${reason}`;
+    if (reason !== undefined && task.maxRetries === 0 && !task.continuesOnDependencyFailure()) throw new Error(message);
     await Logger.error(message);
     if (task.onError === 'stop' && !task.skipOnFailure && this.process !== 'hierarchical') this.failedStop = entry;
     return '';
