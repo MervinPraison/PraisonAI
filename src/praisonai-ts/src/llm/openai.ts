@@ -181,6 +181,60 @@ function bareOpenAIModel(model: string): string {
     return model.split('/').pop() ?? model;
 }
 
+/**
+ * How current OpenAI models accept function tools on Chat Completions.
+ *
+ * - `effort-none`: only with `reasoning_effort: "none"`.
+ * - `responses-only`: not at all; the model needs the Responses API.
+ *
+ * Checked 24 December 2026 against:
+ * - https://developers.openai.com/api/docs/guides/migrate-to-responses
+ *   ("Starting with GPT-5.4, Chat Completions does not support tool calling
+ *   with `reasoning_effort` values other than `none`.")
+ * - https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra
+ *   (the GPT-6 rules), and https://developers.openai.com/api/docs/models/<id>
+ *   for the efforts each model takes.
+ *
+ * gpt-6.2-sol, gpt-6.2-astra and gpt-6.3-astra are `responses-only` because
+ * they do not take `none`, the one effort the first rule allows. GPT-5.4 is
+ * left out: `none` is already its default.
+ */
+const OPENAI_CHAT_TOOL_RULES: Readonly<Record<string, 'effort-none' | 'responses-only'>> = {
+    'gpt-5.5': 'effort-none',
+    'gpt-5.6': 'effort-none',
+    'gpt-5.6-sol': 'effort-none',
+    'gpt-5.6-terra': 'effort-none',
+    'gpt-5.6-luna': 'effort-none',
+    'gpt-6-sol': 'effort-none',
+    'gpt-6-luna': 'effort-none',
+    'gpt-6-astra': 'responses-only',
+    'gpt-6.1-sol': 'responses-only',
+    'gpt-6.1-terra': 'responses-only',
+    'gpt-6.2-sol': 'responses-only',
+    'gpt-6.2-astra': 'responses-only',
+    'gpt-6.3-astra': 'responses-only',
+};
+
+function chatToolRule(model: string): 'effort-none' | 'responses-only' | undefined {
+    const name = bareOpenAIModel(model).toLowerCase().replace(/-\d{4}-\d{2}-\d{2}$/, '');
+    return Object.prototype.hasOwnProperty.call(OPENAI_CHAT_TOOL_RULES, name) ? OPENAI_CHAT_TOOL_RULES[name] : undefined;
+}
+
+const OPENAI_HOST_RE = /^https?:\/\/(?:[\w-]+\.)?api\.openai\.com(?:[:/]|$)/i;
+
+/**
+ * Reject a tool request that OpenAI's Chat Completions API cannot serve, with
+ * a message that says what to do. Other base URLs are left alone: a gateway
+ * may translate the request to the Responses API itself.
+ */
+export function assertChatToolsSupported(model: string, baseURL: string | undefined): void {
+    if (chatToolRule(model) !== 'responses-only' || !OPENAI_HOST_RE.test(baseURL ?? '')) return;
+    throw new Error(
+        `OpenAI model '${model}' supports tools only through the Responses API, which this SDK does not use yet. ` +
+        `Use a model that supports tools on Chat Completions, such as gpt-6-luna or gpt-6-sol, or remove the tools.`
+    );
+}
+
 export function openaiSamplingParams(
     model: string,
     temperature: number,
@@ -204,7 +258,9 @@ export function openaiSamplingParams(
         return {};
     }
     if (REASONING_FAMILY_RE.test(bare)) {
-        return {};
+        return hasTools && chatToolRule(bare) === 'effort-none'
+            ? { reasoning_effort: 'none' as ChatCompletionReasoningEffort }
+            : {};
     }
     return { temperature };
 }
@@ -262,7 +318,7 @@ export class OpenAIService {
     }
 
     // Lazy initialization of client
-    private async getClient(): Promise<OpenAI> {
+    private async getClient(hasTools = false): Promise<OpenAI> {
         checkModelRequest(this.model);
         if (!this.client) {
             // When explicit credentials/transport are supplied, build a
@@ -281,6 +337,7 @@ export class OpenAIService {
                 this.client = await getOpenAIClient();
             }
         }
+        if (hasTools) assertChatToolsSupported(this.model, this.client.baseURL);
         return this.client;
     }
 
@@ -364,7 +421,7 @@ export class OpenAIService {
             // Convert tools to OpenAI format if provided
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
             
-            const completion = await this.getClient().then(client =>
+            const completion = await this.getClient(Boolean(openAITools?.length)).then(client =>
                 client.chat.completions.create({
                     model: this.model,
                     ...this.samplingParams(temperature, Boolean(openAITools?.length)),
@@ -423,7 +480,7 @@ export class OpenAIService {
             // Convert tools to OpenAI format if provided
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
             
-            const completion = await this.getClient().then(client =>
+            const completion = await this.getClient(Boolean(openAITools?.length)).then(client =>
                 client.chat.completions.create({
                     model: this.model,
                     ...this.samplingParams(temperature, Boolean(openAITools?.length)),
@@ -491,7 +548,7 @@ export class OpenAIService {
             // Convert tools to OpenAI format if provided
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
             
-            const client = await this.getClient();
+            const client = await this.getClient(Boolean(openAITools?.length));
             const requestParams = {
                 model: this.model,
                 ...this.samplingParams(temperature, Boolean(openAITools?.length)),
@@ -651,7 +708,7 @@ export class OpenAIService {
             const openAIMessages = messages.map(convertToOpenAIMessage);
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
 
-            const client = await this.getClient();
+            const client = await this.getClient(Boolean(openAITools?.length));
             const requestParams = {
                 model: this.model,
                 ...this.samplingParams(temperature, Boolean(openAITools?.length)),
@@ -761,7 +818,7 @@ export class OpenAIService {
             // Convert tools to OpenAI format if provided
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
             
-            const completion = await this.getClient().then(client =>
+            const completion = await this.getClient(Boolean(openAITools?.length)).then(client =>
                 client.chat.completions.create({
                     model: this.model,
                     ...this.samplingParams(temperature, Boolean(openAITools?.length)),
