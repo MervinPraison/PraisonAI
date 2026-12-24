@@ -190,6 +190,53 @@ class TestRAGPipeline:
         assert mock_knowledge.search.call_args.kwargs.get("limit") == 12
         rerank_kw = mock_reranker.rerank.call_args.kwargs
         assert len(rerank_kw["results"]) == 12
+
+    def test_query_top_k_override_does_not_duplicate_kwargs(self):
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        mock_knowledge = MagicMock()
+        mock_knowledge.search.return_value = [
+            {"text": f"r{i}", "score": 0.9, "metadata": {}} for i in range(20)
+        ]
+        mock_llm = MagicMock()
+        mock_llm.get_response.return_value = "ok"
+
+        rag = RAG(
+            knowledge=mock_knowledge,
+            config=RAGConfig(top_k=5),
+            llm=mock_llm,
+        )
+        rag.query("q", top_k=20)
+        assert mock_knowledge.search.call_args.kwargs.get("limit") == 20
+
+    def test_rerank_false_forwarded_to_knowledge_search(self):
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        mock_knowledge = MagicMock()
+        mock_knowledge.search.return_value = []
+        mock_knowledge.config = {
+            "reranker": {"provider": "cohere", "default_rerank": True},
+        }
+
+        rag = RAG(knowledge=mock_knowledge, config=RAGConfig(top_k=5, rerank=True))
+        rag._retrieve("q", rerank=False)
+        assert mock_knowledge.search.call_args.kwargs.get("rerank") is False
+
+    def test_backend_rerank_does_not_cap_limit_to_top_k(self):
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        mock_knowledge = MagicMock()
+        mock_knowledge.search.return_value = []
+        mock_knowledge.config = {
+            "reranker": {"provider": "cohere", "default_rerank": True},
+        }
+
+        rag = RAG(knowledge=mock_knowledge, config=RAGConfig(top_k=5, rerank=True))
+        rag._retrieve("q", top_k=5, rerank=True)
+        assert "limit" not in mock_knowledge.search.call_args.kwargs
     
     def test_rag_build_prompt(self):
         """Test RAG prompt building."""
