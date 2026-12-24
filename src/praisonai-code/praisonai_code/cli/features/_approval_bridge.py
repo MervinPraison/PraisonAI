@@ -112,12 +112,15 @@ def resolve_approval_config(
     non_interactive: bool = False,
     permissions_config: Optional[dict] = None,
     ready_answers_only: bool = False,
+    implied_by_rules: bool = False,
 ) -> Optional[Any]:
     """Build an approval value for ``Agent(approval=...)``.
 
     Returns the plain backend when no extra flags are set (backward
     compatible), otherwise an :class:`ApprovalConfig`. ``ready_answers_only``
-    is for a console that rules imply: it does not wait on a silent stdin.
+    is for a console that rules imply: it does not wait on a silent stdin. With
+    ``implied_by_rules``, ``PRAISONAI_AUTO_APPROVE`` approves only what it does
+    in a run without rules, or what a rule names.
     """
     backend = resolve_approval_backend(
         backend_name,
@@ -128,6 +131,8 @@ def resolve_approval_config(
         return None
     if ready_answers_only:
         backend.ready_answers_only = True
+    if implied_by_rules:
+        backend.implied_by_rules = True
 
     parsed_timeout: Optional[float] = 0  # 0 = use backend default
     if timeout is not None:
@@ -171,16 +176,14 @@ def resolve_run_approval(
     if not (approval or permissions_config):
         return None
     non_interactive = approval is None and not (sys.stdin and sys.stdin.isatty())
-    config = resolve_approval_config(
+    return resolve_approval_config(
         approval or "console",
         all_tools=all_tools,
         timeout=timeout,
         non_interactive=non_interactive,
         permissions_config=permissions_config,
+        implied_by_rules=non_interactive,
     )
-    if non_interactive:  # PRAISONAI_AUTO_APPROVE then approves only what it does without rules
-        getattr(config, "backend", config).implied_by_rules = True
-    return config
 
 
 _command_has_rules = False  # a running command applied its rules, flags included
