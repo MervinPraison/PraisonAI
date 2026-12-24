@@ -3691,7 +3691,7 @@ export class Agent {
    * ```
    */
   async *streamEvents(prompt: string, opts?: AgentStreamOptions): AsyncIterable<AgentEvent> {
-    const queue: AgentEvent[] = [];
+    let queue: AgentEvent[] = [];
     let notify: (() => void) | null = null;
     let done = false;
     let cancelled = false;
@@ -3733,7 +3733,11 @@ export class Agent {
           await new Promise<void>((resolve) => { notify = resolve; });
           continue;
         }
-        yield queue.shift()!;
+        // Taken as a whole: shift() on a long backlog (a slow reader) costs
+        // time for every event still waiting.
+        const waiting = queue;
+        queue = [];
+        for (const event of waiting) yield event;
       }
 
       const result = await run;
