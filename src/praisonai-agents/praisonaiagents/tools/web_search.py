@@ -31,6 +31,7 @@ from importlib import util
 
 logger = get_logger(__name__)
 
+DEFAULT_SEARXNG_URL = "http://localhost:32768/search"
 PARALLEL_SEARCH_MCP_URL = "https://search.parallel.ai/mcp"
 PARALLEL_SEARCH_TIMEOUT_SECONDS = 30
 PARALLEL_MAX_RESPONSE_BYTES = 1_000_000
@@ -280,8 +281,11 @@ def _search_brave(query: str, max_results: int = 5, extra_snippets: bool = True)
         "result_filter": "web"
     }
     
-    response = requests.get(url, headers=headers, params=params, timeout=10)
+    # search_web checked only the host above against the egress policy, so do not follow a redirect to another one.
+    response = requests.get(url, headers=headers, params=params, timeout=10, allow_redirects=False)
     response.raise_for_status()
+    if 300 <= response.status_code < 400:
+        raise RuntimeError(f"Brave Search answered with a redirect ({response.status_code})")
     data = response.json()
     
     results = []
@@ -308,11 +312,15 @@ from praisonaiagents.utils.resilience import retry_with_backoff
 def _search_duckduckgo(query: str, max_results: int = 5) -> List[Dict[str, Any]]:
     """Search using DuckDuckGo with retry logic."""
     from ddgs import DDGS
+    from .url_safety import egress_policy_active
     
     results = []
     ddgs = DDGS()
     # Use positional 'query' (v8+) instead of keywords= (deprecated)
-    search_results = list(ddgs.text(query, max_results=max_results))
+    # ddgs spreads a query over several search engines. Under an egress policy,
+    # use only the one whose host _check_provider_egress checked.
+    options = {"backend": "duckduckgo"} if egress_policy_active() else {}
+    search_results = list(ddgs.text(query, max_results=max_results, **options))
     
     for result in search_results:
         results.append({
@@ -334,7 +342,7 @@ def _search_searxng(query: str, max_results: int = 5, searxng_url: Optional[str]
     """Search using SearxNG."""
     from praisonaiagents.tools.url_safety import safe_fetch, searxng_allowlist, validate_searxng_url
     
-    url = searxng_url or os.environ.get("SEARXNG_URL", "http://localhost:32768/search")
+    url = searxng_url or os.environ.get("SEARXNG_URL", DEFAULT_SEARXNG_URL)
     if validate_searxng_url(url) is None:
         raise ValueError("SearxNG URL blocked by SSRF policy")
     
@@ -374,6 +382,43 @@ SELECTABLE_SEARCH_PROVIDERS = SEARCH_PROVIDERS + [
     ("parallel", _check_parallel, _search_parallel),
 ]
 
+# API host each provider sends the query to. SearxNG's comes from its URL.
+_PROVIDER_HOSTS = {
+    "tavily": "api.tavily.com",
+    "brave": "api.search.brave.com",
+    "exa": "api.exa.ai",
+    "youdotcom": "ydc-index.io",
+    "duckduckgo": "html.duckduckgo.com",
+    "parallel": "search.parallel.ai",
+}
+
+def _check_provider_egress(provider_name: str, searxng_url: Optional[str] = None) -> None:
+    """Raise ``EgressBlockedError`` if the active egress policy refuses the provider."""
+    from urllib.parse import urlsplit
+    from .url_safety import EgressBlockedError, check_egress_host, egress_policy_active
+
+    if not egress_policy_active():
+        return
+    host = _PROVIDER_HOSTS.get(provider_name)
+    try:
+        if provider_name == "searxng":
+            host = urlsplit(searxng_url or os.environ.get("SEARXNG_URL", DEFAULT_SEARXNG_URL)).hostname
+        elif provider_name == "exa" and os.environ.get("EXA_BASE_URL", "").strip():
+            host = urlsplit(os.environ["EXA_BASE_URL"].strip()).hostname
+    except (AttributeError, TypeError, ValueError):  # malformed URL: refuse it, so the next provider runs
+        host = None
+    if not host:
+        raise EgressBlockedError(f"API host of {provider_name} is unknown, so the egress policy cannot check it.")
+    check_egress_host(host, purpose="web_search")
+    if provider_name == "duckduckgo":
+        # ddgs falls back to every engine when it does not know the one asked for.
+        try:
+            from ddgs.engines import ENGINES
+        except ImportError:
+            ENGINES = {}
+        if "duckduckgo" not in ENGINES.get("text", {}):
+            raise EgressBlockedError("This ddgs version cannot be limited to DuckDuckGo, as the egress policy requires.")
+
 def search_web(
     query: str,
     max_results: int = 5,
@@ -409,7 +454,10 @@ def search_web(
     Returns:
         List of dicts with: title, url, snippet, provider. Returns error dict if all fail.
     """
+    from .url_safety import EgressBlockedError
+
     errors = []
+    refused, attempted = False, False
     
     # Valid provider names for reference
     valid_provider_names = [p[0] for p in SELECTABLE_SEARCH_PROVIDERS]
@@ -455,7 +503,17 @@ def search_web(
             errors.append(f"{provider_name}: {check_error}")
             continue
         
-        # Step 2: Try to search
+        # Step 2: Never hand the query to a host the egress policy refuses
+        try:
+            _check_provider_egress(provider_name, searxng_url)
+        except EgressBlockedError as e:
+            logger.debug(f"Skipping {provider_name}: {e}")
+            errors.append(f"{provider_name}: {e}")
+            refused = True
+            continue
+        
+        # Step 3: Try to search
+        attempted = True
         try:
             logger.debug(f"Trying {provider_name} for query: {query}")
             
@@ -484,6 +542,9 @@ def search_web(
     
     # All providers failed
     error_summary = "; ".join(errors) if errors else "No search providers available"
+    if refused and not attempted:
+        logger.error(f"search_web: Refused by the network egress policy - {error_summary}")
+        return [{"error": f"Web search blocked: the network egress policy allows no available search provider: {error_summary}"}]
     logger.error(f"search_web: All providers failed - {error_summary}")
     return [{"error": f"All search providers failed: {error_summary}"}]
 

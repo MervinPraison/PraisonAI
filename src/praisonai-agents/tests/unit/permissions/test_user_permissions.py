@@ -251,3 +251,33 @@ def test_bypass_mode_skips_all_other_rules(tmp_path):
     assert not any(_denied(agent, path) for path in ("a.log", "a.md", ".env"))
     allowed = agent._read_filter_for("read_file", {"filepath": "."})
     assert [f for f in ("a.txt", "a.log", "a.md", ".env") if allowed(f)] == ["a.log", "a.md", ".env"]
+
+
+@pytest.mark.parametrize("in_workspace", [False, True])
+@pytest.mark.parametrize("rule, action, command, expected", [
+    ("bash:rm *", "deny", "ls && rm x", "deny"),
+    ("bash:ls *", "allow", "ls a && rm x", "ask"),
+    ("bash:cat ~/notes/*", "deny", "cat $HOME/notes/a", "deny"),
+    ("bash:cat /srv/a/*", "deny", "cat /srv/b/../a/x", "deny"),
+    ("write:/srv/a/*", "deny", "echo x > /srv/b/../a/x", "deny"),
+])
+def test_user_rules_judge_the_parts_and_paths_of_a_command(
+    tmp_path, in_workspace, rule, action, command, expected
+):
+    set_user_permissions({rule: action})
+    manager = PermissionManager(
+        storage_dir=str(tmp_path / "store"), workspace_root=str(tmp_path) if in_workspace else None)
+    assert manager.check(f"bash:{command}").action.value == expected
+    if expected == "deny":  # a saved approval does not lift it
+        manager.approve(f"bash:{command}", True, scope="session")
+        manager.approve("bash:cat /srv/a/x", True, scope="session")
+        assert manager.check(f"bash:{command}").action.value == expected
+
+
+@pytest.mark.parametrize("user, own, expected", [
+    ("deny", "allow", "deny"), ("allow", "deny", "deny"), ("ask", "allow", "ask"),
+])
+def test_stricter_rule_applies_to_resolved_paths(tmp_path, user, own, expected):
+    set_user_permissions({"bash:cat /srv/a/*": user})
+    manager = _manager(tmp_path, {"bash:cat /srv/a/*": own, "bash:cat *": "ask"})
+    assert manager.check("bash:cat /srv/b/../a/x").action.value == expected
