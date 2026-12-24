@@ -16,6 +16,7 @@ from ._wrapper_checks import (
     skip_if_no_wrapper,
     skip_if_no_bot_package,
     bots_config_schema as _bots_config_schema,
+    load_bot_yaml,
 )
 
 
@@ -261,10 +262,8 @@ def check_gateway_config_migration(config: DoctorConfig) -> CheckResult:
         )
         
     try:
-        import yaml
         import copy
-        with open(config_path) as f:
-            raw = yaml.safe_load(f) or {}
+        raw = load_bot_yaml(config_path) or {}
         
         # Deep copy to preserve original for comparison
         original = copy.deepcopy(raw)
@@ -366,8 +365,13 @@ def check_gateway_env_substitution(config: DoctorConfig) -> CheckResult:
         with open(config_path) as f:
             content = f.read()
             
-        # Find all ${VAR} references
+        # Find all ${VAR} references, those from $include files too
         env_refs = re.findall(r'\$\{([^}]+)\}', content)
+        if "$include" in content:
+            import json
+
+            composed = json.dumps(load_bot_yaml(config_path), default=str)
+            env_refs = re.findall(r'\$\{([^}]+)\}', composed)
         
         if not env_refs:
             return CheckResult(
