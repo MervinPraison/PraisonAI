@@ -226,6 +226,13 @@ def test_legacy_default_app_modules_still_build_their_preset(app_dir, preset_nam
         built, preset = module.app
         assert built == "built"
         assert preset is get_preset(preset_name)
+        # Public names the six modules exported before they became shims.
+        if app_dir == "ui_realtime":
+            assert module.realtime_manager is preset.realtime_manager
+        if app_dir == "ui_chat":
+            assert module.create_chat_agent is preset.agent_factory
+        if app_dir == "ui_agents":
+            assert module.load_agents_from_yaml is preset.agent_loader
     finally:
         if original is None:
             sys.modules.pop(module_name, None)

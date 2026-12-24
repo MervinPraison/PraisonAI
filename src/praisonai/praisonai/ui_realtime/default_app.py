@@ -12,3 +12,4 @@ from praisonai.integration.host_app import build_ui_app
 from praisonai.ui.presets import get_preset
 
 app = build_ui_app(get_preset("realtime"))
+realtime_manager = get_preset("realtime").realtime_manager  # the module always exported it
