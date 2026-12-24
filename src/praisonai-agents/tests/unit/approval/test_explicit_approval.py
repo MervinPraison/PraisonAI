@@ -1,6 +1,7 @@
 """Approval gates require an explicit approval."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -92,16 +93,17 @@ def test_plan_approval_needs_an_explicit_answer(answer, approved, is_async):
     assert asyncio.run(callback.async_call(Plan(name="Release"))) is approved
 
 
-@pytest.mark.parametrize("answer, status", [
-    ("true", "completed"), ("false", "failed"), ("no", "failed"),
+@pytest.mark.parametrize("verdict, status", [
+    ({"approved": True}, "completed"), ({"approved": "true"}, "completed"),
+    ({"approved": "false"}, "failed"), ({}, "failed"),
 ])
-def test_workflow_manager_answer_is_read_explicitly(answer, status, monkeypatch):
+def test_workflow_manager_answer_is_read_explicitly(verdict, status, monkeypatch):
     from praisonaiagents import Workflow
     from praisonaiagents.llm import LLM
 
     monkeypatch.setattr(
         LLM, "get_response",
-        lambda self, *args, **kwargs: '{"approved": "%s", "reason": "checked"}' % answer)
+        lambda self, *args, **kwargs: json.dumps({**verdict, "reason": "checked"}))
     workflow = Workflow(
         steps=[lambda context: "draft"], process="hierarchical", manager_llm="gpt-4o-mini")
     assert workflow.run("go")["status"] == status
