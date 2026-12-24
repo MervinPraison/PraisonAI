@@ -194,7 +194,7 @@ describe('praisonai dual ESM+CJS packaging', () => {
     afterAll(() => fs.rmSync(app, { recursive: true, force: true }));
 
     const use = [
-      `const audio = new AudioAgent({ verbose: false }).speak('hi').catch((e) => e.message);`,
+      `const audio = new AudioAgent({ verbose: false, model: 'tts-1' }).speak('hi').catch((e) => e.message);`,
       `const pg = createPostgresTool({ connectionUrl: 'x' }).catch((e) => e.message);`,
       `Promise.all([audio, pg]).then((seen) => console.log(JSON.stringify([VERSION, ...seen])));`,
     ].join('\n');

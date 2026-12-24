@@ -2720,9 +2720,10 @@ export class Agent {
     if (persist) {
       const saved = scope ? undefined : this._savedUnrestored;
       // Rows are read back by time. Of turns that overlap, the later answer's question
-      // is dated after the earlier answer, so that each pair stays together.
-      const questionAt = askedAt < this._lastSavedAt ? this._lastSavedAt + 1 : askedAt;
-      const answerAt = (this._lastSavedAt = Math.max(Date.now(), questionAt + toolRounds.length));
+      // is dated after the earlier answer, so that each pair stays together. No two
+      // rows share a time: not every store keeps such rows in the order they came.
+      const questionAt = askedAt <= this._lastSavedAt ? this._lastSavedAt + 1 : askedAt;
+      const answerAt = (this._lastSavedAt = Math.max(Date.now(), questionAt + toolRounds.length + 1));
       await this.persistMessage('user', prompt, questionAt, saved);
       for (const [i, { role, content, tool_calls, tool_call_id, name }] of toolRounds.entries()) {
         await this.persistMessage(role, content, questionAt + 1 + i, saved, { toolCalls: tool_calls, toolCallId: tool_call_id, name });

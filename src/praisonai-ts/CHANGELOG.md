@@ -2,7 +2,7 @@
 
 What changed in each release of the `praisonai` npm package.
 
-## 1.12.0 (not released yet)
+## 1.12.0 (December 2026)
 
 A lighter package, tools that run together, teams you can watch and cancel, and
 answers and limits you can rely on. Read
@@ -38,6 +38,7 @@ answers and limits you can rely on. Read
   ran in between. A saved chat cut by `historyLimit` no longer starts with half a
   turn.
 - `FileMemory` entries saved before you set an embedding provider are found again.
+- Saved chats keep their order when turns overlap within one millisecond.
 
 ### Teams and workflows
 
@@ -84,6 +85,7 @@ answers and limits you can rely on. Read
   base64.
 - `generateSpeech()`, `transcribe()` and everything on ai 4 use `OPENAI_BASE_URL`;
   `generateImage()` works on ai 4 and 5.
+- `praisonai-ts voice speak` uses the `--model` you give it.
 
 ### Web apps
 
@@ -217,6 +219,14 @@ answers and limits you can rely on. Read
 - `VisionAgent`, `VideoAgent` and `createComputerUseAgent()` use `gpt-6-luna` by
   default, because OpenAI switches `gpt-4o` off on 14 January 2027. If your own code
   names `gpt-4o`, `gpt-4o-mini`, `gpt-4.1` or `gpt-4.1-mini`, change it before then.
+- `AudioAgent`, `OpenAIVoiceProvider`, `voice speak` and `generateSpeech()` without a
+  model name speak with `gpt-audio-1.5`, because OpenAI switches `tts-1`, `tts-1-hd`
+  and `gpt-4o-mini-tts` off on 6 January 2027. If your own code names one of them,
+  change it before then; until then it works and logs a warning. The new model costs
+  about $0.08 per minute of speech, not $0.015, and needs a paid OpenAI usage tier. It
+  is a chat model: `speed` is only a hint, and a warning tells you when much of the
+  text was read differently. With an `OPENAI_BASE_URL` that is not OpenAI's, the
+  default stays `tts-1`; `OpenAIVoiceProvider` always uses OpenAI.
 - The default models are `openai/gpt-oss-120b` for Groq and `command-a-03-2025` for
   Cohere. The old ones were shut down.
 - Streamed OpenAI requests include `stream_options: { include_usage: true }`. If you
@@ -264,7 +274,7 @@ answers and limits you can rely on. Read
 - Errors about a missing package have a new wording. Check
   `error.code === 'MODULE_NOT_FOUND'`.
 
-## 1.11.0 (2026-12-24, not released yet)
+## 1.11.0 (not published on npm: upgrade to 1.12.0)
 
 This release makes the README and the main docs pages work as written, and
 stops options from failing silently. Some of the corrections change what
