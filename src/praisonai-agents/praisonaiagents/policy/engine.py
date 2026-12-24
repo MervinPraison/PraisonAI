@@ -90,7 +90,6 @@ class PolicyEngine:
                 entry = Policy.from_dict({"name": name, "rules": [entry]}).rules[0]
             rules.append(entry)
         if rules:
-            rules.sort(key=lambda r: r.priority, reverse=True)
             self.add_policy(Policy(name=name, rules=rules, priority=priority))
     
     @property
