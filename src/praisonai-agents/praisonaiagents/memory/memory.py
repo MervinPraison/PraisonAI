@@ -788,7 +788,7 @@ class Memory(MemoryCoreMixin):
             return results
         return [
             r for r in results
-            if all(r.get("metadata", {}).get(k) == v for k, v in metadata_filter.items())
+            if all((r.get("metadata") or {}).get(k) == v for k, v in metadata_filter.items())
         ]
 
     @staticmethod
@@ -814,6 +814,13 @@ class Memory(MemoryCoreMixin):
             metadata["origin"] = origin
         return metadata
 
+    owner_id = None  # the named user of a session, who wins over the one in cfg
+
+    @property
+    def _default_user_id(self) -> Optional[str]:
+        """The user of a write or a context read that names nobody."""
+        return self.owner_id or self.cfg.get("user_id")
+
     def _stamp_user_id(self, metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         """Default ``metadata["user_id"]`` to this store's configured user_id.
 
@@ -821,10 +828,25 @@ class Memory(MemoryCoreMixin):
         stamp, facts saved via ``agent.store_memory()`` were invisible to the
         same user's recall (#6040). An explicit metadata user_id still wins.
         """
-        user_id = self.cfg.get("user_id")
+        user_id = self._default_user_id
         if not user_id:
             return metadata or {}
         return {"user_id": user_id, **(metadata or {})}
+
+    # The mixin's writers reach the adapter directly, so they are stamped here.
+    def store_short_term_structured(self, content: str, metadata: Optional[Dict] = None,
+                                    quality_score: Optional[float] = None, user_id: Optional[str] = None,
+                                    auto_promote: bool = True, **kwargs):
+        if user_id:
+            metadata = {"user_id": user_id, **(metadata or {})}
+        metadata = self._stamp_user_id(metadata)
+        return super().store_short_term_structured(content, metadata, quality_score, user_id, auto_promote, **kwargs)
+
+    async def store_short_term_async(self, content: str, metadata: Optional[Dict] = None, *args, **kwargs) -> str:
+        return await super().store_short_term_async(content, self._stamp_user_id(metadata), *args, **kwargs)
+
+    async def store_long_term_async(self, content: str, metadata: Optional[Dict] = None, *args, **kwargs) -> str:
+        return await super().store_long_term_async(content, self._stamp_user_id(metadata), *args, **kwargs)
 
     @staticmethod
     def _filter_by_trust(
@@ -1790,7 +1812,7 @@ class Memory(MemoryCoreMixin):
         """
         # Only pass user_id when set, so unscoped stores keep calling
         # (possibly overridden) search_long_term with its original signature.
-        user_id = user_id or self.cfg.get("user_id")
+        user_id = user_id or self._default_user_id
         scope = {"user_id": user_id} if user_id else {}
         all_hits = self.search_long_term(query, limit=20, **scope)  # gather more
         ents = []
@@ -2095,7 +2117,7 @@ class Memory(MemoryCoreMixin):
         # injects another user's memories into this prompt (#6353).
         # Only pass user_id when one is set, so unscoped stores keep calling
         # (possibly overridden) search methods with the original signature.
-        user_id = user_id or self.cfg.get("user_id")
+        user_id = user_id or self._default_user_id
         scope = {"user_id": user_id} if user_id else {}
         short_term = self.search_short_term(q, limit=max_items, **scope)
         long_term = self.search_long_term(q, limit=max_items, **scope)
@@ -2208,7 +2230,7 @@ class Memory(MemoryCoreMixin):
             return ""
         # Propagate the effective user id so user-scoped memories are included and
         # cross-user records are not returned by a shared Memory instance.
-        user_id = kwargs.get("user_id") or self.cfg.get("user_id")
+        user_id = kwargs.get("user_id") or self._default_user_id
         return self.build_context_for_task(
             task_descr=query,
             user_id=user_id,

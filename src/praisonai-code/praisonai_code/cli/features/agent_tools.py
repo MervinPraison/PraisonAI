@@ -6,6 +6,7 @@ making the Agent the central orchestrator for all actions.
 """
 
 import asyncio
+import contextvars
 import json
 import logging
 from typing import Callable, Dict, List, Optional, TYPE_CHECKING
@@ -56,7 +57,8 @@ def _run_sync(coro, *, timeout: Optional[float] = _RUN_SYNC_TIMEOUT):
     # context manager: on ``__exit__`` it calls ``shutdown(wait=True)``, which
     # would re-block on a coroutine that is still hung — defeating the timeout.
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    future = pool.submit(asyncio.run, coro)
+    # The coroutine sees the caller's context, such as the agent's read rules.
+    future = pool.submit(contextvars.copy_context().run, asyncio.run, coro)
     try:
         return future.result(timeout=timeout)
     except concurrent.futures.TimeoutError:

@@ -9,6 +9,8 @@ Tests cover:
 5. Heuristic-based auto retrieval
 """
 
+import copy
+
 import pytest
 from praisonaiagents.rag.retrieval_config import (
     RetrievalConfig,
@@ -106,6 +108,22 @@ class TestRetrievalPolicy:
         assert config.should_retrieve("hello") is False
         assert config.should_retrieve("ok") is False
     
+    @pytest.mark.parametrize("make", [
+        RetrievalConfig, lambda: RetrievalConfig(top_k=3), lambda: RetrievalConfig.from_dict({"top_k": 3}),
+        lambda: copy.deepcopy(RetrievalConfig())])
+    def test_unset_policy_always_retrieves(self, make):
+        config = make()
+        assert config.policy is RetrievalPolicy.AUTO
+        assert config.should_retrieve("hi") is True
+        assert config.should_retrieve("hi", skip=True) is False
+
+    @pytest.mark.parametrize("make", [
+        lambda: RetrievalConfig(True, RetrievalPolicy.AUTO), lambda: RetrievalConfig.from_dict({"policy": "auto"}),
+        lambda: RetrievalConfig(auto_min_length=20), lambda: RetrievalConfig(auto_keywords=frozenset({"cite"})),
+        lambda: copy.copy(RetrievalConfig(policy=RetrievalPolicy.AUTO))])
+    def test_chosen_auto_policy_stays_auto(self, make):
+        assert make().should_retrieve("hi") is False
+
     def test_force_retrieval(self):
         """Test force_retrieval overrides policy."""
         config = RetrievalConfig(policy=RetrievalPolicy.NEVER)
@@ -393,3 +411,38 @@ class TestSerialization:
         assert restored.min_score == original.min_score
         assert restored.hybrid == original.hybrid
         assert restored.citations_mode == original.citations_mode
+
+
+@pytest.mark.parametrize("config,searches", [
+    (RetrievalConfig(top_k=3), True), (RetrievalConfig(policy=RetrievalPolicy.AUTO), False)], ids=["unset", "auto"])
+def test_dict_copy_keeps_whether_a_policy_was_chosen(config, searches):
+    copied = RetrievalConfig.from_dict(config.to_dict())
+    assert copied == config
+    assert config.should_retrieve("office location") is copied.should_retrieve("office location") is searches
+
+
+def test_dict_copy_keeps_a_policy_set_after_construction():
+    config = RetrievalConfig()
+    config.policy, config.auto_min_length = RetrievalPolicy.NEVER, 20
+    copied = RetrievalConfig.from_dict(config.to_dict())
+    assert copied == config
+    assert copied.should_retrieve("what is it?") is False
+
+
+@pytest.mark.parametrize("field,value", [
+    ("policy", RetrievalPolicy.AUTO), ("auto_min_length", 100), ("auto_keywords", frozenset())])
+def test_a_choice_made_after_construction_is_followed_and_copied(field, value):
+    config = RetrievalConfig()
+    setattr(config, field, value)
+    copied = RetrievalConfig.from_dict(config.to_dict())
+    assert copied == config
+    assert config.should_retrieve("hi") is copied.should_retrieve("hi") is False
+
+
+def test_a_policy_given_to_the_agent_wins_over_a_copied_config():
+    from praisonaiagents import Agent
+    from praisonaiagents.config.feature_configs import KnowledgeConfig
+
+    knowledge = KnowledgeConfig(sources=["x.txt"], config=RetrievalConfig().to_dict())
+    agent = Agent(name="a", knowledge=knowledge, retrieval_config={"policy": "auto"})
+    assert agent._retrieval_config.should_retrieve("hi") is False

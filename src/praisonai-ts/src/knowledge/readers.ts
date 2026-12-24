@@ -198,7 +198,7 @@ export class MarkdownReader implements Reader {
         let currentSection: { title?: string; content: string; level?: number } = { content: '' };
 
         for (const [index, line] of lines.entries()) {
-            const headerMatch = !isCode[index] && line.match(/^(#{1,6})\s+(.+)$/);
+            const headerMatch = !isCode[index] && line.match(/^(#{1,6})\s+(.+)\r?$/);
             if (headerMatch) {
                 if (currentSection.content.trim()) {
                     sections.push({ ...currentSection, content: currentSection.content.trim() });
@@ -241,8 +241,9 @@ export class MarkdownReader implements Reader {
             .replace(/\*(.+?)\*/g, '$1') // Italic
             .replace(/`(.+?)`/g, '$1') // Inline code
             .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1') // Links
-            .replace(/^\s*[-*+]\s+/gm, '') // Lists
-            .replace(/^\s*\d+\.\s+/gm, '') // Numbered lists
+            // `^` also matches inside \r\n, where `\s*` would remove the \n and join the lines
+            .replace(/(?<!\r(?=\n))^\s*[-*+]\s+/gm, '') // Lists
+            .replace(/(?<!\r(?=\n))^\s*\d+\.\s+/gm, '') // Numbered lists
             .replace(/^>\s+/gm, '') // Blockquotes
         ;
     }
