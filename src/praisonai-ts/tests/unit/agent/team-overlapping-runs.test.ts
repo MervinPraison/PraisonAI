@@ -32,6 +32,13 @@ it.each<AgentTeamProcess>(['parallel', 'sequential', 'workflow'])('a %s team kee
   ]);
 });
 
+it('a shared context holds what one run produced, not what an overlapping one did', async () => {
+  const team = new AgentTeam({ agents: ['a', 'b', 'c'].map(agent), context: true, verbose: false });
+  await Promise.all(['alice', 'bob'].map((who) => team.start(who)));
+  expect(server.seen).toHaveLength(6);
+  expect(server.seen.filter(({ prompt }) => prompt.includes('alice') && prompt.includes('bob'))).toEqual([]);
+});
+
 describe.each<AgentTeamProcess>(['parallel', 'sequential'])('Task objects in a %s team', (process) => {
   const tasksOf = (): TeamTask[] => {
     const a: TeamTask = new Task({ name: 'a', description: 'A.', agent: agent('a') });

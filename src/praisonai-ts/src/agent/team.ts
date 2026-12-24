@@ -1300,7 +1300,11 @@ export class AgentTeam {
       dependencies: entry.dependencies && own(entry.dependencies),
     }));
     const run: AgentTeam = Object.create(this);
-    return Object.assign(run, { tasks, givenTasks: tasks, active: 0, hasRun: true, linked: true, currentPlan: undefined, todoList: undefined });
+    return Object.assign(run, {
+      tasks, givenTasks: tasks, active: 0, hasRun: true, linked: true, currentPlan: undefined, todoList: undefined,
+      // A ContextManager the caller passed in is shared on purpose, and stays shared.
+      contextManager: resolveTeamContext(this.context),
+    });
   }
 
   /**
