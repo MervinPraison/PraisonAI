@@ -1193,6 +1193,12 @@ class BotHandler:
                     agent_kwargs["knowledge"] = True
             if agent_config_dict.get("llm") and "llm" not in agent_kwargs:
                 agent_kwargs["llm"] = agent_config_dict["llm"]
+            limit_keys = ("max_budget", "max_execution_time", "max_steps")
+            limits = {k: agent_config_dict[k] for k in limit_keys if agent_config_dict.get(k) is not None}
+            if limits:
+                from praisonaiagents import ExecutionConfig
+
+                agent_kwargs["execution"] = ExecutionConfig(**limits)
             
             return Agent(
                 name=agent_config_dict.get("name", "assistant"),

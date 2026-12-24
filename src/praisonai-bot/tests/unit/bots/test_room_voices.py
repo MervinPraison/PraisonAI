@@ -350,6 +350,29 @@ def test_gateway_agent_limits_reach_room_member_clones(tmp_path, monkeypatch):
     assert gw.get_agent("free")._max_budget is None
 
 
+def test_standalone_bot_agent_limits_reach_the_agent(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_ENV_FILE", str(tmp_path / "no.env"))
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "duckduckgo")  # the handler writes it
+    import praisonai_bot.bots as bots
+    from praisonai_bot.cli.features import bots_cli
+
+    built = []
+    monkeypatch.setattr(bots, "TelegramBot", lambda token, agent, **kw: built.append(agent))
+    monkeypatch.setattr(bots_cli, "_run_bot", lambda bot: None)
+    config = tmp_path / "bot.yaml"
+    config.write_text(
+        "platform: telegram\ntoken: x\nagent:\n"
+        "  max_budget: 0.5\n  max_execution_time: 30\n  max_steps: 4\n"
+    )
+
+    bots_cli.BotHandler().start_from_config(str(config))
+
+    agent = built[0]
+    assert (agent._max_budget, agent.max_execution_time) == (0.5, 30)
+    assert agent.execution.resolved_max_steps() == 4
+
+
 @pytest.mark.parametrize("key", ["max_budget", "max_execution_time", "max_steps"])
 @pytest.mark.parametrize("bad", [0, -1, "1", True, float("nan"), float("inf")])
 def test_gateway_rejects_bad_agent_limits(key, bad, tmp_path, monkeypatch):
