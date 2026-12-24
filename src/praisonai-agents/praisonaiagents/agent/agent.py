@@ -6294,11 +6294,18 @@ Answer:"""
         if guardrail_result.success:
             # Return the potentially modified result
             if guardrail_result.result and hasattr(guardrail_result.result, 'raw'):
-                return True, guardrail_result.result.raw, None
+                approved = guardrail_result.result.raw
             elif guardrail_result.result is not None:
-                return True, str(guardrail_result.result), None
+                approved = str(guardrail_result.result)
             else:
-                return True, response_text, None
+                approved = response_text
+            if approved == "" and response_text:
+                # A task tells this answer from a model that returned nothing.
+                from .tool_execution import _active_turn_cancel
+                turn = _active_turn_cancel.get()
+                if turn is not None and turn[0] is self and len(turn) > 2:
+                    turn[2]["emptied"] = True
+            return True, approved, None
         else:
             return False, None, guardrail_result.error
 

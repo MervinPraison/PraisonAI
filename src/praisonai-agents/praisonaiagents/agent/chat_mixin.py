@@ -62,14 +62,22 @@ def _record_turns():
         _turn_counters.reset(token)
 
 
+def _own_turn(turns, agent):
+    """The last of ``agent``'s own ``turns``, or an empty dict.
+
+    A turn nested in another one here, such as an agent used as a tool, is not
+    the caller's result.
+    """
+    own = [t for t in turns if t["agent"] is agent and not any(t["outer"] is o for o in turns)]
+    return own[-1] if own else {}
+
+
 def _turn_error(turns, agent):
     """Why the last of ``agent``'s own ``turns`` failed, or None.
 
-    ``agent._last_error`` may already belong to an overlapping run. A turn nested
-    in another one here, such as an agent used as a tool, is not the caller's result.
+    ``agent._last_error`` may already belong to an overlapping run.
     """
-    own = [t for t in turns if t["agent"] is agent and not any(t["outer"] is o for o in turns)]
-    return own[-1]["error"] if own else None
+    return _own_turn(turns, agent).get("error")
 
 
 # Agent whose streamed turn already records agent_start/agent_end, set while its

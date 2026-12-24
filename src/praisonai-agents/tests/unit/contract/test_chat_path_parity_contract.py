@@ -192,6 +192,31 @@ def test_output_guardrail_rewrites_or_warns_on_stream(stub, mode, route, as_obje
         assert agent.chat_history[-1]["content"] == expected
 
 
+@pytest.mark.parametrize("as_object", [False, True], ids=["function", "object"])
+@pytest.mark.parametrize("entry", ["start", "astart"])
+@pytest.mark.parametrize("route", ["native", "litellm"])
+def test_an_emptied_answer_completes_the_task(stub, route, entry, as_object):
+    """The guardrail approved it: no second model call, and dependent tasks run."""
+    from praisonaiagents import AgentTeam, Task
+    guard = _OutputGuard(lambda text: "") if as_object else lambda output: (True, "")
+    first = Task(description="a", expected_output="b", agent=_agent(route, stub, guardrails=guard))
+    second = Task(description="c", expected_output="d", agent=_agent(route, stub), context=[first])
+    team = AgentTeam(agents=[first.agent, second.agent], tasks=[first, second], output="silent")
+    asyncio.run(team.astart()) if entry == "astart" else team.start()
+    assert (first.status, first.result.raw) == ("completed", "")
+    assert (second.status, second.result.raw) == ("completed", "hello")
+    assert len(REQUESTS) == 2
+
+
+def test_an_empty_model_answer_still_fails_the_task(stub):
+    from praisonaiagents import AgentTeam, Task
+    agent = _agent("native", stub, guardrails=lambda output: (True, output))
+    agent.chat = lambda *args, **kwargs: ""
+    task = Task(description="a", expected_output="b", agent=agent, max_retries=1)
+    AgentTeam(agents=[agent], tasks=[task], output="silent").start()
+    assert (task.status, task.result) == ("failed", None)
+
+
 # --- live control -----------------------------------------------------------------
 
 @pytest.mark.parametrize("mode,route", _cells())

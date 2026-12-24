@@ -713,7 +713,7 @@ def _process_task_result(agents_instance, context, agent_output):
     task_id = context.task_id
     executor_agent = context.executor_agent
     llm = context.llm
-    from ..agent.chat_mixin import _turn_counters, _turn_error
+    from ..agent.chat_mixin import _own_turn, _turn_counters, _turn_error
     turns = (_turn_counters.get() or ((),))[-1]  # empty: a custom agent, or execute_task() called directly
     task._last_agent_error = None if agent_output is not None else (
         _turn_error(turns, executor_agent) if turns else getattr(executor_agent, "_last_error", None)
@@ -731,9 +731,11 @@ def _process_task_result(agents_instance, context, agent_output):
             except (TypeError, ValueError):
                 agent_output = str(agent_output)
 
-    if agent_output:
+    # An answer that the agent's guardrail emptied is a result, not missing output.
+    task._guardrail_emptied = agent_output == "" and "emptied" in _own_turn(turns, executor_agent)
+    if agent_output or task._guardrail_emptied:
         # Store the response in memory
-        if task.memory:
+        if task.memory and agent_output:
             try:
                 task.store_in_memory(
                     content=agent_output,
@@ -1669,7 +1671,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             return task.result is not None and task.result.json_dict is not None
         if task.output_pydantic:
             return task.result is not None and task.result.pydantic is not None
-        return len(agent_output.strip()) > 0
+        return len(agent_output.strip()) > 0 or getattr(task, "_guardrail_emptied", False) is True
 
     async def aexecute_task(self, task_id):
         """Async version of execute_task method - now using DRY helpers"""
