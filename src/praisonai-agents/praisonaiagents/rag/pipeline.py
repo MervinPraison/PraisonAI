@@ -11,7 +11,7 @@ import time
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
 from .models import Citation, ContextPack, RAGConfig, RAGResult
-from .context import build_context, DefaultContextBuilder
+from .context import DefaultContextBuilder, build_context, search_knowledge
 
 logger = get_logger(__name__)
 
@@ -172,39 +172,20 @@ class RAG:
         Returns:
             List of search results
         """
+        # top_k is per call and never written back to the shared config
         want = self.config.top_k if top_k is None else top_k
-        # Fetch a wider pool when it is reranked; _rerank cuts it to top_k.
-        candidates = want * 4 if self._reranked(rerank) else want
-        if kwargs.get("limit") is None:
-            kwargs["limit"] = candidates
-        if rerank is not None:
-            kwargs["rerank"] = rerank
-
-        results = self.knowledge.search(
-            query=query,
+        return search_knowledge(
+            self.knowledge,
+            query,
+            # Fetch a wider pool when it is reranked; _rerank cuts it to top_k.
+            top_k=want * 4 if self._reranked(rerank) else want,
+            min_score=self.config.min_score,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
+            rerank=rerank,
             **kwargs,
         )
-        
-        # Handle different result formats
-        if isinstance(results, dict):
-            results = results.get("results", [])
-        elif hasattr(results, "results") and isinstance(getattr(results, "results"), list):
-            results = getattr(results, "results")
-            
-        # Filter by minimum score
-        if self.config.min_score > 0:
-            filtered = []
-            for r in results:
-                # Handle both dict and dataclass/pydantic models
-                score = r.get("score", 0) if isinstance(r, dict) else getattr(r, "score", 0)
-                if score >= self.config.min_score:
-                    filtered.append(r)
-            results = filtered
-        
-        return results[:candidates]
     
     def _reranked(self, rerank: Optional[bool]) -> bool:
         """Whether a reranker runs for the caller's ``rerank`` (``None`` if

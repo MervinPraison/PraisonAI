@@ -15,6 +15,19 @@ from dotenv import load_dotenv
 from rich import print
 from praisonai.cli.legacy.subcommand_handlers import _load_cli_project_context
 
+
+def _initial_model(args, session) -> str:
+    """Return the --llm flag, the session's model, OPENAI_MODEL_NAME, then the SDK default."""
+    from .direct_prompt import _sdk_default_model
+
+    return (
+        getattr(args, 'llm', None)
+        or session.current_model
+        or os.environ.get('OPENAI_MODEL_NAME')
+        or _sdk_default_model()
+    )
+
+
 def _start_interactive_mode(self, args):
     """
     Start interactive TUI mode with streaming responses and tool support.
@@ -121,7 +134,7 @@ def _start_interactive_mode(self, args):
         # so the binder and the conversation share the exact same session.)
         
         # Set model from args or session
-        current_model = getattr(args, 'llm', None) or unified_session.current_model or os.environ.get('OPENAI_MODEL_NAME', 'gpt-4o-mini')
+        current_model = _initial_model(args, unified_session)
         unified_session.current_model = current_model
         
         # Session state (now backed by persistent UnifiedSession)
@@ -1337,8 +1350,9 @@ def _handle_context_command(self, console, args, session_state):
         # Get or create context manager
         context_manager = session_state.get("context_manager")
         if context_manager is None:
+            from .direct_prompt import _sdk_default_model
             context_manager = ContextManagerHandler(
-                model=session_state.get("current_model", "gpt-4o-mini"),
+                model=session_state.get("current_model") or _sdk_default_model(),
                 session_id=session_state.get("session_id", ""),
             )
             session_state["context_manager"] = context_manager

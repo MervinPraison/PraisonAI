@@ -8,6 +8,8 @@ with doom loop detection.
 import fnmatch
 import json
 import re
+from dataclasses import replace
+from glob import escape as _glob_escape
 from praisonaiagents._logging import get_logger
 import os
 import threading
@@ -349,7 +351,7 @@ class PermissionManager:
     )
 
     # Basename globs that are always safe to read even though they match a
-    # secret pattern (documentation templates without real secrets).
+    # secret pattern (templates without real secrets, public files).
     _SECRET_ALLOW_PATTERNS = (
         "*.env.example",
         "*.env.sample",
@@ -360,6 +362,9 @@ class PermissionManager:
         "*.example",
         "*.sample",
         "*.template",
+        # Public by nature: the CA bundle and TypeScript declarations.
+        "cacert.pem",
+        "*.d.ts",
     )
 
     def _is_secret_read_path(self, path: str) -> bool:
@@ -725,7 +730,18 @@ class PermissionManager:
             )
             return fail_closed
 
-    def is_denied(self, tool_name: str, agent_name: Optional[str] = None) -> bool:
+    def _preview(self, target: str, agent_name: Optional[str] = None) -> PermissionResult:
+        """:meth:`check` that keeps a one-time approval for the call itself."""
+        with self._lock:
+            approvals = list(self._approvals)
+            result = self.check(target, agent_name)
+            if result.action != PermissionAction.DENY:
+                self._approvals = approvals
+            return result
+
+    def is_denied(
+        self, tool_name: str, agent_name: Optional[str] = None, *, consume: bool = True
+    ) -> bool:
         """Return ``True`` if *tool_name* resolves to a hard ``deny``.
 
         Cheap exposure-time helper used to shape the advertised tool surface:
@@ -743,6 +759,7 @@ class PermissionManager:
         Args:
             tool_name: The tool name to evaluate (native or MCP-namespaced).
             agent_name: Optional agent name for per-agent rule filtering.
+            consume: Whether a matching one-time approval is used up.
 
         Returns:
             ``True`` only when a matching rule/approval yields ``DENY``.
@@ -751,7 +768,7 @@ class PermissionManager:
             return False
         for target in (tool_name, f"tool:{tool_name}"):
             try:
-                result = self.check(target, agent_name)
+                result = (self.check if consume else self._preview)(target, agent_name)
             except Exception as e:  # noqa: BLE001
                 logger.warning(
                     "Permission check failed for tool '%s' (target '%s'): %s. "
@@ -763,7 +780,7 @@ class PermissionManager:
         return False
 
     def resolve_tool_action(
-        self, tool_name: str, agent_name: Optional[str] = None
+        self, tool_name: str, agent_name: Optional[str] = None, *, consume: bool = True
     ) -> Optional[PermissionAction]:
         """Return the effective action for *tool_name* from an explicit rule.
 
@@ -778,7 +795,7 @@ class PermissionManager:
 
         Both the bare tool name and the ``tool:<name>`` form are checked, and
         ``DENY`` wins over ``ASK`` which wins over ``ALLOW`` when the two forms
-        disagree.
+        disagree. With ``consume=False`` a one-time approval is not used up.
         """
         if not tool_name:
             return None
@@ -790,7 +807,7 @@ class PermissionManager:
         }
         for target in (tool_name, f"tool:{tool_name}"):
             try:
-                result = self.check(target, agent_name)
+                result = (self.check if consume else self._preview)(target, agent_name)
             except Exception as e:  # noqa: BLE001
                 logger.debug(
                     "Permission resolve failed for tool '%s' (target '%s'): %s",
@@ -804,6 +821,238 @@ class PermissionManager:
             if best is None or priority[result.action] > priority[best]:
                 best = result.action
         return best
+
+    def resolve_read_action(
+        self,
+        paths: List[str],
+        agent_name: Optional[str] = None,
+        *,
+        read_file: bool = True,
+        contents: bool = True,
+        call_targets: tuple = (),
+        consume: bool = True,
+        root: Optional[str] = None,
+        ask_secrets: bool = True,
+    ) -> Optional[PermissionAction]:
+        """Return the action that approvals, rules and the secret default give a read.
+
+        Rules are matched against every spelling of each file (see
+        ``path_spellings``), and a symlink's own name and its destination must
+        both be permitted. ``None`` means nothing applies. For secret files a
+        broad allow (``read:*``) is ignored, as in :meth:`check`. Their default
+        ask needs a rule about reads (see :meth:`_has_read_rule`).
+
+        Args:
+            paths: Paths named by the call.
+            agent_name: Optional agent name for per-agent rules.
+            read_file: Also match ``read_file:`` patterns.
+            contents: The tool returns contents, so the secret default applies.
+            call_targets: Tool-name targets of the call. A saved approval for one
+                answers an ask, and rules matching one are left to the caller.
+            consume: Whether a matching one-time approval is used up.
+            root: Directory the tool resolves relative paths against, when it is
+                not the current directory.
+            ask_secrets: Whether secret files that no rule covers ask.
+        """
+        agent = agent_name or self.agent_name
+        prefixes = self._READ_PREFIXES if read_file else ("read:",)
+        files = self._spell_paths(paths, root)
+        used: list = []
+        with self._lock:
+            if self._rules_unavailable:
+                return PermissionAction.DENY
+            contents = contents and self._has_read_rule(agent)
+            found = {
+                self._read_action(
+                    [p + f for p in prefixes for f in forms], [p + path for p in prefixes],
+                    contents and any(is_secret_path(f) for f in forms), agent, used, call_targets,
+                    ask_secrets=ask_secrets,
+                )
+                for path, forms in files
+            }
+            granted = [a for a in self._approvals if a.approved
+                       and any(a.matches(t, agent) for t in call_targets)]
+            # Dropped only now: one approval covers every spelling of this call.
+            if consume:
+                used += [a for a in granted if a.scope == "once"]
+            if consume or PermissionAction.DENY in found:
+                self._approvals = [a for a in self._approvals if a not in used]
+            if PermissionAction.DENY in found:
+                return PermissionAction.DENY
+            if PermissionAction.ASK in found and not granted:
+                return PermissionAction.ASK
+            return PermissionAction.ALLOW if found - {None} else None
+
+    def read_filter(
+        self,
+        paths: List[str],
+        agent_name: Optional[str] = None,
+        *,
+        call_targets: tuple = (),
+        root: Optional[str] = None,
+    ) -> Callable[[str], bool]:
+        """Return a check for the files that a permitted search finds by itself.
+
+        It is false for a file that a rule denies or that would need approval,
+        which includes secret files. What permitting the call already settled
+        stays settled: a file in *paths*, an ask rule that covers one of
+        *paths*, and secret files matching a secret-file glob in *paths*. A glob
+        with a directory (``safe/.env``) matches there only.
+        """
+        from ..tools.path_safety import resolve_path
+
+        agent = agent_name or self.agent_name
+        named = {resolve_path(p, base) for p in paths for base in self._read_bases(root)}
+        named = {p for p in named if not os.path.isdir(p)}
+        secret_globs = self._secret_globs(paths, root)
+        with self._lock:
+            ask_secrets = self._has_read_rule(agent)
+
+        def _secret(forms: List[str]) -> bool:
+            return ask_secrets and any(map(is_secret_path, forms)) and not any(
+                fnmatch.fnmatch(form.lower(), glob) for form in forms for glob in secret_globs)
+
+        # One expression for every pattern that can refuse a file. Most files
+        # match none, which spares them the rule by rule evaluation.
+        with self._lock:
+            refusing: list = [a for a in self._approvals if not a.approved]
+            refusing += [r for r in self._rules if r.action != PermissionAction.ALLOW]
+        refusing += [self._resolve_rule_directory(item) for item in refusing]
+        may_refuse = re.compile("|".join(
+            fnmatch.translate(os.path.normcase(item.pattern)) for item in refusing) or "(?!)").match
+        if any(getattr(item, "is_regex", False) for item in refusing):
+            may_refuse = bool
+
+        def _decide(path: str, used: list, settled: list) -> set:
+            found = set()
+            for path, forms in self._spell_paths([path], root):
+                secret = _secret(forms)
+                targets, raw = ["read:" + f for f in forms], ["read:" + path]
+                if secret or any(may_refuse(os.path.normcase(t)) for t in targets + raw):
+                    with self._lock:
+                        found.add(self._read_action(targets, raw, secret, agent, used, call_targets, settled))
+            return found
+
+        settled: list = []
+        for path in paths:
+            _decide(path, settled, [])
+
+        def _allowed(path: str) -> bool:
+            if named and os.path.realpath(path) in named:
+                return True
+            return _decide(path, [], settled) <= {None, PermissionAction.ALLOW}
+
+        return _allowed
+
+    def _has_read_rule(self, agent: Optional[str]) -> bool:
+        """Return whether a rule for *agent* can match a ``read:`` target.
+
+        Rules about other tools only (``bash:git *``) leave reads as they are.
+        """
+        for rule in self._rules:
+            if not rule.enabled or (rule.agent_name and agent and rule.agent_name != agent):
+                continue
+            for pattern in rule.pattern.split("|") if rule.is_regex else [rule.pattern]:
+                # The part before the first wildcard decides which targets can match.
+                start = re.split(r"[*?\[\\.(+{$]" if rule.is_regex else r"[*?\[]", pattern.lstrip("^"))[0]
+                if any(start.startswith(p) or (start != pattern and p.startswith(start))
+                       for p in self._READ_PREFIXES):
+                    return True
+        return False
+
+    def _secret_globs(self, paths: List[str], root: Optional[str]) -> List[str]:
+        """Return lower-case globs for the secret files that *paths* select.
+
+        They match absolute paths. A bare name joined to a searched directory
+        (``./*.env``) selects files at any depth of it, ``./safe/.env`` does not.
+        """
+        globs = []
+        for path in filter(is_secret_path, paths):
+            for base in self._read_bases(root):
+                for parent in ["", *(p for p in paths if path.startswith(os.path.join(p, "")))]:
+                    name = path[len(os.path.join(parent, "")):]
+                    folder = os.path.join(base, os.path.expanduser(parent))
+                    for folder in {os.path.abspath(folder), os.path.realpath(folder)}:
+                        glob = os.path.normpath(os.path.join(_glob_escape(folder), name)).lower()
+                        globs += [glob, glob.replace(f"{os.sep}**{os.sep}", os.sep)]
+                        if parent and not os.path.dirname(name):
+                            globs.append(os.path.join(os.path.dirname(glob), "*", name.lower()))
+        return list(dict.fromkeys(globs))
+
+    def _read_bases(self, root: Optional[str]) -> List[str]:
+        """Return the directories that a relative path of a read may start from."""
+        return list(dict.fromkeys(str(b) for b in (root, self.workspace_root, os.getcwd()) if b))
+
+    def _spell_paths(self, paths, root) -> list:
+        """Return ``(path, spellings)`` for each file that *paths* lead to."""
+        from ..tools.path_safety import path_spellings
+
+        files = []
+        for path in paths:
+            for base in self._read_bases(root):
+                try:
+                    files += [(path, f) for f in path_spellings(path, base)]
+                except (OSError, ValueError):  # not a usable path on this system
+                    files.append((path, [path]))
+        return files
+
+    def _read_action(
+        self, targets, raw, secret, agent, used, call_targets, settled=None, ask_secrets=True
+    ) -> Optional[PermissionAction]:
+        """First matching approval or rule for one file, else the secret default.
+
+        One-time approvals and ask rules that decide are added to *used*. A
+        search passes *settled*, the ask rules that were answered already: they
+        allow, and one-time approvals are kept for a call that names the file.
+        """
+        def _hit(item, allows, *args):
+            # The unresolved text may contain ``..``, so a glob over it can only
+            # restrict; an allow needs the resolved form or the literal text.
+            if any(item.matches(t, *args) for t in targets) or any(
+                    item.matches(t, *args) for t in raw if not allows or item.pattern == t):
+                return True
+            resolved = item if allows else self._resolve_rule_directory(item)
+            return resolved is not item and any(resolved.matches(t, *args) for t in targets)
+
+        for approval in self._approvals:
+            if settled is not None and approval.approved and approval.scope == "once":
+                continue
+            if _hit(approval, approval.approved, agent):
+                if approval.scope == "once":
+                    used.append(approval)
+                return PermissionAction.ALLOW if approval.approved else PermissionAction.DENY
+        for rule in self._rules:
+            if rule.agent_name and agent and rule.agent_name != agent:
+                continue
+            allows = rule.action == PermissionAction.ALLOW
+            # Rules that name the tool itself (``*``, ``tool:*``) were already
+            # weighed against other tool-name rules by the caller.
+            if not allows and any(rule.matches(t) for t in call_targets):
+                continue
+            if secret and allows and not self._is_specific_secret_allow(rule):
+                continue
+            if _hit(rule, allows):
+                if settled and rule in settled and not secret:
+                    return PermissionAction.ALLOW
+                if rule.action == PermissionAction.ASK:
+                    used.append(rule)
+                return rule.action
+        return PermissionAction.ASK if secret and ask_secrets else None
+
+    @staticmethod
+    def _resolve_rule_directory(item):
+        """Return *item* with symlinks resolved in the directory its pattern starts with.
+
+        Only absolute and ``~`` patterns change; the part from the first
+        wildcard on is kept as written.
+        """
+        prefix, sep, path = item.pattern.partition(":")
+        path = os.path.expanduser(path)
+        if getattr(item, "is_regex", False) or not os.path.isabs(path):
+            return item
+        directory = os.path.dirname(re.split(r"[*?\[]", path, maxsplit=1)[0])
+        return replace(
+            item, pattern=prefix + sep + os.path.realpath(directory) + path[len(directory):])
 
     def check_path_boundary(
         self, path: str, agent_name: Optional[str] = None

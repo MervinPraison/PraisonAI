@@ -6,7 +6,7 @@ capturing and retrieving learned information.
 """
 
 from typing import Any, Dict, List, Optional
-import logging
+from praisonaiagents._logging import get_logger
 
 from ...config.feature_configs import LearnConfig, LearnScope, LearnBackend
 from .stores import (
@@ -21,7 +21,7 @@ from .stores import (
 )
 from ...llm.model_providers import default_auxiliary_model
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class LearnManager:
@@ -556,14 +556,16 @@ Return empty arrays if nothing is found for a category."""
         try:
             # Lazy import to avoid circular dependency
             from ...llm import LLM
+            from ...llm._model_middleware import adopt
             import json
             
             model = default_auxiliary_model(llm)
             llm_instance = LLM(model=model)
-            response = llm_instance.get_response(
-                prompt=extraction_prompt,
-                output_json=True,
-            )
+            with adopt(llm_instance):
+                response = llm_instance.get_response(
+                    prompt=extraction_prompt,
+                    output_json=True,
+                )
             
             # Parse response - handle both string and dict responses
             if isinstance(response, str):

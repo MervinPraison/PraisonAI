@@ -438,7 +438,8 @@ class VideoAgent:
             except Exception as e:
                 self._raise_if_unsupported_video_backend(e)
                 if self.verbose:
-                    self.console.print(f"[red]Error generating video: {e}[/red]")
+                    from ..secrets import redact_outbound
+                    self.console.print(f"[red]Error generating video: {redact_outbound(str(e))}[/red]")
                 raise
     
     async def agenerate(

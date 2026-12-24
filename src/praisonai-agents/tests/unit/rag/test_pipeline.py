@@ -212,6 +212,27 @@ class TestRAGPipeline:
         rag.query("q", top_k=20)
         assert mock_knowledge.search.call_args.kwargs.get("limit") == 20
 
+    def test_store_without_limit_and_rerank_still_works(self):
+        """A custom store is asked again without the options it does not take."""
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        class Store:
+            def search(self, query, user_id=None, agent_id=None):
+                return [{"text": f"{user_id} {i}", "score": 0.9, "metadata": {}} for i in range(9)]
+
+        pack = RAG(knowledge=Store(), config=RAGConfig(top_k=4)).retrieve("q", user_id="ann", rerank=True)
+        assert pack.metadata["num_results"] == 4 and "ann 0" in pack.context
+
+    def test_a_type_error_inside_the_store_is_not_hidden(self):
+        from praisonaiagents.rag.pipeline import RAG
+
+        knowledge = MagicMock()
+        knowledge.search.side_effect = TypeError("unsupported operand")
+        with pytest.raises(TypeError, match="unsupported operand"):
+            RAG(knowledge=knowledge).retrieve("q")
+        assert knowledge.search.call_count == 1
+
     def test_rerank_false_forwarded_to_knowledge_search(self):
         from praisonaiagents.rag.pipeline import RAG
         from praisonaiagents.rag.models import RAGConfig
