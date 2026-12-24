@@ -6,6 +6,8 @@ import type { LLMProvider } from '../llm/providers/types';
 import type { BackendResolutionResult } from '../llm/backend-resolver';
 import { ApprovalManager } from '../ai/tool-approval';
 import { createDefaultApprovalManager, resolveApprovalOption } from './features/approval-gate';
+import { TurnTranscript } from './features/turn-transcript';
+import { linkAbortSignal } from '../utils/abort-link';
 import { getEnv } from '../llm/openaiClientOptions';
 import { resolveDefaultModel } from '../llm/default-model';
 import { randomUUID } from '../utils/uuid';
@@ -124,40 +126,6 @@ export function writeTokenToStdout(token: string): void {
 
 
 /**
- * Agent Configuration
- * 
- * The Agent class is the primary entry point for PraisonAI.
- * It supports both simple instruction-based agents and advanced configurations.
- * 
- * @example Simple usage (3 lines)
- * ```typescript
- * import { Agent } from 'praisonai';
- * const agent = new Agent({ instructions: "You are helpful" });
- * await agent.chat("Hello!");
- * ```
- * 
- * @example With tools (5 lines)
- * ```typescript
- * const getWeather = (city: string) => `Weather in ${city}: 20°C`;
- * const agent = new Agent({
- *   instructions: "You provide weather info",
- *   tools: [getWeather]
- * });
- * await agent.chat("Weather in Paris?");
- * ```
- * 
- * @example With persistence (4 lines)
- * ```typescript
- * import { Agent, db } from 'praisonai';
- * const agent = new Agent({
- *   instructions: "You are helpful",
- *   db: db("sqlite:./data.db"),
- *   sessionId: "my-session"
- * });
- * await agent.chat("Hello!");
- * ```
- */
-/**
  * Terminal reason for the most recent agent run, mirroring Python's
  * `Agent.last_stop_reason`. Lets callers distinguish a completed run from a
  * truncated one instead of both looking identical.
@@ -196,6 +164,7 @@ export interface AgentMessage {
   readonly name?: string;
 }
 
+/** Options for `new Agent({ ... })`. All of them are optional. */
 export interface SimpleAgentConfig {
   /**
    * Agent instructions/system prompt. Optional: when omitted the prompt is
@@ -205,7 +174,7 @@ export interface SimpleAgentConfig {
   instructions?: string;
   /** Agent name (auto-generated if not provided) */
   name?: string;
-  /** Enable verbose logging (default: true) */
+  /** Print answers and progress to the terminal (default: true). `false` writes nothing to stdout. */
   verbose?: boolean;
   /** Enable pretty output formatting */
   pretty?: boolean;
@@ -327,9 +296,17 @@ export interface SimpleAgentConfig {
   // wired to an existing TypeScript module or accepted with a parity notice
   // (never silently dropped). ----
 
-  /** Python parity: auth (Optional[str]). Subscription auth provider, e.g. "claude-code". */
+  /**
+   * Bill a subscription instead of an API key: the name of a provider added with
+   * `registerAuthProvider`, e.g. "claude-code". Default: use the API key.
+   * @remarks Python parity: auth (Optional[str]).
+   */
   auth?: string;
-  /** Python parity: toolsets (Optional[List[str]]). Named toolset groups. */
+  /**
+   * Named groups of built-in tools to add, e.g. `['web']`. An unknown name throws. Default:
+   * none.
+   * @remarks Python parity: toolsets (Optional[List[str]]).
+   */
   toolsets?: string[];
   /**
    * Agents (or Handoff objects) this agent may transfer the conversation to.
@@ -357,7 +334,11 @@ export interface SimpleAgentConfig {
    * Python parity: planning (Optional[Union[bool, str, 'PlanningConfig']]).
    */
   planning?: boolean | string | PlanningAgentConfig;
-  /** Python parity: reflection (Optional[Union[bool, str, 'ReflectionConfig']]). */
+  /**
+   * Let the model critique and improve its answer before returning it: `true`, "minimal",
+   * "standard", "thorough" or `{ minIterations, maxIterations, llm, prompt }`. Default: off.
+   * @remarks Python parity: reflection (Optional[Union[bool, str, 'ReflectionConfig']]).
+   */
   reflection?: boolean | string | Record<string, unknown>;
   /**
    * Output rules: `true` enables the built-in safety rules, or pass Rule[],
@@ -392,9 +373,16 @@ export interface SimpleAgentConfig {
    * Python parity: context (Optional[Union[bool, str, Dict[str, Any], 'ContextConfig', 'ContextManager']]).
    */
   context?: boolean | string | ContextManagerConfig | ContextManager;
-  /** Python parity: autonomy (Optional[Union[bool, str, Dict[str, Any], 'AutonomyConfig']]). */
+  /**
+   * Which tool calls need approval: "suggest" asks for every call, "auto_edit" lets reads and
+   * file edits through, "full_auto" never asks. `true` means "suggest". Default: off.
+   * @remarks Python parity: autonomy (Optional[Union[bool, str, Dict[str, Any], 'AutonomyConfig']]).
+   */
   autonomy?: boolean | string | Record<string, unknown>;
-  /** Python parity: templates (Optional[Union[Dict[str, Any], 'TemplateConfig']]). */
+  /**
+   * Prompt templates: `{ system, prompt, response, useSystemPrompt }`. Default: none.
+   * @remarks Python parity: templates (Optional[Union[Dict[str, Any], 'TemplateConfig']]).
+   */
   templates?: Record<string, unknown>;
   /**
    * Lifecycle hooks: a HooksManager, `{ event: handler }` or a list of
@@ -409,25 +397,64 @@ export interface SimpleAgentConfig {
    * Python parity: skills (Optional[Union[List[str], str, Dict[str, Any], 'SkillsConfig']]).
    */
   skills?: string | string[] | SkillDiscoveryOptions | SkillManager;
-  /** Python parity: self_improve (Optional[Union[bool, str, 'SkillReviewProtocol']]). */
+  /**
+   * Review each finished run for a reusable skill: `true` or "inline" before returning,
+   * "background" without waiting, or your own policy object. Default: off.
+   * @remarks Python parity: self_improve (Optional[Union[bool, str, 'SkillReviewProtocol']]).
+   */
   selfImprove?: boolean | string | Record<string, unknown>;
-  /** Python parity: tool_config (Optional[Union[bool, 'ToolConfig']]). */
+  /**
+   * How each tool call runs: `{ timeout, retryPolicy, outputLimit, allowGlobalTools, ... }`,
+   * times in seconds. Default: no timeout and no retry.
+   * @remarks Python parity: tool_config (Optional[Union[bool, 'ToolConfig']]).
+   */
   toolConfig?: boolean | Record<string, unknown>;
-  /** Python parity: learn (Optional[Union[bool, str, Dict[str, Any], 'LearnConfig']]). */
+  /**
+   * Learn from conversations: `true` or "agentic" stores what was learned, "propose" queues it
+   * for your review; or a settings object. Default: off.
+   * @remarks Python parity: learn (Optional[Union[bool, str, Dict[str, Any], 'LearnConfig']]).
+   */
   learn?: boolean | string | Record<string, unknown>;
-  /** Python parity: backend (Optional[Any]). */
+  /**
+   * A managed backend that runs the whole agent, model calls and tools included. Default: run
+   * here.
+   * @remarks Python parity: backend (Optional[Any]).
+   */
   backend?: unknown;
-  /** Python parity: run_on (Optional[Union['ManagedRuntime', str]]). */
+  /**
+   * Name of a registered managed runtime that runs the whole agent. Default: run here.
+   * @remarks Python parity: run_on (Optional[Union['ManagedRuntime', str]]).
+   */
   runOn?: string | Record<string, unknown>;
-  /** Python parity: tools_run_on (Optional[Union['ToolPlace', str, Any]]). */
+  /**
+   * Where only the tools run: the name of a registered place. Default: in this process.
+   * @remarks Python parity: tools_run_on (Optional[Union['ToolPlace', str, Any]]).
+   */
   toolsRunOn?: string | Record<string, unknown>;
-  /** Python parity: runtime (Optional[Union[bool, str, Dict[str, Any], 'AgentRuntimeConfig', 'RuntimeConfig']]). */
+  /**
+   * A registered runtime that runs each turn: `true`, its id, or `{ runtime,
+   * requiredCapabilities, configOverrides }`. Not together with `backend` or `runOn`. Default:
+   * the built-in loop.
+   * @remarks Python parity: runtime (Optional[Union[bool, str, Dict[str, Any], 'AgentRuntimeConfig', 'RuntimeConfig']]).
+   */
   runtime?: boolean | string | Record<string, unknown>;
-  /** Python parity: tool_search (Optional[Union[bool, str, Dict[str, Any], 'ToolSearchConfig']]). */
+  /**
+   * For large tool lists: send the model a search tool instead of every definition. `true`,
+   * "auto" or a settings object. Default: off.
+   * @remarks Python parity: tool_search (Optional[Union[bool, str, Dict[str, Any], 'ToolSearchConfig']]).
+   */
   toolSearch?: boolean | string | Record<string, unknown>;
-  /** Python parity: message_steering (Optional[Union[bool, 'MessageSteeringProtocol']]). */
+  /**
+   * Allow messages queued from outside to guide the agent: `true` or your own queue object.
+   * Default: off.
+   * @remarks Python parity: message_steering (Optional[Union[bool, 'MessageSteeringProtocol']]).
+   */
   messageSteering?: boolean | Record<string, unknown>;
-  /** Python parity: sandbox (Optional[Union[bool, 'SandboxConfig']]). */
+  /**
+   * Where `executeCode()` runs code: `true` for a separate process, or `{ sandboxType, timeout,
+   * ... }`. Default: none, and `executeCode()` refuses.
+   * @remarks Python parity: sandbox (Optional[Union[bool, 'SandboxConfig']]).
+   */
   sandbox?: boolean | Record<string, unknown>;
   /**
    * Retry transient provider failures (429, 5xx, ECONNRESET, ETIMEDOUT) with
@@ -712,6 +739,8 @@ interface PreparedTurn {
    * were held back behind the bridge. `undefined` when `toolSearch` is off.
    */
   toolSearch?: ToolSearchAssembly;
+  /** The turn's messages, kept across retries so that no tool runs twice. */
+  transcript: TurnTranscript;
 }
 
 /** Web search tool factories keyed by the provider name accepted by `web`. */
@@ -850,6 +879,38 @@ async function toJsonSchema(schema: any): Promise<Record<string, any> | undefine
   return undefined;
 }
 
+/**
+ * An AI agent: give it instructions, optionally tools, and ask it something.
+ * `chat()` returns the answer, `stream()` yields it as it is written.
+ *
+ * @example Simple usage (3 lines)
+ * ```typescript
+ * import { Agent } from 'praisonai';
+ * const agent = new Agent({ instructions: "You are helpful" });
+ * await agent.chat("Hello!");
+ * ```
+ *
+ * @example With tools (5 lines)
+ * ```typescript
+ * const getWeather = (city: string) => `Weather in ${city}: 20°C`;
+ * const agent = new Agent({
+ *   instructions: "You provide weather info",
+ *   tools: [getWeather]
+ * });
+ * await agent.chat("Weather in Paris?");
+ * ```
+ *
+ * @example With persistence (4 lines)
+ * ```typescript
+ * import { Agent, db } from 'praisonai';
+ * const agent = new Agent({
+ *   instructions: "You are helpful",
+ *   db: db("sqlite:./data.db"),
+ *   sessionId: "my-session"
+ * });
+ * await agent.chat("Hello!");
+ * ```
+ */
 export class Agent {
   private instructions: string;
   public name: string;
@@ -2492,7 +2553,7 @@ export class Agent {
         if (signal?.aborted) {
           throw (signal as any).reason ?? error;
         }
-        await Logger.error(`Error executing tool ${name}:`, error);
+        await Logger.error(`Error executing tool ${name}: ${error?.message ?? error}`, error);
         const failure = `Error: ${error.message || 'Unknown error'}`;
         results.push({ role: 'tool', tool_call_id: id, name, content: failure });
         // Malformed JSON or a non-object args value throws before the normal
@@ -2571,9 +2632,16 @@ export class Agent {
     // One place to record what the agent produced, so `getResult()` cannot
     // drift away from the turn machinery as entry points are added. A turn
     // that throws leaves the previous result in place rather than clearing it.
-    const result = await this.runTurnUnrecorded(prompt, previousResult, onToken, signal, onEvent, options);
-    this._lastResult = result;
-    return result;
+    const link = linkAbortSignal(signal ?? this.signal);
+    const unmute = this.verbose ? undefined : Logger.mute();
+    try {
+      const result = await this.runTurnUnrecorded(prompt, previousResult, onToken, link.signal, onEvent, options);
+      this._lastResult = result;
+      return result;
+    } finally {
+      link.unlink();
+      unmute?.();
+    }
   }
 
   /** {@link Agent.runTurn} without the `getResult()` bookkeeping. */
@@ -2605,24 +2673,27 @@ export class Agent {
     }
     const turn = await this.prepareTurn(prompt, previousResult, options);
     // Token sink: when a caller (e.g. stream()) supplies onToken, tokens go
-    // there instead of the terminal. Defaulting to stdout preserves CLI
-    // behaviour without leaking process.stdout into non-terminal hosts.
-    const sink = onToken ?? writeTokenToStdout;
-    let emitted = false;
-    const countingSink = (token: string) => { emitted = true; sink(token); };
+    // there instead of the terminal, and `verbose: false` prints nothing.
+    // Defaulting to stdout preserves CLI behaviour without leaking
+    // process.stdout into non-terminal hosts.
+    const sink = onToken ?? (this.verbose ? writeTokenToStdout : undefined);
+    const countingSink = (token: string) => {
+      if (!sink) return;
+      turn.transcript.noteEmitted();
+      sink(token);
+    };
     const abortSignal = signal ?? this.signal;
     // Guardrail retry: a rejected answer goes back to the model with the
     // reason appended to THIS conversation, so it patches its previous answer
     // rather than the caller restarting the task. Bounded by
     // maxGuardrailRetries, which defaults to 0 (throw immediately, the
     // previous behaviour).
-    let attemptPrompt = turn.prompt;
     for (let attempt = 0; ; attempt++) {
       const response = await this.withRetry(
-        () => this.runTurnOnce(attemptPrompt, undefined, countingSink, signal, onEvent, turn),
-        // A retry after tokens reached the caller would replay them; a
-        // cancelled run is not a transient failure.
-        () => !emitted && !abortSignal?.aborted,
+        () => this.runTurnOnce(turn.prompt, undefined, countingSink, signal, onEvent, turn),
+        // The retry repeats the failed model call only. A cancelled run is not
+        // a transient failure.
+        () => !abortSignal?.aborted && turn.transcript.canRepeatModelCall(),
       );
       const reflected = await this.applyReflection(turn, response, signal);
       try {
@@ -2637,10 +2708,7 @@ export class Agent {
           }
           throw e;
         }
-        attemptPrompt =
-          `${attemptPrompt}\n\nYour previous answer was rejected: ` +
-          `${(e as GuardrailRetry).feedback}\nCorrect it and answer again.`;
-        emitted = false;
+        turn.transcript.reject(reflected, (e as GuardrailRetry).feedback);
       }
     }
   }
@@ -2760,7 +2828,7 @@ export class Agent {
     onToken: ((token: string) => void) | undefined,
     options?: AgentChatOptions,
   ): Promise<string> {
-    if (previousResult) prompt = prompt.replace('{{previous}}', previousResult);
+    if (previousResult) prompt = prompt.replace('{{previous}}', () => previousResult);
     const opts = options ?? {};
     this._taskContext = resolveTaskContext(opts);
     const delegation: BackendDelegationOptions = {
@@ -2803,7 +2871,7 @@ export class Agent {
     onToken: ((token: string) => void) | undefined,
     options?: AgentChatOptions,
   ): Promise<string> {
-    if (previousResult) prompt = prompt.replace('{{previous}}', previousResult);
+    if (previousResult) prompt = prompt.replace('{{previous}}', () => previousResult);
     const opts = options ?? {};
     this._taskContext = resolveTaskContext(opts);
     this.lastStopReason = null;
@@ -2851,7 +2919,7 @@ export class Agent {
   private async prepareTurn(prompt: string, previousResult: string | undefined, options?: AgentChatOptions): Promise<PreparedTurn> {
     // Replace placeholder with previous result if available
     if (previousResult) {
-      prompt = prompt.replace('{{previous}}', previousResult);
+      prompt = prompt.replace('{{previous}}', () => previousResult);
     }
     const opts = options ?? {};
     // The ledger in utils/parity-notice.ts is the single list; see it for why.
@@ -2959,6 +3027,7 @@ export class Agent {
       promptContent,
       task,
       toolSearch,
+      transcript: new TurnTranscript(),
     };
   }
 
@@ -3117,7 +3186,7 @@ export class Agent {
     try {
       // Replace placeholder with previous result if available
       if (previousResult) {
-        prompt = prompt.replace('{{previous}}', previousResult);
+        prompt = prompt.replace('{{previous}}', () => previousResult);
       }
 
       // Initialize messages array with system prompt and conversation history
@@ -3142,6 +3211,7 @@ export class Agent {
       // Add current user prompt. `promptContent` is the plain prompt unless the
       // call carried attachments, in which case it is the multimodal array.
       messages.push({ role: 'user', content: turn.promptContent });
+      const roundsDone = turn.transcript.begin(messages);
       
       let finalResponse = '';
       // Reset per run; set to a terminal value before returning/throwing so
@@ -3158,7 +3228,7 @@ export class Agent {
           // transport — the same contract litellm gives the Python SDK.
           const toolDefinitions = this.getFlatToolDefinitions(tools);
           let continueConversation = true;
-          let iterations = 0;
+          let iterations = roundsDone;
           const maxIterations = this.maxIterations;
 
           while (continueConversation && iterations < maxIterations) {
@@ -3294,7 +3364,7 @@ export class Agent {
         // calls and tool results interleave on one request per round-trip via
         // streamChatWithTools; otherwise a single blocking generateChat is used.
         let continueConversation = true;
-        let iterations = 0;
+        let iterations = roundsDone;
         const maxIterations = this.maxIterations; // Prevent infinite loops (configurable)
 
         while (continueConversation && iterations < maxIterations) {
@@ -3410,7 +3480,7 @@ export class Agent {
           abortSignal
         );
         finalResponse = response.content || '';
-      } else if (this.messages.length > 0 || Array.isArray(turn.promptContent)) {
+      } else if (this.messages.length > 0 || Array.isArray(turn.promptContent) || turn.transcript.corrected) {
         // Prior conversation history exists (e.g. restored via setHistory).
         // A multimodal prompt lands here too: generateText takes a single
         // string, so an attachment array would be stringified into "[object
@@ -3536,19 +3606,7 @@ export class Agent {
     // provider request — otherwise tokens keep generating and billing after
     // the consumer stopped reading. A caller-supplied `opts.signal` is chained
     // in: aborting it aborts ours, so both paths stop the same request.
-    const controller = new AbortController();
-    const callerSignal = opts?.signal;
-    if (callerSignal) {
-      if (callerSignal.aborted) {
-        controller.abort((callerSignal as any).reason);
-      } else {
-        callerSignal.addEventListener(
-          'abort',
-          () => controller.abort((callerSignal as any).reason),
-          { once: true }
-        );
-      }
-    }
+    const controller = linkAbortSignal(opts?.signal ?? this.signal);
 
     const wake = () => { const n = notify; notify = null; n?.(); };
     const onToken = (token: string) => {
@@ -3594,6 +3652,7 @@ export class Agent {
       // abort the in-flight request so the provider stops generating (and
       // billing) rather than running to completion detached.
       cancelled = true;
+      controller.unlink();
       controller.abort();
     }
   }
