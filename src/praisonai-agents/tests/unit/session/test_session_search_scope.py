@@ -40,3 +40,13 @@ def test_search_memory_returns_the_session_users_notes(sessions, memory_type):
         session.add_memory(f"office of {user}", memory_type)
     found = sessions["ann"].search_memory("office", memory_type)
     assert [item["text"] for item in found] == ["office of ann"]
+
+
+@pytest.mark.parametrize("memory_type", ["short", "long"])
+def test_session_user_wins_over_the_one_in_memory_config(tmp_path, monkeypatch, memory_type):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    session = Session(session_id="shared", user_id="bob", memory_config={
+        "provider": "none", "user_id": "ann", "short_db": str(tmp_path / "s.db"), "long_db": str(tmp_path / "l.db")})
+    getattr(session.memory, f"store_{memory_type}_term")("office of bob")
+    assert [item["text"] for item in session.search_memory("office", memory_type)] == ["office of bob"]

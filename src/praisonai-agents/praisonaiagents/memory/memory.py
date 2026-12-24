@@ -814,7 +814,7 @@ class Memory(MemoryCoreMixin):
             metadata["origin"] = origin
         return metadata
 
-    owner_id = None  # stamped on writes that name no user, without narrowing what is read
+    owner_id = None  # a session's user: stamped on writes that name no user, reads are not narrowed
 
     def _stamp_user_id(self, metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         """Default ``metadata["user_id"]`` to this store's configured user_id.
@@ -823,7 +823,7 @@ class Memory(MemoryCoreMixin):
         stamp, facts saved via ``agent.store_memory()`` were invisible to the
         same user's recall (#6040). An explicit metadata user_id still wins.
         """
-        user_id = self.cfg.get("user_id") or self.owner_id
+        user_id = self.owner_id or self.cfg.get("user_id")
         if not user_id:
             return metadata or {}
         return {"user_id": user_id, **(metadata or {})}
