@@ -508,9 +508,9 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
                 last_exc = e
                 logger.error(f"Async execution timeout on attempt {attempt + 1}: {e}")
                 attempts_made = attempt + 1
-                if attempt < max_retries - 1 and not self._rerun_is_replay_safe():
+                if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e):
                     logger.error(
-                        "Not retrying: the agent has an effectful tool "
+                        "Not retrying: the agent was stopped, or has an effectful tool "
                         "(restart_safe=False) that may already have run"
                     )
                     break
@@ -523,9 +523,9 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
                 last_exc = e
                 logger.error(f"Async agent execution failed on attempt {attempt + 1}: {e}")
                 attempts_made = attempt + 1
-                if attempt < max_retries - 1 and not self._rerun_is_replay_safe():
+                if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e):
                     logger.error(
-                        "Not retrying: the agent has an effectful tool "
+                        "Not retrying: the agent was stopped, or has an effectful tool "
                         "(restart_safe=False) that may already have run"
                     )
                     break
