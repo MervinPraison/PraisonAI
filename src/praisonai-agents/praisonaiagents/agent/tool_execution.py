@@ -30,6 +30,23 @@ from ..llm._helpers import tool_parse_error_message  # noqa: F401 - re-exported 
 logger = logging.getLogger(__name__)
 
 
+_PLUGIN_MANAGER_MODULE = "praisonaiagents.plugins.manager"
+
+
+def _has_registered_plugins() -> bool:
+    """Return whether any plugin is registered, without importing the manager.
+
+    Every registered plugin lives on a ``PluginManager``, so if the manager
+    module has never been imported no plugin can exist. This keeps the
+    zero-plugin Agent init path from parsing ``plugins/manager.py`` and
+    ``plugins/plugin.py``. Once loaded, the module's own check is used.
+    """
+    manager_module = sys.modules.get(_PLUGIN_MANAGER_MODULE)
+    if manager_module is None:
+        return False
+    return manager_module.has_registered_plugins()
+
+
 def _class_tool_method(tool):
     """Return the execution entry point for a registered tool class."""
     if inspect.isclass(tool):
@@ -916,9 +933,7 @@ class ToolExecutionMixin:
         # Hot-path fast exit: when no plugins are registered (the common case)
         # skip constructing/scanning the manager entirely on every Agent init.
         try:
-            from ..plugins.manager import has_registered_plugins
-
-            if not has_registered_plugins():
+            if not _has_registered_plugins():
                 return
         except Exception:  # pragma: no cover - defensive plugin boundary
             logger.debug("Plugin fast-path check failed; scanning plugins", exc_info=True)
@@ -1051,9 +1066,7 @@ class ToolExecutionMixin:
         # Hot-path fast exit: when no plugins are registered (the common case)
         # skip constructing/scanning the manager entirely on every Agent init.
         try:
-            from ..plugins.manager import has_registered_plugins
-
-            if not has_registered_plugins():
+            if not _has_registered_plugins():
                 return
         except Exception:  # pragma: no cover - defensive plugin boundary
             logger.debug("Plugin fast-path check failed; scanning plugins", exc_info=True)

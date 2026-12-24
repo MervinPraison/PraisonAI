@@ -139,6 +139,50 @@ class TestDeprecationWarnings:
             assert len(deprecation_warnings) >= 1
 
 
+class TestEveryDeprecatedNameWarns:
+    """Every public name on ``praisonai.db`` is on the deprecated path, so each
+    must warn — previously the serverless aliases resolved silently."""
+
+    @pytest.mark.parametrize(
+        "name", ["NeonDB", "CockroachDB", "XataDB", "TursoDB"]
+    )
+    def test_serverless_alias_warns_and_keeps_identity(self, name):
+        import importlib
+        db_mod = importlib.import_module("praisonai.db")
+        adapter = importlib.import_module("praisonai.db.adapter")
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            obj = getattr(db_mod, name)
+        assert obj is getattr(adapter, name)
+        assert any(issubclass(x.category, DeprecationWarning) for x in w)
+
+    def test_all_exports_resolve(self):
+        import importlib
+        db_mod = importlib.import_module("praisonai.db")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for name in db_mod.__all__:
+                assert getattr(db_mod, name) is not None
+
+    def test_unknown_name_raises_attribute_error(self):
+        import importlib
+        db_mod = importlib.import_module("praisonai.db")
+        with pytest.raises(AttributeError):
+            getattr(db_mod, "NotABackend")
+
+    def test_sdk_path_stays_silent(self):
+        """The recommended ``praisonaiagents.db`` path must not warn."""
+        from praisonaiagents import db as sdk_db
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            sdk_db.NeonDB
+        assert not [
+            x for x in w
+            if issubclass(x.category, DeprecationWarning)
+            and "praisonai.db" in str(x.message)
+        ]
+
+
 class TestTopLevelAliasDeprecation:
     """Top-level ``from praisonai import DB`` aliases must route through
     ``praisonai.db`` so the deprecation warning fires — not resolve
