@@ -829,7 +829,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 Will emit deprecation warning when used.
             runtime: Model-scoped runtime configuration with capability validation. Accepts:
                 - bool: False=disabled, True=basic capability validation
-                - str: Runtime ID ("claude-code", "praisonai", "native", "plugin-harness") 
+                - str: "native" or "praisonai", the normal Python engine. No other name selects
+                  an engine yet: it only affects the capability check, and warns.
                 - Dict[str, Any]: Runtime config with required_capabilities, preferred_runtime, config_overrides, etc.
                 - AgentRuntimeConfig: Pre-configured runtime instance (model-scoped)
                 - RuntimeConfig: Configuration with capability requirements and preferences
@@ -2332,6 +2333,7 @@ Your Role: {self.role}
             # Perform capability validation if enabled
             if self._runtime_config and hasattr(self._runtime_config, 'validate_on_creation') and self._runtime_config.validate_on_creation:
                 self._validate_runtime_capabilities()
+            self._warn_if_runtime_not_used()
         
         # Runtime resolver for per-turn resolution
         self._runtime_resolver = None  # Will be initialized on first use
@@ -6737,6 +6739,36 @@ Answer:"""
         # Validate capabilities
         validate_capabilities(runtime_matrix, required_set, runtime_name)
     
+    def _warn_if_runtime_not_used(self):
+        """Warn when ``runtime=`` names an engine that will not run the turns.
+
+        No turn reads the name, registered or not: it only picks the capability
+        set that ``required_capabilities`` is validated against.
+        """
+        from ..config.parse_utils import canonical_preset_key
+
+        name = getattr(self._runtime_config, 'preferred_runtime', None)
+        # "praisonai" is the registry's id for the normal Python engine.
+        if not name or canonical_preset_key(name) in ("native", "praisonai"):
+            return
+        if self.backend is not None:
+            engine = "the configured backend="
+        elif self._cli_backend is not None:
+            engine = "the configured cli_backend="
+        else:
+            engine = "the normal Python engine"
+        import warnings
+        # Not warn_deprecated_param(): it warns once per process, not per agent,
+        # and would call runtime= itself deprecated.
+        warnings.warn(
+            f"Agent {self.name!r}: runtime={name!r} does not select an engine; "
+            f"{engine} runs instead. The name is only used to check "
+            "required_capabilities. A later release will refuse it. Remove it or "
+            "use runtime='native'.",
+            FutureWarning,
+            stacklevel=3,
+        )
+
     def _get_runtime_resolver(self):
         """Get or create runtime resolver instance (lazy initialization)."""
         if self._runtime_resolver is None:
