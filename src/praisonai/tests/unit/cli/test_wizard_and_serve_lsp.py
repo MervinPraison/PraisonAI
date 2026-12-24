@@ -9,6 +9,7 @@ import os
 import sys
 
 import pytest
+import yaml
 
 pytest.importorskip("typer.testing")
 
@@ -35,6 +36,21 @@ def test_wizard_creates_a_project(monkeypatch, tmp_path):
     assert {"agents.yaml", "main.py", "README.md", ".gitignore"} <= created
     if os.name == "posix":
         assert (tmp_path / "demo" / ".env").stat().st_mode & 0o077 == 0
+
+
+def test_wizard_files_are_valid_whatever_is_typed(monkeypatch, tmp_path):
+    role = 'A helper: for "Python" programmers'
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f"demo\n4\n\nKim's agent\n{role}\n\n\n"))
+
+    assert _run(monkeypatch, "wizard") == 0
+
+    agent = yaml.safe_load((tmp_path / "demo" / "agents.yaml").read_text())["agents"][0]
+    # The prefix is what sends the request to the local server.
+    assert (agent["name"], agent["role"], agent["llm"]) == ("Kim's agent", role, "ollama/llama3.2")
+    main_py = (tmp_path / "demo" / "main.py").read_text()
+    compile(main_py, "main.py", "exec")
+    assert repr(role) in main_py
 
 
 def test_wizard_leaves_an_existing_project_alone(monkeypatch, tmp_path):
