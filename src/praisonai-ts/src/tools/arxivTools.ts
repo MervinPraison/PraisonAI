@@ -31,6 +31,14 @@ async function get(url: string): Promise<Response> {
 export class ArxivSearchTool extends BaseTool<{ query: string; maxResults?: number }, ArxivPaper[]> {
   name = 'arxiv-search';
   description = 'Search for academic papers on arXiv';
+  parameters = {
+    type: 'object' as const,
+    properties: {
+      query: { type: 'string', description: 'Words to search for, or an arXiv query such as ti:"graph agents" AND cat:cs.AI' },
+      maxResults: { type: 'integer', description: 'Most papers to return (default 10)' }
+    },
+    required: ['query']
+  };
   private _parser: Promise<XMLParser> | null = null;
 
   /** The XML parser is loaded on the first search, not when the package is imported. */

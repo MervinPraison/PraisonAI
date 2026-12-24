@@ -74,6 +74,12 @@ describe('arXiv tools', () => {
     });
   });
 
+  it('tells a model which arguments the search takes', () => {
+    const { parameters } = new ArxivSearchTool().toOpenAITool().function;
+    expect(Object.keys(parameters.properties)).toEqual(['query', 'maxResults']);
+    expect(parameters.required).toEqual(['query']);
+  });
+
   it('returns papers from the XML, for one entry or several', async () => {
     const tool = new ArxivSearchTool();
     reply = { body: feed(entry('1706.03762v7', 'Attention Is\n      All You Need', ['A. Vaswani', 'N. Shazeer'])) };

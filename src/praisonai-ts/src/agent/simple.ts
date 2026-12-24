@@ -1412,7 +1412,8 @@ export class Agent {
           function: {
             name: tool.name,
             description: tool.description || `Function ${tool.name}`,
-            parameters: toToolParameters(tool.parameters, `Tool '${tool.name}'`),
+            // MCP clients name the schema `inputSchema`.
+            parameters: toToolParameters(tool.parameters ?? tool.inputSchema, `Tool '${tool.name}'`),
           }
         });
       } else {
