@@ -25,6 +25,7 @@ import type {
 import { incompleteAnswerError, readObject, readStreamChunk, untilFinished } from '../../answer-outcome';
 import { checkModelObject } from '../../../model-harness/guard';
 import { toJsonSchema, toToolParameters } from '../../../schema/to-json-schema';
+import { base64Bytes } from '../../../utils/base64';
 import { mapFinishReasonToProvider, toAISDKPrompt, toPraisonUsage } from './adapter';
 import type { AISDKModelObject } from './model-object-types';
 
@@ -194,7 +195,7 @@ export class AISDKModelProvider extends BaseProvider {
         const image = readImage(part.image);
         const source = 'url' in image ? new URL(image.url) : image.data;
         if (v1) {
-          return { type: 'image', image: typeof source === 'string' ? toBytes(source) : source, mimeType: image.mediaType, ...marks };
+          return { type: 'image', image: typeof source === 'string' ? base64Bytes(source) : source, mimeType: image.mediaType, ...marks };
         }
         const data = this.model.specificationVersion !== 'v4' ? source
           : 'url' in image ? { type: 'url', url: source } : { type: 'data', data: source };
@@ -379,10 +380,6 @@ function asError(error: any): Error {
 function toToolChoice(choice: any): { type: string; toolName?: string } | undefined {
   if (!choice || typeof choice === 'string') return choice && { type: choice };
   return { type: 'tool', toolName: choice.toolName ?? choice.function?.name };
-}
-
-function toBytes(base64: string): Uint8Array {
-  return Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
 }
 
 function schemaInstruction(messages: Message[], schema: object): string {

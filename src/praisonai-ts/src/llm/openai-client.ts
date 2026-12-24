@@ -25,6 +25,8 @@ export async function getOpenAIClient(): Promise<OpenAI> {
         return cachedClient;
     }
     const { default: Client } = await import('openai');
+    // Another call may have built it during the import.
+    if (cachedClient !== null && cachedIdentity === identity) return cachedClient;
     // Build and cache in one step, and capture in a local before the next await. Returning
     // the local (not the shared field) makes the result immune to a concurrent
     // credential change or resetOpenAIClient() that runs during the await —

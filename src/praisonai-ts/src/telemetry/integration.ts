@@ -7,6 +7,7 @@
 import { flushBeforeExit, type ExitFlush } from '../utils/exit-flush';
 import { timerDelay } from '../utils/timers';
 import { randomUUID } from '../utils/uuid';
+import { setHidden } from '../utils/hidden';
 
 /** A server that does not answer must not hold up the end of the program. */
 const SEND_TIMEOUT_MS = 10_000;
@@ -70,7 +71,7 @@ export class HTTPSink implements TelemetrySink {
     name: string;
     type: TelemetrySinkType = 'http';
     private endpoint: string;
-    private headers: Record<string, string>;
+    private headers!: Record<string, string>;
     private batchSize: number;
     private buffer: TelemetryRecord[];
 
@@ -82,7 +83,7 @@ export class HTTPSink implements TelemetrySink {
     }) {
         this.name = config.name ?? 'http';
         this.endpoint = config.endpoint;
-        this.headers = config.headers ?? {};
+        setHidden(this, { headers: config.headers ?? {} });
         this.batchSize = config.batchSize ?? 100;
         this.buffer = [];
     }

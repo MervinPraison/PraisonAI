@@ -229,7 +229,7 @@ function unavailableError(
   }
   if (/is not installed|Cannot find module|MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND|ERR_UNKNOWN_BUILTIN_MODULE/i.test(joined)) {
     hints.push(
-      'Install the driver (`npm install better-sqlite3`), or run Node >= 22.5 so the ' +
+      'Install the driver (`npm install better-sqlite3`), or run Node >= 22.13 so the ' +
         'built-in `node:sqlite` can be used.',
     );
   }
