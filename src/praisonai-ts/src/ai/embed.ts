@@ -5,6 +5,7 @@
  */
 
 import { requireAISDK } from './load-ai-sdk';
+import { checkModelRequest } from '../model-harness/guard';
 
 export interface EmbedOptions {
   /** Model to use (e.g., 'text-embedding-3-small', 'openai/text-embedding-3-large') */
@@ -54,6 +55,7 @@ export interface EmbedManyResult {
  * Resolve model string to AI SDK embedding model instance
  */
 async function resolveEmbeddingModel(modelString: string) {
+  checkModelRequest(modelString);
   let provider = 'openai';
   let modelId = modelString;
   

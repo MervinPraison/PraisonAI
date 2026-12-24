@@ -43,7 +43,7 @@
 
 // Agent - Single agent with instructions, tools, and optional persistence
 // AgentTeam is the primary class (Python parity), Agents/PraisonAIAgents are silent aliases
-export { Agent, AgentTeam, Agents, PraisonAIAgents, Router } from './agent';
+export { Agent, AgentTeam, AgentTeam as Team, Agents, PraisonAIAgents, Router } from './agent';
 export type { SimpleAgentConfig, AgentTeamConfig, PraisonAIAgentsConfig, SimpleRouterConfig, SimpleRouteConfig, AgentEvent, AgentStreamOptions, StopReason, AgentMessage } from './agent';
 export type {
   AgentChatOptions, AgentChatCallOptions, AgentExecuteTask, AgentTaskLike,
@@ -59,9 +59,9 @@ export {
   AgentFlow, Workflow, Pipeline, parallel, route, loop, repeat,
   // New: Python-parity Loop and Repeat classes
   Loop, loopPattern, Repeat, repeatPattern,
-  // Task class
-  Task,
 } from './workflows';
+// Task - `{ description, agent }` for an AgentTeam, `{ name, execute }` for an AgentFlow
+export { Task, type TeamTask } from './agent/public-task';
 export type {
   WorkflowContext, StepResult, TaskConfig,
   LoopConfig, LoopResult, RepeatConfig, RepeatResult, RepeatContext,
@@ -1269,3 +1269,9 @@ export {
 export { reviewTaskOutput, type ReviewOutcome, type ReviewableTask, type ReviewApprovalManager } from './agent/task-review';
 
 export * from './jobs';
+
+export type { AgentModelInput } from './agent/features/model-input';
+export type { AgentKnowledgeInput, AgentKnowledgeStore } from './agent/features/knowledge-input';
+export type { HandoffAgent } from './agent/handoff';
+export type { MCPConnectionOptions } from './tools/mcpHttpStreaming';
+export { ModelAnswerError } from './llm/answer-outcome';

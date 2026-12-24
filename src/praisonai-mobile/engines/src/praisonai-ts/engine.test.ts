@@ -226,6 +226,17 @@ test("hitting the step limit is an error, not a normal answer", async () => {
   assert.equal(events.at(-1)!.type, "error");
 });
 
+for (const [reason, text, says] of [
+  ["length_truncated", "half an answer", /token limit/],
+  ["content_filtered", "", /content filter/],
+] as const) {
+  test(`an answer that ended as ${reason} is an error that says why`, async () => {
+    const last = (await collect(build(fakeAgent([{ type: "finish", text }], reason)))).at(-1)!;
+    assert.equal(last.type, "error");
+    assert.match((last as { message: string }).message, says);
+  });
+}
+
 test("the caller's signal reaches praisonai-ts", async () => {
   // The whole point of the #4426 upstream change. If the signal stops here the
   // provider keeps generating and billing after the user pressed Stop.

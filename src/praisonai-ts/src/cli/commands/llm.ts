@@ -280,6 +280,8 @@ async function validateCommand(args: string[], options: LLMOptions, outputFormat
       isAISDKAvailable
     } = await import('../../llm/providers/ai-sdk');
 
+    const { getInstallHint } = await import('../../llm/providers/ai-sdk/provider-map');
+
     const checks: Array<{ name: string; passed: boolean; message: string }> = [];
 
     // Check AI SDK availability
@@ -312,7 +314,7 @@ async function validateCommand(args: string[], options: LLMOptions, outputFormat
         checks.push({
           name: 'Provider Package',
           passed: pkgInstalled,
-          message: pkgInstalled ? `${pkg} is installed` : `${pkg} not found. Run: npm install ${pkg}`
+          message: pkgInstalled ? `${pkg} is installed` : `${pkg} not found. ${getInstallHint(providerId)}`
         });
       }
 

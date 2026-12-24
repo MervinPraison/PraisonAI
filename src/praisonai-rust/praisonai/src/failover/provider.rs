@@ -10,8 +10,8 @@ use futures::StreamExt;
 use super::{AuthProfile, FailoverConfig, FailoverManager, FailoverStatus, ProviderStatus};
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
 use crate::llm::{
-    has_base_url, jittered, native_provider, text_of, LlmConfig, LlmEvent, LlmEventStream,
-    LlmProvider, LlmRequest, LlmResponse, Message, OpenAiProvider, MAX_RETRY_AFTER,
+    jittered, provider_of, text_of, LlmConfig, LlmEvent, LlmEventStream, LlmProvider, LlmRequest,
+    LlmResponse, Message, MAX_RETRY_AFTER,
 };
 use crate::sync::catch_panic;
 use crate::tools::ToolDefinition;
@@ -142,6 +142,9 @@ impl FailoverProvider {
     ///
     /// With a base URL, a profile is for an OpenAI-compatible server. Without
     /// one, `openai`, `anthropic` and `gemini` (or `google`) use their own APIs.
+    /// At OpenAI itself its own models use the Responses API, as with
+    /// [`provider_for`](crate::llm::provider_for). For Chat Completions, give
+    /// [`OpenAiProvider`](crate::llm::OpenAiProvider)s to [`new`](Self::new).
     /// Any other provider needs a base URL, so that its key is not sent to OpenAI.
     /// `OPENAI_BASE_URL` is for `openai` profiles only, for the same reason.
     pub fn from_profiles(manager: FailoverManager, base: LlmConfig) -> Result<Self> {
@@ -155,18 +158,13 @@ impl FailoverProvider {
                 config.base_url = Some(url.clone());
             }
             let vendor = profile.provider.as_str();
-            let provider: Arc<dyn LlmProvider> =
-                if has_base_url(&config) || vendor.eq_ignore_ascii_case("openai") {
-                    Arc::new(OpenAiProvider::new(config))
-                } else if let Some(native) = native_provider(vendor, &config) {
-                    native
-                } else {
-                    return Err(Error::config(format!(
-                        "failover profile {:?} is for provider {vendor:?}: set the base_url of \
-                         its OpenAI-compatible API",
-                        profile.name
-                    )));
-                };
+            let provider = provider_of(vendor, config).ok_or_else(|| {
+                Error::config(format!(
+                    "failover profile {:?} is for provider {vendor:?}: set the base_url of \
+                     its OpenAI-compatible API",
+                    profile.name
+                ))
+            })?;
             named.push((profile.name.clone(), provider));
         }
         Self::build(manager, named)
@@ -466,7 +464,7 @@ impl LlmProvider for FailoverProvider {
 mod tests {
     use super::*;
     use crate::llm::test_server::{Reply, TestServer};
-    use crate::llm::{MockLlmProvider, OutputSchema};
+    use crate::llm::{MockLlmProvider, OpenAiProvider, OutputSchema};
     use serde_json::json;
     use std::sync::atomic::{AtomicU32, Ordering};
     use LlmErrorKind::*;

@@ -3,6 +3,7 @@
  */
 
 import { Agent } from '../../agent';
+import { startWithoutHistory } from '../../agent/run-scope';
 import { resolveConfig } from '../config/resolve';
 import { printSuccess, printError, outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
@@ -118,7 +119,7 @@ async function runAccuracyEval(
   });
 
   for (let i = 0; i < iterations; i++) {
-    const output = await agent.start(options.input);
+    const output = await startWithoutHistory(agent, options.input);
     
     // Simple similarity check (in production, use LLM-as-judge)
     const similarity = calculateSimilarity(output, options.expected);
@@ -180,13 +181,13 @@ async function runPerformanceEval(
 
   // Warmup runs
   for (let i = 0; i < warmup; i++) {
-    await agent.start(testPrompt);
+    await startWithoutHistory(agent, testPrompt);
   }
 
   // Actual runs
   for (let i = 0; i < iterations; i++) {
     const start = Date.now();
-    await agent.start(testPrompt);
+    await startWithoutHistory(agent, testPrompt);
     const duration = Date.now() - start;
     
     results.push({

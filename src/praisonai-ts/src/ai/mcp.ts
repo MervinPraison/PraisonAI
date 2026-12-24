@@ -4,6 +4,7 @@
  * Provides MCP client utilities for connecting to MCP servers and using their tools.
  */
 
+import type { OAuthClientProvider as SDKOAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
 import { createToolDiscoveryClient } from '../utils/mcp-pagination';
 
 export interface MCPConfig {
@@ -19,19 +20,22 @@ export interface MCPConfig {
 
 export type MCPTransportConfig =
   | { type: 'stdio'; command: string; args?: string[]; env?: Record<string, string> }
-  | { type: 'sse'; url: string; headers?: Record<string, string>; authProvider?: OAuthClientProvider }
-  | { type: 'http'; url: string; headers?: Record<string, string>; authProvider?: OAuthClientProvider }
+  | { type: 'sse'; url: string; headers?: Record<string, string>; authProvider?: OAuthClientProvider | SDKOAuthClientProvider }
+  | { type: 'http'; url: string; headers?: Record<string, string>; authProvider?: OAuthClientProvider | SDKOAuthClientProvider }
   | { type: 'websocket'; url: string; headers?: Record<string, string> };
 
 /**
- * OAuth client provider for MCP authentication.
+ * Supplies access tokens for an MCP server.
+ *
+ * For a full sign-in in the browser, pass an `OAuthClientProvider` of
+ * `@modelcontextprotocol/sdk` instead.
  */
 export interface OAuthClientProvider {
   /** Get the current access token */
   getAccessToken(): Promise<string | null>;
-  /** Refresh the access token */
+  /** Get a new access token, after the server refused the current one */
   refreshToken?(): Promise<string | null>;
-  /** Handle OAuth redirect */
+  /** Not called: only the MCP SDK's own provider can start a sign-in */
   handleRedirect?(url: string): Promise<void>;
 }
 
@@ -205,6 +209,44 @@ async function createNativeMCPClient(config: MCPConfig): Promise<MCPClient> {
   };
 }
 
+/** Transport options for either kind of auth provider. The SDK can only use its own kind. */
+function authOptions(
+  provider?: OAuthClientProvider | SDKOAuthClientProvider
+): { authProvider?: SDKOAuthClientProvider; fetch?: typeof fetch } {
+  if (!provider) return {};
+  return 'tokens' in provider
+    ? { authProvider: provider as SDKOAuthClientProvider }
+    : { fetch: fetchWithToken(provider) };
+}
+
+/** `fetch` with the provider's token, refreshed once when the server answers 401. */
+function fetchWithToken(provider: OAuthClientProvider): typeof fetch {
+  let refreshing: Promise<string | null> | undefined;
+
+  return async (input, init) => {
+    const send = (token: string | null) => {
+      const headers = new Headers(init?.headers);
+      // As in the SDK, a header set by the caller wins.
+      if (token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`);
+      return fetch(input, { ...init, headers });
+    };
+
+    const used = await provider.getAccessToken();
+    const response = await send(used);
+    if (response.status !== 401 || !provider.refreshToken) return response;
+
+    // Requests refused at about the same time share one refresh.
+    let token = await provider.getAccessToken();
+    if (!token || token === used) {
+      refreshing ??= provider.refreshToken().finally(() => { refreshing = undefined; });
+      token = await refreshing;
+    }
+    if (!token) return response;
+    await response.body?.cancel();
+    return send(token);
+  };
+}
+
 /**
  * Build a `@modelcontextprotocol/sdk` transport for a PraisonAI transport config.
  */
@@ -222,13 +264,9 @@ async function createNativeTransport(config: MCPTransportConfig): Promise<any> {
     }
     case 'sse': {
       const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');
-      // `authProvider` is forwarded to the SDK so OAuth-protected servers can
-      // obtain and refresh credentials; dropping it here made every such
-      // connection fail. Cast: our narrow OAuthClientProvider is a structural
-      // subset of the SDK's, which is all the SDK reads from it.
       return new SSEClientTransport(new URL(config.url), {
         requestInit: config.headers ? { headers: config.headers } : undefined,
-        authProvider: config.authProvider as any,
+        ...authOptions(config.authProvider),
       });
     }
     case 'http': {
@@ -237,7 +275,7 @@ async function createNativeTransport(config: MCPTransportConfig): Promise<any> {
       );
       return new StreamableHTTPClientTransport(new URL(config.url), {
         requestInit: config.headers ? { headers: config.headers } : undefined,
-        authProvider: config.authProvider as any,
+        ...authOptions(config.authProvider),
       });
     }
     case 'websocket': {

@@ -3,11 +3,15 @@
  */
 
 import { randomUUID } from '../utils/uuid';
-import { Loop } from './loop';
+import { timerDelay } from '../utils/timers';
+import { Loop, type LoopConfig } from './loop';
+import {
+  chatInScope, effectiveWorkers, forkContext, mergeForks, mergeIncluded, noteStepAgent, noteWrite, runPool, shareFork, sharedAgents,
+} from './loop-scope';
 import { Repeat } from './repeat';
 import {
   If, Parallel, Route, Include,
-  MAX_NESTING_DEPTH, DEFAULT_MAX_PARALLEL_WORKERS,
+  MAX_NESTING_DEPTH,
   WorkflowStepError, NestingDepthError, evaluateWorkflowCondition, substituteWorkflowVariables,
   getRecipeResolver, isControlFlowPattern,
   type FlowStep, type AgentLikeStep, type IncludableWorkflow, type ParallelBranchError,
@@ -346,7 +350,7 @@ export class Task<TInput = any, TOutput = any> {
   }
 
   private delay(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    return new Promise(resolve => setTimeout(resolve, timerDelay(ms)));
   }
 
   private async executeWithTimeout(input: TInput, context: WorkflowContext): Promise<TOutput> {
@@ -359,7 +363,7 @@ export class Task<TInput = any, TOutput = any> {
       return await Promise.race([
         this.execute(input, context),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`Step ${this.name} timed out after ${this.timeout}ms`)), this.timeout);
+          timer = setTimeout(() => reject(new Error(`Step ${this.name} timed out after ${this.timeout}ms`)), timerDelay(this.timeout!));
         }),
       ]);
     } finally {
@@ -375,7 +379,7 @@ function createContext(workflowId: string): WorkflowContext {
   const stepResults = new Map<string, StepResult>();
   const metadata: Record<string, any> = {};
 
-  return {
+  const context: WorkflowContext = {
     workflowId,
     stepResults,
     metadata,
@@ -385,8 +389,10 @@ function createContext(workflowId: string): WorkflowContext {
     },
     set(key: string, value: any): void {
       metadata[key] = value;
+      noteWrite(context, key);
     },
   };
+  return context;
 }
 
 /**
@@ -572,7 +578,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     const agentName = (agentInstance as any).name || 'Agent';
     const stepName = task ? `${agentName}: ${task.slice(0, 30)}...` : agentName;
 
-    return this.addStep({
+    const step = new Task({
       name: stepName,
       execute: async (input: any, context: WorkflowContext) => {
         // Build prompt from task and previous step output
@@ -580,9 +586,11 @@ export class AgentFlow<TInput = any, TOutput = any> {
           ? `${task}\n\nInput: ${typeof input === 'string' ? input : JSON.stringify(input)}`
           : typeof input === 'string' ? input : JSON.stringify(input);
 
-        return agentInstance.chat(prompt);
+        return chatInScope(agentInstance, prompt, context);
       }
     });
+    noteStepAgent(step, agentInstance);
+    return this.addStep(step);
   }
 
   /**
@@ -593,6 +601,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     options: AgentFlowRunOptions = {}
   ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
     const context = createContext(this.id);
+    shareFork(options, context);
     context.input = input;
     Object.assign(context.metadata, this.variables, options.variables ?? {});
 
@@ -723,8 +732,8 @@ export class AgentFlow<TInput = any, TOutput = any> {
       const agent = step as AgentLikeStep;
       return new Task({
         name: agent.name || `agent_${index + 1}`,
-        execute: async (input: any) =>
-          agent.chat(typeof input === 'string' ? input : JSON.stringify(input)),
+        execute: async (input: any, context) =>
+          chatInScope(agent, typeof input === 'string' ? input : JSON.stringify(input), context),
       });
     }
 
@@ -794,6 +803,8 @@ export class AgentFlow<TInput = any, TOutput = any> {
     const workers = effectiveWorkers(parallelStep.maxWorkers, total);
 
     const branchOutcomes: Array<NestedStepResult | undefined> = new Array(total);
+    const shared = sharedAgents(branches);
+    const scopes = branches.map(() => forkContext(context, shared));
     const errors: ParallelBranchError[] = [];
     let stop = false;
     let aborted = false;
@@ -803,7 +814,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       let outcome: NestedStepResult | undefined;
       let branchError: unknown = undefined;
       try {
-        outcome = await this.executeStep(branches[idx], previousOutput, context, depth + 1, idx, state);
+        outcome = await this.executeStep(branches[idx], previousOutput, scopes[idx], depth + 1, idx, state);
         branchError = outcome.error;
         if (outcome.stop) stop = true;
       } catch (e) {
@@ -841,6 +852,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     };
 
     await Promise.all(Array.from({ length: workers }, () => worker()));
+    mergeForks(context, scopes);
 
     if (errors.length > 0 && parallelStep.onFailure === 'fail_all') {
       throw new WorkflowStepError(`${errors.length} parallel branches failed`, errors[0].error, errors);
@@ -883,31 +895,34 @@ export class AgentFlow<TInput = any, TOutput = any> {
     let stop = false;
     let firstError: unknown = undefined;
 
-    const runIteration = async (i: number): Promise<void> => {
+    const runIteration = async (i: number, scope: WorkflowContext): Promise<void> => {
       const item = items[i];
       loopStep.config.onIteration(item, i, total);
-      context.metadata[varName] = item;
-      context.metadata['loopIndex'] = i;
-      context.metadata['loop_index'] = i;
-      const outcome = await this.executeSequence(steps, item, context, depth + 1, state);
+      scope.metadata[varName] = item;
+      scope.metadata['loopIndex'] = i;
+      scope.metadata['loop_index'] = i;
+      const outcome = await this.executeSequence(steps, item, scope, depth + 1, state);
       outcomes[i] = outcome;
-      if (outcome.error !== undefined && firstError === undefined) firstError = outcome.error;
+      if (outcome.error !== undefined) {
+        if (firstError === undefined) firstError = outcome.error;
+        loopStep.config.onError(outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error)), item);
+      }
       if (outcome.stop) stop = true;
     };
 
     if (loopStep.config.parallel && total > 1) {
       const workers = effectiveWorkers(loopStep.config.maxWorkers ?? null, total);
-      let next = 0;
-      const worker = async (): Promise<void> => {
-        while (next < total && !(stop && !loopStep.config.continueOnError)) {
-          const i = next++;
-          await runIteration(i);
-        }
-      };
-      await Promise.all(Array.from({ length: workers }, () => worker()));
+      const scopes: WorkflowContext[] = [];
+      await runPool(
+        total,
+        workers,
+        (i) => runIteration(i, (scopes[i] = forkContext(context))),
+        () => stop && !loopStep.config.continueOnError,
+      );
+      mergeForks(context, scopes, [varName, 'loopIndex', 'loop_index']);
     } else {
       for (let i = 0; i < total; i++) {
-        await runIteration(i);
+        await runIteration(i, context);
         if (stop && !loopStep.config.continueOnError) break;
       }
     }
@@ -1007,13 +1022,15 @@ export class AgentFlow<TInput = any, TOutput = any> {
       recipeInput = substituteWorkflowVariables(recipeInput, context.metadata, previousOutput, state.originalInput);
     }
 
-    const nested = await workflow.run(recipeInput ?? '', {
+    const nestedOptions = {
       variables: { ...context.metadata, previous_output: previousOutput },
       includeChain,
-    });
+    };
+    shareFork(context, nestedOptions);
+    const nested = await workflow.run(recipeInput ?? '', nestedOptions);
 
     // Merge nested variables back into the parent (Python: {**all_variables, **result.variables}).
-    Object.assign(context.metadata, nested.context?.metadata ?? {});
+    mergeIncluded(context, nested.context);
 
     const failed = nested.results.find(r => r.status === 'failed');
     return {
@@ -1034,19 +1051,13 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** Python: _effective_workers — clamp by item count and the default cap. */
-function effectiveWorkers(userMax: number | null | undefined, count: number): number {
-  if (count <= 0) return 1;
-  if (userMax !== null && userMax !== undefined && userMax > 0) {
-    return Math.max(1, Math.min(userMax, count));
-  }
-  return Math.max(1, Math.min(DEFAULT_MAX_PARALLEL_WORKERS, count));
-}
-
 function describeStep(step: unknown): string {
   if (step === null) return 'null';
   if (step === undefined) return 'undefined';
   if (typeof step === 'object') {
+    if (typeof (step as any).description === 'string' && 'expected_output' in step) {
+      return 'a Task without `execute` (run it with an AgentTeam, or use flow.agent(agent, description))';
+    }
     const ctor = (step as any).constructor?.name;
     return ctor && ctor !== 'Object' ? ctor : 'plain object without execute()/chat()';
   }
@@ -1133,9 +1144,22 @@ export async function route<T>(
 }
 
 /**
+ * Run an agent, function or step once per item: `loop(agent, { over: 'items' }).run({ items })`.
+ */
+export function loop<TStep = any, TItem = any>(step: TStep, config?: LoopConfig<TItem>): Loop<TStep, TItem>;
+/**
  * Loop helper - Repeat until condition
  */
-export async function loop<T>(
+export function loop<T>(
+  execute: (iteration: number) => Promise<T>,
+  shouldContinue: (result: T, iteration: number) => boolean,
+  maxIterations?: number
+): Promise<T[]>;
+export function loop(step: any, second?: any, maxIterations?: number): any {
+  return typeof second === 'function' ? repeatWhile(step, second, maxIterations) : new Loop(step, second);
+}
+
+async function repeatWhile<T>(
   execute: (iteration: number) => Promise<T>,
   shouldContinue: (result: T, iteration: number) => boolean,
   maxIterations: number = 100

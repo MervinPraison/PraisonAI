@@ -221,6 +221,8 @@ fn classify(
             | "misalignment_policy_violation" => return ContentFilter,
             "invalid_api_key" | "API_KEY_INVALID" => return Authentication,
             "model_not_found" => return NotFound,
+            // Whatever the status: OpenAI has used 429 and 503.
+            "slow_down" => return RateLimited,
             _ => {}
         }
     }
@@ -250,9 +252,7 @@ fn classify(
 fn kind_of(name: &str) -> Option<LlmErrorKind> {
     use LlmErrorKind::*;
     Some(match name {
-        "rate_limit_exceeded" | "rate_limit_error" | "slow_down" | "RESOURCE_EXHAUSTED" => {
-            RateLimited
-        }
+        "rate_limit_exceeded" | "rate_limit_error" | "RESOURCE_EXHAUSTED" => RateLimited,
         "server_error"
         | "internal_error"
         | "api_error"
@@ -345,6 +345,8 @@ mod tests {
             (Some(408), json!({}), Server),
             (Some(409), json!({}), Server),
             (Some(503), json!("overloaded"), Server),
+            (Some(503), json!({"code": "slow_down"}), RateLimited),
+            (None, json!({"code": "slow_down"}), RateLimited),
             (
                 Some(429),
                 json!({"code": "rate_limit_exceeded"}),
