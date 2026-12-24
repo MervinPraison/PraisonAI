@@ -648,19 +648,40 @@ pub fn cosine_similarity(vec1: &[f32], vec2: &[f32]) -> f32 {
     if vec1.len() != vec2.len() {
         return 0.0;
     }
-    // f64, because the square of a large f32 overflows f32.
-    let dot = |a: &[f32], b: &[f32]| -> f64 {
-        a.iter()
-            .zip(b)
-            .map(|(x, y)| f64::from(*x) * f64::from(*y))
-            .sum()
-    };
-    let similarity = dot(vec1, vec2) / (dot(vec1, vec1).sqrt() * dot(vec2, vec2).sqrt());
+    similarity_of_length(vec1, length(vec1), vec2, length(vec2))
+}
+
+/// The length of a vector, for [`similarity_of_length`].
+pub(crate) fn length(vector: &[f32]) -> f64 {
+    dot(vector, vector).sqrt()
+}
+
+/// [`cosine_similarity`] of vectors with known lengths, which take twice as long
+/// to work out as the rest.
+pub(crate) fn similarity_of_length(vec1: &[f32], len1: f64, vec2: &[f32], len2: f64) -> f32 {
+    let similarity = dot(vec1, vec2) / (len1 * len2);
     if similarity.is_finite() {
         similarity.clamp(-1.0, 1.0) as f32
     } else {
         0.0
     }
+}
+
+/// Sum of the products, in f64 because the square of a large f32 overflows f32.
+fn dot(a: &[f32], b: &[f32]) -> f64 {
+    // Eight sums side by side. The compiler may not reorder one long sum of
+    // floats, so that would be added up one number at a time.
+    const LANES: usize = 8;
+    let product = |(x, y): (&f32, &f32)| f64::from(*x) * f64::from(*y);
+    let (a, b) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let rest: f64 = a.remainder().iter().zip(b.remainder()).map(product).sum();
+    let mut sums = [0.0; LANES];
+    for (a, b) in a.zip(b) {
+        for (sum, pair) in sums.iter_mut().zip(a.iter().zip(b)) {
+            *sum += product(pair);
+        }
+    }
+    sums.iter().sum::<f64>() + rest
 }
 
 /// Sort order for scores: highest first, NaN last. A total order, which
@@ -1041,6 +1062,19 @@ mod tests {
         assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 1.0]), 0.0);
         assert_eq!(cosine_similarity(&[f32::NAN, 1.0], &[1.0, 1.0]), 0.0);
         assert_eq!(cosine_similarity(&[f32::INFINITY, 1.0], &[1.0, 1.0]), 0.0);
+    }
+
+    #[test]
+    fn every_number_of_a_vector_counts() {
+        // Around the number of sums that are kept side by side.
+        for len in 1..=17 {
+            let one = |at: usize| Vec::from_iter((0..len).map(|i| f32::from(u8::from(i == at))));
+            for at in 0..len {
+                assert_eq!(cosine_similarity(&one(at), &one(at)), 1.0, "{at} of {len}");
+                let other = one((at + 1) % len);
+                assert_eq!(cosine_similarity(&one(at), &other), f32::from(u8::from(len == 1)));
+            }
+        }
     }
 
     #[test]
