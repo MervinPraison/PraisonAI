@@ -174,10 +174,11 @@ def test_brave_search_checks_the_policy(monkeypatch):
         )
 
     status = 200
+    monkeypatch.setattr(web_search, "SELECTABLE_SEARCH_PROVIDERS",
+                        [("brave", lambda: (True, None), web_search._search_brave)])
     monkeypatch.setitem(sys.modules, "requests", types.SimpleNamespace(get=get))
     with egress_policy_scope(_engine(allow_hosts=["docs.mycorp.com"])):
-        with pytest.raises(EgressBlockedError):
-            web_search._search_brave("q")
+        assert "api.search.brave.com" in web_search.search_web("q", providers="brave")[0]["error"]
     assert sent == []
     with egress_policy_scope(_engine(allow_hosts=["api.search.brave.com"])):
         assert web_search._search_brave("q") == []
@@ -200,3 +201,141 @@ def test_isolated_code_tool_calls_keep_the_policy():
             allowed_tools=["fetch_url"], registry=registry, bridge=LocalProcessBridge(),
         )
     assert result["result"] == str(["ok", "blocked"]), result  # crosses the pipe as text
+
+
+def test_deny_hosts_refusal_does_not_point_at_allow_hosts():
+    with egress_policy_scope(_engine(deny_hosts=["evil.example.net"])):
+        with pytest.raises(EgressBlockedError) as denied:
+            url_safety.check_egress_host("evil.example.net")
+    assert "allow_hosts" not in str(denied.value)
+    assert "evil.example.net" in str(denied.value)
+
+
+@pytest.fixture
+def search_calls(monkeypatch):
+    """Every provider looks available; each records its call and finds nothing."""
+    from praisonaiagents.tools import web_search
+
+    calls = []
+
+    def provider(name):
+        def search(*args, **kwargs):
+            calls.append(name)
+            return []
+        return search
+
+    providers = [(name, lambda: (True, None), provider(name))
+                 for name, _, _ in web_search.SELECTABLE_SEARCH_PROVIDERS]
+    monkeypatch.setattr(web_search, "SELECTABLE_SEARCH_PROVIDERS", providers)
+    monkeypatch.setattr(web_search, "SEARCH_PROVIDERS", [p for p in providers if p[0] != "parallel"])
+    for name, _, search in providers:
+        monkeypatch.setattr(web_search, f"_search_{name}", search)
+    for var in ("WEB_SEARCH_PROVIDER", "SEARXNG_URL", "EXA_BASE_URL"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setitem(sys.modules, "ddgs", types.ModuleType("ddgs"))
+    monkeypatch.setitem(sys.modules, "ddgs.engines",
+                        types.SimpleNamespace(ENGINES={"text": {"duckduckgo": object}}))
+    return calls
+
+
+DEFAULT_PROVIDERS = ["tavily", "brave", "exa", "youdotcom", "duckduckgo", "searxng"]
+
+
+def test_search_web_calls_no_provider_when_all_are_refused(search_calls):
+    from praisonaiagents.tools.web_search import search_web
+
+    with egress_policy_scope(_engine(allow_hosts=["docs.mycorp.com"])):
+        for providers in (None, "parallel"):
+            error = search_web("q", providers=providers)[0]["error"]
+            assert "network egress policy allows no available search provider" in error
+    assert search_calls == []
+
+
+@pytest.mark.parametrize("host, provider", [
+    ("api.tavily.com", "tavily"),
+    ("api.search.brave.com", "brave"),
+    ("api.exa.ai", "exa"),
+    ("ydc-index.io", "youdotcom"),
+    ("html.duckduckgo.com", "duckduckgo"),
+    ("localhost", "searxng"),
+])
+def test_search_web_uses_only_the_allowed_provider(search_calls, host, provider):
+    from praisonaiagents.tools.web_search import search_web
+
+    with egress_policy_scope(_engine(allow_hosts=[host])):
+        search_web("q")
+    assert search_calls == [provider]
+    search_calls.clear()
+    with egress_policy_scope(_engine(deny_hosts=[host])):
+        search_web("q")
+    assert search_calls == [p for p in DEFAULT_PROVIDERS if p != provider]
+
+
+def test_search_web_checks_the_configured_host(search_calls, monkeypatch):
+    from praisonaiagents.tools.web_search import search_web
+
+    monkeypatch.setenv("EXA_BASE_URL", "https://exa.example.net")
+    with egress_policy_scope(_engine(allow_hosts=["api.exa.ai", "search.mycorp.com"])):
+        search_web("q", searxng_url="https://search.mycorp.com/search")
+    assert search_calls == ["searxng"]
+
+
+def test_search_web_without_an_enabled_policy_is_unchanged(search_calls):
+    from praisonaiagents.tools.web_search import search_web
+
+    disabled = PolicyEngine(PolicyConfig(enabled=False))
+    disabled.add_policy(create_network_policy(allow_hosts=["docs.mycorp.com"]))
+    for engine in (None, disabled):
+        search_calls.clear()
+        with egress_policy_scope(engine):
+            assert not url_safety.egress_policy_active()
+            error = search_web("q")[0]["error"]
+        assert error.startswith("All search providers failed")
+        assert search_calls == DEFAULT_PROVIDERS
+
+
+def test_duckduckgo_is_limited_to_the_checked_host_only_under_a_policy(monkeypatch):
+    from praisonaiagents.tools import web_search
+
+    seen = []
+
+    class DDGS:
+        def text(self, query, **kwargs):
+            seen.append(kwargs)
+            return [{"title": "t", "href": "u", "body": "b"}]
+
+    ddgs = types.ModuleType("ddgs")
+    ddgs.DDGS = DDGS
+    engines = types.SimpleNamespace(ENGINES={"text": {"duckduckgo": object}})
+    monkeypatch.setitem(sys.modules, "ddgs", ddgs)
+    monkeypatch.setitem(sys.modules, "ddgs.engines", engines)
+    monkeypatch.setattr(web_search, "SELECTABLE_SEARCH_PROVIDERS",
+                        [("duckduckgo", lambda: (True, None), web_search._search_duckduckgo)])
+
+    web_search.search_web("q", providers="duckduckgo")
+    policy = _engine(allow_hosts=["html.duckduckgo.com"])
+    with egress_policy_scope(policy):
+        web_search.search_web("q", providers="duckduckgo")
+    assert seen == [{"max_results": 5}, {"max_results": 5, "backend": "duckduckgo"}]
+
+    # A ddgs without that engine would fall back to all of them.
+    engines.ENGINES = {"text": {}}
+    with egress_policy_scope(policy):
+        assert "cannot be limited" in web_search.search_web("q", providers="duckduckgo")[0]["error"]
+    assert len(seen) == 2
+
+
+def test_new_thread_keeps_the_policy_only_when_wrapped():
+    import threading
+
+    seen = []
+
+    def probe():
+        seen.append(is_safe_http_url("https://evil.example.net/"))
+
+    with egress_policy_scope(_engine(allow_hosts=["docs.mycorp.com"])):
+        for target in (probe, url_safety.keep_egress_policy(probe)):
+            thread = threading.Thread(target=target)
+            thread.start()
+            thread.join()
+    assert seen == [True, False]

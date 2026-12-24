@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 import ipaddress
 import os
 import socket
@@ -105,6 +106,8 @@ def _governs_network(engine) -> bool:
     for tools (including ``strict_mode`` engines) never start blocking hosts."""
     if not hasattr(engine, "check_network"):
         return False
+    if not getattr(getattr(engine, "config", None), "enabled", True):
+        return False
     for policy in getattr(engine, "policies", None) or []:
         if getattr(policy, "enabled", True) and any(
             str(getattr(rule, "resource", None) or "").startswith("net:")
@@ -128,10 +131,15 @@ def egress_policy_scope(engine):
     policy but not widen it. Engines without ``net:`` rules leave egress
     unchanged.
 
-    Covers tools that check URLs through this module, and Brave search. Not
-    covered: search and crawl provider libraries (Tavily, Exa, You.com,
-    DuckDuckGo), MCP connections, shell commands and model calls. A redirect
-    inside the Crawl4AI browser is checked after the browser followed it.
+    Covers tools that check URLs through this module, and ``search_web``, which
+    checks each provider's API host before it sends the query. Not covered: the
+    direct Tavily, Exa, You.com and DuckDuckGo tools, crawl provider libraries,
+    MCP connections, shell commands and model calls. A redirect that a provider
+    library follows is not checked, and one inside the Crawl4AI browser is
+    checked after the browser followed it.
+
+    The scope belongs to the current context. A thread that a custom tool starts
+    itself does not inherit it; wrap the target in :func:`keep_egress_policy`.
     """
     if engine is None or not _governs_network(engine):
         yield
@@ -143,6 +151,29 @@ def egress_policy_scope(engine):
         _egress_policies.reset(token)
 
 
+def egress_policy_active() -> bool:
+    """True when an egress policy is in force in this context."""
+    return bool(_egress_policies.get())
+
+
+def keep_egress_policy(func):
+    """Wrap *func* so a new thread runs it under the caller's egress policy.
+
+    Carries nothing else over. ``copy_context_to_callable`` would also hand the
+    thread the caller's approval state.
+    """
+    policies = _egress_policies.get()
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        token = _egress_policies.set(policies)
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _egress_policies.reset(token)
+    return wrapper
+
+
 def check_egress_host(host: str, *, purpose: str = "http") -> None:
     """Raise :class:`EgressBlockedError` if an active egress policy denies *host*."""
     for engine in _egress_policies.get():
@@ -152,10 +183,13 @@ def check_egress_host(host: str, *, purpose: str = "http") -> None:
             raise EgressBlockedError(f"Egress to {host!r} blocked: policy check failed ({exc})") from None
         if not getattr(verdict, "allowed", False):
             reason = getattr(verdict, "reason", None) or "denied by egress policy"
-            raise EgressBlockedError(
-                f"Egress to {host!r} blocked: {reason}. To allow it, add the host to "
-                f"create_network_policy(allow_hosts=[...]) on the agent's policy."
-            )
+            message = f"Egress to {host!r} blocked: {reason}."
+            # An explicit deny rule wins over allow_hosts, so only point there when
+            # the host was refused for not being listed.
+            if getattr(verdict, "rule_name", None) in (None, "deny_host_default"):
+                message += (" To allow it, add the host to create_network_policy("
+                            "allow_hosts=[...]) on the agent's policy.")
+            raise EgressBlockedError(message)
 
 
 def _pin(url: str, allowlist: FrozenSet[str], allow_local: Optional[bool]):
