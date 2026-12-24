@@ -381,6 +381,8 @@ _TURN_ERROR_MESSAGES = {
     "auth": "The model provider rejected the credentials.",
     "auth_permanent": "The model provider rejected the credentials.",
     "model_not_found": "The configured model is not available.",
+    "timeout": "The turn reached its time limit before it finished.",
+    "cancelled": "The turn was cancelled before it finished.",
 }
 _RETRYABLE_TURN_ERRORS = frozenset({"rate_limit", "overloaded", "transient", "idle_timeout"})
 
@@ -436,7 +438,9 @@ def _turn_error_payload(exc: BaseException) -> Dict[str, Any]:
     )
 
     kind = getattr(exc, "error_category", None) if isinstance(exc, PraisonAIError) else None
-    if kind and kind != "unknown":
+    if isinstance(exc, InterruptedError):  # stopped or out of time: its tools may have run
+        code, retryable = "timeout" if str(exc).endswith("timeout") else "cancelled", False
+    elif kind and kind != "unknown":
         code = kind
         retryable = bool(exc.is_retryable)
     else:

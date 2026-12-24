@@ -299,6 +299,12 @@ class WorkflowStepError(Exception):
         self.cause = cause
         self.errors = errors or []
 
+def _step_chat(agent: Any, action: Any, **kwargs: Any) -> Any:
+    """``agent.chat(...)`` for a step; a turn cut by the agent's time limit fails the step."""
+    from ..agent.chat_mixin import _chat_or_raise_if_cut
+    return _chat_or_raise_if_cut(agent, action, **kwargs)
+
+
 def _call_handler(handler: Callable, context: Any) -> Any:
     """Call a step handler from a sync path, awaiting it if it is ``async def``.
 
@@ -2498,7 +2504,7 @@ class AgentFlow:
                             if yaml_tool_choice:
                                 chat_kwargs["tool_choice"] = yaml_tool_choice
                             
-                            output = agent.chat(action, **chat_kwargs)
+                            output = _step_chat(agent, action, **chat_kwargs)
                             
                             # Parse JSON output if output_json was requested and output is a string
                             if chat_kwargs.get("output_json") and output and isinstance(output, str):
@@ -2557,7 +2563,7 @@ class AgentFlow:
                         if validation_feedback:
                             action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
                         
-                        output = temp_agent.chat(action, stream=stream, **self._step_output_kwargs(step))
+                        output = _step_chat(temp_agent, action, stream=stream, **self._step_output_kwargs(step))
                         
                         # Parse JSON output if output_json was requested
                         step_output_json, _ = _step_output_schema(step)
@@ -2569,11 +2575,13 @@ class AgentFlow:
                     output = f"Error: {e}"
                     
                     # Gap 3b fix: Check if error is retryable and implement exponential backoff
-                    is_retryable = getattr(e, 'is_retryable', True)  # Default to retryable
+                    is_retryable = getattr(e, 'is_retryable', not isinstance(e, InterruptedError))  # Default to retryable
                     if not is_retryable:
                         # Non-retryable error - break out of retry loop immediately
                         if verbose:
                             print(f"❌ {step.name} failed with non-retryable error: {redact_outbound(str(e))}")
+                        if isinstance(e, InterruptedError):
+                            self._notify_step_error(step, e)
                         break
                     
                     retry_count += 1
@@ -2582,12 +2590,7 @@ class AgentFlow:
                         self._retry_backoff(step, retry_count, max_retries, e, verbose)
                         continue  # Retry
                     
-                    if self.on_step_error:
-                        try:
-                            self.on_step_error(step.name, e)
-                        except Exception:
-                            logger.debug("on_step_error callback failed for step %s", step.name,
-                                         exc_info=True)
+                    self._notify_step_error(step, e)
                 
                 # Check guardrail if present (guardrails is canonical, guardrail is deprecated)
                 guardrail = getattr(step, 'guardrails', None) or getattr(step, 'guardrail', None)
@@ -3374,7 +3377,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         
         # Default: standard Agent with chat() method
         else:
-            return agent.chat(action, stream=stream, **self._step_output_kwargs(step))
+            return _step_chat(agent, action, stream=stream, **self._step_output_kwargs(step))
     
     def _normalize_single_step(self, step: Any, index: int, position: Optional[int] = None) -> 'Task':
         """Normalize a single step to Task.
@@ -3771,7 +3774,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 if validation_feedback:
                     action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
 
-                out = temp_agent.chat(action, stream=stream, **self._step_output_kwargs(normalized))
+                out = _step_chat(temp_agent, action, stream=stream, **self._step_output_kwargs(normalized))
                 step_output_json, _ = _step_output_schema(normalized)
                 if step_output_json and out and isinstance(out, str):
                     out = _parse_json_output(out, normalized.name)
@@ -3868,6 +3871,14 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             print(f"🔄 {step.name} failed (attempt {retry_count}/{max_retries}), retrying in {backoff_seconds}s: {redact_outbound(str(error))}")
         time.sleep(backoff_seconds)
 
+    def _notify_step_error(self, step, error):
+        """Call the ``on_step_error`` hook; a failing hook is logged."""
+        if self.on_step_error:
+            try:
+                self.on_step_error(step.name, error)
+            except Exception:
+                logger.debug("on_step_error callback failed for step %s", step.name, exc_info=True)
+
     def _apply_step_policies(self, step, run_body, all_variables, verbose):
         """Run a step body with retry, guardrail-retry and output_file handling.
 
@@ -3902,7 +3913,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 output = run_body(validation_feedback)
             except Exception as e:
                 step_error = e
-                is_retryable = getattr(e, 'is_retryable', True)
+                is_retryable = getattr(e, 'is_retryable', not isinstance(e, InterruptedError))
                 if not is_retryable:
                     break
                 retry_count += 1
@@ -6981,11 +6992,11 @@ class WorkflowManager:
             if step_agent:
                 if planning and hasattr(step_agent, 'start'):
                     def agent_executor(prompt, agent=step_agent):
-                        return agent.start(prompt)
+                        return _step_chat(agent, prompt, _method="start")
                     step_executor = agent_executor
                 else:
                     def agent_executor(prompt, agent=step_agent):
-                        return agent.chat(prompt)
+                        return _step_chat(agent, prompt)
                     step_executor = agent_executor
         
         if step_executor is None:
@@ -7006,6 +7017,9 @@ class WorkflowManager:
             try:
                 output = step_executor(action)
                 step_success = True
+            except InterruptedError as e:  # out of time or cancelled: its tools may have run
+                error = str(e)
+                break
             except Exception as e:
                 error = str(e)
                 retries += 1
@@ -7185,16 +7199,18 @@ class WorkflowManager:
             if step_agent:
                 # Prefer a genuinely async chat method when available
                 if hasattr(step_agent, 'achat') and asyncio.iscoroutinefunction(getattr(step_agent, 'achat', None)):
+                    from ..agent.chat_mixin import _achat_or_raise_if_cut
+
                     async def async_agent_executor(prompt, agent=step_agent):
-                        return await agent.achat(prompt)
+                        return await _achat_or_raise_if_cut(agent, prompt)
                     step_executor = async_agent_executor
                 elif planning and hasattr(step_agent, 'start'):
                     def agent_executor(prompt, agent=step_agent):
-                        return agent.start(prompt)
+                        return _step_chat(agent, prompt, _method="start")
                     step_executor = agent_executor
                 else:
                     def agent_executor(prompt, agent=step_agent):
-                        return agent.chat(prompt)
+                        return _step_chat(agent, prompt)
                     step_executor = agent_executor
 
         if step_executor is None:
@@ -7220,6 +7236,9 @@ class WorkflowManager:
                     if asyncio.iscoroutine(output):
                         output = await output
                 step_success = True
+            except InterruptedError as e:  # out of time or cancelled: its tools may have run
+                error = str(e)
+                break
             except Exception as e:
                 error = str(e)
                 retries += 1

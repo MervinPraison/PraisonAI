@@ -893,6 +893,12 @@ def extract_retry_after(
             retry_after = headers.get("retry-after") or headers.get("Retry-After")
         except (AttributeError, TypeError):
             retry_after = None
+        try:
+            seconds = float(headers.get("retry-after-ms")) / 1000  # OpenAI's, and more exact
+            if math.isfinite(seconds) and seconds >= 0:
+                retry_after = seconds
+        except (AttributeError, TypeError, ValueError):
+            pass
         if retry_after is not None:
             try:
                 delay = float(retry_after)

@@ -23,6 +23,7 @@ from uuid import uuid4
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 from .turn_lock import _loop_lock, serial_aturn
+from ..utils.turn_limit import tool_limit, wait_for
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 
 logger = get_logger(__name__)
@@ -75,39 +76,6 @@ async def _expand_prompt_variables_async(prompt):
     if isinstance(prompt, str) and "{{" in prompt:
         return await asyncio.to_thread(_expand_prompt_variables, prompt)
     return prompt
-
-
-class _TimeoutCancelToken:
-    """cancel_token for caller-mode ``start(timeout=...)``.
-
-    Set when the timeout elapses or when ``inner`` (the agent's own
-    per-turn interrupt token, if any) is set.
-    """
-
-    def __init__(self, timeout, inner=None):
-        self.timed_out = threading.Event()
-        self._inner = inner
-        self._timer = threading.Timer(timeout, self.timed_out.set)
-        self._timer.daemon = True
-        self._timer.start()
-
-    def is_set(self) -> bool:
-        return self.timed_out.is_set() or (self._inner is not None and self._inner.is_set())
-
-    @property
-    def reason(self):
-        if self.timed_out.is_set():
-            return "timeout"
-        return getattr(self._inner, "reason", None)
-
-    def check(self) -> None:
-        if self.is_set():
-            raise InterruptedError(f"Operation cancelled: {self.reason or 'unknown'}")
-
-    def close(self) -> None:
-        self._timer.cancel()
-        if self._inner is not None:
-            self._inner.close()
 
 
 def cleanup_launch_registration(agent_id: str) -> None:
@@ -1243,29 +1211,33 @@ Write the complete compiled report:"""
                 timeout = kwargs.pop('timeout', None)
                 cancel = None
                 if timeout is not None and timeout > 0 and kwargs.get('cancel_token') is None:
+                    from .chat_mixin import _TurnCancelToken
+
                     # Still honour stop requests on the agent's own controller
                     inner = self._turn_cancel_token(
                         getattr(self, "interrupt_controller", None), explicit=False
                     )
-                    cancel = kwargs['cancel_token'] = _TimeoutCancelToken(timeout, inner)
+                    cancel = kwargs['cancel_token'] = _TurnCancelToken(
+                        inner, deadline=time.monotonic() + timeout)
 
                 # Use chat() — all tools, approval, doom-loop per-tool work
                 try:
                     response = self.chat(prompt, **kwargs)
                 except InterruptedError:
-                    if cancel is None or not cancel.timed_out.is_set():
+                    if cancel is None or cancel.reason != "timeout":
                         raise
                     return self._caller_mode_timeout_result(start_time, started_at)
                 finally:
-                    if cancel is not None:
-                        cancel.close()
+                    if cancel is not None and inner is not None:
+                        inner.close()
                 response_str = str(response) if response else ""
-                # The LLM tool loop returns this text instead of raising when
-                # the timeout stops it, so the run did not finish.
+                # The LLM tool loop returns this text (LiteLLM) or nothing
+                # (native) when the timeout stops it, so the run did not finish.
                 if (
                     cancel is not None
-                    and cancel.timed_out.is_set()
-                    and response_str.startswith("Task interrupted: timeout")
+                    and cancel.is_set()
+                    and cancel.reason == "timeout"
+                    and (not response_str or response_str.startswith("Task interrupted: timeout"))
                 ):
                     return self._caller_mode_timeout_result(start_time, started_at)
                 
@@ -1387,22 +1359,19 @@ Write the complete compiled report:"""
                             current_status[0] = "Sending to LLM..."
                             
                             # Check for steering messages before starting chat
+                            chat_prompt = prompt
                             if hasattr(self, '_check_steering_messages'):
                                 try:
                                     steering_msg = self._check_steering_messages()
                                     if steering_msg:
                                         # Inject steering message into prompt with clear separator
-                                        prompt_with_steering = f"{prompt}\n\n{steering_msg}"
+                                        chat_prompt = f"{prompt}\n\n{steering_msg}"
                                         current_status[0] = "Processing steering guidance..."
-                                        result_holder[0] = self.chat(prompt_with_steering, **kwargs)
-                                    else:
-                                        result_holder[0] = self.chat(prompt, **kwargs)
                                 except Exception as e:
                                     logger.warning(f"Steering check failed, continuing without steering: {e}")
                                     current_status[0] = "Steering failed, proceeding normally..."
-                                    result_holder[0] = self.chat(prompt, **kwargs)
-                            else:
-                                result_holder[0] = self.chat(prompt, **kwargs)
+                            # Outside the ``try``: a failed or stopped turn is not run again.
+                            result_holder[0] = self.chat(chat_prompt, **kwargs)
                                 
                             current_status[0] = "Finalizing response..."
                         except Exception as e:
@@ -1414,7 +1383,7 @@ Write the complete compiled report:"""
                     # Start chat in background thread
                     # daemon: a Ctrl-C in the display loop must not leave the
                     # process waiting on an in-flight LLM call to exit.
-                    chat_thread = threading.Thread(target=run_chat, daemon=True)
+                    chat_thread = threading.Thread(target=contextvars.copy_context().run, args=(run_chat,), daemon=True)
                     chat_thread.start()
                     
                     from rich.panel import Panel
@@ -1987,7 +1956,7 @@ Write the complete compiled report:"""
         # hangs (or no timeout is configured) the middleware worker would block a
         # thread-pool worker indefinitely. Give it a slightly larger grace bound so
         # the inner wait_for surfaces its structured timeout first when configured.
-        tool_timeout = getattr(self, '_tool_timeout', None)
+        tool_timeout = tool_limit(getattr(self, '_tool_timeout', None))
         worker_timeout = (tool_timeout + 1.0) if tool_timeout and tool_timeout > 0 else None
 
         _handled = []  # what the innermost handler returned, to spot a middleware rewrite
@@ -2115,6 +2084,7 @@ Write the complete compiled report:"""
         """Async tool execution with retry policy (middleware-agnostic core)."""
         from ..errors import ToolExecutionError
         from ..hooks.middleware import work_clock
+        from .retry_utils import interruptible_sleep
 
         # Get retry policy (tool-level > agent-level > default)
         retry_policy = self._get_tool_retry_policy(function_name)
@@ -2131,6 +2101,8 @@ Write the complete compiled report:"""
 
         # Retry loop with exponential backoff
         for attempt in range(retry_policy.max_attempts):
+            if self._turn_is_over():
+                return self._tool_not_started(function_name)
             try:
                 # Same scope as the sync path (_execute_tool_impl): hooks run outside it.
                 policy = getattr(self, "_policy", None)
@@ -2202,7 +2174,7 @@ Write the complete compiled report:"""
                     await self._emit_retry_hook_async(function_name, attempt + 1, delay_ms, result.get("error", "Unknown error"), retry_policy.max_attempts, error_type)
                     
                     # Wait before retry (async)
-                    await asyncio.sleep(delay_ms / 1000.0)
+                    await interruptible_sleep(delay_ms / 1000.0, interrupt_fn=self._turn_is_over)
                     continue
                 else:
                     # Success - return result
@@ -2236,7 +2208,7 @@ Write the complete compiled report:"""
                 await self._emit_retry_hook_async(function_name, attempt + 1, delay_ms, str(e), retry_policy.max_attempts, error_type)
                 
                 # Wait before retry (async)
-                await asyncio.sleep(delay_ms / 1000.0)
+                await interruptible_sleep(delay_ms / 1000.0, interrupt_fn=self._turn_is_over)
                 continue
         
         # Should never reach here due to loop logic, but safety fallback
@@ -2249,7 +2221,7 @@ Write the complete compiled report:"""
         from ..errors import ToolExecutionError
         from ..hooks.middleware import work_clock_paused
         from .tool_execution import (
-            _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments, _class_tool_method,
+            _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments, _class_tool_method, _raised_error,
             _raised_retry_verdict, _with_tool_idempotency_key,
         )
         _holder = _model_facing_holder.get()
@@ -2405,6 +2377,8 @@ Write the complete compiled report:"""
                 if decision.action == GuardAction.BLOCK:
                     logger.warning(f"Loop guard blocked {function_name}: {decision.message}")
                     return {"error": f"[loop-guard] {decision.message}", "loop_blocked": True}
+                elif decision.action == GuardAction.HALT and self._turn_is_over():
+                    return self._tool_not_started(function_name)
                 elif decision.action == GuardAction.HALT:
                     raise ToolExecutionError(
                         f"[loop-guard] {decision.message}",
@@ -2648,14 +2622,25 @@ Write the complete compiled report:"""
                 # cannot kill a stuck sync tool running in the executor (same caveat
                 # the sync path has with future.cancel()), but it stops the awaiting
                 # coroutine from hanging forever, which is the actual defect.
-                tool_timeout = getattr(self, '_tool_timeout', None)
+                tool_timeout = tool_limit(getattr(self, '_tool_timeout', None))
                 if tool_timeout and tool_timeout > 0:
+                    own_timeout = []  # a TimeoutError the tool raised is its error, not this limit
+
+                    async def _invoke_limited():
+                        try:
+                            return await _invoke_guarded()
+                        except asyncio.TimeoutError as error:
+                            own_timeout.append(error)
+                            raise
+
                     try:
-                        result = await asyncio.wait_for(_invoke_guarded(), timeout=tool_timeout)
+                        result = await wait_for(_invoke_limited(), timeout=tool_timeout)
                     except _CircuitBreakerException as cbe:
                         logger.warning(f"Tool '{function_name}' circuit breaker open: {cbe}")
                         return _circuit_open_result()
                     except asyncio.TimeoutError:
+                        if own_timeout:
+                            raise
                         logger.warning(f"Tool {function_name} timed out after {tool_timeout}s")
                         # Mark as non-retryable: asyncio.wait_for cannot cancel a sync
                         # tool already running in the executor, so retrying would launch
@@ -2675,7 +2660,8 @@ Write the complete compiled report:"""
                         # here a repeatedly timing-out tool would never open the
                         # circuit. Record the one failure directly on the breaker
                         # (the block below stays disabled, so it is counted once).
-                        if breaker is not None:
+                        # A cut by the turn's own limit says nothing about the tool.
+                        if breaker is not None and tool_timeout == getattr(self, '_tool_timeout', None):
                             try:
                                 breaker._on_failure()
                             except Exception:
@@ -2869,7 +2855,7 @@ Write the complete compiled report:"""
                 # ``_praison_retryable`` but did not raise), so the retry loop can
                 # surface it as ToolExecutionError exactly like the sync path.
                 return {
-                    "error": f"Error executing {function_name}: {str(e)}",
+                    **_raised_error(e, f"Error executing {function_name}: {str(e)}"),
                     "_praison_retryable": retryable,
                     "_praison_raised": True,
                 }
