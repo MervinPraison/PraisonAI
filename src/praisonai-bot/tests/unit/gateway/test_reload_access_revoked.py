@@ -162,6 +162,26 @@ def test_platforms_that_ignore_the_lists_keep_runs(platform):
     assert runs["alice"].reasons == ["access_revoked"] * 2
 
 
+@pytest.mark.parametrize(
+    "old, new, stopped",
+    [
+        # WhatsApp admits everyone and Telegram does not, whatever WhatsApp's keys say.
+        (dict(platform="whatsapp"), dict(platform="telegram"), ["stranger"]),
+        (dict(platform="telegram", unknown_user_policy="allow"),
+         dict(platform="whatsapp", unknown_user_policy="deny"), []),
+        # Pairing belongs to one platform.
+        (dict(platform="slack", unknown_user_policy="allow"),
+         dict(platform="telegram"), ["stranger"]),
+        (dict(platform="telegram", unknown_user_policy="allow"),
+         dict(platform="slack"), ["paired", "stranger"]),
+    ],
+)
+def test_changed_platform_is_judged_by_its_own_rule(old, new, stopped):
+    gw, runs = _gateway_with_runs("stranger", "paired", paired=[("paired", "telegram")])
+    assert gw._stop_revoked_runs(_cfg(**old), _cfg(**new)) == len(stopped)
+    assert sorted(uid for uid, run in runs.items() if run.reasons) == stopped
+
+
 def test_signal_comma_separated_list_means_the_same_to_bot_and_check():
     cfg = {"platform": "signal", "account": "+1999", "allowed_users": "+1 555, +1666"}
     gw, runs = _gateway_with_runs("+1555", "+1777")
@@ -292,6 +312,39 @@ def test_every_concurrent_run_of_a_removed_user_is_stopped():
 
     assert asyncio.run(_run()) == 2
     assert session._run_origins == {}
+
+
+def test_streamed_iterative_autonomy_run_is_stopped(monkeypatch):
+    """The autonomous loop must see the controller that a reload cancels."""
+    from praisonaiagents import Agent
+
+    gw = WebSocketGateway()
+    session = BotSessionManager()
+    gw._channel_bots["tg"] = SimpleNamespace(
+        _session=session, _pairing_store=_Pairings()
+    )
+    agent = Agent(
+        name="a", instructions="x", model="gpt-4o-mini",
+        # Only the promise ends the loop, so it goes on until it is stopped.
+        autonomy={
+            "mode": "iterative", "max_iterations": 5, "completion_promise": "DONE",
+        },
+    )
+    turns, stopped = [], []
+
+    async def _achat(prompt, **kwargs):
+        turns.append(prompt)
+        if len(turns) == 1:
+            stopped.append(gw._stop_revoked_runs(
+                _cfg(allowed_users=["alice"]), _cfg(allowed_users=["bob"])
+            ))
+        return f"still working, step {len(turns)}"
+
+    monkeypatch.setattr(agent, "achat", _achat)
+    asyncio.run(session.chat(agent, "alice", "hi", stream_callback=lambda event: None))
+
+    assert stopped == [1]
+    assert len(turns) == 1
 
 
 @pytest.mark.parametrize("full_restart", [False, True])
