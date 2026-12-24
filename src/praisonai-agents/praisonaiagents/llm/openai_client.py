@@ -1156,9 +1156,10 @@ class OpenAIClient:
         if not tools:
             return None
         
-        # Check cache first
-        cache_key = self._get_tools_cache_key(tools)
-        if cache_key in self._formatted_tools_cache:
+        from ..tools.schema import _has_dynamic_tool_schema
+
+        cache_key = None if _has_dynamic_tool_schema(tools) else self._get_tools_cache_key(tools)
+        if cache_key is not None and cache_key in self._formatted_tools_cache:
             # LRU: re-insert so the entry becomes most-recently-used.
             # A concurrent eviction of the same key just falls through to a miss.
             try:
@@ -1235,7 +1236,7 @@ class OpenAIClient:
         
         # Cache the result
         result = formatted_tools if formatted_tools else None
-        if result is not None:
+        if cache_key is not None and result is not None:
             self._formatted_tools_cache[cache_key] = result
             while len(self._formatted_tools_cache) > self._max_cache_size:
                 try:

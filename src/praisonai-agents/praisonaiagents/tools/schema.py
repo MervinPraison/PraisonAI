@@ -496,12 +496,15 @@ def build_tool_definition(
     Returns:
         dict: The tool definition, or None if ``func`` is not callable.
     """
-    # A BaseTool instance (or ``@tool(name=...)``) declares its own schema; its
-    # call signature is only ``(**kwargs)``.
+    # Use the declared schema when the tool supplies a distinct name or computes
+    # its schema at runtime instead of exposing the wrapped function signature.
     if (
         not inspect.isclass(func)
         and hasattr(func, "get_schema")
-        and getattr(func, "name", None) != getattr(func, "__name__", None)
+        and (
+            getattr(func, "name", None) != getattr(func, "__name__", None)
+            or _has_dynamic_tool_schema((func,))
+        )
     ):
         tool_def = func.get_schema()
         function = tool_def.get("function") if isinstance(tool_def, dict) else None
@@ -638,6 +641,11 @@ def _callable_fingerprint(tool: Any) -> str:
     if hasattr(tool, "get_schema"):  # instances of one tool class can differ
         doc += repr([getattr(tool, a, None) for a in ("name", "description", "parameters")])
     return f"c:{getattr(tool, '__module__', '')}.{name}:{id(tool)}:{sig}:{hash(doc)}"
+
+
+def _has_dynamic_tool_schema(tools: _cabc.Iterable[Any]) -> bool:
+    """Whether a tool derives its advertised schema from live state."""
+    return any(callable(getattr(tool, "_schema_override", None)) for tool in tools)
 
 
 def tools_cache_key(tools: Any) -> str:
