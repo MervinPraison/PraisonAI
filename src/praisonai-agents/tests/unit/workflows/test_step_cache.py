@@ -391,6 +391,10 @@ class TestKeys:
         b = make_step_key("step", "prev", "in", {"x": 1})
         assert a == b
 
+    def test_a_text_previous_output_keeps_its_released_key(self):
+        """Caches on disk were written with this key; changing it re-runs every step."""
+        assert make_step_key("step", "prev", "in", {"x": 1}) == "001ab66a14cab1b88ca9ec8193ef6099"
+
     @pytest.mark.parametrize("changed", [
         {"step": "other"}, {"previous_output": "different"},
         {"input_text": "different"}, {"variables": {"x": 2}},

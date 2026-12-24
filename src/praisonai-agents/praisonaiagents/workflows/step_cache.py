@@ -178,7 +178,9 @@ def _step_cache_keys(
         "definition": _definition(step),
         # A handler can distinguish an absent result from the literal "None".
         # Tag it before deriving both keys so legacy lookup cannot alias them.
-        "previous": [type(previous_output).__name__, str(previous_output)],
+        # Text stays untagged so entries already on disk keep their keys.
+        "previous": previous_output if isinstance(previous_output, str)
+        else [type(previous_output).__name__, str(previous_output)],
         "input": input_text,
         # Tag each variable with its type so True and "True" (or 1 and "1") do
         # not collapse to the same key and serve one call's answer to another.
