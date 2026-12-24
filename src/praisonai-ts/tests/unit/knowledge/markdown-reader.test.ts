@@ -15,7 +15,7 @@ describe('MarkdownReader fenced code', () => {
     return doc;
   };
 
-  it('does not read code as the title, headers, links or plain text', () => {
+  it('does not read code as the title, headers or links, and keeps it as plain text', () => {
     const doc = parse(
       'Intro.',
       '',
@@ -32,7 +32,9 @@ describe('MarkdownReader fenced code', () => {
     expect(doc.title).toBe('Real *Title*');
     expect(doc.metadata.headers).toEqual(['Real *Title*']);
     expect(doc.metadata.links).toEqual(['http://docs']);
-    expect(doc.content.split(/\n+/)).toEqual(['Intro.', 'Real Title', 'Run npm test, see docs.']);
+    expect(doc.content.split(/\n+/)).toEqual([
+      'Intro.', '# install deps', 'npm install # [x](http://in-code)', 'Real Title', 'Run npm test, see docs.',
+    ]);
     // Sections still carry the original code.
     expect(doc.sections).toEqual([
       { content: 'Intro.\n\n```bash\n# install deps\nnpm install # [x](http://in-code)\n```' },
@@ -58,15 +60,14 @@ describe('MarkdownReader fenced code', () => {
     const doc = parse(...block, '# After', 'Text.');
 
     expect(doc.metadata.headers).toEqual(['After']);
-    expect(doc.content).toMatch(/After\nText\.$/);
-    expect(doc.content).not.toContain('code');
+    expect(doc.content).toMatch(/# code[^]*\nAfter\nText\.$/);
   });
 
   it('treats an unclosed fence as code to the end of the document', () => {
     const doc = parse('# Title', '', '```sh', '# code');
 
     expect(doc.metadata.headers).toEqual(['Title']);
-    expect(doc.content).toBe('Title');
+    expect(doc.content).toBe('Title\n\n# code');
   });
 
   it('does not read an indented literal fence as an unclosed block', () => {
@@ -84,14 +85,28 @@ describe('MarkdownReader fenced code', () => {
 
     expect(doc.metadata.headers).toEqual(rest.length ? ['Title', 'After'] : ['Title']);
     expect(doc.metadata.links).toEqual([]);
-    expect(doc.content).not.toContain('code');
+    expect(doc.content).toContain('\necho "[code](http://in-code)"');
   });
 
   it('ends a quoted fence at its closing fence', () => {
     const doc = parse('> ```sh', '> # code', '> ```', '> See [docs](http://docs).');
 
     expect(doc.metadata.links).toEqual(['http://docs']);
-    expect(doc.content).not.toContain('code');
+    expect(doc.content).toBe('# code\nSee docs.');
+  });
+
+  it.each([
+    [['```make', '\tnpm test  ', '', '```', ''], '\tnpm test  \n'],
+    [['', '', '~~~', '  a:', '    b', '~~~', '', '  After.  '], '  a:\n    b\n\n  After.'],
+    [['  Before.', '```\r', '  code\r', '```\r', ''], 'Before.\n  code'],
+  ])('keeps the white space of code at either end of the document: %j', (lines, content) => {
+    expect(parse(...lines).content).toBe(content);
+  });
+
+  it('keeps code as written, without the fences', () => {
+    const code = ['  - **a** `b` > c', '> quoted', '', '1. step'];
+
+    expect(parse('Run:', '```', ...code, '```').content).toBe(['Run:', ...code].join('\n'));
   });
 
   it.each([
@@ -106,8 +121,7 @@ describe('MarkdownReader fenced code', () => {
 
     expect(doc.metadata.headers).toEqual([]);
     expect(doc.metadata.links).toEqual(['http://docs']);
-    expect(doc.content).toMatch(/See docs\.$/);
-    expect(doc.content).not.toContain('code');
+    expect(doc.content).toMatch(/# code[^]*See docs\.$/);
   });
 
   it('does not close a fence on a shorter one', () => {

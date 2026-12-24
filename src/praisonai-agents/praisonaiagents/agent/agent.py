@@ -286,7 +286,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         "auto_save": None,              # -> memory=MemoryConfig(auto_save="name")
         "rate_limiter": None,           # -> execution=ExecutionConfig(rate_limiter=obj)
         "verification_hooks": None,     # -> autonomy=AutonomyConfig(verification_hooks=[...])
-        "cli_backend": None,            # -> runtime=
+        "cli_backend": None,            # no replacement yet
         "retrieval_config": None,       # RAG tuning, merged into the knowledge= config
     }
 
@@ -834,12 +834,13 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 - None: Use local execution (default)
                 When provided, agent can delegate execution to managed infrastructure
                 for long-running tasks or when local resources are constrained.
-            cli_backend: **DEPRECATED** CLI backend for delegating full turns. Use 'runtime' parameter instead.
-                This parameter is deprecated in favor of model-scoped runtime configuration.
+            cli_backend: **DEPRECATED** CLI backend for delegating full turns.
+                It has no replacement yet: ``runtime`` does not run a CLI backend.
                 Will emit deprecation warning when used.
             runtime: Model-scoped runtime configuration with capability validation. Accepts:
                 - bool: False=disabled, True=basic capability validation
-                - str: Runtime ID ("claude-code", "praisonai", "native", "plugin-harness") 
+                - str: "native" or "praisonai", the normal Python engine. No other name selects
+                  an engine yet: it only affects the capability check, and warns.
                 - Dict[str, Any]: Runtime config with required_capabilities, preferred_runtime, config_overrides, etc.
                 - AgentRuntimeConfig: Pre-configured runtime instance (model-scoped)
                 - RuntimeConfig: Configuration with capability requirements and preferences
@@ -1957,6 +1958,7 @@ Your Role: {self.role}
 
         # Store user_id
         self.user_id = user_id or _DEFAULT_USER_ID
+        self._user_named = bool(user_id)
         self.reasoning_steps = reasoning_steps
         self.plan_mode = plan_mode  # Read-only mode for planning
         self.planning = planning  # Enable planning mode
@@ -2331,7 +2333,7 @@ Your Role: {self.role}
                 "cli_backend",
                 since="1.0.0",
                 removal="2.0.0",
-                alternative="use 'runtime=' instead for model-scoped runtime configuration. For migration assistance, run: praisonai doctor fix --execute",
+                alternative="It has no replacement yet: 'runtime=' does not run a CLI backend.",
                 stacklevel=3
             )
             self._cli_backend = self._resolve_cli_backend(cli_backend)
@@ -2343,6 +2345,7 @@ Your Role: {self.role}
             # Perform capability validation if enabled
             if self._runtime_config and hasattr(self._runtime_config, 'validate_on_creation') and self._runtime_config.validate_on_creation:
                 self._validate_runtime_capabilities()
+            self._warn_if_runtime_not_used()
         
         # Runtime resolver for per-turn resolution
         self._runtime_resolver = None  # Will be initialized on first use
@@ -2712,7 +2715,8 @@ Your Role: {self.role}
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
-        clone.user_id = self.user_id  # memory and knowledge are scoped to it
+        # Memory and knowledge are scoped to the user.
+        clone.user_id, clone._user_named = self.user_id, self._user_named
         # Team autonomy and runtime registration can change the live hook list.
         clone._verification_hooks = list(self._verification_hooks or [])
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
@@ -2804,10 +2808,12 @@ Your Role: {self.role}
             return states[key]
         return baseline
     
-    def _append_to_chat_history(self, message: dict):
+    def _append_to_chat_history(self, *messages: dict):
         """Thread-safe append to chat history using proper locking.
 
-        Also records the appended message into the current turn's per-turn
+        Several messages stay together: no other turn's message lands between them.
+
+        Also records the appended messages into the current turn's per-turn
         ownership tracker (when one is active) so a failing turn's rollback
         removes only its own messages by identity and never a concurrent
         turn's. This is the append path every real chat()/achat() turn uses,
@@ -2816,10 +2822,10 @@ Your Role: {self.role}
         """
         from .memory_mixin import _active_turn_owned
         with self._history_lock.lock():
-            self._history_lock.value.append(message)
+            self._history_lock.value.extend(messages)
             owned = _active_turn_owned.get()
             if owned is not None:
-                owned.append(message)
+                owned.extend(messages)
     
     def _replace_chat_history(self, new_history: List[Dict[str, Any]], *, previous_history=None):
         """Replace history, retaining messages appended since a supplied snapshot."""
@@ -4258,7 +4264,9 @@ Summary:"""
                     )) or AutonomyResult(
                         success=False,
                         output=str(e),
-                        completion_reason="error",
+                        completion_reason="interrupted" if (
+                            isinstance(e, InterruptedError) and interrupt.is_set()
+                        ) else "error",
                         iterations=iterations,
                         stage=stage,
                         actions=actions_taken,
@@ -5750,7 +5758,7 @@ Summary:"""
                 unsupported = [k for k in scope if f"unexpected keyword argument '{k}'" in str(e)]
                 if not unsupported:
                     raise
-            if unsupported == ["user_id"] and self.user_id == _DEFAULT_USER_ID:
+            if unsupported == ["user_id"] and not self._user_named and self.user_id == _DEFAULT_USER_ID:
                 del scope["user_id"]  # nobody chose a user, so there is none to scope by
                 continue
             # Never retry with a wider scope than the caller's.
@@ -6748,6 +6756,36 @@ Answer:"""
         # Validate capabilities
         validate_capabilities(runtime_matrix, required_set, runtime_name)
     
+    def _warn_if_runtime_not_used(self):
+        """Warn when ``runtime=`` names an engine that will not run the turns.
+
+        No turn reads the name, registered or not: it only picks the capability
+        set that ``required_capabilities`` is validated against.
+        """
+        from ..config.parse_utils import canonical_preset_key
+
+        name = getattr(self._runtime_config, 'preferred_runtime', None)
+        # "praisonai" is the registry's id for the normal Python engine.
+        if not name or canonical_preset_key(name) in ("native", "praisonai"):
+            return
+        if self.backend is not None:
+            engine = "the configured backend="
+        elif self._cli_backend is not None:
+            engine = "the configured cli_backend="
+        else:
+            engine = "the normal Python engine"
+        import warnings
+        # Not warn_deprecated_param(): it warns once per process, not per agent,
+        # and would call runtime= itself deprecated.
+        warnings.warn(
+            f"Agent {self.name!r}: runtime={name!r} does not select an engine; "
+            f"{engine} runs instead. The name is only used to check "
+            "required_capabilities. A later release will refuse it. Remove it or "
+            "use runtime='native'.",
+            FutureWarning,
+            stacklevel=3,
+        )
+
     def _get_runtime_resolver(self):
         """Get or create runtime resolver instance (lazy initialization)."""
         if self._runtime_resolver is None:

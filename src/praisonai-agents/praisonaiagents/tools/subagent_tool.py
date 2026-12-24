@@ -389,6 +389,10 @@ def create_subagent_tool(
             job_manager = get_job_manager()
             job_id = uuid4().hex[:12]
 
+            from ..memory.scope import get_memory_user_id, memory_user_scope
+
+            # The worker thread has no turn context: carry the turn's memory user.
+            @memory_user_scope(get_memory_user_id())
             def _job() -> Dict[str, Any]:
                 return _run_subagent(
                     task=task,

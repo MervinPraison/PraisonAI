@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 use super::driver::{Driver, Fallback, Wire};
 use super::endpoint::Endpoint;
 use super::http::{Service, OPENAI};
+use super::noted::without_ours;
 use super::output::instruction;
 use super::reply::{read_reply, StreamedReply};
 use super::strict::is_strict;
@@ -33,14 +34,7 @@ const FALLBACKS: &[Fallback] = &[
         signs: &["stream_options", "include_usage"],
         change: |_, body| body.remove("stream_options").is_some(),
     },
-    // Claude 4.7 and later, and OpenAI's reasoning models. A temperature that
-    // the caller chose is never dropped silently.
-    Fallback {
-        signs: &["temperature"],
-        change: |config, body| {
-            !config.has_custom_temperature() && body.remove("temperature").is_some()
-        },
-    },
+    NO_TEMPERATURE,
     // The same limit under its newer name.
     Fallback {
         signs: &["max_completion_tokens"],
@@ -49,28 +43,41 @@ const FALLBACKS: &[Fallback] = &[
             None => false,
         },
     },
-    // Models and servers without structured outputs, or without them beside
-    // tools, such as DeepSeek ("This response_format type is unavailable now").
     Fallback {
-        signs: &[
-            "response_format",
-            "response format",
-            "json_schema",
-            "json mode",
-            "response mime type",
-        ],
+        signs: NO_SCHEMAS,
         change: |_, body| schema_in_words(body),
     },
 ];
 
-/// See [`Wire::REPAIRS`]. The server takes schemas, but not this one.
+/// Claude 4.7 and later, and OpenAI's reasoning models. A temperature that the
+/// caller chose is never dropped silently.
+pub(super) const NO_TEMPERATURE: Fallback = Fallback {
+    signs: &["temperature"],
+    change: |config, body| !config.has_custom_temperature() && body.remove("temperature").is_some(),
+};
+
+/// Models and servers without structured outputs, or without them beside tools,
+/// such as DeepSeek ("This response_format type is unavailable now").
+pub(super) const NO_SCHEMAS: &[&str] = &[
+    "response_format",
+    "response format",
+    "text.format",
+    "json_schema",
+    "json mode",
+    "response mime type",
+];
+
+/// See [`Wire::REPAIRS`].
 const REPAIRS: &[Fallback] = &[Fallback {
-    signs: &[
-        "Invalid schema for response_format",
-        "invalid JSON schema for response_format",
-    ],
+    signs: BAD_SCHEMA,
     change: |_, body| schema_in_words(body),
 }];
+
+/// The server takes schemas, but not this one.
+pub(super) const BAD_SCHEMA: &[&str] = &[
+    "Invalid schema for response_format",
+    "invalid JSON schema for response_format",
+];
 
 /// Ask in words for what `response_format` demands.
 fn schema_in_words(body: &mut Map<String, Value>) -> bool {
@@ -85,15 +92,15 @@ fn schema_in_words(body: &mut Map<String, Value>) -> bool {
     true
 }
 
-/// Ask for the answer of a request in the way that its schema allows.
+/// The name, the schema and whether it is strict, as OpenAI wants them. `None` if
+/// the schema has to be asked for in words.
 ///
-/// OpenAI demands an object at the top, also without `strict`, so another
-/// schema is asked for in words. No schema is ever changed to fit.
-fn set_output(
-    body: &mut Map<String, Value>,
+/// OpenAI demands an object at the top, also without `strict`. No schema is ever
+/// changed to fit.
+pub(super) fn json_schema(
     output: &OutputSchema,
     at_openai: bool,
-) -> Result<(), LlmFailure> {
+) -> Result<Option<Value>, LlmFailure> {
     if !output.has_valid_name() {
         return Err(LlmFailure::new(
             LlmErrorKind::InvalidRequest,
@@ -104,19 +111,29 @@ fn set_output(
         ));
     }
     let schema = &output.schema;
-    if schema.get("type").is_none_or(|kind| kind != "object") {
-        add_instruction(body, &output.instruction());
-        return Ok(());
-    }
-    let format = serde_json::json!({
-        "type": "json_schema",
-        "json_schema": {
+    let is_object = schema.get("type").is_some_and(|kind| kind == "object");
+    Ok(is_object.then(|| {
+        serde_json::json!({
             "name": output.name,
             "schema": schema,
             "strict": is_strict(schema, at_openai),
+        })
+    }))
+}
+
+/// Ask for the answer of a request in the way that its schema allows.
+fn set_output(
+    body: &mut Map<String, Value>,
+    output: &OutputSchema,
+    at_openai: bool,
+) -> Result<(), LlmFailure> {
+    match json_schema(output, at_openai)? {
+        Some(schema) => {
+            let format = serde_json::json!({"type": "json_schema", "json_schema": schema});
+            body.insert("response_format".into(), format);
         }
-    });
-    body.insert("response_format".into(), format);
+        None => add_instruction(body, &output.instruction()),
+    }
     Ok(())
 }
 
@@ -161,46 +178,99 @@ impl OpenAiProvider {
     }
 }
 
+/// What kind of model it is, by its name.
+struct Family {
+    is_luna: bool,
+    is_reasoning: bool,
+    /// Known not to reason. For an unknown model both are false.
+    never_reasons: bool,
+}
+
+impl Family {
+    fn of(model: &str) -> Self {
+        let bare = model.rsplit('/').next().unwrap_or(model);
+        let bare = bare.to_ascii_lowercase();
+        // Fine-tuned models are named `ft:<base model>:<organization>:...`.
+        let bare = bare.strip_prefix("ft:").unwrap_or(&bare);
+        let is_one_of = |families: &[&str]| families.iter().any(|name| in_family(bare, name));
+        let never_reasons = is_one_of(&["gpt-3.5", "gpt-4", "gpt-4o", "chatgpt-4o", "gpt-5-chat"]);
+        Self {
+            is_luna: in_family(bare, "gpt-6-luna"),
+            is_reasoning: is_one_of(&["gpt-5", "gpt-6", "o1", "o3", "o4"]) && !never_reasons,
+            never_reasons,
+        }
+    }
+}
+
+/// Whether OpenAI's `model` is known to refuse the reasoning of earlier replies.
+pub(super) fn never_reasons(model: &str) -> bool {
+    Family::of(model).never_reasons
+}
+
+/// The effort and the temperature to send. Reasoning models take no temperature,
+/// except for `gpt-6-luna` when it does not reason.
+///
+/// `must_not_reason`: the API would refuse the rest of this request otherwise.
+pub(super) fn effort_and_temperature(
+    config: &LlmConfig,
+    must_not_reason: bool,
+) -> (Option<&str>, Option<f32>) {
+    let family = Family::of(&config.model);
+    let custom = config.has_custom_temperature();
+    let effort = config.reasoning_effort.as_deref();
+    let effort = effort.or((family.is_luna && (must_not_reason || custom)).then_some("none"));
+    let takes_temperature =
+        !family.is_reasoning || (family.is_luna && custom && effort == Some("none"));
+    (effort, takes_temperature.then_some(config.temperature))
+}
+
+/// The name of the model for whoever gets the request. OpenAI itself wants it
+/// without a prefix, and has no models of others.
+pub(super) fn wire_model<'a>(
+    config: &'a LlmConfig,
+    endpoint: &Endpoint,
+) -> Result<&'a str, LlmFailure> {
+    let model = config.model.as_str();
+    if !endpoint.is_official() {
+        return Ok(model);
+    }
+    let model = model.strip_prefix("openai/").unwrap_or(model);
+    if let Some((provider, _)) = model.split_once('/') {
+        return Err(LlmFailure::new(
+            LlmErrorKind::InvalidRequest,
+            format!(
+                "model {model:?} names the provider {provider:?}, but requests go to \
+                 OpenAI ({}). Set base_url to a server that offers this model, or use \
+                 an OpenAI model name",
+                endpoint.host()
+            ),
+        ));
+    }
+    Ok(model)
+}
+
 fn request_body(
     config: &LlmConfig,
     messages: &[Message],
     tools: Option<&[ToolDefinition]>,
 ) -> Value {
-    let bare = (config.model.rsplit('/').next())
-        .unwrap_or(&config.model)
-        .to_ascii_lowercase();
-    // Fine-tuned models are named `ft:<base model>:<organization>:...`.
-    let bare = bare.strip_prefix("ft:").unwrap_or(&bare);
-    let is_luna = in_family(bare, "gpt-6-luna");
-    let is_reasoning = ["gpt-5", "gpt-6", "o1", "o3", "o4"]
-        .iter()
-        .any(|family| in_family(bare, family))
-        && !in_family(bare, "gpt-5-chat");
-
     let mut body = serde_json::json!({
         "model": config.model,
         "messages": messages,
     });
 
     let has_tools = tools.is_some_and(|t| !t.is_empty());
-    let custom_temp = config.has_custom_temperature();
-
-    if let Some(ref eff) = config.reasoning_effort {
-        body["reasoning_effort"] = serde_json::json!(eff);
-        if !is_reasoning || (is_luna && eff == "none" && custom_temp) {
-            body["temperature"] = serde_json::json!(config.temperature);
-        }
-    } else if is_luna && (has_tools || custom_temp) {
-        body["reasoning_effort"] = serde_json::json!("none");
-        if custom_temp {
-            body["temperature"] = serde_json::json!(config.temperature);
-        }
-    } else if !is_reasoning {
-        body["temperature"] = serde_json::json!(config.temperature);
+    // Chat Completions takes no tools for a model of today that reasons.
+    let (effort, temperature) = effort_and_temperature(config, has_tools);
+    if let Some(effort) = effort {
+        body["reasoning_effort"] = serde_json::json!(effort);
+    }
+    if let Some(temperature) = temperature {
+        body["temperature"] = serde_json::json!(temperature);
     }
 
     if let Some(max_tokens) = config.max_tokens {
-        if is_reasoning {
+        if Family::of(&config.model).is_reasoning {
             body["max_completion_tokens"] = serde_json::json!(max_tokens);
         } else {
             body["max_tokens"] = serde_json::json!(max_tokens);
@@ -230,7 +300,7 @@ fn request_body(
 /// The parameter schema as OpenAI demands it: an object schema that lists its
 /// properties. Tools without parameters, many MCP tools among them, often
 /// leave that out, and one such tool makes OpenAI reject the whole request.
-fn wire_schema(schema: &Value) -> Value {
+pub(super) fn wire_schema(schema: &Value) -> Value {
     let mut schema = match schema {
         Value::Object(fields) => fields.clone(),
         _ => Map::new(),
@@ -281,20 +351,7 @@ impl Wire for ChatCompletions {
             set_output(body, output, endpoint.is_official())?;
         }
         if endpoint.is_official() {
-            let model = config.model.as_str();
-            let model = model.strip_prefix("openai/").unwrap_or(model);
-            if let Some((provider, _)) = model.split_once('/') {
-                return Err(LlmFailure::new(
-                    LlmErrorKind::InvalidRequest,
-                    format!(
-                        "model {model:?} names the provider {provider:?}, but requests go to \
-                         OpenAI ({}). Set base_url to a server that offers this model, or use \
-                         an OpenAI model name",
-                        endpoint.host()
-                    ),
-                ));
-            }
-            body["model"] = model.into();
+            body["model"] = wire_model(config, endpoint)?.into();
             // Another provider's, from before a switch. OpenAI refuses it.
             for message in body["messages"].as_array_mut().into_iter().flatten() {
                 if let Some(message) = message.as_object_mut() {
@@ -306,16 +363,12 @@ impl Wire for ChatCompletions {
                 }
             }
         } else {
-            // A gateway may have sent it, but not what our Claude provider noted.
+            // A gateway may have sent it, but not what our own providers noted.
             for message in body["messages"].as_array_mut().into_iter().flatten() {
                 let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
                 for call in calls.into_iter().flatten().filter_map(Value::as_object_mut) {
-                    let extra = call.get_mut("extra_content").and_then(Value::as_object_mut);
-                    let noted = extra.is_some_and(|extra| {
-                        extra.remove(super::anthropic::EXTRA).is_some() && extra.is_empty()
-                    });
-                    if noted {
-                        call.remove("extra_content");
+                    if let Some(extra) = without_ours(call.remove("extra_content")) {
+                        call.insert("extra_content".into(), extra);
                     }
                 }
             }
@@ -1175,13 +1228,16 @@ mod tests {
     }
 
     #[test]
-    fn thinking_of_claude_does_not_go_to_gateways() {
+    fn what_our_providers_noted_does_not_go_to_gateways() {
         let google = json!({"google": {"thought_signature": "sig"}});
-        let ours = super::super::anthropic::EXTRA;
-        let claude = json!({ours: {"content": [{"type": "thinking"}]}});
-        let mut both = google.clone();
-        both[ours] = claude[ours].clone();
-        for (extra, expected) in [(claude, None), (both, Some(&google))] {
+        let claude = json!({super::super::anthropic::EXTRA: {"content": [{"type": "thinking"}]}});
+        let openai = json!({super::super::responses::EXTRA: {"items": [{"type": "reasoning"}]}});
+        let mut all = google.clone();
+        for ours in [&claude, &openai] {
+            let ours = ours.as_object().unwrap().clone();
+            all.as_object_mut().unwrap().extend(ours);
+        }
+        for (extra, expected) in [(claude, None), (openai, None), (all, Some(&google))] {
             let mut call = super::super::ToolCall::new("a", "f", "{}");
             call.extra_content = Some(extra);
             let mut asked = Message::assistant("");

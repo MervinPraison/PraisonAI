@@ -72,7 +72,7 @@ def _conversation_granted(name="my_plugin"):
     loader.get_config(reload=True)
     manager = PluginManager()
     manager.set_plugin_options(loader.get_plugin_options(), replace=True)
-    return manager._granted_conversation_access(name)
+    return bool(manager._granted_surfaces(name))
 
 
 def test_every_pattern_has_a_case():

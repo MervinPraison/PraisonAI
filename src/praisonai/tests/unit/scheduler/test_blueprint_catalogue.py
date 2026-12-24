@@ -355,3 +355,76 @@ class TestBlueprintCatalogueInit:
         from praisonaiagents.scheduler.blueprint_defs import BlueprintStoreProtocol
         cat = BlueprintCatalogue()
         assert isinstance(cat, BlueprintStoreProtocol)
+
+
+class TestFormSchema:
+    """Tests for the catalogue's form schema."""
+
+    def test_form_schema_for_known_blueprint(self):
+        schema = BlueprintCatalogue().form_schema("morning-brief")
+        assert schema is not None
+        assert schema["name"] == "morning-brief"
+        assert [f["name"] for f in schema["fields"]] == [
+            "hour", "minute", "weekdays", "focus",
+        ]
+        hour = schema["fields"][0]
+        assert hour["label"] == "Delivery hour (0-23)"
+        assert hour["type"] == "int"
+        assert hour["default"] == 8
+
+    def test_form_schema_for_unknown_blueprint(self):
+        assert BlueprintCatalogue().form_schema("missing") is None
+
+    def test_form_schema_preserves_slot_order_and_metadata(self):
+        bp = Blueprint(
+            name="morning-brief",
+            description="Daily briefing",
+            category="daily",
+            slots=[
+                BlueprintSlot(
+                    name="hour", type="int", label="Delivery hour",
+                    default=8, description="Hour in 24h format",
+                ),
+                BlueprintSlot(
+                    name="weekdays", type="choice", default="mon-fri",
+                    choices=["mon-fri", "daily"], description="Which days",
+                ),
+                BlueprintSlot(name="focus", type="str", description="Focus area"),
+            ],
+        )
+        catalogue = BlueprintCatalogue()
+        catalogue.register_blueprint(bp)
+        schema = catalogue.form_schema(bp.name)
+        assert schema["name"] == "morning-brief"
+        assert schema["description"] == "Daily briefing"
+        assert schema["category"] == "daily"
+        assert [f["name"] for f in schema["fields"]] == ["hour", "weekdays", "focus"]
+
+        hour, weekdays, focus = schema["fields"]
+        assert hour["label"] == "Delivery hour"
+        assert hour["type"] == "int"
+        assert hour["default"] == 8
+        assert hour["required"] is False
+        assert hour["choices"] is None
+        assert hour["description"] == "Hour in 24h format"
+        assert weekdays["label"] == "weekdays"  # falls back to slot name
+        assert weekdays["required"] is False  # default satisfies requirement
+        assert weekdays["choices"] == ["mon-fri", "daily"]
+        assert focus["required"] is True
+        assert focus["default"] is None
+
+    def test_form_schema_is_json_serialisable(self):
+        import datetime
+        import json
+
+        # YAML reads a bare 2026-01-01 as a date.
+        day = datetime.date(2026, 1, 1)
+        bp = Blueprint(name="x", slots=[
+            BlueprintSlot(name="a", choices=["y"]),
+            BlueprintSlot(name="start", default=day, choices=[day]),
+        ])
+        catalogue = BlueprintCatalogue()
+        catalogue.register_blueprint(bp)
+        fields = json.loads(json.dumps(catalogue.form_schema("x")))["fields"]
+        assert fields[1]["default"] == "2026-01-01"
+        assert fields[1]["choices"] == ["2026-01-01"]

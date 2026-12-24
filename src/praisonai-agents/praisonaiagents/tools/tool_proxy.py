@@ -543,6 +543,8 @@ def _pump_bridge(process, allowed, registry, timeout, max_output_size, policy_ho
     import json
     import threading
 
+    from .url_safety import keep_egress_policy
+
     outcome: Dict[str, Any] = {}
     captured_stdout: list = []
     policy_error: list = []
@@ -584,7 +586,8 @@ def _pump_bridge(process, allowed, registry, timeout, max_output_size, policy_ho
             logger.debug("Isolated code bridge stopped reading child output "
                          "early", exc_info=True)
 
-    driver = threading.Thread(target=_drive, daemon=True)
+    # Tool calls run on this thread, under the caller's egress policy.
+    driver = threading.Thread(target=keep_egress_policy(_drive), daemon=True)
     driver.start()
     driver.join(timeout=timeout)
     if driver.is_alive():
