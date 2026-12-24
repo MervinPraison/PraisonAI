@@ -769,7 +769,11 @@ function wrapFetchWithBodyExtras(
       try {
         const parsed = JSON.parse(init.body);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.messages)) {
-          init = { ...init, body: JSON.stringify({ ...parsed, ...fields }) };
+          // The client measured the body before the fields were added, and a
+          // stale length fails the request. The transport sets the right one.
+          const headers = new Headers(init.headers);
+          headers.delete('content-length');
+          init = { ...init, headers, body: JSON.stringify({ ...parsed, ...fields }) };
         }
       } catch {
         // Not a JSON body: leave it untouched.
@@ -1404,6 +1408,11 @@ export class Agent {
 
   /** Extra JSON body fields for OpenAI-compatible requests (see wrapFetchWithBodyExtras). */
   private requestExtras(): Record<string, unknown> {
+    // Anthropic's own API rejects a request that carries OpenAI's field names;
+    // of these fields it only knows max_tokens.
+    if (this._useAISDKBackend && parseModelString(this.llm).providerId === 'anthropic') {
+      return this.defaultMaxTokens === undefined ? {} : { max_tokens: this.defaultMaxTokens };
+    }
     const extras: Record<string, unknown> = {};
     const bare = this.llm.split('/').pop() ?? this.llm;
     const nimReasoning = nvidiaNimReasoningKwargs(this.llm, this.reasoningEffort);
