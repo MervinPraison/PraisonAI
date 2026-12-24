@@ -154,6 +154,20 @@ class TestHandoffSourceRules:
             effective = Handoff(agent=target, config=config)._compute_effective_tools(source)
             assert [t.__name__ for t in effective] == ["srv_read_a"]
 
+    @pytest.mark.parametrize("name", ["write_a", "srv_write_a"])
+    @pytest.mark.parametrize("mode", ["intersect", "passthrough"])
+    @pytest.mark.parametrize("unpacked", [False, True])
+    def test_stdio_mcp_member_is_blocked_under_either_name(self, name, mode, unpacked):
+        """Stdio tools are plain functions: the server's name is only on ``__original_name__``."""
+        handle = _mcp_handle("read_a", "write_a", prefix="srv")
+        tools = list(handle) if unpacked else [handle]
+        source, target = (Agent(name=n, instructions="x", tools=tools) for n in ("source", "target"))
+        config = HandoffConfig(tool_policy=HandoffToolPolicy(mode=mode, blocked_tools=[name]))
+        effective = Handoff(agent=target, config=config)._compute_effective_tools(source)
+        assert effective == [list(handle)[0]]
+        advertised = target._format_tools_for_completion(effective)
+        assert [t["function"]["name"] for t in advertised] == ["srv_read_a"]
+
     def test_mcp_member_keeps_the_prefix_and_the_targets_own_rules(self):
         """A tool taken out of its handle behaves as it did inside it."""
         handle = _mcp_handle("read_a", "write_a", "send_a", prefix="srv", remote=True)

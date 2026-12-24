@@ -338,8 +338,11 @@ def _handoff_mcp_member(tool: Any, advertised: str) -> Any:
     """A prefixed MCP tool to share without its handle; the model still sees the prefix.
 
     ``name`` stays the server's own, so the target's rules apply as they do
-    for the whole handle.
+    for the whole handle. A stdio tool is a function that carries the prefix itself.
     """
+    if not hasattr(tool, 'to_openai_tool'):
+        return tool
+
     def to_openai_tool():
         schema = tool.to_openai_tool()
         return {**schema, 'function': {**schema['function'], 'name': advertised}}
@@ -352,18 +355,24 @@ def _handoff_mcp_member(tool: Any, advertised: str) -> Any:
 def _handoff_tool_members(tool: Any) -> List[tuple]:
     """``(names, tool)`` for each tool behind ``tool``: MCP handles and lists expand.
 
-    The first name is the one the model sees. An MCP tool under a server prefix
-    also has the server's own name, and rules may use either.
+    ``names`` is the name the model sees, the name the tool's own calls are
+    checked under, and the MCP server's name for it. They differ only under a
+    server prefix. ``blocked_tools`` may use any of them, permission rules the
+    first two.
     """
+    def original(t, name):
+        return getattr(t, '__original_name__', name)
+
     from .tool_execution import _loaded_mcp_class
     mcp_class = _loaded_mcp_class()
     if mcp_class is not None and isinstance(tool, mcp_class):
         members = []
         for member in tool:
             own = _handoff_tool_name(member)
-            members.append(((getattr(member, '__name__', own), own), member))
+            members.append(((getattr(member, '__name__', own), own, original(member, own)), member))
         return members
-    return [((_handoff_tool_name(t),), t) for t in (tool if isinstance(tool, list) else [tool])]
+    flat = [(_handoff_tool_name(t), t) for t in (tool if isinstance(tool, list) else [tool])]
+    return [((name, name, original(t, name)), t) for name, t in flat]
 
 
 def _handoff_tool_list(agent: Any) -> List[Any]:
@@ -676,7 +685,7 @@ class Handoff:
                 names[0]
                 for tool in _handoff_tool_list(source_agent)
                 for names, _ in _handoff_tool_members(tool)
-                if all(_source_permits_tool(source_agent, name) for name in names)
+                if all(_source_permits_tool(source_agent, name) for name in set(names[:2]))
             }
             effective_tools = _filter_handoff_tools(
                 target_tools,
