@@ -135,7 +135,8 @@ export class FileMemory {
     try {
       await this.appendEntries([entry, ...evicted.map(({ id }) => ({ id, deleted: true }) as FileMemoryEntry)]);
     } catch (error) {
-      // The evictions were not saved: leave them for the next add()
+      // Nothing was saved: drop the new entry and leave the evictions for the next add()
+      this.entries.delete(id);
       for (const old of evicted) old.deleted = false;
       throw error;
     }

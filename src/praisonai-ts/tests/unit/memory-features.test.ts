@@ -249,6 +249,7 @@ describe('FileMemory', () => {
     } finally {
       appendSpy.mockRestore();
     }
+    expect((await memory.getAll()).map(e => e.content)).toEqual(['a']);
     await memory.add('c', 'user');
     expect((await memory.getAll()).map(e => e.content)).toEqual(['c']);
 
