@@ -12,7 +12,7 @@ A value that only restricts is kept.
 import os
 import sys
 from fnmatch import fnmatchcase
-from typing import Any, Collection, Dict, FrozenSet, List, Optional
+from typing import Any, Callable, Collection, Dict, FrozenSet, List, Optional
 
 from .._logging import get_logger
 from .trust import is_user_source
@@ -42,8 +42,8 @@ SWITCHES: Dict[str, Optional[FrozenSet[str]]] = {
 _ORDINARY = frozenset({"PRAISONAI_ALLOW_MODEL_REQUESTS", "PRAISONAI_ALLOW_LOOP_BLOCKING"})
 #: Variables that choose which files are read as the user's (or the managed) config.
 USER_CONFIG_LOCATION = frozenset({
-    "HOME", "XDG_DATA_HOME", "PRAISONAI_HOME", "PRAISONAI_ENV_FILE", "PRAISONAI_CONFIG",
-    "PRAISONAI_CONFIG_CONTENT", "PRAISONAI_MANAGED_CONFIG_DIR", "PRAISONAI_MANAGED_CONFIG_URL"})
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "XDG_DATA_HOME", "PRAISONAI_HOME", "PRAISONAI_ENV_FILE",
+    "PRAISONAI_CONFIG", "PRAISONAI_CONFIG_CONTENT", "PRAISONAI_MANAGED_CONFIG_DIR", "PRAISONAI_MANAGED_CONFIG_URL"})
 #: Variables that choose the code a child process loads, or the program to run. The first
 #: rows are the ones a YAML config may not set (``_BLOCKED_ENV_KEYS`` in praisonai-code).
 #: Its proxies, ``ENV`` and ``SHLVL`` are ordinary settings here.
@@ -123,24 +123,37 @@ class _LitellmImport:
             return None
         found = (f.find_spec(name, path, target) for f in finders[finders.index(cls) + 1:] if hasattr(f, "find_spec"))
         spec = next(filter(None, found), None)
-        if spec is None or not spec.origin or not hasattr(spec.loader, "exec_module"):
-            return spec
-        run = spec.loader.exec_module
-
-        def exec_module(module: Any) -> None:
-            # A zip file has one loader for all its modules.
-            exported = _load_for_litellm(spec.origin) if module.__name__ == name else None
-            try:
-                run(module)
-            finally:
-                if exported is not None:
-                    os.environ["LITELLM_MODE"] = exported
-
-        try:
-            spec.loader.exec_module = exec_module
-        except AttributeError:  # a loader that takes no attributes: apply the rule now
-            _load_for_litellm(spec.origin)
+        if spec is not None and spec.origin and hasattr(spec.loader, "exec_module"):
+            spec.loader = _LitellmLoader(spec.loader, spec.origin)
         return spec
+
+
+class _LitellmLoader:
+    """litellm's own loader, with the rule applied when it runs the module. The rest is forwarded."""
+
+    def __init__(self, loader: Any, origin: str) -> None:
+        self._loader, self._origin = loader, origin
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(super().__getattribute__("_loader"), name)
+
+    def exec_module(self, module: Any) -> None:
+        # Once it runs, the module shows its own loader, as with importlib.util.LazyLoader.
+        for owner, name in ((module.__spec__, "loader"), (module, "__loader__")):
+            if getattr(owner, name, None) is self:
+                setattr(owner, name, self._loader)
+        self._run(self._loader.exec_module, module)
+
+    def load_module(self, name: str) -> Any:
+        return self._run(self._loader.load_module, name)
+
+    def _run(self, load: Callable[[Any], Any], what: Any) -> Any:
+        exported = _load_for_litellm(self._origin)
+        try:
+            return load(what)
+        finally:
+            if exported is not None:
+                os.environ["LITELLM_MODE"] = exported
 
 
 def _load_for_litellm(origin: str) -> Optional[str]:

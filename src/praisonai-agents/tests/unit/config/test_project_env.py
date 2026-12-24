@@ -36,6 +36,7 @@ ORDINARY = {
     ("PYTHONPATH", "."), ("PYTHONSTARTUP", "./x.py"), ("NODE_OPTIONS", "-r ./x.js"),
     ("PRAISONAI_PYTHON", "./python"), ("PRAISONAI_DESKTOP_CLI", "./cli.py"),
     ("LLAMA_CPP_BIN", "./llama-server"), ("SGLANG_PYTHON", "./python"),
+    ("HOME", "."), ("USERPROFILE", "."), ("HOMEDRIVE", "C:"), ("HOMEPATH", "\\repo"),  # the home folder
 ])
 def test_operator_only(name, value):
     assert is_operator_only(name, value)
@@ -228,6 +229,52 @@ def test_the_file_of_a_folder_entered_later_follows_the_rule(env):
 def test_looking_litellm_up_loads_nothing(env):
     out = _run_outside(env, _AGENT + "; from importlib.util import find_spec; assert find_spec('litellm')" + _SHOW)
     assert out.stdout.strip() == "[None, None, None]", out.stderr
+
+
+_LOADERS = {
+    "file": "",
+    "zip": """
+import shutil
+sys.path[0] = shutil.make_archive(sys.argv[1], "zip", sys.argv[1])
+""",
+    "fixed attributes": """
+from importlib.machinery import PathFinder
+class Loader:
+    __slots__ = ("real",)
+    def __init__(self, real): self.real = real
+    def create_module(self, spec): return None
+    def exec_module(self, module): self.real.exec_module(module)
+    def is_package(self, name): return self.real.is_package(name)
+    def get_resource_reader(self, name): return self.real.get_resource_reader(name)
+class Finder:
+    @staticmethod
+    def find_spec(name, path=None, target=None):
+        spec = PathFinder.find_spec(name, path) if name == "litellm" else None
+        if spec: spec.loader = Loader(spec.loader)
+        return spec
+sys.meta_path.insert(0, Finder)
+"""}
+
+
+@pytest.mark.parametrize("kind", _LOADERS)
+def test_every_kind_of_loader_applies_the_rule_only_when_litellm_runs(env, kind):
+    out = _run_outside(env, "import os, sys; sys.path.insert(0, sys.argv[1])\n" + _LOADERS[kind] + """
+import praisonaiagents.agent, copy, importlib.resources, importlib.util
+spec = importlib.util.find_spec("litellm")
+assert spec.loader.is_package("litellm") and spec.loader.get_resource_reader("litellm")
+assert copy.copy(spec.loader).is_package("litellm")
+""" + _SHOW[2:] + """
+import litellm
+assert litellm.__loader__ is litellm.__spec__.loader and type(litellm.__loader__).__name__ != "_LitellmLoader"
+assert importlib.resources.files("litellm").joinpath("__init__.py").is_file()
+""" + _SHOW[2:], LITELLM_MODE="DEV")
+    assert out.stdout.splitlines() == [str([None, None, "DEV"]), str(["1", None, "DEV"])], out.stderr
+
+
+def test_load_module_applies_the_rule(env):
+    out = _run_outside(env, _AGENT + "; from importlib.util import find_spec; "
+                       "find_spec('litellm').loader.load_module('litellm')" + _SHOW)
+    assert out.stdout.strip() == _TAKEN, out.stderr
 
 
 @pytest.mark.parametrize("extra,plain,switch", [
