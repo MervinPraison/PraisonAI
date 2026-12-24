@@ -247,7 +247,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
   const result = await sdk.generateText({
     model: withDevTools(model, sdk),
     prompt: options.prompt,
-    ...toSDKPrompt(options.system, options.messages),
+    ...toSDKPrompt(options.system, options.messages, sdk),
     tools: toSDKTools(options.tools, sdk),
     toolChoice: options.toolChoice,
     maxOutputTokens: options.maxTokens,
@@ -310,7 +310,7 @@ export async function streamText(options: StreamTextOptions): Promise<StreamText
   const result = sdk.streamText({
     model: withDevTools(model, sdk),
     prompt: options.prompt,
-    ...toSDKPrompt(options.system, options.messages),
+    ...toSDKPrompt(options.system, options.messages, sdk),
     tools: toSDKTools(options.tools, sdk),
     toolChoice: options.toolChoice,
     maxOutputTokens: options.maxTokens,
