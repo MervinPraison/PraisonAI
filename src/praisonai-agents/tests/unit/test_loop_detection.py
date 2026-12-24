@@ -269,6 +269,23 @@ class TestLoopDetectionPlugin:
         assert warning.reason and "called 2 times with identical args" in warning.reason
         assert hook.func(event).decision == "block"
 
+    def test_plugin_blocks_the_twentieth_alternating_call(self, tmp_path, monkeypatch):
+        from praisonaiagents.hooks.events import BeforeToolInput
+        from praisonaiagents.plugins import loop_detection_plugin as plugin
+
+        history = []
+        monkeypatch.setattr(plugin, "_get_history", lambda: history)
+        results = [
+            plugin._loop_detection_hook(BeforeToolInput(
+                session_id="test", cwd=str(tmp_path), event_name="before_tool", timestamp="",
+                tool_name="search", tool_input={"q": "AB"[i % 2]},
+            ))
+            for i in range(20)
+        ]
+        assert [r.decision for r in results] == ["allow"] * 19 + ["block"]
+        assert "10 calls" in results[9].reason
+        assert "20 alternating calls" in results[19].reason
+
 
 @pytest.mark.parametrize(
     "tool_name,changing,detector",

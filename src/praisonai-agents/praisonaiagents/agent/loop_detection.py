@@ -277,7 +277,7 @@ def _ping_pong_streak(
     Detect alternating pattern: A, B, A, B, ...
     Returns count of consecutive alternating tail entries, 0 if not ping-pong.
     """
-    # Both execution paths record the current call before detection.
+    # The current call is the last record (see detect_tool_loop's call_recorded).
     if len(history) < 2 or history[-1]["args_hash"] != current_hash:
         return 0
 
@@ -302,6 +302,8 @@ def detect_tool_loop(
     tool_name: str,
     args: Any,
     config: Optional[LoopDetectionConfig] = None,
+    *,
+    call_recorded: bool = True,
 ) -> LoopDetectionResult:
     """
     Detect if agent is stuck in a tool call loop.
@@ -311,6 +313,8 @@ def detect_tool_loop(
         tool_name: Tool being called now
         args: Arguments for this call
         config: Loop detection configuration
+        call_recorded: Whether this call is already the last entry in history.
+            Pass False when detecting before record_tool_call.
 
     Returns:
         LoopDetectionResult with stuck=False (safe) or stuck=True (warning/critical)
@@ -357,7 +361,10 @@ def detect_tool_loop(
 
     # --- ping_pong detector ---
     if detectors.get("ping_pong", True):
-        pp_count = _ping_pong_streak(history, args_hash)
+        pp_history = history if call_recorded else [
+            *history, ToolCallRecord(tool_name=tool_name, args_hash=args_hash)
+        ]
+        pp_count = _ping_pong_streak(pp_history, args_hash)
         if pp_count >= critical:
             msg = (
                 f"CRITICAL: Ping-pong loop detected ({pp_count} alternating calls). "

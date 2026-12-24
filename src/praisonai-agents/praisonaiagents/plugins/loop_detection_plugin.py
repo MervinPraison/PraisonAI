@@ -95,7 +95,9 @@ def _loop_detection_hook(event: HookInput) -> HookResult:
     history = _get_history()
 
     # Check before recording
-    result: LoopDetectionResult = detect_tool_loop(history, tool_name, tool_args, DEFAULT_CONFIG)
+    result: LoopDetectionResult = detect_tool_loop(
+        history, tool_name, tool_args, DEFAULT_CONFIG, call_recorded=False
+    )
 
     # Record the call (after detection to count existing history)
     record_tool_call(history, tool_name, tool_args, DEFAULT_CONFIG)
