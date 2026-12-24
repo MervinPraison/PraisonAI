@@ -298,8 +298,8 @@ fn assistant_blocks(message: &Message) -> Result<Vec<Value>, LlmFailure> {
         .and_then(|call| call.extra_content.as_ref()?.get(EXTRA)?.get("content"))
         .and_then(Value::as_array)
         .map(Vec::as_slice)
-        // A hook that changed the reasoning had a reason to. What is stored
-        // still has the original.
+        // Whoever changed the reasoning had a reason to. The agent forgets the
+        // original then, but a caller with a history of its own may not.
         .filter(|noted| {
             let now = message.reasoning_content.as_deref();
             now.is_none_or(|now| now == readable_thinking(*noted))
@@ -348,9 +348,9 @@ fn readable_thinking<'a>(blocks: impl IntoIterator<Item = &'a Value>) -> String 
     texts.join("\n\n")
 }
 
-/// Take the thinking of a call out of a message that is to be stored.
-pub(super) fn forget_thinking(message: &mut Message) {
-    for call in message.tool_calls.iter_mut().flatten() {
+/// Take the thinking that was noted in the calls of a message out of them.
+pub(super) fn forget_thinking<'a>(calls: impl IntoIterator<Item = &'a mut ToolCall>) {
+    for call in calls {
         if let Some(Value::Object(extra)) = &mut call.extra_content {
             extra.remove(EXTRA);
             if extra.is_empty() {
@@ -1357,7 +1357,7 @@ mod tests {
         let mut ours = ToolCall::new("b", "f", "{}");
         ours.extra_content = Some(json!({EXTRA: {"content": []}}));
         message.tool_calls = Some(vec![both, ours]);
-        forget_thinking(&mut message);
+        forget_thinking(message.tool_calls.iter_mut().flatten());
         let calls = message.tool_calls.unwrap();
         let google = json!({"google": {"thought_signature": "s"}});
         assert_eq!(calls[0].extra_content, Some(google));

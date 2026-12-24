@@ -148,13 +148,14 @@ impl Message {
     }
 }
 
-/// Take out of a message what holds only in the conversation in which the model
-/// wrote it. For a message that is kept while something before it is not.
+/// Take out of the calls of a message what holds only for the message as the model
+/// wrote it, and in that conversation. For a message whose reasoning was changed,
+/// or that is kept while something before it is not.
 ///
 /// That is Claude's thinking. Gemini's thought signatures stay: its docs ask for
 /// them unchanged, and do not say that they depend on what came before.
-pub(crate) fn forget_context(message: &mut Message) {
-    anthropic::forget_thinking(message);
+pub(crate) fn forget_context<'a>(calls: impl IntoIterator<Item = &'a mut ToolCall>) {
+    anthropic::forget_thinking(calls);
 }
 
 /// Function details within a tool call

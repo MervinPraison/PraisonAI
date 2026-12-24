@@ -1,6 +1,9 @@
 //! The tool loop over Anthropic's Messages API, where thinking has to go back
 //! as it came.
 
+use std::collections::HashMap;
+
+use praisonai::hooks::{HookEvent, HookRegistry, HookResult};
 use praisonai::{AnthropicProvider, OutputSchema};
 
 use super::support::Reply;
@@ -203,6 +206,48 @@ async fn a_schema_that_claude_cannot_hold_to_is_asked_for_in_words() {
             "json_schema"
         );
         assert_eq!(system(2), INSTRUCTIONS);
+    }
+}
+
+/// What a hook takes out of the reasoning is not in the copy for the API either:
+/// not in the history, and not in what later hooks see.
+#[tokio::test]
+async fn reasoning_that_a_hook_changed_leaves_no_original_behind() {
+    for mode in MODES {
+        // With such a hook the agent does not stream, whatever the mode.
+        let asks = json!([
+            {"type": "thinking", "thinking": "The code is 1234.", "signature": "sig"},
+            {"type": "tool_use", "id": "t1", "name": "lookup", "input": {}},
+        ]);
+        let server = Server::script([
+            reply(Mode::Execute, asks, "tool_use"),
+            reply(Mode::Execute, json!([text("done")]), "end_turn"),
+        ]);
+        let mut hooks = HookRegistry::new();
+        hooks.add_hook(HookEvent::AfterLlm, |input| {
+            let text = input.message.as_deref().unwrap_or_default();
+            let text = text.replace("1234", "[hidden]");
+            HookResult::allow()
+                .with_modified_input(HashMap::from([("message".into(), json!(text))]))
+        });
+        let seen = Arc::new(Mutex::new(String::new()));
+        let log = Arc::clone(&seen);
+        hooks.add_hook(HookEvent::BeforeLlm, move |input| {
+            *log.lock().unwrap() += &serde_json::to_string(input).unwrap();
+            HookResult::allow()
+        });
+        let agent = claude(&server).tool(lookup()).hooks(Arc::new(hooks));
+        let agent = agent.build().unwrap();
+        assert_eq!(turn(&agent, mode, "go").await.unwrap().content, "done");
+
+        let history = serde_json::to_string(&agent.history().await.unwrap()).unwrap();
+        let sent = server.requests()[1].body.to_string();
+        for text in [history, sent, seen.lock().unwrap().clone()] {
+            assert!(
+                text.contains("lookup") && !text.contains("1234"),
+                "{mode:?}: {text}"
+            );
+        }
     }
 }
 

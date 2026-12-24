@@ -138,7 +138,14 @@ impl Engine {
         reply.content = self.controls.check_text(event, about, text).await?;
         if let Some(reasoning) = reply.reasoning_content.take().filter(|r| !r.is_empty()) {
             let about = || about().with_extra(IS_REASONING, true.into());
-            let checked = self.controls.check_text(event, about, reasoning).await?;
+            let checked = self
+                .controls
+                .check_text(event, about, reasoning.clone())
+                .await?;
+            if checked != reasoning {
+                // The calls can hold the original too.
+                forget_context(&mut reply.tool_calls);
+            }
             reply.reasoning_content = Some(checked);
         }
         Ok(())
@@ -414,7 +421,7 @@ impl Engine {
                             .filter(|(index, _)| !drafts.contains(index))
                             .map(|(index, mut message)| {
                                 if index > first_draft {
-                                    forget_context(&mut message);
+                                    forget_context(message.tool_calls.iter_mut().flatten());
                                 }
                                 message
                             })
