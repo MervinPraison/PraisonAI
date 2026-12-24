@@ -3,7 +3,6 @@
  * Matches mastra's MastraVoice pattern
  */
 
-import { chatAudioBytes, chatAudioRequest, defaultSpeechModel } from '../../ai/chat-audio';
 import { transcriptionLanguageField } from '../../ai/speech';
 
 export interface VoiceConfig {
@@ -84,16 +83,19 @@ export class OpenAIVoiceProvider extends BaseVoiceProvider {
       throw new Error('OpenAI API key required for TTS');
     }
 
-    const response = await fetch(`${this.baseUrl}/chat/completions`, {
+    const response = await fetch(`${this.baseUrl}/audio/speech`, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${this.apiKey}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify(chatAudioRequest(defaultSpeechModel(this.baseUrl), text, {
-        ...options,
-        voice: options?.voice || this.defaultVoice
-      }))
+      body: JSON.stringify({
+        model: 'tts-1',
+        input: text,
+        voice: options?.voice || this.defaultVoice,
+        speed: options?.speed || 1.0,
+        response_format: options?.format || 'mp3'
+      })
     });
 
     if (!response.ok) {
@@ -101,7 +103,8 @@ export class OpenAIVoiceProvider extends BaseVoiceProvider {
       throw new Error(`OpenAI TTS error: ${response.status} - ${error}`);
     }
 
-    return Buffer.from(chatAudioBytes(await response.json(), text));
+    const arrayBuffer = await response.arrayBuffer();
+    return Buffer.from(arrayBuffer);
   }
 
   async listen(audio: Buffer | ReadableStream, options?: ListenOptions): Promise<string> {

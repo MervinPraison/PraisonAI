@@ -23,8 +23,7 @@ describe('install hints', () => {
   });
 
   it('AudioAgent', async () => {
-    // gpt-audio-1.5, the default, speaks without the AI SDK.
-    const speak = (provider: string) => messageOf(new AudioAgent({ provider: provider as any, model: 'tts-1' }).speak('hi'));
+    const speak = (provider: string) => messageOf(new AudioAgent({ provider: provider as any }).speak('hi'));
     const transcribe = (provider: string) => messageOf(new AudioAgent({ provider: provider as any }).transcribe(Buffer.from('x')));
     expect(await speak('openai')).toBe('AI SDK not installed. Install it with: npm install ai @ai-sdk/openai');
     expect(await transcribe('openai')).toBe('AI SDK not installed. Install it with: npm install ai @ai-sdk/openai');

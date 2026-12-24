@@ -34,7 +34,7 @@ async function main() {
 // Generate speech from text
 const result = await generateSpeech({
   text: 'Hello, this is a test of speech synthesis.',
-  model: 'openai/gpt-audio-1.5',
+  model: 'openai/tts-1',
   voice: 'alloy',
 });
 
@@ -70,7 +70,7 @@ if (result.segments) {
     try {
       const result = await generateSpeech({
         text: 'Hello from PraisonAI!',
-        model: 'openai/gpt-audio-1.5',
+        model: 'openai/tts-1',
         voice: 'alloy',
       });
       console.log(`   ✅ Generated ${result.audio.length} bytes of audio`);
