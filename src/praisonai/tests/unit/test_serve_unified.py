@@ -189,6 +189,15 @@ class TestServeUnifiedCommands:
             reply = client.post("/rag/query", json={"question": "q"})
             assert reply.json()["answer"] == "42"
 
+            # One request's options must not become the next request's defaults.
+            seen = []
+            for body in ({"hybrid": True, "rerank": True, "top_k": 2}, {}):
+                for path in ("/rag/query", "/rag/chat"):
+                    assert client.post(path, json={"question": "q", **body}).status_code == 200
+                    config = rag.call_args.kwargs["config"]
+                    seen.append((config.retrieval_strategy.value, config.rerank, config.top_k))
+            assert seen == [("hybrid", True, 2)] * 2 + [("basic", False, 5)] * 2
+
     def test_serve_rag_public_bind_without_key_exits_once(self, monkeypatch):
         """The bind refusal is reported once, not wrapped in a second error."""
         pytest.importorskip("fastapi")

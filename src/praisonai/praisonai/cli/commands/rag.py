@@ -18,6 +18,7 @@ import typer
 from typing import Optional, List
 from pathlib import Path
 from contextlib import contextmanager
+from dataclasses import replace
 
 app = typer.Typer(help="RAG (Retrieval Augmented Generation) commands")
 
@@ -742,20 +743,20 @@ def _run_rag_server(
                     "openai_compat": openai_compat,
                 }
             
+            def rag_for(request: QueryRequest) -> RAG:
+                """A pipeline with this request's options, so they never reach another request."""
+                return RAG(knowledge=knowledge, llm=rag.llm, config=replace(
+                    rag_config,
+                    top_k=request.top_k,
+                    include_citations=request.include_citations,
+                    retrieval_strategy=RetrievalStrategy.HYBRID if request.hybrid else retrieval_strategy,
+                    rerank=request.rerank or rerank,
+                ))
+            
             @api.post("/rag/query", response_model=QueryResponse)
             def query_endpoint(request: QueryRequest):
                 try:
-                    # Update config based on request
-                    rag.config.top_k = request.top_k
-                    rag.config.include_citations = request.include_citations
-                    
-                    # Override retrieval strategy if requested
-                    if request.hybrid:
-                        rag.config.retrieval_strategy = RetrievalStrategy.HYBRID
-                    if request.rerank:
-                        rag.config.rerank = True
-                    
-                    result = rag.query(request.question)
+                    result = rag_for(request).query(request.question)
                     
                     return QueryResponse(
                         answer=result.answer,
@@ -782,19 +783,13 @@ def _run_rag_server(
                 
                 def generate():
                     try:
-                        # Update config
-                        rag.config.top_k = request.top_k
-                        if request.hybrid:
-                            rag.config.retrieval_strategy = RetrievalStrategy.HYBRID
-                        if request.rerank:
-                            rag.config.rerank = True
-                        
-                        for chunk in rag.stream(request.question):
+                        pipeline = rag_for(request)
+                        for chunk in pipeline.stream(request.question):
                             yield f"data: {json_lib.dumps({'content': chunk})}\n\n"
                         
                         # Send citations at the end
                         if request.include_citations:
-                            citations = rag.get_citations(request.question)
+                            citations = pipeline.get_citations(request.question)
                             yield f"data: {json_lib.dumps({'citations': [c.to_dict() for c in citations]})}\n\n"
                         
                         yield "data: [DONE]\n\n"
