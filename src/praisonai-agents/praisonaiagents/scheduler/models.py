@@ -243,6 +243,7 @@ class RunRecord:
         error: Error message if status is ``"failed"``.
         duration: Wall-clock seconds for execution.
         delivered: Whether result was delivered to a channel bot.
+        queued: Whether the result was left for the gateway to deliver.
         timestamp: Epoch timestamp of execution.
     """
 
@@ -254,6 +255,7 @@ class RunRecord:
     duration: float = 0.0
     delivered: bool = False
     timestamp: float = field(default_factory=time.time)
+    queued: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -265,6 +267,7 @@ class RunRecord:
             "duration": self.duration,
             "delivered": self.delivered,
             "timestamp": self.timestamp,
+            **({"queued": True} if self.queued else {}),
         }
 
     @classmethod
@@ -278,6 +281,7 @@ class RunRecord:
             duration=d.get("duration", 0.0),
             delivered=d.get("delivered", False),
             timestamp=d.get("timestamp", time.time()),
+            queued=d.get("queued", False),
         )
 
 

@@ -419,6 +419,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
         duration: float = 0.0,
         delivered: bool = False,
         job_name: str = "",
+        queued: bool = False,
     ) -> None:
         """Log an execution run for a job."""
         record = RunRecord(
@@ -430,6 +431,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
             duration=duration,
             delivered=delivered,
             timestamp=time.time(),
+            queued=queued,
         )
         with self._lock, self._file_lock():
             # Reload under the cross-process lock so concurrent writers (e.g.

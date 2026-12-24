@@ -330,6 +330,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
         duration: float = 0.0,
         delivered: bool = False,
         job_name: str = "",
+        queued: bool = False,
     ) -> None:
         """Log an execution run for a job."""
         record = RunRecord(
@@ -341,6 +342,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             duration=duration,
             delivered=delivered,
             timestamp=time.time(),
+            queued=queued,
         )
         with self._lock:
             self._history.insert(0, record)

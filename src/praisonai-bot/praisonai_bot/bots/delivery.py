@@ -231,11 +231,10 @@ class SessionSource:
     account: Optional[str] = None
 
 
-@dataclass(kw_only=True)
+@dataclass
 class _HandoffSource(SessionSource):
-    """Route through the configured account but honor the requested recipient."""
+    """Origin of a queued scheduled result; records whether the send began."""
 
-    notification_platform: str
     send_started: bool = False
 
 
@@ -1051,8 +1050,6 @@ class DeliveryRouter:
             # so a suppressed send never claims a durable key.
             if category is not None and self._notification_gate is not None:
                 recipient_key = f"{dead_key}:{channel_id}"
-                if target == "origin" and isinstance(origin, _HandoffSource):
-                    recipient_key = f"{origin.notification_platform}:{channel_id}"
                 recipients = getattr(self._notification_gate, "_recipients", None)
                 # An account-specific entry wins; otherwise the chat's plain
                 # ``platform:chat`` entry applies whichever account sends.

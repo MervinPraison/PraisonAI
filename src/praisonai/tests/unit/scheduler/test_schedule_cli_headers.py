@@ -66,6 +66,15 @@ def test_schedule_runs_prints_history(cli):
     assert "[succeeded]" in result.output
 
 
+def test_schedule_runs_shows_result_queued_for_gateway(cli):
+    import praisonaiagents.tools.schedule_tools as tools
+
+    record = tools._get_store()._records[0]
+    record.delivered, record.queued = False, True
+    result = CliRunner().invoke(cli[0], ["runs", "nightly"])
+    assert "queued" in result.output and "not-delivered" not in result.output
+
+
 def test_schedule_list_header_silent_in_quiet_mode(cli):
     from praisonai.cli.output.console import OutputMode
 

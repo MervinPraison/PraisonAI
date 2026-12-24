@@ -186,7 +186,10 @@ def test_missing_token_records_delivery_error(monkeypatch):
     assert "TELEGRAM_BOT_TOKEN" in result.delivery_error
 
 
-def test_saved_account_requires_live_delivery(monkeypatch):
+def test_saved_account_waits_for_gateway(monkeypatch):
+    from praisonai_bot.gateway.port_utils import resolve_state_dir
+    from praisonai_bot.scheduler._handoff import SQLiteHandoff
+
     sent = []
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "default-token")
     monkeypatch.setattr(ss, "_post_json", lambda *args, **kwargs: sent.append(args))
@@ -198,6 +201,13 @@ def test_saved_account_requires_live_delivery(monkeypatch):
 
     assert result.status == "succeeded"
     assert result.delivered is False
+    assert result.queued and result.delivery_error is None
+    assert sent == []
+
+    # Once a gateway has announced its accounts, a misspelt one fails.
+    SQLiteHandoff(resolve_state_dir()).publish_routes({}, {"telegram": "personal"})
+    result = _run(_agent_executor(delivery_handler=None)._execute_one(job))
+    assert not result.queued
     assert "run the gateway" in result.delivery_error
     assert sent == []
 
@@ -207,11 +217,12 @@ def test_adapter_only_platform_waits_for_gateway(monkeypatch):
     from praisonai_bot.scheduler._handoff import SQLiteHandoff
 
     monkeypatch.setattr(ss, "resolve_standalone_sender", lambda _, **k: None)
+    queue = SQLiteHandoff(resolve_state_dir())
+    queue.publish_routes({}, {"irc": "irc"})
     result = _run(_agent_executor()._execute_one(_job(deliver="irc:chan")))
     assert result.status == "succeeded"
     assert result.delivered is False
-    assert result.delivery_error is None
-    queue = SQLiteHandoff(resolve_state_dir())
+    assert result.queued and result.delivery_error is None
     row = queue.claim_next(owner="gateway", channels=("irc",))
     assert row["target"].channel_id == "chan"
     assert row["text"] == "echo:hello"

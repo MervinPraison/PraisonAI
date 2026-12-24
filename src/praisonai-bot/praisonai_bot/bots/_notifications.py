@@ -89,27 +89,18 @@ def parse_preference(
     )
 
 
-def _recipient_key(recipient: str) -> str:
-    """Only the platform is case-insensitive. Preserve the full channel ID."""
-    platform, separator, channel_id = recipient.partition(":")
-    return platform.lower() + separator + channel_id
-
-
 class NotificationGate:
     """Resolve a recipient's preference and evaluate one categorised send."""
 
     def __init__(self, config: Mapping[str, Any]):
         self._defaults = parse_preference(config.get("defaults") or {})
-        self._recipients: Dict[str, NotificationPreference] = {}
-        for key, raw in (config.get("recipients") or {}).items():
-            recipient = _recipient_key(str(key))
-            preference = parse_preference(raw or {}, self._defaults)
-            # Prefer an explicit lowercase platform over its aliases.
-            if key == recipient or recipient not in self._recipients:
-                self._recipients[recipient] = preference
+        self._recipients: Dict[str, NotificationPreference] = {
+            str(key): parse_preference(raw or {}, self._defaults)
+            for key, raw in (config.get("recipients") or {}).items()
+        }
 
     def preference_for(self, recipient: str) -> NotificationPreference:
-        return self._recipients.get(_recipient_key(recipient), self._defaults)
+        return self._recipients.get(recipient, self._defaults)
 
     def admit(
         self,

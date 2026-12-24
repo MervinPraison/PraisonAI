@@ -324,6 +324,43 @@ class TestScheduleRunnerHistory:
             assert updated_job.last_run_at is not None
 
 
+def test_queued_result_recorded_by_both_stores(tmp_path):
+    """A result left for the gateway is visible, and older history is unchanged."""
+    from praisonaiagents.scheduler import (
+        ConfigYamlScheduleStore, FileScheduleStore, Schedule, ScheduleJob, ScheduleRunner,
+    )
+
+    for store in (
+        FileScheduleStore(store_dir=str(tmp_path)),
+        ConfigYamlScheduleStore(config_path=str(tmp_path / "config.yaml")),
+    ):
+        job = ScheduleJob(name="j", schedule=Schedule(kind="every", every_seconds=60), message="m")
+        store.add(job)
+        runner = ScheduleRunner(store)
+        runner.mark_run(job, delivered=True)
+        runner.mark_run(job, queued=True)
+        records = [r.to_dict() for r in store.get_history(job_id=job.id)]
+        assert sorted(r.get("queued", False) for r in records) == [False, True]
+
+
+def test_queued_run_works_with_older_custom_store():
+    from praisonaiagents.scheduler import Schedule, ScheduleJob, ScheduleRunner
+
+    class OldStore:
+        logged = []
+
+        def update(self, job):
+            pass
+
+        def log_run(self, job_id, status, result=None, error=None, duration=0.0,
+                    delivered=False, job_name=""):
+            self.logged.append((job_id, delivered))
+
+    job = ScheduleJob(name="j", schedule=Schedule(kind="every", every_seconds=60), message="m")
+    ScheduleRunner(OldStore()).mark_run(job, queued=True)
+    assert OldStore.logged == [(job.id, False)]
+
+
 class TestSchedulerExports:
     """Tests for scheduler module exports."""
 

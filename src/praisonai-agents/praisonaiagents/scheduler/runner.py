@@ -6,6 +6,7 @@ payload is the caller's responsibility (keeping the runner lightweight).
 """
 
 from praisonaiagents._logging import get_logger
+import inspect
 import time
 from typing import List, Optional, Tuple
 
@@ -102,6 +103,7 @@ class ScheduleRunner:
         error: Optional[str] = None,
         duration: float = 0.0,
         delivered: bool = False,
+        queued: bool = False,
     ) -> None:
         """Update ``last_run_at``, log history, and retire spent jobs.
 
@@ -116,6 +118,7 @@ class ScheduleRunner:
             error: Error message if status is ``"failed"``.
             duration: Wall-clock seconds for execution.
             delivered: Whether result was delivered to a channel bot.
+            queued: Whether the result was left for the gateway to deliver.
         """
         _set_run_recorded(job, True)
         job.last_run_at = time.time()
@@ -131,6 +134,9 @@ class ScheduleRunner:
 
         # Log execution history if the store supports it
         if hasattr(self._store, "log_run"):
+            extra = {}
+            if queued and "queued" in inspect.signature(self._store.log_run).parameters:
+                extra["queued"] = True
             self._store.log_run(
                 job_id=job.id,
                 status=status,
@@ -139,6 +145,7 @@ class ScheduleRunner:
                 duration=duration,
                 delivered=delivered,
                 job_name=job.name,
+                **extra,
             )
 
         # The run already happened (its claim was persisted), so a failed write

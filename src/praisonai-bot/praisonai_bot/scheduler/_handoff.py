@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
+import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Sequence
@@ -13,6 +15,14 @@ from praisonaiagents.scheduler.models import DeliveryTarget
 
 if TYPE_CHECKING:
     from praisonaiagents.gateway.protocols import HandoffRow
+
+
+logger = logging.getLogger(__name__)
+
+# A gateway started much later must not send old news.
+_PENDING_TTL = 24 * 3600
+# A running gateway that has not announced its channels by now does not read this queue.
+_STARTUP_GRACE = 60
 
 
 class SQLiteHandoff:
@@ -40,7 +50,7 @@ class SQLiteHandoff:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS deliveries (
                     key TEXT PRIMARY KEY, channel TEXT COLLATE NOCASE NOT NULL,
-                    payload TEXT, owner TEXT, status TEXT NOT NULL DEFAULT 'pending'
+                    payload TEXT, owner TEXT, status TEXT NOT NULL DEFAULT 'pending', created_at REAL
                 )
             """)
             db.execute("CREATE INDEX IF NOT EXISTS waiting_by_route ON deliveries(channel COLLATE BINARY) "
@@ -58,9 +68,17 @@ class SQLiteHandoff:
                        (self._identity(lock), json.dumps(routes)))
 
     @staticmethod
-    def _bound(account: str) -> str:
+    def _bound(*names: str) -> str:
         # Keep these keys distinct from unbound platform names in the same index.
-        return json.dumps([account])
+        return json.dumps(names)
+
+    @classmethod
+    def _route(cls, target: DeliveryTarget) -> str:
+        channel = target.channel.lower()
+        account = getattr(target, "account", None)
+        if account and "/" not in channel:
+            return cls._bound(channel, account.strip().lower())
+        return channel
 
     def _routes(self) -> Optional[dict]:
         """An offline gateway has no routes. During startup they may still be unknown."""
@@ -69,33 +87,70 @@ class SQLiteHandoff:
         lock = state_lock(self._home).get_lock_info() if self._home.is_dir() else None
         if not lock or not lock["is_running"]:
             return {}
+        routes = self._last_routes(self._identity(lock))
+        if routes is None and time.time() - lock["timestamp"] > _STARTUP_GRACE:
+            return {}
+        return routes
+
+    def _last_routes(self, identity: Optional[str] = None) -> Optional[dict]:
+        """Routes announced by one gateway, or by the last one that ran."""
         if not self.path.is_file():
             return None
         with self._db() as db:
-            row = db.execute("SELECT routes FROM gateway WHERE identity=?", (self._identity(lock),)).fetchone()
+            row = db.execute("SELECT routes FROM gateway WHERE ? IS NULL OR identity=?", (identity, identity)).fetchone()
         return json.loads(row[0]) if row else None
+
+    def _check_destination(self, target: DeliveryTarget) -> None:
+        """Reject a destination that no gateway could serve, instead of queuing it."""
+        from ..bots._registry import list_platforms
+
+        routes = self._last_routes()
+        route = self._route(target)
+        if route in (routes or {}):
+            return
+        platform, _, account = target.channel.lower().partition("/")
+        account = getattr(target, "account", None) or account
+        if platform not in list_platforms():
+            raise ValueError(
+                f"Unknown channel {target.channel!r}: it is not a supported platform and no gateway has "
+                "announced a channel with that name. Check the spelling, or start the gateway that has it"
+            )
+        if account and routes is not None:
+            raise ValueError(
+                f"Account {account!r} on {platform!r} is not configured. "
+                "Check the name, or run the gateway that has this account"
+            )
+        if not account and any(key.startswith(self._bound(platform, "")[:-2]) for key in routes or ()):
+            raise ValueError(f"{platform!r} has several accounts. Use '{platform}/<account>' to choose one")
 
     def enqueue(self, target: DeliveryTarget, text: str, *, idempotency_key: str,
                 media: Optional[Sequence[str]] = None, authored_by: str = "agent") -> str:
-        self._offer(target, text, idempotency_key, authored_by, media=media)
+        self._insert(target, text, idempotency_key, authored_by, self._routes(), media)
         return idempotency_key
 
-    def _offer(self, target, text, key, authored_by, *, standalone=False, media=None) -> bool:
+    def _offer(self, target, text, key, authored_by, *, standalone=False) -> Optional[str]:
+        """Queue one result and return its status. None leaves it to the direct sender."""
         routes = self._routes()
-        account = (routes or {}).get(target.channel.lower())
-        if standalone and routes is not None and not account:
-            # A previous attempt may already have handed off this occurrence.
-            return self.status(key) is not None
-        # Bound rows match only the named account, even after alias changes.
-        route = self._bound(account) if account else target.channel.lower()
+        if routes is not None and self._route(target) not in routes:
+            if standalone:
+                # A previous attempt may already have handed off this occurrence.
+                return self.status(key)
+            self._check_destination(target)
+        return "pending" if self._insert(target, text, key, authored_by, routes) else self.status(key)
+
+    def _insert(self, target, text, key, authored_by, routes, media=None) -> bool:
+        # Bound rows match only the named channel, even after alias changes.
+        route = self._route(target)
+        name = (routes or {}).get(route)
+        if name:
+            route = self._bound(name)
         payload = json.dumps(dict(target=target.to_dict(), text=text, media=list(media or ()),
                                   authored_by=authored_by))
         with self._db() as db:
-            db.execute("""
-                INSERT INTO deliveries(key, channel, payload) VALUES (?, ?, ?)
+            return db.execute("""
+                INSERT INTO deliveries(key, channel, payload, created_at) VALUES (?, ?, ?, ?)
                 ON CONFLICT(key) DO NOTHING
-            """, (key, route, payload))
-        return True
+            """, (key, route, payload, time.time())).rowcount == 1
 
     def _reserve_direct(self, key: str, channel: str, owner: str) -> bool:
         """Claim the same key as queued delivery before calling a direct sender."""
@@ -116,8 +171,20 @@ class SQLiteHandoff:
         if not channels or not self.path.is_file():
             return None
         slots = ",".join("?" for _ in channels)
+        cutoff = time.time() - _PENDING_TTL
         with self._db() as db:
+            # The gateway polls every two seconds. Take the write lock only for work.
+            if not db.execute(f"""
+                SELECT 1 FROM deliveries WHERE status='pending'
+                AND (created_at < ? OR channel COLLATE BINARY IN ({slots})) LIMIT 1
+            """, (cutoff, *channels)).fetchone():
+                return None
             db.execute("BEGIN IMMEDIATE")
+            expired = db.execute("UPDATE deliveries SET status='expired', payload=NULL "
+                                 "WHERE status='pending' AND created_at < ?", (cutoff,)).rowcount
+            if expired:
+                logger.warning("Dropped %d scheduled result(s) that waited over %d hours for a gateway",
+                               expired, _PENDING_TTL // 3600)
             row = db.execute(f"""
                 SELECT key, channel, payload FROM deliveries
                 WHERE status='pending' AND channel COLLATE BINARY IN ({slots}) ORDER BY rowid LIMIT 1

@@ -9525,18 +9525,35 @@ class WebSocketGateway:
             self._handoff_task = None
 
     def _handoff_routes(self) -> Dict[str, str]:
-        """Configured names win. A platform alone must identify one account."""
+        """Every spelling that names exactly one channel, with the rules live sends use.
+
+        Text targets are plain keys: a channel name, ``platform`` or
+        ``platform/account``. A saved ``account`` field has its own key, which
+        includes the platform, so ``telegram`` never reaches another platform's
+        channel of the same name.
+        """
+        from ..scheduler._handoff import SQLiteHandoff
+
         routes = {name.lower(): name for name in self._channel_bots}
-        aliases = {}
+        aliases: Dict[str, List[str]] = {}
+        accounts, short_accounts = {}, {}
         for name, bot in self._channel_bots.items():
             platform = getattr(bot, "platform", None)
-            if isinstance(platform, str) and platform:
-                key = platform.lower()
-                aliases[key] = name if key not in aliases else None
-        for key, name in aliases.items():
-            if name is not None:
-                routes.setdefault(key, name)
-        return routes
+            if not isinstance(platform, str) or not platform:
+                continue
+            platform = platform.lower()
+            account = name.lower()
+            short = account[len(platform) + 1:] if account.startswith(f"{platform}/") else account
+            aliases.setdefault(platform, []).append(name)
+            aliases.setdefault(f"{platform}/{short}", []).append(name)
+            accounts[SQLiteHandoff._bound(platform, account)] = name
+            short_accounts[SQLiteHandoff._bound(platform, short)] = name
+        for key, names in aliases.items():
+            if len(names) == 1:
+                routes.setdefault(key, names[0])
+            elif "/" in key:
+                routes.pop(key, None)
+        return {**routes, **short_accounts, **accounts}
 
     async def _run_handoff(self) -> None:
         """Advertise configured routes and drain while we own the state lock."""
@@ -9545,7 +9562,8 @@ class WebSocketGateway:
 
         queue = SQLiteHandoff(resolve_state_dir())
         lock = self._state_lock.get_lock_info() if self._state_lock else None
-        published = None
+        published: Dict[str, str] = {}
+        last_error = None
         while self._is_running:
             try:
                 if not self._draining and not (self._reload_lock and self._reload_lock.locked()):
@@ -9555,8 +9573,12 @@ class WebSocketGateway:
                         published = routes
                     if routes and queue.path.is_file():
                         await self._drain_handoff(queue)
-            except Exception:
-                logger.exception("Scheduled delivery handoff failed")
+                last_error = None
+            except Exception as exc:
+                # Polling repeats a lasting fault every two seconds. Log it once.
+                if repr(exc) != last_error:
+                    logger.exception("Scheduled delivery handoff failed")
+                last_error = repr(exc)
             await asyncio.sleep(2)
 
     async def _release_handoff(self, queue: DeliveryHandoffProtocol, key: str, owner: str) -> None:
@@ -9625,12 +9647,22 @@ class WebSocketGateway:
                         return
                     target = row["target"]
                     if not target.channel_id:
-                        home = (await asyncio.to_thread(HomeChannelRegistry)).get_home(target.channel)
-                        if home:
-                            target.channel_id, thread = home
-                            target.thread_id = target.thread_id or thread
-                        else:
-                            target.channel_id = self.delivery_router.directory.get_home_channel(target.channel)
+                        heads = [target.channel]
+                        account = getattr(target, "account", None) or target.channel.partition("/")[2]
+                        if account:
+                            # Never the platform's own home: it may be another account's.
+                            heads = [f"{target.channel.partition('/')[0]}/{account}", account]
+                        registry = await asyncio.to_thread(HomeChannelRegistry)
+                        directory = self.delivery_router.directory
+                        for head in heads:
+                            home = registry.get_home(head)
+                            if home:
+                                target.channel_id, thread = home
+                                target.thread_id = target.thread_id or thread
+                            else:
+                                target.channel_id = directory.get_home_channel(head)
+                            if target.channel_id:
+                                break
                 except asyncio.CancelledError:
                     # Cancelling an await cannot stop the SQLite thread. Release
                     # its claim only while no adapter call has been attempted.
@@ -9651,7 +9683,7 @@ class WebSocketGateway:
                 await asyncio.to_thread(queue.settle, row["key"], outcome, owner=owner)
 
     async def _send_handoff(
-        self, row: HandoffRow, account: str, queue: DeliveryHandoffProtocol, owner: str,
+        self, row: HandoffRow, name: str, queue: DeliveryHandoffProtocol, owner: str,
     ) -> str:
         from ..bots._resilience import _outbox_managed_send
         from ..bots.delivery import _HandoffSource
@@ -9660,8 +9692,11 @@ class WebSocketGateway:
         router = self.delivery_router
         if not target.channel_id or router is None:
             return "failed"
+        platform, account = getattr(self._channel_bots[name], "platform", None), name
+        if not isinstance(platform, str) or not platform:
+            platform, account = name, None
         origin = _HandoffSource(
-            platform=account, notification_platform=target.channel,
+            platform=platform, account=account,
             channel_id=target.channel_id, thread_id=target.thread_id,
         )
         sent = False
@@ -9669,7 +9704,7 @@ class WebSocketGateway:
         def confirmed(bot, destination, text):
             nonlocal sent
             sent = True
-            target.channel = account
+            target.channel, target.account = platform, account
             if getattr(bot, "_mode", None) == "web" and getattr(bot, "platform", None) == "whatsapp":
                 target.channel_id = bot._web_session_id(target.channel_id)
             self._seed_continuable_session(target, text, row["authored_by"])
