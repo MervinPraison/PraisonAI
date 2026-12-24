@@ -9,6 +9,7 @@ import asyncio
 
 import pytest
 
+from praisonaiagents.agent.protocols import SteeringPriority
 from praisonaiagents.config.feature_configs import ExecutionConfig
 from tests.unit.contract import test_chat_path_contract as server
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
@@ -172,3 +173,36 @@ def test_a_note_taken_for_a_tool_call_is_always_in_its_result(stub, monkeypatch)
     assert "stop the search" in agent.execute_tool("lookup", {})
     assert NOTE in agent.execute_tool("lookup", {})
     assert ran == []
+
+
+@pytest.mark.parametrize("priority,stops", [
+    ("HIGH", True), (INTERRUPT, True), (SteeringPriority.URGENT, True), ("NORMAL", False), (5, False), (None, False)])
+def test_a_custom_steering_object_may_hold_its_notes_as_dicts(stub, priority, stops):
+    class DictSteering:
+        enabled = True
+
+        def __init__(self):
+            self.notes = []
+
+        def queue_message(self, message, priority=5):
+            self.notes.append({"content": message, "priority": priority})
+            return "1"
+
+        def get_pending_messages(self):
+            return self.notes
+
+        def has_pending_messages(self):
+            return bool(self.notes)
+
+        def process_steering(self, context=None):
+            note = self.notes.pop(0)
+            context["steering_messages"] = [{**note, "priority": "HIGH" if stops else "NORMAL"}]
+            return True
+
+    ran = []
+    agent = _agent("openai_client", stub, tools=[], message_steering=DictSteering())
+    agent.tools = [lambda: ran.append(1)]
+    agent.tools[0].__name__ = "lookup"
+    agent.steer(NOTE, priority=priority)
+    result = agent.execute_tool("lookup", {})
+    assert (NOTE in str(result), ran, len(agent._message_steering.notes)) == ((True, [], 0) if stops else (False, [1], 1))
