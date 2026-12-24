@@ -114,7 +114,7 @@ export interface SpeakOptions {
 export interface TranscribeOptions {
     /** Language hint for transcription */
     language?: string;
-    /** Include word-level timestamps */
+    /** Include word-level timestamps, or fail if the provider returns none (OpenAI: uses whisper-1) */
     timestamps?: boolean;
     /** Return detailed segments */
     segments?: boolean;
@@ -146,6 +146,25 @@ export interface TranscribeResult {
     words?: Array<{ word: string; start: number; end: number }>;
     /** Segments (if requested) */
     segments?: Array<{ text: string; start: number; end: number }>;
+}
+
+/** What each provider needs to be told before it returns word times. Deepgram always does. */
+const WORD_TIME_OPTIONS: Partial<Record<AudioProvider, Record<string, unknown>>> = {
+    openai: { timestampGranularities: ['word', 'segment'] },
+    groq: { responseFormat: 'verbose_json', timestampGranularities: ['word', 'segment'] },
+};
+
+/** Word times from the provider's own answer: most AI SDK versions do not pass them on. */
+function readWordTimes(result: any, provider: AudioProvider): TranscribeResult['words'] {
+    const body = result.responses?.[0]?.body;
+    const words = body?.words ?? body?.results?.channels?.[0]?.alternatives?.[0]?.words; // the latter: Deepgram
+    if (!Array.isArray(words)) {
+        throw new Error(
+            `No word timestamps came back from '${provider}'. Update ai and @ai-sdk/${provider}, ` +
+            'or call transcribe() without `timestamps`.'
+        );
+    }
+    return words.map(({ word, start, end }) => ({ word, start, end }));
 }
 
 /**
@@ -313,19 +332,25 @@ export class AudioAgent {
             const audio = await this.prepareAudioInput(audioInput);
 
             // Get provider-specific transcription model
-            const transcriptionModel = await this.getTranscriptionModel();
+            const transcriptionModel = await this.getTranscriptionModel(options?.timestamps);
+            const providerOptions = {
+                ...(language ? { language } : {}),
+                ...(options?.timestamps ? WORD_TIME_OPTIONS[this.config.provider] : {}),
+            };
 
             const result = await transcribe({
                 model: transcriptionModel,
                 audio,
-                ...(language ? { providerOptions: { [this.config.provider]: { language } } } : {}),
+                ...(Object.keys(providerOptions).length > 0
+                    ? { providerOptions: { [this.config.provider]: providerOptions } }
+                    : {}),
             });
 
             return {
                 text: result.text,
                 language: result.language,
                 duration: result.durationInSeconds,
-                words: options?.timestamps ? result.words : undefined,
+                words: options?.timestamps ? readWordTimes(result, this.config.provider) : undefined,
                 segments: options?.segments
                     ? result.segments?.map((s: any) => ({ text: s.text, start: s.startSecond, end: s.endSecond }))
                     : undefined,
@@ -364,11 +389,12 @@ export class AudioAgent {
     /**
      * Get provider-specific transcription model
      */
-    private async getTranscriptionModel(): Promise<any> {
+    private async getTranscriptionModel(wordTimes = false): Promise<any> {
         switch (this.config.provider) {
             case 'openai': {
                 const { openai } = await import('@ai-sdk/openai');
-                return openai.transcription('gpt-transcribe');
+                // whisper-1 is OpenAI's only model with word times.
+                return openai.transcription(wordTimes ? 'whisper-1' : 'gpt-transcribe');
             }
             case 'groq': {
                 // @ts-ignore - optional dependency

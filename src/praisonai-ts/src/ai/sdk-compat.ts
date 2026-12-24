@@ -79,10 +79,10 @@ function toSDKPart(part: any): any {
       return { type: 'image', image: isRecord(part.image_url) ? part.image_url.url : part.image_url };
     case 'image':
     case 'file': {
-      const { mimeType, name, ...rest } = part;
+      const { name, ...rest } = part; // `mimeType` stays: ai 4 requires it on a file
       return {
         ...rest,
-        ...(mimeType !== undefined && rest.mediaType === undefined ? { mediaType: mimeType } : {}),
+        ...(rest.mimeType !== undefined && rest.mediaType === undefined ? { mediaType: rest.mimeType } : {}),
         ...(name !== undefined && rest.filename === undefined ? { filename: name } : {}),
       };
     }
@@ -107,7 +107,8 @@ function toToolCallPart(call: any): any {
  */
 export function toSDKPrompt(
   system: string | undefined,
-  messages: readonly any[] | undefined
+  messages: readonly any[] | undefined,
+  sdk: object
 ): { system?: unknown; messages?: any[] } {
   if (!messages) return { system };
   const systemMessages: any[] = system ? [{ role: 'system', content: system }] : [];
@@ -137,13 +138,14 @@ export function toSDKPrompt(
   }
 
   if (systemMessages.length === 0) return { system, messages: converted };
-  return {
-    // Provider options (cache marks, for example) only survive on message objects.
-    system: systemMessages.some(message => message.providerOptions)
-      ? systemMessages
-      : systemMessages.map(message => message.content).join('\n\n'),
-    messages: converted,
-  };
+  // Provider options (cache marks, for example) only survive on message objects.
+  if (systemMessages.some(message => message.providerOptions)) {
+    // ai 4 and 5, the versions with `convertToCoreMessages`, take only text as `system`.
+    return 'convertToCoreMessages' in sdk
+      ? { messages: [...systemMessages, ...converted] }
+      : { system: systemMessages, messages: converted };
+  }
+  return { system: systemMessages.map(message => message.content).join('\n\n'), messages: converted };
 }
 
 // ---------------------------------------------------------------------------
@@ -163,7 +165,9 @@ export function fromSDKUsage(usage: any): { promptTokens: number; completionToke
 }
 
 export const fromSDKToolCall = (call: any): any => ({ ...call, args: call.args ?? call.input });
-export const fromSDKToolResult = (result: any): any => ({ ...result, result: result.result ?? result.output });
+/** ai 4 has `result`, later versions `output`. Chosen by presence: a tool may return null. */
+export const fromSDKToolResult = (result: any): any =>
+  ({ ...result, result: 'result' in result ? result.result : result.output });
 
 /** A step with the documented fields. Everything else the SDK puts on it still works. */
 export function fromSDKStep(step: any): any {

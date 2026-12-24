@@ -58,17 +58,18 @@ export interface RouteHandlerConfig {
 export function createRouteHandler(config: RouteHandlerConfig) {
   const run = resolveRun(config);
   return async (request: Request): Promise<Response> => {
+    const visitor = new AbortController();
     try {
       // Parse request body
       const body = await request.json();
 
       // Execute handler
-      const result = await run(body);
+      const result = await run(body, visitor.signal);
 
       // Handle streaming response
       if (config.streaming !== false && result.textStream) {
         const encoder = new TextEncoder();
-        const events = sseEvents(result.textStream, Boolean(config.agent));
+        const events = sseEvents(result.textStream, Boolean(config.agent), visitor.signal);
         const stream = new ReadableStream({
           async pull(controller) {
             try {
@@ -79,8 +80,10 @@ export function createRouteHandler(config: RouteHandlerConfig) {
               controller.error(error);
             }
           },
-          // The visitor left: stop the model too.
+          // The visitor left: stop the model too. Without the signal, `return()`
+          // would wait for the next piece of the answer.
           async cancel() {
+            visitor.abort();
             await events.return(undefined);
           },
         });
@@ -147,6 +150,7 @@ export function createRouteHandler(config: RouteHandlerConfig) {
 export function createPagesHandler(config: RouteHandlerConfig) {
   const run = resolveRun(config);
   return async (req: any, res: any): Promise<void> => {
+    const visitor = new AbortController();
     try {
       // Set CORS headers
       if (config.cors) {
@@ -162,8 +166,11 @@ export function createPagesHandler(config: RouteHandlerConfig) {
         return;
       }
 
+      // Sent when the visitor leaves, and harmlessly after a finished answer.
+      res.on?.('close', () => visitor.abort());
+
       // Execute handler
-      const result = await run(req.body);
+      const result = await run(req.body, visitor.signal);
 
       // Handle streaming response
       if (config.streaming !== false && result.textStream) {
@@ -171,7 +178,8 @@ export function createPagesHandler(config: RouteHandlerConfig) {
         res.setHeader('Cache-Control', 'no-cache');
         res.setHeader('Connection', 'keep-alive');
 
-        for await (const event of sseEvents(result.textStream, Boolean(config.agent))) {
+        for await (const event of sseEvents(result.textStream, Boolean(config.agent), visitor.signal)) {
+          if (visitor.signal.aborted) return;
           res.write(event);
         }
         res.end();
@@ -191,20 +199,24 @@ export function createPagesHandler(config: RouteHandlerConfig) {
 }
 
 /** The function that answers a request body: the handler, or the agent. */
-function resolveRun(config: RouteHandlerConfig): (body: any) => Promise<any> {
+function resolveRun(config: RouteHandlerConfig): (body: any, signal: AbortSignal) => Promise<any> {
   const { agent, handler } = config;
   if (typeof handler === 'function') return body => handler(body);
   if (typeof agent?.chat === 'function') {
-    return async body => {
+    return async (body, signal) => {
       const { runAgentRequest } = await import('./request-agent');
-      return runAgentRequest(agent, body, config.streaming === true);
+      return runAgentRequest(agent, body, config.streaming === true, signal);
     };
   }
   throw new Error('A route handler needs an `agent` or a `handler` function.');
 }
 
-/** Server-sent events for a text stream. */
-async function* sseEvents(textStream: AsyncIterable<string>, fromAgent: boolean): AsyncGenerator<string, void> {
+/** Server-sent events for a text stream. `signal` aborts when nobody reads them any more. */
+async function* sseEvents(
+  textStream: AsyncIterable<string>,
+  fromAgent: boolean,
+  signal: AbortSignal
+): AsyncGenerator<string, void> {
   const event = (data: unknown) => `data: ${JSON.stringify(data)}\n\n`;
   if (!fromAgent) {
     for await (const chunk of textStream) yield event({ text: chunk });
@@ -216,6 +228,7 @@ async function* sseEvents(textStream: AsyncIterable<string>, fromAgent: boolean)
     for await (const chunk of textStream) yield event({ type: 'text', content: chunk });
     yield event({ type: 'done' });
   } catch (error: any) {
+    if (signal.aborted) return;
     console.error('Route handler error:', error);
     yield event({ type: 'error', error: error?.message || 'Internal server error' });
   }
