@@ -53,11 +53,11 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Hooks | 8 | 1 | 203 |
 | ✅ Image | 4 | 2 | 347 |
 | ✅ Jobs | 20 | 1 | 156 |
-| ✅ Knowledge | 37 | 2 | 370 |
+| ✅ Knowledge | 37 | 2 | 392 |
 | ✅ LLM | 29 | 2 | 279 |
 | ✅ Loops | 11 | 1 | 241 |
 | ✅ MCP | 22 | 4 | 966 |
-| ✅ Memory | 24 | 4 | 861 |
+| ✅ Memory | 24 | 4 | 767 |
 | ✅ Middleware | 2 | 1 | 162 |
 | ✅ OCR | 7 | 1 | 253 |
 | ✅ Observability | 12 | 28 | 2692 |
