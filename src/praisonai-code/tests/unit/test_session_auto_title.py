@@ -311,7 +311,8 @@ def test_detached_python_uses_the_import_path_of_this_process(tmp_path, monkeypa
         (tmp_path / folder / f"{module}.py").write_text("")
     (tmp_path / "sessions").mkdir()
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, "path", ["", "src", str(tmp_path / "lib"), *sys.path])
+    odd = tmp_path / "not-a-string"
+    monkeypatch.setattr(sys, "path", ["", odd, "src", str(tmp_path / "lib"), *sys.path])
     out = tmp_path / "out"
     assert spawn_detached_python(
         "import os, relative_mod, added_mod; p = sys.argv[1]; "

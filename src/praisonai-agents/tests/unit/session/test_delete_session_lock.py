@@ -7,11 +7,18 @@ import pytest
 from praisonaiagents.session.store import DefaultSessionStore, FileLock
 
 
-def test_delete_waits_for_a_writer(tmp_path):
+def test_delete_waits_for_a_writer(tmp_path, monkeypatch):
     store = DefaultSessionStore(session_dir=str(tmp_path))
     store.add_message("s1", "user", "hi")
     path = store._get_session_path("s1")
-    done = threading.Event()
+    done, waiting = threading.Event(), threading.Event()
+    real_sleep = time.sleep
+
+    def _sleep(seconds):  # FileLock sleeps only after finding the lock taken
+        waiting.set()
+        real_sleep(seconds)
+
+    monkeypatch.setattr(time, "sleep", _sleep)
 
     def _delete():
         assert DefaultSessionStore(session_dir=str(tmp_path)).delete_session("s1")
@@ -20,7 +27,8 @@ def test_delete_waits_for_a_writer(tmp_path):
     with FileLock(path, 5):
         worker = threading.Thread(target=_delete)
         worker.start()
-        assert not done.wait(0.3)
+        assert waiting.wait(10)
+        assert not done.is_set()
     worker.join(5)
     assert done.is_set()
     assert not store.session_exists("s1")
@@ -37,6 +45,16 @@ def test_delete_reports_a_lock_it_cannot_get(tmp_path):
 def test_delete_of_an_unknown_session_leaves_no_lock_file(tmp_path):
     store = DefaultSessionStore(session_dir=str(tmp_path))
     assert store.delete_session("nope")
+    assert not list(tmp_path.glob("*.lock"))
+
+
+def test_delete_without_a_lock_file_does_not_create_one(tmp_path):
+    """One made by ``sudo`` would lock the owner out of that session id."""
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    store.add_message("s1", "user", "hi")
+    for lock_file in tmp_path.glob("*.lock"):
+        lock_file.unlink()
+    assert store.delete_session("s1")
     assert not list(tmp_path.glob("*.lock"))
 
 

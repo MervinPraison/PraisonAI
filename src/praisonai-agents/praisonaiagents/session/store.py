@@ -2201,11 +2201,12 @@ class DefaultSessionStore:
             return True
 
         # Under the writers' lock, so one that already read the session cannot
-        # save it back after the delete. A lock file this user may not open
+        # save it back after the delete. Writers create the lock file first, so
+        # without one there is nobody to wait for. One this user may not open
         # (left by ``sudo``, or a read-only disk) must not block the delete.
         lock: Any = FileLock(filepath, self.lock_timeout)
         try:
-            open(lock._lock_path, "a").close()
+            open(lock._lock_path, "r+").close()
         except OSError:
             lock = nullcontext()
 

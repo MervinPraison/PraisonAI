@@ -32,10 +32,13 @@ def spawn_detached_python(code: str, *args: str, cwd: Optional[str] = None) -> b
     # Otherwise litellm loads the first ``.env`` above ``cwd``, which the
     # caller never read and which can point its API key at another server.
     env["LITELLM_MODE"] = "PRODUCTION"
-    # Zip apps and wrapper scripts add their packages to sys.path at run time,
-    # and relative entries would point into ``cwd`` instead of this directory.
-    path = [os.path.abspath(p) if os.path.exists(p) else p for p in sys.path if p]
     try:
+        # Zip apps and wrapper scripts add their packages to sys.path at run time,
+        # and relative entries would point into ``cwd`` instead of this directory.
+        path = [
+            os.path.abspath(p) if os.path.exists(p) else p
+            for p in sys.path if p and isinstance(p, str)
+        ]
         subprocess.Popen(
             [
                 sys.executable, *_SAFE_PATH, "-c",
