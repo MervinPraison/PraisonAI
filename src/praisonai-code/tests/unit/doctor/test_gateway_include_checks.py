@@ -49,7 +49,9 @@ def test_older_bot_package_reads_the_plain_file(layered, monkeypatch):
     ("$include: shared.yaml\n2024-01-01: '${CAFÉ_X}'\n", "CAFÉ_X, INCLUDED_TOKEN_X"),
     ("# $include: shared.yaml\n# ${COMMENTED_X}\na: '${OWN_X}'\n", "COMMENTED_X, OWN_X"),
 ])
-def test_env_check_reads_any_yaml_the_loader_accepts(layered, root, missing):
+def test_env_check_reads_any_yaml_the_loader_accepts(layered, monkeypatch, root, missing):
+    for name in ("CAFÉ_X", "COMMENTED_X", "OWN_X"):
+        monkeypatch.delenv(name, raising=False)
     layered.write_text(root, encoding="utf-8")
     result = gateway_checks.check_gateway_env_substitution(DoctorConfig())
     assert result.details == f"Not set: {missing}"

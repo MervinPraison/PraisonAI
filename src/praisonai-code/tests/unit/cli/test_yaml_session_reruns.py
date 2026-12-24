@@ -67,6 +67,27 @@ def test_no_save_runs_alone_and_leaves_the_saved_run(store, tmp_path):
     assert _team_state(store) == saved
 
 
+@pytest.mark.parametrize("setting", ["require_existing_session: true", "create_session: false"])
+def test_no_save_does_not_drop_a_required_session(store, tmp_path, setting):
+    path = tmp_path / "agents.yaml"
+    path.write_text(f"session_id: job\n{setting}\n" + TASKS)
+    _save(store, ["completed"])
+    with pytest.raises(ValueError, match="existing session 'job'.*--no-save"):
+        _apply(path, cli_no_save=True)
+
+
+@pytest.mark.parametrize("settings", [
+    "session_id: job\nrequire_existing_session: true\ncreate_session: sometimes\n",
+    "run: {session_id: job, require_existing_session: true, max: 3}\n",
+    "session_id: job\nrun: {create_session: false, max: 3}\n",
+])
+def test_a_malformed_setting_does_not_drop_a_required_session(store, tmp_path, settings):
+    path = tmp_path / "agents.yaml"
+    path.write_text(settings + "process: workflow\n" + TASKS)
+    with pytest.raises(ValueError, match="only in the existing session 'job'"):
+        _apply(path)
+
+
 @pytest.mark.parametrize("key", ["session", "session_id"])
 @pytest.mark.parametrize("value", ["{id: x}", "[x]", "true"])
 def test_session_settings_are_not_a_session_name(store, tmp_path, caplog, key, value):

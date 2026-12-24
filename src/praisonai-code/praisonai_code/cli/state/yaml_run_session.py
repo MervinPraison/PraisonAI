@@ -132,6 +132,20 @@ def resolve_create_session(spec: YamlRunSession) -> bool:
     return True
 
 
+def _required_session(config: Dict[str, Any]) -> Optional[str]:
+    """The session that the file must run in, also when its other settings are malformed."""
+    nested = config.get("run")
+    nested = nested if _is_session_block(nested) else {}
+    settings = {**config, **nested}
+    for key, required in (("require_existing_session", True), ("create_session", False)):
+        try:
+            if _coerce_bool(settings.get(key), key) is required:
+                return _session_id_from(nested) or _session_id_from(config)
+        except ValueError:
+            continue
+    return None
+
+
 def _load_yaml_mapping(file_path: str) -> Dict[str, Any]:
     path = Path(file_path)
     if not path.is_file():
@@ -183,6 +197,13 @@ def _ignore_session_settings(config: Dict[str, Any], file_path: str) -> None:
     run would start without the context that it requires.
     """
     reason = "workflow files and frameworks without session support do not keep a session"
+    required = _required_session(config)
+    if required:
+        raise ValueError(
+            f"{file_path} asks to run only in the existing session '{required}', "
+            f"but {reason}. Remove require_existing_session (or create_session: false) "
+            "to run it without a session."
+        )
     try:
         spec = parse_yaml_run_session(config)
     except ValueError as exc:
@@ -193,12 +214,6 @@ def _ignore_session_settings(config: Dict[str, Any], file_path: str) -> None:
         return
     if not spec.session_id:
         return
-    if not resolve_create_session(spec):
-        raise ValueError(
-            f"{file_path} asks to run only in the existing session '{spec.session_id}', "
-            f"but {reason}. Remove require_existing_session (or create_session: false) "
-            "to run it without a session."
-        )
     logger.warning("Session '%s' in %s is ignored: %s.", spec.session_id, file_path, reason)
 
 
@@ -301,6 +316,12 @@ def apply_yaml_session_defaults(
             return None, False
     if cli_no_save and not cli_fork and _saved_team_run(spec.session_id):
         # Restoring would skip the saved tasks, and --no-save must not change them.
+        if not resolve_create_session(spec):
+            raise ValueError(
+                f"{file_path} asks to run only in the existing session '{spec.session_id}', "
+                "but --no-save runs the file on its own when that session has saved tasks. "
+                f"Remove --no-save, or add --session {spec.session_id} to continue the saved run."
+            )
         logger.warning(
             "Session '%s' is not used: --no-save runs the file on its own.",
             spec.session_id,
