@@ -158,6 +158,14 @@ class ScheduledAgentExecutor:
             jobs with ``idle_only``. When the target session is busy or was
             recently active, the tick is recorded as ``skipped`` with reason
             ``"session_active"``. ``None`` (default) never skips.
+        delivery_queue: Optional durable outbox, such as
+            :class:`~praisonai_bot.bots.OutboundQueue`. When a job's result
+            cannot be delivered (no transport, a failed send, or retries used
+            up), the result is stored there instead of being dropped, and each
+            later :meth:`tick` resends it first (see :meth:`drain_deliveries`).
+            ``None`` (default) keeps the previous behaviour. A process killed
+            during the send itself, before the failure is known, is not
+            covered.
     """
 
     def __init__(
@@ -173,9 +181,11 @@ class ScheduledAgentExecutor:
         owner_id: Optional[str] = None,
         lease_seconds: float = 300.0,
         session_activity: Any = None,
+        delivery_queue: Any = None,
         _delivery_activity: Optional[Callable[["DeliveryTarget"], "SessionActivityProtocol"]] = None,
     ) -> None:
         self._runner = runner
+        self._delivery_queue = delivery_queue
         self._session_activity = session_activity
         self._delivery_activity = _delivery_activity
         self._resolve = agent_resolver
@@ -208,7 +218,15 @@ class ScheduledAgentExecutor:
         due job is reserved under a cross-process lock before running so it
         fires **at most once** across all tickers/processes/hosts. Stores
         without that support fall back to the non-atomic ``get_due_jobs`` path.
+
+        With a ``delivery_queue``, results queued by earlier failed deliveries
+        are resent before any due job runs.
         """
+        if self._delivery_queue is not None:
+            try:
+                await self.drain_deliveries()
+            except Exception as e:
+                logger.warning("Draining queued deliveries failed: %s", e)
         claim = getattr(self._runner, "claim_due_jobs", None)
         if callable(claim):
             due_jobs: List["ScheduleJob"] = claim(self._owner_id, self._lease_seconds)
@@ -757,6 +775,10 @@ class ScheduledAgentExecutor:
                     "Delivery failed for job '%s' to %s:%s: %s",
                     job.id, delivery.channel, delivery.channel_id, e,
                 )
+            if delivery_error is not None:
+                delivery_error = await self._queue_failed_delivery(
+                    job, delivery, result_str, delivery_error,
+                )
 
         # Log history with execution results.  last_status is the *execution*
         # status (succeeded) recorded separately from any delivery error, so a
@@ -981,6 +1003,10 @@ class ScheduledAgentExecutor:
                 logger.warning(
                     "Delivery failed for backend job '%s': %s", job.id, e,
                 )
+            if delivery_error is not None:
+                delivery_error = await self._queue_failed_delivery(
+                    job, delivery, text, delivery_error, authored_by="external",
+                )
 
         if succeeded and pending_state_updates:
             self._persist_job_state(job, prior_state, pending_state_updates)
@@ -1089,6 +1115,10 @@ class ScheduledAgentExecutor:
                 delivery_error = str(e)
                 logger.warning(
                     "Delivery failed for command job '%s': %s", job.id, e,
+                )
+            if delivery_error is not None:
+                delivery_error = await self._queue_failed_delivery(
+                    job, delivery, text, delivery_error, authored_by="external",
                 )
 
         status = "succeeded" if succeeded else "failed"
@@ -1777,6 +1807,80 @@ class ScheduledAgentExecutor:
         if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
             result = await result
         return result is not False
+
+    async def _queue_failed_delivery(
+        self,
+        job: "ScheduleJob",
+        delivery: "DeliveryTarget",
+        text: str,
+        error: str,
+        authored_by: str = "agent",
+    ) -> str:
+        """Persist a result whose delivery failed so a later tick can resend it.
+
+        Without a ``delivery_queue`` the error is returned unchanged (the
+        payload is dropped, as before). With one, the payload is enqueued and
+        the returned error says so; ``delivered`` stays ``False`` because the
+        message has not reached the target yet.
+        """
+        if self._delivery_queue is None:
+            return error
+        payload = {
+            "text": text,
+            "delivery": delivery.to_dict(),
+            "job_id": getattr(job, "id", ""),
+            "authored_by": authored_by,
+        }
+        try:
+            await self._delivery_queue.enqueue(
+                f"schedule:{getattr(job, 'id', '')}:{uuid.uuid4().hex}",
+                f"{delivery.channel}:{delivery.channel_id}",
+                payload,
+                {"job_id": getattr(job, "id", ""), "error": error},
+            )
+        except Exception as e:
+            logger.warning(
+                "Could not queue failed delivery for job '%s': %s",
+                getattr(job, "id", ""), e,
+            )
+            return error
+        logger.info(
+            "Queued failed delivery for job '%s' for retry on a later tick",
+            getattr(job, "id", ""),
+        )
+        return f"{error} (queued for redelivery)"
+
+    async def drain_deliveries(self) -> Tuple[int, int]:
+        """Resend results queued by earlier failed deliveries.
+
+        Called at the start of every :meth:`tick` when a ``delivery_queue`` is
+        configured; callers such as a starting gateway may also call it
+        directly. Each row is claimed by the queue before it is sent, and sent
+        through the same path as a fresh result (live handler first, then the
+        standalone sender). A target with no transport in this process stays
+        queued for a process that has one.
+
+        Returns:
+            ``(succeeded, failed)`` counts for this pass; ``(0, 0)`` without a
+            queue.
+        """
+        if self._delivery_queue is None:
+            return 0, 0
+        from praisonaiagents.scheduler.models import DeliveryTarget
+
+        async def _send(_target: str, payload: Dict[str, Any]) -> bool:
+            delivery = DeliveryTarget.from_dict(payload.get("delivery") or {})
+            text = str(payload.get("text") or "")
+            authored_by = str(payload.get("authored_by") or "agent")
+            if self._deliver is None:
+                from ._standalone_sender import resolve_standalone_sender
+
+                if resolve_standalone_sender(delivery.channel) is None:
+                    # No transport here; keep the row for a gateway that has one.
+                    return False
+            return await self._dispatch_delivery(delivery, text, authored_by=authored_by)
+
+        return await self._delivery_queue.drain(_send)
 
     def _incident_tracker(self) -> Optional[Any]:
         """Lazily build the shared core incident brain from the run policy.
