@@ -320,4 +320,109 @@ steps:
 
     expect(output).toBe('published');
   });
+
+  it.each([
+    ['result === "approved"', 'completed'],
+    ['result === "rejected"', 'skipped'],
+    ['result !== "rejected"', 'completed'],
+    ['result.length > 5', 'completed'],
+    ['result.length > 50', 'skipped'],
+    ['result', 'completed'],
+  ])('should evaluate "%s" on the output of the previous step', async (condition, status) => {
+    const definition = parseYAMLWorkflow(`
+name: gated
+steps:
+  - name: review
+    type: agent
+    agent: reviewer
+  - name: check
+    type: condition
+    condition: ${condition}
+  - name: publish
+    type: agent
+    agent: writer
+    condition: ${condition}
+`);
+    const writer = { chat: jest.fn().mockResolvedValue('published') };
+    const { workflow } = createWorkflowFromYAML(definition, { reviewer: { chat: async () => 'approved' }, writer });
+
+    const { results } = await workflow.run('draft');
+
+    expect(results.map(r => r.status)).toEqual(['completed', status, status]);
+    expect(writer.chat.mock.calls).toEqual(status === 'completed' ? [['approved']] : []);
+  });
+
+  it('keeps the previous output when workflow variables contain result', async () => {
+    const definition = parseYAMLWorkflow(`
+name: gated
+steps:
+  - name: review
+    type: agent
+    agent: reviewer
+  - name: publish
+    type: agent
+    agent: writer
+    condition: result === "approved"
+`);
+    const { workflow } = createWorkflowFromYAML(definition, {
+      reviewer: { chat: async () => 'approved' },
+      writer: { chat: async () => 'published' },
+    });
+
+    const { results } = await workflow.run('draft', { variables: { result: 'rejected' } });
+
+    expect(results.map(r => r.status)).toEqual(['completed', 'completed']);
+  });
+
+  it('uses a `result` workflow variable until a step has completed', async () => {
+    const definition = parseYAMLWorkflow(`
+name: gated
+steps:
+  - name: publish
+    type: agent
+    agent: writer
+    condition: result !== "rejected"
+`);
+    const { workflow } = createWorkflowFromYAML(definition, { writer: { chat: async () => 'published' } });
+
+    const { results } = await workflow.run('draft', { variables: { result: 'rejected' } });
+
+    expect(results.map(r => r.status)).toEqual(['skipped']);
+  });
+
+  it('should read `result` from the last step that ran, like the step input', async () => {
+    const definition = parseYAMLWorkflow(`
+name: chained
+steps:
+  - name: first
+    type: agent
+    agent: writer
+    condition: result
+  - name: test
+    type: tool
+    tool: tests
+  - name: rework
+    type: agent
+    agent: writer
+    condition: result.score < 80
+  - name: publish
+    type: agent
+    agent: writer
+    condition: result.success
+  - name: announce
+    type: agent
+    agent: writer
+    condition: result.success
+`);
+    const { workflow } = createWorkflowFromYAML(
+      definition,
+      { writer: { chat: async () => 'published' } },
+      { tests: () => ({ success: true, score: 90 }) }
+    );
+
+    const { results } = await workflow.run('draft');
+
+    // No step has run before `first`; `publish` replaces the test result with its own text.
+    expect(results.map(r => r.status)).toEqual(['skipped', 'completed', 'skipped', 'completed', 'skipped']);
+  });
 });

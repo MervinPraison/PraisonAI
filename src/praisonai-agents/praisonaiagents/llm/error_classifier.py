@@ -529,6 +529,20 @@ def _is_billing_error(error: BaseException) -> bool:
     )
 
 
+def _is_missing_scope_error(error: BaseException) -> bool:
+    """True when OpenAI accepted the key but its permissions leave out this endpoint.
+
+    The answer is a 401 whose code is ``missing_scope`` or, just as often, null,
+    so its fixed wording counts too: "You have insufficient permissions for this
+    operation. Missing scopes: api.responses.write."
+    """
+    code, message = getattr(error, "code", None), str(error).lower()
+    if code == "invalid_api_key" or "invalid_api_key" in message:
+        return False
+    return (code == "missing_scope" or "missing scopes:" in message
+            or "insufficient permissions for this operation" in message)
+
+
 def _refine_ambiguous_category(error: Exception) -> Optional[ErrorCategory]:
     """Refine a broad status code using message signals (context/auth only)."""
     error_text = f"{type(error).__name__} {error}".lower()

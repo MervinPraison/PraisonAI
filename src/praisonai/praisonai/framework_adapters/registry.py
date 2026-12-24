@@ -473,3 +473,15 @@ def adapter_capability(
     with registry._cap_lock:
         registry._cap_cache[key] = value
     return value
+
+
+def framework_option_help() -> str:
+    """Help text for a CLI ``--framework`` option.
+
+    Not used by PraisonAI itself; kept so that existing imports keep working.
+    """
+    try:
+        names = list_framework_choices(include_unavailable=True)
+    except ImportError:
+        names = []
+    return "Framework: " + ", ".join(names or FrameworkAdapterRegistry.DEFAULT_PRIORITY)
