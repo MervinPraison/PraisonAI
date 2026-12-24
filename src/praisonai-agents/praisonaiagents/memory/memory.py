@@ -851,6 +851,13 @@ class Memory(MemoryCoreMixin):
         return await super().store_long_term_async(content, self._stamp_user_id(metadata), *args, **kwargs)
 
     @staticmethod
+    def _fetch_limit(limit, metadata_filter=None, min_trust=None, min_quality=0.0, relevance_cutoff=0.0):
+        """Rows to fetch before post-filtering, so filtered-out rows don't use up ``limit``."""
+        if metadata_filter or min_trust is not None or min_quality > 0 or relevance_cutoff > 0:
+            return limit * 10
+        return limit
+
+    @staticmethod
     def _filter_by_trust(
         results: List[Dict[str, Any]],
         min_trust=None,
@@ -899,7 +906,7 @@ class Memory(MemoryCoreMixin):
         if self.use_mem0 and hasattr(self, "mem0_client"):
             # Over-fetch when a metadata_filter is present so scoped results
             # ranked beyond `limit` are still evaluated before truncation.
-            fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+            fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
             # Pass rerank and other kwargs to Mem0 search
             search_params = {"query": query, "limit": fetch_limit, "rerank": rerank}
             search_params.update(kwargs)
@@ -913,7 +920,7 @@ class Memory(MemoryCoreMixin):
                 results = []
                 # Over-fetch when a metadata_filter is present so scoped results
                 # ranked beyond `limit` survive the post-filter below.
-                fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+                fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                 
                 # If vector search is enabled and we have embeddings
                 if self.use_vector_search and hasattr(self, "_get_embedding"):
@@ -985,7 +992,7 @@ class Memory(MemoryCoreMixin):
                 
                 # Over-fetch when a metadata_filter is present so scoped results
                 # ranked beyond `limit` survive the post-filter below.
-                fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+                fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                 resp = self.chroma_col.query(
                     query_embeddings=[query_embedding],
                     n_results=fetch_limit
@@ -1021,7 +1028,7 @@ class Memory(MemoryCoreMixin):
                 try:
                     # Over-fetch when a metadata_filter is present so post-filtering
                     # can still return up to `limit` scoped results.
-                    adapter_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+                    adapter_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                     adapter_results = self.memory_adapter.search_short_term(query, limit=adapter_limit, **kwargs)
                     adapter_results = self._apply_metadata_filter(adapter_results, metadata_filter)
                     if min_quality > 0:
@@ -1045,7 +1052,7 @@ class Memory(MemoryCoreMixin):
             # Local fallback
             conn = self._get_stm_conn()
             c = conn.cursor()
-            fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+            fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
             rows = c.execute(
                 "SELECT id, content, meta FROM short_mem WHERE content LIKE ? LIMIT ?",
                 (f"%{query}%", fetch_limit)
@@ -1258,7 +1265,7 @@ class Memory(MemoryCoreMixin):
         # Over-fetch from every backend when a metadata_filter is present so
         # scoped records ranked beyond `limit` survive the post-filter applied
         # before the final `[:limit]` truncation below.
-        fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+        fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
 
         if self.use_mem0 and hasattr(self, "mem0_client"):
             # Pass rerank and other kwargs to Mem0 search
@@ -1383,7 +1390,7 @@ class Memory(MemoryCoreMixin):
             try:
                 # Over-fetch when a metadata_filter is present so post-filtering
                 # can still return up to `limit` scoped results.
-                adapter_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+                adapter_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                 search = self.memory_adapter.search_long_term
                 if user_id is not None and getattr(search, "__func__", None) is SqliteMemoryAdapter.search_long_term:
                     kwargs["user_id"] = user_id
