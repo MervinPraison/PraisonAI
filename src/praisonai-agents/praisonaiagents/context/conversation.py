@@ -12,14 +12,14 @@ Implementation follows AGENTS.md protocol-driven design:
 
 import re
 import hashlib
-import logging
+from praisonaiagents._logging import get_logger
 from typing import Dict, List, Any, Optional, Tuple, Set
 from dataclasses import dataclass
 
 from .protocols import ConversationAnalyzerProtocol, ConversationCompactorProtocol, ConversationContext
 from .tokens import estimate_messages_tokens, estimate_message_tokens
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _skip_leading_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

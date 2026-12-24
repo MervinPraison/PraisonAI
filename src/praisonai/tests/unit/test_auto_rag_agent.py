@@ -201,7 +201,19 @@ class TestAutoRagAgentChat:
         result = auto_rag.chat("hi")
         
         assert result == "Hello!"
-        mock_agent.chat.assert_called_once_with("hi")
+        mock_agent.chat.assert_called_once_with("hi", skip_retrieval=True)
+
+    def test_chat_with_an_agent_that_knows_no_skip_retrieval(self):
+        """Any object with a chat() can be wrapped."""
+        from praisonaiagents.agents import AutoRagAgent
+
+        class Echo:
+            rag = None
+
+            def chat(self, message):
+                return message
+
+        assert AutoRagAgent(agent=Echo()).chat("hi") == "hi"
     
     def test_chat_with_retrieval(self):
         """Test chat() performs retrieval when needed."""

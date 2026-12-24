@@ -190,6 +190,19 @@ def test_legacy_session_manager_fallback(project, monkeypatch):
     assert resolve_session("legacy-1").found is False
 
 
+def test_delete_does_not_report_a_legacy_sweep_as_success(project, monkeypatch):
+    """The store refused, so the session is still there."""
+    from praisonai_code.cli.state import session_resolver
+
+    class _RefusingStore:
+        def delete_session(self, session_id):
+            return False
+
+    monkeypatch.setattr(session_resolver, "_store_for", lambda *a, **k: _RefusingStore())
+    monkeypatch.setattr(session_resolver, "_legacy_delete", lambda *a, **k: True)
+    assert session_resolver.delete_session("sess-x") is False
+
+
 def test_delete_reports_store_failure(project, monkeypatch):
     """A store I/O failure on delete is not reported as success (Issue #3133)."""
     from praisonai_code.cli.state import session_resolver
