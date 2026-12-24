@@ -215,6 +215,54 @@ describe('FileMemory', () => {
     expect((await reopened.getAll()).map(e => e.content)).toEqual(['a', 'b', 'c']);
   });
 
+  test.each([
+    { during: 'an add() that hides the entry', deleteIt: false, reopened: ['a2', 'b'] },
+    { during: 'a delete() of the entry', deleteIt: true, reopened: ['b'] },
+  ])('update() during $during saves the right state', async ({ deleteIt, reopened: expected }) => {
+    let finishEmbedding!: () => void;
+    const embedding = new Promise<void>(resolve => { finishEmbedding = resolve; });
+    const embed = async (text: string) => {
+      if (text === 'a2') await embedding;
+      return [1];
+    };
+    const memory = createFileMemory({ filePath: testFilePath, embeddingProvider: { embed, embedBatch: async () => [] } });
+    (memory as any).maxEntries = 1; // Stand-in for the default of 10,000
+    const { id } = await memory.add('a', 'user');
+
+    const update = memory.update(id, 'a2');
+    if (deleteIt) await memory.delete(id);
+    await memory.add('b', 'user');
+    finishEmbedding();
+    await update;
+    expect((await memory.getAll()).map(e => e.content)).toEqual(['b']);
+
+    const reopened = createFileMemory({ filePath: testFilePath });
+    expect((await reopened.getAll()).map(e => e.content).sort()).toEqual(expected);
+  });
+
+  test('an eviction whose write failed is saved by the next add', async () => {
+    const memory = createFileMemory({ filePath: testFilePath, maxEntries: 1 });
+    await memory.add('a', 'user');
+    const appendSpy = jest.spyOn(fs, 'appendFile').mockRejectedValueOnce(new Error('disk full'));
+    try {
+      await expect(memory.add('b', 'user')).rejects.toThrow('disk full');
+    } finally {
+      appendSpy.mockRestore();
+    }
+    await memory.add('c', 'user');
+    expect((await memory.getAll()).map(e => e.content)).toEqual(['c']);
+
+    const reopened = createFileMemory({ filePath: testFilePath });
+    expect((await reopened.getAll()).map(e => e.content)).toEqual(['c']);
+  });
+
+  test('a fractional maxEntries is an upper bound', async () => {
+    const memory = createFileMemory({ filePath: testFilePath, maxEntries: 1.5 });
+    await memory.add('a', 'user');
+    await memory.add('b', 'user');
+    expect((await memory.getAll()).map(e => e.content)).toEqual(['b']);
+  });
+
   test('the default limit hides old entries without deleting them from the file', async () => {
     const saved = Array.from({ length: 10001 }, (_, i) =>
       JSON.stringify({ id: `id${i}`, content: `m${i}`, role: 'user', timestamp: i }) + '\n').join('');

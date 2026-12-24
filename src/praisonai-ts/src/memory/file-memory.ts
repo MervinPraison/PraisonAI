@@ -131,7 +131,14 @@ export class FileMemory {
     }
 
     this.entries.set(id, entry);
-    await this.appendEntries([entry, ...this.evictOldest()]);
+    const evicted = this.evictOldest();
+    try {
+      await this.appendEntries([entry, ...evicted.map(({ id }) => ({ id, deleted: true }) as FileMemoryEntry)]);
+    } catch (error) {
+      // The evictions were not saved: leave them for the next add()
+      for (const old of evicted) old.deleted = false;
+      throw error;
+    }
 
     return entry;
   }
@@ -333,12 +340,17 @@ export class FileMemory {
     return `fmem_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
   }
 
-  /** Hide the oldest entries above the limit; returns the deletion records to save. */
+  /** Drop the oldest entries above the limit; returns those whose deletion is to be saved. */
   private evictOldest(): FileMemoryEntry[] {
     const active = Array.from(this.entries.values()).filter(e => !e.deleted);
-    const evicted = active.slice(0, Math.max(0, active.length - this.maxEntries));
-    for (const entry of evicted) entry.deleted = true;
-    return this.saveEvictions ? evicted.map(({ id }) => ({ id, deleted: true }) as FileMemoryEntry) : [];
+    const evicted = active.slice(0, Math.max(0, Math.ceil(active.length - this.maxEntries)));
+    if (this.saveEvictions) {
+      for (const entry of evicted) entry.deleted = true;
+      return evicted;
+    }
+    // Only hidden: a `deleted` flag would be saved by an update() that is still running
+    for (const { id } of evicted) this.entries.delete(id);
+    return [];
   }
 
   // ============================================================================
