@@ -154,3 +154,25 @@ def test_unavailable_automatic_transcription_is_reported(tmp_path, monkeypatch, 
     assert transcribe_media_path(str(audio)) is None
     owner, = _stt_owner()
     assert "OPENAI_API_KEY" in owner.retry_hint
+
+
+def test_cli_stt_model_reaches_voice_notes_and_the_tool(tmp_path, monkeypatch):
+    """``--stt-model`` applies to both; the default would replace it otherwise."""
+    from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+    from praisonai_bot.tools import audio as audio_mod
+
+    used = []
+    monkeypatch.setattr(audio_mod, "_get_audio_agent", lambda: type("Agent", (), {
+        "transcribe": lambda self, path, model=None: used.append(model) or "hi"})())
+    audio = tmp_path / "voice.ogg"
+    audio.write_bytes(b"OggS")
+
+    caps = BotCapabilities(
+        stt=True, stt_model="openai/whisper-1", access={"admin_users": ["7"]})
+    config = BotHandler._policy_config("t", caps)
+    assert config.metadata["admin_users"] == ["7"]
+    assert _stt.resolve_stt_config(config) == _stt.SttConfig(model="openai/whisper-1")
+
+    tool, = [t for t in BotHandler()._build_tools(caps) if getattr(t, "name", "") == "stt"]
+    assert tool(str(audio)) == "hi"
+    assert used == ["openai/whisper-1"]

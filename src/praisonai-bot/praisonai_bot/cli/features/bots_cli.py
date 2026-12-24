@@ -1041,6 +1041,8 @@ class BotHandler:
             kwargs["allow_bots"] = True
         if isinstance(capabilities.bot_loop_protection, dict):
             kwargs["bot_loop_protection"] = dict(capabilities.bot_loop_protection)
+        if capabilities.stt_model:  # --stt-model also picks the voice note model
+            kwargs.setdefault("metadata", {})["stt"] = {"model": capabilities.stt_model}
         return kwargs
 
     @classmethod
@@ -1373,7 +1375,7 @@ class BotHandler:
         if capabilities.stt:
             try:
                 from praisonai_bot.tools.audio import create_stt_tool
-                stt_tool = create_stt_tool()
+                stt_tool = create_stt_tool(model=capabilities.stt_model)
                 tools.append(stt_tool)
                 logger.info("STT tool enabled")
             except ImportError as e:
