@@ -21,15 +21,15 @@ export function createChat(client: OpenAI, params: Record<string, any> & { strea
 export async function createChat(client: OpenAI, params: any, options?: { signal?: AbortSignal }): Promise<any> {
   if (!(params.tools?.length > 0) || params.reasoning_effort !== undefined) return send(client, params, options);
   const key = `${client.baseURL} ${params.model}`;
-  const noReasoning = { ...params, reasoning_effort: 'none' };
-  if (toolsNeedNoReasoning.has(key)) return send(client, noReasoning, options);
+  const sendWithoutReasoning = () => send(client, { ...params, reasoning_effort: 'none' }, options);
+  if (toolsNeedNoReasoning.has(key)) return sendWithoutReasoning();
   try {
     return await send(client, params, options);
   } catch (error: any) {
     if (error?.status !== 400 || !/function tools with reasoning_effort/i.test(String(error.message))) {
       throw error;
     }
-    const answer = await send(client, noReasoning, options).catch((second: any) => {
+    const answer = await sendWithoutReasoning().catch((second: any) => {
       // A model without the "none" effort refuses this too; the first message is the useful one.
       throw /reasoning.effort/i.test(`${second?.param} ${second?.message}`) ? error : second;
     });
