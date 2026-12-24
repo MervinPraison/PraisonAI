@@ -1256,6 +1256,7 @@ def test_speech_default_model_uses_chat_audio(monkeypatch, use_async):
 
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("USE_LITELLM_PROXY", raising=False)
     audio = SimpleNamespace(data=base64.b64encode(b"AUDIO").decode(), transcript="Hello")
     choice = SimpleNamespace(message=SimpleNamespace(audio=audio), finish_reason="stop")
     calls = []
