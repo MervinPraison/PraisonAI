@@ -180,6 +180,12 @@ def _current_turn_loop_guard(agent):
         return slot[1]
 
 
+def _redacted(exc):
+    """A provider error's text for the log; a 401 echoes part of the key."""
+    from ..secrets import redact_outbound
+    return redact_outbound(str(exc))
+
+
 def _is_fatal_model_error(exc):
     """Invalid model / bad request: re-raise instead of returning ``None`` (#5956)."""
     from ..llm.error_classifier import _is_fatal_model_error as _fatal
@@ -7442,7 +7448,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # LLM keeps its tool messages to itself, so even after a tool
                     # ran only the unanswered user message is left here.
                     self._remove_unanswered_prompt(chat_history_length, normalized_content)
-                    logger.error(f"Custom LLM streaming error: {e}")
+                    logger.error("Custom LLM streaming error: %s", _redacted(e))
                     raise
                     
             else:
@@ -8123,7 +8129,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             finish_reason="error",
                             response_content=str(e),
                         )
-                    logger.error(f"OpenAI streaming error: {e}")
+                    logger.error("OpenAI streaming error: %s", _redacted(e))
                     if not _tools_ran:
                         self._rollback_chat_history_to(chat_history_length)
                     if _tools_ran or _yielded_text or _no_replay:
@@ -8173,7 +8179,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._none_after_failed_turn(e)
                 return "failed"
             # Graceful fallback to non-streaming if streaming fails
-            logger.warning(f"Streaming failed, falling back to regular response: {e}")
+            logger.warning("Streaming failed, falling back to regular response: %s", _redacted(e))
             response = self._stream_fallback_chat(prompt, kwargs, e)
             if response:
                 yield response

@@ -61,10 +61,13 @@ def _responses_error_should_fallback(error: Exception) -> bool:
 
     Authentication failures (401/403, invalid API key) fail the same way on
     both OpenAI APIs. Falling back only doubles the error and hides the cause.
-    Compatibility and availability failures may still fall back.
+    An account without credit is refused on both as well. Compatibility and
+    availability failures may still fall back.
     """
-    from .error_classifier import _extract_status_code
+    from .error_classifier import _extract_status_code, _is_billing_error
 
+    if _is_billing_error(error):
+        return False
     status_code = _extract_status_code(error)
     if status_code in (401, 403) or getattr(error, "code", None) == "invalid_api_key":
         return False
@@ -1840,7 +1843,7 @@ class OpenAIClient:
                 except (FileNotFoundError, ValueError):
                     raise
                 except Exception as e:
-                    if response_failed(raw):
+                    if response_failed(raw) or not _responses_error_should_fallback(e):
                         raise
                     self.logger.warning(f"Responses API streaming failed, falling back: {redact_outbound(str(e))}")
                     # Fall through to Chat Completions streaming
@@ -2023,11 +2026,12 @@ class OpenAIClient:
             return final_response
             
         except Exception as e:
-            from .error_classifier import _is_fatal_model_error
+            from .error_classifier import _is_billing_error, _is_fatal_model_error
             from .llm import LLMResponseError
-            if isinstance(e, LLMResponseError) or response_failed(raw) or _is_fatal_model_error(e):
+            if (isinstance(e, LLMResponseError) or response_failed(raw)
+                    or _is_fatal_model_error(e) or _is_billing_error(e)):
                 raise
-            self.logger.error(f"Error in stream processing: {e}")
+            self.logger.error(f"Error in stream processing: {redact_outbound(str(e))}")
             return None
     
     async def process_stream_response_async(
@@ -2140,7 +2144,7 @@ class OpenAIClient:
                 except (FileNotFoundError, InterruptedError, ValueError):
                     raise
                 except Exception as e:
-                    if response_failed(raw):
+                    if response_failed(raw) or not _responses_error_should_fallback(e):
                         raise
                     self.logger.warning(f"Responses API async streaming failed, falling back: {redact_outbound(str(e))}")
                     # Fall through to Chat Completions streaming
@@ -2322,11 +2326,12 @@ class OpenAIClient:
         except InterruptedError:
             raise
         except Exception as e:
-            from .error_classifier import _is_fatal_model_error
+            from .error_classifier import _is_billing_error, _is_fatal_model_error
             from .llm import LLMResponseError
-            if isinstance(e, LLMResponseError) or response_failed(raw) or _is_fatal_model_error(e):
+            if (isinstance(e, LLMResponseError) or response_failed(raw)
+                    or _is_fatal_model_error(e) or _is_billing_error(e)):
                 raise
-            self.logger.error(f"Error in async stream processing: {e}")
+            self.logger.error(f"Error in async stream processing: {redact_outbound(str(e))}")
             return None
 
     def _track_token_usage(self, response: Any, model: str, agent_name: Optional[str] = None) -> None:
@@ -2427,7 +2432,7 @@ class OpenAIClient:
                     raise
                 if not _responses_error_should_fallback(e):
                     self.logger.error(
-                        "Responses API authentication failed: %s",
+                        "Responses API request refused: %s",
                         redact_outbound(str(e)),
                     )
                     raise
@@ -2504,7 +2509,7 @@ class OpenAIClient:
                     raise
                 if not _responses_error_should_fallback(e):
                     self.logger.error(
-                        "Responses API authentication failed: %s",
+                        "Responses API request refused: %s",
                         redact_outbound(str(e)),
                     )
                     raise

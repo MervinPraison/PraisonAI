@@ -495,7 +495,16 @@ _AMBIGUOUS_STATUS_CODES = frozenset({400})
 # Provider error codes for an unfunded / disabled account (OpenAI-style).
 _BILLING_CODES = frozenset({
     "insufficient_quota", "billing_not_active", "billing_hard_limit_reached",
+    "credit_balance_exhausted",
 })
+
+
+def _is_billing_error(error: BaseException) -> bool:
+    """True when the provider's structured error code says the account cannot pay."""
+    return any(
+        isinstance(value, str) and value.lower() in _BILLING_CODES
+        for value in (getattr(error, "code", None), getattr(error, "type", None))
+    )
 
 
 def _refine_ambiguous_category(error: Exception) -> Optional[ErrorCategory]:
@@ -516,10 +525,8 @@ def _classify_by_type_and_code(error: Exception) -> Optional[ErrorCategory]:
     """
     # 0. Exhausted credit arrives as a 429 but never succeeds on retry; the
     #    provider's structured error code says so (not the message text).
-    for attr in ("code", "type"):
-        value = getattr(error, attr, None)
-        if isinstance(value, str) and value.lower() in _BILLING_CODES:
-            return ErrorCategory.PERMANENT
+    if _is_billing_error(error):
+        return ErrorCategory.PERMANENT
 
     # 1. HTTP status code is the most stable signal across providers.
     status_code = _extract_status_code(error)
