@@ -16,6 +16,7 @@ def _agent(monkeypatch, fail_with):
         yield ""
 
     monkeypatch.setattr(agent.llm_instance, "get_response_stream", stream)
+    monkeypatch.setattr(agent, "_stream_fallback_chat", lambda *_args: None)
     return agent
 
 

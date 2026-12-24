@@ -196,6 +196,20 @@ def test_steering_during_a_tool_reaches_the_next_request(stub, mode, route):
     assert "focus on cost" in str(REQUESTS[1][1])
 
 
+def test_steering_during_the_last_tool_reaches_the_final_answer_of_a_fallback(stub):
+    STATE.update(reject_stream=True, tool_rounds=5)
+
+    def lookup(query: str) -> str:
+        """Look something up (while the user steers)."""
+        agent.steer("focus on cost")
+        return "found it"
+
+    agent = _agent("litellm_chat", stub, tools=[lookup], message_steering=True,
+                   execution=ExecutionConfig(max_steps=1))
+    _turn(agent, "stream")
+    assert "tools" not in REQUESTS[-1][1] and "focus on cost" in str(REQUESTS[-1][1])
+
+
 # --- display callbacks --------------------------------------------------------------
 
 @pytest.fixture
@@ -219,6 +233,14 @@ def test_tool_call_callback_fires_once_per_tool(stub, mode, route, display_event
     STATE["tool_rounds"] = 3
     assert _turn(_agent(route, stub, tools=[_counting_lookup([])]), mode) == "hello"
     assert [kw.get("tool_name") for k, kw in display_events if k == "tool_call"] == ["lookup"] * 3
+
+
+@pytest.mark.parametrize("mode,route", _on_litellm("chat", "achat"))
+def test_verbose_output_does_not_fire_the_tool_call_callback_again(stub, mode, route, display_events):
+    agent = _agent(route, stub, tools=[_counting_lookup([])])
+    agent.verbose = agent.llm_instance.verbose = True
+    assert _turn(agent, mode) == "hello"
+    assert [kw.get("tool_name") for k, kw in display_events if k == "tool_call"] == ["lookup"]
 
 
 # --- retrieval ------------------------------------------------------------------------
@@ -301,6 +323,22 @@ def test_knowledge_store_without_user_scope(stub, mode, route, user, searched):
     assert _ask(agent, mode, "where is the office?") == "hello"
     assert bool(knowledge.queries) == searched
     assert ("the office is in Leeds" in str(REQUESTS[0][1])) == searched
+
+
+def test_a_team_without_a_named_user_searches_a_store_without_user_scope(stub):
+    """The team gives its agents its own user id, so the agent's earlier choice no longer counts."""
+    from praisonaiagents import AgentTeam, Task
+
+    class AgentScoped(_Knowledge):
+        def search(self, query, agent_id=None):
+            return super().search(query, agent_id=agent_id)
+
+    knowledge = AgentScoped()
+    agent = _agent("openai_client", stub, knowledge=knowledge, memory={"user_id": "alice"})
+    AgentTeam(agents=[agent], tasks=[Task(description="answer", agent=agent)])
+    assert agent.user_id == "praison"
+    assert _ask(agent, "chat", "where is the office?") == "hello"
+    assert knowledge.queries
 
 
 @pytest.mark.parametrize("mode,route", _cells())

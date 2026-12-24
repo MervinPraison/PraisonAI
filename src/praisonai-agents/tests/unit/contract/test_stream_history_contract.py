@@ -139,3 +139,41 @@ def test_a_tool_that_asks_its_own_streaming_agent_sends_no_open_tool_call(stub, 
         for call, reply in zip(messages, messages[1:]):
             if call.get("tool_calls"):
                 assert reply["role"] == "tool", [m["role"] for m in messages]
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
+def test_an_exit_in_a_later_tool_round_keeps_the_finished_round(stub, error):  # noqa: F811
+    STATE["tool_rounds"] = 2
+    runs = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        runs.append(query)
+        if len(runs) == 2:
+            _finish_other_turn(agent)
+            raise error()
+        return "found it"
+
+    agent = _with_history(_agent("openai_client", stub, tools=[lookup]))
+    with pytest.raises(error):
+        _turn(agent, "stream")
+    roles = [m["role"] for m in agent.chat_history]
+    assert roles == ["user", "assistant", "user", "assistant", "tool", "user", "assistant"]
+    assert agent.chat_history[-2:] == OTHER
+
+
+def test_a_stream_that_falls_back_stores_its_prompt_and_steering_once(stub, monkeypatch):  # noqa: F811
+    STATE["reject_stream"] = True
+    stored = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return _turn(agent, "chat", "inner question") if len(REQUESTS) == 2 else "found it"
+
+    agent = _agent("openai_client", stub, tools=[lookup], message_steering=True)
+    monkeypatch.setattr(agent, "_persist_message",
+                        lambda role, content, *a, **k: role == "user" and stored.append(content))
+    agent.steer("focus on cost")
+    assert _turn(agent, "stream") == "hello"
+    assert len(stored) == 3 and stored[0] == "go" and "focus on cost" in stored[1], stored
+    assert stored[2] == "inner question" and "focus on cost" in str(REQUESTS[1])

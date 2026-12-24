@@ -4206,7 +4206,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 if verbose:
                                     display_message = f"Agent {agent_name} called function '{tool_call_obj.function_name}' with arguments: {tool_call_obj.arguments}\n"
                                     display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
-                                    _get_display_functions()['display_tool_call'](display_message, console=self.console)
+                                    _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
 
                                 notify_tool_call(
                                     tool_call_obj.function_name, tool_call_obj.arguments, tool_result)
@@ -4989,7 +4989,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                     logger.debug("[TOOL_EXEC_DEBUG] Tool returned no output")
                                 
                                 logger.debug(f"[TOOL_EXEC_DEBUG] About to display tool call with message: {display_message}")
-                                _get_display_functions()['display_tool_call'](display_message, console=self.console)
+                                _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
                             
                             # Always trigger callback for status output (even when verbose=False)
                             notify_tool_call(function_name, arguments, tool_result)
@@ -6299,6 +6299,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # get_response and get_response_async already perform -- the
                     # stream path was the only one that skipped it.
                     if stall_reason and tool_call_count:
+                        inject_steering(messages, steering_drain)
                         final_text = self._finalise_on_limit(
                             messages, "", temperature=temperature,
                             wrap_up_prompt=self.TOOL_LOOP_STALL_PROMPT, agent_name=agent_name,
@@ -6679,7 +6680,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if verbose:
                                 display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
                                 display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
-                                _get_display_functions()['display_tool_call'](display_message, console=self.console)
+                                _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
                             notify_tool_call(function_name, arguments, tool_result)
 
                             # Append tool result
@@ -7045,7 +7046,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 display_message += f"Function returned: {tool_result}"
                             else:
                                 display_message += "Function returned no output"
-                            _get_display_functions()['display_tool_call'](display_message, console=self.console)
+                            _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
                         notify_tool_call(function_name, arguments, tool_result)
                         # Check for multimodal tool results FIRST (including Ollama VLMs)
                         if self._try_append_multimodal_tool_result(

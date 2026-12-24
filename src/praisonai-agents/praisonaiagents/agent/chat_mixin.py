@@ -75,6 +75,8 @@ def _turn_error(turns, agent):
 # Agent whose streamed turn already records agent_start/agent_end, set while its
 # non-streaming chat() fallback runs so that turn is not recorded twice.
 _stream_traced_agent = contextvars.ContextVar("praisonai_stream_traced_agent", default=None)
+# The same agent, if that stream has also stored the turn's prompt and steering notes.
+_stream_stored_prompt = contextvars.ContextVar("praisonai_stream_stored_prompt", default=None)
 # Per-call ``(agent, tool_choice, seed)`` for the OpenAI-native route, bound around its
 # dispatch so the call arguments reach the dispatcher without being stored on a shared
 # Agent. Keyed by agent so a nested agent run from a tool does not inherit them.
@@ -3248,6 +3250,13 @@ class ChatMixin:
             self._append_to_chat_history(note)
             self._persist_message("user", note["content"])
 
+    def _persist_prompt(self, content):
+        """Store the prompt of a chat() turn, unless the stream it replaces already did."""
+        if _stream_stored_prompt.get() is self:
+            _stream_stored_prompt.set(None)  # a turn started by one of its tools stores its own
+        else:
+            self._persist_message("user", content)
+
     @staticmethod
     def _prompt_with_steering(prompt, notes):
         """Fold the notes of a rolled-back stream into the prompt, as chat() does."""
@@ -5359,8 +5368,7 @@ class ChatMixin:
                 # Add user message to chat history BEFORE LLM call so handoffs can access it
                 # Use atomic check-then-act to prevent TOCTOU race conditions
                 if self._add_to_chat_history_if_not_duplicate("user", normalized_content):
-                    # Persist user message to DB
-                    self._persist_message("user", normalized_content)
+                    self._persist_prompt(normalized_content)
                 
                 try:
                     # --- Proactive Context Budget Management (sync custom LLM path) ---
@@ -5555,8 +5563,7 @@ class ChatMixin:
                 # lets a concurrent turn's user message be mistaken for this turn's
                 # own duplicate, silently dropping this user turn from the record.
                 if self._add_to_chat_history_if_not_duplicate("user", normalized_content):
-                    # Persist user message to DB (OpenAI path)
-                    self._persist_message("user", normalized_content)
+                    self._persist_prompt(normalized_content)
 
                 reflection_count = 0
                 start_time = time.time()
@@ -7194,7 +7201,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Once the caller sees text or a local tool starts, replay is unsafe.
         _yielded_text = False
         _tools_ran = False
-        _round_open = False  # calls are in the history without all their replies
+        _round_open = False  # a round's calls have run without all their replies stored
+        _own_prompt = None  # the user message this stream added to the history
         _no_replay = False
         _steering_notes = []  # taken from the queue; a fallback request needs them again
         # Final text of a completed stream; the after-turn pipeline runs once,
@@ -8158,16 +8166,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         raise
                     # Fall back to simulated streaming (preserving newlines/indentation)
                     response = self._stream_fallback_chat(
-                        self._prompt_with_steering(prompt, _steering_notes), kwargs, e)
+                        self._prompt_with_steering(prompt, _steering_notes), kwargs, e, _own_prompt is not None)
                     if response:
                         tokens = re.findall(r'\S+\s*|\s+', str(response))
                         chunk_size = max(1, len(tokens) // 20)
                         for i in range(0, len(tokens), chunk_size):
                             yield "".join(tokens[i:i + chunk_size])
                 except BaseException:
-                    # Ctrl-C or an exit inside a tool: a provider would refuse the calls
-                    # without a reply in every later turn. Finished rounds stay.
-                    if _round_open:
+                    # Ctrl-C or an exit inside a tool. The open round is not in the history
+                    # yet; finished rounds stay, and a prompt nothing answered goes.
+                    if _round_open and _tool_round == 1:
                         self._remove_from_chat_history(_own_messages)
                     raise
                 finally:
@@ -8210,7 +8218,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # Graceful fallback to non-streaming if streaming fails
             logger.warning("Streaming failed, falling back to regular response: %s", _redacted(e))
             response = self._stream_fallback_chat(
-                self._prompt_with_steering(prompt, _steering_notes), kwargs, e)
+                self._prompt_with_steering(prompt, _steering_notes), kwargs, e, _own_prompt is not None)
             if response:
                 yield response
         finally:
@@ -8220,7 +8228,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if _finished_text is not None:
             self._finish_stream_turn(prompt, _finished_text, _turn_started)
 
-    def _stream_fallback_chat(self, prompt: str, kwargs: Dict[str, Any], streaming_error: BaseException) -> Optional[str]:
+    def _stream_fallback_chat(self, prompt: str, kwargs: Dict[str, Any], streaming_error: BaseException,
+                              prompt_stored: bool = False) -> Optional[str]:
         """Run the non-streaming ``chat()`` after a streaming attempt failed.
 
         ``start(stream=True)`` hands ``_start_stream_impl`` the caller's raw
@@ -8293,6 +8302,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # The streamed turn already records agent_start/agent_end; keep chat()
         # from recording the same turn a second time.
         _traced = _stream_traced_agent.set(self)
+        _stored = _stream_stored_prompt.set(self if prompt_stored else None)
         try:
             return self.chat(prompt, **fallback_kwargs)
         except Exception as fallback_error:
@@ -8308,6 +8318,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             raise fallback_error from streaming_error
         finally:
             _stream_traced_agent.reset(_traced)
+            _stream_stored_prompt.reset(_stored)
 
     def _create_llm_summarize_function(self, *, sync_rate_limit=False):
         """
