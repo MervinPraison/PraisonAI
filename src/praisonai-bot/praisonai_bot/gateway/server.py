@@ -12981,18 +12981,19 @@ class WebSocketGateway:
         )
         if sender in blocked:
             return True
-        platform = str(old_ch.get("platform") or name).lower()
         store = getattr(self._channel_bots.get(name), "_pairing_store", None)
-        try:
-            paired = (store or self.pairing_store).is_paired(sender, platform)
-        except Exception as e:
-            logger.warning("Pairing lookup failed on channel '%s': %s", name, e)
-            paired = False
-        old_admits, new_admits = (
-            self._channel_admits(platform, ch, sender, chat_id, paired)
-            for ch in (old_ch, new_ch)
-        )
-        return old_admits and not new_admits
+
+        def admits(ch_cfg: Dict[str, Any]) -> bool:
+            # A reload can change the platform, so each config has its own rule.
+            platform = str(ch_cfg.get("platform") or name).lower()
+            try:
+                paired = (store or self.pairing_store).is_paired(sender, platform)
+            except Exception as e:
+                logger.warning("Pairing lookup failed on channel '%s': %s", name, e)
+                paired = False
+            return self._channel_admits(platform, ch_cfg, sender, chat_id, paired)
+
+        return admits(old_ch) and not admits(new_ch)
 
     def _stop_revoked_runs(
         self, old_cfg: Dict[str, Any], new_cfg: Dict[str, Any]
