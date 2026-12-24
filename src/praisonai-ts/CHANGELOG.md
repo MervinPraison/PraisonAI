@@ -46,6 +46,8 @@ upgrade.
 - Tools keep their parameters when the `ai` package (4, 5, 6 or 7) is installed.
 - `new MCP(url)` connects to streamable HTTP servers instead of hanging, and
   sends the `headers` you give it.
+- `createComputerUseAgent()` gives the model its tools under their own names, and
+  the Pinecone store keeps the `content` of a document. Both used to be lost.
 - arXiv search finds papers for several words, quoted titles and field prefixes
   such as `cat:cs.AI`. These used to match nothing.
 
