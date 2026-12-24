@@ -336,7 +336,9 @@ class AutoRagAgent:
                 query=message,
                 top_k=top_k or self.config.top_k,
                 hybrid=hybrid if hybrid is not None else self.config.hybrid,
-                rerank=rerank if rerank is not None else self.config.rerank,
+                # Off is only this config's default: leave the choice to the
+                # agent's own retrieval settings unless rerank was asked for.
+                rerank=rerank if rerank is not None else (self.config.rerank or None),
                 user_id=effective_user_id,
             )
             

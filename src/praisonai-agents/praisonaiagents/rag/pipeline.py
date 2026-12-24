@@ -150,22 +150,16 @@ class RAG:
         
         return self._llm
 
-    def _resolve_retrieval_overrides(
-        self, kwargs: Optional[Dict[str, Any]] = None
-    ) -> tuple:
+    def _resolve_retrieval_overrides(self, kwargs: Dict[str, Any]) -> tuple:
         """Split ``top_k``/``rerank`` out of ``kwargs`` (avoid duplicate args).
 
         ``rerank`` stays ``None`` when omitted, so the backend keeps its own default.
         """
-        kw = dict(kwargs or {})
+        kw = dict(kwargs)
         top_k = kw.pop("top_k", None)
         rerank = kw.pop("rerank", None)
         eff_top_k = self.config.top_k if top_k is None else top_k
         return eff_top_k, rerank, kw
-
-    def _search_limit(self, want: int, rerank: Optional[bool]) -> int:
-        """``limit`` for ``Knowledge.search``: a wider pool when it is reranked."""
-        return want * 4 if self._reranked(rerank) else want
 
     def _retrieve(
         self,
@@ -189,32 +183,21 @@ class RAG:
         Returns:
             List of search results
         """
-        search_kwargs = dict(kwargs)
-        if top_k is None and "top_k" in search_kwargs:
-            top_k = search_kwargs.pop("top_k")
-        else:
-            search_kwargs.pop("top_k", None)
-        if rerank is None and "rerank" in search_kwargs:
-            rerank = search_kwargs.pop("rerank")
-        else:
-            search_kwargs.pop("rerank", None)
-
         want = self.config.top_k if top_k is None else top_k
-        candidates = self._search_limit(want, rerank)
-        if search_kwargs.get("limit") is None:
-            search_kwargs["limit"] = candidates
+        # Fetch a wider pool when it is reranked; _rerank cuts it to top_k.
+        candidates = want * 4 if self._reranked(rerank) else want
+        if kwargs.get("limit") is None:
+            kwargs["limit"] = candidates
+        if rerank is not None:
+            kwargs["rerank"] = rerank
 
-        search_call = dict(
+        results = self.knowledge.search(
             query=query,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
-            **search_kwargs,
+            **kwargs,
         )
-        if rerank is not None:
-            search_call["rerank"] = rerank
-
-        results = self.knowledge.search(**search_call)
         
         # Handle different result formats
         if isinstance(results, dict):
@@ -413,10 +396,6 @@ class RAG:
         # would otherwise see (and permanently "restore") each other's values.
         eff_top_k = self.config.top_k if top_k is None else top_k
         
-        extra = dict(kwargs)
-        extra.pop("top_k", None)
-        extra.pop("rerank", None)
-
         # 1. Retrieve
         results = self._retrieve(
             query=query,
@@ -426,7 +405,7 @@ class RAG:
             filters=filters,
             top_k=eff_top_k,
             rerank=rerank,
-            **extra,
+            **kwargs,
         )
         
         # 2. Rerank (optional)

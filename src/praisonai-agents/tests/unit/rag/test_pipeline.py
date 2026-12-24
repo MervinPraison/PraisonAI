@@ -260,6 +260,17 @@ class TestRAGPipeline:
         assert knowledge.search.call_args.kwargs["rerank"] is rerank
         assert result.metadata["reranked"] is rerank
 
+    @pytest.mark.parametrize("config, call, sent", [
+        ({}, {}, None), ({"rerank": True}, {}, True), ({}, {"rerank": False}, False),
+    ])
+    def test_auto_rag_agent_keeps_the_backend_rerank_default(self, config, call, sent):
+        from praisonaiagents.agents.auto_rag_agent import AutoRagAgent
+
+        rag, knowledge = self._backend_rerank_rag(True)
+        agent = MagicMock(rag=rag)
+        AutoRagAgent(agent=agent, retrieval_policy="always", **config).chat("q", **call)
+        assert knowledge.search.call_args.kwargs.get("rerank") is sent
+
     def test_backend_rerank_requests_a_wider_pool(self):
         from praisonaiagents.rag.pipeline import RAG
         from praisonaiagents.rag.models import RAGConfig
