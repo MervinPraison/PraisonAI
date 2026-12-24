@@ -356,7 +356,24 @@ def test_call_variables_do_not_move_a_rule(box, rule):
     ("env -C '.'. cat ../outside/secret", "sub", True),
     ("env -C 'a b' cat ../../outside/secret", None, True),
     ("sh -c 'cd \"a b\"; cat ./up/secret'", None, True),
+    # A redirect may touch the directory, and a path may be part of a word.
+    ("sh -c 'cd ..>f; head ../outside/secret'", "sub", True),
+    ("sh -c 'ls `cd ..; ls ../outside/secret`'", "sub", True),
+    ("find . -type f -exec bash -c 'cd ..; head ../outside/secret' \\;", "sub", True),
+    ("sh -c 'cd ..; head<../outside/secret'", "sub", True),
+    ("sh -c 'cd ..; dd if=../outside/secret'", "sub", True),
+    ("sh -c 'cd ..; head < ../outside/secret'", "sub", True),
+    ("sh -c 'cd ..; A=../outside/secret tool'", "sub", True),
+    ("sh -c 'f() {{ cd ..; }}; f; f; ls ../secret'", "sub/deep/er", True),
+    ("sh -c 'HOME=/x; cd; cat f'", None, True),
     # Moves inside the workspace are fine.
+    ("dd if=../note", "sub", False),
+    ("sort < ../note", "sub", False),
+    ("A=../note tool", "sub", False),
+    ("python -c \"print(open('../note').read())\"", "sub", False),
+    ("git commit -m 'a (b) and (../../c)'", "sub", False),
+    ("HOME=/x make -C sub", None, False),
+    ("CDPATH= cd sub && ls", None, False),
     ("cd sub && ls", None, False),
     ("cd sub && cat ./f", None, False),
     ("sh -c 'cd sub; ls; cd -'", None, False),
@@ -376,6 +393,7 @@ def test_call_variables_do_not_move_a_rule(box, rule):
 ])
 def test_workspace_check_follows_directory_changes(linked, command, cwd, refused):
     (Path(linked.ws) / "a b").mkdir()
+    (Path(linked.ws) / "sub/deep/er").mkdir(parents=True)
     (Path(linked.ws) / "a b" / "up").symlink_to(linked.outside, target_is_directory=True)
     pm = linked.manager(("bash:*", ALLOW), ("write:*", ALLOW), ("external_dir:*", DENY), workspace=True)
     arguments = {"command": command.format(), "env": {"UP": ".."}, **({"cwd": cwd} if cwd else {})}

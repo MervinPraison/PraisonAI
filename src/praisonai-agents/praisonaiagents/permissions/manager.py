@@ -117,7 +117,7 @@ _CD_HOME_RE = re.compile(r"((?:^|[\s;&|({])cd)(?=\s*\d?[;&|)<>\n])")  # ``cd`` a
 _RUNS_TEXT_RE = re.compile(r"(?:^|[\s/;&|(])(?:\w*sh|powershell|su|eval|trap|env)\s")
 # What may hide, repeat or reorder a move: paths are then judged from the root too.
 _HIDDEN_MOVE_RE = re.compile(
-    r"[$`*?\[{]|~[-+]|[^\s=:;&|()<>,`/]\.\.|\(\s*\)|(?:^|[\s;&|(])\.\s|\.chdir|pardir"
+    r"[$`*?\[{]|~[-+]|[^\s=:;&|()<>,`/]\.\.|\(\s*\)\s*[\w{(\[#]|(?:^|[\s;&|(])\.\s|\.chdir|pardir"
     r"|\b(?:while|until|for|select|function|eval|source|trap|alias|xargs|(?:exec|ok)dir)\b"
 )
 
@@ -149,6 +149,12 @@ class _RunDirs:
             re.sub(q, lambda m: re.sub(r"\s", "\0", m[0]), command).translate(_NO_QUOTES)
             for q in quoted
         )
+        self.upward = [  # ``../x``, also in ``if=../x`` or ``< ../x``, but not in a quoted sentence
+            word for token in (next(iter(texts)) if start != root else "").split()
+            if "\0" not in token.partition("..")[0]
+            for word in re.split(r"[=:;&|()<>,`@{\[+]", token.replace("\0", " "))
+            if ".." in word and word[0] != "/"
+        ]
         # A shell keeps the links in ``PWD`` for ``cd ..``.
         pwd = env.get("PWD", "") if ".." in command else start
         if os.path.isabs(pwd) and _real(pwd) == _real(start):
@@ -189,15 +195,17 @@ class _RunDirs:
                 self._seen.append(key)
                 moving = False
         if moves and (
-            env.get("CDPATH") or env.get("OLDPWD") or re.search(r"\b(?:HOME|\w*PWD|CDPATH)=", command)
+            env.get("CDPATH") or env.get("OLDPWD") or re.search(r"\bCDPATH=[^\s;&|]", command)
+            # These only change ``..``, ``~``, ``cd -`` and ``cd`` alone.
+            or (re.search(r"\b(?:HOME|\w*PWD)=", command)
+                and re.search(r"\.\.|~|\bcd\s*\d?[-;&|)<>\n'\"#]", command))
         ):
             self.unknown = True
 
     def of(self, path: str) -> List[str]:
         """Return where *path* may start from: not from a place only it leads to."""
         key = posixpath.normpath(path)
-        once = self._seen.count(key) == 1
-        return [d for d, via in self.dirs.items() if not (once and key in via)]
+        return [d for d, via in self.dirs.items() if key not in via or self._seen.count(key) > 1]
 
 
 class PermissionManager:
@@ -839,20 +847,13 @@ class PermissionManager:
                     if (res := denied(ext, "", None)) is not None:
                         return res, run
             for op in parse_command(command):
-                bases: List[Optional[str]] = [None]
                 words = [op.executable, *op.args, *op.write_targets]
-                bases += [
-                    d for d in fold_dirs
-                    if any(_folds_to_another_file(w, env, d) for w in words)
-                ]
-                for base in bases:
+                for base in [None, *(
+                    d for d in fold_dirs if any(_folds_to_another_file(w, env, d) for w in words)
+                )]:
                     executable, *args = _resolve_shell_words([op.executable, *op.args], env, base)
-                    resolved = replace(
-                        op,
-                        executable=executable,
-                        args=args,
-                        write_targets=[_resolve_shell_word(p, env, base) for p in op.write_targets],
-                    )
+                    resolved = replace(op, executable=executable, args=args)
+                    resolved.write_targets = [_resolve_shell_word(p, env, base) for p in op.write_targets]
                     targets = [(prefix + resolved.command_string, prefix + op.command_string)]
                     targets += [
                         (f"write:{p}", f"write:{w}")
@@ -888,12 +889,11 @@ class PermissionManager:
 
     def _external_dirs(self, path: str, dirs: List[str]) -> List[str]:
         """Return the distinct ``external_dir:`` targets of *path* from *dirs*."""
-        found = (self._external_dir_target(path, d) for d in dirs)
-        return list(dict.fromkeys(ext for ext in found if ext is not None))
+        return list(dict.fromkeys(filter(None, (self._external_dir_target(path, d) for d in dirs))))
 
     def _moved_outside(self, run: _RunDirs) -> List[str]:
-        """Return the targets for the directories a command moves to."""
-        found = []
+        """Return the targets for the directories a command moves to or reaches up to."""
+        found = [ext for word in run.upward for ext in self._external_dirs(word, run.of(word))]
         for folder in run.outside:
             found += self._external_dirs(os.path.join(folder, "_"), [folder])
         if run.unknown:
