@@ -1168,7 +1168,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         )
         
         # Extract values from resolved memory config
-        _user_id = "praison"
+        _user_id, _user_named = "praison", False
         _memory_config = None
         _embedder = None
         if _memory_config_resolved is not None:
@@ -1176,6 +1176,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 # db() instance - pass through
                 _memory_config = {"db_instance": _memory_config_resolved}
             elif MultiAgentMemoryConfig and isinstance(_memory_config_resolved, MultiAgentMemoryConfig):
+                _user_named = bool(_memory_config_resolved.user_id)
                 _user_id = _memory_config_resolved.user_id or "praison"
                 _memory_config = _memory_config_resolved.config
                 _embedder = _memory_config_resolved.embedder
@@ -1258,6 +1259,9 @@ class AgentTeam(SpawnAnnounceProtocol):
         # Pass user_id and autonomy to each agent
         for agent in agents:
             agent.user_id = self.user_id
+            # An agent that named its user never searches knowledge without a user.
+            if hasattr(agent, "_user_named"):  # a member of another class may not have it
+                agent._user_named = _user_named or agent._user_named
             # Propagate autonomy config to agents that don't already have it
             if self._autonomy is not None and self._autonomy is not False:
                 if not agent.autonomy_enabled:

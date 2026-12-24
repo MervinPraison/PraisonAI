@@ -427,7 +427,7 @@ def display_instruction(message: str, console=None, agent_name: str = None, agen
     if get_logger().getEffectiveLevel() == logging.DEBUG:
         _safe_console_print(console, Panel.fit(Text(message, style="bold blue"), title="Instruction", border_style="cyan"))
 
-def display_tool_call(message: str, console=None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, elapsed_time: float = None, success: bool = True):
+def display_tool_call(message: str, console=None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, elapsed_time: float = None, success: bool = True, notify: bool = True, agent_name: str = None):
     """Display tool call information in PraisonAI's unique timeline format.
     
     Uses ▸ prefix, inline timing [X.Xs], and status icons ✓/✗ for a clean,
@@ -441,6 +441,8 @@ def display_tool_call(message: str, console=None, tool_name: str = None, tool_in
         tool_output: Output from the tool (if available)
         elapsed_time: Time taken for tool execution in seconds
         success: Whether the tool call succeeded
+        notify: False when the caller fires the ``tool_call`` callback itself
+        agent_name: The agent that ran the tool, for the callback
     """
     logger.debug(f"display_tool_call called with message: {repr(message)}")
     if not message or not message.strip():
@@ -450,15 +452,17 @@ def display_tool_call(message: str, console=None, tool_name: str = None, tool_in
     logger.debug(f"Cleaned message in display_tool_call: {repr(message)}")
     
     # Execute synchronous callbacks (always, even when console is None)
-    execute_sync_callback(
-        'tool_call',
-        message=message,
-        tool_name=tool_name,
-        tool_input=tool_input,
-        tool_output=tool_output,
-        elapsed_time=elapsed_time,
-        success=success,
-    )
+    if notify:
+        execute_sync_callback(
+            'tool_call',
+            message=message,
+            tool_name=tool_name,
+            tool_input=tool_input,
+            tool_output=tool_output,
+            elapsed_time=elapsed_time,
+            success=success,
+            agent_name=agent_name,
+        )
     
     # Only print if console is provided (verbose mode)
     if console is not None:

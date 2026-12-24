@@ -138,10 +138,6 @@ _OutputT = TypeVar("_OutputT", bound="BaseModel")
 class ExecutionMixin:
     """Mixin providing execution methods for the Agent class."""
 
-    def _safe_sleep(self, duration: float) -> None:
-        """Synchronous sleep - safe for sync contexts only."""
-        time.sleep(duration)
-
     def generate_task(self) -> 'Task':
         """Generate a Task object from the agent's instructions"""
         from ..task.task import Task
@@ -274,13 +270,17 @@ class ExecutionMixin:
                 completion_promise = auto_config.get('completion_promise')
                 clear_context = auto_config.get('clear_context', False)
                 
-                return await self.run_autonomous_async(
-                    prompt=prompt,
-                    max_iterations=max_iterations,
-                    timeout_seconds=timeout,
-                    completion_promise=completion_promise,
-                    clear_context=clear_context,
-                )
+                # The scope also stops the achat() turns that the loop starts.
+                from .chat_mixin import _stop_scope
+                cancel = kwargs.get('cancel_token')
+                with _stop_scope(cancel) if cancel is not None else nullcontext():
+                    return await self.run_autonomous_async(
+                        prompt=prompt,
+                        max_iterations=max_iterations,
+                        timeout_seconds=timeout,
+                        completion_promise=completion_promise,
+                        clear_context=clear_context,
+                    )
             else:
                 # Caller mode: single achat() call, wrapper-equivalent
                 import time as time_module
@@ -2130,7 +2130,14 @@ Write the complete compiled report:"""
         # Retry loop with exponential backoff
         for attempt in range(retry_policy.max_attempts):
             try:
-                result = await self._execute_tool_async_impl(function_name, arguments, tool_call_id, tools_override)
+                # Same scope as the sync path (_execute_tool_impl): hooks run outside it.
+                policy = getattr(self, "_policy", None)
+                if policy is None:
+                    result = await self._execute_tool_async_impl(function_name, arguments, tool_call_id, tools_override)
+                else:
+                    from ..tools.url_safety import egress_policy_scope
+                    with egress_policy_scope(policy):
+                        result = await self._execute_tool_async_impl(function_name, arguments, tool_call_id, tools_override)
                 raw_error_type = None
                 if isinstance(result, dict):
                     result.pop("_praison_raised", None)

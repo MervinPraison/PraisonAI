@@ -236,7 +236,7 @@ class Session:
 
         agent = AgentClass(**agent_kwargs)
         if self._user_named:
-            agent.user_id = self.user_id
+            agent.user_id, agent._user_named = self.user_id, True
         
         agent_key = f"{name}:{role}"
         
