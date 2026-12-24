@@ -433,6 +433,23 @@ def test_sanitised_legacy_json_export_is_valid_json(tmp_path, monkeypatch, level
     assert out["events"][0]["data"] == {"[redacted:path:1]": "caf\u00e9"}
 
 
+def test_usage_totals_stay_numbers():
+    usage = {"total_tokens": 123456789, "cached_tokens": 12345678.0, "tokens_used": 12345678,
+             "promptTokenCount": 12345678, "token_usage": 12345678}
+    out = redact_transcript({"metadata": {"usage": usage}})
+    assert out == {"metadata": {"usage": usage}}
+
+
+@pytest.mark.parametrize("name", ["password", "api_token", "token", "tokensecret", "tokens_password", "tokens_api_key"])
+def test_long_numbers_under_a_secret_name_are_masked(name):
+    assert redact_transcript({"a": {name: 12345678}}) == {"a": {name: "[redacted:secret:1]"}}
+
+
+def test_a_registered_value_is_masked_under_a_usage_name():
+    out = redact_transcript({"total_tokens": 123456789}, extra_secrets=["123456789"])
+    assert out == {"total_tokens": "[redacted:secret:1]"}
+
+
 @pytest.mark.parametrize("text", [
     "a" * 100_000 + " " + "token" * 20_000 + " token='" + "= " * 50_000,
     "'" + "token" * 20_000 + '"token" ' * 20_000,

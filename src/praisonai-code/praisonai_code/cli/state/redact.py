@@ -23,6 +23,7 @@ Design (deliberately lightweight — stdlib only, no new dependencies):
   so shapes like ``AWS_SECRET_ACCESS_KEY=…`` and ``STRIPE_SECRET_KEY=…`` are
   caught, not only keys that end in one. The key may be quoted, as in JSON text.
   In a mapping, text and long numbers under such a key are masked and the key is kept.
+  Usage numbers such as ``total_tokens`` stay as they are.
   ``level="strict"`` additionally masks values that look like credentials in a
   broader set of shapes (bearer tokens, PEM private-key blocks) — trading a
   little readability for a stronger guarantee when sharing widely.
@@ -80,6 +81,8 @@ _NAME = re.compile(
     rf"(?i)(?:(?P<k>{_QUOTE}){_SECRET_KEY}(?P=k)|{_SECRET_KEY}(?:{_QUOTE})?)\s*[:=]\s*"
 )
 _FIELD = re.compile(rf"(?i){_SECRET_KEY}\s*\Z")
+# Names of usage numbers, as in ``total_tokens`` and ``promptTokenCount``.
+_COUNT = re.compile(r"(?i)\A(?!.*(?:key|secret|password)).*(?:tokens|token[_-]?(?:count|usage|limit|budget))", re.DOTALL)
 _OPENER = re.compile(_QUOTE)
 _WORD = re.compile(r"[^\s'\"]*")
 # A line break in a value, not after an open bracket or signs that the value follows,
@@ -367,7 +370,11 @@ def _is_secret_field(name: Any, value: Any) -> bool:
         return False
     if isinstance(value, str):
         return len(value) >= _MIN_VALUE and not _PLACEHOLDER.fullmatch(f'"{value}"')
-    return isinstance(value, (int, float)) and sum(map(str.isdigit, str(value))) >= _MIN_VALUE
+    return (
+        isinstance(value, (int, float))
+        and sum(map(str.isdigit, str(value))) >= _MIN_VALUE
+        and not _COUNT.search(name)
+    )
 
 
 def _redact_string(

@@ -281,6 +281,7 @@ def test_config_show_writes_yaml_aliases_out_in_full(tmp_path, monkeypatch):
     (tmp_path / ".praisonai" / "config.yaml").write_text(
         "permissions: {rules: &r [{pattern: 'bash:*', action: deny}], again: *r}\n")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     monkeypatch.setattr("praisonai_code.cli.configuration.resolver._default_resolver", None)
     monkeypatch.chdir(tmp_path)
     result = CliRunner().invoke(app, ["show"])
