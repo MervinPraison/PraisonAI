@@ -20,6 +20,7 @@ describe('tools on Chat Completions', () => {
   let bodies: any[] = [];
   /** Refuses a request the way OpenAI does. */
   let refuse: (body: any) => string | undefined = () => undefined;
+  let refusalStatus: (body: any) => number = () => 400;
 
   beforeAll(async () => {
     server = http.createServer((req, res) => {
@@ -30,8 +31,8 @@ describe('tools on Chat Completions', () => {
         bodies.push(body);
         const refusal = refuse(body);
         if (refusal) {
-          res.writeHead(400, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: refusal, type: 'invalid_request_error', param: 'reasoning_effort' } }));
+          res.writeHead(refusalStatus(body), { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: refusal, type: 'invalid_request_error', param: /reasoning_effort/.test(refusal) ? 'reasoning_effort' : null } }));
           return;
         }
         if (body.stream) {
@@ -53,6 +54,7 @@ describe('tools on Chat Completions', () => {
   beforeEach(() => {
     bodies = [];
     refuse = () => undefined;
+    refusalStatus = () => 400;
     jest.spyOn(console, 'error').mockImplementation(() => {});
   });
   afterEach(() => jest.restoreAllMocks());
@@ -92,6 +94,17 @@ describe('tools on Chat Completions', () => {
     refuse = (body) => refusal(body) ?? (body.tools && "Unsupported value: 'reasoning_effort' does not support 'none' with this model.");
     const service = new OpenAIService('gpt-6.3-astra', { apiKey: 'test', baseURL });
     await expect(service.generateChat(messages, 0.7, tools)).rejects.toThrow(/use \/v1\/responses/);
+    expect(bodies).toHaveLength(2);
+  });
+
+  it.each([
+    [401, 'Incorrect API key provided'],
+    [400, 'This model has a maximum context length of 10 tokens'],
+  ])('reports a %s of the second request that has nothing to do with "none"', async (status, message) => {
+    refuse = (body) => refusal(body) ?? message;
+    refusalStatus = (body) => (body.reasoning_effort === 'none' ? status : 400);
+    const service = new OpenAIService('gpt-5.4-second-error', { apiKey: 'test', baseURL });
+    await expect(service.generateChat(messages, 0.7, tools)).rejects.toMatchObject({ status, message: expect.stringContaining(message) });
     expect(bodies).toHaveLength(2);
   });
 

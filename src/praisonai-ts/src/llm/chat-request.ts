@@ -29,8 +29,10 @@ export async function createChat(client: OpenAI, params: any, options?: { signal
     if (!mayLower || error?.status !== 400 || !/function tools with reasoning_effort/i.test(String(error.message))) {
       throw error;
     }
-    // A model without the "none" effort refuses this too; the first message is the useful one.
-    const answer = await send(client, noReasoning, options).catch(() => { throw error; });
+    const answer = await send(client, noReasoning, options).catch((second: any) => {
+      // A model without the "none" effort refuses this too; the first message is the useful one.
+      throw /reasoning.effort/i.test(`${second?.param} ${second?.message}`) ? error : second;
+    });
     toolsNeedNoReasoning.add(key);
     return answer;
   }
