@@ -634,6 +634,8 @@ async fn serve(stream: TcpStream, connection: usize, shared: Arc<Shared>) {
             End::KeepAlive => {}
             End::Close => return,
             End::Reset => {
+                // Windows drops what the client has not read yet.
+                tokio::time::sleep(Duration::from_millis(200)).await;
                 let _ = stream.get_ref().set_zero_linger();
                 return;
             }

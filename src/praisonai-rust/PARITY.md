@@ -1,6 +1,6 @@
 # Rust Feature Parity Tracker
 
-> **Python Features:** 433 | **Rust Features:** 731 | **Parity:** 66.3%
+> **Python Features:** 433 | **Rust Features:** 732 | **Parity:** 66.3%
 
 > [!IMPORTANT]
 > **What this measures:** whether a matching *exported symbol name* exists in the
@@ -15,7 +15,7 @@
 | Metric | Count |
 |--------|-------|
 | Python Core Features | 433 |
-| Rust Features | 731 |
+| Rust Features | 732 |
 | **Actual Gap Count** | **146** |
 | Language Limitations (N/A) | 4 |
 | **Parity** | **66.3%** |
@@ -340,6 +340,7 @@
 - ✅ `ObsCollector`
 - ✅ `OnError`
 - ✅ `OpenAiProvider`
+- ✅ `OpenAiResponsesProvider`
 - ✅ `OptimizerStrategy`
 - ✅ `Output`
 - ✅ `OutputConfig`

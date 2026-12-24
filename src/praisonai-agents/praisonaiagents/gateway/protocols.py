@@ -216,6 +216,8 @@ class EventType(str, Enum):
     HEALTH = "health"
     ERROR = "error"
     BROADCAST = "broadcast"
+    # Planned shutdown, sent before the socket closes; data: {"reason": str}.
+    GATEWAY_DRAINING = "gateway_draining"
 
     # Liveness events (application-level heartbeat, transport-agnostic)
     PING = "ping"

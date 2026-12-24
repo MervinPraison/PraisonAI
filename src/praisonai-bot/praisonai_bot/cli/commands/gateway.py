@@ -9,6 +9,8 @@ from typing import List, Optional
 
 import typer
 
+from praisonai_bot.cli.commands.pairing import app as pairing_app
+
 app = typer.Typer(
     help="Manage the PraisonAI Gateway server",
     no_args_is_help=True,
@@ -2370,6 +2372,9 @@ approvals_app = typer.Typer(
 )
 app.add_typer(approvals_app, name="approvals")
 
+# The same commands as `praisonai pairing`: a running gateway re-reads that store.
+app.add_typer(pairing_app, name="pair")
+
 _HOST_OPT = typer.Option("127.0.0.1", "--host", help="Gateway host (token sent only to loopback)")
 _PORT_OPT = typer.Option(None, "--port", help="Gateway port (default: GATEWAY_PORT or 8765)")
 
@@ -3013,6 +3018,7 @@ Manage the gateway server: praisonai gateway <command>
   [green]logs[/green]        Show daemon service logs
   [green]mint-link[/green]   Generate a one-time magic link (options: --ttl, --host, --port)
   [green]approvals[/green]   List / approve / deny parked tool approvals
+  [green]pair[/green]        List / approve / revoke chat user pairings (list --pending: waiting requests)
 
 [bold]Production Start Flags:[/bold]
   --reliability {production,default,off}  --max-concurrent-runs N  --queue-depth N

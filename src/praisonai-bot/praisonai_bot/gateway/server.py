@@ -59,6 +59,9 @@ from praisonaiagents.gateway.protocols import (
     evaluate_pressure,
 )
 
+# The oldest supported core does not have this event yet.
+GATEWAY_DRAINING = getattr(EventType, "GATEWAY_DRAINING", "gateway_draining")
+
 # Live deltas a full /ws client buffer may shed instead of evicting the
 # client (Issue #7727). Tool-call argument deltas stay reliable because
 # clients assemble them.
@@ -3296,7 +3299,14 @@ class WebSocketGateway:
             # uvicorn's rewrite would let a caller forge the peer (#6428).
             proxy_headers=False,
         )
-        self._server = uvicorn.Server(config)
+        self._server = server = uvicorn.Server(config)
+
+        async def announce_and_shutdown(sockets: Any = None) -> None:
+            # SIGTERM and SIGINT end here without ``stop()`` (Issue #8066).
+            await self._announce_drain()
+            await uvicorn.Server.shutdown(server, sockets)
+
+        server.shutdown = announce_and_shutdown
         
         # Clear shutdown state so a stopped-then-restarted instance reports
         # ready again instead of being stuck reporting "draining".
@@ -4523,6 +4533,20 @@ class WebSocketGateway:
                 except Exception as e:
                     logger.error(f"Failed to persist timed-out session {session.session_id}: {e}")
 
+    async def _announce_drain(self) -> None:
+        """Tell connected clients the shutdown is planned, not a crash (Issue #8066)."""
+        async def announce() -> None:
+            await self.broadcast(GatewayEvent(type=GATEWAY_DRAINING, data={"reason": "shutdown"}))
+            # The sockets may close next, so let the queued frames go out first.
+            await asyncio.gather(
+                *[conn._queue.join() for conn in self._client_conns.values() if not conn._closed]
+            )
+
+        try:
+            await asyncio.wait_for(announce(), timeout=1.0)
+        except Exception as e:
+            logger.debug("Drain notice not delivered to every client: %s", e)
+
     async def stop(self, drain_timeout: float = 10.0, grace: Optional[float] = None) -> None:
         """Stop the gateway server with graceful drain.
         
@@ -4564,6 +4588,8 @@ class WebSocketGateway:
 
             sd_notify("STOPPING=1")
 
+        await self._announce_drain()
+
         # Gracefully drain active sessions before closing
         await self._drain_active_sessions(reason="shutdown", timeout=drain_timeout)
 
@@ -4577,7 +4603,7 @@ class WebSocketGateway:
         for client_id, ws in list(self._clients.items()):
             await self._teardown_client_conn(client_id)
             try:
-                await ws.close()
+                await ws.close(code=1012)  # Service Restart, as uvicorn sends on SIGTERM
             except Exception:
                 pass
         
@@ -4819,6 +4845,7 @@ class WebSocketGateway:
                     EventType.MESSAGE.value,
                     EventType.ERROR.value,
                     EventType.MESSAGE_ABORT.value,
+                    GATEWAY_DRAINING,
                 ],
             }
             
