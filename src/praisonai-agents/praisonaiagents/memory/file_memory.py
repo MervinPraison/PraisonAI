@@ -927,7 +927,8 @@ class FileMemory:
         self,
         query: str,
         memory_types: Optional[List[str]] = None,
-        limit: int = 10
+        limit: int = 10,
+        **kwargs
     ) -> List[Dict[str, Any]]:
         """
         Search across all memory types.
@@ -936,6 +937,8 @@ class FileMemory:
             query: Search query
             memory_types: List of types to search (short_term, long_term, entity, episodic)
             limit: Maximum results
+            **kwargs: Accepted and ignored, as in the other search methods. This
+                store is one directory per instance and does not filter by user
             
         Returns:
             List of matching memories with scores

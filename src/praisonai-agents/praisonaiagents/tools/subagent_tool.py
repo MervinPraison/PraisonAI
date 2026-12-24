@@ -389,18 +389,24 @@ def create_subagent_tool(
             job_manager = get_job_manager()
             job_id = uuid4().hex[:12]
 
+            # The worker thread has no turn context: carry the turn's memory user.
+            from ..memory.scope import get_memory_user_id, memory_user_scope
+
+            memory_user = get_memory_user_id()
+
             def _job() -> Dict[str, Any]:
-                return _run_subagent(
-                    task=task,
-                    agent_name=agent_name,
-                    context=context,
-                    tools=tools,
-                    effective_llm=effective_llm,
-                    effective_permission_mode=effective_permission_mode,
-                    parent_depth=parent_depth,
-                    session_id=hook_session_id,
-                    job_id=job_id,
-                )
+                with memory_user_scope(memory_user):
+                    return _run_subagent(
+                        task=task,
+                        agent_name=agent_name,
+                        context=context,
+                        tools=tools,
+                        effective_llm=effective_llm,
+                        effective_permission_mode=effective_permission_mode,
+                        parent_depth=parent_depth,
+                        session_id=hook_session_id,
+                        job_id=job_id,
+                    )
 
             # Capture origin/delivery context so a gateway can route the
             # result back to the originating conversation when the job

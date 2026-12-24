@@ -79,6 +79,21 @@ def test_search_memory_tool_returns_only_the_turn_users_facts(store):
     assert "alice-global" in search_memory("favourite tea", state=state)
 
 
+def test_memory_tools_work_with_file_memory_in_a_bound_turn(tmp_path):
+    """File memory (the default) has no user filter, but the tools must still run."""
+    from praisonaiagents.memory.file_memory import FileMemory
+
+    memory = FileMemory(user_id="agent-scope", base_path=str(tmp_path))
+    memory.add_entity("Oolong", "tea")
+    state = AgentState(agent_id="a", run_id="r", session_id="s", memory=memory)
+    with memory_user_scope("alice-global"):
+        assert "No memories found" in search_memory("green", state=state)
+        # Only the generic search reaches entities.
+        assert "Oolong" in search_memory("Oolong", state=state)
+        assert "Stored" in store_memory("Alice drinks green tea", state=state)
+        assert "Alice drinks green tea" in search_memory("green", state=state)
+
+
 def test_memory_tools_pass_nothing_extra_when_unbound():
     calls = []
 
@@ -155,3 +170,25 @@ def test_sync_memory_flush_saves_for_the_turn_user(store):
         result = run_pre_compaction_flush_sync(parent, messages)
     assert result.completed, result
     assert "Alice drinks oolong" in _texts(store.search_long_term("oolong", user_id="alice-global"))
+
+
+def test_background_subagent_keeps_the_turn_user():
+    from praisonaiagents.tools.subagent_tool import create_subagent_tool
+
+    seen = []
+
+    class Child:
+        def __init__(self, **kwargs):
+            pass
+
+        def chat(self, prompt):
+            seen.append(get_memory_user_id(_config()))
+            return "ok"
+
+    tool = create_subagent_tool(agent_factory=lambda **kwargs: Child(**kwargs))
+    for user in ("alice-global", None):
+        with memory_user_scope(user):
+            job = tool["function"](task="research", background=True)
+        assert tool["result_tool"]["function"](job["job_id"], wait=True)["success"]
+    # The second job reuses the worker thread and must not inherit the first user.
+    assert seen == ["alice-global", "agent-scope"]
