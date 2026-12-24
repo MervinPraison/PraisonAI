@@ -1,6 +1,9 @@
 // Types only: the SDK (and the zod/ajv it pulls in) is loaded when a client connects.
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import type { OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
+import type { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { Transport, TransportSendOptions } from '@modelcontextprotocol/sdk/shared/transport.js';
+import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { MCPTool, MCPToolInfo } from './mcpSse';
 import { createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools } from '../utils/mcp-pagination';
 
@@ -10,70 +13,96 @@ interface ToolDefinition {
   inputSchema?: Record<string, any>;
 }
 
-export class HTTPStreamingTransport implements Transport {
-  private url: URL;
-  private headers: Record<string, string>;
-  private closed = false;
-  private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
-  private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
-  private messageQueue: Array<any> = [];
-  private initialized = false;
+/** Connection options for a remote MCP server. */
+export interface MCPConnectionOptions {
+  /** Extra headers for every request, such as Authorization. */
+  headers?: Record<string, string>;
+  /** OAuth provider, as defined by the official MCP SDK. */
+  authProvider?: OAuthClientProvider;
+}
 
-  constructor(url: URL, headers: Record<string, string> = {}) {
-    this.url = url;
-    this.headers = headers;
+/** How long close() waits for the server to end the session. */
+const END_SESSION_TIMEOUT_MS = 1000;
+
+/** The official streamable HTTP transport, loaded when the connection starts. */
+export class HTTPStreamingTransport implements Transport {
+  onclose?: Transport['onclose'];
+  onerror?: Transport['onerror'];
+  onmessage?: Transport['onmessage'];
+
+  private closed = false;
+  private opening: Promise<StreamableHTTPClientTransport> | null = null;
+  private inner: StreamableHTTPClientTransport | null = null;
+  private messageQueue: JSONRPCMessage[] = [];
+
+  constructor(
+    private url: URL,
+    private headers: Record<string, string> = {},
+    private authProvider?: OAuthClientProvider,
+  ) {}
+
+  private open(): Promise<StreamableHTTPClientTransport> {
+    return this.opening ??= (async () => {
+      const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js');
+      if (this.closed) throw new Error('Transport is closed');
+      const inner = new StreamableHTTPClientTransport(this.url, {
+        requestInit: { headers: this.headers },
+        authProvider: this.authProvider,
+      });
+      inner.onclose = () => this.onclose?.();
+      inner.onerror = error => this.onerror?.(error);
+      inner.onmessage = message => {
+        if (this.onmessage) this.onmessage(message);
+        else this.messageQueue.push(message);
+      };
+      await inner.start();
+      return this.inner = inner;
+    })();
   }
 
   async start(): Promise<void> {
-    // Minimal implementation: mark as initialized
-    this.initialized = true;
+    await this.open();
+  }
+
+  get sessionId(): string | undefined {
+    return this.inner?.sessionId;
+  }
+
+  setProtocolVersion(version: string): void {
+    this.inner?.setProtocolVersion(version);
   }
 
   async close(): Promise<void> {
+    if (this.closed) return;
     this.closed = true;
-    if (this.reader) {
-      await this.reader.cancel();
-      this.reader = null;
+    const inner = this.inner;
+    if (!inner) {
+      this.onclose?.();
+      return;
     }
-    if (this.writer) {
-      await this.writer.close();
-      this.writer = null;
+    if (inner.sessionId) {
+      // Best effort: a server that does not answer must not hold up close().
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const waited = new Promise<void>(resolve => { timer = setTimeout(resolve, END_SESSION_TIMEOUT_MS); });
+      await Promise.race([inner.terminateSession().catch(() => {}), waited]);
+      clearTimeout(timer);
     }
+    await inner.close();
   }
 
-  async send(message: any): Promise<void> {
-    if (this.closed) {
+  async send(message: JSONRPCMessage | JSONRPCMessage[], options?: TransportSendOptions): Promise<void> {
+    const inner = this.closed ? undefined : await this.open();
+    if (!inner || this.closed) {
       throw new Error('Transport is closed');
     }
-    // Minimal implementation: process message locally
-    // In a real implementation, this would send via HTTP
-    if (message.method === 'initialize') {
-      const response = {
-        jsonrpc: '2.0',
-        id: message.id,
-        result: {
-          protocolVersion: '0.1.0',
-          capabilities: {}
-        }
-      };
-      this.messageQueue.push(response);
-    } else if (message.method === 'tools/list') {
-      const response = {
-        jsonrpc: '2.0',
-        id: message.id,
-        result: {
-          tools: []
-        }
-      };
-      this.messageQueue.push(response);
-    }
+    await inner.send(message, options);
   }
 
+  /** Next message for callers that poll instead of setting `onmessage`. */
   async receive(): Promise<any> {
     if (this.closed) {
       throw new Error('Transport is closed');
     }
-    // Minimal implementation: return queued messages
     if (this.messageQueue.length > 0) {
       return this.messageQueue.shift();
     }
@@ -90,7 +119,7 @@ export class MCPHttpStreaming implements Iterable<MCPTool> {
   tools: MCPTool[] = [];
   private client: Client | null = null;
 
-  constructor(private url: string, private debug = false) {
+  constructor(private url: string, private debug = false, private options: MCPConnectionOptions = {}) {
     if (debug) {
       console.log(`MCP HTTP-Streaming client initialized for URL: ${url}`);
     }
@@ -106,7 +135,7 @@ export class MCPHttpStreaming implements Iterable<MCPTool> {
     try {
       const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
       this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
-      const transport = new HTTPStreamingTransport(new URL(this.url));
+      const transport = new HTTPStreamingTransport(new URL(this.url), this.options.headers, this.options.authProvider);
       const { tools } = await discoverMcpTools(this.client, transport, signal);
       this.tools = tools.map((t: ToolDefinition) => new MCPTool({
         name: t.name,

@@ -24,6 +24,7 @@ import type { ChatCompletionMessageParam } from 'openai/resources/chat/completio
 import { buildOpenAIClientOptions, resolveOpenAIApiKey } from './openaiClientOptions';
 import { openaiSamplingParams, openaiTokenLimitParam } from './openai';
 import { FunctionTool, type ToolConfig, type ToolContext } from '../tools/decorator';
+import { timerDelay } from '../utils/timers';
 
 // ============================================================================
 // Events (Python parity: `events: List[Any]` -> litellm callbacks)
@@ -787,7 +788,7 @@ export class BaseLLM implements LLM {
 
   /** Overridable for tests; mirrors Python's `time.sleep(retry_delay)`. */
   protected sleep(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    return new Promise(resolve => setTimeout(resolve, timerDelay(ms)));
   }
 
   /** Python parity: `resolve_failover_decision`. `attempt` is 1-based. */

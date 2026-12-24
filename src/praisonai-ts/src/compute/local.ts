@@ -15,6 +15,7 @@ import {
   ComputeProvider,
   ExecResult,
 } from './types';
+import { timerDelay } from '../utils/timers';
 
 /**
  * `child_process` is loaded through a COMPUTED specifier so bundlers cannot see
@@ -135,7 +136,7 @@ export class LocalCompute implements ComputeProvider {
         killTree('SIGTERM');
         // A shell that ignores SIGTERM still has to go: escalate shortly after.
         setTimeout(() => killTree('SIGKILL'), 2000).unref?.();
-      }, timeoutMs);
+      }, timerDelay(timeoutMs));
       timer.unref?.();
 
       child.on('error', (error: Error) => {

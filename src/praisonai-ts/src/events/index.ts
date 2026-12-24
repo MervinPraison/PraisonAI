@@ -4,6 +4,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { timerDelay } from '../utils/timers';
 
 export interface Event {
   id: string;
@@ -124,7 +125,7 @@ export class EventEmitterPubSub extends PubSub {
       if (timeout) {
         timer = setTimeout(
           () => finish(() => reject(new Error(`Timeout waiting for event: ${topic}`))),
-          timeout,
+          timerDelay(timeout),
         );
       }
     });

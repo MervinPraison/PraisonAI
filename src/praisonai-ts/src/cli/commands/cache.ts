@@ -5,6 +5,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { cacheFileName, plainCacheKey } from '../../cache/file-key';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
@@ -22,6 +23,7 @@ export interface CacheOptions {
 const CACHE_DIR = path.join(os.homedir(), '.praisonai', 'cache');
 
 interface CacheEntry {
+  key?: string;
   value: string;
   createdAt: number;
   expiresAt?: number;
@@ -34,9 +36,7 @@ function ensureCacheDir(): void {
 }
 
 function getCachePath(key: string): string {
-  // Sanitize key for filesystem
-  const safeKey = key.replace(/[^a-zA-Z0-9_-]/g, '_');
-  return path.join(CACHE_DIR, `${safeKey}.json`);
+  return path.join(CACHE_DIR, cacheFileName(key));
 }
 
 export async function execute(args: string[], options: CacheOptions): Promise<void> {
@@ -95,6 +95,7 @@ async function setCache(args: string[], options: CacheOptions, outputFormat: str
 
   ensureCacheDir();
   const entry: CacheEntry = {
+    key,
     value,
     createdAt: Date.now(),
     expiresAt: options.ttl ? Date.now() + (options.ttl * 1000) : undefined
@@ -206,8 +207,8 @@ async function listCache(outputFormat: string): Promise<void> {
   const files = fs.readdirSync(CACHE_DIR).filter(f => f.endsWith('.json'));
 
   const entries = files.map(file => {
-    const key = file.replace('.json', '');
     const entry: CacheEntry = JSON.parse(fs.readFileSync(path.join(CACHE_DIR, file), 'utf-8'));
+    const key = entry.key ?? plainCacheKey(file) ?? file;
     return {
       key,
       createdAt: entry.createdAt,

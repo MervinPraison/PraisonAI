@@ -3,6 +3,7 @@
  */
 
 import { BaseObservabilityProvider, Span, TraceContext, LogEntry, Metric } from './base';
+import { timerDelay } from '../../utils/timers';
 
 export interface LangfuseConfig {
   publicKey: string;
@@ -37,7 +38,7 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
       if (this.queue.length > 0) {
         this.flush();
       }
-    }, this.flushInterval);
+    }, timerDelay(this.flushInterval));
   }
 
   private async request(path: string, body: any): Promise<any> {

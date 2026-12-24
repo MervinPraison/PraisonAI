@@ -8,6 +8,8 @@
  * process-global tool registry.
  */
 
+import { timerDelay } from '../../utils/timers';
+
 /** Python `RetryPolicy` (the subset the Agent honours). */
 export interface ToolRetryPolicy {
   /** Total attempts including the first (Python `max_attempts`, default 3). */
@@ -103,7 +105,7 @@ export class ToolTimeoutError extends Error {
 function withTimeout<T>(promise: Promise<T>, toolName: string, seconds: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new ToolTimeoutError(toolName, seconds)), seconds * 1000);
+    timer = setTimeout(() => reject(new ToolTimeoutError(toolName, seconds)), timerDelay(seconds * 1000));
   });
   return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
 }
@@ -116,7 +118,7 @@ export async function executeWithToolConfig(
   config: ToolConfig,
   toolName: string,
   fn: () => Promise<unknown>,
-  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, timerDelay(ms)))
 ): Promise<unknown> {
   const attempts = config.retryPolicy?.maxAttempts ?? 1;
   let attempt = 0;
