@@ -231,6 +231,14 @@ class SessionSource:
     account: Optional[str] = None
 
 
+@dataclass(kw_only=True)
+class _HandoffSource(SessionSource):
+    """Route through the configured account but honor the requested recipient."""
+
+    notification_platform: str
+    send_started: bool = False
+
+
 class ChannelDirectory:
     """
     Directory of reachable channels with friendly aliases.
@@ -1043,6 +1051,8 @@ class DeliveryRouter:
             # so a suppressed send never claims a durable key.
             if category is not None and self._notification_gate is not None:
                 recipient_key = f"{dead_key}:{channel_id}"
+                if target == "origin" and isinstance(origin, _HandoffSource):
+                    recipient_key = f"{origin.notification_platform}:{channel_id}"
                 recipients = getattr(self._notification_gate, "_recipients", None)
                 # An account-specific entry wins; otherwise the chat's plain
                 # ``platform:chat`` entry applies whichever account sends.
@@ -1146,6 +1156,8 @@ class DeliveryRouter:
                 from ._provenance import delivery_sender
 
                 send = delivery_sender(bot, _delivery_source)
+                if isinstance(origin, _HandoffSource):
+                    origin.send_started = True
                 if _outbox_progress is not None:
                     send = partial(self._send_outbox, bot, send, limiter, _outbox_progress)
                 # Thread the resolved thread_id through so a target that names a

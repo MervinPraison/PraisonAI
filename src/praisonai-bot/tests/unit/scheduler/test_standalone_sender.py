@@ -27,6 +27,13 @@ from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
 from praisonai_bot.scheduler import _standalone_sender as ss
 
 
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for name in ("HOME", "USERPROFILE", "PRAISONAI_HOME"):
+        monkeypatch.setenv(name, str(tmp_path))
+
+
 class FakeRunner:
     def __init__(self):
         self.runs: List[dict] = []
@@ -195,17 +202,19 @@ def test_saved_account_requires_live_delivery(monkeypatch):
     assert sent == []
 
 
-def test_unsupported_platform_records_delivery_error():
-    ex = _agent_executor(delivery_handler=None)
-    result = _run(ex._execute_one(_job(deliver="irc:chan")))
+def test_adapter_only_platform_waits_for_gateway(monkeypatch):
+    from praisonai_bot.gateway.port_utils import resolve_state_dir
+    from praisonai_bot.scheduler._handoff import SQLiteHandoff
 
-    # The run itself is intact, but an unsupported target must never be silently
-    # dropped: with no live handler and no standalone sender, delivery raises and
-    # the error is recorded so a misconfigured target is auditable.
+    monkeypatch.setattr(ss, "resolve_standalone_sender", lambda _, **k: None)
+    result = _run(_agent_executor()._execute_one(_job(deliver="irc:chan")))
     assert result.status == "succeeded"
     assert result.delivered is False
-    assert result.delivery_error is not None
-    assert "irc" in result.delivery_error
+    assert result.delivery_error is None
+    queue = SQLiteHandoff(resolve_state_dir())
+    row = queue.claim_next(owner="gateway", channels=("irc",))
+    assert row["target"].channel_id == "chan"
+    assert row["text"] == "echo:hello"
 
 
 def test_long_message_is_chunked(monkeypatch):
