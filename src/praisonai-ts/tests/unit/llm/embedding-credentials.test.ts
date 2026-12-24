@@ -118,6 +118,21 @@ describe('embedding apiKey and baseUrl', () => {
     });
   });
 
+  it.each([
+    { provider: 'mistral', model: 'mistral-embed', backend: 'ai-sdk' as const },
+    { provider: 'mistral', model: 'mistral-embed', backend: 'native' as const },
+    { provider: 'google', backend: 'native' as const },
+  ])('the OpenAI key of the environment stays home when the baseUrl is for %j', async (which) => {
+    expect((await embed('a', { ...which, baseUrl: named.url })).embedding).toEqual([1, 2]);
+    expect(named.requests.map((r) => r.headers.authorization)).toEqual(['Bearer not-needed']);
+  });
+
+  it('a baseUrl without another provider still gets the OpenAI key of the environment', async () => {
+    await embed('a', { model: 'BAAI/bge-m3', baseUrl: named.url });
+    await embed('a', { provider: 'openai', baseUrl: named.url });
+    expect(named.requests.map((r) => r.headers.authorization)).toEqual(['Bearer env-key', 'Bearer env-key']);
+  });
+
   it('a key for one known provider is not sent to another', async () => {
     await expect(embed('a', { provider: 'google', model: 'openai/text-embedding-3-small', apiKey: 'their-key' })).rejects.toThrow(/apiKey for provider 'google'/);
     expect(fromEnv.requests).toHaveLength(0);
