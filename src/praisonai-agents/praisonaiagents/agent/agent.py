@@ -60,6 +60,29 @@ _RULES_NOTICE_SEEN: set[tuple[tuple[str, ...], int]] = set()
 _hooks_module = None
 _stream_emitter_class = None
 
+
+def _knowledge_scope(agent: "Agent") -> Dict[str, Any]:
+    """Ids that this agent's knowledge reads are scoped to.
+
+    - ``knowledge=[...]`` sources belong to the agent, under a key that is stable
+      across restarts (``agent.agent_id`` is new for every ``Agent``), or to the
+      partition named by ``KnowledgeConfig(agent_id=...)``.
+    - A ``Knowledge`` instance passed in is shared by all agents of a user, except
+      that an agent with entries under its own ``agent_id`` there reads just those.
+    """
+    if getattr(agent, "_knowledge_partition", None):
+        return dict(agent._knowledge_partition)
+    scope: Dict[str, Any] = {"user_id": agent.user_id or "praison"}
+    if getattr(agent, "_knowledge_agent_id", None):
+        scope["agent_id"] = agent._knowledge_agent_id
+    elif getattr(agent, "_agent_id", None):  # created on first use: nothing is stored under it before
+        from praisonaiagents.knowledge.indexing import list_entries
+        own = {**scope, "agent_id": agent._agent_id}
+        if list_entries(agent.knowledge, own, limit=1):
+            return own
+    return scope
+
+
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
 
 
@@ -1886,13 +1909,11 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         self._hooks_config = _hooks_config
         self._skills_config = _skills_config
         self._knowledge_config = _knowledge_config
-        # The merged settings win over the KnowledgeConfig they were built from.
-        if isinstance(retrieval_config, dict) and "agent_id" in retrieval_config:
-            self._knowledge_agent_id = retrieval_config["agent_id"]
-        elif isinstance(_knowledge_config, KnowledgeConfig):
-            self._knowledge_agent_id = _knowledge_config.agent_id
-        else:
-            self._knowledge_agent_id = None
+        # The merged settings include KnowledgeConfig.agent_id.
+        self._knowledge_agent_id = (
+            retrieval_config.get("agent_id") if isinstance(retrieval_config, dict)
+            else getattr(_knowledge_config, "agent_id", None)
+        )
         self._knowledge_partition = None  # Fixed when the sources are indexed
         self._planning_config = _planning_config
         self._reflection_config = _reflection_config
@@ -5601,6 +5622,7 @@ Summary:"""
         if not self._knowledge_processed and self._knowledge_sources:
             # Initialize Knowledge with config from retrieval_config
             from praisonaiagents.knowledge import Knowledge
+            from praisonaiagents.knowledge.indexing import partition_key, stored_entries
             
             knowledge_config = None
             if self._retrieval_config is not None:
@@ -5610,12 +5632,15 @@ Summary:"""
             
             # Reads keep using the scope the sources were stored under, even if
             # user_id is assigned later (AgentTeam and the gateway do that).
-            self._knowledge_partition = self._knowledge_scope()
+            self._knowledge_partition = {
+                "user_id": self.user_id or "praison",
+                "agent_id": self._knowledge_agent_id or partition_key(self.name, self._knowledge_sources),
+            }
             # This agent's per-instance id keeps working as a filter on its store.
             self.knowledge._agent_id_aliases = {self.agent_id: self._knowledge_partition["agent_id"]}
 
             # Process all knowledge sources
-            stored = self._stored_knowledge_rows(self._knowledge_partition)
+            stored = stored_entries(self.knowledge, self._knowledge_partition)
             for source in self._knowledge_sources:
                 self._process_knowledge(source, stored)
             
@@ -5707,19 +5732,19 @@ Summary:"""
             return "", None
         
         # Use RAG pipeline for token-aware context building (DRY - single path)
-        scope = Agent._knowledge_scope(self)
         if use_rag and self.rag:
             try:
-                context_pack = self.rag.retrieve(query, **scope)
+                context_pack = self.rag.retrieve(query, **_knowledge_scope(self))
                 return context_pack.context, context_pack.citations
             except Exception as e:
                 logger.warning(f"RAG retrieve failed, falling back to basic retrieval: {e}")
         
         # Fallback: basic retrieval with token-aware formatting
+        search_kwargs = _knowledge_scope(self)
         try:
             from praisonaiagents.rag.context import build_context
             
-            search_results = self.knowledge.search(query, **scope)
+            search_results = self.knowledge.search(query, **search_kwargs)
             if not search_results:
                 return "", None
             
@@ -5759,7 +5784,7 @@ Summary:"""
             
         except ImportError:
             # Fallback to simple concatenation if RAG context module not available
-            search_results = self.knowledge.search(query, **scope)
+            search_results = self.knowledge.search(query, **search_kwargs)
             if not search_results:
                 return "", None
             
@@ -5807,8 +5832,7 @@ Summary:"""
         if not self.rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
-        for _k, _v in Agent._knowledge_scope(self).items():
-            kwargs.setdefault(_k, _v)
+        kwargs = {**_knowledge_scope(self), **kwargs}
         
         return self.rag.retrieve(query, **kwargs)
     
@@ -5843,8 +5867,7 @@ Summary:"""
         if not self.rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
-        for _k, _v in Agent._knowledge_scope(self).items():
-            kwargs.setdefault(_k, _v)
+        kwargs = {**_knowledge_scope(self), **kwargs}
         
         return self.rag.query(question, **kwargs)
     
@@ -5879,8 +5902,7 @@ Summary:"""
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
         # Pass agent context
-        for _k, _v in Agent._knowledge_scope(self).items():
-            kwargs.setdefault(_k, _v)
+        kwargs = {**_knowledge_scope(self), **kwargs}
         
         return self.rag.query(question, **kwargs)
     
@@ -5940,174 +5962,16 @@ Answer:"""
         
         return response
     
-    def _knowledge_scope(self) -> Dict[str, Any]:
-        """Return the ``user_id``/``agent_id`` filter for knowledge reads and writes.
-
-        - A ``Knowledge`` instance passed in is shared by all agents of a user,
-          except that an agent with entries under its own ``agent_id`` there
-          reads just those.
-        - ``knowledge=[...]`` sources belong to the agent. They are kept under a
-          key derived from its name and source list, which is stable across
-          restarts (``self.agent_id`` is new for every ``Agent``).
-        - ``KnowledgeConfig(agent_id=...)`` names the partition explicitly, for
-          example to let several agents share one set of sources.
-        """
-        if getattr(self, "_knowledge_partition", None):
-            return dict(self._knowledge_partition)
-        scope: Dict[str, Any] = {"user_id": self.user_id or "praison"}
-        partition = getattr(self, "_knowledge_agent_id", None)
-        if not partition and self._knowledge_sources:
-            import hashlib
-            source_ids = sorted(Agent._knowledge_source_id(s) for s in self._knowledge_sources)
-            key = json.dumps([self.name, source_ids])
-            partition = f"kb-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:32]}"
-        if not partition and self.knowledge is not None:
-            own = {**scope, "agent_id": self.agent_id}
-            if Agent._knowledge_items(self.knowledge, own, limit=1):
-                return own
-        if partition:
-            scope["agent_id"] = partition
-        return scope
-
-    @staticmethod
-    def _knowledge_items(knowledge: Any, scope: Dict[str, Any], limit: int) -> list:
-        """List the entries of ``knowledge`` in ``scope``; empty when it cannot."""
-        try:
-            found = knowledge.memory.get_all(**scope, limit=limit)
-        except Exception as e:
-            logger.debug("Could not list stored knowledge: %s", e)
-            return []
-        # Adapters return a SearchResult, a {"results": [...]} dict or a plain list.
-        items = found.get("results") if isinstance(found, dict) else getattr(found, "results", found)
-        return items if isinstance(items, list) else []
-
-    @staticmethod
-    def _knowledge_source_id(knowledge_item: Any) -> str:
-        """Identity of a source that survives edits: its path, or a digest of raw text."""
-        item = str(knowledge_item)
-        if os.path.exists(item):
-            return os.path.abspath(item)
-        import hashlib
-        return f"text:{hashlib.sha256(item.encode('utf-8')).hexdigest()}"
-
-    def _knowledge_index_settings(self) -> bytes:
-        """Settings that shape the stored chunks, so changing one re-indexes."""
-        config = self.knowledge.config
-        embedder = config.get("embedder") or {}
-        model = (embedder.get("config") or {}).get("model")
-        return json.dumps(
-            [config.get("chunker"), embedder.get("provider"), model], sort_keys=True, default=str
-        ).encode("utf-8")
-
-    def _knowledge_source_hash(self, knowledge_item: Any) -> Optional[str]:
-        """Hash a source's content together with the settings used to index it."""
-        import hashlib
-
-        settings = self._knowledge_index_settings()
-        if os.path.isfile(knowledge_item):
-            h = hashlib.sha256(settings)
-            h.update(os.path.abspath(knowledge_item).encode("utf-8"))
-            h.update(b"\0")
-            try:
-                with open(knowledge_item, "rb") as fh:
-                    for chunk in iter(lambda: fh.read(65536), b""):
-                        h.update(chunk)
-                return h.hexdigest()
-            except OSError:
-                return None
-        if os.path.isdir(knowledge_item):
-            h = hashlib.sha256(settings)
-            root = os.path.abspath(knowledge_item)
-            h.update(root.encode("utf-8"))
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames.sort()
-                for fname in sorted(filenames):
-                    fpath = os.path.join(dirpath, fname)
-                    rel = os.path.relpath(fpath, root)
-                    try:
-                        st = os.stat(fpath)
-                        h.update(f"\0{rel}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
-                    except OSError:
-                        continue
-            return h.hexdigest()
-        return hashlib.sha256(settings + str(knowledge_item).encode("utf-8")).hexdigest()
-
-    def _stored_knowledge_rows(self, scope: Dict[str, Any]) -> Dict[str, List[tuple]]:
-        """``{source id: [(row id, source hash), ...]}`` for the rows in ``scope``."""
-        rows: Dict[str, List[tuple]] = {}
-        for item in Agent._knowledge_items(self.knowledge, scope, limit=1_000_000):
-            get = item.get if isinstance(item, dict) else lambda key, _item=item: getattr(_item, key, None)
-            metadata = get("metadata") or {}
-            source_id = metadata.get("knowledge_source")
-            if source_id:
-                rows.setdefault(source_id, []).append((get("id"), metadata.get("source_hash")))
-        return rows
-
-    def _delete_knowledge_rows(self, rows: List[tuple]) -> None:
-        for row_id, _ in rows:
-            if self.knowledge.memory.delete(row_id) is False:
-                logger.warning("Could not delete outdated knowledge entry %s", row_id)
-
-    def _index_knowledge_path(self, path: Any, source_id: str, source_hash: Optional[str],
-                              scope: Dict[str, Any]) -> None:
-        """Add a file or directory, leaving a marker entry unless all of it was stored.
-
-        The marker goes in first and has no hash, so a source that was cut short
-        (failed chunks, or the process stopping) is indexed again next time.
-        """
-        marker = self.knowledge.store(
-            f"Indexing of {os.path.basename(source_id)} did not finish; parts of it may be missing.",
-            metadata={"knowledge_source": source_id, "source_hash": ""},
-            is_content=True,
-            **scope,
-        )
-        marked = bool(marker) and getattr(marker, "success", True)
-        try:
-            result = self.knowledge.add(
-                path,
-                metadata={"knowledge_source": source_id, "source_hash": source_hash if marked else ""},
-                **scope,
-            )
-        except Exception:
-            # Nothing stored at all: no marker needed, the source just counts as new.
-            rows = self._stored_knowledge_rows(scope).get(source_id, [])
-            if len(rows) == 1 and marked:
-                self._delete_knowledge_rows(rows)
-            raise
-        if isinstance(result, dict) and (result.get("errors") or result.get("failed_chunks")):
-            logger.warning("Knowledge source %s was only partly indexed; it will be retried on the next start", path)
-            return
-        marker_id = marker if isinstance(marker, str) else getattr(marker, "id", None)
-        if marker_id:
-            self._delete_knowledge_rows([(marker_id, "")])
-        else:
-            # mem0 reports no usable id for what it stored.
-            self._delete_knowledge_rows(
-                [row for row in self._stored_knowledge_rows(scope).get(source_id, []) if row[1] != source_hash]
-            )
-
-    def _process_knowledge(self, knowledge_item, stored: Optional[Dict[str, List[tuple]]] = None):
+    def _process_knowledge(self, knowledge_item, stored):
         """Process and store knowledge from a file path, URL, or string.
 
-        ``stored`` is the current content of the partition; a source that is
-        already there unchanged is skipped, an edited one replaces its old rows.
+        ``stored`` holds the partition's entries, so unchanged sources are skipped.
         """
         try:
-            scope = Agent._knowledge_scope(self)
-            is_path = os.path.exists(knowledge_item)
-            source_id = source_hash = None
-            if is_path or not str(knowledge_item).startswith(("http://", "https://")):
-                source_id = self._knowledge_source_id(knowledge_item)
-                source_hash = self._knowledge_source_hash(knowledge_item)
-                if stored is None:
-                    stored = self._stored_knowledge_rows(scope)
-                rows = stored.get(source_id, [])
-                if rows and source_hash and all(row_hash == source_hash for _, row_hash in rows):
-                    return
-                self._delete_knowledge_rows(rows)
-                stored[source_id] = [(None, source_hash)]  # listed twice: index once
-            if is_path:
-                self._index_knowledge_path(knowledge_item, source_id, source_hash, scope)
+            from praisonaiagents.knowledge.indexing import index_source
+            if os.path.exists(knowledge_item):
+                # It's a file path
+                index_source(self.knowledge, knowledge_item, self._knowledge_partition, stored)
             elif knowledge_item.startswith("http://") or knowledge_item.startswith("https://"):
                 # It's a URL. URL knowledge ingestion is not yet implemented in the
                 # core SDK, so warn instead of silently dropping the source. Log only
@@ -6124,11 +5988,7 @@ Answer:"""
                 )
             else:
                 # It's a string content
-                self.knowledge.store(
-                    knowledge_item,
-                    metadata={"knowledge_source": source_id, "source_hash": source_hash},
-                    **scope,
-                )
+                index_source(self.knowledge, knowledge_item, self._knowledge_partition, stored)
         except Exception as e:
             logger.error(f"Error processing knowledge item: {knowledge_item}, error: {e}")
 

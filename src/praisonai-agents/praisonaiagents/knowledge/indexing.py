@@ -6,6 +6,7 @@ Provides:
 - IndexResult: Result of indexing operation
 - IgnoreMatcher: .praisonignore pattern matching
 - FileTracker: File hash/mtime tracking for incremental updates
+- index_source: Restart-safe indexing of an agent's sources, tracked in the store
 
 No heavy imports - only stdlib.
 """
@@ -510,3 +511,99 @@ class FileTracker:
                 os.remove(self._state_file)
             except OSError:
                 pass
+
+
+def _source_id(source: Any) -> str:
+    """Identity of a source that survives edits: its path, or a digest of raw text."""
+    source = str(source)
+    if os.path.exists(source):
+        return os.path.abspath(source)
+    return f"text:{hashlib.sha256(source.encode('utf-8')).hexdigest()}"
+
+
+def partition_key(name: Optional[str], sources: List[Any]) -> str:
+    """Agent id to store an agent's own sources under; the same after a restart."""
+    key = json.dumps([name, sorted(_source_id(s) for s in sources)])
+    return f"kb-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:32]}"
+
+
+def list_entries(knowledge: Any, scope: Dict[str, Any], limit: int = 1_000_000) -> list:
+    """List the entries of ``knowledge`` in ``scope``; empty when it cannot."""
+    from .models import SearchResult, normalize_search_result
+    try:
+        found = knowledge.memory.get_all(**scope, limit=limit)
+    except Exception as e:
+        logger.debug("Could not list stored knowledge: %s", e)
+        return []
+    return (found if isinstance(found, SearchResult) else normalize_search_result(found)).results
+
+
+def stored_entries(knowledge: Any, scope: Dict[str, Any]) -> Dict[str, Optional[list]]:
+    """Group the entries that ``index_source`` stored in ``scope`` by source id."""
+    stored: Dict[str, Optional[list]] = {}
+    for entry in list_entries(knowledge, scope):
+        source_id = (entry.metadata or {}).get("knowledge_source")
+        if source_id:
+            stored.setdefault(source_id, []).append(entry)
+    return stored
+
+
+def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[str, Optional[list]]) -> None:
+    """Store a file, the files of a folder or raw text, replacing outdated entries.
+
+    ``stored`` comes from ``stored_entries``. A source found there unchanged and
+    complete is skipped; ``None`` marks one that this run has already handled.
+    """
+    if not os.path.isdir(source):
+        return _index_one(knowledge, source, scope, stored)
+    from .knowledge import SUPPORTED_EXTENSIONS
+    root = os.path.abspath(source)
+    for source_id in [s for s in stored if s.startswith(os.path.join(root, "")) and not os.path.exists(s)]:
+        _delete_entries(knowledge, stored.pop(source_id))
+    paths = [os.path.join(folder, name) for folder, _, names in os.walk(root)
+             for name in names if name.lower().endswith(SUPPORTED_EXTENSIONS)]
+    if not paths:
+        logger.warning("No supported files found in directory: %s", root)
+    for path in paths:
+        try:
+            _index_one(knowledge, path, scope, stored)
+        except Exception as e:
+            logger.warning("Failed to process file %s: %s", path, e)
+
+
+def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[str, Optional[list]]) -> None:
+    is_file = os.path.exists(source)
+    source_id = _source_id(source)
+    entries = stored.get(source_id, [])
+    if entries is None:
+        return
+    # Settings that shape the stored chunks count too, so changing one indexes again.
+    config = getattr(knowledge, "config", None) or {}
+    embedder = config.get("embedder") or {}
+    source_hash = hashlib.sha256(json.dumps([
+        FileTracker().get_file_info(source)["hash"] if is_file else source_id,
+        config.get("chunker"),
+        embedder.get("provider"), (embedder.get("config") or {}).get("model"),
+    ], sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    if entries and all(e.metadata.get("source_hash") == source_hash for e in entries) \
+            and len(entries) >= entries[0].metadata.get("chunks", 1):
+        return
+    _delete_entries(knowledge, entries)
+    stored[source_id] = None
+    metadata = {"knowledge_source": source_id, "source_hash": source_hash}
+    if not is_file:
+        knowledge.store(source, metadata=metadata, **scope)
+        return
+    try:
+        knowledge.add(source, metadata=metadata, **scope)
+    except (Exception, KeyboardInterrupt, SystemExit, GeneratorExit):
+        raise
+    except BaseException as e:
+        # A native backend's panic must not end the process (issue #4376).
+        raise RuntimeError(f"Knowledge indexing backend crashed on {source}") from e
+
+
+def _delete_entries(knowledge: Any, entries: Optional[list]) -> None:
+    for entry in entries or []:
+        if knowledge.memory.delete(entry.id) is False:
+            logger.warning("Could not delete outdated knowledge entry %s", entry.id)

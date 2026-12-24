@@ -231,6 +231,14 @@ def test_shared_instance_works_when_the_agent_has_no_user_id(db_path):
     assert "nine" in _context(agent, "office")
 
 
+def test_shared_instance_is_not_searched_twice_for_an_agent_without_an_id(db_path, monkeypatch):
+    kb = Knowledge(config={"vector_store": {"provider": "sqlite", "config": {"db_path": str(db_path)}}})
+    kb.store("The office opens at nine.", user_id="praison")
+    agent = Agent(name="A", instructions="x", knowledge=kb, output="silent")
+    monkeypatch.setattr(kb.memory, "get_all", lambda **kwargs: pytest.fail("extra lookup"))
+    assert "nine" in _context(agent, "office")
+
+
 def test_agents_with_their_own_entries_in_a_shared_instance_stay_apart(db_path):
     kb = Knowledge(config={"vector_store": {"provider": "sqlite", "config": {"db_path": str(db_path)}}})
     hr, support, other = (
@@ -247,32 +255,80 @@ def test_agents_with_their_own_entries_in_a_shared_instance_stay_apart(db_path):
     assert "band" not in support.retrieve("salary").context
 
 
-def test_partly_indexed_file_is_indexed_again(db_path, tmp_path, monkeypatch):
-    doc = tmp_path / "guide.md"
+@pytest.mark.parametrize("failure", ["lost_chunk", "killed"])
+@pytest.mark.parametrize("as_directory", [False, True])
+def test_partly_indexed_file_is_indexed_again(db_path, tmp_path, monkeypatch, failure, as_directory):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    doc = folder / "guide.md"
     doc.write_text("\n\n".join(f"Section {i} covers topic number {i} in detail." for i in range(40)))
+    source = folder if as_directory else doc
     settings = {"chunk_size": 60, "chunk_overlap": 0}
     real_store = Knowledge.store
     calls = {"n": 0}
 
     def flaky(self, content, **kwargs):
         calls["n"] += 1
-        return [] if calls["n"] == 3 else real_store(self, content, **kwargs)
+        if calls["n"] == 3:
+            if failure == "killed":
+                raise KeyboardInterrupt
+            return []
+        return real_store(self, content, **kwargs)
 
     monkeypatch.setattr(Knowledge, "store", flaky)
-    _agent(db_path, [doc], **settings)._ensure_knowledge_processed()
+    try:
+        _agent(db_path, [source], **settings)._ensure_knowledge_processed()
+    except KeyboardInterrupt:
+        pass
     monkeypatch.setattr(Knowledge, "store", real_store)
-    partial = _row_count(db_path)  # the stored chunks and the marker
+    partial = _row_count(db_path)
 
-    _agent(db_path, [doc], **settings)._ensure_knowledge_processed()
+    _agent(db_path, [source], **settings)._ensure_knowledge_processed()
     complete = _row_count(db_path)
-    _agent(db_path, [doc], **settings)._ensure_knowledge_processed()
+    monkeypatch.setattr(Knowledge, "store", lambda *a, **k: pytest.fail("indexed again"))
+    _agent(db_path, [source], **settings)._ensure_knowledge_processed()
+    monkeypatch.setattr(Knowledge, "store", real_store)
 
     expected = tmp_path / "expected.db"
-    _agent(expected, [doc], **settings)._ensure_knowledge_processed()
-    assert partial == complete == _row_count(expected) > 2
-    conn = sqlite3.connect(str(db_path))
-    assert conn.execute("SELECT COUNT(*) FROM knowledge WHERE content LIKE 'Indexing of%'").fetchone()[0] == 0
-    conn.close()
+    _agent(expected, [source], **settings)._ensure_knowledge_processed()
+    assert 0 < partial < complete == _row_count(expected)
+
+
+def test_folder_restart_only_touches_the_files_that_changed(db_path, tmp_path, monkeypatch):
+    folder = tmp_path / "docs"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "same.md").write_text("The office opens at nine.")
+    (folder / "sub" / "edited.md").write_text("The refund window is 30 days.")
+    (folder / "removed.md").write_text("The canteen serves soup.")
+    (folder / "empty.md").write_text("")
+    (folder / "ignored.log").write_text("noise")
+    _agent(db_path, [folder])._ensure_knowledge_processed()
+    assert _row_count(db_path) == 3
+
+    (folder / "sub" / "edited.md").write_text("The refund window is 14 days.")
+    (folder / "removed.md").unlink()
+    stored = []
+    real_store = Knowledge.store
+    monkeypatch.setattr(
+        Knowledge, "store", lambda self, text, **kw: stored.append(text) or real_store(self, text, **kw))
+    agent = _agent(db_path, [folder])
+    assert "14 days" in _context(agent, "refund window")
+    assert "nine" in _context(agent, "office")
+    assert _context(agent, "canteen soup") == ""
+    assert stored == ["The refund window is 14 days."]
+
+
+def test_a_native_backend_crash_on_a_file_does_not_end_the_process(db_path, tmp_path, monkeypatch):
+    class Panic(BaseException):
+        pass
+
+    def crash(*args, **kwargs):
+        raise Panic
+
+    doc = tmp_path / "guide.md"
+    doc.write_text("text")
+    monkeypatch.setattr(Knowledge, "store", crash)
+    _agent(db_path, [doc])._ensure_knowledge_processed()
 
 
 def test_file_that_stores_nothing_leaves_nothing_behind(db_path, tmp_path):
@@ -292,26 +348,31 @@ def test_changed_chunk_size_indexes_again(db_path, tmp_path):
     assert _row_count(db_path) > before
 
 
-def test_list_results_from_an_adapter_are_understood(db_path):
-    agent = _agent(db_path, ["Release date is June."])
+def test_list_results_from_an_adapter_are_understood():
+    from praisonaiagents.knowledge.indexing import stored_entries
 
     class ListAdapter:
         def get_all(self, **kwargs):
             return [{"id": "1", "metadata": {"knowledge_source": "/a.md", "source_hash": "h"}},
                     {"id": "2", "metadata": None}]
 
-    agent.knowledge = Knowledge()
-    agent.knowledge.__dict__["memory"] = ListAdapter()
-    assert agent._stored_knowledge_rows({"user_id": "u"}) == {"/a.md": [("1", "h")]}
+    knowledge = Knowledge()
+    knowledge.__dict__["memory"] = ListAdapter()
+    stored = stored_entries(knowledge, {"user_id": "u"})
+    assert [(source, [e.id for e in entries]) for source, entries in stored.items()] == [("/a.md", ["1"])]
+
+
+def _partition(agent):
+    agent._ensure_knowledge_processed()
+    return agent._knowledge_partition["agent_id"]
 
 
 def test_partition_from_retrieval_config_wins_and_survives_cloning(db_path):
     agent = _agent(db_path, ["x y z"], agent_id="alpha", retrieval_config={"agent_id": "beta"})
-    assert agent._knowledge_scope()["agent_id"] == "beta"
-    assert agent.clone_for_channel()._knowledge_scope()["agent_id"] == "beta"
+    assert _partition(agent) == _partition(agent.clone_for_channel()) == "beta"
 
     private = _agent(db_path, ["x y z"])
-    assert private.clone_for_channel()._knowledge_scope() == private._knowledge_scope()
+    assert _partition(private.clone_for_channel()) == _partition(private)
 
 
 def test_partition_survives_a_config_round_trip():

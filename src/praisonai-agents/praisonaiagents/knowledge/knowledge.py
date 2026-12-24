@@ -53,6 +53,15 @@ class CustomMemory:
 
 from .cloud import is_cloud_source, fetch_cloud_source  # noqa: E402
 
+DOCUMENT_EXTENSIONS = {
+    'document': ('.pdf', '.ppt', '.pptx', '.doc', '.docx', '.xls', '.xlsx'),
+    'media': ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.mp3', '.wav', '.ogg', '.m4a'),
+    'text': ('.txt', '.csv', '.json', '.xml', '.md', '.html', '.htm'),
+    'archive': ('.zip',),
+}
+# The files that adding a directory picks up
+SUPPORTED_EXTENSIONS = sum(DOCUMENT_EXTENSIONS.values(), ())
+
 
 class Knowledge:
     # {agent.agent_id: partition}, set by the Agent that owns this store, so its
@@ -532,23 +541,6 @@ class Knowledge:
     def _process_single_input(self, input_path, user_id=None, agent_id=None, run_id=None, metadata=None):
         """Process a single input which can be a file path, directory, or URL."""
         try:
-            # Define supported file extensions
-            DOCUMENT_EXTENSIONS = {
-                'document': ('.pdf', '.ppt', '.pptx', '.doc', '.docx', '.xls', '.xlsx'),
-                'media': ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.mp3', '.wav', '.ogg', '.m4a'),
-                'text': ('.txt', '.csv', '.json', '.xml', '.md', '.html', '.htm'),
-                'archive': '.zip'
-            }
-            
-            # Get all supported extensions as a flat tuple
-            all_extensions = []
-            for exts in DOCUMENT_EXTENSIONS.values():
-                if isinstance(exts, tuple):
-                    all_extensions.extend(exts)
-                else:
-                    all_extensions.append(exts)
-            all_extensions = tuple(all_extensions)
-
             # Cloud object storage (s3://, gs://, az://, Azure blob URL).
             # Checked BEFORE the http branch, because an Azure blob URL is https
             # and would otherwise be handed to the web fetcher. The object is
@@ -596,7 +588,7 @@ class Knowledge:
                     for filename in files:
                         file_path = os.path.join(root, filename)
                         # Only process files with supported extensions
-                        if filename.lower().endswith(all_extensions):
+                        if filename.lower().endswith(SUPPORTED_EXTENSIONS):
                             try:
                                 result = self._process_single_input(
                                     file_path, user_id, agent_id, run_id, metadata
@@ -641,9 +633,7 @@ class Knowledge:
                         'failed_chunks': dir_failed_chunks}
 
             # Check if input ends with any supported extension
-            is_supported_file = any(input_path.lower().endswith(ext) 
-                                  for exts in DOCUMENT_EXTENSIONS.values()
-                                  for ext in (exts if isinstance(exts, tuple) else (exts,)))
+            is_supported_file = input_path.lower().endswith(SUPPORTED_EXTENSIONS)
             
             if is_supported_file:
                 self._log(f"Processing as file path: {input_path}")
@@ -715,6 +705,10 @@ class Knowledge:
             else:
                 # Genuinely raw text handed in instead of a path.
                 memories = [self.normalize_content(input_path)]
+
+            if metadata and 'source_hash' in metadata:
+                # For index_source: fewer entries than this means it was cut short.
+                metadata['chunks'] = sum(map(bool, memories))
 
             # Create progress display
             from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
