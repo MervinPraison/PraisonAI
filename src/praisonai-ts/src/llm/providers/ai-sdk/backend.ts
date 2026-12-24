@@ -559,8 +559,9 @@ export function createAISDKBackend(
   return new AISDKBackend(modelString, config);
 }
 
-const cancelledError = (cause: unknown): AISDKError =>
-  new AISDKError('Request cancelled by caller', 'CANCELLED', false, cause);
+/** Named as fetch names it, like a cancelled request on every other path. */
+const cancelledError = (cause: unknown): AISDKError => Object.assign(
+  new AISDKError('Request cancelled by caller', 'CANCELLED', false, cause), { name: 'AbortError' });
 
 const failedAnswerError = (partialText = ''): AISDKError =>
   withPartialText(

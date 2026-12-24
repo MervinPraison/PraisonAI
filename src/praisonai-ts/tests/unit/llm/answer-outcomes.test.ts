@@ -175,7 +175,7 @@ describe.each(PATHS)('%s', (_name, run) => {
       if (seen === 'half answer') setTimeout(() => controller.abort(), 5);
     }, controller.signal));
     expect(error).toBeInstanceOf(Error);
-    expect(error).toMatchObject({ code: 'CANCELLED', partialText: 'half answer' });
+    expect(error).toMatchObject({ name: 'AbortError', code: 'CANCELLED', partialText: 'half answer' });
   });
 
   it('rejects with the provider message when the provider fails mid-answer', async () => {
@@ -199,7 +199,7 @@ describe('a cancelled request before any answer', () => {
   it.each(PATHS)('%s rejects as cancelled', async (_name, run) => {
     const controller = new AbortController();
     controller.abort();
-    expect(await rejection(run(() => {}, controller.signal))).toMatchObject({ code: 'CANCELLED' });
+    expect(await rejection(run(() => {}, controller.signal))).toMatchObject({ name: 'AbortError', code: 'CANCELLED' });
     expect(requests).toHaveLength(0);
   });
 });
