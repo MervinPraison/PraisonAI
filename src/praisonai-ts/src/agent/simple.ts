@@ -2003,9 +2003,10 @@ export class Agent {
    */
   private async ensureLearnManager(): Promise<void> {
     if (this._learnManager || !this._learnConfig) return;
-    const mod: typeof import('../memory/learn') = await import(
-      /* @vite-ignore */ ['..', 'memory', 'learn'].join('/')
-    );
+    // Native ESM cannot import a folder; the TypeScript sources have no .js file.
+    const folder = ['..', 'memory', 'learn'].join('/');
+    const mod: typeof import('../memory/learn') = await import(/* @vite-ignore */ [folder, 'index.js'].join('/'))
+      .catch(() => import(/* @vite-ignore */ folder));
     this._learnManager = new mod.LearnManager(
       this._learnConfig as unknown as ConstructorParameters<typeof mod.LearnManager>[0],
       this.name,
