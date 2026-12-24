@@ -2361,6 +2361,8 @@ class Memory(MemoryCoreMixin):
                     _call_kwargs["temperature"] = 0.3
                     _call_kwargs["reasoning_effort"] = "none"
                     _call_kwargs["allowed_openai_params"] = ["reasoning_effort"]
+                    # A LiteLLM whose model list predates Luna refuses the temperature.
+                    _call_kwargs["drop_params"] = True
                 elif not is_reasoning_model(model_name):
                     _call_kwargs["temperature"] = 0.3
                 response = litellm.completion(**_call_kwargs)

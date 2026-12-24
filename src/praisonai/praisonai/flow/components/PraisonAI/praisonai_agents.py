@@ -88,7 +88,7 @@ class PraisonAIAgentsComponent(Component):
             name="manager_llm",
             display_name="Manager LLM",
             info="LLM for auto-created manager in hierarchical mode.",
-            value="openai/gpt-4o",
+            value="openai/gpt-6-luna",
             advanced=True,
         ),
         # ============================================================

@@ -241,7 +241,7 @@ def _pdf_parts(path: str, model_name: str) -> List[Dict[str, Any]]:
         logger.warning(
             "Model %r cannot accept PDF attachments natively; sending locally "
             "extracted text of %s instead. Use a PDF-capable model (e.g. an "
-            "Anthropic Claude or OpenAI gpt-4o/4.1 model) to send the document itself.",
+            "Anthropic Claude or OpenAI gpt-6-luna model) to send the document itself.",
             model_name or "<unknown>", path,
         )
         body = _truncate(text, name)
@@ -278,7 +278,7 @@ def _audio_parts(path: str, ext: str, model_name: str) -> List[Dict[str, Any]]:
 
     return _degrade(
         f"{path}: model {model_name or '<unknown>'!r} cannot accept audio input "
-        f"(use an audio-capable model such as gpt-4o-audio-preview or a Gemini model, "
+        f"(use an audio-capable model such as gpt-audio-1.5 or a Gemini model, "
         f"or transcribe the file first)",
         f"[Attachment omitted: {name} - audio was not sent because model "
         f"{model_name or '<unknown>'!r} cannot accept audio input. Answer without "

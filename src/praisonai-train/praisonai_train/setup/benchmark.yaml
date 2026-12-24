@@ -5,18 +5,18 @@
 # environment if omitted here.
 
 deployments:                       # deployment/model names to compare (ranked fastest first)
-  - gpt-4o
   - gpt-6-luna
+  - gpt-6.1-terra
 # Cross-endpoint form: each target may override endpoint/api_key/azure/api_version
 # deployments:
-#   - {deployment: gpt-4o, azure: true}
+#   - {deployment: gpt-6-luna, azure: true}
 #   - {deployment: llama-3.1-70b, endpoint: https://my-host/v1, azure: false}
 
 n: 24                              # identical requests per deployment
 concurrency: 8                     # in-flight requests per deployment
 azure: true                        # true for Azure OpenAI; false for OpenAI-compatible
 api_version: "2024-10-21"          # Azure OpenAI api-version (ignored when azure: false)
-max_tokens: 2048                   # max_completion_tokens cap per request
+max_tokens: 8192                   # max_completion_tokens cap per request (also pays for reasoning)
 request_timeout: 180               # per-request timeout (seconds)
 json_mode: true                    # send response_format json_object; set false for
                                    # OpenAI-compatible endpoints that don't support JSON mode

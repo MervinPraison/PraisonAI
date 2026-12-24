@@ -108,7 +108,7 @@ class ModelOverride:
 
     def __post_init__(self) -> None:
         if not isinstance(self.model, str) or not self.model.strip():
-            raise ModelSwitchError("A model name is required (e.g. /model gpt-4o).")
+            raise ModelSwitchError("A model name is required (e.g. /model gpt-6-luna).")
         if self.provider is not None:
             if not isinstance(self.provider, str):
                 raise ModelSwitchError("The provider must be a string.")
@@ -309,7 +309,7 @@ def parse_model_override_args(raw: Any) -> tuple[str | None, str | None, str | N
         index += 1
 
     if model is None:
-        raise ModelSwitchError("A model name is required (e.g. /model gpt-4o).")
+        raise ModelSwitchError("A model name is required (e.g. /model gpt-6-luna).")
     return model, provider or None, base_url or None
 
 

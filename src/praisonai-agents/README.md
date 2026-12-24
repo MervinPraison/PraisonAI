@@ -33,7 +33,7 @@ print(agent.start("What's the weather in Paris?"))
 
 ## Other models
 
-Pass `model=`, for example `model="gpt-4o-mini"`, `model="anthropic/claude-sonnet-4-5"` or a local `model="ollama/llama3.2"` (no API key). `provider/model` names are routed through litellm: `pip install "praisonaiagents[llm]"`.
+Pass `model=`, for example `model="gpt-6-luna"`, `model="anthropic/claude-sonnet-4-5"` or a local `model="ollama/llama3.2"` (no API key). `provider/model` names are routed through litellm: `pip install "praisonaiagents[llm]"`.
 
 ## Learn more
 

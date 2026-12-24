@@ -1098,7 +1098,7 @@ def ManagedAgent(
     
     New canonical usage:
     - For hosted runtimes: HostedAgent(provider="anthropic", ...)  
-    - For local loops: LocalAgent(config=LocalAgentConfig(model="gpt-4o-mini"), ...)
+    - For local loops: LocalAgent(config=LocalAgentConfig(model="gpt-6-luna"), ...)
     
     Legacy behavior (deprecated):
     - provider="anthropic" → HostedAgent(provider="anthropic", ...)
@@ -1144,7 +1144,7 @@ def ManagedAgent(
             warnings.warn(
                 f"ManagedAgent(provider='{provider}') is deprecated. "
                 f"Use LocalAgent directly with model= instead: "
-                f"LocalAgent(config=LocalAgentConfig(model='gpt-4o-mini'))",
+                f"LocalAgent(config=LocalAgentConfig(model='gpt-6-luna'))",
                 DeprecationWarning,
                 stacklevel=2
             )

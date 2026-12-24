@@ -763,7 +763,7 @@ class YAMLWorkflowParser:
         
         Args:
             name: Agent name
-            llm: LLM model (e.g., o3-deep-research)
+            llm: LLM model (e.g., gpt-5.6-sol)
             config: Full agent configuration
             
         Returns:
@@ -776,7 +776,7 @@ class YAMLWorkflowParser:
         
         agent = DeepResearchAgent(
             name=name,
-            model=llm or 'o3-deep-research',
+            model=llm or DeepResearchAgent.DEFAULT_OPENAI_MODEL,
             instructions=instructions,
         )
         return agent

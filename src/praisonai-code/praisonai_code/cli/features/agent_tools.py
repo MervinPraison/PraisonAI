@@ -211,6 +211,7 @@ def create_agent_centric_tools(
             
             # Update the plan step with actual content
             if plan.steps:
+                plan.steps[0].target = safe_path
                 plan.steps[0].params["content"] = content
             
             # Approve based on runtime config
@@ -281,6 +282,7 @@ def create_agent_centric_tools(
             
             # Update step with new content
             if plan.steps:
+                plan.steps[0].target = safe_path
                 plan.steps[0].params["new_content"] = new_content
             
             auto_approve = runtime.config.approval_mode == "auto"
@@ -333,6 +335,8 @@ def create_agent_centric_tools(
                 })
             
             plan = result.plan
+            if plan.steps:
+                plan.steps[0].target = safe_path
             
             # Delete requires explicit approval even in auto mode
             auto_approve = runtime.config.approval_mode == "auto"
