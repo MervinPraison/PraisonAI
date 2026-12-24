@@ -153,26 +153,31 @@ export async function toAISDKTools(tools: ToolDefinition[]): Promise<Record<stri
   for (const toolDef of tools) {
     // Build a proper JSON Schema for the tool parameters
     const params = toolDef.parameters || {};
+    const isZod = typeof params.parse === 'function';
     const schema = {
+      // Keep every keyword the tool declared ($defs, descriptions, ...).
+      ...(isZod ? {} : params),
       type: 'object' as const,
       properties: params.properties || {},
       required: params.required || [],
-      ...(params.additionalProperties !== undefined 
-        ? { additionalProperties: params.additionalProperties } 
-        : {}),
     };
     
+    // `parameters` is the ai@4 field name, `inputSchema` the ai@5+ one; each
+    // major ignores the other, and without its own the model sees no inputs.
     if (toolHelper && jsonSchemaHelper) {
       // Use AI SDK's tool() helper for proper tool creation
+      const inputSchema = jsonSchemaHelper(schema);
       result[toolDef.name] = toolHelper({
         description: toolDef.description || '',
-        parameters: jsonSchemaHelper(schema),
+        parameters: inputSchema,
+        inputSchema,
       });
     } else {
       // Fallback format - create tool-like object manually
       result[toolDef.name] = {
         description: toolDef.description || '',
         parameters: schema,
+        inputSchema: schema,
       };
     }
   }
@@ -184,14 +189,14 @@ export async function toAISDKTools(tools: ToolDefinition[]): Promise<Record<stri
  * Convert AI SDK tool call to praisonai-ts format
  */
 export function fromAISDKToolCall(toolCall: AISDKToolCall): ToolCall {
+  // ai@4 calls it `args`, ai@5+ `input`.
+  const args = toolCall.args ?? toolCall.input ?? {};
   return {
     id: toolCall.toolCallId,
     type: 'function',
     function: {
       name: toolCall.toolName,
-      arguments: typeof toolCall.args === 'string' 
-        ? toolCall.args 
-        : JSON.stringify(toolCall.args)
+      arguments: typeof args === 'string' ? args : JSON.stringify(args)
     }
   };
 }
@@ -379,6 +384,7 @@ export function fromAISDKStreamChunk(chunk: {
   toolName?: string;
   argsTextDelta?: string;
   args?: unknown;
+  input?: unknown;
   finishReason?: string;
   usage?: { promptTokens: number; completionTokens: number };
 }): PraisonStreamChunk | null {
@@ -394,7 +400,7 @@ export function fromAISDKStreamChunk(chunk: {
         return {
           type: 'tool-call-end',
           toolCallId: chunk.toolCallId,
-          args: chunk.args
+          args: chunk.args ?? chunk.input
         };
       }
       return null;

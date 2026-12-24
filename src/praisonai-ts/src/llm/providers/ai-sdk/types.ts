@@ -170,7 +170,10 @@ export interface AISDKToolDefinition {
 export interface AISDKToolCall {
   toolCallId: string;
   toolName: string;
-  args: unknown;
+  /** AI SDK 4 */
+  args?: unknown;
+  /** AI SDK 5 and later */
+  input?: unknown;
 }
 
 /**
