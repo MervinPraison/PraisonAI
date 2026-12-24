@@ -83,7 +83,7 @@ const DEFAULT_VISION_CONFIG: Required<VisionConfig> = {
  * ```typescript
  * import { VisionAgent } from 'praisonai';
  * 
- * const agent = new VisionAgent({ llm: 'gpt-4o' });
+ * const agent = new VisionAgent({ llm: 'gpt-6-luna' });
  * 
  * // Analyze an image
  * const result = await agent.analyze('https://example.com/image.jpg');
@@ -94,7 +94,7 @@ const DEFAULT_VISION_CONFIG: Required<VisionConfig> = {
  * ```
  */
 export class VisionAgent {
-  static readonly DEFAULT_MODEL = 'gpt-4o';
+  static readonly DEFAULT_MODEL = 'gpt-6-luna';
 
   readonly name: string;
   private readonly llm: string;

@@ -330,7 +330,7 @@ agents:
     type: audio  # Use AudioAgent
     role: Audio Narrator
     goal: Convert text to speech
-    llm: tts-1  # or tts-1-hd
+    llm: openai/gpt-audio-1.5
     voice: alloy  # alloy, echo, fable, onyx, nova, shimmer
 ```
 

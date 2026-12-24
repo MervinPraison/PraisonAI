@@ -18,8 +18,8 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 1 | 195 |
-| ✅ AI SDK | 38 | 8 | 1211 |
-| ✅ Agent | 113 | 7 | 2998 |
+| ✅ AI SDK | 39 | 8 | 1211 |
+| ✅ Agent | 119 | 7 | 2998 |
 | ✅ Agent-to-Agent (A2A) | 15 | 1 | 342 |
 | ✅ Approval | 18 | 1 | 640 |
 | ✅ Audio | 8 | 1 | 166 |
@@ -57,7 +57,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ LLM | 29 | 2 | 279 |
 | ✅ Loops | 11 | 1 | 241 |
 | ✅ MCP | 22 | 4 | 966 |
-| ✅ Memory | 24 | 4 | 767 |
+| ✅ Memory | 24 | 4 | 769 |
 | ✅ Middleware | 2 | 1 | 162 |
 | ✅ OCR | 7 | 1 | 253 |
 | ✅ Observability | 12 | 28 | 2692 |
@@ -82,12 +82,12 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Skills | 9 | 2 | 380 |
 | ✅ Streaming | 2 | 4 | 1217 |
 | ✅ Tasks | 8 | 1 | 320 |
-| ✅ Teams | 3 | 1 | 200 |
+| ✅ Teams | 8 | 1 | 200 |
 | ✅ Telemetry | 6 | 2 | 270 |
 | ✅ Templates | 1 | 2 | 598 |
 | ✅ Token Management | 1 | 1 | 159 |
 | ✅ Tools | 60 | 18 | 3755 |
-| ✅ Tracing | 11 | 3 | 477 |
+| ✅ Tracing | 12 | 3 | 477 |
 | ✅ Vector Store | 9 | 2 | 530 |
 | ✅ Video | 4 | 1 | 150 |
 | ✅ Vision | 4 | 1 | 155 |

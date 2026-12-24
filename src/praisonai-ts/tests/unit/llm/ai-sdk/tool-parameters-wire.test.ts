@@ -80,7 +80,15 @@ afterAll(() => new Promise<void>((resolve) => {
   server.closeAllConnections();
 }));
 
-beforeEach(() => { bodies.length = 0; });
+const savedBackend = process.env.PRAISONAI_BACKEND;
+beforeEach(() => {
+  bodies.length = 0;
+  process.env.PRAISONAI_BACKEND = 'ai-sdk';
+});
+afterEach(() => {
+  if (savedBackend === undefined) delete process.env.PRAISONAI_BACKEND;
+  else process.env.PRAISONAI_BACKEND = savedBackend;
+});
 
 describe('tool parameters through the AI SDK', () => {
   it.each([true, false])('sends the full schema and runs the tool with the exact arguments (stream: %s)', async (stream) => {

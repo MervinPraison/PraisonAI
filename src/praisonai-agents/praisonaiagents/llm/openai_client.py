@@ -169,6 +169,12 @@ def _env_base_url():
     return official or legacy
 
 
+def _is_openai_url(base_url: Any) -> bool:
+    """True for OpenAI's own servers, also when no base URL is set."""
+    host = urlsplit(str(base_url)).hostname or "" if base_url else "api.openai.com"
+    return host == "api.openai.com" or host.endswith(".api.openai.com")
+
+
 
 def _live_update(live, display_fn, text, start_time):
     """Rebuild the streaming panel at most every 100 ms (R-01).
@@ -737,9 +743,7 @@ def check_stream_end(chunks: List[Any], client: Any) -> None:
     if getattr(chunks[-1], "usage", None) or not getattr(chunks[-1], "choices", None) or any(
             getattr(chunk.choices[0], "finish_reason", None) for chunk in chunks if getattr(chunk, "choices", None)):
         return
-    base_url = getattr(client, "base_url", "unknown")
-    host = urlsplit(str(base_url)).hostname or ""
-    if not base_url or host == "api.openai.com" or host.endswith(".api.openai.com"):
+    if _is_openai_url(getattr(client, "base_url", "unknown")):
         raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
     logger.warning("The model stream ended without a finish_reason; the answer may be incomplete.")
 

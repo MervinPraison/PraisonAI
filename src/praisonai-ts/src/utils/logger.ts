@@ -243,6 +243,9 @@ export class StructuredFormatter implements LogFormatter {
     }
 }
 
+/** What a debug call that prints nothing returns. A turn makes several. */
+const NOTHING = Promise.resolve();
+
 export class Logger {
     private static _level?: LogLevel;
     private static verbose: boolean = true;
@@ -346,13 +349,14 @@ export class Logger {
         message: string,
         context?: any,
         name?: string,
-        extraData?: Record<string, unknown> | null
+        extraData?: Record<string, unknown> | null,
+        always = false
     ): Promise<void> {
         if (level < this.level) {
             return;
         }
         // Errors always print; everything else honours setVerbose(false).
-        if (level < LogLevel.ERROR && this.silent) {
+        if (level < LogLevel.ERROR && !always && this.silent) {
             return;
         }
 
@@ -404,8 +408,8 @@ export class Logger {
         }
     }
 
-    static async debug(message: string, context?: any): Promise<void> {
-        await this.log(LogLevel.DEBUG, message, context);
+    static debug(message: string, context?: any): Promise<void> {
+        return LogLevel.DEBUG < this.level ? NOTHING : this.log(LogLevel.DEBUG, message, context);
     }
 
     static async info(message: string, context?: any): Promise<void> {
@@ -414,6 +418,11 @@ export class Logger {
 
     static async warn(message: string, context?: any): Promise<void> {
         await this.log(LogLevel.WARN, message, context);
+    }
+
+    /** A warning about something lost, which `verbose: false` does not hide (Python: `logger.warning`). */
+    static async warnAlways(message: string, context?: any): Promise<void> {
+        await this.log(LogLevel.WARN, message, context, undefined, undefined, true);
     }
 
     static async error(message: string, context?: any): Promise<void> {

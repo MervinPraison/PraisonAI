@@ -1,5 +1,5 @@
 /**
- * Embed Command - Generate embeddings using AI SDK (preferred) or native provider
+ * Embed Command - Generate embeddings: OpenAI models with the built-in client, others with the AI SDK
  * 
  * Subcommands:
  * - text: Embed a single text or multiple texts

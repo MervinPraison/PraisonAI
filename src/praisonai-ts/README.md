@@ -112,6 +112,41 @@ const team = new AgentTeam({ agents: [chef, blogger], tasks: [recipes, post] });
 const [recipeText, postText] = await team.start();
 ```
 
+#### Watch a Team Work, and Stop It
+
+Every event says which agent and task it belongs to, also when tasks run at the same time.
+
+```typescript
+import { Agent, AgentTeam } from 'praisonai';
+
+const chef = new Agent({ name: 'Chef', instructions: 'You create healthy recipes.' });
+const blogger = new Agent({ name: 'Blogger', instructions: 'You write about food.' });
+const team = new AgentTeam([chef, blogger]);
+const stop = new AbortController(); // stop.abort() stops every agent and tool at once
+
+for await (const event of team.streamEvents('For a family of four', { signal: stop.signal })) {
+  if (event.type === 'task_start') console.log(`${event.agent} starts ${event.task}`);
+  if (event.type === 'text') process.stdout.write(event.delta);
+  if (event.type === 'finish') console.log(event.result.tasks);
+  if (event.type === 'error') console.error(event.error.message, event.result.tasks);
+}
+```
+
+`event.result.tasks` lists every task with its `status`, `result` and `error`, so finished work is kept
+when another task fails. Without streaming, use `team.start(input, { returnResult: true })`, or read
+`error.teamResult` when `team.start()` throws.
+
+A `Task` keeps its answer, and a new team does not run it again. To share `Task` objects between
+requests, pass `{ rerun: true }`: every run then gets its own answers.
+
+`AutoAgents` plans the team for you, from one line of text, and runs it:
+
+```typescript
+import { AutoAgents } from 'praisonai';
+
+const answers = await new AutoAgents({ pattern: 'sequential' }).start('Write a short article about tea');
+```
+
 ### 4. A Single Agent
 
 ```typescript
@@ -150,12 +185,33 @@ await team.start();
 | Google | `google/gemini-3.8-flash` | `GOOGLE_API_KEY` |
 | Ollama | `ollama/llama3.2` | Ollama running on your computer |
 
+You can also import a model: `import { anthropic } from 'praisonai/anthropic'` and
+`llm: anthropic('claude-sonnet-5-5')`. The same works for `praisonai/google`, `praisonai/openai` and
+`praisonai/openai-compatible`.
+
 For any other OpenAI-compatible server, set `baseURL` and `llm`. More providers work through the
 optional AI SDK packages. For Mistral, the tested pairings are `ai@6.0.347` with
 `@ai-sdk/mistral@3.0.85`, and `ai@7.1.5` with `@ai-sdk/mistral@4.0.99`.
 AI SDK 7 sends system messages as leading instructions, in their original order.
 
 More: [Agent Teams](https://praison.ai/docs/js/agents) · [Tasks](https://praison.ai/docs/js/tasks) · [Tools](https://praison.ai/docs/js/tools) · [all TypeScript docs](https://praison.ai/docs/js/typescript) · [`examples/`](https://github.com/MervinPraison/PraisonAI/tree/main/src/praisonai-ts/examples)
+
+### 6. Test without a Model
+
+`praisonai/testing` plays the model's part, so tests need no key, network or money. It works in Jest,
+Vitest and `node:test`.
+
+```typescript
+import { Agent } from 'praisonai';
+import { mockModel, toolCall, expectToolCalled } from 'praisonai/testing';
+
+const getWeather = (city: string) => `Weather in ${city}: 22°C, sunny`;
+const model = mockModel([toolCall('getWeather', { city: 'Paris' }), 'It is sunny in Paris.']);
+const agent = new Agent({ instructions: 'You report the weather.', tools: [getWeather], llm: model });
+
+await agent.chat('What is the weather in Paris?');
+expectToolCalled(model, 'getWeather', { city: 'Paris' });
+```
 
 ## Async Jobs API
 

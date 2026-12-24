@@ -4,6 +4,8 @@
  * `ai` package uses. ai 5 renamed them all and ignores the old names silently.
  */
 
+import type { AbortLink } from '../utils/abort-link';
+
 const isRecord = (value: unknown): value is Record<string, any> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -227,44 +229,134 @@ export function fromSDKStreamPart(part: any): any {
   }
 }
 
-async function* mapParts(parts: AsyncIterable<any>): AsyncIterable<any> {
-  for await (const part of parts) yield fromSDKStreamPart(part);
+/**
+ * Follows who still uses a stream result, and aborts `run` once nobody does.
+ * `ai` keeps the model going when a loop over the answer is left.
+ */
+class StreamAudience {
+  private readers = 0;
+  private kept = false;
+  constructor(private readonly run?: AbortLink) {}
+
+  /** Something else needs the whole answer: `text`, `usage`, `consumeStream()`, ... */
+  keep(): void { this.kept = true; }
+  join(): void { this.readers++; }
+  /** Asked again a moment later: `break` may be followed by `await result.text`. */
+  leave(): void {
+    this.readers--;
+    setTimeout(() => {
+      if (this.readers > 0 || this.kept) return;
+      this.run?.abort();
+      this.run?.unlink();
+    }, 0);
+  }
+
+  /** The same stream (each piece through `map`), which also notices when its reader leaves. */
+  watch(source: any, map: (piece: any) => any = piece => piece): any {
+    if (typeof source?.getReader !== 'function') return source && this.watchIterable(source, map);
+    let reader: ReadableStreamDefaultReader<any> | undefined;
+    const open = () => {
+      if (!reader) { reader = source.getReader(); this.join(); }
+      return reader!;
+    };
+    const stream = new ReadableStream<any>({
+      pull: async (controller) => {
+        try {
+          const { done, value } = await open().read();
+          if (!done) return controller.enqueue(map(value));
+          controller.close();
+        } catch (error) {
+          controller.error(error);
+        }
+        this.readers--;
+        this.run?.unlink(); // over for every reader
+      },
+      cancel: (reason) => {
+        // Not awaited: a branch of a shared stream only settles once the other branches do.
+        open().cancel(reason).catch(() => {});
+        this.leave();
+      },
+    }, { highWaterMark: 0 });
+    // The built-in iterator waits for the next piece before it lets go; browsers may have none.
+    const iterate = (): AsyncIterableIterator<any> => {
+      const own = stream.getReader();
+      return {
+        next: () => own.read() as Promise<IteratorResult<any>>,
+        return: async (value?: any) => { await own.cancel(); return { done: true, value }; },
+        [Symbol.asyncIterator]() { return this; },
+      };
+    };
+    return Object.assign(stream, { [Symbol.asyncIterator]: iterate });
+  }
+
+  private async *watchIterable(source: AsyncIterable<any>, map: (piece: any) => any): AsyncGenerator<any> {
+    this.join();
+    try {
+      for await (const piece of source) yield map(piece);
+    } finally {
+      this.leave();
+    }
+  }
+
+  /** A `Response` made from the stream; `ai` may also hand a copy to `consumeSseStream`. */
+  respond(make: (...args: any[]) => Response): (...args: any[]) => Response {
+    return (...args) => {
+      if (args[0]?.consumeSseStream) this.keep();
+      const response = make(...args);
+      return response.body ? new Response(this.watch(response.body), response) : response;
+    };
+  }
+
+  /** The Node.js counterpart of {@link respond}. */
+  pipe(write: (...args: any[]) => unknown): (...args: any[]) => unknown {
+    return (response, ...rest) => {
+      if (typeof response?.on === 'function') {
+        this.join();
+        response.on('close', () => this.leave());
+      } else this.keep();
+      return write(response, ...rest);
+    };
+  }
 }
 
 /**
  * A live stream result with the documented members on top of the SDK's own.
  * Members are read on first use: in ai 5+ reading one starts the stream.
+ * `run` is aborted when the reader leaves before the end and nothing else uses the result.
  */
-export function fromSDKStream(raw: any): any {
+export function fromSDKStream(raw: any, run?: AbortLink): any {
+  const audience = new StreamAudience(run);
   const steps = () => Promise.resolve(raw.steps).then(list => (list ?? []).map(fromSDKStep));
   const list = async (key: 'toolCalls' | 'toolResults', convert: (item: any) => any) =>
     raw.steps ? (await steps()).flatMap((step: any) => step[key]) : ((await raw[key]) ?? []).map(convert);
+  const respond = (method: any) => method && audience.respond(method.bind(raw));
+  const pipe = (method: any) => method && audience.pipe(method.bind(raw));
   // `toDataStreamResponse` was replaced by the UI message stream in ai 5.
   const members: Record<string, () => unknown> = {
-    fullStream: () => {
-      // Read once: in ai 5+ every read opens another branch, and an unread one buffers the whole stream.
-      const stream = raw.fullStream;
-      return typeof stream?.pipeThrough === 'function'
-        ? stream.pipeThrough(new TransformStream({
-            transform: (part, controller) => controller.enqueue(fromSDKStreamPart(part)),
-          }))
-        : stream && mapParts(stream);
-    },
+    textStream: () => audience.watch(raw.textStream),
+    fullStream: () => audience.watch(raw.fullStream, fromSDKStreamPart),
     toolCalls: () => list('toolCalls', fromSDKToolCall),
     toolResults: () => list('toolResults', fromSDKToolResult),
     usage: () => Promise.resolve(raw.totalUsage ?? raw.usage).then(fromSDKUsage),
     steps,
     responseMessages: () => raw.responseMessages
       ?? Promise.resolve(raw.response).then(response => response?.messages ?? []),
-    toDataStreamResponse: () => (raw.toDataStreamResponse ?? raw.toUIMessageStreamResponse)?.bind(raw),
-    pipeDataStreamToResponse: () =>
-      (raw.pipeDataStreamToResponse ?? raw.pipeUIMessageStreamToResponse)?.bind(raw),
+    toDataStreamResponse: () => respond(raw.toDataStreamResponse ?? raw.toUIMessageStreamResponse),
+    toUIMessageStreamResponse: () => respond(raw.toUIMessageStreamResponse),
+    toTextStreamResponse: () => respond(raw.toTextStreamResponse),
+    pipeDataStreamToResponse: () => pipe(raw.pipeDataStreamToResponse ?? raw.pipeUIMessageStreamToResponse),
+    pipeUIMessageStreamToResponse: () => pipe(raw.pipeUIMessageStreamToResponse),
+    pipeTextStreamToResponse: () => pipe(raw.pipeTextStreamToResponse),
   };
   return new Proxy(raw, {
     get(target, key) {
-      if (typeof key === 'string' && Object.prototype.hasOwnProperty.call(members, key)) return members[key]();
-      const value = Reflect.get(target, key, target);
-      return typeof value === 'function' ? value.bind(target) : value;
+      const own = typeof key === 'string' && Object.prototype.hasOwnProperty.call(members, key);
+      const value = own ? members[key as string]() : Reflect.get(target, key, target);
+      if (typeof value === 'function') {
+        return own ? value : (...args: unknown[]) => { audience.keep(); return value.apply(target, args); };
+      }
+      if (typeof value?.then === 'function') audience.keep();
+      return !own && typeof value?.getReader === 'function' ? audience.watch(value) : value;
     },
   });
 }

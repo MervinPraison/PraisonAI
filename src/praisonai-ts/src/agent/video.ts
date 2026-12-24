@@ -92,7 +92,7 @@ const DEFAULT_VIDEO_CONFIG: Required<VideoConfig> = {
  * ```typescript
  * import { VideoAgent } from 'praisonai';
  * 
- * const agent = new VideoAgent({ llm: 'gpt-4o' });
+ * const agent = new VideoAgent({ llm: 'gpt-6-luna' });
  * 
  * // Analyze a video
  * const result = await agent.analyze('https://example.com/video.mp4');
@@ -100,7 +100,7 @@ const DEFAULT_VIDEO_CONFIG: Required<VideoConfig> = {
  * ```
  */
 export class VideoAgent {
-  static readonly DEFAULT_MODEL = 'gpt-4o';
+  static readonly DEFAULT_MODEL = 'gpt-6-luna';
 
   readonly name: string;
   private readonly llm: string;

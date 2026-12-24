@@ -7,10 +7,10 @@
  * defaults to 0 so existing behaviour -- including the exact error text -- is
  * unchanged unless a caller asks for retries.
  *
- * These tests observe the retry through the guardrail itself: the suite mocks
- * the OpenAI client globally, so counting guardrail invocations is the honest
- * way to prove the turn actually ran again.
+ * These tests observe the retry through the guardrail itself: counting its
+ * calls proves that the turn ran again.
  */
+import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { Agent } from '../../../src/agent/simple';
 import { GuardrailRetry } from '../../../src/guardrails/retry';
 
@@ -25,6 +25,18 @@ function rejectFirst(n: number, seen: string[]) {
       : { status: 'passed' as const };
   };
 }
+
+let server: ModelServer;
+const savedBase = process.env.OPENAI_BASE_URL;
+beforeAll(async () => {
+  server = await startModelServer(() => ({ text: 'an answer' }));
+  process.env.OPENAI_BASE_URL = server.url;
+});
+afterAll(async () => {
+  if (savedBase === undefined) delete process.env.OPENAI_BASE_URL;
+  else process.env.OPENAI_BASE_URL = savedBase;
+  await server.close();
+});
 
 describe('guardrail retry', () => {
   it('re-runs the turn when a guardrail rejects, and succeeds on the retry', async () => {

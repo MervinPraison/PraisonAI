@@ -13,6 +13,7 @@ import * as pretty from '../output/pretty';
 import { ERROR_CODES } from '../output/errors';
 import { printCommandHelp } from '../output/help';
 import { FALLBACK_DEFAULT_MODEL } from '../../llm/default-model';
+import { nodeRequire } from '../../utils/node-require';
 
 export interface LLMOptions {
   verbose?: boolean;
@@ -203,9 +204,9 @@ async function testCommand(args: string[], options: LLMOptions, outputFormat: st
       openai: FALLBACK_DEFAULT_MODEL,
       anthropic: 'claude-haiku-4-5-20251001',
       google: 'gemini-3.5-flash-lite',
-      groq: 'llama-3.1-8b-instant',
+      groq: 'openai/gpt-oss-20b',
       mistral: 'mistral-small-latest',
-      cohere: 'command-light',
+      cohere: 'command-a-03-2025',
       deepseek: 'deepseek-chat',
     };
 
@@ -226,7 +227,7 @@ async function testCommand(args: string[], options: LLMOptions, outputFormat: st
       messages: [
         { role: 'user', content: 'Say "OK" and nothing else.' }
       ],
-      maxTokens: 10,
+      maxTokens: 512,
       temperature: 0,
     });
 
@@ -306,7 +307,7 @@ async function validateCommand(args: string[], options: LLMOptions, outputFormat
       if (pkg) {
         let pkgInstalled = false;
         try {
-          require.resolve(pkg);
+          nodeRequire().resolve(pkg);
           pkgInstalled = true;
         } catch {
           pkgInstalled = false;
@@ -370,7 +371,7 @@ async function runCommand(args: string[], options: LLMOptions, outputFormat: str
       outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Prompt required'));
     } else {
       await pretty.error('Prompt required. Usage: llm run "<prompt>" --model <provider/model>');
-      await pretty.dim('  Example: praisonai-ts llm run "Hello!" --model openai/gpt-4o-mini');
+      await pretty.dim('  Example: praisonai-ts llm run "Hello!" --model openai/gpt-6-luna');
     }
     process.exit(LLM_EXIT_CODES.INVALID_ARGS);
     return;
@@ -470,12 +471,12 @@ async function modelsCommand(args: string[], options: LLMOptions, outputFormat: 
 
     // Common models per provider (not exhaustive)
     const commonModels: Record<string, string[]> = {
-      openai: ['gpt-6-luna', 'gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-3.5-turbo', 'o1', 'o1-mini'],
+      openai: ['gpt-6-luna', 'gpt-6-sol', 'gpt-4-turbo', 'gpt-3.5-turbo', 'o1', 'o1-mini'],
       anthropic: ['claude-sonnet-5-5', 'claude-haiku-4-5-20251001', 'claude-opus-5-5'],
       google: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
-      groq: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'mixtral-8x7b-32768'],
+      groq: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
       mistral: ['mistral-large-latest', 'mistral-small-latest', 'codestral-latest'],
-      cohere: ['command-r-plus', 'command-r', 'command-light'],
+      cohere: ['command-a-03-2025', 'command-r-plus-08-2024', 'command-r-08-2024'],
       deepseek: ['deepseek-chat', 'deepseek-coder'],
       xai: ['grok-2', 'grok-2-mini'],
     };
@@ -611,7 +612,7 @@ async function traceCommand(args: string[], options: LLMOptions, outputFormat: s
     const startTime = Date.now();
     const result = await backend.generateText({
       messages: [{ role: 'user', content: 'Say "Trace OK" and nothing else.' }],
-      maxTokens: 10,
+      maxTokens: 512,
     });
     const duration = Date.now() - startTime;
 
@@ -666,7 +667,7 @@ async function toolsCommand(args: string[], options: LLMOptions, outputFormat: s
       await pretty.dim(`    };`);
       await pretty.newline();
       await pretty.dim(`    const result = await generateText({`);
-      await pretty.dim(`      model: openai('gpt-4o-mini'),`);
+      await pretty.dim(`      model: openai('gpt-6-luna'),`);
       await pretty.dim(`      messages: [{ role: 'user', content: 'Weather in Paris?' }],`);
       await pretty.dim(`      tools,`);
       await pretty.dim(`    });`);
@@ -714,7 +715,7 @@ async function jsonCommand(args: string[], options: LLMOptions, outputFormat: st
       await pretty.dim(`    });`);
       await pretty.newline();
       await pretty.dim(`    const result = await generateObject({`);
-      await pretty.dim(`      model: openai('gpt-4o-mini'),`);
+      await pretty.dim(`      model: openai('gpt-6-luna'),`);
       await pretty.dim(`      schema,`);
       await pretty.dim(`      prompt: 'Generate a fictional person profile.',`);
       await pretty.dim(`    });`);
@@ -771,7 +772,7 @@ async function helpCommand(outputFormat: string): Promise<void> {
     examples: [
       'praisonai-ts llm providers',
       'praisonai-ts llm test openai',
-      'praisonai-ts llm run "Hello" --model openai/gpt-4o-mini'
+      'praisonai-ts llm run "Hello" --model openai/gpt-6-luna'
     ]
   });
 }

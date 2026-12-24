@@ -521,7 +521,7 @@ const LARGE_TOOL_OUTPUT_CHARS = 1000;
  * @example
  * ```ts
  * const policy = new ContextCompactionPolicy({ triggerAt: 0.85 });
- * const result = policy.computeContextBudget(messages, 'gpt-4o-mini');
+ * const result = policy.computeContextBudget(messages, 'gpt-6-luna');
  * if (result.needsAction) { ... }
  * ```
  */

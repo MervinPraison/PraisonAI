@@ -81,6 +81,31 @@ contractCase('Arguments that do not fit the schema are rejected', async ({ serve
   expect(result.value).toMatch(/city/);
 });
 
+contractCase('An optional argument gets the default of the schema', async ({ serve, agent }) => {
+  const server = await serve(callThenReport({ name: 'greet', args: { name: 'World' } }));
+  const greet = sdk.tool({
+    name: 'greet',
+    parameters: zod3.object({ name: zod3.string(), greeting: zod3.string().default('Hello') }) as any,
+    execute: async ({ name, greeting }: any) => `${greeting}, ${name}!`,
+  });
+  expect(await agent(server, { tools: [greet] }).chat('go')).toBe('Hello, World!');
+});
+
+contractCase('A tool knows its agent and session, and hears a cancel', async ({ serve, agent }) => {
+  const server = await serve(callThenReport({ name: 'look' }));
+  const cancel = new AbortController();
+  const heard: any[] = [];
+  const look = sdk.tool({
+    name: 'look',
+    execute: async (_args: any, context: any) => {
+      cancel.abort();
+      heard.push(context?.agentName, context?.sessionId, context?.signal?.aborted);
+    },
+  });
+  await outcome(agent(server, { name: 'scout', sessionId: 's1', tools: [look] }).chat('go', undefined, cancel.signal));
+  expect(heard).toEqual(['scout', 's1', true]);
+});
+
 const expectWeatherSchema = (request: any) => {
   const { parameters } = request.body.tools[0].function;
   expect(parameters).toMatchObject({

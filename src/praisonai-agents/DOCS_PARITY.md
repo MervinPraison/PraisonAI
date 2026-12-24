@@ -18,34 +18,34 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 640 |
-| ✅ Agent | 22 | 65 | 20480 |
+| ✅ Agent | 22 | 65 | 20367 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3183 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 711 |
 | ✅ Approval | 1 | 10 | 4885 |
-| ✅ Audio | 2 | 12 | 1012 |
+| ✅ Audio | 2 | 12 | 1023 |
 | ✅ Auto Generation | 5 | 12 | 4066 |
 | ✅ Autonomy | 3 | 7 | 3099 |
-| ✅ Bots | 7 | 42 | 17403 |
+| ✅ Bots | 7 | 42 | 17373 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 128 | 39281 |
+| ✅ CLI | 5 | 128 | 39254 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 4673 |
 | ✅ Conditions | 1 | 3 | 1444 |
-| ✅ Configuration | 3 | 8 | 3483 |
-| ✅ Context Management | 16 | 37 | 13944 |
+| ✅ Configuration | 3 | 8 | 3465 |
+| ✅ Context Management | 16 | 37 | 13862 |
 | ✅ Deep Research | 8 | 2 | 591 |
 | ✅ Display | 6 | 3 | 854 |
 | ✅ Embeddings | 6 | 23 | 2078 |
 | ✅ Evaluation | 1 | 9 | 3824 |
 | ✅ Events | 1 | 2 | 795 |
-| ✅ Execution | 3 | 5 | 1733 |
+| ✅ Execution | 3 | 5 | 1730 |
 | ✅ Failover | 2 | 1 | 576 |
 | ✅ Files | 2 | 7 | 2720 |
 | ✅ Flow | 1 | 3 | 811 |
-| ✅ Gateway | 7 | 111 | 42062 |
+| ✅ Gateway | 7 | 111 | 41956 |
 | ✅ Guardrails | 5 | 5 | 2973 |
-| ✅ Handoffs | 11 | 6 | 3011 |
+| ✅ Handoffs | 11 | 6 | 3007 |
 | ✅ Hooks | 2 | 9 | 5572 |
 | ✅ Image | 1 | 12 | 1850 |
 | ✅ Knowledge | 4 | 17 | 5494 |
@@ -61,7 +61,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Planning | 6 | 7 | 2002 |
 | ✅ Plugins | 8 | 8 | 5189 |
 | ✅ Prompts | 2 | 9 | 2165 |
-| ✅ Providers | 1 | 52 | 9037 |
+| ✅ Providers | 1 | 52 | 8924 |
 | ✅ Query | 1 | 2 | 736 |
 | ✅ RAG | 5 | 14 | 3061 |
 | ✅ Realtime | 2 | 5 | 709 |
@@ -70,7 +70,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Routing | 1 | 2 | 430 |
 | ✅ Sandbox | 5 | 7 | 3753 |
 | ✅ Security | 1 | 3 | 3410 |
-| ✅ Sessions | 4 | 20 | 8618 |
+| ✅ Sessions | 4 | 20 | 8630 |
 | ✅ Skills | 6 | 15 | 5983 |
 | ✅ Tasks | 2 | 10 | 3625 |
 | ✅ Telemetry | 1 | 2 | 681 |
@@ -81,7 +81,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Video | 2 | 11 | 1474 |
 | ✅ Vision | 2 | 1 | 329 |
 | ✅ Web | 3 | 10 | 2909 |
-| ✅ Workflows | 5 | 22 | 10364 |
+| ✅ Workflows | 5 | 22 | 10028 |
 
 ## Documentation Without Features
 

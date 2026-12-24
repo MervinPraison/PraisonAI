@@ -120,14 +120,8 @@ export class TeamMemory {
       // across teams/users tags each write with its userId (see `remember`);
       // untagged entries predate scoping and stay visible. Without this filter
       // a reused store leaks one user's memories into another's prompt.
-      const hits = await store.search(prompt, Math.max(limit, 10));
-      const lines = hits
-        .filter((hit) => this.ownedByTeam(hit?.entry?.metadata))
-        .map((hit) => (hit?.entry?.content ?? '').trim())
-        .filter((content) => content.length > 0)
-        .slice(0, limit)
-        .map((content) => `• ${content}`);
-      return lines.join('\n');
+      const { recallFor } = await import('./features/recall');
+      return await recallFor(store, prompt, limit, (text) => `• ${text}`, ({ metadata }) => this.ownedByTeam(metadata));
     } catch (error) {
       await Logger.warn('Team memory recall failed:', error);
       return '';

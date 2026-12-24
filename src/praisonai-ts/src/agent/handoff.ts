@@ -22,6 +22,7 @@ import type { EnhancedAgent } from './enhanced';
 import type { Agent } from './simple';
 import { timerDelay } from '../utils/timers';
 import { ToolRegistry, FunctionTool } from '../tools/decorator';
+import { traced } from '../trace/active';
 import {
   currentHandoffChain,
   runWithHandoffChain,
@@ -1034,6 +1035,14 @@ export class Handoff {
    * @throws {HandoffTimeoutError} the target exceeded `timeoutSeconds`.
    */
   async execute(context: HandoffContext): Promise<HandoffResult> {
+    return traced('handoff', this.targetAgent.name, () => ({
+      attributes: { fromAgent: context.sourceAgent?.name ?? 'unknown', toAgent: this.targetAgent.name },
+      input: context.lastMessage,
+      outcome: ({ response }) => ({ output: response }),
+    }), () => this.transfer(context));
+  }
+
+  private async transfer(context: HandoffContext): Promise<HandoffResult> {
     const sourceName = context.sourceAgent?.name ?? 'unknown';
     const chain = [...(context.handoffChain ?? currentHandoffChain())];
 

@@ -32,7 +32,7 @@ const mockLlm = {
   instances: [] as Array<{ model: string; opts: any }>,
 };
 
-jest.mock('../../../src/llm/openai', () => ({
+jest.mock('../../../src/llm/openai-service', () => ({
   OpenAIService: jest.fn().mockImplementation((model: string, opts: any) => {
     mockLlm.instances.push({ model, opts });
     const next = (queue: any[], fallback: any) => {
@@ -487,6 +487,8 @@ describe('Agent.chat parity: per-call options', () => {
   it('outputJson and outputPydantic (JSON Schema, toJSONSchema(), zod) become response_format', async () => {
     const agent = new Agent({ instructions: 'x', ...quiet });
     const schema = { type: 'object', properties: { answer: { type: 'string' } } };
+
+    mockLlm.chatQueue.push(...Array(3).fill({ content: '{"answer":"x"}', role: 'assistant' }));
 
     // Structured output without tools goes through generateChat(messages,
     // temperature, tools, tool_choice, responseFormat, signal).

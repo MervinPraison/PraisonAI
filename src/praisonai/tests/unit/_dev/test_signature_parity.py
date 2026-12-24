@@ -558,7 +558,7 @@ class TestTsExtractor:
         assert params['name']['kind'] == 'property' and params['name']['canonical'] == 'name'
         assert params['markdown']['default'] is True and params['markdown']['default_kind'] == 'literal'
         assert params['markdown']['type_class'] == 'boolean'
-        assert params['tools']['type_class'] == 'array'
+        assert params['tools']['type_class'] == 'object'  # AgentTools: a list or a named set
         start = {p['name']: p for p in by_key['Agent.start']['params']}
         # `prompt` is optional on both sides: Python's `start(prompt=None)`
         # falls back to the agent's instructions, and TypeScript now does too.

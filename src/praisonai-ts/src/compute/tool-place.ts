@@ -133,6 +133,11 @@ let registered = false;
 export function registerComputeToolPlaces(): void {
   if (registered) return;
   registered = true;
-  registerToolPlace('local', () => new ComputeToolPlace(new LocalCompute()));
-  registerToolPlace('docker', () => new ComputeToolPlace(new DockerCompute()));
+  registerToolPlace('local', () => builtinComputePlace('local'));
+  registerToolPlace('docker', () => builtinComputePlace('docker'));
+}
+
+/** A new place for one of the providers that ship with the SDK. */
+export function builtinComputePlace(name: 'local' | 'docker', commands?: Record<string, string>): ComputeToolPlace {
+  return new ComputeToolPlace(name === 'local' ? new LocalCompute() : new DockerCompute(), commands);
 }

@@ -44,18 +44,34 @@ class LineReader {
   }
 }
 
-/** The value of each `data:` line of a response. */
-export async function* readEventData(response: Response): AsyncGenerator<string, void, undefined> {
-  if (!response.body) throw new Error('No response body');
+/** The lines of a response, as many at a time as arrive together. They end with `\n`, `\r\n` or `\r`. */
+export async function* readLines(response: Response): AsyncGenerator<string[], void, undefined> {
+  // The usual cause: React Native's own fetch cannot stream, while the one of `expo/fetch` can.
+  if (!response.body) throw new Error('No response body. In React Native, pass `fetch` from "expo/fetch" to stream.');
   const decoder = new TextDecoder();
   const reader = new LineReader();
-  const data = (line: string) => line.replace(/^data: ?/, '');
+  let held = '';
   for await (const bytes of readBytes(response.body)) {
-    for (const line of reader.add(decoder.decode(bytes, { stream: true }))) if (line.startsWith('data:')) yield data(line);
+    let text = decoder.decode(bytes, { stream: true });
+    if (held || text.includes('\r')) {
+      text = held + text;
+      // The `\n` that belongs to it may come next.
+      held = text.endsWith('\r') ? '\r' : '';
+      text = text.slice(0, text.length - held.length).replace(/\r\n?/g, '\n');
+    }
+    const lines = reader.add(text);
+    if (lines.length > 0) yield lines;
   }
   // The last line may come without a line end.
   const last = reader.rest + decoder.decode();
-  if (last.startsWith('data:')) yield data(last);
+  yield held ? [last, ''] : [last];
+}
+
+/** The value of each `data:` line of a response. */
+export async function* readEventData(response: Response): AsyncGenerator<string, void, undefined> {
+  for await (const lines of readLines(response)) {
+    for (const line of lines) if (line.startsWith('data:')) yield line.replace(/^data: ?/, '');
+  }
 }
 
 /** Enough bytes to hold the closing `data: [DONE]` and a comment after it. */

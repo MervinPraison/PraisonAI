@@ -1,13 +1,18 @@
 /**
  * Embeddings - AI SDK-backed embedding utilities
  * 
- * Provides embedding functionality with AI SDK preference and native fallback.
+ * OpenAI models use the built-in client; other providers use the AI SDK.
  * Integrates with existing EmbeddingProvider interface in knowledge/rag.ts and memory/memory.ts
  */
 
+import type { CreateEmbeddingResponse } from 'openai/resources/embeddings';
 import type { EmbeddingProvider } from '../knowledge/rag';
 import { isAISDKAvailable, getPreferredBackend } from './backend-resolver';
-import { getEnv } from './openaiClientOptions';
+import { buildOpenAIClientOptions, getEnv, resolveOpenAIApiKey } from './openaiClientOptions';
+import { OpenAIFetchClient } from './openai-fetch';
+import { withRetries } from './retry';
+import { getCustomProvider } from './providers/ai-sdk/provider-map';
+import { importAISDK } from './providers/ai-sdk/import-ai';
 import { checkModelRequest } from '../model-harness/guard';
 
 export interface EmbeddingOptions {
@@ -142,8 +147,14 @@ function openAIClientKey({ apiKey, baseUrl, provider }: EmbeddingOptions, modelP
   return !apiKey && baseUrl && other ? 'not-needed' : apiKey;
 }
 
+/** OpenAI models use the built-in client, installed AI SDK or not, unless the caller gave the AI SDK its own `openai`. */
+function usesAISDK(model: string, backend: string): boolean {
+  if (backend !== 'auto') return backend === 'ai-sdk';
+  return AI_SDK_EMBEDDING_PROVIDERS[parseEmbeddingModel(model).provider] !== 'openai' || !!getCustomProvider('openai');
+}
+
 /**
- * Embed a single text using AI SDK (preferred) or native provider
+ * Embed a single text: OpenAI models with the built-in client, others with the AI SDK
  */
 export async function embed(
   text: string,
@@ -154,8 +165,7 @@ export async function embed(
   const preferredBackend = options.backend || getPreferredBackend();
   const refusal = nativeRefusal(modelString, preferredBackend, options);
   
-  // Try AI SDK first
-  if (preferredBackend === 'ai-sdk' || preferredBackend === 'auto') {
+  if (usesAISDK(modelString, preferredBackend)) {
     const aiSdkAvailable = await isAISDKAvailable();
     
     if (aiSdkAvailable) {
@@ -176,7 +186,7 @@ export async function embed(
 }
 
 /**
- * Embed multiple texts using AI SDK (preferred) or native provider
+ * Embed multiple texts: OpenAI models with the built-in client, others with the AI SDK
  */
 export async function embedMany(
   texts: string[],
@@ -191,8 +201,7 @@ export async function embedMany(
   const preferredBackend = options.backend || getPreferredBackend();
   const refusal = nativeRefusal(modelString, preferredBackend, options);
   
-  // Try AI SDK first
-  if (preferredBackend === 'ai-sdk' || preferredBackend === 'auto') {
+  if (usesAISDK(modelString, preferredBackend)) {
     const aiSdkAvailable = await isAISDKAvailable();
     
     if (aiSdkAvailable) {
@@ -222,8 +231,7 @@ async function embedWithAISDK(
 ): Promise<EmbeddingResult> {
   const { provider, model: modelId } = parseEmbeddingModel(model);
   
-  // Dynamic import AI SDK
-  const ai = await import(/* turbopackOptional: true */ 'ai');
+  const ai = await importAISDK();
   
   // Get the embedding model from the appropriate provider
   const embeddingModel = await getAISDKEmbeddingModel(provider, modelId, options);
@@ -253,8 +261,7 @@ async function embedManyWithAISDK(
 ): Promise<EmbeddingBatchResult> {
   const { provider, model: modelId } = parseEmbeddingModel(model);
   
-  // Dynamic import AI SDK
-  const ai = await import(/* turbopackOptional: true */ 'ai');
+  const ai = await importAISDK();
   
   // Get the embedding model from the appropriate provider
   const embeddingModel = await getAISDKEmbeddingModel(provider, modelId, options);
@@ -381,14 +388,26 @@ async function getAISDKEmbeddingModel(
   return factory.call(sdkProvider, modelId);
 }
 
-async function createNativeClient(options: EmbeddingOptions, provider: string) {
-  const OpenAI = (await import('openai')).default;
-  const { buildOpenAIClientOptions, resolveOpenAIApiKey } = await import('./openaiClientOptions');
-  return new OpenAI(buildOpenAIClientOptions({
+function createNativeClient(options: EmbeddingOptions, provider: string): OpenAIFetchClient {
+  return new OpenAIFetchClient(buildOpenAIClientOptions({
     apiKey: resolveOpenAIApiKey(openAIClientKey(options, provider), options.baseUrl),
     baseURL: options.baseUrl,
   }));
 }
+
+/** Send one embeddings request, and again after a passing failure. */
+function requestEmbeddings(
+  client: OpenAIFetchClient,
+  model: string,
+  input: string | string[],
+  { dimensions, abortSignal: signal, headers, maxRetries }: EmbeddingOptions
+): Promise<CreateEmbeddingResponse> {
+  const body = { model, input, encoding_format: 'float', dimensions };
+  return withRetries(() => client.post('/embeddings', body, { signal, headers }), { maxRetries, signal });
+}
+
+/** OpenAI refuses more in one request. */
+const MAX_TEXTS_PER_REQUEST = 2048;
 
 /**
  * Embed using native OpenAI client
@@ -400,18 +419,7 @@ async function embedWithNative(
 ): Promise<EmbeddingResult> {
   const { model: modelId, provider } = parseEmbeddingModel(model);
   
-  const client = await createNativeClient(options, provider);
-  
-  const response = await client.embeddings.create({
-    model: modelId,
-    input: text,
-    ...(options.dimensions !== undefined ? { dimensions: options.dimensions } : {}),
-  }, {
-    signal: options.abortSignal,
-    headers: options.headers,
-    maxRetries: options.maxRetries,
-  });
-  
+  const response = await requestEmbeddings(createNativeClient(options, provider), modelId, text, options);
   return {
     embedding: response.data[0].embedding,
     usage: response.usage ? { tokens: response.usage.total_tokens } : undefined,
@@ -428,25 +436,18 @@ async function embedManyWithNative(
 ): Promise<EmbeddingBatchResult> {
   const { model: modelId, provider } = parseEmbeddingModel(model);
   
-  const client = await createNativeClient(options, provider);
+  const client = createNativeClient(options, provider);
   
-  const response = await client.embeddings.create({
-    model: modelId,
-    input: texts,
-    ...(options.dimensions !== undefined ? { dimensions: options.dimensions } : {}),
-  }, {
-    signal: options.abortSignal,
-    headers: options.headers,
-    maxRetries: options.maxRetries,
-  });
+  const embeddings: number[][] = [];
+  let tokens: number | undefined;
+  for (let from = 0; from < texts.length; from += MAX_TEXTS_PER_REQUEST) {
+    const response = await requestEmbeddings(client, modelId, texts.slice(from, from + MAX_TEXTS_PER_REQUEST), options);
+    // Sort by index to ensure correct order
+    embeddings.push(...response.data.sort((a, b) => a.index - b.index).map(d => d.embedding));
+    if (response.usage) tokens = (tokens ?? 0) + response.usage.total_tokens;
+  }
   
-  // Sort by index to ensure correct order
-  const sorted = response.data.sort((a, b) => a.index - b.index);
-  
-  return {
-    embeddings: sorted.map(d => d.embedding),
-    usage: response.usage ? { tokens: response.usage.total_tokens } : undefined,
-  };
+  return { embeddings, usage: tokens === undefined ? undefined : { tokens } };
 }
 
 /**

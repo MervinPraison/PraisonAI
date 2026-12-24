@@ -58,6 +58,13 @@ export function toJsonSchema(schema: any): Json {
   const standard = schema?.['~standard']?.jsonSchema;
   if (typeof standard?.input === 'function') return withoutDialect(standard.input({ target: 'draft-07' }));
   if (typeof schema?.toJSONSchema === 'function') return withoutDialect(schema.toJSONSchema());
+  // jsonSchema() of the AI SDK.
+  if (schema?.jsonSchema && typeof schema.jsonSchema === 'object' && typeof schema.jsonSchema.then !== 'function') {
+    return withoutDialect(schema.jsonSchema);
+  }
+  if (schema?.['~standard']?.vendor === 'valibot') {
+    throw new TypeError('wrap the Valibot schema in toStandardJsonSchema() of @valibot/to-json-schema');
+  }
   // A JSON Schema may carry helper functions; without `properties` it is some other library's schema.
   const validator = typeof schema?.parse === 'function' || typeof schema?.validate === 'function';
   if (!schema || typeof schema !== 'object' || Array.isArray(schema) || isSchemaObject(schema) ||
@@ -68,6 +75,22 @@ export function toJsonSchema(schema: any): Json {
     throw new TypeError('wrap the zod fields in z.object({ ... })');
   }
   return schema;
+}
+
+const converted = new WeakMap<object, Json>();
+
+/** `schema` as JSON Schema, for a model or a check. A schema object is converted once; the result is only read. */
+export function jsonSchemaOf(schema: any): any {
+  if (!isSchemaObject(schema)) return schema;
+  let json = converted.get(schema);
+  if (!json) converted.set(schema, json = toJsonSchema(schema));
+  return json;
+}
+
+/** Whether `value` says what it describes the way a JSON Schema does. */
+export function looksLikeJsonSchema(value: unknown): value is Json {
+  return !!value && typeof value === 'object' &&
+    ['type', 'properties', '$schema', 'anyOf', 'oneOf', 'allOf', '$ref', 'enum', 'const'].some(key => key in value);
 }
 
 /**

@@ -7,7 +7,10 @@
  * twice. A new attempt therefore continues the conversation where it stopped,
  * so only the model call is repeated.
  */
-type Message = { role: string; content?: unknown; tool_calls?: unknown[]; [key: string]: unknown };
+import type { AgentEvent } from '../simple';
+import { completeToolRounds } from './conversation-window';
+
+export type Message = { role: string; content?: unknown; tool_calls?: unknown[]; [key: string]: unknown };
 
 const isFinalAnswer = (m: Message | undefined) => m?.role === 'assistant' && !m.tool_calls?.length;
 
@@ -15,8 +18,21 @@ export class TurnTranscript {
   private messages?: Message[];
   /** Where the current attempt's own model rounds begin. */
   private start = 0;
+  /** Where the prompt of this turn stands. What follows it is this turn's own. */
+  promptAt = 0;
+  /** The conversation before this turn, the index from which it is sent, and how many of those messages were left out since. */
+  history?: readonly any[];
+  sentFrom = 0;
+  dropped = 0;
+  /** Estimated size of the request after the provider refused a longer one. */
+  accepted?: number;
+  /** Tool results that were shortened for the request, with the full ones. */
+  private full = new Map<Message, Message>();
   /** Length of the conversation whose model call last sent text to the caller. */
   private emittedAt = -1;
+  /** Text that reached the caller, and where in it the latest model call begins. */
+  private shown = '';
+  private answerStart = 0;
   /** True once a rejected answer and its reason are part of the conversation. */
   corrected = false;
 
@@ -30,6 +46,7 @@ export class TurnTranscript {
     this.messages = messages;
     if (!earlier) {
       this.start = messages.length;
+      this.promptAt = messages.length - 1;
       return 0;
     }
     messages.length = 0;
@@ -39,9 +56,31 @@ export class TurnTranscript {
     return messages.slice(this.start).filter((m) => m.role === 'assistant').length;
   }
 
-  /** Text of the model call in progress has reached the caller. */
-  noteEmitted(): void {
-    this.emittedAt = this.messages?.length ?? 0;
+  /** Text of the model call in progress, or what replaces its answer, has reached the caller. */
+  noteEmitted(text = ''): void {
+    const at = this.answerAt();
+    if (at !== this.emittedAt) this.answerStart = this.shown.length;
+    this.emittedAt = at;
+    this.shown += text;
+  }
+
+  /** What the caller was shown and still holds. */
+  get shownText(): string {
+    return this.shown;
+  }
+
+  /** Take the answer just completed off what the caller was shown. Returns whether it was there. */
+  withdrawAnswer(): boolean {
+    const wasShown = this.emittedAt === this.answerAt();
+    if (wasShown) this.shown = this.shown.slice(0, this.answerStart);
+    return wasShown;
+  }
+
+  /** Length of the conversation when the latest answer was asked for. */
+  private answerAt(): number {
+    const messages = this.messages ?? [];
+    const end = messages.length;
+    return end > this.start && isFinalAnswer(messages[end - 1]) ? end - 1 : end;
   }
 
   /**
@@ -51,8 +90,7 @@ export class TurnTranscript {
    */
   canRepeatModelCall(): boolean {
     const messages = this.messages ?? [];
-    let end = messages.length;
-    if (end > this.start && isFinalAnswer(messages[end - 1])) end--;
+    let end = this.answerAt();
     if (this.emittedAt === end) return false;
     let results = 0;
     while (end > 0 && messages[end - 1].role === 'tool') { results++; end--; }
@@ -72,5 +110,65 @@ export class TurnTranscript {
     });
     this.start = messages.length;
     this.corrected = true;
+  }
+
+  /** The messages of the next request. */
+  get sent(): Message[] {
+    return this.messages ?? [];
+  }
+
+  /** Leave out `count` earlier messages of the request, from index `at` on. `forGood`: later turns do without them too. */
+  drop(at: number, count: number, forGood: boolean): void {
+    if (count <= 0) return;
+    this.sent.splice(at, count);
+    this.start -= count;
+    this.promptAt -= count;
+    if (forGood) this.dropped += count;
+    if (this.emittedAt >= 0) this.emittedAt -= count;
+  }
+
+  /**
+   * Shorten this turn's tool results to about half of `tokens` together, keeping
+   * the beginning and the end of each (Python: `ContextCompactor.shrink_to_fit`).
+   */
+  shortenResults(tokens: number): void {
+    const messages = this.sent;
+    const results: number[] = [];
+    for (let i = this.promptAt + 1; i < messages.length; i++) if (messages[i].role === 'tool') results.push(i);
+    const cap = Math.max(500, Math.floor((tokens * 2) / Math.max(1, results.length)));
+    for (const i of results) {
+      const now = messages[i];
+      const whole = this.full.get(now) ?? now;
+      const text = whole.content;
+      if (typeof text !== 'string' || text.length <= cap || String(now.content).length <= cap) continue;
+      const marker = `\n...[truncated ${text.length} chars to fit the context window]...\n`;
+      const keep = cap - marker.length;
+      const tail = Math.floor(keep / 3);
+      messages[i] = { ...whole, content: text.slice(0, keep - tail) + marker + text.slice(text.length - tail) };
+      this.full.set(messages[i], whole);
+    }
+  }
+
+  /** The tool calls of this turn, each with its results in full, for the conversation that is kept. */
+  toolRounds(): Message[] {
+    const own = this.sent.slice(this.promptAt + 1).filter((m) => m.role === 'tool' || m.tool_calls?.length);
+    return own.length ? completeToolRounds(own.map((m) => this.full.get(m) ?? m)) : own;
+  }
+}
+
+/**
+ * The events of an agent whose answer may still be replaced, without the text
+ * that was withdrawn: text is held until a tool call or the end shows that it stays.
+ */
+export async function* settledEvents(events: AsyncIterable<AgentEvent>): AsyncGenerator<AgentEvent, void> {
+  let held: AgentEvent[] = [];
+  for await (const event of events) {
+    if (event.type === 'text' && event.provisional) {
+      held.push(event);
+      continue;
+    }
+    if (event.type !== 'retry' && event.type !== 'error') yield* held;
+    held = [];
+    if (event.type !== 'retry') yield event;
   }
 }
