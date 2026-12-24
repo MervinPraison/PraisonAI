@@ -357,6 +357,7 @@ class Mem0Adapter:
                 user_id=user_id,
                 agent_id=agent_id,
                 run_id=run_id,
+                limit=limit,
                 **kwargs,
             )
             return self._normalize_mem0_results(raw_results)

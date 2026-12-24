@@ -55,6 +55,10 @@ from .cloud import is_cloud_source, fetch_cloud_source  # noqa: E402
 
 
 class Knowledge:
+    # {agent.agent_id: partition}, set by the Agent that owns this store, so its
+    # per-instance id selects the rows it keeps under a restart-stable key.
+    _agent_id_aliases: dict = {}
+
     def __init__(self, config=None, verbose=None):
         self._config = config
         self._verbose = verbose or 0
@@ -371,6 +375,7 @@ class Knowledge:
                 set this so a chunk ending in ``.txt``/``.pdf``/``.doc``/``.docx``
                 is not mistaken for a path and re-dispatched to ``add()``.
         """
+        agent_id = self._agent_id_aliases.get(agent_id, agent_id)
         try:
             if isinstance(content, str):
                 if not is_content and any(content.lower().endswith(ext) for ext in ['.pdf', '.doc', '.docx', '.txt']):
@@ -405,6 +410,7 @@ class Knowledge:
 
     def get_all(self, user_id=None, agent_id=None, run_id=None):
         """Retrieve all memories."""
+        agent_id = self._agent_id_aliases.get(agent_id, agent_id)
         return self.memory.get_all(user_id=user_id, agent_id=agent_id, run_id=run_id)
 
     def get(self, memory_id):
@@ -425,6 +431,7 @@ class Knowledge:
         Returns:
             List of search results, reranked if rerank=True
         """
+        agent_id = self._agent_id_aliases.get(agent_id, agent_id)
         # Use config default if rerank not explicitly specified
         if rerank is None:
             rerank = self.config.get("reranker", {}).get("default_rerank", False)
@@ -467,6 +474,7 @@ class Knowledge:
 
     def delete_all(self, user_id=None, agent_id=None, run_id=None):
         """Delete all memories."""
+        agent_id = self._agent_id_aliases.get(agent_id, agent_id)
         if hasattr(self.memory, "delete_all"):
             self.memory.delete_all(user_id=user_id, agent_id=agent_id, run_id=run_id)
         else:

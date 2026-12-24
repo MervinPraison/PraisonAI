@@ -389,30 +389,23 @@ class ChromaKnowledgeAdapter:
         require_scope(user_id, agent_id, run_id, "get_all", backend="chroma")
         
         try:
-            # ChromaDB doesn't support get_all with filters easily, so we'll use peek
-            response = self.collection.peek(limit=limit)
+            # Filter in the store: reading the first ``limit`` rows of the whole
+            # collection could miss every row of this scope.
+            conditions = [
+                {key: value} for key, value in
+                (("user_id", user_id), ("agent_id", agent_id), ("run_id", run_id)) if value
+            ]
+            response = self.collection.get(
+                where=conditions[0] if len(conditions) == 1 else {"$and": conditions},
+                limit=limit,
+                include=["documents", "metadatas"],
+            )
             
-            items = []
-            if response["ids"]:
-                for i in range(len(response["ids"])):
-                    metadata = response["metadatas"][i] if "metadatas" in response else {}
-                    # Ensure metadata is dict, never None
-                    metadata = metadata or {}
-                    
-                    # Apply filtering if specified
-                    if user_id and metadata.get("user_id") != user_id:
-                        continue
-                    if agent_id and metadata.get("agent_id") != agent_id:
-                        continue
-                    if run_id and metadata.get("run_id") != run_id:
-                        continue
-                    
-                    items.append(SearchResultItem(
-                        id=response["ids"][i],
-                        text=response["documents"][i],
-                        metadata=metadata,
-                        score=1.0
-                    ))
+            items = [
+                SearchResultItem(id=item_id, text=text, metadata=metadata or {}, score=1.0)
+                for item_id, text, metadata in zip(
+                    response["ids"], response["documents"], response["metadatas"])
+            ]
             
             return SearchResult(results=items)
             

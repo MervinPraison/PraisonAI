@@ -1886,13 +1886,14 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         self._hooks_config = _hooks_config
         self._skills_config = _skills_config
         self._knowledge_config = _knowledge_config
-        self._knowledge_agent_id = (
-            getattr(_knowledge_config, "agent_id", None)
-            if _knowledge_config is not None
-            else None
-        )
-        if self._knowledge_agent_id is None and isinstance(retrieval_config, dict):
-            self._knowledge_agent_id = retrieval_config.get("agent_id")
+        # The merged settings win over the KnowledgeConfig they were built from.
+        if isinstance(retrieval_config, dict) and "agent_id" in retrieval_config:
+            self._knowledge_agent_id = retrieval_config["agent_id"]
+        elif isinstance(_knowledge_config, KnowledgeConfig):
+            self._knowledge_agent_id = _knowledge_config.agent_id
+        else:
+            self._knowledge_agent_id = None
+        self._knowledge_partition = None  # Fixed when the sources are indexed
         self._planning_config = _planning_config
         self._reflection_config = _reflection_config
         self._web_config = _web_config
@@ -2705,6 +2706,8 @@ Your Role: {self.role}
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
+        # May come from retrieval_config=, which the clone does not receive.
+        clone._knowledge_agent_id = self._knowledge_agent_id
         # Team autonomy and runtime registration can change the live hook list.
         clone._verification_hooks = list(self._verification_hooks or [])
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
@@ -5605,9 +5608,16 @@ Summary:"""
             
             self.knowledge = Knowledge(knowledge_config)
             
+            # Reads keep using the scope the sources were stored under, even if
+            # user_id is assigned later (AgentTeam and the gateway do that).
+            self._knowledge_partition = self._knowledge_scope()
+            # This agent's per-instance id keeps working as a filter on its store.
+            self.knowledge._agent_id_aliases = {self.agent_id: self._knowledge_partition["agent_id"]}
+
             # Process all knowledge sources
+            stored = self._stored_knowledge_rows(self._knowledge_partition)
             for source in self._knowledge_sources:
-                self._process_knowledge(source)
+                self._process_knowledge(source, stored)
             
             self._knowledge_processed = True
     
@@ -5931,27 +5941,53 @@ Answer:"""
         return response
     
     def _knowledge_scope(self) -> Dict[str, Any]:
-        """Return tenant/partition kwargs for knowledge reads and writes.
+        """Return the ``user_id``/``agent_id`` filter for knowledge reads and writes.
 
-        Knowledge is scoped by tenant (``user_id``) by default so shared or
-        persistent stores stay readable across restarts and agents. Set
-        ``KnowledgeConfig(agent_id=...)`` to opt into per-agent partitioning.
+        - A ``Knowledge`` instance passed in is shared by all agents of a user.
+        - ``knowledge=[...]`` sources belong to the agent. They are kept under a
+          key derived from its name and source list, which is stable across
+          restarts (``self.agent_id`` is new for every ``Agent``).
+        - ``KnowledgeConfig(agent_id=...)`` names the partition explicitly, for
+          example to let several agents share one set of sources.
         """
-        scope: Dict[str, Any] = {"user_id": self.user_id}
-        kid = getattr(self, "_knowledge_agent_id", None)
-        if kid:
-            scope["agent_id"] = kid
+        if getattr(self, "_knowledge_partition", None):
+            return dict(self._knowledge_partition)
+        scope: Dict[str, Any] = {"user_id": self.user_id or "praison"}
+        partition = getattr(self, "_knowledge_agent_id", None)
+        if not partition and self._knowledge_sources:
+            import hashlib
+            source_ids = sorted(Agent._knowledge_source_id(s) for s in self._knowledge_sources)
+            key = json.dumps([self.name, source_ids])
+            partition = f"kb-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:32]}"
+        if partition:
+            scope["agent_id"] = partition
         return scope
 
     @staticmethod
-    def _knowledge_source_hash(knowledge_item: Any) -> Optional[str]:
-        """Compute a deterministic content hash for a knowledge source."""
+    def _knowledge_source_id(knowledge_item: Any) -> str:
+        """Identity of a source that survives edits: its path, or a digest of raw text."""
+        item = str(knowledge_item)
+        if os.path.exists(item):
+            return os.path.abspath(item)
+        import hashlib
+        return f"text:{hashlib.sha256(item.encode('utf-8')).hexdigest()}"
+
+    def _knowledge_index_settings(self) -> bytes:
+        """Settings that shape the stored chunks, so changing one re-indexes."""
+        config = self.knowledge.config
+        embedder = config.get("embedder") or {}
+        model = (embedder.get("config") or {}).get("model")
+        return json.dumps(
+            [config.get("chunker"), embedder.get("provider"), model], sort_keys=True, default=str
+        ).encode("utf-8")
+
+    def _knowledge_source_hash(self, knowledge_item: Any) -> Optional[str]:
+        """Hash a source's content together with the settings used to index it."""
         import hashlib
 
-        if not isinstance(knowledge_item, str):
-            return None
+        settings = self._knowledge_index_settings()
         if os.path.isfile(knowledge_item):
-            h = hashlib.sha256()
+            h = hashlib.sha256(settings)
             h.update(os.path.abspath(knowledge_item).encode("utf-8"))
             h.update(b"\0")
             try:
@@ -5962,7 +5998,7 @@ Answer:"""
             except OSError:
                 return None
         if os.path.isdir(knowledge_item):
-            h = hashlib.sha256()
+            h = hashlib.sha256(settings)
             root = os.path.abspath(knowledge_item)
             h.update(root.encode("utf-8"))
             for dirpath, dirnames, filenames in os.walk(root):
@@ -5976,34 +6012,91 @@ Answer:"""
                     except OSError:
                         continue
             return h.hexdigest()
-        return hashlib.sha256(knowledge_item.encode("utf-8")).hexdigest()
+        return hashlib.sha256(settings + str(knowledge_item).encode("utf-8")).hexdigest()
 
-    def _is_knowledge_source_indexed(self, source_hash: Optional[str], scope: Dict[str, Any]) -> bool:
-        """Return True if ``source_hash`` already has entries in ``scope``."""
-        if not source_hash or not self.knowledge:
-            return False
+    def _stored_knowledge_rows(self, scope: Dict[str, Any]) -> Dict[str, List[tuple]]:
+        """``{source id: [(row id, source hash), ...]}`` for the rows in ``scope``."""
+        rows: Dict[str, List[tuple]] = {}
         try:
-            existing = self.knowledge.search("", filters={"source_hash": source_hash}, **scope)
-        except Exception:
-            return False
-        if not existing:
-            return False
-        items = getattr(existing, "results", None)
-        if items is None and isinstance(existing, dict):
-            items = existing.get("results")
-        return bool(items)
+            found = self.knowledge.memory.get_all(**scope, limit=1_000_000)
+        except Exception as e:
+            logger.debug("Could not list stored knowledge, indexing again: %s", e)
+            return rows
+        # Adapters return a SearchResult, a {"results": [...]} dict or a plain list.
+        items = found.get("results") if isinstance(found, dict) else getattr(found, "results", found)
+        for item in items or []:
+            get = item.get if isinstance(item, dict) else lambda key, _item=item: getattr(_item, key, None)
+            metadata = get("metadata") or {}
+            source_id = metadata.get("knowledge_source")
+            if source_id:
+                rows.setdefault(source_id, []).append((get("id"), metadata.get("source_hash")))
+        return rows
 
-    def _process_knowledge(self, knowledge_item):
-        """Process and store knowledge from a file path, URL, or string."""
+    def _delete_knowledge_rows(self, rows: List[tuple]) -> None:
+        for row_id, _ in rows:
+            if self.knowledge.memory.delete(row_id) is False:
+                logger.warning("Could not delete outdated knowledge entry %s", row_id)
+
+    def _index_knowledge_path(self, path: Any, source_id: str, source_hash: Optional[str],
+                              scope: Dict[str, Any]) -> None:
+        """Add a file or directory, leaving a marker entry unless all of it was stored.
+
+        The marker goes in first and has no hash, so a source that was cut short
+        (failed chunks, or the process stopping) is indexed again next time.
+        """
+        marker = self.knowledge.store(
+            f"Indexing of {os.path.basename(source_id)} did not finish; parts of it may be missing.",
+            metadata={"knowledge_source": source_id, "source_hash": ""},
+            is_content=True,
+            **scope,
+        )
+        marked = bool(marker) and getattr(marker, "success", True)
+        try:
+            result = self.knowledge.add(
+                path,
+                metadata={"knowledge_source": source_id, "source_hash": source_hash if marked else ""},
+                **scope,
+            )
+        except Exception:
+            # Nothing stored at all: no marker needed, the source just counts as new.
+            rows = self._stored_knowledge_rows(scope).get(source_id, [])
+            if len(rows) == 1 and marked:
+                self._delete_knowledge_rows(rows)
+            raise
+        if isinstance(result, dict) and (result.get("errors") or result.get("failed_chunks")):
+            logger.warning("Knowledge source %s was only partly indexed; it will be retried on the next start", path)
+            return
+        marker_id = marker if isinstance(marker, str) else getattr(marker, "id", None)
+        if marker_id:
+            self._delete_knowledge_rows([(marker_id, "")])
+        else:
+            # mem0 reports no usable id for what it stored.
+            self._delete_knowledge_rows(
+                [row for row in self._stored_knowledge_rows(scope).get(source_id, []) if row[1] != source_hash]
+            )
+
+    def _process_knowledge(self, knowledge_item, stored: Optional[Dict[str, List[tuple]]] = None):
+        """Process and store knowledge from a file path, URL, or string.
+
+        ``stored`` is the current content of the partition; a source that is
+        already there unchanged is skipped, an edited one replaces its old rows.
+        """
         try:
             scope = Agent._knowledge_scope(self)
-            if os.path.exists(knowledge_item):
-                # It's a file path
+            is_path = os.path.exists(knowledge_item)
+            source_id = source_hash = None
+            if is_path or not str(knowledge_item).startswith(("http://", "https://")):
+                source_id = self._knowledge_source_id(knowledge_item)
                 source_hash = self._knowledge_source_hash(knowledge_item)
-                if self._is_knowledge_source_indexed(source_hash, scope):
+                if stored is None:
+                    stored = self._stored_knowledge_rows(scope)
+                rows = stored.get(source_id, [])
+                if rows and source_hash and all(row_hash == source_hash for _, row_hash in rows):
                     return
-                metadata = {"source_hash": source_hash} if source_hash else None
-                self.knowledge.add(knowledge_item, metadata=metadata, **scope)
+                self._delete_knowledge_rows(rows)
+                stored[source_id] = [(None, source_hash)]  # listed twice: index once
+            if is_path:
+                self._index_knowledge_path(knowledge_item, source_id, source_hash, scope)
             elif knowledge_item.startswith("http://") or knowledge_item.startswith("https://"):
                 # It's a URL. URL knowledge ingestion is not yet implemented in the
                 # core SDK, so warn instead of silently dropping the source. Log only
@@ -6020,11 +6113,11 @@ Answer:"""
                 )
             else:
                 # It's a string content
-                source_hash = self._knowledge_source_hash(knowledge_item)
-                if self._is_knowledge_source_indexed(source_hash, scope):
-                    return
-                metadata = {"source_hash": source_hash} if source_hash else None
-                self.knowledge.store(knowledge_item, metadata=metadata, **scope)
+                self.knowledge.store(
+                    knowledge_item,
+                    metadata={"knowledge_source": source_id, "source_hash": source_hash},
+                    **scope,
+                )
         except Exception as e:
             logger.error(f"Error processing knowledge item: {knowledge_item}, error: {e}")
 

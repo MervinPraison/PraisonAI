@@ -2,6 +2,8 @@
 
 import sqlite3
 
+import pytest
+
 from praisonaiagents import Agent
 from praisonaiagents.config import KnowledgeConfig, MemoryConfig
 from praisonaiagents.knowledge import Knowledge
@@ -129,3 +131,203 @@ def test_explicit_knowledge_config_agent_id_isolates_partitions(monkeypatch, tmp
     restarted_ctx, _ = alpha_restarted._get_knowledge_context("ALPHA-ONLY-SECRET", use_rag=False)
     assert "ALPHA-ONLY-SECRET" in restarted_ctx
     assert _row_count(db_path) == 2
+
+
+def _agent(db_path, sources, name="A", user_id=None, retrieval_config=None, **config):
+    vector_store = {"provider": "sqlite", "config": {"db_path": str(db_path)}}
+    extra = {"memory": MemoryConfig(user_id=user_id)} if user_id else {}
+    if retrieval_config:
+        extra["retrieval_config"] = retrieval_config
+    return Agent(
+        name=name, instructions="x", output="silent",
+        knowledge=KnowledgeConfig(sources=[str(s) for s in sources], vector_store=vector_store, **config),
+        **extra,
+    )
+
+
+def _context(agent, query, use_rag=False):
+    return agent._get_knowledge_context(query, use_rag=use_rag)[0]
+
+
+@pytest.fixture
+def db_path(monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-offline")
+    return tmp_path / "store.db"
+
+
+@pytest.mark.parametrize("as_directory", [False, True])
+def test_edited_file_returns_only_the_new_text_after_restart(db_path, tmp_path, as_directory):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    policy = folder / "policy.md"
+    source = folder if as_directory else policy
+    policy.write_text("The refund window is 30 days.")
+    assert "30 days" in _context(_agent(db_path, [source]), "refund window")
+
+    policy.write_text("The refund window is exactly 14 days.")
+    ctx = _context(_agent(db_path, [source]), "refund window")
+
+    assert "14 days" in ctx
+    assert "30 days" not in ctx
+    assert _row_count(db_path) == 1
+
+
+def test_edited_raw_text_returns_only_the_new_text_after_restart(db_path):
+    _context(_agent(db_path, ["The refund window is 30 days."]), "refund window")
+    ctx = _context(_agent(db_path, ["The refund window is 14 days."]), "refund window")
+    assert "14 days" in ctx and "30 days" not in ctx
+
+
+def test_agents_keep_their_own_sources_without_a_user_id(db_path):
+    first = _agent(db_path, ["The office opens at nine."], name="First")
+    second = _agent(db_path, ["The office closes at six."], name="Second")
+    same_name = _agent(db_path, ["The office has a garden."], name="First")
+    for agent in (first, second, same_name):
+        agent._ensure_knowledge_processed()
+
+    for use_rag in (False, True):
+        assert _context(first, "office", use_rag).count("The office") == 1
+        assert "opens" in _context(first, "office", use_rag)
+        assert "closes" in _context(second, "office", use_rag)
+        assert "garden" in _context(same_name, "office", use_rag)
+
+
+def test_same_partition_name_shares_sources_between_agents(db_path):
+    _agent(db_path, ["The office opens at nine."], name="First", agent_id="team")._ensure_knowledge_processed()
+    second = _agent(db_path, ["The office closes at six."], name="Second", agent_id="team")
+    ctx = _context(second, "office")
+    assert "opens" in ctx and "closes" in ctx
+
+
+def test_store_written_before_partitions_needs_no_migration(db_path):
+    """Rows kept under a per-instance id stay out of the way of a private source list."""
+    old = Knowledge(config={"vector_store": {"provider": "sqlite", "config": {"db_path": str(db_path)}}})
+    old.store("Release date is May.", user_id="praison", agent_id="0b7c-old-instance")
+
+    agent = _agent(db_path, ["Release date is June."])
+    ctx = _context(agent, "Release date")
+    assert "June" in ctx and "May" not in ctx
+
+
+def test_agent_id_property_still_filters_the_agents_own_store(db_path):
+    agent = _agent(db_path, ["The project codename is ORANGE-PANDA."])
+    pack = agent.rag.retrieve("ORANGE-PANDA", user_id=agent.user_id, agent_id=agent.agent_id)
+    assert "ORANGE-PANDA" in pack.context
+    assert agent.knowledge.get_all(agent_id=agent.agent_id).results
+
+
+def test_sources_stay_readable_when_user_id_is_assigned_later(db_path):
+    agent = _agent(db_path, ["The office opens at nine."])
+    agent._ensure_knowledge_processed()
+    agent.user_id = None  # AgentTeam assigns its own value, which may be None
+    assert "nine" in _context(agent, "office", use_rag=True)
+
+
+def test_shared_instance_works_when_the_agent_has_no_user_id(db_path):
+    kb = Knowledge(config={"vector_store": {"provider": "sqlite", "config": {"db_path": str(db_path)}}})
+    kb.store("The office opens at nine.", user_id="praison")
+    agent = Agent(name="A", instructions="x", knowledge=kb, output="silent")
+    agent.user_id = None
+    assert "nine" in _context(agent, "office")
+
+
+def test_partly_indexed_file_is_indexed_again(db_path, tmp_path, monkeypatch):
+    doc = tmp_path / "guide.md"
+    doc.write_text("\n\n".join(f"Section {i} covers topic number {i} in detail." for i in range(40)))
+    settings = {"chunk_size": 60, "chunk_overlap": 0}
+    real_store = Knowledge.store
+    calls = {"n": 0}
+
+    def flaky(self, content, **kwargs):
+        calls["n"] += 1
+        return [] if calls["n"] == 3 else real_store(self, content, **kwargs)
+
+    monkeypatch.setattr(Knowledge, "store", flaky)
+    _agent(db_path, [doc], **settings)._ensure_knowledge_processed()
+    monkeypatch.setattr(Knowledge, "store", real_store)
+    partial = _row_count(db_path)  # the stored chunks and the marker
+
+    _agent(db_path, [doc], **settings)._ensure_knowledge_processed()
+    complete = _row_count(db_path)
+    _agent(db_path, [doc], **settings)._ensure_knowledge_processed()
+
+    expected = tmp_path / "expected.db"
+    _agent(expected, [doc], **settings)._ensure_knowledge_processed()
+    assert partial == complete == _row_count(expected) > 2
+    conn = sqlite3.connect(str(db_path))
+    assert conn.execute("SELECT COUNT(*) FROM knowledge WHERE content LIKE 'Indexing of%'").fetchone()[0] == 0
+    conn.close()
+
+
+def test_file_that_stores_nothing_leaves_nothing_behind(db_path, tmp_path):
+    doc = tmp_path / "guide.md"
+    doc.write_text("")
+    agent = _agent(db_path, [doc])
+    assert _context(agent, "guide") == ""
+    assert _row_count(db_path) == 0
+
+
+def test_changed_chunk_size_indexes_again(db_path, tmp_path):
+    doc = tmp_path / "guide.md"
+    doc.write_text(" ".join(f"word{i}" for i in range(400)))
+    _agent(db_path, [doc], chunk_size=1000)._ensure_knowledge_processed()
+    before = _row_count(db_path)
+    _agent(db_path, [doc], chunk_size=100, chunk_overlap=0)._ensure_knowledge_processed()
+    assert _row_count(db_path) > before
+
+
+def test_list_results_from_an_adapter_are_understood(db_path):
+    agent = _agent(db_path, ["Release date is June."])
+
+    class ListAdapter:
+        def get_all(self, **kwargs):
+            return [{"id": "1", "metadata": {"knowledge_source": "/a.md", "source_hash": "h"}},
+                    {"id": "2", "metadata": None}]
+
+    agent.knowledge = Knowledge()
+    agent.knowledge.__dict__["memory"] = ListAdapter()
+    assert agent._stored_knowledge_rows({"user_id": "u"}) == {"/a.md": [("1", "h")]}
+
+
+def test_partition_from_retrieval_config_wins_and_survives_cloning(db_path):
+    agent = _agent(db_path, ["x y z"], agent_id="alpha", retrieval_config={"agent_id": "beta"})
+    assert agent._knowledge_scope()["agent_id"] == "beta"
+    assert agent.clone_for_channel()._knowledge_scope()["agent_id"] == "beta"
+
+    private = _agent(db_path, ["x y z"])
+    assert private.clone_for_channel()._knowledge_scope() == private._knowledge_scope()
+
+
+def test_partition_survives_a_config_round_trip():
+    config = KnowledgeConfig(sources=["a"], agent_id="alpha")
+    assert KnowledgeConfig(**config.to_dict()).agent_id == "alpha"
+
+
+def test_chroma_get_all_filters_in_the_store():
+    from praisonaiagents.knowledge.adapters.factories import ChromaKnowledgeAdapter
+
+    class Collection:
+        def get(self, **kwargs):
+            self.kwargs = kwargs
+            return {"ids": ["1"], "documents": ["text"], "metadatas": [None]}
+
+    adapter = ChromaKnowledgeAdapter.__new__(ChromaKnowledgeAdapter)
+    adapter.collection = Collection()
+    rows = adapter.get_all(user_id="u", agent_id="a", limit=7).results
+    assert [(r.id, r.text, r.metadata) for r in rows] == [("1", "text", {})]
+    assert adapter.collection.kwargs["where"] == {"$and": [{"user_id": "u"}, {"agent_id": "a"}]}
+    assert adapter.collection.kwargs["limit"] == 7
+
+
+def test_mem0_get_all_passes_the_limit_on():
+    from praisonaiagents.knowledge.adapters.mem0_adapter import Mem0Adapter
+
+    class Mem0:
+        def get_all(self, **kwargs):
+            self.kwargs = kwargs
+            return {"results": []}
+
+    adapter = Mem0Adapter.__new__(Mem0Adapter)
+    adapter._memory = Mem0()
+    adapter.get_all(user_id="u", limit=500)
+    assert adapter._memory.kwargs["limit"] == 500
