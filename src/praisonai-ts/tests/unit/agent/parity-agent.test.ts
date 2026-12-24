@@ -248,7 +248,9 @@ describe('Agent.__init__ parity: wired options', () => {
 
     const reply = await (main as any).toolFunctions.transfer_to_billing_agent({ reason: 'refund question' });
     expect(reply).toBe('billing reply');
-    expect(spy).toHaveBeenCalledWith('refund question');
+    // The rest of the call carries the handoff's own cancel signal and tools.
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0][0]).toBe('refund question');
   });
 
   it('memory: true attaches a Memory that is written after a turn and recalled on the next', async () => {

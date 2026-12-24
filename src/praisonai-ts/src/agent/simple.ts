@@ -12,7 +12,8 @@ import { parseModelString } from '../llm/backend-resolver';
 import { nvidiaNimReasoningKwargs } from '../llm/providers/ai-sdk/nvidia-nim';
 import { notYetHonoured, unhonouredFor } from '../utils/parity-notice';
 import { Handoff, promptWithHandoffInstructions } from './handoff';
-import { registerScopedAgent, runScopeOf } from './run-scope';
+import { ambientHandoffChain } from './handoff-context';
+import { currentTurnSeed, registerScopedAgent, runScopeOf, withTurnSeed, type RunScope } from './run-scope';
 import { Memory, type MemoryConfig } from '../memory/memory';
 import { KnowledgeBase, type KnowledgeBaseConfig } from '../knowledge/rag';
 import { Guardrail, GuardrailRetry, type GuardrailConfig, type GuardrailContext, type GuardrailResult } from '../guardrails';
@@ -711,6 +712,14 @@ interface PreparedTurn {
    * were held back behind the bridge. `undefined` when `toolSearch` is off.
    */
   toolSearch?: ToolSearchAssembly;
+  /** The caller's scope, when the run is not part of the agent's own conversation. */
+  scope?: RunScope;
+  /** The prompt of the current attempt: `prompt`, plus any guardrail feedback. */
+  sentPrompt: string;
+  /** Tool names used in this run (the skill review's input). */
+  toolsUsed: string[];
+  /** How this run ended; published as `lastStopReason`. */
+  stopReason: StopReason | null;
 }
 
 /** Web search tool factories keyed by the provider name accepted by `web`. */
@@ -926,8 +935,8 @@ export class Agent {
   private _llmExplicit: boolean;
   private defaultTemperature: number = 0.7;
   private defaultMaxTokens?: number;
-  private _turnSeed?: number;
-  private _currentPrompt?: string;
+  /** The Handoff behind each transfer tool, so the call can be given its run. */
+  private _handoffTools = new WeakMap<Function, Handoff>();
   /** Python `task_name`/`task_description`/`task_id` of the most recent turn. */
   private _taskContext?: TaskContext;
   /** Resolved from `backend`/`runOn`: the managed runtime the whole agent runs on. */
@@ -940,8 +949,6 @@ export class Agent {
   private _templates?: TemplateConfig;
   /** Resolved from `toolSearch`: progressive tool disclosure settings. */
   private _toolSearchConfig?: ToolSearchConfig;
-  /** The tool-search decision for the turn in flight (bridge mode + deferred set). */
-  private _toolSearchTurn?: ToolSearchAssembly;
   /** Tool names the configured `toolsets` resolved to (validated in the constructor). */
   private _toolsetToolNames: string[] = [];
   private _toolsetsAttached = false;
@@ -962,8 +969,6 @@ export class Agent {
   private _selfImprove?: SelfImproveConfig;
   /** Guards against a review turn triggering another review. */
   private _inSkillReview = false;
-  /** Tool names used in the turn just finished (the review policy's input). */
-  private _turnToolsUsed: string[] = [];
   /** Skills the most recent review turn proposed. */
   public lastSkillProposals: SkillProposal[] = [];
   /** Resolved from `messageSteering`: the live-guidance queue, or `undefined` when off. */
@@ -1424,7 +1429,8 @@ export class Agent {
         extras.max_tokens = this.defaultMaxTokens;
       }
     }
-    if (this._turnSeed !== undefined) extras.seed = this._turnSeed;
+    const seed = currentTurnSeed(this);
+    if (seed !== undefined) extras.seed = seed;
     if (this._toolConfig?.parallel !== undefined) extras.parallel_tool_calls = this._toolConfig.parallel;
     return extras;
   }
@@ -1441,7 +1447,9 @@ export class Agent {
         : new Handoff({ agent: entry as any });
       this.handoffs.push(h);
       const def = h.getToolDefinition();
-      this.registerToolFunction(def.name, async (args: Record<string, unknown>) => this.executeHandoff(h, args));
+      const transfer = async (args: Record<string, unknown>) => this.executeHandoff(h, args);
+      this._handoffTools.set(transfer, h);
+      this.registerToolFunction(def.name, transfer);
       if (!this.hasToolDefinition(def.name)) {
         this.tools = this.tools || [];
         this.tools.push({
@@ -1452,16 +1460,26 @@ export class Agent {
     }
   }
 
-  private async executeHandoff(h: Handoff, args: Record<string, unknown>): Promise<string> {
-    const lastMessage = this._currentPrompt ?? String(args.reason ?? '');
-    const context = { messages: this.getHistory(), lastMessage, metadata: args };
+  /** Python `Handoff.to_tool_function`. `turn` is the run whose model asked for the handoff. */
+  private async executeHandoff(
+    h: Handoff,
+    args: Record<string, unknown>,
+    turn?: PreparedTurn,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const context = {
+      messages: turn?.scope?.history ? [...turn.scope.history] : this.getHistory(),
+      lastMessage: turn?.sentPrompt ?? String(args.reason ?? ''),
+      metadata: args,
+      ...(h.inputType ? { input: args } : {}),
+      sourceAgent: this as Agent,
+      handoffChain: turn?.scope?.handoffChain ?? ambientHandoffChain(),
+      signal,
+    };
     if (!h.shouldTrigger(context)) {
       return `Handoff to ${h.targetAgent.name} was not triggered: its condition returned false.`;
     }
-    // The target may be a simple Agent (chat returns a string) or an
-    // EnhancedAgent (chat returns { text }).
-    const reply = await (h.targetAgent as any).chat(lastMessage);
-    return typeof reply === 'string' ? reply : (reply?.text ?? JSON.stringify(reply));
+    return (await h.execute(context)).response;
   }
 
   private attachMemory(memory: SimpleAgentConfig['memory']): void {
@@ -2297,8 +2315,16 @@ export class Agent {
    * execution have one seam rather than several: `toolsRunOn` decides WHERE
    * it runs (Python `tools_placement.ensure_tools_placed`).
    */
-  private async invokeTool(name: string, args: Record<string, unknown>): Promise<unknown> {
-    const local = () => Promise.resolve(this.toolFunctions[name](args));
+  private async invokeTool(
+    name: string,
+    args: Record<string, unknown>,
+    turn?: PreparedTurn,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const handoff = this._handoffTools.get(this.toolFunctions[name]);
+    const local = () => handoff
+      ? this.executeHandoff(handoff, args, turn, signal)
+      : Promise.resolve(this.toolFunctions[name](args));
     const placed = this._toolPlace
       ? () => this._toolPlace!.runTool(name, args, local)
       : local;
@@ -2338,7 +2364,7 @@ export class Agent {
    * @param signal Optional AbortSignal; if already aborted, no tool is invoked
    * @returns Array of tool results
    */
-  private async processToolCalls(toolCalls: Array<any>, signal?: AbortSignal, onEvent?: (event: AgentEvent) => void): Promise<Array<{role: string, tool_call_id: string, name: string, content: string}>> {
+  private async processToolCalls(toolCalls: Array<any>, signal?: AbortSignal, onEvent?: (event: AgentEvent) => void, turn?: PreparedTurn): Promise<Array<{role: string, tool_call_id: string, name: string, content: string}>> {
     const results = [];
     // Counted for the learning nudge, which only fires once the agent has
     // actually done some work (Python `_recent_tool_calls_count`).
@@ -2382,7 +2408,7 @@ export class Agent {
         // `tool_call` is unwrapped into the real call BEFORE the event, the
         // hooks and the approval gate, so every one of them sees the tool the
         // model actually asked for rather than the bridge.
-        const bridge = this._toolSearchTurn;
+        const bridge = turn?.toolSearch;
         if (bridge && bridge.bridgeMode) {
           if (name === 'tool_search' || name === 'tool_describe') {
             const payload = name === 'tool_search'
@@ -2409,7 +2435,7 @@ export class Agent {
 
         // Recorded after the bridge unwrap so the skill-review policy sees the
         // tool the model actually used, not `tool_call`.
-        this._turnToolsUsed.push(name);
+        turn?.toolsUsed.push(name);
 
         // Announced BEFORE anything can reject it, so every tool_result -- a
         // denial, a missing function, a thrown error -- has a matching
@@ -2417,6 +2443,11 @@ export class Agent {
         // left a denied or unregistered call producing an orphan result.
         onEvent?.({ type: 'tool_call', callId: id, name, args });
         toolCallEmitted = true;
+
+        // A handoff's tool policy holds even if the model names another tool.
+        if (turn?.scope?.allowedTools && !turn.scope.allowedTools.has(name)) {
+          throw new Error(`Tool ${name} is not available in this handoff`);
+        }
 
         // Check if function exists (allowGlobalTools may still find it).
         if (!(await this.resolveGlobalTool(name))) {
@@ -2464,6 +2495,7 @@ export class Agent {
           const message = doomLoopMessage(name, repeats, recovery);
           if (recovery === 'abort') {
             this.lastStopReason = 'error';
+            if (turn) turn.stopReason = 'error';
             throw new Error(`Agent ${this.name}: ${message}`);
           }
           results.push({ role: 'tool', tool_call_id: id, name, content: message });
@@ -2474,7 +2506,7 @@ export class Agent {
         // Call the function - registered wrappers handle positional mapping.
         // Routed through invokeTool so `toolsRunOn` (where it runs) and
         // `toolConfig` (timeout/retry) apply to every path that runs a tool.
-        let result = await this.invokeTool(name, effectiveArgs);
+        let result = await this.invokeTool(name, effectiveArgs, turn, signal);
         this._doomLoop?.record(name, effectiveArgs, result, true);
         const postHook = await this.runHook('post_tool_call', { agent: this.name, name, args: effectiveArgs, result });
         if (postHook && 'result' in postHook) result = postHook.result;
@@ -2667,14 +2699,14 @@ export class Agent {
     let attemptPrompt = turn.prompt;
     for (let attempt = 0; ; attempt++) {
       const response = await this.withRetry(
-        () => this.runTurnOnce(attemptPrompt, undefined, countingSink, signal, onEvent, turn),
+        () => withTurnSeed(this, turn.seed, () => this.runTurnOnce(attemptPrompt, undefined, countingSink, signal, onEvent, turn)),
         // A retry after tokens reached the caller would replay them; a
         // cancelled run is not a transient failure.
         () => !emitted && !abortSignal?.aborted,
       );
       const reflected = await this.applyReflection(turn, response, signal);
       try {
-        return await this.finishTurn(turn.userPrompt, reflected, turn.task);
+        return await this.finishTurn(turn.userPrompt, reflected, turn);
       } catch (e) {
         const isRetry = e instanceof GuardrailRetry;
         if (!isRetry || attempt >= this.maxGuardrailRetries) {
@@ -2770,7 +2802,7 @@ export class Agent {
 
     const messages: Array<{ role: string; content: any; [key: string]: unknown }> =
       this.systemMessages(turn.extraSystem) as Array<{ role: string; content: any }>;
-    for (const msg of this.messages) {
+    for (const msg of turn.scope?.history ?? this.messages) {
       if (!msg.role || (msg.content == null && !msg.tool_calls)) continue;
       messages.push({ role: msg.role, content: msg.content });
     }
@@ -2924,7 +2956,6 @@ export class Agent {
     // escalation count, so an agent that loops twice escalates rather than
     // starting over with the gentlest advice.
     this._doomLoop?.clearActions();
-    this._turnToolsUsed = [];
     // Python parity (`chat_mixin.py`): task_name/task_description/task_id are
     // metadata for the whole turn, threaded to every observer. Hooks are this
     // SDK's observer channel, so they travel on the hook contexts, and the
@@ -2974,7 +3005,9 @@ export class Agent {
     const toolSearch = this._toolSearchConfig
       ? assembleToolDefs(requestedTools, this._toolSearchConfig)
       : undefined;
-    const tools = toolSearch && toolSearch.bridgeMode ? toolSearch.tools : requestedTools;
+    const offered = toolSearch && toolSearch.bridgeMode ? toolSearch.tools : requestedTools;
+    // Providers refuse an empty tools list: no tools means no list.
+    const tools = offered && offered.length > 0 ? offered : undefined;
 
     // Python (`llm/llm.py`): "If reasoning_steps is True, do a single
     // non-streaming call" -- a reasoning answer is only readable whole, so the
@@ -3007,6 +3040,10 @@ export class Agent {
       promptContent,
       task,
       toolSearch,
+      scope: runScopeOf(options),
+      sentPrompt: prompt,
+      toolsUsed: [],
+      stopReason: null,
     };
   }
 
@@ -3057,7 +3094,7 @@ export class Agent {
     }
   }
 
-  private async finishTurn(prompt: string, response: string, task?: TaskContext): Promise<string> {
+  private async finishTurn(prompt: string, response: string, { task, toolsUsed }: PreparedTurn): Promise<string> {
     // A `templates.response` that DOES carry {response} is a wrapper around
     // the answer rather than an instruction to the model.
     let final = this.applyRules(applyResponseTemplate(this._templates, response));
@@ -3073,7 +3110,7 @@ export class Agent {
     }
     await this.rememberTurn(prompt, final);
     await this.captureLearnings(prompt, final);
-    await this.runSkillReview(prompt, final);
+    await this.runSkillReview(prompt, final, toolsUsed);
     return final;
   }
 
@@ -3088,10 +3125,10 @@ export class Agent {
    * review; and any failure is swallowed, because a bookkeeping pass must
    * never break the task that produced it.
    */
-  private async runSkillReview(prompt: string, response: string): Promise<void> {
+  private async runSkillReview(prompt: string, response: string, toolsUsed: string[]): Promise<void> {
     const config = this._selfImprove;
     if (!config?.enabled || this._inSkillReview) return;
-    const trajectory = { prompt, response, toolsUsed: [...this._turnToolsUsed] };
+    const trajectory = { prompt, response, toolsUsed: [...toolsUsed] };
 
     const review = (async () => {
       this._inSkillReview = true;
@@ -3158,9 +3195,8 @@ export class Agent {
     const streaming = turn.streaming;
     const outputSchema = turn.outputSchema;
     const toolChoice = turn.toolChoice;
-    this._turnSeed = turn.seed;
-    this._currentPrompt = prompt;
-    this._toolSearchTurn = turn.toolSearch;
+    const history = turn.scope?.history ?? this.messages;
+    turn.sentPrompt = prompt;
 
     try {
       // Replace placeholder with previous result if available
@@ -3175,7 +3211,7 @@ export class Agent {
       // Preserve tool context so a restored tool-calling conversation replays
       // intact: an assistant turn that only called tools has null content but
       // still carries tool_calls, and its paired tool result carries tool_call_id.
-      for (const msg of this.messages) {
+      for (const msg of history) {
         if (!msg.role) continue;
         if (msg.content == null && !msg.tool_calls) continue;
         const replay: any = { role: msg.role, content: msg.content };
@@ -3194,7 +3230,7 @@ export class Agent {
       let finalResponse = '';
       // Reset per run; set to a terminal value before returning/throwing so
       // callers can tell a completed run from a truncated one.
-      this.lastStopReason = null;
+      this.lastStopReason = turn.stopReason = null;
       
       // Use AI SDK backend for non-OpenAI providers
       if (this._useAISDKBackend) {
@@ -3267,7 +3303,7 @@ export class Agent {
             });
 
             if (result.toolCalls && result.toolCalls.length > 0) {
-              const toolResults = await this.processToolCalls(result.toolCalls, abortSignal, onEvent);
+              const toolResults = await this.processToolCalls(result.toolCalls, abortSignal, onEvent, turn);
               messages.push(...toolResults);
               continueConversation = true;
             } else {
@@ -3400,7 +3436,7 @@ export class Agent {
             }
 
             // Process tool calls and add results to messages
-            const toolResults = await this.processToolCalls(perTurn, abortSignal, onEvent);
+            const toolResults = await this.processToolCalls(perTurn, abortSignal, onEvent, turn);
             messages.push(...toolResults);
 
             // Continue conversation to get final response
@@ -3426,7 +3462,7 @@ export class Agent {
           // Exhaustion is observable: returning finalResponse here would be
           // '' (unresolved tool calls left no text answer), indistinguishable
           // from the model saying nothing. Mark the stop reason and throw.
-          this.lastStopReason = 'max_steps';
+          turn.stopReason = 'max_steps';
           await Logger.warn(`Reached maximum iterations (${maxIterations}) for tool calls`);
           throw new Error(
             `Agent ${this.name}: reached maximum tool-call iterations (${maxIterations}) without a final answer. ` +
@@ -3458,7 +3494,7 @@ export class Agent {
           abortSignal
         );
         finalResponse = response.content || '';
-      } else if (this.messages.length > 0 || Array.isArray(turn.promptContent)) {
+      } else if (history.length > 0 || Array.isArray(turn.promptContent)) {
         // Prior conversation history exists (e.g. restored via setHistory).
         // A multimodal prompt lands here too: generateText takes a single
         // string, so an attachment array would be stringified into "[object
@@ -3493,23 +3529,15 @@ export class Agent {
       }
 
       // A run that reaches here finished normally (max_steps throws earlier).
-      if (this.lastStopReason === null) {
-        this.lastStopReason = 'completed';
-      }
+      this.lastStopReason = turn.stopReason ??= 'completed';
       return finalResponse;
     } catch (error) {
       // Preserve a more specific reason (e.g. 'max_steps') if already set.
-      if (this.lastStopReason === null) {
-        // A user-initiated abort is not a failure: distinguish 'cancelled'
-        // from 'error' so a Stop button and a genuine crash aren't conflated.
-        this.lastStopReason = abortSignal?.aborted ? 'cancelled' : 'error';
-      }
+      // A user-initiated abort is not a failure: distinguish 'cancelled'
+      // from 'error' so a Stop button and a genuine crash aren't conflated.
+      this.lastStopReason = turn.stopReason ??= abortSignal?.aborted ? 'cancelled' : 'error';
       await Logger.error('Error in agent execution', error);
       throw error;
-    } finally {
-      this._turnSeed = undefined;
-      this._currentPrompt = undefined;
-      this._toolSearchTurn = undefined;
     }
   }
 
