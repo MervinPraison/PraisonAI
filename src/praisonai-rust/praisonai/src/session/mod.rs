@@ -135,9 +135,7 @@ impl From<&SessionMessage> for Message {
             role: match stored.role.as_str() {
                 "assistant" => Role::Assistant,
                 "system" => Role::System,
-                // Without the ID of its call, which old files lack, providers
-                // refuse a tool's message.
-                "tool" if stored.tool_call_id.is_some() => Role::Tool,
+                "tool" => Role::Tool,
                 _ => Role::User,
             },
             content: stored.content.clone(),
@@ -1044,15 +1042,6 @@ mod tests {
         let mut call = Message::assistant("");
         call.tool_calls = Some(vec![ToolCall::new("call_1", "add", r#"{"a":1}"#)]);
         [call, Message::tool("call_1", "2")]
-    }
-
-    /// Version 0.4.0 stored no IDs, and providers refuse such a tool message.
-    #[test]
-    fn a_tool_message_without_the_id_of_its_call_is_the_users() {
-        let mut stored = SessionMessage::new("tool", "2");
-        assert_eq!(stored.to_message().role, Role::User);
-        stored.tool_call_id = Some("call_1".into());
-        assert_eq!(stored.to_message().role, Role::Tool);
     }
 
     #[test]

@@ -244,14 +244,16 @@ async fn a_tool_that_needs_approval_is_denied_without_an_approver() {
 
 /// Names are compared exactly, so a pattern would never ask.
 #[tokio::test]
-async fn approval_for_a_name_that_no_tool_can_have_is_refused() {
-    for name in ["delete_*", "delete file", ""] {
+async fn approval_by_a_pattern_is_refused() {
+    for name in ["delete_*", "*", ""] {
         let agent = Agent::new().require_approval(name, RiskLevel::High).build();
         assert!(agent.is_err(), "{name:?}");
     }
-    // This tool may be added later.
-    let agent = Agent::new().require_approval("delete_file", RiskLevel::High);
-    assert!(agent.build().is_ok());
+    // These tools may be added later.
+    for name in ["delete_file", "files.delete"] {
+        let agent = Agent::new().require_approval(name, RiskLevel::High);
+        assert!(agent.build().is_ok(), "{name:?}");
+    }
 }
 
 #[tokio::test]

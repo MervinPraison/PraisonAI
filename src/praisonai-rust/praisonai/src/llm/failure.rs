@@ -74,7 +74,7 @@ pub(crate) fn find_error(body: &Value) -> Option<&Value> {
             // Some servers always send the field, empty or zero on success.
             Value::Object(fields) => fields
                 .values()
-                .any(|value| !(value.is_null() || value == "" || value == 0)),
+                .any(|value| !(value.is_null() || value == "" || value.as_f64() == Some(0.0))),
             Value::String(text) => !text.is_empty(),
             _ => false,
         })
@@ -340,6 +340,7 @@ mod tests {
             json!({}),
             json!(""),
             json!({"code": 0, "message": ""}),
+            json!({"code": 0.0, "message": null}),
         ] {
             assert_eq!(find_error(&json!({"error": error})), None);
         }
