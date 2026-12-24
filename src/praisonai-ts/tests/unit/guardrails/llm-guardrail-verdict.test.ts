@@ -24,6 +24,12 @@ describe('LLMGuardrail verdicts', () => {
     ['Passed.'],
     ['PASS: no issues found'],
     ['PASS - meets the rule'],
+    ['**PASS** - meets the rule'],
+    ['Pass: no issue was found'],
+    ['score: 0.9\npassed: true\nreasoning: fine'],
+    ['{"score": 1, "passed": true, "reasoning": "the word "please" is polite"}'],
+    ['{"score": 1, "passed": true, "reasoning": "cut at the token lim'],
+    ['<think>{hm}</think>{"passed": true, "score": 1}'],
   ])('passes on %j', async (answer) => {
     expect((await judge(answer).check('hi')).status).toBe('passed');
   });
@@ -37,6 +43,13 @@ describe('LLMGuardrail verdicts', () => {
     ['This is invalid and not acceptable.'],
     ['It does not meet the criteria, so it is not valid.'],
     ['PASS: false'],
+    ['passed: false\nreasoning: rude'],
+    ['- passed: false\n- score: 0.1'],
+    ['**Passed:** No, it is rude'],
+    ['score: 0.2\npassed: true'],
+    ['{"passed": true, "score": "0.1"}'],
+    ['{"passed": "no", "score": 0.9}'],
+    ['{"passed": "partly", "score": 0.9}'],
     ['FAIL: rude'],
     [''],
   ])('fails on %j', async (answer) => {

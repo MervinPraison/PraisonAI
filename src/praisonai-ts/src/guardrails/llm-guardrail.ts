@@ -144,8 +144,10 @@ JSON response:`;
   }
 
   private parseResponse(response: string): LLMGuardrailResult {
-    const text = String(response ?? '').trim();
-    const verdict = parseVerdict(text);
+    // A reasoning model may think aloud first, and may mark its answer up.
+    const answer = String(response ?? '').replace(/^\s*<think>[\s\S]*?<\/think>/i, '');
+    const text = answer.replace(/[*`#]/g, '').trim();
+    const verdict = jsonVerdict(answer) ?? labelledVerdict(text);
     if (verdict) {
       // An explicit `passed: false` always fails, whatever the score says.
       const ok = verdict.passed !== false && (verdict.score ?? 1) >= this.threshold;
@@ -159,7 +161,7 @@ JSON response:`;
 
     // A judge that ignored the JSON request may still answer PASS or FAIL.
     const reasoning = text.substring(0, 200);
-    if (/^\W*pass(ed)?(\W*$|[.:,;\n]| +[-\u2013\u2014] )/i.test(text) && !/^\W*pass(ed)?\W+(false|no)\W*$/i.test(text)) {
+    if (/^\W*pass(ed)?(\W*$|[.:,;\n]| +[-\u2013\u2014] )/i.test(text)) {
       return { status: 'passed', score: 1, reasoning };
     }
     if (/^\W*fail(ed)?\b/i.test(text)) return { status: 'failed', score: 0, message: reasoning, reasoning };
@@ -167,19 +169,44 @@ JSON response:`;
   }
 }
 
+interface Verdict { passed?: boolean; score?: number; reasoning?: string }
+
+const asScore = (value: unknown): number | undefined => {
+  const score = typeof value === 'string' && value.trim() ? Number(value) : value;
+  return typeof score === 'number' && score >= 0 && score <= 1 ? score : undefined;
+};
+
 /** The JSON verdict in `text`, or undefined when it names neither a usable `passed` nor `score`. */
-function parseVerdict(text: string): { passed?: boolean; score?: number; reasoning?: string } | undefined {
+function jsonVerdict(text: string): Verdict | undefined {
   let data: any;
   try {
     data = JSON.parse(text.match(/\{[\s\S]*\}/)?.[0] ?? '');
   } catch {
     return undefined;
   }
-  const flag = String(data.passed).toLowerCase();
-  const passed = flag === 'true' ? true : flag === 'false' ? false : undefined;
-  const score = typeof data.score === 'number' && data.score >= 0 && data.score <= 1 ? data.score : undefined;
-  if (passed === undefined && score === undefined) return undefined;
+  data = Object.fromEntries(Object.entries(data).map(([key, value]) => [key.toLowerCase(), value]));
+  const flag = String(data.passed ?? '').toLowerCase();
+  const passed = /^(true|yes|1)$/.test(flag) ? true : /^(false|no|0)$/.test(flag) ? false : undefined;
+  const score = asScore(data.score);
+  // A `passed` that is neither yes nor no is unclear, whatever the score says.
+  if (passed === undefined && (score === undefined || flag !== '')) return undefined;
   return { passed, score, reasoning: typeof data.reasoning === 'string' ? data.reasoning : undefined };
+}
+
+/**
+ * The verdict in an answer that names `passed` but is not valid JSON: plain
+ * lines (`passed: false`), or JSON that was cut short or badly quoted.
+ */
+function labelledVerdict(text: string): Verdict | undefined {
+  // The reasoning may quote the content that is being judged.
+  const head = text.split(/\breason/i)[0];
+  if (!/^\W*(pass(ed)?|score)\b/i.test(head)) return undefined;
+  const reasoning = text.substring(0, 200);
+  if (/\bpass(ed)?(\W+(false|fail(ed)?)\b|\W*[:=]\W*((not|none|never)\b|(no|0)(?=\s*([^\w\s]|\n|$))))/i.test(head)) {
+    return { passed: false, reasoning };
+  }
+  if (!/\bpassed\W*[:=]\W*(true|yes)["'\s,}]/i.test(`${head}${text.includes('{') ? '' : '\n'}`)) return undefined;
+  return { passed: true, score: asScore(head.match(/\bscore\W*[:=]\W*([\d.]+)/i)?.[1]), reasoning };
 }
 
 /**
