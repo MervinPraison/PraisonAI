@@ -933,7 +933,7 @@ class Memory(MemoryCoreMixin):
                                     "index": "vector_index",
                                     "path": "embedding",
                                     "queryVector": embedding,
-                                    "numCandidates": fetch_limit * 10,
+                                    "numCandidates": min(fetch_limit * 10, 10_000),  # Atlas maximum
                                     "limit": fetch_limit
                                 }
                             },
@@ -1292,7 +1292,7 @@ class Memory(MemoryCoreMixin):
                                     "index": "vector_index",
                                     "path": "embedding",
                                     "queryVector": embedding,
-                                    "numCandidates": fetch_limit * 10,
+                                    "numCandidates": min(fetch_limit * 10, 10_000),  # Atlas maximum
                                     "limit": fetch_limit
                                 }
                             },
@@ -2480,7 +2480,7 @@ class Memory(MemoryCoreMixin):
             else self.search_long_term
         )
         
-        results = search_func(query, limit=limit)
+        results = search_func(query, limit=limit, min_quality=min_quality)
         logger.info(f"Found {len(results)} initial results")
         
         filtered = [

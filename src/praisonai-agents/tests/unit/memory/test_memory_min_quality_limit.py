@@ -42,3 +42,14 @@ def test_min_quality_still_respects_limit(store):
 
     assert len(store.search_long_term("rome", limit=2, min_quality=0.8)) == 2
 
+
+@pytest.mark.parametrize("memory_type", ["short", "long"])
+def test_search_with_quality_finds_match_past_limit(store, memory_type):
+    save = getattr(store, f"store_{memory_type}_term")
+    for i in range(5):
+        save(f"draft note about paris {i}", metadata={"quality": 0.2})
+    save("final note about paris", metadata={"quality": 0.9})
+
+    results = store.search_with_quality("paris", min_quality=0.8, memory_type=memory_type)
+
+    assert [r["text"].split(" (Memory record")[0] for r in results] == ["final note about paris"]
