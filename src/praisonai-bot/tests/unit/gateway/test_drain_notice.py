@@ -55,6 +55,26 @@ async def test_stop_sends_the_notice_before_closing(tmp_path, monkeypatch):
     assert ws.log == ["gateway_draining", 1012]
 
 
+class _StalledWS:
+    async def send_json(self, data):
+        await asyncio.Event().wait()
+
+    async def close(self, code=None, reason=None):
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_client_delays_shutdown_by_one_second_at_most():
+    """Its full buffer makes the notice evict it, which waits for its socket."""
+    gateway = WebSocketGateway(config=GatewayConfig(auth_token=TOKEN, max_queued_frames=1))
+    gateway.add_client("stalled", _StalledWS())
+    conn = gateway._client_conns["stalled"]
+    while conn.offer({"type": "message"}):
+        await asyncio.sleep(0)
+
+    await asyncio.wait_for(gateway._announce_drain(), 3)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="needs SIGTERM")
 @pytest.mark.asyncio
 async def test_sigterm_sends_the_notice_before_closing(tmp_path):

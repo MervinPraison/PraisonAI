@@ -4530,11 +4530,15 @@ class WebSocketGateway:
 
     async def _announce_drain(self) -> None:
         """Tell connected clients the shutdown is planned, not a crash (Issue #8066)."""
-        try:
+        async def announce() -> None:
             await self.broadcast(GatewayEvent(type=GATEWAY_DRAINING, data={"reason": "shutdown"}))
             # The sockets may close next, so let the queued frames go out first.
-            flushed = [conn._queue.join() for conn in self._client_conns.values() if not conn._closed]
-            await asyncio.wait_for(asyncio.gather(*flushed), timeout=1.0)
+            await asyncio.gather(
+                *[conn._queue.join() for conn in self._client_conns.values() if not conn._closed]
+            )
+
+        try:
+            await asyncio.wait_for(announce(), timeout=1.0)
         except Exception as e:
             logger.debug("Drain notice not delivered to every client: %s", e)
 
