@@ -13,7 +13,7 @@ import { nvidiaNimReasoningKwargs } from '../llm/providers/ai-sdk/nvidia-nim';
 import { notYetHonoured, unhonouredFor } from '../utils/parity-notice';
 import { Handoff, promptWithHandoffInstructions } from './handoff';
 import { Memory, type MemoryConfig } from '../memory/memory';
-import { KnowledgeBase, type KnowledgeBaseConfig } from '../knowledge/rag';
+import type { KnowledgeBase } from '../knowledge/rag';
 import { Guardrail, GuardrailRetry, type GuardrailConfig, type GuardrailContext, type GuardrailResult } from '../guardrails';
 import { LLMGuardrail } from '../guardrails/llm-guardrail';
 import { HooksManager, type HookEvent, type HookHandler } from '../hooks/manager';
@@ -31,7 +31,14 @@ import {
   type TaskContext,
 } from './features/chat-options';
 import { loadToolsetTools, resolveToolsetToolNames } from './features/toolsets';
+import {
+  resolveKnowledgeInput,
+  searchKnowledge,
+  type AgentKnowledgeInput,
+  type AgentKnowledgeStore,
+} from './features/knowledge-input';
 import { resolveLearnConfig, type LearnConfig } from './features/learn';
+import { resolveModelInput, type AgentModelInput } from './features/model-input';
 import { executeWithToolConfig, resolveToolConfig, truncateToolOutput, type ToolConfig } from './features/tool-config';
 import {
   resolveAgentRuntime,
@@ -214,15 +221,16 @@ export interface SimpleAgentConfig {
    * - Provider/model: "openai/gpt-4o", "anthropic/claude-3"
    * Default: "gpt-4o-mini"
    * Also accepts an LLMConfig object ({ model, temperature, maxTokens,
-   * apiKey, baseURL }). Python parity: llm (Optional[Union[str, Any]]).
+   * apiKey, baseURL }) or a model object that answers by itself (any
+   * LLMProvider, such as ScriptedModel). Python parity: llm (Optional[Union[str, Any]]).
    */
-  llm?: string | LLMConfig;
+  llm?: AgentModelInput;
   /**
    * Canonical model name as documented by the Python SDK. `llm` remains
-   * accepted; when both are given `model` wins.
+   * accepted; when both are given `model` wins. Takes the same values as `llm`.
    * Python parity: model (Optional[Union[str, Any]]).
    */
-  model?: string;
+  model?: AgentModelInput;
   /**
    * API key for the LLM provider. Mirrors Python's per-agent `api_key`
    * (agent/agent.py). Falls back to OPENAI_API_KEY when omitted.
@@ -343,12 +351,14 @@ export interface SimpleAgentConfig {
    */
   memory?: boolean | string | MemoryConfig | AgentMemoryStore;
   /**
-   * Retrieval knowledge: `true`, a KnowledgeBaseConfig, a KnowledgeBase, or
-   * file/directory paths that are loaded on first use. Matching documents are
-   * injected into the system prompt.
+   * Retrieval knowledge: a Knowledge or KnowledgeBase (or any object with
+   * `search(query)`), `true`, a KnowledgeBaseConfig, or file/directory paths
+   * that are loaded on first use. Matching documents are injected into the
+   * system prompt. The agent searches everything in the store; to limit it to
+   * one user, pass `{ search: (q) => kb.search(q, { userId }) }`.
    * Python parity: knowledge (Optional[Union[bool, str, List[str], 'KnowledgeConfig', 'Knowledge']]).
    */
-  knowledge?: boolean | string | string[] | KnowledgeBaseConfig | KnowledgeBase;
+  knowledge?: AgentKnowledgeInput;
   /**
    * Plan-then-execute: a plan is drafted with PlanningAgent before each turn
    * and appended to the prompt. A string selects the planner model.
@@ -769,7 +779,11 @@ function wrapFetchWithBodyExtras(
       try {
         const parsed = JSON.parse(init.body);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.messages)) {
-          init = { ...init, body: JSON.stringify({ ...parsed, ...fields }) };
+          // The client measured the body before the fields were added, and a
+          // stale length fails the request. The transport sets the right one.
+          const headers = new Headers(init.headers);
+          headers.delete('content-length');
+          init = { ...init, headers, body: JSON.stringify({ ...parsed, ...fields }) };
         }
       } catch {
         // Not a JSON body: leave it untouched.
@@ -908,6 +922,8 @@ export class Agent {
   // AI SDK backend support
   private _backend: LLMProvider | null = null;
   private _backendPromise: Promise<BackendResolutionResult> | null = null;
+  /** The model object passed as `llm`/`model`, used instead of resolving a backend. */
+  private _modelObject?: LLMProvider;
   private _backendSource: 'ai-sdk' | 'native' | 'custom' | 'legacy' = 'legacy';
   private _useAISDKBackend: boolean = false;
   // Per-agent credentials. When a bare claude-*/gemini-* name routes to the
@@ -987,7 +1003,7 @@ export class Agent {
   readonly reasoningEffort?: string;
   private memory?: AgentMemoryStore;
   private _memoryFile?: string;
-  private knowledge?: KnowledgeBase;
+  private knowledge?: AgentKnowledgeStore;
   private _knowledgeSources: string[] = [];
   private _knowledgeLoaded: boolean = false;
   private guardrails: Guardrail[] = [];
@@ -1065,8 +1081,12 @@ export class Agent {
     this.pretty = config.pretty ?? getEnv('PRAISON_PRETTY') === 'true';
     // `model` is the canonical name (Python parity); `llm` may be a string or an
     // LLMConfig whose apiKey/baseURL/temperature/maxTokens are honoured too.
-    const llmConfig: LLMConfig | undefined = typeof config.llm === 'object' && config.llm !== null ? config.llm : undefined;
-    const llmName = typeof config.llm === 'string' ? config.llm : llmConfig?.model;
+    // Either may also be a model object, which then answers every turn itself.
+    const fromModel = resolveModelInput('model', config.model);
+    const fromLlm = resolveModelInput('llm', config.llm);
+    const llmConfig: LLMConfig | undefined = fromLlm.config ?? fromModel.config;
+    const llmName = fromLlm.name;
+    this._modelObject = fromModel.name ? fromModel.provider : fromLlm.provider;
     // Python parity (`Agent._resolve_default_model`): an unnamed model is
     // resolved from whichever provider credential is actually present, so a
     // user holding only ANTHROPIC_API_KEY gets a Claude model rather than an
@@ -1081,7 +1101,7 @@ export class Agent {
     const authModel = config.auth !== undefined && llmName === undefined && config.model === undefined
       ? authDefaultModel(config.auth)
       : undefined;
-    this.llm = config.model || llmName || authModel || resolveDefaultModel();
+    this.llm = fromModel.name || llmName || authModel || resolveDefaultModel();
     // auth= pins the vendor too, so it counts as an explicit choice.
     this._llmExplicit = config.model !== undefined || config.llm !== undefined || config.auth !== undefined;
     if (llmConfig?.temperature !== undefined) this.defaultTemperature = llmConfig.temperature;
@@ -1215,6 +1235,11 @@ export class Agent {
     this._useAISDKBackend = providerId !== 'openai';
     this._backend = null;
     this._backendPromise = null;
+    if (this._modelObject) {
+      this._useAISDKBackend = true;
+      this._backend = this.meteredProvider(this._modelObject, modelName);
+      this._backendSource = 'custom';
+    }
     this.llmService = this.openAIService(modelId);
   }
 
@@ -1404,6 +1429,11 @@ export class Agent {
 
   /** Extra JSON body fields for OpenAI-compatible requests (see wrapFetchWithBodyExtras). */
   private requestExtras(): Record<string, unknown> {
+    // Anthropic's own API rejects a request that carries OpenAI's field names;
+    // of these fields it only knows max_tokens.
+    if (this._useAISDKBackend && parseModelString(this.llm).providerId === 'anthropic') {
+      return this.defaultMaxTokens === undefined ? {} : { max_tokens: this.defaultMaxTokens };
+    }
     const extras: Record<string, unknown> = {};
     const bare = this.llm.split('/').pop() ?? this.llm;
     const nimReasoning = nvidiaNimReasoningKwargs(this.llm, this.reasoningEffort);
@@ -1510,15 +1540,10 @@ export class Agent {
   }
 
   private attachKnowledge(knowledge: SimpleAgentConfig['knowledge']): void {
-    if (knowledge === undefined || knowledge === false) return;
-    if (knowledge === true) { this.knowledge = new KnowledgeBase(); return; }
-    if (typeof knowledge === 'string' || Array.isArray(knowledge)) {
-      this.knowledge = new KnowledgeBase();
-      this._knowledgeSources = Array.isArray(knowledge) ? knowledge : [knowledge];
-      return;
-    }
-    if (knowledge instanceof KnowledgeBase) { this.knowledge = knowledge; return; }
-    this.knowledge = new KnowledgeBase(knowledge as KnowledgeBaseConfig);
+    const resolved = resolveKnowledgeInput(knowledge);
+    if (!resolved) return;
+    this.knowledge = resolved.store;
+    this._knowledgeSources = resolved.sources;
   }
 
   /** Load file/directory knowledge sources on first use (needs fs, so it is deferred). */
@@ -1540,7 +1565,7 @@ export class Agent {
         ? fs.readdirSync(source).map((f) => path.join(source, f)).filter((f) => fs.statSync(f).isFile())
         : [source];
       for (const file of files) {
-        await this.knowledge.add({ id: file, content: fs.readFileSync(file, 'utf-8'), metadata: { source: file } });
+        await (this.knowledge as KnowledgeBase).add({ id: file, content: fs.readFileSync(file, 'utf-8'), metadata: { source: file } });
       }
     }
   }
@@ -1549,8 +1574,7 @@ export class Agent {
     if (!this.knowledge) return '';
     await this.ensureKnowledgeLoaded();
     try {
-      const results = await this.knowledge.search(prompt);
-      return this.knowledge.buildContext(results);
+      return await searchKnowledge(this.knowledge, prompt);
     } catch (error) {
       await Logger.warn('Knowledge retrieval failed:', error);
       return '';
@@ -1566,7 +1590,7 @@ export class Agent {
     const entries = Array.isArray(input) ? input : [input];
     entries.forEach((entry, i) => {
       if (typeof entry === 'string') {
-        const llmGuard = new LLMGuardrail({ name: `llm_guardrail_${i + 1}`, criteria: entry, llm: this.llm });
+        const llmGuard = new LLMGuardrail({ name: `llm_guardrail_${i + 1}`, criteria: entry, llm: this._modelObject ?? this.llm });
         this.guardrails.push(new Guardrail({ name: llmGuard.name, check: (content) => llmGuard.run(content) }));
       } else if (entry instanceof Guardrail) {
         this.guardrails.push(entry);
@@ -1811,7 +1835,7 @@ export class Agent {
     const cfg: PlanningAgentConfig = typeof this.planning === 'object' ? this.planning : {};
     const planner = new PlanningAgent({
       ...cfg,
-      llm: typeof this.planning === 'string' ? this.planning : (cfg.llm ?? this.llm),
+      llm: typeof this.planning === 'string' ? this.planning : (cfg.llm ?? this._modelObject ?? this.llm),
       // The planner builds its own Agent, whose constructor sets the global
       // logger verbosity: keep it aligned with this agent.
       verbose: cfg.verbose ?? this.verbose,
@@ -1839,8 +1863,8 @@ export class Agent {
   }
 
   /** The knowledge base attached via `knowledge`, if any. */
-  getKnowledge(): KnowledgeBase | undefined {
-    return this.knowledge;
+  getKnowledge<T extends AgentKnowledgeStore = KnowledgeBase>(): T | undefined {
+    return this.knowledge as T | undefined;
   }
 
   /** The guardrails attached via `guardrails`. */

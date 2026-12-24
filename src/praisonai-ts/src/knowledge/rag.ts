@@ -25,6 +25,25 @@ export interface KnowledgeBaseConfig {
   maxResults?: number;
 }
 
+/** English words too common to say what a question is about. */
+const FILLER_WORDS = new Set(
+  ('the and for are was were been but not you your our their its his her they them this that these those there here ' +
+  'what when where which who whom whose why how can could does did has have had will would should shall may might ' +
+  'with from into about than then some any all tell give show please').split(' ')
+);
+
+// The \p{} patterns below stay inside functions: an old webview that lacks them
+// must still be able to load this file. They match letters, marks and digits in
+// any script (marks keep Tamil or Hindi words whole).
+
+/** Whether `text` has a word that begins with `start`. */
+function hasWordStarting(text: string, start: string): boolean {
+  for (let at = text.indexOf(start); at !== -1; at = text.indexOf(start, at + 1)) {
+    if (at === 0 || !/[\p{L}\p{M}\p{N}]/u.test(text[at - 1])) return true;
+  }
+  return false;
+}
+
 /**
  * Simple in-memory vector store for RAG
  */
@@ -130,9 +149,26 @@ export class KnowledgeBase {
       }
     }
 
-    return results
+    // A question is rarely a phrase of its own answer: fall back to its words.
+    return (results.length > 0 ? results : this.wordSearch(queryLower))
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
+  }
+
+  /** Score documents by the share of the query's words they contain ("return" finds "returns"). */
+  private wordSearch(queryLower: string): SearchResult[] {
+    const words = (queryLower.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [])
+      .filter((word) => word.length > 2 && !FILLER_WORDS.has(word))
+      .map((word) => (word.length > 3 ? word.replace(/s$/, '') : word));
+    const terms = [...new Set(words)];
+    if (terms.length === 0) return [];
+    const results: SearchResult[] = [];
+    for (const doc of this.documents.values()) {
+      const content = doc.content.toLowerCase();
+      const matched = terms.filter((term) => hasWordStarting(content, term)).length;
+      if (matched > 0) results.push({ document: doc, score: matched / terms.length });
+    }
+    return results;
   }
 
   /**
