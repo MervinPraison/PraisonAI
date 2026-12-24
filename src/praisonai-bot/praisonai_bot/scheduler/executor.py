@@ -1828,11 +1828,13 @@ class ScheduledAgentExecutor:
             try:
                 if not await asyncio.to_thread(queue._reserve_direct, key, channel, owner):
                     return None
-            except sqlite3.OperationalError:  # busy or full: an earlier claim may still be there
-                raise
-            except sqlite3.DatabaseError:
-                # A damaged file holds no readable claim, so waiting cannot help.
-                logger.warning("Delivery queue is damaged; sending job '%s' without a claim", job.id, exc_info=True)
+            except (sqlite3.Error, OSError) as exc:
+                # Busy or full: an earlier claim may still be there. A missing or
+                # damaged file holds no readable claim, so waiting cannot help.
+                readable = isinstance(exc, (sqlite3.OperationalError, OSError)) and os.path.isfile(queue.path)
+                if readable:
+                    raise
+                logger.warning("Cannot use the delivery queue; sending job '%s' without a claim", job.id, exc_info=True)
                 retryable = False
 
         result = sender(delivery, text, **kwargs)

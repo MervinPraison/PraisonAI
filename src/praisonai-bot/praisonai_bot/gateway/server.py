@@ -9687,6 +9687,13 @@ class WebSocketGateway:
                     await self._release_handoff(queue, row["key"], owner)
                     return
                 outcome = await self._send_handoff(row, routes[row["route"]], queue, owner)
+                if outcome == "failed":
+                    # The scheduler only recorded "queued", so this log is where a loss shows.
+                    logger.error(
+                        "Scheduled result %s for channel '%s' was not delivered%s",
+                        row["key"], routes[row["route"]],
+                        "" if target.channel_id else ": the job names no chat and no home chat is set",
+                    )
                 await asyncio.to_thread(queue.settle, row["key"], outcome, owner=owner)
 
     async def _send_handoff(

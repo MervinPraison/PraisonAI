@@ -485,6 +485,22 @@ async def test_home_lookup_error_does_not_block_next_result(home, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_undelivered_queued_result_is_logged(home, caplog):
+    """The scheduler only recorded "queued", so the gateway log must show the loss."""
+    queue = SQLiteHandoff(home)
+    queue.enqueue(DeliveryTarget.parse("relay"), "no home", idempotency_key="a")
+    queue.enqueue(DeliveryTarget.parse("relay:room"), "refused", idempotency_key="b")
+    gateway = WebSocketGateway()
+    gateway._channel_bots["relay"] = Mock(send_message=AsyncMock(return_value=False))
+    await gateway._drain_handoff(queue)
+    assert queue.status("a") == queue.status("b") == "failed"
+    lost = [r.getMessage() for r in caplog.records if "was not delivered" in r.getMessage()]
+    assert len(lost) == 2
+    assert "result a " in lost[0] and "no home chat is set" in lost[0]
+    assert "result b " in lost[1] and "home chat" not in lost[1]
+
+
+@pytest.mark.asyncio
 async def test_blocked_recipient_is_scoped_to_selected_account(home):
     queue = SQLiteHandoff(home)
     gateway = WebSocketGateway()
@@ -556,6 +572,27 @@ async def test_damaged_database_does_not_stop_offline_send(home, telegram, one_s
     # A channel that needs the gateway cannot be queued, and says why.
     result = await news_executor()._execute_one(job_for("linear:room"))
     assert not result.queued and "Cannot queue for the gateway" in result.delivery_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("one_shot", [False, True])
+async def test_unusable_state_folder_does_not_stop_a_direct_send(home, telegram, one_shot):
+    """No queue file can exist there, so no earlier claim can be missed."""
+    import shutil
+
+    folder = SQLiteHandoff(home).path.parent
+    shutil.rmtree(folder)
+    folder.write_text("not a folder")
+    live = AsyncMock(return_value=True)
+    for handler, sender in ((None, telegram), (live, live)):
+        job = job_for("telegram:123")
+        job._retiring = int(one_shot)
+        executor = ScheduledAgentExecutor(
+            Mock(), lambda _: SimpleNamespace(chat=lambda text: "news"), delivery_handler=handler,
+        )
+        result = await executor._execute_one(job)
+        assert result.delivered and result.delivery_error is None
+        sender.assert_awaited_once()
 
 
 @pytest.mark.asyncio
