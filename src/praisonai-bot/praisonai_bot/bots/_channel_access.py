@@ -208,6 +208,23 @@ def warn_if_nobody_matches(ids: Iterable[Any], platform: str) -> None:
         )
 
 
+def warn_if_only_listed_chats(config: Any, platform: str) -> None:
+    """Log at start that ``allowed_channels`` limits the bot to the chats it lists."""
+    chats = split_ids(getattr(config, "allowed_channels", None))
+    if not chats or platform not in (*_PHONE_PLATFORMS, *_ID_FORMS):
+        return
+    exempt = ""
+    if platform in _PHONE_PLATFORMS:
+        exempt = " or the sender is an allowed user or the owner"
+    elif platform in ("email", "agentmail"):
+        exempt = " or the sender is the owner"
+    logger.warning(
+        "%s: allowed_channels is set, so the bot answers only in the chats it lists: %s. "
+        "Direct messages get no answer unless their chat id is listed%s.",
+        platform, ", ".join(chats), exempt,
+    )
+
+
 def is_sender_blocked(config: Any, user_id: Any, platform: str = "", username: Any = None) -> bool:
     """Whether the channel ``blocklist`` names the user; it wins over every other setting."""
     warn_unmatched_ids(config, platform)

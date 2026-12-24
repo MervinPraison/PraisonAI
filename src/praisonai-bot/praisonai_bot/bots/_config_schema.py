@@ -848,10 +848,14 @@ class ChannelConfigSchema(BaseModel):
         if not self.allowed_users and not self.allowlist and not self.blocklist:
             policy = (self.unknown_user_policy or "deny").lower()
             if policy == "allow":
+                from ._channel_access import split_ids
+
+                chats = split_ids(getattr(self, "allowed_channels", None))
                 logger.warning(
                     "Channel has no user restrictions (allowed_users/allowlist/blocklist) "
-                    "and unknown_user_policy=allow. Bot will respond to EVERYONE. "
-                    "Consider adding allowed_users for security."
+                    "and unknown_user_policy=allow. Bot will respond to %s. "
+                    "Consider adding allowed_users for security.",
+                    "everyone in the chats in allowed_channels" if chats else "EVERYONE",
                 )
             elif policy == "pair":
                 logger.info(

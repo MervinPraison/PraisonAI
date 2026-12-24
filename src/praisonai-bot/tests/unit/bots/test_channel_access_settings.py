@@ -887,3 +887,26 @@ def test_the_reload_check_gives_the_answer_of_the_message_handler(mode, channel)
     for send, sender, chat in MESSAGES[mode]:
         reached = send(bot, sender, chat)
         assert gateway._channel_gate(platform, channel)(sender, chat)[1] is reached, (sender, chat)
+
+
+def _single_bot_file(platform, channel, tmp_path, monkeypatch):
+    return _started_by_cli(platform, channel, tmp_path, monkeypatch, single=True)
+
+
+@pytest.mark.parametrize("platform", ["telegram", "discord", "slack", "email", "whatsapp", "signal"])
+@pytest.mark.parametrize("start", [
+    _started_by_gateway, _started_by_cli, _single_bot_file, _started_by_bot_class])
+def test_start_reports_that_only_listed_chats_are_answered(start, platform, tmp_path, monkeypatch, caplog):
+    start(platform, {"token": "t", "unknown_user_policy": "allow", "allowed_channels": ["-100"]},
+          tmp_path, monkeypatch)
+    notice = f"{platform}: allowed_channels is set, so the bot answers only in the chats it lists: -100. " \
+             "Direct messages get no answer unless their chat id is listed"
+    assert caplog.text.count(notice) == 1
+    assert "EVERYONE" not in caplog.text and "from everyone." not in caplog.text
+
+
+@pytest.mark.parametrize("start", [_started_by_gateway, _started_by_cli, _single_bot_file])
+def test_start_without_allowed_channels_reports_an_open_bot(start, tmp_path, monkeypatch, caplog):
+    start("telegram", {"token": "t", "unknown_user_policy": "allow"}, tmp_path, monkeypatch)
+    assert "Bot will respond to EVERYONE" in caplog.text
+    assert "allowed_channels is set" not in caplog.text
