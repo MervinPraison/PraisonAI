@@ -208,6 +208,38 @@ def test_an_emptied_answer_completes_the_task(stub, route, entry, as_object):
     assert len(REQUESTS) == 2
 
 
+@pytest.mark.parametrize("entry", ["execute_task", "aexecute_task"])
+@pytest.mark.parametrize("rewritten", [False, True], ids=["empty-model", "guardrail-rewrite"])
+def test_direct_task_distinguishes_empty_model_output_and_approved_rewrite(stub, entry, rewritten):
+    from praisonaiagents import AgentTeam, Task
+
+    guard = _OutputGuard(lambda text: "") if rewritten else None
+    agent = _agent("native", stub, guardrails=guard)
+    if not rewritten:
+        async def empty_async(*args, **kwargs):
+            return ""
+
+        agent.chat = lambda *args, **kwargs: ""
+        agent.achat = empty_async
+    task = Task(description="a", expected_output="b", agent=agent)
+    team = AgentTeam(agents=[agent], tasks=[task], output="silent")
+
+    task_id = next(iter(team.tasks))
+    result = getattr(team, entry)(task_id)
+    if entry == "aexecute_task":
+        result = asyncio.run(result)
+
+    if rewritten:
+        assert result is task.result
+        assert result.raw == ""
+        assert getattr(task, "_last_error", None) is None
+        assert len(REQUESTS) == 1
+    else:
+        assert result is None
+        assert task.result is None
+        assert task._last_error is not None
+
+
 def test_an_empty_model_answer_still_fails_the_task(stub):
     from praisonaiagents import AgentTeam, Task
     agent = _agent("native", stub, guardrails=lambda output: (True, output))
