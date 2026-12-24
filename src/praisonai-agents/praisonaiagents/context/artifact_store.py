@@ -216,6 +216,8 @@ class FileSystemArtifactStore:
         path = self._validate_artifact_path(Path(ref.path))
         if not path.exists():
             raise FileNotFoundError(f"Artifact not found: {ref.path}")
+        if lines <= 0:
+            return ""
         
         content = path.read_text(encoding="utf-8", errors="replace")
         content_lines = content.splitlines()
@@ -239,6 +241,8 @@ class FileSystemArtifactStore:
         path = self._validate_artifact_path(Path(ref.path))
         if not path.exists():
             raise FileNotFoundError(f"Artifact not found: {ref.path}")
+        if lines <= 0:
+            return ""
         
         content = path.read_text(encoding="utf-8", errors="replace")
         content_lines = content.splitlines()
@@ -270,6 +274,8 @@ class FileSystemArtifactStore:
         path = self._validate_artifact_path(Path(ref.path))
         if not path.exists():
             raise FileNotFoundError(f"Artifact not found: {ref.path}")
+        if max_matches <= 0:
+            return []
         
         content = path.read_text(encoding="utf-8", errors="replace")
         lines = content.splitlines()
