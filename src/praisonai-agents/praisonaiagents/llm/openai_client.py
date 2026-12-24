@@ -2736,15 +2736,8 @@ class OpenAIClient:
             kwargs["_before_request"] = _before_request
 
         if model_middleware is not None:
-            def _unless_cancelled(create):
-                """A hook may cancel the turn after the loop's own check."""
-                async def send(**params):
-                    _raise_if_cancelled()
-                    return await create(**params)
-                return send
-
-            stream_request = partial(model_middleware.acompletion, _unless_cancelled(stream_request))
-            create_request = partial(model_middleware.acompletion, _unless_cancelled(create_request))
+            stream_request = partial(model_middleware.acompletion, stream_request)
+            create_request = partial(model_middleware.acompletion, create_request)
 
         # Work on a local copy so the tool-loop mutations (assistant/tool
         # turns and the graceful wrap-up control message) never leak back into
