@@ -128,29 +128,36 @@ def _sanitise_arguments(arguments: dict) -> dict:
     return cleaned
 
 
-_VERDICT_TOKEN_RE = re.compile(r"[A-Z]+")
+# Pattern strings, not compiled objects: this module loads with the first Agent, and
+# most agents have no AI reviewer. ``re`` caches them on first use.
+_VERDICT_TOKEN_RE = r"[A-Z]+"
 _NEGATIONS = frozenset({"NOT", "NO", "NEVER", "DONT", "DON", "CANT", "CAN", "CANNOT"})
 # Words that turn an opening APPROVE around: "APPROVE: REJECTED", "Approve denied",
 # '{"approve": false}'.
-_REFUSAL_RE = re.compile(
-    r"(?<![a-z])(?:den(?:y|ie[ds]|ying|ial)|refus|reject|declin|disapprov|nope|unable|false)",
-    re.IGNORECASE,
+_REFUSAL_RE = (
+    r"(?i)(?<![a-z])(?:den(?:y|ie[ds]|ying|ial)|refus|reject|declin|disapprov|veto|nope|unable|false)"
 )
+# "APPROVE none of these" refuses, "APPROVE. None of the files are sensitive" explains:
+# these count only in the sentence that holds the verdict.
+_SENTENCE_NEGATIONS = frozenset({"NONE", "NEITHER", "NOR"})
 # "APPROVE?" asks a question; whatever follows is not read as an approval.
-_QUESTIONED_APPROVE_RE = re.compile(r"(?<![a-z])approve[\W_]*\?", re.IGNORECASE)
+_QUESTIONED_APPROVE_RE = r"(?i)(?<![a-z])approve[\W_]*\?"
 # "won't", "isn't": the word tokens drop the apostrophe, so match these on the text.
-_NEGATED_CONTRACTION_RE = re.compile(r"n['\u2019]t\b", re.IGNORECASE)
+# "wont" and "isnt" count too; words such as "want" and "important" do not.
+_NEGATED_CONTRACTION_RE = (
+    r"(?i)(?:n['\u2019]|\b(?:wo|is|are|was|were|has|have|had|does|did|could|would|should)n)t\b"
+)
 # Words that may introduce the verdict: "Verdict: APPROVE", "I approve".
 _VERDICT_LEAD_IN = frozenset({
     "I", "YES", "MY", "THE", "FINAL", "IS",
     "VERDICT", "DECISION", "ANSWER", "RESPONSE", "RECOMMENDATION",
 })
 # End of a reasoning block that some models put before the answer.
-_REASONING_END_RE = re.compile(r"</(?:think|thinking|reasoning)>", re.IGNORECASE)
+_REASONING_END_RE = r"(?i)</(?:think|thinking|reasoning)>"
 
 # Matches an opening/closing ``<arguments>`` tag (any case, with optional
 # whitespace/slash) so attacker-supplied values cannot forge the trust boundary.
-_ARGUMENTS_TAG_RE = re.compile(r"<\s*/?\s*arguments\s*>", re.IGNORECASE)
+_ARGUMENTS_TAG_RE = r"(?i)<\s*/?\s*arguments\s*>"
 
 
 def _neutralise_delimiters(value: str) -> str:
@@ -163,8 +170,8 @@ def _neutralise_delimiters(value: str) -> str:
     Replacing the angle brackets keeps the content visible to the reviewer
     while making it impossible to forge the boundary.
     """
-    return _ARGUMENTS_TAG_RE.sub(
-        lambda m: m.group(0).replace("<", "‹").replace(">", "›"), value
+    return re.sub(
+        _ARGUMENTS_TAG_RE, lambda m: m.group(0).replace("<", "‹").replace(">", "›"), value
     )
 
 
@@ -183,19 +190,21 @@ def _parse_verdict(response_text: str) -> str:
     (without a competing verdict) defers to a human; everything else — empty,
     ambiguous, mixed, or negated — denies.
     """
-    tokens = _VERDICT_TOKEN_RE.findall((response_text or "").upper())
+    tokens = re.findall(_VERDICT_TOKEN_RE, (response_text or "").upper())
     token_set = set(tokens)
     has_approve = "APPROVE" in token_set
-    answer = _REASONING_END_RE.split(response_text or "")[-1]
-    answer_tokens = _VERDICT_TOKEN_RE.findall(answer.upper())
+    answer = re.split(_REASONING_END_RE, response_text or "")[-1]
+    answer_tokens = re.findall(_VERDICT_TOKEN_RE, answer.upper())
     first_word = next((t for t in answer_tokens if t not in _VERDICT_LEAD_IN), None)
+    verdict_sentence = re.split(r"[.!\n]", answer.upper().partition("APPROVE")[2], maxsplit=1)[0]
     has_deny = "DENY" in token_set
     has_escalate = "ESCALATE" in token_set
     has_negation = bool(
         token_set & _NEGATIONS
-        or _NEGATED_CONTRACTION_RE.search(response_text or "")
-        or _REFUSAL_RE.search(response_text or "")
-        or _QUESTIONED_APPROVE_RE.search(answer)
+        or _SENTENCE_NEGATIONS.intersection(re.findall(_VERDICT_TOKEN_RE, verdict_sentence))
+        or re.search(_NEGATED_CONTRACTION_RE, response_text or "")
+        or re.search(_REFUSAL_RE, response_text or "")
+        or re.search(_QUESTIONED_APPROVE_RE, answer)
     )
     if first_word == "APPROVE" and not has_deny and not has_escalate and not has_negation:
         return "APPROVE"

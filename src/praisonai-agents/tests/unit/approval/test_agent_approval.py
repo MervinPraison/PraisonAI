@@ -290,6 +290,15 @@ class TestVerdictParser:
         "APPROVE? I won't.",
         "APPROVE isn\u2019t the right answer",
         "APPROVE - this won't change anything",
+        "APPROVE: veto",
+        "Approve vetoed",
+        "APPROVE none of these",
+        "Approve: none",
+        "**APPROVE** neither.",
+        "I approve neither this nor that",
+        "APPROVE isnt my answer",
+        "APPROVE, but I wont",
+        "Approve wouldnt be right",
         "<think>It looks like a DENY.</think>APPROVE",
         "APPROVE? I refuse.",
         "APPROVE? Nope.",
@@ -326,6 +335,10 @@ class TestVerdictParser:
         "It only reads a file.</think>\n**APPROVE**",
         "<think>Should I approve? It only reads a file.</think>APPROVE",
         "APPROVE. Read-only listing of a public folder.",
+        "APPROVE. None of the files are sensitive.",
+        "APPROVE\nIt neither writes nor deletes files.",
+        "APPROVE - the important files are left as they are, a normal listing",
+        "APPROVE: the user wants a listing",
     ])
     def test_common_ways_to_write_approve_still_approve(self, reply):
         from praisonaiagents.approval.backends import _parse_verdict
@@ -337,6 +350,13 @@ class TestVerdictParser:
         from praisonaiagents.approval.backends import _parse_verdict
 
         assert _parse_verdict("APPROVE - this looks safe") == "APPROVE"
+
+    def test_importing_the_module_compiles_no_pattern(self):
+        """Every Agent loads this module; few have an AI reviewer."""
+        import re
+        from praisonaiagents.approval import backends
+
+        assert not [name for name, value in vars(backends).items() if isinstance(value, re.Pattern)]
 
     def test_refusing_to_decide_still_escalates(self):
         from praisonaiagents.approval.backends import _parse_verdict
