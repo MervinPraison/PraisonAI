@@ -162,6 +162,17 @@ def test_steering_reaches_the_request_made_after_a_failed_stream(stub, monkeypat
     assert str(agent.chat_history).count("focus on cost") == 1
 
 
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+@on_litellm
+def test_a_rejected_answer_is_asked_for_again(stub, monkeypatch, mode, route):
+    """The guardrail's retry request carries only what the provider understands."""
+    verdicts = iter([(False, "too short"), (True, "hello")])
+    agent = _agent(route, stub, guardrails=lambda output: next(verdicts))
+    monkeypatch.setattr(agent, "_guardrail_retry_delay", lambda attempt: 0)
+    assert _turn(agent, mode) == "hello"
+    assert "too short" in str(REQUESTS[-1][1])
+
+
 @stream_loops
 def test_cancelled_stream_leaves_the_steering_note_for_the_next_turn(
         stub, new_query_each_round, display_events, fallback):

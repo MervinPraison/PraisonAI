@@ -7977,7 +7977,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             'verbose', 'markdown',  # Display options
             'agent_name', 'agent_role', 'agent_tools',  # Agent metadata
             'task_name', 'task_description', 'task_id',  # Task metadata
-            'execute_tool_fn', 'stream_callback', 'emit_events',  # Callbacks
+            'execute_tool_fn', 'stream_callback', 'emit_events', 'deferred_history_sink',  # Callbacks
             'console',  # Rich console
             'max_tool_calls_per_turn', 'parallel_tool_calls',  # Tool execution settings
             'in_loop_compaction', 'clear_threshold_pct', 'compact_threshold_pct',  # In-loop context management
