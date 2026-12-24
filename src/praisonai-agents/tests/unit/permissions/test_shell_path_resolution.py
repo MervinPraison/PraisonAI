@@ -579,6 +579,37 @@ def test_a_spelled_rule_follows_its_surroundings(box, monkeypatch):
     assert pm.check(second).action != DENY
 
 
+def test_a_kept_spelling_belongs_to_the_home_it_was_asked_for(box, monkeypatch):
+    from praisonaiagents.permissions import manager as module
+
+    for name in ("HOME", "USERPROFILE"):  # changed by another thread meanwhile
+        monkeypatch.setenv(name, box.outside)
+    module._respell_cached.cache_clear()
+    for pattern, expected in [("~/a", "/a"), ("~", ""), ("--f=~/a/../b", None), ("x~/a", None)]:
+        spelled = module._respell_cached(f"bash:cat {pattern}", box.home, ())
+        assert box.outside not in spelled
+        if expected is not None:
+            assert spelled == f"bash:cat {box.home}{expected}"
+
+
+def test_kept_spellings_hold_only_the_variables_that_rules_name(box, monkeypatch):
+    from praisonaiagents.permissions import manager as module
+
+    monkeypatch.setenv("PRAISONAI_SHELL_ENV_ALLOWLIST", "FOLDER,INNER,UNRELATED")
+    monkeypatch.setenv("FOLDER", box.outside)
+    monkeypatch.setenv("INNER", box.outside)
+    monkeypatch.setenv("UNRELATED", "value-of-unrelated")
+    seen = []
+    real = module._first_texts
+    monkeypatch.setattr(module, "_first_texts", lambda *args: seen.append(args) or real(*args))
+    pm = box.manager(("bash:cat $FOLDER/*", DENY))
+    command = f"bash:cat {box.outside}/x"
+    assert pm.check(command).action == DENY
+    assert "FOLDER" in str(seen) and "value-of-unrelated" not in str(seen)
+    monkeypatch.setenv("FOLDER", "$INNER")  # a value that names another variable
+    assert pm.check(command).action == DENY
+
+
 @pytest.mark.skipif(os.name == "nt", reason="reads the POSIX user database")
 def test_a_rule_for_a_user_added_later(box, monkeypatch):
     users = {}

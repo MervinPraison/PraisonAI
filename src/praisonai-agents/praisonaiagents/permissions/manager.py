@@ -47,25 +47,35 @@ def is_secret_path(path: "str | os.PathLike[str]") -> bool:
 _PATH_PREFIX_RE = re.compile(r"-{0,2}[\w-]+=|-[A-Za-z](?=/)")
 
 
+def _expand_home(path: str, home: Optional[str]) -> str:
+    if home is None:
+        return os.path.expanduser(path)
+    if path != "~" and not path.startswith("~/"):
+        return path
+    return (path[1:] or "/") if home == "/" else home + path[1:]
+
+
 def _resolve_shell_words(
-    words: List[str], env: Dict[str, str], base: Optional[str] = None
+    words: List[str], env: Dict[str, str], base: Optional[str] = None, home: Optional[str] = None
 ) -> List[str]:
     """Spell the words of a command the way ``execute_command`` resolves them."""
-    resolved = [_resolve_shell_word(w, env, base) for w in words]
+    resolved = [_resolve_shell_word(w, env, base, home) for w in words]
     # ``./tool`` is a local file, while ``tool`` is looked up on PATH.
     if resolved and "/" in words[0] and "/" not in resolved[0]:
         resolved[0] = f"./{resolved[0]}"
     return resolved
 
 
-def _resolve_shell_word(word: str, env: Dict[str, str], base: Optional[str] = None) -> str:
+def _resolve_shell_word(
+    word: str, env: Dict[str, str], base: Optional[str] = None, home: Optional[str] = None
+) -> str:
     """Expand variables and ``~``, then collapse ``//``, ``/./`` and ``/../``.
 
     A trailing slash is kept. URLs and quoted sentences are left alone. With
     *base*, a path is instead made absolute from there and symlinked folders
     are followed first, as the OS does for ``link/..``.
     """
-    prefix, path, is_path = _split_shell_word(word, env)
+    prefix, path, is_path = _split_shell_word(word, env, home)
     if is_path:
         clean = posixpath.normpath(path) if base is None else _follow_folders(path, base)
         if clean.startswith("//"):  # normpath keeps exactly two leading slashes
@@ -76,21 +86,23 @@ def _resolve_shell_word(word: str, env: Dict[str, str], base: Optional[str] = No
     return prefix + path
 
 
-def _respell(pattern: str, env: Dict[str, str], base: Optional[str] = None) -> str:
+def _respell(
+    pattern: str, env: Dict[str, str], base: Optional[str] = None, home: Optional[str] = None
+) -> str:
     """Spell a rule's pattern the way the words of a command are resolved."""
-    from ..tools.shell_tools import _expand_arg
+    from ..tools.shell_tools import _expandvars
 
     kind, colon, rest = pattern.partition(":")
     words, globs = [], []
     for word in rest.split(" "):
         # Resolve only the folders before the first wildcard, so that
         # ``./*`` never turns into a match-everything ``*``.
-        word = _expand_arg(word, env)
+        word = _expand_home(_expandvars(word, env), home)
         glob = _GLOB_RE.search(word)
         cut = word.rfind("/", 0, glob.start()) + 1 if glob else len(word)
         words.append(word[:cut])
         globs.append(word[cut:])
-    resolved = _resolve_shell_words(words, env, base)
+    resolved = _resolve_shell_words(words, env, base, home)
     return kind + colon + " ".join(w + g for w, g in zip(resolved, globs))
 
 
@@ -105,7 +117,7 @@ def _has_any(text: str, *parts: str) -> bool:
 @lru_cache(maxsize=4096)
 def _respell_cached(pattern: str, home: str, env: tuple) -> str:
     """:func:`_respell` from no directory: only *home* and *env* can change it."""
-    return _respell(pattern, dict(env))
+    return _respell(pattern, dict(env), None, home)
 
 
 @lru_cache(maxsize=64)
@@ -126,14 +138,14 @@ def _first_texts(patterns: "tuple[str, ...]", home: str, env: tuple) -> "tuple[s
     })
 
 
-def _split_shell_word(word: str, env: Dict[str, str]) -> "tuple[str, str, bool]":
+def _split_shell_word(word: str, env: Dict[str, str], home: Optional[str] = None) -> "tuple[str, str, bool]":
     """Return the flag prefix and expanded rest of *word*, and if that is a path."""
-    from ..tools.shell_tools import _expand_arg
+    from ..tools.shell_tools import _expandvars
 
-    word = _expand_arg(word, env)
+    word = _expand_home(_expandvars(word, env), home)
     match = _PATH_PREFIX_RE.match(word)
     prefix = match.group() if match else ""
-    path = os.path.expanduser(word[len(prefix):])
+    path = _expand_home(word[len(prefix):], home)
     is_text = " " in path and not path.startswith(("/", "./", "../"))
     return prefix, path, "/" in path and "://" not in path and not is_text
 
@@ -904,13 +916,15 @@ class PermissionManager:
         with self._lock:
             entries = [*self._approvals, *self._rules]
             patterns = "\n".join([e.pattern for e in entries])
-            rule_vars = tuple(rule_env.items()) if _has_any(patterns, "$", "%") else ()
+            # Only what the rules name: the caches must not keep other values.
+            named = patterns.upper() if _has_any(patterns, "$", "%") else ""
+            rule_vars = tuple([(k, v) for k, v in rule_env.items() if named and k.upper() in named])
             home: Optional[str] = os.path.expanduser("~")
             deny_texts: "tuple[str, ...]" = ("",)
             if (
                 "\0" in patterns  # not a path, so the checks below refuse it
                 or _has_any(home, "$", "%", "~")
-                or any(re.search(r"~(?!/)", v) for _, v in rule_vars)
+                or any(re.search(r"[$%]|~(?!/)", v) for _, v in rule_vars)
             ):
                 home = None  # keep nothing: these expand further
             else:
@@ -1193,12 +1207,12 @@ class PermissionManager:
             ]
             return denied
 
-    def _preview(self, target: str, agent_name: Optional[str] = None) -> PermissionResult:
-        """:meth:`check` that keeps a one-time approval for the call itself."""
+    def _preview(self, target: str, agent_name: Optional[str] = None, decide: Optional[Callable] = None) -> Any:
+        """:meth:`check`, or *decide*, that keeps a one-time approval for the call itself."""
         with self._lock:
             approvals = list(self._approvals)
-            result = self.check(target, agent_name)
-            if result.action != PermissionAction.DENY:
+            result = (decide or self.check)(target, agent_name)
+            if getattr(result, "action", result) != PermissionAction.DENY:
                 self._approvals = approvals
             return result
 

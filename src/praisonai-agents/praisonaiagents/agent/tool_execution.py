@@ -3225,13 +3225,18 @@ class ToolExecutionMixin:
         ``None`` without a manager and when no rule or saved approval applies.
         A manager that cannot answer counts as ``ask``.
         """
-        resolve = getattr(getattr(self, "_permission_manager", None), "resolve_tool_action", None)
+        manager = getattr(self, "_permission_manager", None)
+        resolve = getattr(manager, "resolve_tool_action", None)
         if resolve is None:
             return None
+        name = getattr(self, "name", None)
         try:
-            # A subclass may override the method without the ``consume`` keyword.
-            options = {} if consume else _class_tool_arguments(resolve, {"consume": False})
-            return resolve(function_name, getattr(self, "name", None), **options)
+            if consume:
+                return resolve(function_name, name)
+            options = _class_tool_arguments(resolve, {"consume": False})
+            if not options and hasattr(manager, "_preview"):  # overridden without the keyword
+                return manager._preview(function_name, name, decide=resolve)
+            return resolve(function_name, name, **options)
         except Exception as e:  # noqa: BLE001
             from ..permissions import PermissionAction
             logger.warning("Permission check failed for %s, asking for approval: %s", function_name, e)
@@ -3348,13 +3353,17 @@ class ToolExecutionMixin:
         if getattr(self, "_permission_manager", None) is None:
             return False
         try:
-            from ..permissions import PermissionAction
+            from ..permissions import PermissionAction, PermissionManager
+            asking = [PermissionAction.ASK]
+            if getattr(type(self._permission_manager), "resolve_tool_action", None) \
+                    is not PermissionManager.resolve_tool_action:
+                asking.append(PermissionAction.DENY)
             # For a read, the check of its paths below uses up one-time approvals.
             is_read = arguments is not None and self._read_call(
                 "resolve_read_action", function_name, arguments) is not None
             if self._permission_manager_tool_action(
                 function_name, consume=not is_read
-            ) in (PermissionAction.ASK, PermissionAction.DENY):
+            ) in asking:
                 return True
             return is_read and self._permission_manager_read_action(
                 function_name, arguments, consume=consume
