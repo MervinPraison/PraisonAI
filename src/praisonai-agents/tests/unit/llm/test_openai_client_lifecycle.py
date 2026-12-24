@@ -283,6 +283,12 @@ def test_aclose_closes_the_running_loops_client_and_lets_go_of_the_others(any_cl
         assert one.run(_ask(any_client)) == two.run(_ask(any_client)) == "hi"
 
 
+def test_aclose_accepts_a_client_put_in_that_cannot_be_closed(client):
+    client._async_client = object()
+    asyncio.run(client.aclose())
+    assert client._async_client is None
+
+
 @pytest.mark.parametrize("name, value", [
     ("api_key", "other"), ("base_url", "http://127.0.0.1:9/v1"), ("max_retries", 7), ("timeout", 3.5)])
 def test_a_changed_setting_takes_effect_on_every_loop(any_client, name, value):

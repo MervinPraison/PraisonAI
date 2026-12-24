@@ -3551,8 +3551,9 @@ class OpenAIClient:
         if client is None or (self._async_client_owned and bound not in (None, running_loop)):
             client = _clients_of(running_loop).get(self, (None,))[0]
         self._drop_async_clients()
-        if client is not None:
-            await (getattr(client, "aclose", None) or client.close)()
+        close = getattr(client, "aclose", None) or getattr(client, "close", None)
+        if close is not None:  # a client put in from outside may have neither
+            await close()
 
 # Global client instance (similar to main.py pattern)
 _global_client = None
