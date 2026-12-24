@@ -341,7 +341,7 @@ async function answer(request: RecordedRequest, reply: ScriptedReply, res: http.
   send(wire.start(context));
   let sent = 0;
   if (reply.cutAfter === 0) return cut();
-  for await (const piece of reply.chunks ?? reply.text?.match(/\S+\s*/g) ?? []) {
+  for await (const piece of reply.chunks ?? reply.text?.match(/\s*\S+\s*|\s+/g) ?? []) {
     if (res.destroyed) return;
     send(wire.text(context, piece));
     if (++sent === reply.cutAfter) return cut();
