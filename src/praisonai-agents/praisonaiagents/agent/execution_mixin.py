@@ -1868,7 +1868,9 @@ Write the complete compiled report:"""
                     return refusal, None
         return None, blocked_result
 
-    async def _after_tool_async(self, function_name, arguments, result, duration_ms):
+    async def _after_tool_async(
+        self, function_name, arguments, result, duration_ms, *, loop_blocked=False
+    ):
         """AFTER_TOOL hook and outcome recording for a finished async tool call."""
 
         def _record_async_loop_outcome(_result):
@@ -1891,10 +1893,9 @@ Write the complete compiled report:"""
                 isinstance(_result, dict) and _result.get("error")
             ):
                 tracker.mark_progress(f"tool:{function_name}")
-            # Per-turn tool count for autonomy completion heuristics (sync
-            # parity with tool_execution.py). Counted only once the tool has
-            # actually run, so a BEFORE_TOOL-blocked call cannot count.
-            self._autonomy_turn_tool_count = getattr(self, '_autonomy_turn_tool_count', 0) + 1
+            # Autonomy can use this count as evidence that a tool executed.
+            if not loop_blocked:
+                self._autonomy_turn_tool_count = getattr(self, '_autonomy_turn_tool_count', 0) + 1
             return _result
 
         hook_runner = getattr(self, '_hook_runner', None)
@@ -2142,6 +2143,7 @@ Write the complete compiled report:"""
                 ))
             with _tool_clock_paused():
                 refusal, result = await self._gate_tool_async(function_name, arguments)
+            loop_blocked = result is not None
             if refusal is not None:
                 result = refusal
             elif result is None:
@@ -2173,7 +2175,9 @@ Write the complete compiled report:"""
         if refusal is not None or (_tool_clock.get() or {}).get("abandoned"):
             return result
         with _tool_clock_paused():
-            return await self._after_tool_async(function_name, arguments, result, _duration_ms)
+            return await self._after_tool_async(
+                function_name, arguments, result, _duration_ms, loop_blocked=loop_blocked
+            )
 
     async def _execute_tool_async_retry_loop(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
         """Async tool execution with retry policy (middleware-agnostic core)."""

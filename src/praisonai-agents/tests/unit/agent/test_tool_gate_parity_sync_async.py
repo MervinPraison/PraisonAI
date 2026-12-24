@@ -74,6 +74,8 @@ def test_validator_verdict_is_honoured(mode, validator):
     assert calls == []
     assert "found it" in str(_call(agent, mode, query="good"))
     assert calls == ["good"]
+    if mode == "async":
+        assert agent._autonomy_turn_tool_count == 1
 
 
 @both
@@ -155,6 +157,8 @@ def test_refused_call_closes_its_trace(mode, gate, monkeypatch):
     assert expected in str(events[1].data)
     assert calls == []
     assert len(after) == (1 if gate == "loop" else 0)
+    if mode == "async":
+        assert getattr(agent, "_autonomy_turn_tool_count", 0) == 0
 
 
 @both
