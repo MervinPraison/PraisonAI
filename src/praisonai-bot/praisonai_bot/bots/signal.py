@@ -50,6 +50,7 @@ from ._failure import failure_reply_text
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
+from ._unknown_user import is_open_channel_sender_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -398,9 +399,12 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             return
 
         # DM allowlist (groups pass through — group membership is the gate there).
-        if self._allowed_users and not is_group:
+        if not is_group:
             sender_digits = "".join(c for c in source if c.isdigit())
-            if sender_digits not in self._allowed_users:
+            if not (
+                sender_digits in self._allowed_users if self._allowed_users
+                else is_open_channel_sender_allowed(self, source, chat_id)
+            ):
                 logger.debug("Signal: sender %s not in allowlist", source)
                 return
 

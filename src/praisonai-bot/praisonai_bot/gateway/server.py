@@ -10401,7 +10401,8 @@ class WebSocketGateway:
                     from praisonaiagents.bots.admission import expand_access_groups
 
                     try:
-                        cdef[key] = expand_access_groups(cdef[key], access_groups)
+                        # [""]: the list was written but names nobody.
+                        cdef[key] = expand_access_groups(cdef[key], access_groups) or [""]
                     except ValueError as exc:
                         raise ValueError(
                             f"Gateway config validation failed ({config_path}):\n"

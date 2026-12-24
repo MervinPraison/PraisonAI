@@ -7,7 +7,10 @@ settings. ``BotConfig`` has no field for ``blocklist``, ``admin_users`` and
 """
 
 import inspect
+import logging
 from typing import Any, Dict, Iterable, List, Mapping
+
+logger = logging.getLogger(__name__)
 
 ACCESS_KEYS = (
     "allowed_users", "allowlist", "blocklist", "allowed_channels", "admin_users",
@@ -26,24 +29,49 @@ def split_ids(value: Any) -> List[str]:
     return list(dict.fromkeys(p for p in parts if p))
 
 
+def _user_ids(cfg: Mapping[str, Any]) -> List[str]:
+    """Ids in ``allowed_users`` and ``allowlist`` (a second name for it: both admit)."""
+    ids = split_ids([*split_ids(cfg.get("allowed_users")), *split_ids(cfg.get("allowlist"))])
+    return [i for i in ids if not i.startswith("${")]  # an unset variable names nobody
+
+
+def written_policy(cfg: Mapping[str, Any]) -> str:
+    """The ``unknown_user_policy`` that *cfg* asks for, or ``""`` when it asks for none.
+
+    A user list that is written but names nobody (an unset ``${VAR}``, an empty
+    access group) asks for ``deny``. ``[]`` counts as not written.
+    """
+    policy = cfg.get("unknown_user_policy")
+    policy = policy.strip().lower() if isinstance(policy, str) else ""
+    written = any(v or v == "" for v in (cfg.get("allowed_users"), cfg.get("allowlist")))
+    if policy or not written or _user_ids(cfg):
+        return policy
+    logger.warning(
+        "allowed_users/allowlist is set but names nobody (is an environment variable "
+        "unset?), so unknown users are refused. List user ids, or set "
+        "unknown_user_policy: allow to admit everyone."
+    )
+    return "deny"
+
+
 def channel_access_kwargs(cfg: Mapping[str, Any]) -> Dict[str, Any]:
     """``BotConfig`` kwargs for the access settings in *cfg* (empty when none are set)."""
     kwargs: Dict[str, Any] = {}
-    # ``allowlist`` is a second name for ``allowed_users``: both admit.
-    allowed = split_ids([*split_ids(cfg.get("allowed_users")), *split_ids(cfg.get("allowlist"))])
-    if allowed:
+    if allowed := _user_ids(cfg):
         kwargs["allowed_users"] = allowed
     if channels := split_ids(cfg.get("allowed_channels")):
         kwargs["allowed_channels"] = channels
-    policy = cfg.get("unknown_user_policy")
-    if isinstance(policy, str) and policy.strip():
-        kwargs["unknown_user_policy"] = policy.strip().lower()
+    policy = written_policy(cfg)
+    if policy:
+        kwargs["unknown_user_policy"] = policy
     owner = str(cfg.get("owner_user_id") or "").strip()
     if owner:
         kwargs["owner_user_id"] = owner
     metadata = {key: ids for key in ("blocklist", "admin_users") if (ids := split_ids(cfg.get(key)))}
     if cfg.get("user_allowed_commands") is not None:  # empty = allow no extra commands
         metadata["user_allowed_commands"] = split_ids(cfg["user_allowed_commands"])
+    if policy == "deny":  # BotConfig cannot tell a written deny from its default
+        metadata["deny_unknown_users"] = True
     if metadata:
         kwargs["metadata"] = metadata
     return kwargs

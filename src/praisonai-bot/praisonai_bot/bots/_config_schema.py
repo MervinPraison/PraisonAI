@@ -653,6 +653,16 @@ class ChannelConfigSchema(BaseModel):
             )
         return v
     
+    @model_validator(mode="before")
+    @classmethod
+    def deny_when_user_list_names_nobody(cls, data):
+        """A user list that is written but empty keeps unknown users out."""
+        from ._channel_access import written_policy
+
+        if isinstance(data, dict) and (policy := written_policy(data)):
+            data = {**data, "unknown_user_policy": policy}
+        return data
+
     @field_validator("allowlist", "blocklist", "allowed_users", mode="before")
     @classmethod
     def split_comma_separated(cls, v):
@@ -1450,8 +1460,13 @@ class GatewayConfigSchema(BaseModel):
                 ids = getattr(channel, key)
                 if any(i.startswith("group:") for i in ids):
                     from praisonaiagents.bots.admission import expand_access_groups
+                    from ._channel_access import written_policy
 
-                    setattr(channel, key, expand_access_groups(ids, self.access_groups))
+                    ids = expand_access_groups(ids, self.access_groups)
+                    setattr(channel, key, ids)
+                    channel.unknown_user_policy = (
+                        written_policy({**vars(channel), key: ids or [""]}) or None
+                    )
 
         # Set platform if not explicitly set
         for name, channel in self.channels.items():
@@ -2098,11 +2113,9 @@ def migrate_legacy_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     if "channels" in migrated:
         for channel_name, channel in migrated["channels"].items():
             if isinstance(channel.get("allowed_users"), str):
-                old_value = channel["allowed_users"]
-                if old_value:
-                    channel["allowed_users"] = [u.strip() for u in old_value.split(",") if u.strip()]
-                else:
-                    channel["allowed_users"] = []
+                ids = [u.strip() for u in channel["allowed_users"].split(",") if u.strip()]
+                # "" stays "" so the schema can tell it from an unset list.
+                channel["allowed_users"] = ids or ""
                 migrations.append(f"Migrated {channel_name}.allowed_users from string to list")
                 
             # Set secure defaults if not specified

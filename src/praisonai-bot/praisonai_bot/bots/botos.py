@@ -1863,6 +1863,8 @@ class BotOS:
                     lambda m: os.environ.get(m.group(1), m.group(0)),
                     val,
                 )
+            if isinstance(val, list):
+                return [_resolve_env(item) for item in val]
             return val
 
         def _resolve_platform_value(plat_name, key, val):

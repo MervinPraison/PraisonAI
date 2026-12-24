@@ -12,7 +12,7 @@ from praisonaiagents.bots import BotMessage
 from praisonaiagents.bots.pairing_types import PairingReply, UnknownUserPolicy
 from praisonai_bot.gateway.pairing import PairingStore
 
-from ._channel_access import is_listed, is_sender_blocked
+from ._channel_access import access_setting, is_listed, is_sender_blocked
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +76,7 @@ def is_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:
         return False
     if config.is_explicitly_allowed(uid):
         return True
-    if platform in ("whatsapp", "signal") and is_listed(uid, config.allowed_users, platform):
+    if platform in ("whatsapp", "signal") and is_listed(uid, [*config.allowed_users, owner], platform):
         return True
     store = getattr(getattr(adapter, "_bot_context", None), "pairing_store", None)
     store = store or getattr(adapter, "_pairing_store", None) or PairingStore()
@@ -86,11 +86,11 @@ def is_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:
 
 
 def is_open_channel_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:
-    """``is_sender_allowed`` for a channel that is open until ``allowed_users`` is set.
+    """``is_sender_allowed`` for a channel that is open until the operator restricts it.
 
-    An unset ``${VAR}`` placeholder counts as no ``allowed_users``.
+    ``allowed_users`` or a written ``unknown_user_policy: deny`` restricts it.
     """
-    if any(not str(u).startswith("${") for u in adapter.config.allowed_users):
+    if adapter.config.allowed_users or access_setting(adapter.config, "deny_unknown_users"):
         return is_sender_allowed(adapter, user_id, channel_id)
     return not is_sender_blocked(adapter.config, user_id, getattr(adapter, "platform", ""))
 

@@ -381,7 +381,10 @@ class BotHandler:
                 creds_dir=channel.creds_dir if hasattr(channel, 'creds_dir') else None,
                 allowed_numbers=[*channel.allowed_users, *channel.allowlist] or None,
                 allowed_groups=None,  # Could be extracted from allowlist
-                respond_to_all=not bool(channel.allowed_users or channel.allowlist or channel.blocklist),
+                respond_to_all=not (
+                    channel.allowed_users or channel.allowlist or channel.blocklist
+                    or channel.unknown_user_policy == "deny"
+                ),
             )
         elif platform == "email":
             self.start_email(
@@ -1022,13 +1025,11 @@ class BotHandler:
         """
         if not capabilities:
             return {}
-        kwargs = channel_access_kwargs(capabilities.access)
-        policy = capabilities.unknown_user_policy
-        if isinstance(policy, str) and policy.strip():
-            kwargs["unknown_user_policy"] = policy.strip().lower()
-        owner = capabilities.owner_user_id
-        if owner is not None and str(owner).strip():
-            kwargs["owner_user_id"] = str(owner).strip()
+        kwargs = channel_access_kwargs({
+            "unknown_user_policy": capabilities.unknown_user_policy,
+            "owner_user_id": capabilities.owner_user_id,
+            **capabilities.access,
+        })
         # Bot-to-bot opt-in + loop guard (Issue #5062). Only forward when set so
         # BotConfig's own defaults (allow_bots=False) remain the source of truth.
         if capabilities.allow_bots:

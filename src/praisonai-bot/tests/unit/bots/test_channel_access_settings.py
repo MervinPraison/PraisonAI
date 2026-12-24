@@ -16,6 +16,10 @@ ACCESS = {"allowlist": ["1", "2"], "blocklist": ["2", "9"], "admin_users": ["7"]
 def _isolated_home(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    # Platform settings that a file may leave to the environment.
+    for key, value in {"SLACK_APP_TOKEN": "xapp-t", "SIGNAL_ACCOUNT": "+1", "WHATSAPP_PHONE_NUMBER_ID": "1",
+                       "WHATSAPP_VERIFY_TOKEN": "v"}.items():
+        monkeypatch.setenv(key, value)
 
 
 class _Session:
@@ -142,7 +146,7 @@ def test_blocklist_wins_over_owner_pairing_and_allowed_users():
 
 @pytest.mark.parametrize("config, sender, reached", [
     ({}, "15550001", True),
-    ({"allowed_users": ["${UNSET}"]}, "15550001", True),
+    ({"allowed_users": ["${UNSET}"]}, "15550001", False),
     ({"allowed_users": ["+1 555-0001"]}, "15550001", True),
     ({"allowed_users": ["+1 555-0001"]}, "15550002", False),
     ({"allowed_users": ["+1 555-0001"], "unknown_user_policy": "allow"}, "15550002", True),
@@ -193,7 +197,7 @@ def test_relay_applies_the_blocklist(sender, reached):
 
 @pytest.mark.parametrize("config, sender, reached", [
     ({}, "2", True),
-    ({"allowed_users": ["${UNSET}"]}, "2", True),
+    ({"allowed_users": ["${UNSET}"]}, "2", False),
     ({"allowed_users": ["1"]}, "2", False),
     ({"allowed_users": ["1"]}, "1", True),
     ({"allowed_users": ["1"], "unknown_user_policy": "allow"}, "2", True),
@@ -307,3 +311,144 @@ def test_reloading_a_changed_file_applies_the_new_settings(tmp_path):
     bot = gateway._channel_bots["telegram"]
     assert bot.fire_message_received(_message("9"))["drop"]
     assert bot.command_denial("7", "learn") is None and bot.command_denial("1", "learn")
+
+
+def _started_by_gateway(platform, channel, tmp_path, monkeypatch):
+    import yaml
+    from praisonaiagents import Agent
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    path = tmp_path / "gateway.yaml"
+    path.write_text(yaml.safe_dump({
+        "access_groups": {"staff": []}, "agents": {"default": {"instructions": "x"}},
+        "channels": {platform: {**channel, "routes": {"default": "default"}}},
+    }))
+    gateway = WebSocketGateway(host="127.0.0.1", port=8899)
+    gateway._agents["default"] = Agent(name="a", instructions="x")
+    channels = gateway.load_gateway_config(str(path))["channels"]
+    if platform == "whatsapp":
+        channels[platform]["mode"] = "cloud"  # the loader fills in "poll"
+
+    async def run():
+        with patch.object(gateway, "_run_bot_safe", new=AsyncMock()):
+            await gateway.start_channels(channels)
+        for task in gateway._channel_tasks.values():
+            task.cancel()
+
+    asyncio.run(run())
+    return gateway._channel_bots[platform]
+
+
+def _started_by_cli(platform, channel, tmp_path, monkeypatch, single=False):
+    import yaml
+    from praisonai_bot.cli.features import bots_cli
+
+    path = tmp_path / "bot.yaml"
+    path.write_text(yaml.safe_dump({
+        "agent": {"instructions": "x"}, "access_groups": {"staff": []},
+        **({"platform": platform, **channel} if single else {"channels": {platform: channel}}),
+    }))
+    started = []
+    monkeypatch.setattr(bots_cli, "_run_bot", started.append)
+    monkeypatch.setattr(bots_cli.BotHandler, "_load_agent", lambda *a, **k: None)
+    bots_cli.BotHandler().start_from_config(str(path))
+    bot = started[0]
+    return bot if hasattr(bot, "fire_message_received") else bot._build_adapter()
+
+
+def _started_by_botos(platform, channel, tmp_path, monkeypatch):
+    import yaml
+    from praisonai_bot.bots.botos import BotOS
+
+    path = tmp_path / "botos.yaml"
+    path.write_text(yaml.safe_dump({"platforms": {platform: channel}}))
+    return BotOS.from_config(str(path)).get_bot(platform)._build_adapter()
+
+
+def _started_as_relay(platform, channel, tmp_path, monkeypatch):
+    from praisonai_bot.bots import Bot
+
+    return Bot(platform, transport=MagicMock(), **channel)._build_adapter()
+
+
+def _reaches_agent(bot, sender, group=""):
+    """Send one message from *sender* through the adapter's own inbound handler."""
+    session = _Session()
+    bot._agent = object()
+    bot._session = bot._session_mgr = session
+    if type(bot).__name__ == "RelayAdapter":
+        inbound = bot._on_inbound(SimpleNamespace(content="hi", sender_id=sender, session_id=sender))
+    elif bot.platform == "whatsapp":
+        inbound = bot._handle_incoming_message(
+            {"type": "text", "from": sender, "id": "m", "text": {"body": "hi"}}, {}, {})
+    else:
+        data = {"message": "hi", **({"groupInfo": {"groupId": group}} if group else {})}
+        inbound = bot._handle_envelope({"source": f"+{sender}", "dataMessage": data})
+    asyncio.run(inbound)
+    return bool(session.seen)
+
+
+ROUTES = [_started_by_gateway, _started_by_cli, _started_by_botos, _started_as_relay]
+
+
+@pytest.mark.parametrize("channel, unknown_admitted, warnings", [
+    ({}, True, 0),
+    ({"allowed_users": []}, True, 0),
+    ({"unknown_user_policy": "deny"}, False, 0),
+    ({"allowed_users": "${UNSET_USERS}"}, False, 1),
+    ({"allowed_users": ["${UNSET_USERS}"]}, False, 1),
+    ({"allowlist": "${UNSET_USERS}"}, False, 1),
+    ({"allowed_users": ""}, False, 1),
+    ({"allowed_users": "${BLANK_USERS}"}, False, 1),
+    ({"allowed_users": "${UNSET_USERS}", "unknown_user_policy": "allow"}, True, 0),
+    ({"allowed_users": "${UNSET_USERS}", "allowlist": ["15550001"]}, False, 0),
+])
+@pytest.mark.parametrize("platform", ["whatsapp", "signal"])
+@pytest.mark.parametrize("start", ROUTES)
+def test_open_channels_apply_the_written_policy(
+    start, platform, channel, unknown_admitted, warnings, tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setenv("BLANK_USERS", "")
+    if start is _started_as_relay and channel.get("allowed_users") == "${BLANK_USERS}":
+        channel = {"allowed_users": [""]}  # no file, so nothing expands the variable
+    channel = {"token": "t", **channel}
+    bot = start(platform, channel, tmp_path, monkeypatch)
+    assert _reaches_agent(bot, "15550009") is unknown_admitted
+    if "allowlist" in channel and not warnings:
+        assert _reaches_agent(bot, "15550001")
+    assert caplog.text.count("names nobody") == warnings
+
+
+@pytest.mark.parametrize("start", [_started_by_gateway, _started_by_cli])
+def test_an_empty_access_group_names_nobody(start, tmp_path, monkeypatch, caplog):
+    channel = {"token": "t", "allowed_users": ["group:staff"]}
+    assert not _reaches_agent(start("whatsapp", channel, tmp_path, monkeypatch), "15550009")
+    assert caplog.text.count("names nobody") == 1
+
+
+@pytest.mark.parametrize("platform", ["whatsapp", "signal"])
+def test_a_written_deny_keeps_the_owner_and_paired_users(platform, tmp_path, monkeypatch):
+    bot = _started_by_cli(platform, {
+        "token": "t", "unknown_user_policy": "deny", "owner_user_id": "+1 555-0001",
+    }, tmp_path, monkeypatch)
+    bot._pairing_store = SimpleNamespace(is_paired=lambda uid, _: uid.endswith("0002"))
+    assert _reaches_agent(bot, "15550001") and _reaches_agent(bot, "15550002")
+    assert not _reaches_agent(bot, "15550003")
+    if platform == "signal":  # group membership is the gate there
+        assert _reaches_agent(bot, "15550003", group="g")
+
+
+@pytest.mark.parametrize("channel, everyone", [
+    ({}, True), ({"unknown_user_policy": "allow"}, True),
+    ({"unknown_user_policy": "deny"}, False), ({"allowed_users": ""}, False),
+])
+def test_whatsapp_web_from_a_bot_file(channel, everyone, tmp_path, monkeypatch):
+    bot = _started_by_cli("whatsapp", {"whatsapp_mode": "web", **channel}, tmp_path, monkeypatch)
+    assert bot._respond_to_all is everyone
+
+
+def test_botos_expands_variables_inside_lists(tmp_path, monkeypatch):
+    monkeypatch.setenv("MY_NUMBER", "15550001")
+    bot = _started_by_botos(
+        "whatsapp", {"token": "t", "allowed_users": ["${MY_NUMBER}"]}, tmp_path, monkeypatch)
+    assert _reaches_agent(bot, "15550001") and not _reaches_agent(bot, "15550002")
