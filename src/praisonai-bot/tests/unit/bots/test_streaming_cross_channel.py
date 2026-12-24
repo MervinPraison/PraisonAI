@@ -259,7 +259,7 @@ def _discord_streamer(channel, *, cached=True, **options):
     return DraftStreamer(
         adapter=bot, channel_id="42", platform="discord",
         config=StreamingConfig(mode=StreamingMode.DRAFT, **options),
-        send_message=bot._reply_sender(question),
+        **bot._reply_senders(question),
     )
 
 
@@ -307,6 +307,21 @@ async def test_discord_reply_keeps_its_reference_after_a_failed_preview():
     preview, final = channel.send.await_args_list
     assert final.args == ("the answer",)
     assert preview.kwargs["reference"].message_id == final.kwargs["reference"].message_id == 1
+
+
+@pytest.mark.asyncio
+async def test_discord_reply_keeps_its_reference_when_the_final_edit_fails():
+    """The answer sent in place of a deleted preview still replies to the question."""
+    pytest.importorskip("discord")
+    channel = _discord_channel()
+    streamer = _discord_streamer(channel)
+    await streamer.start()
+    channel.fetch_message.side_effect = ValueError("preview was deleted")
+    assert await streamer.finalize("\n\n".join("x" * 900 for _ in range(6)))
+
+    preview, answer, *rest = channel.send.await_args_list
+    assert preview.kwargs["reference"].message_id == answer.kwargs["reference"].message_id == 1
+    assert rest and all(call.kwargs == {} for call in rest)
 
 
 @pytest.mark.asyncio

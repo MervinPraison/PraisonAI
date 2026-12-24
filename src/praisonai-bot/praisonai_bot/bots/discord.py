@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
@@ -564,7 +565,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                 channel_id=channel_id,
                                 config=self._streaming_config,
                                 platform="discord",
-                                send_message=self._reply_sender(message),
+                                **self._reply_senders(message),
                             )
                             await streamer.start()
                             try:
@@ -770,18 +771,14 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         """Get the current agent."""
         return self._agent
     
-    def _reply_sender(self, message: Any) -> Callable[[str, str], Any]:
-        """A ``send_message`` whose first delivered message points at *message*."""
+    def _reply_senders(self, message: Any) -> Dict[str, Callable[..., Any]]:
+        """Streamer senders: the answer points at *message*, its later chunks do not."""
         # The answer is still sent if the question was deleted meanwhile.
         reference = message.to_reference(fail_if_not_exists=False)
-
-        async def send(channel_id: str, content: str) -> BotMessage:
-            nonlocal reference
-            sent = await self.send_message(channel_id, content, reference=reference)
-            reference = None  # Kept when the send fails, for the next attempt.
-            return sent
-
-        return send
+        return {
+            "send_message": partial(self.send_message, reference=reference),
+            "send_follow_on": self.send_message,
+        }
 
     async def _resolve_channel(self, channel_id: str) -> Any:
         """The channel from the cache, or from the API: DM channels are not cached."""
