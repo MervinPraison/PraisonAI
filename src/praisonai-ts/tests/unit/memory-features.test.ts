@@ -188,6 +188,34 @@ describe('FileMemory', () => {
     expect((await reopened.getAll()).map(e => e.content)).toEqual(['d', 'e']);
   });
 
+  test('a limit saves an entry and all its evictions in one write', async () => {
+    const full = createFileMemory({ filePath: testFilePath });
+    for (const content of ['a', 'b', 'c', 'd']) await full.add(content, 'user');
+
+    const limited = createFileMemory({ filePath: testFilePath, maxEntries: 2 });
+    const appendSpy = jest.spyOn(fs, 'appendFile');
+    try {
+      await limited.add('e', 'user');
+      expect(appendSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      appendSpy.mockRestore();
+    }
+
+    const reopened = createFileMemory({ filePath: testFilePath });
+    expect((await reopened.getAll()).map(e => e.content)).toEqual(['d', 'e']);
+  });
+
+  test('the default limit hides old entries without deleting them from the file', async () => {
+    const saved = Array.from({ length: 10001 }, (_, i) =>
+      JSON.stringify({ id: `id${i}`, content: `m${i}`, role: 'user', timestamp: i }) + '\n').join('');
+    await fs.writeFile(testFilePath, saved);
+
+    const memory = createFileMemory({ filePath: testFilePath });
+    const added = await memory.add('new', 'user');
+    expect(memory.size).toBe(10000);
+    expect(await fs.readFile(testFilePath, 'utf-8')).toBe(saved + JSON.stringify(added) + '\n');
+  });
+
   test.each([
     { autoCompact: true, compactionThreshold: 1 },
     { autoCompact: false, compactionThreshold: 1 },
