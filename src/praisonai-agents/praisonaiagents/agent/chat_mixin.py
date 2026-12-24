@@ -7892,15 +7892,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _tool_call_count = 0
                         _calls_skipped = False
 
-                        def _add_to_round(message):
-                            # Stored once the round is complete: a tool may run another turn of this
-                            # agent, and a call without its reply is not a valid history.
-                            _round_messages.append(message)
-                            _own_messages.append(message)
-
                         while True:
                             _tool_round += 1
+                            # Stored once the round is complete: a tool may run another turn of this
+                            # agent, and a call without its reply is not a valid history.
                             _round_messages = []
+                            _add_to_round = _round_messages.append
                             # Drop any partial record for this turn before writing
                             # the authoritative tool-call assistant turn below so the
                             # store never keeps a stale partial (Issue #5407).
@@ -7924,7 +7921,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     } for tc in tool_calls_data if tc['id']
                                 ]
                             _round_open = True
-                            _deferred.hold()
+                            _deferred.hold({tc['id'] for tc in tool_calls_data})
                             _add_to_round(assistant_message)
                             # Persist the assistant tool-call turn so resume replays
                             # it (Issue #3089).
@@ -8096,8 +8093,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 _add_to_round(_m)
 
                             def _store_round(held):
-                                for _m in held:
-                                    _add_to_round(_m)
+                                _round_messages.extend(held)
+                                _own_messages.extend(_round_messages)
                                 self._append_to_chat_history(*_round_messages)
 
                             _deferred.release(_store_round)
