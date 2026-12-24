@@ -51,9 +51,10 @@ def test_build_mcp_passes_allowlist(monkeypatch):
     captured = {}
 
     class FakeMCP:
-        def __init__(self, url, allowed_tools=None):
+        def __init__(self, url, allowed_tools=None, oauth=None):
             captured["url"] = url
             captured["allowed_tools"] = allowed_tools
+            captured["oauth"] = oauth
 
     fake_pkg = types.ModuleType("praisonaiagents")
     fake_mcp_mod = types.ModuleType("praisonaiagents.mcp")
@@ -64,6 +65,44 @@ def test_build_mcp_passes_allowlist(monkeypatch):
     example.build_mcp()
     assert captured["url"] == example.MCP_URL
     assert captured["allowed_tools"] == example.READ_ONLY_TOOLS
+    # Public reads only: OAuth must stay off so no saved credential is
+    # attached to (or refreshed/cleared by) this anonymous connection.
+    assert captured["oauth"] is False
+
+
+def test_build_agent_wires_tools(monkeypatch):
+    example = _load_example()
+    captured = {}
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    fake_pkg = types.ModuleType("praisonaiagents")
+    fake_pkg.Agent = FakeAgent
+    monkeypatch.setitem(sys.modules, "praisonaiagents", fake_pkg)
+
+    stub_mcp = object()
+    example.build_agent(mcp=stub_mcp)
+    assert captured["tools"] is stub_mcp
+    assert captured["instructions"] == example.INSTRUCTIONS
+
+
+def test_print_answer_consumes_streaming_generator(capsys):
+    example = _load_example()
+    ran = []
+
+    def stream():
+        ran.append(True)
+        yield "live "
+        yield "ladders"
+
+    example.print_answer(stream())
+    assert ran == [True]
+    assert capsys.readouterr().out == "live ladders\n"
+
+    example.print_answer("plain answer")
+    assert capsys.readouterr().out == "plain answer\n"
 
 
 def test_list_tools_returns_names():
