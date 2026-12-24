@@ -20,7 +20,7 @@ import warnings
 from praisonaiagents._logging import get_logger
 from ..errors import BudgetExceededError, ToolExecutionError
 from ..llm._helpers import (
-    inject_steering, split_at_tool_limit, tool_limit_message, usage_value,
+    inject_steering, notify_tool_call, split_at_tool_limit, tool_limit_message, usage_value,
     _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns,
     _tool_turns_for_response,
 )
@@ -569,50 +569,7 @@ class ChatMixin:
             return _TurnCancelToken(source, deadline=deadline)
         return _TurnCancelToken(source, turn_id=begin_turn(), deadline=deadline)
 
-    @staticmethod
-    def _notify_tool_call(tool_name, tool_input, tool_result, elapsed_time=None, success=True):
-        """Fire the ``tool_call`` display callback for one tool execution.
-
-        The non-streaming path fires this from the OpenAI client after every
-        tool (``display_tool_call`` -> ``execute_sync_callback('tool_call')``),
-        which is how streaming UIs such as the desktop learn that a tool ran.
-        The streaming path executes tools inline here, so it has to fire the
-        same callback itself with the same kwargs (Issue #4716).
-
-        Best-effort by design: a callback failure is logged and swallowed so
-        it can never break the stream it is reporting on.
-
-        A durable run converts a raising tool into an ``{"error": ...}`` result
-        instead of re-raising (see ``DurableRunContext.wrap_sync``), so the
-        raising-tool ``except`` branch never fires for it. Detect that shape
-        here and report ``success=False`` so streaming UIs do not label a failed
-        tool as successful (Issue #4735 review).
-        """
-        if (
-            success
-            and isinstance(tool_result, dict)
-            and tool_result.get("error") is not None
-        ):
-            success = False
-        try:
-            if tool_result is None:
-                result_str = None
-            else:
-                try:
-                    result_str = json.dumps(tool_result)
-                except (TypeError, ValueError):
-                    result_str = str(tool_result)
-            _get_display_functions()['execute_sync_callback'](
-                'tool_call',
-                message=f"Calling function: {tool_name}",
-                tool_name=tool_name,
-                tool_input=tool_input,
-                tool_output=result_str[:200] if result_str else None,
-                elapsed_time=elapsed_time,
-                success=success,
-            )
-        except Exception as callback_error:
-            logger.debug(f"tool_call callback failed for '{tool_name}': {callback_error}")
+    _notify_tool_call = staticmethod(notify_tool_call)
 
     def _durable_sync_tool_executor(self, execute_tool_fn):
         """Wrap tool execution only while an opt-in durable run is active."""
@@ -7475,10 +7432,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     original_prompt = prompt
                 
                 messages = self._apply_context_to_native_messages(messages, tool_param)
-                _steering_drain = (
-                    self._drain_steering_messages
-                    if getattr(self, "_message_steering", None) is not None else None
-                )
+                _steering_drain = self._drain_steering_messages
                 _steering_notes = inject_steering(messages, _steering_drain)
 
                 # Trigger BEFORE_LLM before the first streamed request. The

@@ -346,3 +346,17 @@ def test_a_failing_llm_callback_does_not_break_the_stream(stub, monkeypatch):
     monkeypatch.setitem(main.sync_display_callbacks, "llm_start", broken)
     assert _turn(_agent(ROUTE, stub), "stream") == "hello"
     assert len(REQUESTS) == 1
+
+
+@pytest.mark.parametrize("route", ["openai_client", "litellm_chat"])
+def test_a_streamed_tool_without_output_reads_as_finished(stub, monkeypatch, route):
+    """The status display shows a tool whose ``tool_output`` is None as still running."""
+    from praisonaiagents import main
+    outputs = []
+    monkeypatch.setitem(main.sync_display_callbacks, "tool_call", lambda **kw: outputs.append(kw["tool_output"]))
+
+    def lookup(query: str):
+        """Look something up."""
+
+    assert _turn(_agent(route, stub, tools=[lookup]), "stream") == "hello"
+    assert outputs == ["empty"]

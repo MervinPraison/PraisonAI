@@ -34,7 +34,10 @@ from ..tools.call_executor import (
     _run_with_timeout, create_tool_call_executor, run_single_tool_call,
 )
 from ..tools.schema import build_tool_definition
-from ._helpers import inject_steering, tool_parse_error_message, usage_detail, usage_value
+from ._helpers import (
+    inject_steering, notify_tool_call, split_at_tool_limit, tool_parse_error_message,
+    usage_detail, usage_value,
+)
 from .error_classifier import is_hook_failure
 from .openai_client import _field, parse_tool_arguments, response_failed
 from ._model_middleware import around_completion, around_responses, around_responses_build
@@ -2263,28 +2266,6 @@ Respond with ONLY a valid JSON tool call in this format:
         _get_display_functions()['execute_sync_callback']('llm_start', model=self.model, agent_name=agent_name)
 
     @staticmethod
-    def _notify_tool_call(function_name, arguments, tool_result, success=True, **extra):
-        """Fire the ``tool_call`` display callback once a tool has returned."""
-        if tool_result is None:
-            result_str = "empty"  # no output at all would read as "still running"
-        else:
-            try:
-                result_str = json.dumps(tool_result)
-            except (TypeError, ValueError):
-                result_str = str(tool_result)
-        if isinstance(tool_result, dict) and tool_result.get("error") is not None:
-            success = False
-        _get_display_functions()['execute_sync_callback'](
-            'tool_call',
-            message=f"Calling function: {function_name}",
-            tool_name=function_name,
-            tool_input=arguments,
-            tool_output=result_str[:200],
-            success=success,
-            **extra,
-        )
-
-    @staticmethod
     def _emit_tool_limit_answer(answer, emit_events, stream_callback):
         if emit_events and stream_callback is not None:
             from ..streaming.events import StreamEvent, StreamEventType
@@ -4227,7 +4208,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                     display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
                                     _get_display_functions()['display_tool_call'](display_message, console=self.console)
 
-                                self._notify_tool_call(
+                                notify_tool_call(
                                     tool_call_obj.function_name, tool_call_obj.arguments, tool_result)
 
                                 # Append tool result as standard tool message
@@ -5011,7 +4992,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 _get_display_functions()['display_tool_call'](display_message, console=self.console)
                             
                             # Always trigger callback for status output (even when verbose=False)
-                            self._notify_tool_call(function_name, arguments, tool_result)
+                            notify_tool_call(function_name, arguments, tool_result)
                                 
                             # Check for multimodal tool results FIRST (including Ollama VLMs)
                             if self._try_append_multimodal_tool_result(
@@ -5705,9 +5686,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
                             yield _answer_at_cap([])
                             return
-                        if len(tool_calls) > max_tool_calls_per_turn:
-                            logger.warning(f"Limiting batch to {max_tool_calls_per_turn} tool calls to stay within the limit.")
-                            tool_calls = tool_calls[:max_tool_calls_per_turn]
+                        tool_calls, _ = split_at_tool_limit(tool_calls, max_tool_calls_per_turn, 0)
                         
                         # Add assistant message with tool calls to conversation
                         if self._is_ollama_provider():
@@ -5826,7 +5805,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Fire the 'tool_call' display callback exactly as
                             # the non-streaming loop does, so streaming UIs
                             # see tool activity (Issue #4716).
-                            self._notify_tool_call(
+                            notify_tool_call(
                                 tool_result.function_name, tool_result.arguments, tool_result.result,
                                 success=tool_result.error is None,
                                 # Only the batch is timed; per-tool timing
@@ -5899,7 +5878,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # (repeated side-effecting) calls than configured. Seed
                             # with the first streamed batch already executed above.
                             total_tool_calls_executed = len(tool_calls)
-                            while follow_up_iterations < max_iterations:
+                            while True:
                                 follow_up_iterations += 1
                                 if _stream_is_cancelled():
                                     yield f"Task interrupted: {_stream_cancel_reason()}"
@@ -5938,8 +5917,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         yield follow_content
                                     break
 
-                                room = max_tool_calls_per_turn - total_tool_calls_executed
-                                if room <= 0:
+                                if total_tool_calls_executed >= max_tool_calls_per_turn:
                                     logger.warning(
                                         f"Tool call limit reached ({max_tool_calls_per_turn}). "
                                         "Stopping to prevent infinite loop.")
@@ -5947,11 +5925,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         yield follow_content
                                     yield _answer_at_cap([result.result for result in tool_results])
                                     break
-                                if len(follow_tool_calls) > room:
-                                    logger.warning(
-                                        f"Limiting batch to {room} tool calls to stay within limit of "
-                                        f"{max_tool_calls_per_turn}.")
-                                    follow_tool_calls = follow_tool_calls[:room]
+                                follow_tool_calls, _ = split_at_tool_limit(
+                                    follow_tool_calls, max_tool_calls_per_turn, total_tool_calls_executed)
                                 total_tool_calls_executed += len(follow_tool_calls)
 
                                 # Any prose emitted alongside the calls is part
@@ -6074,7 +6049,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             ))
                                 _batch_elapsed = _perf_counter() - _batch_started
                                 for tool_result in follow_results:
-                                    self._notify_tool_call(
+                                    notify_tool_call(
                                         tool_result.function_name, tool_result.arguments, tool_result.result,
                                         success=tool_result.error is None,
                                         elapsed_time=_batch_elapsed if len(follow_results) == 1 else None,
@@ -6294,7 +6269,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     function_name,
                                     tool_result,
                                 )
-                            self._notify_tool_call(function_name, arguments, tool_result)
+                            notify_tool_call(function_name, arguments, tool_result)
                             tool_results.append(tool_result)
                             if self._try_append_multimodal_tool_result(
                                 messages,
@@ -6705,7 +6680,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
                                 display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
                                 _get_display_functions()['display_tool_call'](display_message, console=self.console)
-                            self._notify_tool_call(function_name, arguments, tool_result)
+                            notify_tool_call(function_name, arguments, tool_result)
 
                             # Append tool result
                             messages.append(self._create_tool_message(
@@ -7071,7 +7046,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             else:
                                 display_message += "Function returned no output"
                             _get_display_functions()['display_tool_call'](display_message, console=self.console)
-                        self._notify_tool_call(function_name, arguments, tool_result)
+                        notify_tool_call(function_name, arguments, tool_result)
                         # Check for multimodal tool results FIRST (including Ollama VLMs)
                         if self._try_append_multimodal_tool_result(
                             messages, tool_result, tool_call_id,

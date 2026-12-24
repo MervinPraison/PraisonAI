@@ -125,6 +125,32 @@ def tool_limit_message(name: str, tool_call_id: Optional[str], limit: int) -> Di
     }
 
 
+def notify_tool_call(tool_name, tool_input, tool_result, elapsed_time=None, success=True):
+    """Fire the ``tool_call`` display callback once a tool has returned.
+
+    An ``{"error": ...}`` result is a failure too: a durable run returns a raising tool that way.
+    """
+    if tool_result is None:
+        result_str = "empty"  # no output at all would read as "still running"
+    else:
+        try:
+            result_str = json.dumps(tool_result)
+        except (TypeError, ValueError):
+            result_str = str(tool_result)
+    if isinstance(tool_result, dict) and tool_result.get("error") is not None:
+        success = False
+    from ..main import execute_sync_callback  # logs and ignores a failing callback
+    execute_sync_callback(
+        'tool_call',
+        message=f"Calling function: {tool_name}",
+        tool_name=tool_name,
+        tool_input=tool_input,
+        tool_output=result_str[:200],
+        elapsed_time=elapsed_time,
+        success=success,
+    )
+
+
 def usage_value(usage: Any, *names: str) -> int:
     """First non-None token count under any of *names*, from a dict or an object."""
     for name in names:
