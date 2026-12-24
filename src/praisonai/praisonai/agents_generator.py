@@ -1140,6 +1140,9 @@ class AgentsGenerator:
         # not rejected just because it is absent from the process default.
         from .framework_adapters.validators import assert_framework_available
         assert_framework_available(adapter.name, registry=self._adapter_registry)
+        if config.get('permissions'):  # adapters report the per-agent fields themselves
+            from .framework_adapters.base import warn_unsupported_fields
+            warn_unsupported_fields(adapter, {'role': '*', 'permissions': config['permissions']})
         
         # Validate cli_backend compatibility
         self._validate_cli_backend_compatibility(config, adapter.name, adapter=adapter)

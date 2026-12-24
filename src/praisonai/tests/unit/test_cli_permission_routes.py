@@ -100,6 +100,37 @@ def test_config_rules_apply(built, tmp_path, monkeypatch, argv):
     assert _all_deny(built), result.output
 
 
+UNREADABLE = "Failed to load permissions file"
+
+
+RUN_TARGETS = [
+    ["go"], ["--profile", "go"], ["--agent", "r", "go"], ["--command", "c", "go"], ["--dry-run", "go"],
+    ["agents.yaml"], ["--profile", "agents.yaml"],
+]
+
+
+@pytest.mark.parametrize("before, after, stream, target", [
+    *(([], [], "stdout", target) for target in RUN_TARGETS),
+    *(([], ["--output", "json"], "stderr", target) for target in RUN_TARGETS),
+    ([], ["--output", "stream-json"], "stderr", ["go"]),
+    ([], ["--approval", "stream"], "stderr", ["go"]),
+    (["--json"], [], "stderr", ["go"]),
+    (["--quiet"], ["--output", "json"], None, ["go"]),
+], ids=lambda value: " ".join(value) if isinstance(value, list) else str(value))
+def test_unreadable_permissions_file_is_reported_once(
+    built, tmp_path, monkeypatch, before, after, stream, target
+):
+    (tmp_path / "work/.praisonai/commands").mkdir()
+    (tmp_path / "work/.praisonai/commands/c.md").write_text("do it")
+    (tmp_path / "work/agents.yaml").write_text(AGENTS)
+    (tmp_path / "work/.praisonai/agents/r.md").write_text(NAMED)
+    argv = [*before, "run", *after, "--permissions", "missing.yaml", *target]
+    result = _invoke(monkeypatch, argv)
+    assert built or "--dry-run" in target, result.output
+    assert result.stdout.count(UNREADABLE) == (stream == "stdout"), result.stdout
+    assert result.stderr.count(UNREADABLE) == (stream == "stderr"), result.stderr
+
+
 @pytest.mark.parametrize("argv", [
     ["run", *DENY, "go"],
     ["run", *DENY, "--approval", "auto", "go"],
@@ -132,6 +163,43 @@ def test_file_rules_apply_next_to_cli_options(built, tmp_path, monkeypatch, name
     (tmp_path / "work" / name).write_text(text)
     result = _invoke(monkeypatch, argv)
     assert _all_deny(built), result.output
+
+
+INLINE_RULE = AGENTS.replace("    role: A", '    approval: {permissions: {"read:*.txt": deny}}\n    role: A')
+AGENT_RULE = AGENTS.replace("    role: A", '    permissions: {"read:*.txt": deny}\n    role: A')
+
+
+@pytest.mark.parametrize("options", [[], ["--approval", "auto"], ["--deny", "bash:x"]], ids=" ".join)
+@pytest.mark.parametrize("text", [INLINE_RULE, AGENT_RULE, AGENTS + RULE], ids=["approval", "agent", "file"])
+def test_file_rules_pass_strict_validation(built, tmp_path, monkeypatch, text, options):
+    monkeypatch.setenv("PRAISONAI_VALIDATE_STRICT", "true")
+    (tmp_path / "work/agents.yaml").write_text(text)
+    result = _invoke(monkeypatch, ["run", *options, "agents.yaml"])
+    assert _all_deny(built), result.output
+
+
+@pytest.mark.parametrize("where", ["agent", "file"])
+def test_permissions_must_be_a_mapping(where):
+    import yaml
+
+    from praisonai.config.validator import ConfigValidator
+
+    config = yaml.safe_load(AGENTS)
+    (config if where == "file" else config["roles"]["a"])["permissions"] = ["read:*"]
+    result = ConfigValidator().validate_config(config)
+    assert not result.valid and "permissions: Input should be a valid dictionary" in result.errors[0]
+
+
+def test_a_framework_without_rule_support_says_so_for_file_rules(monkeypatch, caplog):
+    import yaml
+
+    from praisonai.agents_generator import AgentsGenerator
+    from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
+
+    monkeypatch.setattr(PraisonAIAdapter, "SUPPORTED_YAML_FIELDS", frozenset({"llm"}))
+    generator = AgentsGenerator("agents.yaml", "praisonai", [{"model": "m"}])
+    generator._prepare_for_run(yaml.safe_load(AGENTS + RULE))
+    assert "ignores YAML field(s) ['permissions']" in caplog.text
 
 
 ASK = 'permissions:\n  "read:*.txt": ask\n'

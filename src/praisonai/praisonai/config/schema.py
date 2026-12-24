@@ -121,6 +121,7 @@ class AgentConfig(BaseModel):
     autonomy: Optional[int] = Field(default=0, ge=0, le=10, description="Autonomy level (0-10)")
     guardrails: Optional[List[str]] = Field(default=None, description="Guardrails to apply")
     approval: Optional[Union[bool, Dict[str, Any], ApprovalConfig]] = Field(default=None, description="Approval configuration")
+    permissions: Optional[Dict[str, Any]] = Field(default=None, description="Permission rules for this agent (pattern -> allow, deny or ask)")
     skills: Optional[List[str]] = Field(default=None, description="Skills the agent has")
     reflection: Optional[bool] = Field(default=False, description="Enable reflection")
     handoff: Optional[Union[Dict[str, Any], HandoffConfig]] = Field(default=None, description="Handoff configuration")
@@ -395,6 +396,9 @@ class YAMLConfig(BaseModel):
     # Tools
     tools: Optional[List[str]] = Field(default=None, description="Global tools")
     toolsets: Optional[List[str]] = Field(default=None, description="Global toolsets")
+    
+    # Permission rules
+    permissions: Optional[Dict[str, Any]] = Field(default=None, description="Permission rules for every agent (pattern -> allow, deny or ask)")
     
     # Global config
     config: Optional[GlobalConfig] = Field(default=None, description="Global configuration")

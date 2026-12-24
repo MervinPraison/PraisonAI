@@ -530,7 +530,7 @@ def _wire_run_agent_config(
     )
 
 
-def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], permissions_file: Optional[str], default: Optional[str]) -> Optional[dict]:
+def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], permissions_file: Optional[str], default: Optional[str], output_mode: Optional[str] = None) -> Optional[dict]:
     """Parse permission flags into a config dict.
     
     Args:
@@ -538,6 +538,8 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
         deny: Pattern to deny
         permissions_file: Path to permissions file (YAML or JSON)
         default: Default action (allow/deny/ask)
+        output_mode: The command's ``--output`` value. Warnings go to stderr
+            when it, or the global mode, reserves stdout for JSON.
         
     Returns:
         Dict mapping patterns to actions, or None if no permissions specified
@@ -562,7 +564,12 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
                     config.update(file_config)
         except (IOError, json.JSONDecodeError, yaml.YAMLError) as e:
             from ..output.console import get_output_controller
-            get_output_controller().print_warning(f"Failed to load permissions file: {e}")
+            output = get_output_controller()
+            message = f"Failed to load permissions file: {e}"
+            if output.is_json_mode or (output_mode in ("json", "stream-json") and not output.is_quiet):
+                typer.echo(f"WARNING: {message}", err=True)
+            else:
+                output.print_warning(message)
     
     # Add CLI patterns (override file config)
     if allow:
@@ -1647,9 +1654,16 @@ def run_main(
 
     _ = get_current_context()  # Initialize context
 
+    # `--approval stream` reserves stdin for approval replies.
+    stream_approval = str(approval).strip().lower() == "stream"
+
     # Config and flag permission rules hold on every branch below.
     from praisonai_code.cli.features._approval_bridge import apply_user_permissions
-    apply_user_permissions(_parse_permissions(allow, deny, permissions, permission_default), ctx)
+    flag_rules = _parse_permissions(
+        allow, deny, permissions, permission_default,
+        output_mode="stream-json" if stream_approval else output_mode,
+    )
+    apply_user_permissions(flag_rules, ctx)
 
     # Per-tool usage tally for `praisonai usage --by tool` (Issue #6158).
     try:
@@ -1742,8 +1756,6 @@ def run_main(
     # so an interactive TTY is never stalled; isatty()-based mode detection below
     # is preserved. Skipped for file/agent/command flows where merging a piped
     # body into a YAML path or named definition would be meaningless.
-    # `--approval stream` reserves stdin for approval replies.
-    stream_approval = str(approval).strip().lower() == "stream"
     if stream_approval:
         if output_mode not in (None, "stream-json") or output.mode not in (
             OutputMode.TEXT, OutputMode.STREAM_JSON
@@ -2068,10 +2080,8 @@ def run_main(
             output.print_error(f"Agent '{agent}' not found")
             raise typer.Exit(1)
         
-        # Invocation-level permission flags override per-agent definition.
-        invocation_permissions = _parse_permissions(allow, deny, permissions, permission_default)
-
-        # Run with custom agent
+        # Run with custom agent. Invocation-level permission flags override
+        # its definition.
         _run_custom_agent(
             agent_config,
             target or "",  # Use target as the prompt if provided
@@ -2087,7 +2097,7 @@ def run_main(
             approval=approval,
             approve_all_tools=approve_all_tools,
             approval_timeout=approval_timeout,
-            invocation_permissions=invocation_permissions,
+            invocation_permissions=flag_rules,
             continue_session=continue_session,
             session=session,
             create_session=create_session,
@@ -2115,9 +2125,8 @@ def run_main(
             raise typer.Exit(1)
         
         # Run the interpolated command as a prompt
-        permissions_config = _parse_permissions(allow, deny, permissions, permission_default)
         mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
-            None, None, permissions_config
+            None, None, flag_rules
         )
         _run_prompt(
             prompt,
@@ -2253,8 +2262,7 @@ def run_main(
         if is_file:
             # Profiling for YAML file execution
             def run_profiled_yaml(file_path, **kwargs):
-                file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
-                _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
+                _, _, file_permissions, _ = _apply_config_defaults(None, None, flag_rules)
                 return _run_from_file_profiled(file_path, permissions_config=file_permissions, **kwargs)
 
             _run_yaml_with_output(
@@ -2309,8 +2317,7 @@ def run_main(
     if is_file:
         def run_yaml(file_path, **kwargs):
             with _worktree_isolation(worktree, target, keep=keep):
-                file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
-                _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
+                _, _, file_permissions, _ = _apply_config_defaults(None, None, flag_rules)
                 return _run_from_file(file_path, permissions_config=file_permissions, **kwargs)
 
         _run_yaml_with_output(
@@ -2340,9 +2347,8 @@ def run_main(
 
     with _worktree_isolation(worktree, target, keep=keep):
         # Run as prompt
-        permissions_config = _parse_permissions(allow, deny, permissions, permission_default)
         mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
-            None, None, permissions_config
+            None, None, flag_rules
         )
         _run_prompt(
             target,
@@ -2384,7 +2390,7 @@ def _print_effective_config(output, output_mode: Optional[str], target, **option
     """Print the ``--dry-run``/``--explain`` report (JSON or human-readable)."""
     from ..configuration.effective import resolve_effective_config
 
-    report = resolve_effective_config(target, **options)
+    report = resolve_effective_config(target, output_mode=output_mode, **options)
     if output_mode == "json" or output.is_json_mode:
         import json
 
