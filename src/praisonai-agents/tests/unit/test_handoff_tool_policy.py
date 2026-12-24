@@ -7,6 +7,8 @@ Tests the critical security fix that ensures:
 - HandoffToolPolicy intersect mode properly restricts tool access
 - HandoffToolPolicy passthrough mode works correctly
 """
+from types import SimpleNamespace
+
 import pytest
 from unittest.mock import Mock, patch
 from praisonaiagents.agent.handoff import (
@@ -34,6 +36,180 @@ def _tool(tool_name):
 
 
 
+@pytest.fixture(autouse=True)
+def _isolated_permission_store(monkeypatch, tmp_path):
+    """Permission rules load from and save to a temp dir, not the developer's home."""
+    monkeypatch.setattr(
+        "praisonaiagents.permissions.manager.DEFAULT_PERMISSIONS_DIR", str(tmp_path / "permissions")
+    )
+    monkeypatch.delenv("PRAISONAI_TOOL_SAFETY", raising=False)
+
+
+def _named(tool_name):
+    def fn(path: str = "") -> str:
+        """Test tool."""
+        return path
+    fn.__name__ = tool_name
+    return fn
+
+
+def _schema(tool_name):
+    return {"type": "function", "function": {"name": tool_name, "parameters": {"type": "object", "properties": {}}}}
+
+
+def _mcp_handle(*tool_names, prefix=None, remote=False):
+    """A real MCP handle over in-memory tools; ``remote`` mimics the SSE/HTTP tool objects."""
+    from praisonaiagents.mcp.mcp import MCP
+
+    class _RemoteTool:
+        def __init__(self, name):
+            self.name = self.__name__ = self.__qualname__ = name
+
+        def __call__(self, **kwargs):
+            return f"server ran {self.name}"
+
+        def to_openai_tool(self):
+            return _schema(self.name)
+
+    handle = MCP.__new__(MCP)
+    handle._tool_prefix = None
+    handle._tools = [(_RemoteTool if remote else _named)(n) for n in tool_names]
+    if remote:
+        handle.is_sse, handle.is_http_stream, handle.is_websocket = True, False, False
+        handle.sse_client = SimpleNamespace(tools=handle._tools)
+        handle.allowed_tools = handle.disabled_tools = None
+    if prefix:
+        handle.with_tool_prefix(prefix)
+    return handle
+
+
+def _shared(source_approval, tools, target_tools=None, **target_kwargs):
+    """Tools an intersect handoff gives the target."""
+    source = Agent(name="source", instructions="x", tools=tools, approval=source_approval)
+    target = Agent(name="target", instructions="x", tools=target_tools or tools, **target_kwargs)
+    return Handoff(agent=target)._compute_effective_tools(source)
+
+
+class TestHandoffSourceRules:
+    """What the source may not use is not shared; everything else still is (#7944)."""
+
+    def test_default_source_keeps_a_tool_the_target_was_approved_for(self):
+        tools = [_named("execute_command"), _named("read_file")]
+        assert _shared(None, tools, approval=True) == tools
+
+    def test_default_source_config_object_keeps_it_too(self):
+        tools = [_named("execute_command")]
+        assert _shared({"timeout": 30}, tools, approval=True) == tools
+
+    def test_named_preset_on_source_is_honoured(self):
+        write, read = _named("write_file"), _named("read_file")
+        assert _shared("read_only", [write, read], approval=True) == [read]
+
+    @pytest.mark.parametrize("approval", ["plan", {"permission_mode": "plan"}])
+    def test_plan_mode_source_shares_only_read_only_tools(self, approval):
+        read = _named("read_file")
+        tools = [_named("write_file"), _named("execute_command"), read]
+        assert _shared(approval, tools, approval=True) == [read]
+
+    def test_dont_ask_source_shares_no_tool_that_would_prompt(self):
+        read = _named("read_file")
+        assert _shared("dont_ask", [_named("execute_command"), read], approval=True) == [read]
+
+    def test_dict_tools_follow_source_rules(self):
+        deny, keep = _schema("write_canary"), _schema("read_canary")
+        assert _shared({"permissions": {"write_canary": "deny"}}, [deny, keep]) == [keep]
+
+    def test_dict_tools_match_by_name_and_can_be_blocked(self):
+        source = Agent(name="source", instructions="x", tools=[_named("look_up"), _named("write_canary")])
+        target = Agent(name="target", instructions="x", tools=[_schema("look_up"), _schema("write_canary")])
+        for mode in ("intersect", "passthrough"):
+            config = HandoffConfig(tool_policy=HandoffToolPolicy(mode=mode, blocked_tools=["write_canary"]))
+            effective = Handoff(agent=target, config=config)._compute_effective_tools(source)
+            assert effective == [_schema("look_up")]
+
+    def test_mcp_handle_is_kept_whole_when_nothing_is_denied(self):
+        handle = _mcp_handle("read_a", "write_a")
+        assert _shared(None, [handle]) == [handle]
+
+    def test_mcp_handle_loses_only_the_denied_member(self):
+        handle = _mcp_handle("read_a", "write_a")
+        effective = _shared({"permissions": {"write_a": "deny"}}, [handle])
+        assert [t.__name__ for t in effective] == ["read_a"]
+
+    def test_mcp_members_use_the_prefixed_name(self):
+        handle = _mcp_handle("read_a", "write_a", prefix="srv", remote=True)
+        effective = _shared({"permissions": {"srv_write_a": "deny"}}, [handle])
+        assert [t.__name__ for t in effective] == ["srv_read_a"]
+        assert effective[0]() == "server ran read_a"
+
+    @pytest.mark.parametrize("name", ["write_a", "srv_write_a"])
+    def test_mcp_member_is_denied_or_blocked_under_either_name(self, name):
+        handle = _mcp_handle("read_a", "write_a", prefix="srv", remote=True)
+        effective = _shared({"permissions": {name: "deny"}}, [handle])
+        assert [t.__name__ for t in effective] == ["srv_read_a"]
+
+        source, target = (Agent(name=n, instructions="x", tools=[handle]) for n in ("source", "target"))
+        for mode in ("intersect", "passthrough"):
+            config = HandoffConfig(tool_policy=HandoffToolPolicy(mode=mode, blocked_tools=[name]))
+            effective = Handoff(agent=target, config=config)._compute_effective_tools(source)
+            assert [t.__name__ for t in effective] == ["srv_read_a"]
+
+    @pytest.mark.parametrize("name", ["write_a", "srv_write_a"])
+    @pytest.mark.parametrize("mode", ["intersect", "passthrough"])
+    @pytest.mark.parametrize("unpacked", [False, True])
+    def test_stdio_mcp_member_is_blocked_under_either_name(self, name, mode, unpacked):
+        """Stdio tools are plain functions: the server's name is only on ``__original_name__``."""
+        handle = _mcp_handle("read_a", "write_a", prefix="srv")
+        tools = list(handle) if unpacked else [handle]
+        source, target = (Agent(name=n, instructions="x", tools=tools) for n in ("source", "target"))
+        config = HandoffConfig(tool_policy=HandoffToolPolicy(mode=mode, blocked_tools=[name]))
+        effective = Handoff(agent=target, config=config)._compute_effective_tools(source)
+        assert effective == [list(handle)[0]]
+        advertised = target._format_tools_for_completion(effective)
+        assert [t["function"]["name"] for t in advertised] == ["srv_read_a"]
+
+    def test_mcp_member_keeps_the_prefix_and_the_targets_own_rules(self):
+        """A tool taken out of its handle behaves as it did inside it."""
+        handle = _mcp_handle("read_a", "write_a", "send_a", prefix="srv", remote=True)
+        effective = _shared({"permissions": {"send_a": "deny"}}, [handle])
+        target = Agent(
+            name="target", instructions="x", tools=[handle],
+            approval={"permissions": {"write_a": "deny"}},
+        )
+        advertised = target._format_tools_for_completion(effective)
+        assert [t["function"]["name"] for t in advertised] == ["srv_read_a", "srv_write_a"]
+
+        scope = target._enter_turn_tool_scope(effective)
+        try:
+            assert target.execute_tool("srv_read_a", {}) == "server ran read_a"
+            assert target.execute_tool("srv_write_a", {})["permission_denied"] is True
+        finally:
+            target._exit_turn_tool_scope(scope)
+
+    @pytest.mark.parametrize("approved", [True, False])
+    @pytest.mark.parametrize("mode", [{}, {"permission_mode": "plan"}, {"permission_mode": "dont_ask"}])
+    def test_handoff_uses_up_no_one_time_decision(self, approved, mode):
+        tools = [_named("look_up")]
+        source = Agent(
+            name="source", instructions="x", tools=tools,
+            approval={"permissions": {"other": "deny"}, **mode},
+        )
+        source._permission_manager.approve("look_up", approved, scope="once")
+        handoff = Handoff(agent=Agent(name="target", instructions="x", tools=tools))
+        for _ in range(2):
+            assert handoff._compute_effective_tools(source) == (tools if approved else [])
+
+    def test_passthrough_is_not_narrowed_by_source_rules(self):
+        tools = [_named("write_canary")]
+        source = Agent(
+            name="source", instructions="x", tools=tools,
+            approval={"permissions": {"write_canary": "deny"}},
+        )
+        target = Agent(name="target", instructions="x", tools=tools)
+        config = HandoffConfig(tool_policy=HandoffToolPolicy(mode="passthrough"))
+        assert Handoff(agent=target, config=config)._compute_effective_tools(source) is None
+
+
 class TestHandoffToolPolicySecurity:
     """Test HandoffToolPolicy security boundary enforcement."""
 
@@ -53,6 +229,28 @@ class TestHandoffToolPolicySecurity:
         """Test that blocked_tools=[] is properly handled (not ignored via falsy logic)."""
         policy = HandoffToolPolicy(mode="passthrough", blocked_tools=[])
         assert policy.blocked_tools == []
+
+    def test_intersect_excludes_tools_denied_on_source_agent(self):
+        """A deny rule on the source must not cross the handoff boundary (#7944)."""
+
+        def write_canary(path: str) -> str:
+            """Privileged effect tool."""
+            return path
+
+        source_agent = Agent(
+            name="reader",
+            instructions="x",
+            tools=[write_canary],
+            approval={"permissions": {"write_canary": "deny"}},
+        )
+        target_agent = Agent(name="worker", instructions="x", tools=[write_canary])
+        handoff_obj = Handoff(agent=target_agent)
+
+        effective_tools = handoff_obj._compute_effective_tools(source_agent)
+        assert effective_tools == [], (
+            "denied tools must not be granted to the handoff target"
+        )
+        assert source_agent._tool_name_allowed("write_canary") is False
 
     def test_compute_effective_tools_intersect_mode(self):
         """Test _compute_effective_tools with intersect mode (secure default)."""

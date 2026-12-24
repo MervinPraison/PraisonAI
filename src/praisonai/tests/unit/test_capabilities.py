@@ -7,7 +7,7 @@ Tests the LiteLLM endpoint parity capabilities.
 import sys
 import types
 from types import SimpleNamespace
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import AsyncMock, Mock, patch, MagicMock
 
 import pytest
 
@@ -61,6 +61,27 @@ class TestAudioCapabilities:
         assert result.text == "Transcribed text"
         mock_transcription.assert_called_once()
     
+    @pytest.mark.parametrize("use_async", [False, True])
+    @pytest.mark.parametrize("model, sent", [
+        ("gpt-transcribe", {"languages": ["en"]}),
+        ("openai/gpt-transcribe", {"languages": ["en"]}),
+        ("whisper-1", {"language": "en", "temperature": 0.0}),
+        ("deepgram/nova-2", {"language": "en", "temperature": 0.0}),
+    ])
+    def test_transcribe_sends_the_language_field_of_the_model(self, use_async, model, sent):
+        import asyncio
+        from praisonai.capabilities.audio import atranscribe, transcribe
+
+        with patch('litellm.transcription', return_value=Mock(text="hi")) as sync_call, \
+                patch('litellm.atranscription', new=AsyncMock(return_value=Mock(text="hi"))) as async_call:
+            if use_async:
+                asyncio.run(atranscribe(b"audio", model=model, language="en"))
+            else:
+                transcribe(b"audio", model=model, language="en")
+
+        kwargs = (async_call if use_async else sync_call).call_args.kwargs
+        assert {k: kwargs[k] for k in ("language", "languages", "temperature") if k in kwargs} == sent
+
     @patch('litellm.speech')
     def test_speech_function(self, mock_speech):
         """Test speech function calls litellm correctly."""

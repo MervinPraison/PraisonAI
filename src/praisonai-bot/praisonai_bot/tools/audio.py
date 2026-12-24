@@ -138,7 +138,7 @@ def stt_tool(
     Args:
         audio_path: Path to audio file to transcribe
         language: Language code (e.g., "en", "es", "fr")
-        model: STT model (default: "openai/whisper-1")
+        model: STT model (default: "openai/gpt-transcribe")
         
     Returns:
         Dict with:
@@ -224,11 +224,14 @@ def create_tts_tool():
     return tts
 
 
-def create_stt_tool():
+def create_stt_tool(model: Optional[str] = None):
     """
     Create an STT tool function for use with agents.
     
     Returns a function that can be added to an agent's tools list.
+    
+    Args:
+        model: STT model the tool uses (default: "openai/gpt-transcribe")
     
     Example:
         from praisonai_bot.tools.audio import create_stt_tool
@@ -256,7 +259,7 @@ def create_stt_tool():
         Returns:
             Transcribed text, or error message
         """
-        result = stt_tool(audio_path, language=language)
+        result = stt_tool(audio_path, language=language, model=model)
         if result["success"]:
             return result["text"]
         return f"Error: {result['error']}"

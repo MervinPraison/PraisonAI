@@ -374,14 +374,14 @@ def test_pcm16_to_wav_bytes_valid_riff() -> None:
 
 
 def test_build_default_stt_fn_openai_fallback_and_local_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    # OpenAI STT with gpt-4o-mini-transcribe -> whisper-1 fallback
+    # OpenAI STT with gpt-transcribe -> whisper-1 fallback
     models_tried: List[str] = []
 
     class _FakeTranscriptions:
         def create(self, *, model: str, file: Any) -> Any:
             models_tried.append(model)
             assert file.read(4) == b"RIFF"
-            if model == "gpt-4o-mini-transcribe":
+            if model == "gpt-transcribe":
                 raise RuntimeError("model unavailable")
             return SimpleNamespace(text="open safari")
 
@@ -395,7 +395,7 @@ def test_build_default_stt_fn_openai_fallback_and_local_only(monkeypatch: pytest
         assert hint is None
         assert stt_fn is not None
         assert stt_fn(b"\x00\x00" * 160, 16000) == "open safari"
-        assert models_tried == ["gpt-4o-mini-transcribe", "whisper-1"]
+        assert models_tried == ["gpt-transcribe", "whisper-1"]
 
     # Local-only with no local STT tools returns actionable hint
     monkeypatch.setenv("OPENAI_API_KEY", "sk-should-not-be-used")

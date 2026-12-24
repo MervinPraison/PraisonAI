@@ -164,6 +164,26 @@ describe('transcription defaults migrate whisper-1 -> gpt-transcribe while keepi
     expect(JSON.parse(calls[1].body).model).toBe('tts-1');
   });
 
+  it.each([
+    ['gpt-transcribe', 'languages[]', 'language'],
+    ['whisper-1', 'language', 'languages[]'],
+  ])('%s receives the language hint as %s', async (model, sent, absent) => {
+    const bodies: FormData[] = [];
+    global.fetch = jest.fn(async (_url: any, init?: any) => {
+      bodies.push(init?.body as FormData);
+      return { ok: true, json: async () => ({ text: 'hi' }) } as any;
+    }) as any;
+
+    await transcribe({ model: `openai/${model}`, audio: new Uint8Array([1]), language: 'en' });
+    await new OpenAIVoiceProvider({ apiKey: 'test-key' }).listen(Buffer.from([1]), { model, language: 'en' });
+
+    expect(bodies).toHaveLength(2);
+    for (const body of bodies) {
+      expect(body.get(sent)).toBe('en');
+      expect(body.has(absent)).toBe(false);
+    }
+  });
+
   it('AudioAgent preserves tts-1 default for OpenAI speech', () => {
     const audioAgent = new AudioAgent({ provider: 'openai' });
     expect((audioAgent as any).config.model).toBe('tts-1');

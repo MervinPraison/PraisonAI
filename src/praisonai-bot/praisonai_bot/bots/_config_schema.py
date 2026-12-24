@@ -89,9 +89,10 @@ class AgentConfigSchema(BaseModel):
     web_search: bool = False
     web_search_provider: str = "duckduckgo"
     auto_approve: bool = False
-    # Limits passed to the SDK's own ``ExecutionConfig`` (gateway agents).
+    # Limits passed to the SDK's own ``ExecutionConfig``.
     max_budget: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False, strict=True)  # USD per agent instance (each channel or room copy), until restart
     max_execution_time: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False, strict=True)  # seconds per turn
+    max_steps: Optional[int] = Field(default=None, gt=0, strict=True)  # model/tool steps per turn
 
     @model_validator(mode="after")
     def handle_model_aliases(self):

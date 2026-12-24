@@ -666,7 +666,7 @@ class YAMLWorkflowParser:
         
         Args:
             name: Agent name
-            llm: LLM model (e.g., openai/gpt-audio-1.5, openai/whisper-1)
+            llm: LLM model (e.g., openai/gpt-audio-1.5, openai/gpt-transcribe)
             config: Full agent configuration
             
         Returns:
