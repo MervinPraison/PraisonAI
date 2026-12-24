@@ -186,6 +186,18 @@ def test_accumulate_does_not_count_the_agents_own_save_twice(temp_project_store,
         assert usage["cost"] == pytest.approx(price * run, abs=2e-6)
 
 
+def test_accumulate_keeps_the_cost_the_provider_reported(temp_project_store, reset_collector):
+    from praisonai.cli.state.project_sessions import accumulate_session_usage
+
+    temp_project_store.add_user_message("u6", "hi")
+    _track(1000, 10)
+    temp_project_store.update_session_metadata("u6", total_tokens=1010, cost=0.01)
+
+    usage = accumulate_session_usage("u6", model="gpt-4o-mini")
+    assert usage["total_tokens"] == 1010
+    assert usage["cost"] == pytest.approx(0.01)
+
+
 def test_accumulate_keeps_earlier_flat_totals(temp_project_store, reset_collector):
     """Flat totals larger than this run come from earlier use and are kept."""
     from praisonai.cli.state.project_sessions import accumulate_session_usage
