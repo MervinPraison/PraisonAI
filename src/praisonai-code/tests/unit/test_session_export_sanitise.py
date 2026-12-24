@@ -517,6 +517,13 @@ def test_a_value_on_the_line_after_its_name_is_masked(text, shown):
     assert redact_transcript({"m": text}) == {"m": shown}
 
 
+@pytest.mark.parametrize("line_break", ["\n", "\r\n"])
+@pytest.mark.parametrize("ending", [",", "`", ":", "{", "=", "=="])
+def test_an_unquoted_value_ends_with_its_line_in_a_json_export(ending, line_break):
+    text = f"token: abcdefgh{ending}{line_break}next line"
+    assert redact_transcript({"m": text}, as_json=True) == {"m": f"[redacted:secret:1]{line_break}next line"}
+
+
 def test_many_keys_with_one_masked_name_are_all_kept():
     keys = [" ".join("samplevalue" if n >> i & 1 else "[redacted:secret:1]" for i in range(10)) for n in range(1024)]
     out = redact_transcript({"m": {key: key.count("sample") for key in keys}}, extra_secrets=["samplevalue"])

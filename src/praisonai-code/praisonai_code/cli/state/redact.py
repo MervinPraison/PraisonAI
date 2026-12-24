@@ -82,9 +82,11 @@ _NAME = re.compile(
 _FIELD = re.compile(rf"(?i){_SECRET_KEY}\s*\Z")
 _OPENER = re.compile(_QUOTE)
 _WORD = re.compile(r"[^\s'\"]*")
-# A line break in a value, not after a bracket or another sign that the value follows,
+# A line break in a value, not after an open bracket or signs that the value follows,
 # and not the first one of a YAML block, as in ``token: |-``.
-_LINE_END = re.compile(r"(?<=[^\s'\"\\(\[{:=,`])[\r\n]")
+_LINE_END = re.compile(
+    r"(?:(?<=[^\s'\"\\(\[{:=,`])|(?<=[^\s'\"\\(\[{:=,`][{:=,`])|(?<=[^\s'\"\\(\[{:=,`]==))[\r\n]"
+)
 _BLOCK = re.compile(r"(?:[|>][\d+-]{0,2}|-)[\r\n]|[\s\S]")
 # Code that tests for a name, as in ``if key == "token":``, and the statement under it.
 _TEST = re.compile(r"(?:\b(?:if|elif|while|case)\b(?:(?!\belse\b)[^\r\n:{])*|[=!]=[ \t]*['\"])\Z")
