@@ -86,6 +86,13 @@ _WORD = re.compile(r"[^\s'\"]*")
 # and not the first one of a YAML block, as in ``token: |-``.
 _LINE_END = re.compile(r"(?<=[^\s'\"\\(\[{:=,`])[\r\n]")
 _BLOCK = re.compile(r"(?:[|>][\d+-]{0,2}|-)[\r\n]|[\s\S]")
+# Code that tests for a name, as in ``if key == "token":``, and the statement under it.
+_TEST = re.compile(r"(?:\b(?:if|elif|while|case)\b(?:(?!\belse\b)[^\r\n:{])*|[=!]=[ \t]*['\"])\Z")
+_STATEMENT = re.compile(
+    r"(?:continue|fallthrough|debugger)(?=[\s;}]|\Z)"
+    r"|[$\w](?:[\w.$<>?!]|::|->)*"
+    r"(?:\(|\[|(?:\+\+|--)(?=[\s;]|\Z)|(?:,[ \t]*[\w.$]+)*(?::?[ \t]+[\w.$]+)?[ \t]+[-+*/%|&^:]?=[ \t])"
+)
 # A value in double quotes. As in JSON it may hold line breaks.
 _LINES_VALUE = re.compile(rf'(?i){_SECRET_KEY}\s*[:=]\s*"(?P<value>(?:\\.|[^"\\])*)"', re.DOTALL)
 _PLACEHOLDER = re.compile(rf"({_QUOTE})\[redacted:(?:secret|path):\d+\]\1")
@@ -196,6 +203,14 @@ def _is_between(text: str, start: int, end: int, after: int, closed: Set[int]) -
     )
 
 
+def _is_code(text: str, name: re.Match) -> bool:
+    """Whether the quoted ``name`` ends a line of code and a statement follows on the next."""
+    if not re.search(r"['\"]\s*:[ \t]*[\r\n]\s*[ \t]\Z", name.group()):
+        return False
+    before = text[max(0, name.start() - 200):name.start() + 1]
+    return bool(_STATEMENT.match(text, name.end()) and _TEST.search(before))
+
+
 def _name_spans(text: str) -> Tuple[List[Tuple[int, int, str]], Set[int]]:
     """Return the pairs that start at each ``_NAME``, and where closing quotes end.
 
@@ -221,7 +236,7 @@ def _name_spans(text: str) -> Tuple[List[Tuple[int, int, str]], Set[int]]:
             spans.append((match.start(), found[1], "secret"))
         elif start >= word_end:  # else it is part of a word that was read before
             word_end = _WORD.match(text, start).end()
-            if word_end - start >= _MIN_VALUE:
+            if word_end - start >= _MIN_VALUE and not _is_code(text, match):
                 spans.append((match.start(), word_end, "secret"))
     return spans, closed
 

@@ -446,7 +446,7 @@ def test_long_tokens_are_scanned_in_linear_time(text):
     assert time.process_time() - start < 10  # generous; well under a second
 
 
-@pytest.mark.parametrize("unit", ["\\", "\\'", "token=", "token=,'token\"=", "password=' ", "token='abcdefgh password=' ", "token=\\\"a 'token' "])
+@pytest.mark.parametrize("unit", ["if 'token':\n  abcdefgh, ", "\\", "\\'", "token=", "token=,'token\"=", "password=' ", "token='abcdefgh password=' ", "token=\\\"a 'token' "])
 def test_long_quoted_values_are_scanned_in_linear_time(unit):
     start = time.process_time()
     for as_json in (False, True):
@@ -489,6 +489,32 @@ def test_long_quoted_values_are_scanned_in_linear_time(unit):
 ])
 def test_a_json_export_masks_a_value_and_not_the_next_line(text, shown):
     assert redact_transcript({"m": text}, as_json=True) == {"m": shown}
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("text", [
+    "if key == 'api_key':\n    continue\nx = 1",
+    'case "token":\n    validate_token(x)',
+    'switch(k){case "token":\r\n\tthis.token = value;',
+    'elif name in "db password":\n\n    settings[name] = v',
+    'while a and \\\n  k != "secret":\n    counter_x += 1',
+    'case "a" | "token":\n    user_name, other = load()',
+])
+def test_the_statement_under_a_test_for_a_name_is_kept(text, as_json):
+    assert redact_transcript({"m": text}, as_json=as_json) == {"m": text}
+
+
+@pytest.mark.parametrize("text, shown", [
+    ('"token":\n  hunter2222', "[redacted:secret:1]"),
+    ('{"password":\n    hunter(2222)}', "{[redacted:secret:1]"),
+    ('{"a": 1 if b else 2, "token":\n    hunter(2222)}', '{"a": 1 if b else 2, [redacted:secret:1]'),
+    ('case: "password":\n  hunter(2222)', "case: [redacted:secret:1]"),
+    ('if you set "password":\n  hunter2222', "if you set [redacted:secret:1]"),
+    ('if k == "password":\n    "hunter2222"', "if k == [redacted:secret:1]"),
+    ('if k == "token":\n    ab++cd==', "if k == [redacted:secret:1]"),
+])
+def test_a_value_on_the_line_after_its_name_is_masked(text, shown):
+    assert redact_transcript({"m": text}) == {"m": shown}
 
 
 def test_many_keys_with_one_masked_name_are_all_kept():
