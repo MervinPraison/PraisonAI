@@ -3549,7 +3549,8 @@ Summary:"""
                     if self._permission_manager_read_action(name, arguments) == PermissionAction.ASK:
                         decision = self._resolve_approval_decision(name, arguments, sticky=False)
                         if decision.approved is not True:
-                            return decision.reason or "approval denied", arguments
+                            return (decision.reason or "approval denied") \
+                                + self._read_refusal_hint(name, arguments), arguments
                         if decision.modified_args:
                             arguments = decision.modified_args
                             deny = self._check_permission_manager_deny(name, arguments)

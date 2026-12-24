@@ -17,6 +17,7 @@ import json
 import logging
 import asyncio
 import inspect
+import contextlib
 import contextvars
 import concurrent.futures
 import threading
@@ -117,6 +118,22 @@ _active_turn_cancel: "contextvars.ContextVar[Optional[tuple]]" = contextvars.Con
 _turn_tool_scope: "contextvars.ContextVar[Optional[tuple]]" = contextvars.ContextVar(
     "praisonai_turn_tool_scope", default=None
 )
+
+# ``(agent, tools_override)`` of the async call whose paths are being checked.
+_checked_tools: "contextvars.ContextVar[Optional[tuple]]" = contextvars.ContextVar(
+    "praisonai_checked_tools", default=None
+)
+
+
+@contextlib.contextmanager
+def _checking_tools(agent, tools):
+    """Look up the tool of a path check in *tools* (``None``: the agent's own) in the block."""
+    token = _checked_tools.set((agent, tools))
+    try:
+        yield
+    finally:
+        _checked_tools.reset(token)
+
 
 # Exceptions a tool body raises about its *input* (bad value, missing key or
 # path). They are terminal for the same arguments and say nothing about the
@@ -2862,6 +2879,9 @@ class ToolExecutionMixin:
                         or approval_registry._is_session_scoped(
                             agent_name_for_registry, tool_name, tool_args, scope_id
                         )
+                        # "All uses of this tool"; an ``ask`` rule still asks.
+                        or (not manager_forces_approval
+                            and approval_registry.allows_all_uses(tool_name, scope_id))
                     )
                 except Exception:  # noqa: BLE001 - a grant lookup must never
                     # block the call; fall through and ask, which is the safe
@@ -2930,7 +2950,7 @@ class ToolExecutionMixin:
                             )
                         approval_registry._persist_scoped_decision(
                             agent_name_for_registry, tool_name, tool_args,
-                            decision, scope_id,
+                            decision, scope_id, backend=backend,
                         )
                     except Exception:  # noqa: BLE001 - bookkeeping only
                         logger.debug("Could not persist approval decision for %r", tool_name, exc_info=True)
@@ -3232,12 +3252,47 @@ class ToolExecutionMixin:
         return resolve(paths, getattr(self, "name", None), consume=consume,
                        **self._read_kind(function_name), **context)
 
-    @staticmethod
-    def _read_kind(function_name) -> dict:
+    def _read_kind(self, function_name) -> dict:
         """Which rules and defaults ``resolve_read_action`` applies to this tool."""
+        from ..approval import get_approval_registry
         from ..approval.utils import READ_CONTENT_TOOLS
+        scope = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
         return {"read_file": function_name.endswith("read_file"),
-                "contents": function_name in READ_CONTENT_TOOLS}
+                "contents": function_name in READ_CONTENT_TOOLS,
+                "ask_secrets": not get_approval_registry().allows_all_uses(function_name, scope)}
+
+    def _read_refusal_hint(self, function_name, arguments) -> str:
+        """Name the paths that made a refused read ask and the rules that permit them.
+
+        Empty when the prompt had another cause, which such a rule would not lift.
+        """
+        try:
+            from ..permissions import PermissionAction
+            call = self._read_call("resolve_read_action", function_name, arguments)
+            name = getattr(self, "name", None)
+            if call is None or getattr(self, "_approve_all_tools", False) \
+                    or self._permission_manager.resolve_tool_action(
+                        function_name, name, consume=False) == PermissionAction.ASK:
+                return ""
+            resolve, paths, context = call
+            kind = {**self._read_kind(function_name), **context, "consume": False}
+
+            def _asking(paths, **options):
+                return [p for p in dict.fromkeys(paths)
+                        if resolve([p], name, **{**kind, **options}) == PermissionAction.ASK]
+
+            asking = _asking(paths)
+            if not asking:
+                return ""
+            # ``[`` in a file name would start a character set in the rule.
+            rules = ", ".join(json.dumps("read:" + p.replace("[", "[[]"), ensure_ascii=False)
+                              + ': "allow"' for p in asking)
+            order = " before the rule that asks" if _asking(asking, ask_secrets=False) else ""
+            return (f". Reading {', '.join(map(repr, asking))} needs approval. "
+                    f"To permit it without asking, add this to the permission rules{order}: {rules}")
+        except Exception as e:  # noqa: BLE001 - the refusal itself must not change
+            logger.debug("could not describe the refusal of %s: %s", function_name, e)
+            return ""
 
     def _read_call(self, method, function_name, arguments):
         """Return a ``PermissionManager`` method, the paths of a read tool call and its context.
@@ -3249,8 +3304,11 @@ class ToolExecutionMixin:
             return None
         from ..approval.utils import build_call_target, read_tool_paths
         root = None
-        for tool in getattr(self, "tools", None) or ():
-            if getattr(tool, "__name__", None) == function_name:
+        agent, tools = _checked_tools.get() or (None, None)
+        if tools is None or agent is not self:
+            tools = self._dispatch_tools()
+        for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
+            if function_name in (getattr(tool, "name", None), getattr(tool, "__name__", None)):
                 # A tool with a workspace of its own reports it here.
                 root = getattr(tool, "read_root", None)
                 break
@@ -3530,7 +3588,9 @@ class ToolExecutionMixin:
             "error": f"Tool '{function_name}' blocked by permission policy",
             "permission_denied": True,
         }
-        call = self._read_call("resolve_read_action", function_name, arguments)
+        from ..approval.utils import read_tool_paths
+        is_read = read_tool_paths(function_name) is not None
+        call = self._read_call("resolve_read_action", function_name, arguments) if is_read else None
         # The one-time approvals of a read are used up when its paths are resolved.
         preview = {} if call is None else {"consume": False}
         for target in targets:
@@ -3625,6 +3685,7 @@ class ToolExecutionMixin:
         
         if decision.approved is not True:
             error_msg = f"Tool execution denied: {decision.reason}"
+            error_msg += self._read_refusal_hint(function_name, arguments)
             logger.warning(error_msg)
             feedback = getattr(decision, "feedback", None)
             if feedback:
@@ -3680,6 +3741,7 @@ class ToolExecutionMixin:
         
         if decision.approved is not True:
             error_msg = f"Tool execution denied: {decision.reason}"
+            error_msg += self._read_refusal_hint(function_name, arguments)
             logger.warning(error_msg)
             feedback = getattr(decision, "feedback", None)
             if feedback:

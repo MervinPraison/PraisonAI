@@ -14,6 +14,10 @@ from praisonaiagents.approval.utils import (
 from praisonaiagents.permissions import PermissionAction, PermissionManager, PermissionRule
 
 
+# A broad allow, with which secret files still ask.
+READS = {"read:*": "allow"}
+
+
 class Backend:
     def __init__(self, approved=False, scope="once"):
         self.requests, self.approved, self.scope = [], approved, scope
@@ -34,6 +38,7 @@ def workspace(tmp_path, monkeypatch):
     root = tmp_path / "ws"
     (root / "config").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "praisonai"))
     monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
     monkeypatch.chdir(root)
     for name in (".env", "config/prod.env", "main.py", "id_rsa"):
@@ -173,8 +178,15 @@ def test_directory_rules_cover_listing_tools(tmp_path, name, args):
 
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("rules,path,asks", [
-    ({"bash:git *": "allow"}, ".env", True),
     ({"read:*": "allow"}, ".env", True),
+    ({"read:**": "allow"}, ".env", True),
+    ({"*": "allow"}, ".env", True),
+    ({"read:docs/*": "deny"}, ".env", True),
+    ({"read_file:*.md": "deny"}, ".env", True),
+    # Rules about other tools only leave reads as they are.
+    ({"bash:git *": "allow"}, ".env", False),
+    ({"write:*": "ask", "tool:send_*": "deny"}, ".env", False),
+    ({"tool:read_file": "allow"}, ".env", False),
     ({"read:*": "allow"}, "link.txt", True),
     ({"read:*": "allow"}, "main.py", False),
     ({"bash:git *": "allow"}, "main.py", False),
@@ -227,7 +239,7 @@ def test_bypass_mode_skips_the_check(tmp_path):
 def test_saved_decisions_still_match(tmp_path, scope_target, approved):
     PermissionManager(storage_dir=str(tmp_path / "perm")).approve(
         scope_target, approved, scope="always", agent_name="reader")
-    agent = make(tmp_path, {"bash:git *": "allow"})
+    agent = make(tmp_path, READS)
     result = run(agent, {"filepath": ".env"})
     assert result == "VALUE" if approved else denied(result)
     assert agent._approval_backend.requests == []
@@ -245,13 +257,14 @@ def test_saved_denial_keeps_argument_name_case(tmp_path):
 def test_saved_approval_for_other_arguments_does_not_apply(tmp_path):
     PermissionManager(storage_dir=str(tmp_path / "perm")).approve(
         build_call_target("read_file", {"filepath": "main.py"}), True, scope="always", agent_name="reader")
-    agent = make(tmp_path, {"bash:git *": "allow"})
+    agent = make(tmp_path, READS)
     run(agent, {"filepath": ".env"})
     assert len(agent._approval_backend.requests) == 1
 
 
 def test_one_time_approval_is_used_once(tmp_path):
     manager = PermissionManager(storage_dir=str(tmp_path / "perm"))
+    manager.load_rules_from_config(READS)
     manager.approve("read:.env", True)
     assert manager.resolve_read_action([".env"], consume=False) == PermissionAction.ALLOW
     assert manager.resolve_read_action([".env"]) == PermissionAction.ALLOW
@@ -260,6 +273,7 @@ def test_one_time_approval_is_used_once(tmp_path):
 
 def test_one_time_approval_covers_a_symlink_and_its_destination(tmp_path):
     manager = PermissionManager(storage_dir=str(tmp_path / "perm"))
+    manager.load_rules_from_config(READS)
     manager.approve("read:link.txt", True)
     assert manager.resolve_read_action(["link.txt"]) == PermissionAction.ALLOW
     assert manager.resolve_read_action(["link.txt"]) == PermissionAction.ASK
@@ -267,7 +281,7 @@ def test_one_time_approval_covers_a_symlink_and_its_destination(tmp_path):
 
 def test_session_grant_covers_the_path_only(tmp_path):
     backend = Backend(approved=True, scope="session")
-    agent = make(tmp_path, {"bash:git *": "allow"}, backend=backend)
+    agent = make(tmp_path, READS, backend=backend)
     run(agent, {"filepath": ".env"})
     run(agent, {"filepath": ".env", "offset": 3})
     assert len(backend.requests) == 1
@@ -315,7 +329,7 @@ def test_code_mode_applies_rules_to_positional_and_keyword_calls(tmp_path, monke
 
 
 def test_code_mode_uses_a_one_time_approval_once(tmp_path, monkeypatch):
-    agent = make(tmp_path, {})
+    agent = make(tmp_path, READS)
     agent._permission_manager.approve("read:.env", True)
     assert call_from_code(agent, monkeypatch, ".env") == "VALUE"
     with pytest.raises(PermissionError):
@@ -332,7 +346,7 @@ def test_agent_without_rules_never_resolves_paths(monkeypatch):
 
 
 def test_rule_for_another_agent_is_ignored(tmp_path):
-    agent = make(tmp_path, {})
+    agent = make(tmp_path, READS)
     agent._permission_manager.add_rule(PermissionRule(
         pattern="read:main.py", action=PermissionAction.DENY, agent_name="someone-else"))
     assert run(agent, {"filepath": "main.py"}) == "VALUE"
@@ -362,7 +376,7 @@ def test_selectors_name_files_only():
 
 def test_naming_a_secret_file_in_include_patterns_asks(tmp_path):
     args = {"search_path": ".", "include_patterns": [".env"]}
-    agent = make(tmp_path, {}, named("grep_search", *args))
+    agent = make(tmp_path, READS, named("grep_search", *args))
     assert run(agent, args, "grep_search") != "VALUE"
     assert len(agent._approval_backend.requests) == 1
 
@@ -399,7 +413,7 @@ def test_saved_path_grant_is_not_used_for_another_workspace():
 @pytest.mark.parametrize("scope,prompts", [("once", 2), ("session", 1), ("always", 1)])
 def test_code_mode_reuses_only_lasting_grants(tmp_path, monkeypatch, scope, prompts):
     backend = Backend(approved=True, scope=scope)
-    agent = make(tmp_path, {}, backend=backend)
+    agent = make(tmp_path, READS, backend=backend)
     assert call_from_code(agent, monkeypatch, ".env") == "VALUE"
     backend.approved = False
     if scope == "once":
@@ -412,7 +426,7 @@ def test_code_mode_reuses_only_lasting_grants(tmp_path, monkeypatch, scope, prom
 
 def test_code_mode_reuses_only_lasting_grants_of_the_registry(tmp_path, monkeypatch):
     backend = Backend(approved=True)
-    agent = make(tmp_path, {}, backend=backend)
+    agent = make(tmp_path, READS, backend=backend)
     agent._approval_backend = None
     registry = get_approval_registry()
     registry.set_backend(backend, agent_name="reader")
@@ -432,7 +446,7 @@ def test_code_mode_reuses_only_lasting_grants_of_the_registry(tmp_path, monkeypa
     "read_file", "tool:read_file", build_call_target("read_file", {"filepath": ".env"}), "read:.env",
 ])
 def test_one_time_approval_answers_exactly_one_call(tmp_path, target, is_async):
-    agent = make(tmp_path, {})
+    agent = make(tmp_path, READS)
     agent._permission_manager.approve(target, True)
     assert run(agent, {"filepath": ".env"}, is_async=is_async) == "VALUE"
     assert agent._approval_backend.requests == []
@@ -442,7 +456,7 @@ def test_one_time_approval_answers_exactly_one_call(tmp_path, target, is_async):
 
 
 def test_one_time_approval_answers_one_call_in_plan_mode(tmp_path):
-    agent = make(tmp_path, {}, mode="plan")
+    agent = make(tmp_path, READS, mode="plan")
     agent._permission_manager.approve("read:.env", True)
     assert run(agent, {"filepath": ".env"}) == "VALUE"
     assert run(agent, {"filepath": ".env"}) != "VALUE"
@@ -450,7 +464,7 @@ def test_one_time_approval_answers_one_call_in_plan_mode(tmp_path):
 
 @pytest.mark.parametrize("target", ["read:.env", "tool:read_file"])
 def test_one_time_denial_refuses_one_call(tmp_path, target):
-    agent = make(tmp_path, {}, backend=Backend(approved=True))
+    agent = make(tmp_path, READS, backend=Backend(approved=True))
     agent._permission_manager.approve(target, False)
     result = run(agent, {"filepath": ".env"})
     assert denied(result)
@@ -467,7 +481,7 @@ def test_read_is_refused_at_once_without_a_terminal(tmp_path, monkeypatch, is_as
 
     monkeypatch.setattr(ConsoleBackend, "request_approval_sync", _unexpected)
     monkeypatch.setattr(ConsoleBackend, "request_approval", _unexpected)
-    agent = make(tmp_path, {})
+    agent = make(tmp_path, READS)
     agent._approval_backend = None
     agent._is_interactive_session = lambda: False
     result = run(agent, {"filepath": ".env"}, is_async=is_async)
@@ -489,3 +503,137 @@ def test_rules_match_when_one_directory_is_on_another_drive(tmp_path, workspace,
     manager = PermissionManager(storage_dir=str(tmp_path / "perm"), workspace_root=str(workspace))
     manager.load_rules_from_config({"read:main.py": "deny"})
     assert manager.resolve_read_action([str(workspace / "main.py")]) == PermissionAction.DENY
+
+
+# -- when the secret-file default applies, and how to permit a read ------------
+
+def test_regex_rules_about_reads_turn_the_secret_default_on(tmp_path):
+    def asks(pattern):
+        manager = PermissionManager(storage_dir=str(tmp_path / "perm"))
+        manager.load_rules_from_config({pattern: {"action": "deny", "is_regex": True}})
+        return manager.resolve_read_action([".env"]) == PermissionAction.ASK
+
+    assert asks(r"^read:docs/.*") and asks(r"bash:rm .*|read:docs/.*") and asks(r"(write|read):docs")
+    assert not asks(r"^bash:.*") and not asks(r"bash:(rm|mv) .*")
+
+
+@pytest.mark.parametrize("path", ["cacert.pem", "vite.env.d.ts"])
+def test_public_files_do_not_ask(tmp_path, workspace, path):
+    (workspace / path).write_text("VALUE")
+    assert run(make(tmp_path, READS), {"filepath": path}) == "VALUE"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("mode", [None, "dont_ask", "plan"])
+@pytest.mark.parametrize("name,args", [
+    ("read_file", {"filepath": ".env"}),
+    ("read_file", {"filepath": "link.txt"}),
+    ("read_file", {"filepath": "config/../.env"}),
+    ("read_file", {"filepath": "[a].env"}),
+    ("read_file", {"filepath": "prod.env", "workspace_root": "config"}),
+    ("read_multiple_files", {"files": ["main.py", "config/prod.env", "id_rsa"]}),
+    ("grep", {"pattern": "V", "path": ".", "glob": "*.env"}),
+])
+def test_a_refused_read_names_the_rule_that_permits_it(tmp_path, workspace, mode, name, args, is_async):
+    import json
+
+    (workspace / "[a].env").write_text("VALUE")
+    error = run(make(tmp_path, READS, named(name, *args), mode=mode), args, name, is_async)["error"]
+    start, _, rules = error.partition("add this to the permission rules: ")
+    assert start.startswith("Tool execution denied: ") and "main.py" not in error
+    agent = make(tmp_path, {**json.loads("{" + rules + "}"), **READS}, named(name, *args), mode=mode)
+    assert run(agent, args, name, is_async) == "VALUE"
+    assert agent._approval_backend.requests == []
+
+
+def test_refusal_text_fits_the_cause(tmp_path, monkeypatch):
+    error = run(make(tmp_path, {"read:*.py": "ask"}), {"filepath": "main.py"})["error"]
+    assert "Reading 'main.py' needs approval" in error
+    assert error.endswith('before the rule that asks: "read:main.py": "allow"')
+    # A path rule does not lift a rule that names the tool.
+    for rules in ({"read_file": "ask"}, {"*": "ask"}):
+        assert run(make(tmp_path, rules), {"filepath": ".env"})["error"] == "Tool execution denied: test"
+    with pytest.raises(PermissionError, match='"read:.env": "allow"'):
+        call_from_code(make(tmp_path, READS), monkeypatch, ".env")
+
+
+class RuleBackend(Backend):
+    """Saves its answers as rules, like the interactive CLI backend."""
+
+    def __init__(self, tmp_path, pattern):
+        super().__init__(approved=True)
+        self.manager, self.pattern = PermissionManager(storage_dir=str(tmp_path / "answers")), pattern
+
+    def get_permission_manager(self):
+        return self.manager
+
+    def _decide(self, request):
+        decision = super()._decide(request)
+        self.manager.add_rule(PermissionRule(
+            pattern=self.pattern, action=PermissionAction.ALLOW, agent_name=request.agent_name))
+        decision.metadata = {"persistent": True}
+        return decision
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("rules,pattern,prompts", [
+    (READS, "read_file:*", 1),
+    (READS, "read_file:.env", 2),
+    # Rules about the file itself still decide.
+    ({"read:*": "allow", "read:config/*.env": "ask"}, "read_file:*", 2),
+])
+def test_always_allow_all_uses_answers_later_reads(tmp_path, rules, pattern, prompts, is_async):
+    backend = RuleBackend(tmp_path, pattern)
+    agent = make(tmp_path, rules, backend=backend)
+    for path in (".env", "config/prod.env"):
+        assert run(agent, {"filepath": path}, is_async=is_async) == "VALUE"
+    assert len(backend.requests) == prompts
+    # The answer was given to this agent only.
+    other = make(tmp_path, rules)
+    run(other, {"filepath": "id_rsa"})
+    assert len(other._approval_backend.requests) == 1
+
+
+def test_always_allow_all_uses_keeps_deny_rules(tmp_path):
+    agent = make(tmp_path, {"read:*": "allow", "read:config/*.env": "deny"},
+                 backend=RuleBackend(tmp_path, "read_file:*"))
+    assert run(agent, {"filepath": ".env"}) == "VALUE"
+    assert denied(run(agent, {"filepath": "config/prod.env"}))
+
+
+@pytest.mark.parametrize("attribute", ["__name__", "name"])
+@pytest.mark.parametrize("how", ["agent", "override", "turn", "turn_async"])
+def test_workspace_of_a_tool_passed_for_one_call_is_followed(tmp_path, workspace, how, attribute):
+    tool = named("code_read_file", "path")
+    tool.read_root = lambda: str(workspace / "config")
+    if attribute == "name":
+        tool.__name__, tool.name = "other", "code_read_file"
+    agent = make(tmp_path, {"read:config/notes.txt": "deny"}, tool if how == "agent" else read_file)
+    call = ("code_read_file", {"path": "notes.txt"})
+    if how == "override":
+        result = asyncio.run(agent.execute_tool_async(*call, tools_override=[tool]))
+    else:
+        token = agent._enter_turn_tool_scope([tool] if how.startswith("turn") else None)
+        try:
+            result = run(agent, call[1], call[0], how == "turn_async")
+        finally:
+            agent._exit_turn_tool_scope(token)
+    assert denied(result)
+
+
+@pytest.mark.parametrize("paths,shown,left_out", [
+    ([".", "./safe/.env", "./*"], ["safe/.env"], ["private/.env", ".env", "safe/deep/.env"]),
+    ([".", "./*.env"], ["safe/.env", "private/.env", ".env"], ["id_rsa"]),
+    (["safe", "safe/.env"], ["safe/.env", "safe/deep/.env"], ["private/.env", ".env"]),
+    ([".", "./**/.env"], [".env", "private/.env"], ["config/prod.env"]),
+    ([".", "./s*/.env"], ["safe/.env"], ["private/.env"]),
+])
+def test_an_approved_selector_covers_the_files_it_selects(tmp_path, workspace, paths, shown, left_out):
+    for folder in ("safe/deep", "private"):
+        (workspace / folder).mkdir(parents=True)
+    for file in ("safe/.env", "safe/deep/.env", "private/.env"):
+        (workspace / file).write_text("VALUE")
+    allowed = make(tmp_path, READS)._permission_manager.read_filter(paths)
+    for start in ("", str(workspace) + os.sep):
+        assert [f for f in shown if not allowed(start + f)] == []
+        assert [f for f in left_out if allowed(start + f)] == []

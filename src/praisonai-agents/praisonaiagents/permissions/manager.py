@@ -9,6 +9,7 @@ import fnmatch
 import json
 import re
 from dataclasses import replace
+from glob import escape as _glob_escape
 from praisonaiagents._logging import get_logger
 import os
 import threading
@@ -350,7 +351,7 @@ class PermissionManager:
     )
 
     # Basename globs that are always safe to read even though they match a
-    # secret pattern (documentation templates without real secrets).
+    # secret pattern (templates without real secrets, public files).
     _SECRET_ALLOW_PATTERNS = (
         "*.env.example",
         "*.env.sample",
@@ -361,6 +362,9 @@ class PermissionManager:
         "*.example",
         "*.sample",
         "*.template",
+        # Public by nature: the CA bundle and TypeScript declarations.
+        "cacert.pem",
+        "*.d.ts",
     )
 
     def _is_secret_read_path(self, path: str) -> bool:
@@ -828,13 +832,15 @@ class PermissionManager:
         call_targets: tuple = (),
         consume: bool = True,
         root: Optional[str] = None,
+        ask_secrets: bool = True,
     ) -> Optional[PermissionAction]:
         """Return the action that approvals, rules and the secret default give a read.
 
         Rules are matched against every spelling of each file (see
         ``path_spellings``), and a symlink's own name and its destination must
         both be permitted. ``None`` means nothing applies. For secret files a
-        broad allow (``read:*``) is ignored, as in :meth:`check`.
+        broad allow (``read:*``) is ignored, as in :meth:`check`. Their default
+        ask needs a rule about reads (see :meth:`_has_read_rule`).
 
         Args:
             paths: Paths named by the call.
@@ -846,6 +852,7 @@ class PermissionManager:
             consume: Whether a matching one-time approval is used up.
             root: Directory the tool resolves relative paths against, when it is
                 not the current directory.
+            ask_secrets: Whether secret files that no rule covers ask.
         """
         agent = agent_name or self.agent_name
         prefixes = self._READ_PREFIXES if read_file else ("read:",)
@@ -854,10 +861,12 @@ class PermissionManager:
         with self._lock:
             if self._rules_unavailable:
                 return PermissionAction.DENY
+            contents = contents and self._has_read_rule(agent)
             found = {
                 self._read_action(
                     [p + f for p in prefixes for f in forms], [p + path for p in prefixes],
                     contents and any(is_secret_path(f) for f in forms), agent, used, call_targets,
+                    ask_secrets=ask_secrets,
                 )
                 for path, forms in files
             }
@@ -887,18 +896,21 @@ class PermissionManager:
         It is false for a file that a rule denies or that would need approval,
         which includes secret files. What permitting the call already settled
         stays settled: a file in *paths*, an ask rule that covers one of
-        *paths*, and secret files matching a secret-file glob in *paths*.
+        *paths*, and secret files matching a secret-file glob in *paths*. A glob
+        with a directory (``safe/.env``) matches there only.
         """
         from ..tools.path_safety import resolve_path
 
         agent = agent_name or self.agent_name
         named = {resolve_path(p, base) for p in paths for base in self._read_bases(root)}
         named = {p for p in named if not os.path.isdir(p)}
-        secret_globs = [os.path.basename(p).lower() for p in paths if is_secret_path(p)]
+        secret_globs = self._secret_globs(paths, root)
+        with self._lock:
+            ask_secrets = self._has_read_rule(agent)
 
-        def _secret(name: str) -> bool:
-            return is_secret_path(name) and not any(
-                fnmatch.fnmatch(name.lower(), glob) for glob in secret_globs)
+        def _secret(forms: List[str]) -> bool:
+            return ask_secrets and any(map(is_secret_path, forms)) and not any(
+                fnmatch.fnmatch(form.lower(), glob) for form in forms for glob in secret_globs)
 
         # One expression for every pattern that can refuse a file. Most files
         # match none, which spares them the rule by rule evaluation.
@@ -914,7 +926,7 @@ class PermissionManager:
         def _decide(path: str, used: list, settled: list) -> set:
             found = set()
             for path, forms in self._spell_paths([path], root):
-                secret = any(map(_secret, {os.path.basename(f.rstrip(os.sep)) for f in forms}))
+                secret = _secret(forms)
                 targets, raw = ["read:" + f for f in forms], ["read:" + path]
                 if secret or any(may_refuse(os.path.normcase(t)) for t in targets + raw):
                     with self._lock:
@@ -931,6 +943,41 @@ class PermissionManager:
             return _decide(path, [], settled) <= {None, PermissionAction.ALLOW}
 
         return _allowed
+
+    def _has_read_rule(self, agent: Optional[str]) -> bool:
+        """Return whether a rule for *agent* can match a ``read:`` target.
+
+        Rules about other tools only (``bash:git *``) leave reads as they are.
+        """
+        for rule in self._rules:
+            if not rule.enabled or (rule.agent_name and agent and rule.agent_name != agent):
+                continue
+            for pattern in rule.pattern.split("|") if rule.is_regex else [rule.pattern]:
+                # The part before the first wildcard decides which targets can match.
+                start = re.split(r"[*?\[\\.(+{$]" if rule.is_regex else r"[*?\[]", pattern.lstrip("^"))[0]
+                if any(start.startswith(p) or (start != pattern and p.startswith(start))
+                       for p in self._READ_PREFIXES):
+                    return True
+        return False
+
+    def _secret_globs(self, paths: List[str], root: Optional[str]) -> List[str]:
+        """Return lower-case globs for the secret files that *paths* select.
+
+        They match absolute paths. A bare name joined to a searched directory
+        (``./*.env``) selects files at any depth of it, ``./safe/.env`` does not.
+        """
+        globs = []
+        for path in filter(is_secret_path, paths):
+            for base in self._read_bases(root):
+                for parent in ["", *(p for p in paths if path.startswith(os.path.join(p, "")))]:
+                    name = path[len(os.path.join(parent, "")):]
+                    folder = os.path.join(base, os.path.expanduser(parent))
+                    for folder in {os.path.abspath(folder), os.path.realpath(folder)}:
+                        glob = os.path.normpath(os.path.join(_glob_escape(folder), name)).lower()
+                        globs += [glob, glob.replace(f"{os.sep}**{os.sep}", os.sep)]
+                        if parent and not os.path.dirname(name):
+                            globs.append(os.path.join(os.path.dirname(glob), "*", name.lower()))
+        return list(dict.fromkeys(globs))
 
     def _read_bases(self, root: Optional[str]) -> List[str]:
         """Return the directories that a relative path of a read may start from."""
@@ -950,7 +997,7 @@ class PermissionManager:
         return files
 
     def _read_action(
-        self, targets, raw, secret, agent, used, call_targets, settled=None
+        self, targets, raw, secret, agent, used, call_targets, settled=None, ask_secrets=True
     ) -> Optional[PermissionAction]:
         """First matching approval or rule for one file, else the secret default.
 
@@ -990,7 +1037,7 @@ class PermissionManager:
                 if rule.action == PermissionAction.ASK:
                     used.append(rule)
                 return rule.action
-        return PermissionAction.ASK if secret else None
+        return PermissionAction.ASK if secret and ask_secrets else None
 
     @staticmethod
     def _resolve_rule_directory(item):

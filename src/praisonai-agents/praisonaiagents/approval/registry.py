@@ -174,6 +174,24 @@ async def _ask_with_timeout(backend: ApprovalProtocol, request: ApprovalRequest,
     return await asyncio.wait_for(pending, timeout=timeout)
 
 
+def _answered_all_uses(backend, decision, tool_name, agent_name) -> bool:
+    """Return whether *decision* is an "always allow all uses" answer for a read tool.
+
+    A backend with rules of its own saves that answer as the rule ``<tool>:*``.
+    """
+    from .utils import READ_CONTENT_TOOLS
+    if tool_name not in READ_CONTENT_TOOLS:
+        return False
+    try:
+        if (decision.metadata or {}).get("persistent") is not True:
+            return False
+        rules = backend.get_permission_manager().get_rules(agent_name)
+        newest = max(rules, key=lambda rule: rule.created_at)
+        return newest.pattern == f"{tool_name}:*" and newest.action.value == "allow"
+    except (AttributeError, TypeError, ValueError):  # no rules of its own
+        return False
+
+
 class ApprovalRegistry:
     """Per-agent approval configuration.
 
@@ -542,6 +560,10 @@ class ApprovalRegistry:
         key = scope_id if scope_id is not None else agent_name
         return (key, target) in self._session_scoped_targets
 
+    def allows_all_uses(self, tool_name: str, scope_key: Optional[str]) -> bool:
+        """Return whether "always allow all uses" of a read tool was answered in this run."""
+        return (scope_key, f"{tool_name}:*") in self._session_scoped_targets
+
     def _persist_scoped_decision(
         self,
         agent_name: Optional[str],
@@ -549,6 +571,7 @@ class ApprovalRegistry:
         arguments: Optional[Dict],
         decision: ApprovalDecision,
         scope_id: Optional[str] = None,
+        backend: Optional[object] = None,
     ) -> None:
         """Record a ``session``/``always`` decision for reuse this run (or beyond).
 
@@ -568,6 +591,11 @@ class ApprovalRegistry:
         Any failure is swallowed — the in-memory fast-path still applies, so a
         persistence hiccup never blocks execution.
         """
+        if decision.approved is True and _answered_all_uses(backend, decision, tool_name, agent_name):
+            with self._scope_lock:
+                self._session_scoped_targets.add(
+                    (scope_id if scope_id is not None else agent_name, f"{tool_name}:*"))
+
         scope = getattr(decision, "scope", "once")
         if scope not in ("session", "always"):
             return
@@ -590,6 +618,7 @@ class ApprovalRegistry:
         except Exception as e:  # noqa: BLE001 — best-effort, in-memory only
             logger.debug(
                 "Could not record %s approval for tool '%s': %s", scope, tool_name, e,
+                exc_info=True,
             )
         if scope == "session":
             return
@@ -860,7 +889,7 @@ class ApprovalRegistry:
             decision = self._validate_backend_decision(decision)
             if decision.approved is True and sticky:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
-            self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id)
+            self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id, backend)
             return decision
         except BaseException as exc:
             _approval_end(_trace, error=exc)
@@ -954,7 +983,7 @@ class ApprovalRegistry:
             decision = self._validate_backend_decision(decision)
             if decision.approved is True:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
-            self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id)
+            self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id, backend)
             return decision
         except BaseException as exc:
             _approval_end(_trace, error=exc)
