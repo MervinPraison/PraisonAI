@@ -97,7 +97,7 @@ class CapabilitiesHandler:
         """Handle: praisonai audio speech <text> [options]"""
         parser = argparse.ArgumentParser(prog="praisonai audio speech")
         parser.add_argument("text", help="Text to convert to speech")
-        parser.add_argument("--model", "-m", default="tts-1", help="Model to use")
+        parser.add_argument("--model", "-m", help="Model to use (default: openai/gpt-audio-1.5)")
         parser.add_argument("--voice", "-v", default="alloy", 
                            choices=["alloy", "echo", "fable", "onyx", "nova", "shimmer"],
                            help="Voice to use")
@@ -115,7 +115,7 @@ class CapabilitiesHandler:
         try:
             result = speech(
                 text=parsed.text,
-                model=parsed.model,
+                **({"model": parsed.model} if parsed.model else {}),
                 voice=parsed.voice,
                 response_format=parsed.format,
                 speed=parsed.speed,

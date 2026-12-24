@@ -1242,3 +1242,62 @@ class TestVideoGenerateKwargs:
 
         assert "duration" not in fake.kwargs
         assert fake.kwargs["aspect_ratio"] == "9:16"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_speech_default_model_uses_chat_audio(monkeypatch, use_async):
+    """The default OpenAI voice speaks through a chat completion, not /audio/speech."""
+    import asyncio
+    import base64
+    from types import SimpleNamespace
+
+    import litellm
+    from praisonai.capabilities import aspeech, speech
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("USE_LITELLM_PROXY", raising=False)
+    audio = SimpleNamespace(data=base64.b64encode(b"AUDIO").decode(), transcript="Hello")
+    choice = SimpleNamespace(message=SimpleNamespace(audio=audio), finish_reason="stop")
+    calls = []
+
+    def completion(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(choices=[choice])
+
+    async def acompletion(**kwargs):
+        return completion(**kwargs)
+
+    monkeypatch.setattr(litellm, "completion", completion)
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+    result = asyncio.run(aspeech("Hello")) if use_async else speech("Hello")
+
+    assert (result.audio, result.model) == (b"AUDIO", "openai/gpt-audio-1.5")
+    assert calls[0]["model"] == "openai/gpt-audio-1.5"
+    assert calls[0]["audio"] == {"voice": "alloy", "format": "mp3"}
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_default_speech_keeps_its_model_name_on_a_litellm_proxy(monkeypatch, use_async):
+    """A proxy looks the model up exactly as sent, so the bare name must stay."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import litellm
+    from praisonai.capabilities import aspeech, speech
+
+    monkeypatch.setenv("USE_LITELLM_PROXY", "True")
+    calls = []
+
+    def fake_speech(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(content=b"AUDIO")
+
+    async def fake_aspeech(**kwargs):
+        return fake_speech(**kwargs)
+
+    monkeypatch.setattr(litellm, "speech", fake_speech)
+    monkeypatch.setattr(litellm, "aspeech", fake_aspeech)
+    result = asyncio.run(aspeech("Hello")) if use_async else speech("Hello")
+
+    assert (result.audio, calls[0]["model"]) == (b"AUDIO", "tts-1")
