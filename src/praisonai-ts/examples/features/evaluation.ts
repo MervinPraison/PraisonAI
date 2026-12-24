@@ -10,7 +10,7 @@ async function main() {
   // Create an agent to evaluate
   const agent = new Agent({
     instructions: "You are a math tutor. Answer math questions accurately.",
-    llm: "gpt-4o-mini",
+    llm: "gpt-6-luna",
     verbose: false
   });
 

@@ -2,7 +2,7 @@
  * Google Provider - Implementation for Google Gemini API
  */
 
-import { BaseProvider } from './base';
+import { BaseProvider, CHAT_SO_FAR } from './base';
 import { convertContent } from './image-parts';
 import type {
   ProviderConfig,
@@ -18,8 +18,9 @@ import type {
   TokenUsage,
 } from './types';
 import { getEnv } from '../openaiClientOptions';
-import { cutObjectError, readStreamChunk, untilFinished } from '../answer-outcome';
+import { readObject, readStreamChunk, untilFinished } from '../answer-outcome';
 import { readEventData } from '../sse';
+import { toolCallInput } from '../tool-arguments';
 
 /** Finish reasons that mean Gemini withheld the answer. */
 const BLOCKED_REASONS = new Set(['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY']);
@@ -40,6 +41,11 @@ interface GeminiUsageMetadata {
   totalTokenCount?: number;
 }
 
+/** The key in the environment, under any of the names in use. */
+export function googleApiKey(): string | undefined {
+  return getEnv('GOOGLE_API_KEY') || getEnv('GEMINI_API_KEY') || getEnv('GOOGLE_GENERATIVE_AI_API_KEY');
+}
+
 export class GoogleProvider extends BaseProvider {
   readonly providerId = 'google';
   private apiKey: string;
@@ -47,8 +53,8 @@ export class GoogleProvider extends BaseProvider {
 
   constructor(modelId: string, config: ProviderConfig = {}) {
     super(modelId, config);
-    this.apiKey = config.apiKey || getEnv('GOOGLE_API_KEY') || getEnv('GEMINI_API_KEY') || '';
-    this.baseUrl = config.baseUrl || 'https://generativelanguage.googleapis.com/v1beta';
+    this.apiKey = config.apiKey || googleApiKey() || '';
+    this.baseUrl = (config.baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
     
     if (!this.apiKey) {
       throw new Error('GOOGLE_API_KEY is required');
@@ -57,31 +63,7 @@ export class GoogleProvider extends BaseProvider {
 
   async generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
     return this.withRetry(async () => {
-      const { systemInstruction, contents } = this.formatRequest(options.messages);
-      
-      const response = await fetch(
-        `${this.baseUrl}/models/${this.modelId}:generateContent`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': this.apiKey },
-          body: JSON.stringify({
-            systemInstruction: systemInstruction ? { parts: [{ text: systemInstruction }] } : undefined,
-            contents,
-            generationConfig: {
-              temperature: options.temperature ?? 0.7,
-              maxOutputTokens: options.maxTokens,
-              topP: options.topP,
-              stopSequences: options.stop,
-            },
-            tools: options.tools ? this.formatTools(options.tools) : undefined,
-          }),
-          signal: options.signal,
-        }
-      );
-
-      if (!response.ok) {
-        throw await this.apiError(response);
-      }
+      const response = await this.send('generateContent', this.requestBody(options), options.signal);
 
       const data = await response.json();
       const candidate = data.candidates?.[0];
@@ -117,37 +99,13 @@ export class GoogleProvider extends BaseProvider {
 
   async streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>> {
     const self = this;
-    const { systemInstruction, contents } = this.formatRequest(options.messages);
+    const body = this.requestBody(options);
     
     return untilFinished<StreamChunk>({
       async *[Symbol.asyncIterator]() {
         // Nothing has reached the caller yet, so a failed open can be retried.
-        const response = await self.withRetry(async () => {
-          const response = await fetch(
-            `${self.baseUrl}/models/${self.modelId}:streamGenerateContent?alt=sse`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': self.apiKey },
-              body: JSON.stringify({
-                systemInstruction: systemInstruction ? { parts: [{ text: systemInstruction }] } : undefined,
-                contents,
-                generationConfig: {
-                  temperature: options.temperature ?? 0.7,
-                  maxOutputTokens: options.maxTokens,
-                  topP: options.topP,
-                  stopSequences: options.stop,
-                },
-                tools: options.tools ? self.formatTools(options.tools) : undefined,
-              }),
-              signal: options.signal,
-            }
-          );
-
-          if (!response.ok) {
-            throw await self.apiError(response);
-          }
-          return response;
-        }, undefined, options.signal);
+        const response = await self.withRetry(
+          () => self.send('streamGenerateContent?alt=sse', body, options.signal), undefined, options.signal);
 
         const toolCalls: ToolCall[] = [];
         let usage: TokenUsage | undefined;
@@ -170,7 +128,7 @@ export class GoogleProvider extends BaseProvider {
                 if (options.onToken) options.onToken(part.text);
                 yield { text: part.text };
               } else if (part.functionCall) {
-                toolCalls.push({
+                const toolCall: ToolCall = {
                   id: part.functionCall.id || `${LOCAL_CALL_ID}${Math.random().toString(36).slice(2, 11)}`,
                   type: 'function',
                   function: {
@@ -178,7 +136,9 @@ export class GoogleProvider extends BaseProvider {
                     arguments: JSON.stringify(part.functionCall.args || {}),
                   },
                   thoughtSignature: part.thoughtSignature,
-                });
+                };
+                toolCalls.push(toolCall);
+                options.onToolCall?.(toolCall);
               }
             }
             
@@ -204,31 +164,19 @@ export class GoogleProvider extends BaseProvider {
 
   async generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
     const { systemInstruction, contents } = this.formatRequest(options.messages);
+    const ask = `Respond with valid JSON matching this schema:\n${this.schemaText(options.schema)}`;
+    const instruction = systemInstruction ? `${systemInstruction}\n\n${ask}` : ask;
     
     return this.withRetry(async () => {
-      const response = await fetch(
-        `${this.baseUrl}/models/${this.modelId}:generateContent`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': this.apiKey },
-          body: JSON.stringify({
-            systemInstruction: systemInstruction 
-              ? { parts: [{ text: `${systemInstruction}\n\nRespond with valid JSON matching this schema:\n${JSON.stringify(options.schema, null, 2)}` }] }
-              : { parts: [{ text: `Respond with valid JSON matching this schema:\n${JSON.stringify(options.schema, null, 2)}` }] },
-            contents,
-            generationConfig: {
-              temperature: options.temperature ?? 0.7,
-              maxOutputTokens: options.maxTokens,
-              responseMimeType: 'application/json',
-            },
-          }),
-          signal: options.signal,
-        }
-      );
-
-      if (!response.ok) {
-        throw await this.apiError(response);
-      }
+      const response = await this.send('generateContent', {
+        systemInstruction: { parts: [{ text: instruction }] },
+        contents,
+        generationConfig: {
+          temperature: options.temperature ?? 0.7,
+          maxOutputTokens: options.maxTokens ?? this.config.maxTokens,
+          responseMimeType: 'application/json',
+        },
+      }, options.signal);
 
       const data = await response.json();
       const candidate = data.candidates?.[0];
@@ -238,30 +186,44 @@ export class GoogleProvider extends BaseProvider {
         if (part.text && !part.thought) text += part.text;
       }
 
-      let parsed: T;
-      try {
-        parsed = JSON.parse(text);
-      } catch (e) {
-        if (candidate?.finishReason === 'MAX_TOKENS') throw cutObjectError(text);
-        // Try to extract JSON from text
-        const jsonMatch = text.match(/\{[\s\S]*\}/);
-        if (!jsonMatch) throw new Error(`No JSON found: ${text}`);
-        parsed = JSON.parse(jsonMatch[0]);
-      }
-
       return {
-        object: parsed,
+        object: readObject<T>(text, candidate?.finishReason === 'MAX_TOKENS'),
         usage: this.mapUsage(data.usageMetadata),
         raw: data,
       };
-    }, undefined, options.signal);
+    }, options.maxRetries, options.signal);
   }
 
-  private async apiError(response: Response): Promise<Error> {
-    const error = await response.json().catch(() => ({}));
-    return Object.assign(new Error(error.error?.message || `Google API error: ${response.status}`), {
-      status: response.status,
-    });
+  private send(method: string, body: unknown, signal?: AbortSignal): Promise<Response> {
+    return this.post(`${this.baseUrl}/models/${this.modelId}:${method}`, { 'x-goog-api-key': this.apiKey }, body, 'Google', signal);
+  }
+
+  private requestBody(options: GenerateTextOptions) {
+    const { systemInstruction, contents } = this.formatRequest(options.messages);
+    return {
+      systemInstruction: systemInstruction ? { parts: [{ text: systemInstruction }] } : undefined,
+      contents,
+      generationConfig: {
+        temperature: options.temperature ?? 0.7,
+        maxOutputTokens: options.maxTokens ?? this.config.maxTokens,
+        topP: options.topP,
+        frequencyPenalty: options.frequencyPenalty,
+        presencePenalty: options.presencePenalty,
+        stopSequences: options.stop,
+      },
+      tools: options.tools ? this.formatTools(options.tools) : undefined,
+      toolConfig: options.tools?.length ? this.formatToolChoice(options.toolChoice) : undefined,
+    };
+  }
+
+  /** Gemini decides by itself (`auto`) when nothing is sent. */
+  private formatToolChoice(choice: GenerateTextOptions['toolChoice']) {
+    if (!choice || choice === 'auto') return undefined;
+    return {
+      functionCallingConfig: typeof choice === 'object'
+        ? { mode: 'ANY', allowedFunctionNames: [choice.function.name] }
+        : { mode: choice === 'required' ? 'ANY' : 'NONE' },
+    };
   }
 
   private formatRequest(messages: Message[]): { systemInstruction: string | null; contents: GeminiContent[] } {
@@ -304,7 +266,7 @@ export class GoogleProvider extends BaseProvider {
             functionCall: {
               id: sentCallId(tc.id),
               name: tc.function.name,
-              args: JSON.parse(tc.function.arguments),
+              args: toolCallInput(tc.function.arguments),
             },
             // Gemini 3 rejects the next turn if the signature is not sent back
             thoughtSignature: tc.thoughtSignature,
@@ -322,6 +284,8 @@ export class GoogleProvider extends BaseProvider {
       previousRole = msg.role;
     }
     
+    // Gemini wants the user before a function call. A shortened chat can begin with one.
+    if (result[0]?.parts.some((part) => part.functionCall)) result.unshift({ role: 'user', parts: [{ text: CHAT_SO_FAR }] });
     return result;
   }
 

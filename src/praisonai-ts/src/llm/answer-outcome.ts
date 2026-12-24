@@ -15,9 +15,11 @@
  * Every error raised after text had arrived carries it as `partialText`.
  */
 
-export type ModelAnswerErrorCode = 'CANCELLED' | 'INCOMPLETE' | 'TOKEN_LIMIT';
+import { jsonIn } from '../schema/json-in-text';
 
-/** A model answer that did not finish. */
+export type ModelAnswerErrorCode = 'CANCELLED' | 'INCOMPLETE' | 'TOKEN_LIMIT' | 'INVALID_OUTPUT';
+
+/** A model answer that did not finish, or that does not fit the schema it was asked for (`INVALID_OUTPUT`). */
 export class ModelAnswerError extends Error {
   readonly code: ModelAnswerErrorCode;
   /** The text received before the answer stopped ('' when there was none). */
@@ -60,6 +62,18 @@ export function cutObjectError(partialText: string): ModelAnswerError {
   );
 }
 
+/** The model answered, but not in the form that was asked for. `partialText` is the whole answer. */
+export function invalidOutputError(problem: string, answer: string): ModelAnswerError {
+  return new ModelAnswerError('INVALID_OUTPUT', `The answer does not fit the output schema: ${problem}.`, answer);
+}
+
+/** The value of a structured answer. `cut`: the length limit ended the answer. */
+export function readObject<T>(text: string, cut: boolean): T {
+  const found = jsonIn(text);
+  if (found) return found.value;
+  throw cut ? cutObjectError(text) : invalidOutputError(text.trim() ? 'it is not valid JSON' : 'it is empty', text);
+}
+
 /** `error`, or a `CANCELLED` error in its place when the caller had aborted. */
 export function cancelledOr(error: unknown, signal?: AbortSignal, partialText = ''): unknown {
   if (!signal?.aborted || error instanceof ModelAnswerError) return error;
@@ -89,34 +103,87 @@ export function withPartialText<T>(error: T, partialText: string): T {
   return error;
 }
 
+/** The text of a chunk, and whether it marks the end of the answer. */
+interface AnswerPart {
+  text?: string | null;
+  finished?: unknown;
+}
+
+/** What has arrived of a streamed answer, and the error to throw when it is not whole. */
+class StreamedAnswer {
+  private text = '';
+  private started = false;
+  private finished = false;
+
+  constructor(private readonly signal?: AbortSignal) {}
+
+  add(part: AnswerPart): void {
+    this.started = true;
+    if (part.text) this.text += part.text;
+    if (part.finished) this.finished = true;
+  }
+
+  failure(error: unknown): unknown {
+    if (this.signal?.aborted) return cancelledOr(error, this.signal, this.text);
+    if (this.started && isDroppedConnection(error)) return incompleteAnswerError(this.text, error);
+    return withPartialText(error, this.text);
+  }
+
+  throwUnlessFinished(): void {
+    if (!this.finished) throw cancelledOr(undefined, this.signal, this.text) ?? incompleteAnswerError(this.text);
+  }
+}
+
 /**
  * Pass a provider stream through unchanged, and reject when it stops without
  * the provider having said that the answer is finished.
  *
- * @param read - The text of a chunk, and whether it marks the end of the answer.
+ * @param onEnd - Called once when the stream is over, however it ended.
  */
 export async function* untilFinished<T>(
   stream: AsyncIterable<T>,
-  read: (chunk: T) => { text?: string | null; finished?: unknown },
-  signal?: AbortSignal
+  read: (chunk: T) => AnswerPart,
+  signal?: AbortSignal,
+  onEnd?: () => void
 ): AsyncGenerator<T, void, undefined> {
-  let text = '';
-  let started = false;
-  let finished = false;
+  const answer = new StreamedAnswer(signal);
   try {
     for await (const chunk of stream) {
-      started = true;
-      const part = read(chunk);
-      if (part.text) text += part.text;
-      if (part.finished) finished = true;
+      answer.add(read(chunk));
       yield chunk;
     }
   } catch (error) {
-    if (signal?.aborted) throw cancelledOr(error, signal, text);
-    if (started && isDroppedConnection(error)) throw incompleteAnswerError(text, error);
-    throw withPartialText(error, text);
+    throw answer.failure(error);
+  } finally {
+    onEnd?.();
   }
-  if (!finished) throw cancelledOr(undefined, signal, text) ?? incompleteAnswerError(text);
+  answer.throwUnlessFinished();
+}
+
+/**
+ * {@link untilFinished} for a caller that does all its work in `read`: one step
+ * less for every token. What `read` throws is the caller's own error and stays as it is.
+ */
+export async function readUntilFinished<T>(
+  stream: AsyncIterable<T>,
+  read: (chunk: T) => AnswerPart,
+  signal?: AbortSignal,
+  onEnd?: () => void
+): Promise<void> {
+  const answer = new StreamedAnswer(signal);
+  let reading = false;
+  try {
+    for await (const chunk of stream) {
+      reading = true;
+      answer.add(read(chunk));
+      reading = false;
+    }
+  } catch (error) {
+    throw reading ? error : answer.failure(error);
+  } finally {
+    onEnd?.();
+  }
+  answer.throwUnlessFinished();
 }
 
 /** `untilFinished` for the shared `StreamChunk` shape of the providers. */

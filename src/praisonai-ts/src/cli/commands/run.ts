@@ -8,6 +8,7 @@ import { printSuccess, printError, outputJson, formatSuccess, formatError } from
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { ERROR_CODES, normalizeError } from '../output/errors';
+import { loadTools } from '../runtime/tools';
 
 export interface RunOptions {
   agent?: string;
@@ -44,14 +45,15 @@ export async function execute(args: string[], options: RunOptions): Promise<void
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
 
   try {
-    // Parse tools if provided
-    const tools: string[] = options.tools ? options.tools.split(',').map(t => t.trim()) : [];
+    const tools = await loadTools(options.tools);
+    if (options.agent) console.error('Note: --agent is not used by this command; the agent "CLI Agent" runs the task.');
 
     // Create agent
     const agent = new Agent({
       name: 'CLI Agent',
       instructions: 'You are a helpful AI assistant.',
       llm: config.model,
+      ...(tools.length > 0 ? { tools } : {}),
       verbose: config.verbose
     });
 

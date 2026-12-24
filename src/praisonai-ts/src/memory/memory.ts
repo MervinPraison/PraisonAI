@@ -2,6 +2,8 @@
  * Memory System - Conversation and context memory management
  */
 
+import type { EntrySearch } from '../search/entries';
+
 export interface MemoryEntry {
   id: string;
   content: string;
@@ -35,6 +37,8 @@ export class Memory {
   private maxEntries: number;
   private maxTokens: number;
   private embeddingProvider?: EmbeddingProvider;
+  /** Loaded and filled on the first search. */
+  private finder?: EntrySearch<MemoryEntry>;
 
   constructor(config: MemoryConfig = {}) {
     this.maxEntries = config.maxEntries ?? 1000;
@@ -92,67 +96,13 @@ export class Memory {
   }
 
   /**
-   * Search memory by text similarity
+   * The entries that answer `query` best, best first: by meaning with an
+   * embedding provider, by the words of the query without one.
    */
   async search(query: string, limit: number = 5): Promise<SearchResult[]> {
-    if (!this.embeddingProvider) {
-      // Fallback to simple text matching
-      return this.textSearch(query, limit);
-    }
-
-    const queryEmbedding = await this.embeddingProvider.embed(query);
-    const results: SearchResult[] = [];
-
-    for (const entry of this.entries.values()) {
-      if (entry.embedding) {
-        const score = this.cosineSimilarity(queryEmbedding, entry.embedding);
-        results.push({ entry, score });
-      }
-    }
-
-    return results
-      .sort((a, b) => b.score - a.score)
-      .slice(0, limit);
-  }
-
-  /**
-   * Simple text search fallback
-   */
-  private textSearch(query: string, limit: number): SearchResult[] {
-    const queryLower = query.toLowerCase();
-    const results: SearchResult[] = [];
-
-    for (const entry of this.entries.values()) {
-      const contentLower = entry.content.toLowerCase();
-      if (contentLower.includes(queryLower)) {
-        const score = queryLower.length / contentLower.length;
-        results.push({ entry, score: Math.min(score * 10, 1) });
-      }
-    }
-
-    return results
-      .sort((a, b) => b.score - a.score)
-      .slice(0, limit);
-  }
-
-  /**
-   * Calculate cosine similarity
-   */
-  private cosineSimilarity(a: number[], b: number[]): number {
-    if (a.length !== b.length) return 0;
-    
-    let dotProduct = 0;
-    let normA = 0;
-    let normB = 0;
-    
-    for (let i = 0; i < a.length; i++) {
-      dotProduct += a[i] * b[i];
-      normA += a[i] * a[i];
-      normB += b[i] * b[i];
-    }
-    
-    const denominator = Math.sqrt(normA) * Math.sqrt(normB);
-    return denominator === 0 ? 0 : dotProduct / denominator;
+    this.finder ??= new (await import('../search/entries')).EntrySearch<MemoryEntry>({ embedder: this.embeddingProvider, newestFirst: true });
+    const hits = await this.finder.search(() => this.entries.values(), query, limit);
+    return hits.map(({ item, score }) => ({ entry: item, score }));
   }
 
   /**

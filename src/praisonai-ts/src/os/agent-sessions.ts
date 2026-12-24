@@ -20,9 +20,8 @@
  * An object that is not an SDK Agent (a test double, a custom `chat()` object)
  * cannot be copied safely and is used as it is, as in Python.
  */
-import { Memory } from '../memory/memory';
 import { Logger } from '../utils/logger';
-import { forkAgent, isSdkAgent, prepareAgent } from '../agent/fork';
+import { forkAgent, isSdkAgent, prepareAgent, sharesMemory } from '../agent/fork';
 
 export interface ChatAgent {
     name?: string;
@@ -119,7 +118,7 @@ export class AgentSessions {
             );
         }
         if (template._managedBackend || template._runtime) return;
-        if (template._memoryFile || (template.memory && !(template.memory instanceof Memory))) {
+        if (sharesMemory(template)) {
             await Logger.warn(
                 `AgentOS: agent "${template.name}" has a memory file or custom memory store, which all sessions share. ` +
                 'Use `memory: true` for memory that stays within one session.',

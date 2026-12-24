@@ -6,14 +6,18 @@
  * its own copy, which starts with the conversation the request itself brings.
  * Tools, knowledge, the model client and a memory file stay shared.
  */
-import { forkAgent, isSdkAgent, prepareAgent } from '../agent/fork';
+import { forkAgent, isSdkAgent, prepareAgent, sharesMemory } from '../agent/fork';
 import { linkAbortSignal } from '../utils/abort-link';
 
 /** What a route needs from an agent. */
 export interface RouteAgent {
   chat(prompt: string): Promise<unknown>;
   stream?(prompt: string, options?: { signal?: AbortSignal }): AsyncIterable<string>;
+  streamEvents?(prompt: string, options?: { signal?: AbortSignal }): AsyncIterable<unknown>;
 }
+
+/** The agent of a route, or a function that makes one for each request. */
+export type RouteAgentSource = RouteAgent | (() => RouteAgent | Promise<RouteAgent>);
 
 /** The request does not say what to ask: answered with 400. */
 export class BadRequestError extends Error {
@@ -53,6 +57,12 @@ const prepared = new WeakMap<object, Promise<void>>();
 function prepare(agent: any): Promise<void> {
   let ready = prepared.get(agent);
   if (!ready) {
+    if (sharesMemory(agent)) {
+      console.warn(
+        `The agent "${agent.name}" of this route has a memory file or custom memory store, which all visitors share. ` +
+        'Use `memory: true` to keep what one visitor said out of the answers to others.'
+      );
+    }
     ready = prepareAgent(agent);
     prepared.set(agent, ready);
     ready.catch(() => prepared.delete(agent));
@@ -60,24 +70,71 @@ function prepare(agent: any): Promise<void> {
   return ready;
 }
 
-/** A copy with its own conversation. Anything but an SDK Agent is used as it is. */
-async function forRequest(agent: any, history: Turn[]): Promise<RouteAgent> {
-  if (!isSdkAgent(agent)) return agent;
-  await prepare(agent);
-  const copy = forkAgent(agent);
-  copy.setHistory(history);
-  return copy;
+const warned = new WeakSet<object>();
+
+/** The same object with some members replaced, for one request. */
+const variant = <T extends object>(source: T, members: Record<string, unknown>): T =>
+  Object.create(source, Object.fromEntries(Object.entries(members).map(([key, value]) => [key, { value }])));
+
+/** An agent for one request, with the conversation that the request brings. */
+async function forRequest(agent: any, history: Turn[], shared: boolean): Promise<RouteAgent> {
+  if (isSdkAgent(agent)) {
+    if (!shared) {
+      if (history.length > 0) agent.setHistory(history);
+      return agent;
+    }
+    await prepare(agent);
+    const copy = forkAgent(agent);
+    copy.setHistory(history);
+    return copy;
+  }
+  const own = (inner: any) => forRequest(inner, history, shared);
+  // `Router`, and the `RouterAgent` in it: the agents they choose from hold the conversations.
+  if (agent.routerAgent) return variant(agent, { routerAgent: await own(agent.routerAgent) });
+  if (typeof agent.getRoutes === 'function') {
+    const routes = agent.getRoutes().map(async (route: any) => ({ ...route, agent: await own(route.agent) }));
+    return variant(agent, {
+      routes: await Promise.all(routes),
+      defaultAgent: agent.defaultAgent && await own(agent.defaultAgent),
+    });
+  }
+
+  if (shared && !warned.has(agent)) {
+    warned.add(agent);
+    console.warn(
+      'This route has one agent object for every visitor. If it remembers what was said, visitors share that memory. ' +
+      'Pass a function that makes the agent instead: createRouteHandler({ agent: () => new MyAgent() }).'
+    );
+  }
+  if (history.length === 0) return agent;
+  // `chat(prompt)` is all that is known about it, so the conversation goes into the prompt.
+  const earlier = history.map(turn => `${turn.role}: ${turn.content}`).join('\n');
+  const withHistory = (prompt: string) => `The conversation so far:\n${earlier}\n\nThe new message:\n${prompt}`;
+  return variant(agent, Object.fromEntries((['chat', 'stream', 'streamEvents'] as const)
+    .filter(name => typeof agent[name] === 'function')
+    .map(name => [name, (prompt: string, ...rest: unknown[]) => agent[name](withHistory(prompt), ...rest)])));
+}
+
+async function startRequest(source: RouteAgentSource, body: unknown): Promise<{ own: RouteAgent; prompt: string }> {
+  const { prompt, history } = readBody(body);
+  const made = typeof source === 'function' && !('chat' in source);
+  return { own: await forRequest(made ? await source() : source, history, !made), prompt };
 }
 
 /** The answer in pieces, until `visitor` aborts or the agent's own `signal` does. */
-async function* streamUntilGone(own: RouteAgent, prompt: string, visitor?: AbortSignal): AsyncGenerator<string, void> {
+async function* streamUntilGone(
+  own: RouteAgent,
+  kind: 'stream' | 'streamEvents',
+  prompt: string,
+  visitor?: AbortSignal
+): AsyncGenerator<any, void> {
   // A signal given to stream() replaces the agent's own, so follow both.
   const link = linkAbortSignal(isSdkAgent(own) ? (own as any).signal : undefined);
   const leave = () => link.abort(visitor?.reason);
   if (visitor?.aborted) leave();
   else visitor?.addEventListener('abort', leave, { once: true });
   try {
-    yield* own.stream!(prompt, { signal: link.signal });
+    yield* own[kind]!(prompt, { signal: link.signal });
   } finally {
     link.unlink();
   }
@@ -85,14 +142,39 @@ async function* streamUntilGone(own: RouteAgent, prompt: string, visitor?: Abort
 
 /** Answer one request body: the whole text, or a stream of it that `signal` stops. */
 export async function runAgentRequest(
-  agent: RouteAgent,
+  agent: RouteAgentSource,
   body: unknown,
   streaming: boolean,
   signal?: AbortSignal
 ): Promise<{ text: string } | { textStream: AsyncIterable<string> }> {
-  const { prompt, history } = readBody(body);
-  const own = await forRequest(agent, history);
-  if (streaming && typeof own.stream === 'function') return { textStream: streamUntilGone(own, prompt, signal) };
+  const { own, prompt } = await startRequest(agent, body);
+  if (streaming && typeof own.stream === 'function') {
+    return { textStream: streamUntilGone(own, 'stream', prompt, signal) };
+  }
+  return { text: await replyText(own, prompt) };
+}
+
+async function replyText(own: RouteAgent, prompt: string): Promise<string> {
   const reply: any = await own.chat(prompt);
-  return { text: typeof reply === 'string' ? reply : reply?.text ?? JSON.stringify(reply) };
+  return typeof reply === 'string' ? reply : reply?.text ?? JSON.stringify(reply);
+}
+
+/** Answer one request body as a stream of agent events, or of text when that is all the agent has. */
+export async function streamAgentRequest(
+  agent: RouteAgentSource,
+  body: unknown,
+  visitor: AbortController
+): Promise<AsyncIterable<unknown>> {
+  const { own, prompt } = await startRequest(agent, body);
+  const kind = (['streamEvents', 'stream'] as const).find(name => typeof own[name] === 'function');
+  const pieces = kind
+    ? streamUntilGone(own, kind, prompt, visitor.signal)
+    : (async function* () { yield await replyText(own, prompt); })();
+  const next = () => pieces.next();
+  // Nobody reads on: stop the model at once, not at its next piece.
+  const leave = () => {
+    visitor.abort();
+    return pieces.return(undefined);
+  };
+  return { [Symbol.asyncIterator]: () => ({ next, return: leave }) };
 }

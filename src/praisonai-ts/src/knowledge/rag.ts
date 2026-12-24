@@ -2,6 +2,8 @@
  * Knowledge Base (RAG) - Retrieval Augmented Generation
  */
 
+import type { EntrySearch, ExcerptCache } from '../search/entries';
+
 export interface Document {
   id: string;
   content: string;
@@ -12,7 +14,7 @@ export interface Document {
 export interface SearchResult {
   document: Document;
   score: number;
-  /** The best passages, when only some words of the query matched a long document. */
+  /** The best passages of a long document, unless it holds the whole query as typed. */
   excerpt?: string;
 }
 
@@ -23,59 +25,9 @@ export interface EmbeddingProvider {
 
 export interface KnowledgeBaseConfig {
   embeddingProvider?: EmbeddingProvider;
+  /** Least similarity of a result when there is an embedding provider. Default: none, the best `maxResults` are returned. */
   similarityThreshold?: number;
   maxResults?: number;
-}
-
-/** English words too common to say what a question is about. */
-const FILLER_WORDS = new Set(
-  ('the and for are was were been but not you your our their its his her they them this that these those there here ' +
-  'what when where which who whom whose why how can could does did has have had will would should shall may might ' +
-  'with from into about than then some any all tell give show please').split(' ')
-);
-
-// The \p{} patterns below stay inside functions: an old webview that lacks them
-// must still be able to load this file. They match letters, marks and digits in
-// any script (marks keep Tamil or Hindi words whole).
-
-/** The words of a query that say what it is about, without a plural "s". */
-function searchTerms(queryLower: string): string[] {
-  const words = (queryLower.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [])
-    .filter((word) => word.length > 2 && !FILLER_WORDS.has(word))
-    .map((word) => (word.length > 3 ? word.replace(/s$/, '') : word));
-  return [...new Set(words)];
-}
-
-/** Whether `text` has a word that begins with `start`. */
-function hasWordStarting(text: string, start: string): boolean {
-  for (let at = text.indexOf(start); at !== -1; at = text.indexOf(start, at + 1)) {
-    if (at === 0 || !/[\p{L}\p{M}\p{N}]/u.test(text[at - 1])) return true;
-  }
-  return false;
-}
-
-/** Characters in one passage, and passages in one excerpt: 5 results stay near Python's 4,000 tokens. */
-const PASSAGE_SIZE = 800;
-const EXCERPT_PASSAGES = 4;
-
-/** The passages of a long text that have the most, and the rarest, of `terms`. */
-function excerptOf(text: string, terms: string[]): string | undefined {
-  if (text.length <= PASSAGE_SIZE * EXCERPT_PASSAGES) return undefined;
-  const cut = new RegExp(`[^]{1,${PASSAGE_SIZE}}(?=\\s|$)|[^]{1,${PASSAGE_SIZE}}`, 'gu');
-  const passages = text.match(cut) ?? [];
-  const lower = passages.map((passage) => passage.toLowerCase());
-  const scores = passages.map(() => 0);
-  for (const term of terms) {
-    const found = lower.flatMap((passage, i) => (hasWordStarting(passage, term) ? [i] : []));
-    for (const i of found) scores[i] += 1 / found.length;
-  }
-  const ranked = scores.map((_, i) => i).filter((i) => scores[i] > 0).sort((a, b) => scores[b] - scores[a]);
-  // An answer often runs on into the next passage, or began in the one before.
-  const near = new Set((ranked.length > 0 ? ranked : [0]).flatMap((i) => [i, i + 1, i - 1]).filter((i) => i in passages));
-  const picked = new Set([...near].slice(0, EXCERPT_PASSAGES));
-  return [...picked].sort((a, b) => a - b)
-    .map((i) => (i > 0 && !picked.has(i - 1) ? `[...]${passages[i]}` : passages[i]))
-    .join('');
 }
 
 /**
@@ -85,11 +37,15 @@ export class KnowledgeBase {
   private documents: Map<string, Document> = new Map();
   private embeddingProvider?: EmbeddingProvider;
   private similarityThreshold: number;
+  /** Filled on the first search. */
+  private finder?: EntrySearch<Document>;
+  private readonly excerpts: ExcerptCache = new Map();
   private maxResults: number;
 
   constructor(config: KnowledgeBaseConfig = {}) {
     this.embeddingProvider = config.embeddingProvider;
-    this.similarityThreshold = config.similarityThreshold ?? 0.7;
+    // No fixed cut-off: a good match scores 0.3 with one embedding model and 0.8 with another.
+    this.similarityThreshold = config.similarityThreshold ?? Number.MIN_VALUE;
     this.maxResults = config.maxResults ?? 5;
   }
 
@@ -141,88 +97,17 @@ export class KnowledgeBase {
   }
 
   /**
-   * Search for similar documents
+   * The documents that answer `query` best, best first: by meaning with an
+   * embedding provider, by the words of the query without one.
    */
   async search(query: string, limit?: number): Promise<SearchResult[]> {
-    const maxResults = limit ?? this.maxResults;
-    
-    if (!this.embeddingProvider) {
-      // Fallback to simple text matching
-      return this.textSearch(query, maxResults);
-    }
-
-    const queryEmbedding = await this.embeddingProvider.embed(query);
-    const results: SearchResult[] = [];
-
-    for (const doc of this.documents.values()) {
-      if (doc.embedding) {
-        const score = this.cosineSimilarity(queryEmbedding, doc.embedding);
-        if (score >= this.similarityThreshold) {
-          results.push({ document: doc, score });
-        }
-      }
-    }
-
-    return results
-      .sort((a, b) => b.score - a.score)
-      .slice(0, maxResults);
-  }
-
-  /**
-   * Simple text-based search fallback
-   */
-  private textSearch(query: string, limit: number): SearchResult[] {
-    const queryLower = query.toLowerCase();
-    const results: SearchResult[] = [];
-    const best = (found: SearchResult[]) => found.sort((a, b) => b.score - a.score).slice(0, limit);
-
-    for (const doc of this.documents.values()) {
-      const contentLower = doc.content.toLowerCase();
-      if (contentLower.includes(queryLower)) {
-        const score = queryLower.length / contentLower.length;
-        results.push({ document: doc, score: Math.min(score * 10, 1) });
-      }
-    }
-
-    // A question is rarely a phrase of its own answer: fall back to its words.
-    if (results.length > 0) return best(results);
-    const terms = searchTerms(queryLower);
-    return best(this.wordSearch(terms)).map((result) => {
-      const excerpt = excerptOf(result.document.content, terms);
-      return excerpt === undefined ? result : { ...result, excerpt };
+    const { EntrySearch, excerptOf } = await import('../search/entries');
+    this.finder ??= new EntrySearch<Document>({ embedder: this.embeddingProvider, lowest: this.similarityThreshold });
+    const hits = await this.finder.search(() => this.documents.values(), query, limit ?? this.maxResults);
+    return hits.map(({ item, score, exact }) => {
+      const excerpt = exact ? undefined : excerptOf(item.content, query, this.excerpts);
+      return excerpt === undefined ? { document: item, score } : { document: item, score, excerpt };
     });
-  }
-
-  /** Score documents by the share of the query's words they contain ("return" finds "returns"). */
-  private wordSearch(terms: string[]): SearchResult[] {
-    if (terms.length === 0) return [];
-    const results: SearchResult[] = [];
-    for (const doc of this.documents.values()) {
-      const content = doc.content.toLowerCase();
-      const matched = terms.filter((term) => hasWordStarting(content, term)).length;
-      if (matched > 0) results.push({ document: doc, score: matched / terms.length });
-    }
-    return results;
-  }
-
-  /**
-   * Calculate cosine similarity between two vectors
-   */
-  private cosineSimilarity(a: number[], b: number[]): number {
-    if (a.length !== b.length) return 0;
-    
-    let dotProduct = 0;
-    let normA = 0;
-    let normB = 0;
-    
-    for (let i = 0; i < a.length; i++) {
-      dotProduct += a[i] * b[i];
-      normA += a[i] * a[i];
-      normB += b[i] * b[i];
-    }
-    
-    const denominator = Math.sqrt(normA) * Math.sqrt(normB);
-    return denominator === 0 ? 0 : dotProduct / denominator;
   }
 
   /**

@@ -85,8 +85,11 @@ describe('child process environment', () => {
       'cli/features/sandbox-executor.ts',
       'cli/features/git-integration.ts',
       'compute/local.ts',
+      // Starts Node to time the import of this SDK.
+      'cli/commands/benchmark.ts',
     ]);
-    const modelRun = ['agent/features/sandbox.ts', 'agent/features/video-frames.ts', 'agent/code.ts', 'tools/utility-tools.ts'];
+    // `mcp start` is run by the operator, but the server it starts is third-party code.
+    const modelRun = ['cli/runtime/foreground.ts', 'agent/features/sandbox.ts', 'agent/features/video-frames.ts', 'agent/code.ts', 'tools/utility-tools.ts'];
     const walk = (dir: string): string[] =>
       fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
         e.isDirectory() ? walk(path.join(dir, e.name)) : e.name.endsWith('.ts') ? [path.join(dir, e.name)] : []);

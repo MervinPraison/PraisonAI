@@ -5,6 +5,7 @@
 
 import { AgentFlow, Task, TaskConfig, type WorkflowContext } from './index';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import * as fs from 'fs';
 import * as path from 'path';
 import { chatInScope, noteStepAgent } from './loop-scope';
 
@@ -734,8 +735,6 @@ export class YAMLWorkflowParser {
    * @throws Error when the file does not exist.
    */
   parseFile(filePath: string, extraVars: Record<string, any> | null = null): AgentFlow {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const fs = require('fs') as typeof import('fs');
     const resolved = path.resolve(String(filePath));
     if (!fs.existsSync(resolved)) {
       throw new Error(`Workflow file not found: ${filePath}`);

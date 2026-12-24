@@ -112,7 +112,8 @@ describe.each(flavours)('an Agent with a %s tool', (_name, z) => {
     }
     expect(run.mock.calls.map((call: any[]) => call[0])).toEqual([args, args]);
     expect(readsAtStart).toBeGreaterThan(0);
-    expect(reads).toBe(readsAtStart);
+    // zod 3 reads z.lazy() again to check the arguments of each call.
+    expect(reads - readsAtStart).toBeLessThanOrEqual(run.mock.calls.length);
   });
 
   it('generateObject() sends a zod schema as JSON Schema', async () => {

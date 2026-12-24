@@ -64,8 +64,8 @@ function getApiKeyFromEnv(providerId: string): string | undefined {
  * Parse a model string into provider and model ID
  * 
  * @example
- * parseModelString("openai/gpt-4o") // { providerId: "openai", modelId: "gpt-4o" }
- * parseModelString("gpt-4o-mini") // { providerId: "openai", modelId: "gpt-4o-mini" }
+ * parseModelString("openai/gpt-6-luna") // { providerId: "openai", modelId: "gpt-6-luna" }
+ * parseModelString("gpt-6-luna") // { providerId: "openai", modelId: "gpt-6-luna" }
  * parseModelString("claude-3-5-sonnet") // { providerId: "anthropic", modelId: "claude-3-5-sonnet" }
  */
 export function parseModelString(model: string, defaultProvider: string = 'openai'): ParsedModel {
@@ -242,7 +242,9 @@ export async function createAISDKProvider(
     options = { ...options, fetch: withFinishReasons(options?.fetch) };
   }
 
-  // Dynamically import the provider package
+  // Dynamically import the provider package. The comments make bundlers leave
+  // these imports to Node: they cannot follow a computed name, and webpack and
+  // Turbopack would put an always failing "not found" in its place.
   try {
     if (resolved === 'nvidia-nim') {
       return await createNvidiaNimProvider(options, providerInfo.package);
@@ -251,13 +253,13 @@ export async function createAISDKProvider(
     if (isLocalServerProvider(resolved)) {
       const settings = { ...options, ...resolveLocalServer(resolved, options) };
       try {
-        const { createOpenAICompatible } = await import(providerInfo.package);
+        const { createOpenAICompatible } = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ providerInfo.package);
         return createOpenAICompatible({ ...settings, name: resolved });
       } catch (error) {
         // Earlier releases used this package (AI SDK 4 only, Ollama's own protocol).
         // A variable, so bundlers do not try to resolve it.
         const legacyPackage = 'ollama-ai-provider';
-        const legacy = resolved === 'ollama' ? await import(legacyPackage).catch(() => null) : null;
+        const legacy = resolved === 'ollama' ? await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ legacyPackage).catch(() => null) : null;
         if (!legacy) throw error;
         return legacy.createOllama({ ...settings, baseURL: settings.baseURL.replace(/\/v\d+$/, '/api') });
       }
@@ -276,7 +278,7 @@ export async function createAISDKProvider(
       }
     }
 
-    const providerModule = await import(providerInfo.package);
+    const providerModule = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ providerInfo.package);
     const createFn = findProviderFactory(providerModule, resolved);
     
     if (!createFn) {

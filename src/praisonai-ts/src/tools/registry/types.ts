@@ -149,6 +149,8 @@ export interface PraisonTool<TInput = unknown, TOutput = unknown> {
   description: string;
   /** JSON Schema for parameters */
   parameters: ToolParameterSchema;
+  /** `false`: an Agent never runs this tool together with another call of the same round. */
+  parallel?: boolean;
   /** Execute the tool */
   execute: (input: TInput, context?: ToolExecutionContext) => Promise<TOutput>;
 }

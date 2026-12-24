@@ -57,7 +57,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ LLM | 29 | 2 | 279 |
 | ✅ Loops | 11 | 1 | 241 |
 | ✅ MCP | 22 | 4 | 966 |
-| ✅ Memory | 24 | 4 | 767 |
+| ✅ Memory | 24 | 4 | 769 |
 | ✅ Middleware | 2 | 1 | 162 |
 | ✅ OCR | 7 | 1 | 253 |
 | ✅ Observability | 12 | 28 | 2692 |
