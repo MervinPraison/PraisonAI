@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import copy
 import inspect
 import json
 import logging
@@ -170,6 +171,9 @@ class GatewayRoom:
             ``clone_for_channel`` so a member shared with another room or
             route never has its history/tools swapped concurrently; members
             that cannot be cloned are left out (they pass) rather than shared.
+        execution_policy: Limits on every member turn, from ``rooms.<name>``:
+            ``max_iterations`` (tool-loop steps) and ``tools`` (function names a
+            member may call). They only tighten a member's own limits.
 
     Example::
 
@@ -188,8 +192,10 @@ class GatewayRoom:
         routing: str = "mentions",
         voices: Optional[Mapping[str, str]] = None,
         voice_sender: Optional[VoiceSender] = None,
+        execution_policy: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self.config = config
+        self.execution_policy = _validate_execution_policy(execution_policy)
         self.routing = _validate_routing(routing)
         # member id -> channel name whose bot posts that member's turns.
         self.voices: Dict[str, str] = {str(k): str(v) for k, v in (voices or {}).items()}
@@ -198,6 +204,7 @@ class GatewayRoom:
         for aid, agent in agents.items():
             member = _private(aid, agent)
             if member is not None:
+                _apply_execution_policy(config.name, aid, member, self.execution_policy)
                 self.agents[aid] = member
         self.name = f"{ROOM_ROUTE_PREFIX}{config.name}"
         # Swapped in/out per session by BotSessionManager (durable transcript).
@@ -578,6 +585,68 @@ def _validate_voices(name: str, voices: Any, roster: Sequence[str]) -> Dict[str,
     return {str(k): str(v) for k, v in voices.items()}
 
 
+def _validate_execution_policy(policy: Any) -> Dict[str, Any]:
+    """Return the room's member-turn limits, rejecting any it cannot apply."""
+    if policy is None:
+        return {}
+    if not isinstance(policy, Mapping):
+        raise ValueError("execution_policy must be a mapping")
+    unknown = sorted(str(k) for k in policy if k not in ("max_iterations", "tools"))
+    if unknown:
+        raise ValueError(f"execution_policy: unknown keys {unknown}; expected max_iterations, tools")
+    if "max_iterations" in policy:
+        cap = policy["max_iterations"]
+        if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+            raise ValueError("execution_policy.max_iterations must be an integer >= 1")
+    if "tools" in policy:
+        tools = policy["tools"]
+        if not isinstance(tools, (list, tuple)) or not all(isinstance(t, str) and t.strip() for t in tools):
+            raise ValueError("execution_policy.tools must be a list of tool names ([] allows none)")
+    return dict(policy)
+
+
+def _tool_name(tool: Any) -> str:
+    if isinstance(tool, dict):
+        return str((tool.get("function") or {}).get("name") or "")
+    return str(getattr(tool, "name", None) or getattr(tool, "__name__", None) or "")
+
+
+def _apply_execution_policy(room: str, agent_id: str, agent: Any, policy: Mapping[str, Any]) -> None:
+    """Tighten the room's own copy of a member; the source agent is untouched."""
+    if "max_iterations" in policy:
+        execution = getattr(agent, "execution", None)
+        if execution is None:
+            raise ValueError(f"room {room!r}: member {agent_id!r} has no step budget for max_iterations")
+        # A clone can share its config object with the source agent.
+        agent.execution = copy.copy(execution)
+        agent.execution.max_steps = min(execution.resolved_max_steps(), policy["max_iterations"])
+    if "tools" in policy:
+        # The model provider or an external CLI runs these, so the agent's
+        # allow list never sees the call. Refuse rather than pretend.
+        outside = [
+            attr.lstrip("_") for attr in ("_cli_backend", "web_search", "web_fetch", "claude_memory")
+            if getattr(agent, attr, None)
+        ]
+        tools = getattr(agent, "tools", None) or []
+        for tool in tools if isinstance(tools, (list, tuple)) else ():
+            outside += [
+                str(t.get("type")) for t in (tool if isinstance(tool, list) else [tool])
+                if isinstance(t, dict) and t.get("type") != "function"
+            ]
+        if outside:
+            raise ValueError(
+                f"room {room!r}: execution_policy.tools cannot limit {outside} on member "
+                f"{agent_id!r}; remove them from the agent or drop 'tools'"
+            )
+        # The allow list refuses any other call. Dropping the named tools as well
+        # keeps them out of the model's list; an MCP client has no single name.
+        allowed = frozenset(policy["tools"])
+        own = getattr(agent, "_perm_allow", None)
+        agent._perm_allow = allowed if own is None else frozenset(own) & allowed
+        if isinstance(tools, (list, tuple)):
+            agent.tools = [t for t in tools if _tool_name(t) in allowed | {""}]
+
+
 def build_rooms(
     rooms_cfg: Optional[Mapping[str, Any]],
     agents: Mapping[str, Any],
@@ -605,5 +674,6 @@ def build_rooms(
             routing=(data or {}).get("routing", "mentions"),
             voices=_validate_voices(config.name, (data or {}).get("voices"), config.roster),
             voice_sender=voice_sender,
+            execution_policy=(data or {}).get("execution_policy"),
         )
     return rooms

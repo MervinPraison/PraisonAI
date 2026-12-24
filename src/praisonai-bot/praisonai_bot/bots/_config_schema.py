@@ -1225,7 +1225,8 @@ class GatewayConfigSchema(BaseModel):
     # (``agents:``/``roster:``, ``max_rounds``, ``max_messages``, ``lead``) is
     # parsed by core ``RoomConfig.from_dict`` and bound like an agent via
     # ``room:<name>``. ``voices: {member: channel}`` posts each member's turn
-    # through that channel's bot.
+    # through that channel's bot. ``execution_policy: {max_iterations, tools}``
+    # limits every member turn.
     rooms: Optional[Dict[str, Dict[str, Any]]] = None
 
     # Downstream MCP tool servers (Issue #6004). Each ``mcp_servers.<name>``
@@ -1254,13 +1255,14 @@ class GatewayConfigSchema(BaseModel):
         """Reject an unbuildable room at load time, naming it (Issue #5768)."""
         if v:
             from praisonaiagents.rooms import RoomConfig
-            from ._room import _validate_routing, _validate_voices
+            from ._room import _validate_execution_policy, _validate_routing, _validate_voices
 
             for name, data in v.items():
                 try:
                     config = RoomConfig.from_dict(str(name), data or {})
                     _validate_routing((data or {}).get("routing", "mentions"))
                     _validate_voices(config.name, (data or {}).get("voices"), config.roster)
+                    _validate_execution_policy((data or {}).get("execution_policy"))
                 except (TypeError, ValueError) as e:
                     raise ValueError(f"rooms.{name}: {e}") from e
         return v

@@ -92,7 +92,9 @@ def make_reply(room: Any, post: TurnPoster) -> Callable[[Any], Awaitable[None]]:
     busy: dict[str, int] = {}  # id -> requests running or waiting on its lock
 
     def fresh() -> Any:
-        return GatewayRoom(room.config, room.agents, routing=room.routing)
+        return GatewayRoom(
+            room.config, room.agents, routing=room.routing, execution_policy=room.execution_policy
+        )
 
     async def run(team: Any, text: str) -> None:
         spoke = False

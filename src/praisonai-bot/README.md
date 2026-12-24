@@ -90,7 +90,19 @@ not sent again (a send cut off by the timeout may still repeat once). Other path
 combined reply as before.
 
 Cap each member with the SDK's own limits on its agent: `max_budget` (USD,
-counted per agent copy until restart) and `max_execution_time` (seconds per turn). A cron schedule can take
+counted per agent copy until restart) and `max_execution_time` (seconds per turn).
+To limit every member of a room at once, add an `execution_policy`. It can only
+tighten a member's own settings, and applies in this room only:
+
+```yaml
+rooms:
+  team:
+    agents: [lead, researcher, writer]
+    execution_policy: {max_iterations: 6, tools: [internet_search]}
+```
+
+`max_iterations` caps tool-loop steps per member turn. `tools` lists the only
+function names members may call (`[]` for none). A cron schedule can take
 `tz:` so its times are local to that zone. See
 [`examples/yaml/team-chat.yaml`](../../examples/yaml/team-chat.yaml)
 for four Telegram bots in one group and a 07:00 briefing.
