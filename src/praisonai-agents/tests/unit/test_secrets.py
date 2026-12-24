@@ -500,3 +500,35 @@ def test_redaction_time_grows_linearly():
     for unit in ("password", "password= ", 'password="\\', "token: ", "eyJaaaaaaaaa.", "://a:b", "://a:b@", "://a:[REDACTED]@", "@db,me@example.com", "'://a'b:c'@", "a", " ",
                  'password=" b"', '\\"', "password=' b"):
         assert seconds(unit, 400_000) < 40 * seconds(unit, 40_000) + 0.2, unit
+
+
+def test_every_credential_shape_has_its_start_listed():
+    import re
+
+    from praisonaiagents import secrets
+
+    samples = [
+        "sk-ab**cd", "sk-" + "a1" * 10, "AKIA" + "A1" * 8, "ghp_" + "a1" * 10, "github_pat_" + "a1" * 12,
+        "AIza" + "a" * 35, "xoxb-" + "1" * 12, "Bearer " + "a1" * 10, "eyJ" + "a" * 9 + ".b." + "c" * 9,
+        "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----",
+    ]
+    assert len(samples) == len(secrets._CREDENTIAL_SHAPE_PATTERNS)
+    for pattern, sample in zip(secrets._CREDENTIAL_SHAPE_PATTERNS, samples):
+        assert re.match(pattern, sample), pattern
+        assert re.match(secrets._CREDENTIAL_START_PATTERN, sample), pattern
+
+
+def test_assignments_are_found_as_by_a_search_of_the_whole_text():
+    import random
+    import re
+
+    from praisonaiagents import secrets
+
+    rng = random.Random(7)
+    words = ["password", "PassPhrase", "passcode", "pwd", "secret", "token", "Authorization", "private-key",
+             "encryption key", "master_key", "\u017fecret", "to\u212aen", "=", ":", ": ", " := ", '": "', "\\\": \\\"", "='",
+             ": str = '", "s", "_", " ", "\n", ",", "'", "Bearer ", FAKE, "a.b", "(", ")", "[REDACTED]", "@", "\u00e9"]
+    for _ in range(5000):
+        text = "".join(rng.choice(words) for _ in range(rng.randrange(2, 14)))
+        assert secrets._mask_assignments(text) == re.sub(
+            secrets._ASSIGNMENT_PATTERN, secrets._mask_assignment, text), text

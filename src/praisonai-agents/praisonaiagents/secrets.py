@@ -365,6 +365,12 @@ _CREDENTIAL_SHAPE_PATTERNS = (
     r"|(?=-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----))",
 )
 
+# How each of the patterns above starts. Text without any of these is not searched
+# for them, so a new pattern needs its start here as well.
+_CREDENTIAL_START_PATTERN = (
+    r"s(?<=\bs)k-|A(?:KIA|Iza)|g(?:h[pousr]_|ithub_pat_)|xox[baprs]-|Bearer\s|eyJ|-----BEGIN "
+)
+
 _credential_shape_re = None
 
 
@@ -402,9 +408,9 @@ _LOCAL_HOST_PATTERN = r"(?i)(?:localhost|127\.0\.0\.1|\[::1\])(?![\w-]|\.\w)"
 # closing quote, or to the end of the line if the text was cut off. A type may
 # stand between: ``name: Optional[str] = "value"``. A bare value may be a URL
 # whose password is masked already.
-_ASSIGNMENT_PATTERN = r"""(?ix)
-    (?P<key> pass(?:word|wd|phrase|code) | pwd | secret | token | authorization
-        | (?:api|access|secret|private|signing|encryption|account|master|auth)[ _-]?key )
+_NAME_PATTERN = r"""(?ix) (?P<key> pass(?:word|wd|phrase|code) | pwd | secret | token | authorization
+        | (?:api|access|secret|private|signing|encryption|account|master|auth)[ _-]?key )"""
+_ASSIGNMENT_PATTERN = _NAME_PATTERN + r"""
     (?P<sep> \\{0,3}["']? (?:[ \t]*:[ \t]*
             (?-i:str|bytes|[A-Z]\w*)(?:\[[\w.,|\[\]\ ]{0,60}\])?(?:[ \t]*\|[ \t]*None)?
             (?=[ \t]*=[ \t]*[bruf]{0,2}["']))? [ \t]* (?:=>|:=|[:=]) [ \t]*
@@ -412,6 +418,14 @@ _ASSIGNMENT_PATTERN = r"""(?ix)
     (?: (?P<q>["']) (?P<quoted>(?:(?!(?P=q))[^\\\r\n]|\\.)*) (?:(?P=q)|(?=[\\\r\n]|\Z))
       | (?P<eq>\\{1,3}["']) (?P<escaped>[^\r\n]*?) (?:(?P=eq)|(?=[\r\n]|\Z))
       | (?P<bare>[^\s"'`<>,;&()\[\]{}\\=](?:[^\s"'`<>,;&()\[\]{}\\]|(?<=:)\[REDACTED\](?=@))*) )"""
+
+# The last letter of such a name, before the separator. Few places in a text match,
+# and they are found much faster than by a search for the whole assignment.
+_NAME_END_PATTERN = (
+    r"""[dDeEtTnNyY](?=\\{0,3}["']?[ \t]*[:=])"""
+    r"(?i:(?<=word)|(?<=wd)|(?<=phrase)|(?<=code)|(?<=secret)|(?<=token)|(?<=authorization)|(?<=key))"
+)
+_WHOLE_NAME_PATTERN, _LONGEST_NAME = _NAME_PATTERN + r"\Z", len("encryption_key")
 
 # Values that stand for a credential: empty, a template, a variable or a type.
 # Also what follows a string that ends in ``password: "``, such as ``", 5]``.
@@ -523,6 +537,22 @@ def _mask_assignment(match) -> str:
     return match[0][:start] + mask + match[0][end:]
 
 
+def _mask_assignments(text: str) -> str:
+    """The same as ``re.sub(_ASSIGNMENT_PATTERN, _mask_assignment, text)``, but faster."""
+    import re
+
+    parts, done = [], 0
+    for last in re.finditer(_NAME_END_PATTERN, text):
+        if last.start() < done:  # inside the previous value
+            continue
+        found = re.compile(_WHOLE_NAME_PATTERN).search(text, max(done, last.end() - _LONGEST_NAME), last.end())
+        match = found and re.compile(_ASSIGNMENT_PATTERN).match(text, found.start())
+        if match:
+            parts += text[done:match.start()], _mask_assignment(match)
+            done = match.end()
+    return "".join(parts) + text[done:] if parts else text
+
+
 def redact_outbound(text: str, *, assignments: bool = False) -> str:
     """Scrub secrets from text on its way to a chat user (safe-by-default).
 
@@ -545,11 +575,13 @@ def redact_outbound(text: str, *, assignments: bool = False) -> str:
     try:
         import re
 
-        text = _get_credential_shape_re().sub(_REDACTED, text)
+        shapes = _get_credential_shape_re()
+        if re.search(_CREDENTIAL_START_PATTERN, text):
+            text = shapes.sub(_REDACTED, text)
         if "://" in text and "@" in text:
             text = re.sub(_URL_PASSWORD_PATTERN, _mask_url_password, text)
         if assignments:
-            text = re.sub(_ASSIGNMENT_PATTERN, _mask_assignment, text)
+            text = _mask_assignments(text)
     except Exception:  # pragma: no cover — never block delivery on a regex bug
         logger.debug("Credential-shape redaction failed; only registered secrets "
                      "were masked", exc_info=True)
