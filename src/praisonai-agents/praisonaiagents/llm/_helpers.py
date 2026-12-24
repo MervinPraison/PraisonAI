@@ -20,10 +20,18 @@ class _RequestLimitCancelled(CancelledError):
 _captured_tool_turns = ContextVar("praisonai_captured_tool_turns", default=None)
 
 
+class _CapturedToolTurns(list):
+    """``(response, tool turns)`` pairs of one completion."""
+
+    def __init__(self):
+        super().__init__()
+        self.steering = []  # notes taken from the queue by a tool loop that has not answered yet
+
+
 @contextmanager
 def _capture_tool_turns(enabled=True):
     """Collect tool turns for one completion without modifying the response."""
-    captured = []
+    captured = _CapturedToolTurns()
     token = _captured_tool_turns.set(captured if enabled else None)
     try:
         yield captured

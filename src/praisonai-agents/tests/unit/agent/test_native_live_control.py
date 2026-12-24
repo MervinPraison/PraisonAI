@@ -131,6 +131,35 @@ def test_steering_survives_the_fallback_to_a_plain_request(stub):
     assert str(_messages(-1)).count("focus on cost") == str(agent.chat_history).count("focus on cost") == 1
 
 
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_a_note_sent_with_a_failed_request_is_sent_again(stub, monkeypatch, mode):
+    """The agent's own retry starts the loop again, after the note has left the queue."""
+    from praisonaiagents.agent.retry_utils import RetryBackoffConfig
+    from praisonaiagents.llm.openai_client import OpenAIClient
+    create, sent = OpenAIClient.acreate_completion, []
+
+    class RateLimited(Exception):
+        status_code = 429
+
+    async def flaky(self, *args, **kwargs):
+        sent.append(str(kwargs["messages"]))
+        if len(sent) == 1:
+            raise RateLimited("rate limit exceeded")
+        return await create(self, *args, **kwargs)
+
+    monkeypatch.setattr(OpenAIClient, "acreate_completion", flaky)
+    agent = _steered_agent(stub, ["use euros"], retry=RetryBackoffConfig(max_retries=2, base_delay=0.001, max_delay=0.002))
+    agent.steer("first")  # chat() folds this one into the prompt
+    agent.steer("focus on cost")
+    assert _turn(agent, mode) == "hello"
+    assert [s.count("focus on cost") for s in sent] == [1, 1, 1]
+    for note in ("focus on cost", "use euros"):
+        assert str(agent.chat_history).count(note) == 1
+    # Delivered: the next turn has it from the history only.
+    _turn(agent, mode, "next")
+    assert sent[-1].count("focus on cost") == 1
+
+
 def test_streamed_image_prompt_keeps_a_note_in_the_fallback(stub):
     STATE["reject_stream"] = True
     agent = _agent(ROUTE, stub, message_steering=True)
