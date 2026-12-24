@@ -17,6 +17,8 @@
  *   }
  */
 
+import { isSchemaObject, toToolParameters } from '../schema/to-json-schema';
+
 export interface ToolResult<T = any> {
   output: T;
   success: boolean;
@@ -42,6 +44,20 @@ export interface ToolParameters {
   required?: string[];
 }
 
+/** Converted schemas of class-based tools, so each is converted once and not on every read. */
+const converted = new WeakMap<object, ToolParameters>();
+
+function parametersOf(tool: { name: string; parameters?: any }): ToolParameters {
+  const source = tool.parameters;
+  if (!isSchemaObject(source)) return toToolParameters(source, `Tool '${tool.name}'`);
+  let parameters = converted.get(source);
+  if (!parameters) {
+    parameters = toToolParameters(source, `Tool '${tool.name}'`) as ToolParameters;
+    converted.set(source, parameters);
+  }
+  return parameters;
+}
+
 /**
  * Abstract base class for all PraisonAI tools.
  * 
@@ -60,8 +76,8 @@ export abstract class BaseTool<TParams = any, TResult = any> {
   /** Tool version string */
   version: string = '1.0.0';
   
-  /** JSON Schema for parameters */
-  parameters?: ToolParameters;
+  /** Parameters: JSON Schema, or a zod schema (zod 3 or 4) */
+  parameters?: ToolParameters | any;
 
   /**
    * Execute the tool with given arguments.
@@ -101,9 +117,14 @@ export abstract class BaseTool<TParams = any, TResult = any> {
       function: {
         name: this.name,
         description: this.description,
-        parameters: this.parameters || { type: 'object', properties: {}, required: [] }
+        parameters: parametersOf(this)
       }
     };
+  }
+
+  /** The schema an Agent sends to the model (same as {@link getSchema}). */
+  toOpenAITool(): { type: string; function: any } {
+    return this.getSchema();
   }
 
   /**
@@ -172,14 +193,25 @@ export const validate_tool = validateTool;
 export function createTool<TParams = any, TResult = any>(config: {
   name: string;
   description: string;
-  parameters?: ToolParameters;
+  /** JSON Schema, or a zod schema (zod 3 or 4) */
+  parameters?: ToolParameters | any;
   run: (params: TParams) => Promise<TResult> | TResult;
 }): BaseTool<TParams, TResult> {
+  const parameters: ToolParameters | undefined =
+    config.parameters && toToolParameters(config.parameters, `Tool '${config.name}'`);
+  const getSchema = () => ({
+    type: 'function' as const,
+    function: {
+      name: config.name,
+      description: config.description,
+      parameters: parameters || { type: 'object', properties: {}, required: [] }
+    }
+  });
   return {
     name: config.name,
     description: config.description,
     version: '1.0.0',
-    parameters: config.parameters,
+    parameters,
     run: config.run,
     execute: async (params: TParams) => config.run(params),
     safeRun: async (params: TParams) => {
@@ -190,14 +222,8 @@ export function createTool<TParams = any, TResult = any>(config: {
         return { output: null as any, success: false, error: error.message };
       }
     },
-    getSchema: () => ({
-      type: 'function' as const,
-      function: {
-        name: config.name,
-        description: config.description,
-        parameters: config.parameters || { type: 'object', properties: {}, required: [] }
-      }
-    }),
+    getSchema,
+    toOpenAITool: getSchema,
     validate: () => true,
     toString: () => `Tool(name='${config.name}')`
   } as BaseTool<TParams, TResult>;

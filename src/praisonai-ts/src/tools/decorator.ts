@@ -14,6 +14,7 @@ import {
   type ToolGuardrailSpec,
 } from '../guardrails/tool-guardrails';
 import { ToolValidationError } from './base';
+import { toToolParameters } from '../schema/to-json-schema';
 
 export interface ToolParameters {
   type: 'object';
@@ -242,7 +243,9 @@ export class FunctionTool<TParams = any, TResult = any> {
     // the tool schema the model reads, so a different wording is a different
     // prompt.
     this.description = config.description || `Tool: ${config.name}`;
-    this.parameters = this.normalizeParameters(config.parameters);
+    // Converted here, once, so a turn never pays for it and a bad schema fails
+    // where the tool is written.
+    this.parameters = toToolParameters(config.parameters, `Tool '${config.name}'`);
     this.category = config.category;
     this.executeFn = config.execute;
     this.version = config.version ?? '1.0.0';
@@ -268,70 +271,6 @@ export class FunctionTool<TParams = any, TResult = any> {
       return typeof this.restartSafe === 'boolean' ? this.restartSafe : false;
     }
     return isReadOnlyToolName(this.name);
-  }
-
-  private normalizeParameters(params: any): ToolParameters {
-    if (!params) {
-      return { type: 'object', properties: {}, required: [] };
-    }
-
-    // Check if it's a Zod schema
-    if (params && typeof params.parse === 'function' && typeof params._def === 'object') {
-      return this.zodToJsonSchema(params);
-    }
-
-    // Already a JSON schema
-    return params;
-  }
-
-  private zodToJsonSchema(zodSchema: any): ToolParameters {
-    // Basic Zod to JSON Schema conversion
-    // For full support, use zod-to-json-schema package
-    const def = zodSchema._def;
-
-    if (def.typeName === 'ZodObject') {
-      const properties: Record<string, any> = {};
-      const required: string[] = [];
-
-      for (const [key, value] of Object.entries(def.shape())) {
-        const fieldDef = (value as any)._def;
-        properties[key] = this.zodFieldToJsonSchema(fieldDef);
-
-        // Check if field is required (not optional)
-        if (fieldDef.typeName !== 'ZodOptional' && fieldDef.typeName !== 'ZodDefault') {
-          required.push(key);
-        }
-      }
-
-      return { type: 'object', properties, required };
-    }
-
-    return { type: 'object', properties: {}, required: [] };
-  }
-
-  private zodFieldToJsonSchema(def: any): any {
-    const typeName = def.typeName;
-
-    switch (typeName) {
-      case 'ZodString':
-        return { type: 'string', description: def.description };
-      case 'ZodNumber':
-        return { type: 'number', description: def.description };
-      case 'ZodBoolean':
-        return { type: 'boolean', description: def.description };
-      case 'ZodArray':
-        return { type: 'array', items: this.zodFieldToJsonSchema(def.type._def) };
-      case 'ZodEnum':
-        return { type: 'string', enum: def.values };
-      case 'ZodOptional':
-        return this.zodFieldToJsonSchema(def.innerType._def);
-      case 'ZodDefault':
-        const inner = this.zodFieldToJsonSchema(def.innerType._def);
-        inner.default = def.defaultValue();
-        return inner;
-      default:
-        return { type: 'string' };
-    }
   }
 
   // ---------------------------------------------------------------- availability
