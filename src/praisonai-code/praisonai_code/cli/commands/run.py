@@ -2118,6 +2118,7 @@ def run_main(
             approve_all_tools=approve_all_tools,
             approval_timeout=approval_timeout,
             invocation_permissions=flag_rules,
+            config_permissions=_apply_config_defaults(None, None, None)[2],
             continue_session=continue_session,
             session=session,
             create_session=create_session,
@@ -3652,8 +3653,11 @@ def _run_custom_agent(
     instructions: Optional[List[str]] = None,
     *,
     create_session: bool = False,
+    config_permissions: Optional[dict] = None,
 ):
     """Run a custom agent definition."""
+    import sys
+
     output = get_output_controller()
     
     try:
@@ -3716,12 +3720,13 @@ def _run_custom_agent(
         if verbose and "output" not in agent_config:
             agent_config["output"] = "verbose"
         
-        # Resolve per-agent permissions (from definition) layered with
-        # invocation flags. Precedence: invocation flags > agent definition.
+        # Resolve per-agent permissions (from definition) layered with the config's
+        # rules and invocation flags. For the same pattern: flags > config > definition.
         agent_permissions = agent_config.pop("permissions", None) or {}
-        merged_permissions = dict(agent_permissions)
-        if invocation_permissions:
-            merged_permissions.update(invocation_permissions)
+        merged_permissions = {
+            **agent_permissions, **(config_permissions or {}), **(invocation_permissions or {})}
+        # Calls that the config's rules leave open are asked about as in a run without rules.
+        config_only = approval is None and not (agent_permissions or invocation_permissions)
         
         if merged_permissions:
             from praisonai_code.cli.features._approval_bridge import resolve_approval_config
@@ -3738,11 +3743,14 @@ def _run_custom_agent(
             agent_config["approval"] = resolve_approval_config(
                 approval or "console",
                 all_tools=approve_all_tools,
-                timeout=approval_timeout,
-                non_interactive=approval is None and not has_ask_rules,
+                timeout=approval_timeout or ("none" if config_only else None),
+                non_interactive=approval is None and not has_ask_rules and not config_only,
                 permissions_config=merged_permissions,
                 ready_answers_only=approval is None,
+                implied_by_rules=config_only,
             )
+            if config_only and sys.stdin and sys.stdin.isatty():
+                agent_config["approval"].backend.default_prompt = True
         elif approval:
             from praisonai_code.cli.features._approval_bridge import resolve_approval_config
             agent_config["approval"] = resolve_approval_config(

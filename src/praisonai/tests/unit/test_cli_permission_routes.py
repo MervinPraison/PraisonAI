@@ -1,5 +1,6 @@
 """Every CLI route that builds an agent applies the user's permission rules."""
 
+import io
 import sys
 
 import pytest
@@ -302,6 +303,44 @@ def test_text_run_marks_a_console_that_only_rules_imply_off_a_terminal(built, mo
     backend = built[0]._approval_backend
     assert backend.non_interactive is not terminal and backend.default_prompt is True
     assert backend.implied_by_rules is not terminal
+
+
+@pytest.mark.parametrize("config, own, flags, expected", [
+    ({"bash:*": "allow"}, {}, [], {"bash:*": "allow"}),
+    ({"bash:*": "allow", "web:*": "deny"}, {"bash:*": "deny", "read:*": "ask"}, ["--allow", "web:*"],
+     {"bash:*": "allow", "read:*": "ask", "web:*": "allow"}),
+])
+def test_a_named_agent_gets_config_rules_under_flags(built, tmp_path, monkeypatch, config, own, flags, expected):
+    import yaml
+
+    (tmp_path / "home/.praisonai/config.yaml").write_text(yaml.dump({"permissions": config}))
+    (tmp_path / "work/.praisonai/agents/r.md").write_text(
+        f"---\n{yaml.dump({'name': 'r', 'permission': own} if own else {'name': 'r'})}---\nread")
+    result = _invoke(monkeypatch, ["run", *flags, "--agent", "r", "go"])
+    assert built, result.output
+    assert built[0]._approval_permissions == expected
+
+
+def test_config_rules_leave_other_calls_of_a_named_agent_open(built, files, monkeypatch):
+    (files / "home/.praisonai/config.yaml").write_text(RULE)
+    _invoke(monkeypatch, ["run", "--agent", "r", "go"])
+    backend = built[0]._approval_backend
+    assert not backend.non_interactive and backend.ready_answers_only and backend.implied_by_rules
+
+
+ALLOW_ROUTES = [["workflow", "run", "w.yaml"], ["loop", "-n", "1", "go"], ["code", "-p", "go"], ["chat", "go"],
+                ["run", "--agent", "r", "go"], ["run", "agents.yaml"], ["run", "go"]]
+
+
+@pytest.mark.parametrize("pattern", ["write:*", "write_file", "tool:write_file"])
+@pytest.mark.parametrize("argv", ALLOW_ROUTES, ids=" ".join)
+def test_a_config_allow_answers_the_approval_of_a_write(built, files, monkeypatch, argv, pattern):
+    (files / "home/.praisonai/config.yaml").write_text(f'permissions:\n  "{pattern}": allow\n')
+    result = _invoke(monkeypatch, argv)
+    assert built, result.output
+    call = ("write_file", {"filepath": "out.txt", "content": "x"})
+    monkeypatch.setattr("sys.stdin", io.StringIO())
+    assert built[0]._resolve_approval_decision(*call).approved is True
 
 
 @pytest.mark.parametrize("argv", [["run", "go"], ["workflow", "run", "w.yaml"], ["chat", "go"]], ids=" ".join)
