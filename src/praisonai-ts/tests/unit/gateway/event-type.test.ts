@@ -34,6 +34,7 @@ const PYTHON_EVENT_TYPES: Array<[string, string]> = [
   ['HEALTH', 'health'],
   ['ERROR', 'error'],
   ['BROADCAST', 'broadcast'],
+  ['GATEWAY_DRAINING', 'gateway_draining'],
   ['PING', 'ping'],
   ['PONG', 'pong'],
   ['CHANNEL_SUBSCRIBE', 'channel_subscribe'],
@@ -57,7 +58,7 @@ describe('GatewayEventType', () => {
   it('has exactly the Python members with the Python string values', () => {
     const entries = Object.entries(GatewayEventType) as Array<[string, string]>;
     expect(entries).toEqual(PYTHON_EVENT_TYPES);
-    expect(entries).toHaveLength(43);
+    expect(entries).toHaveLength(44);
   });
 
   it('every member is a string value (Python str, Enum) and values are unique', () => {

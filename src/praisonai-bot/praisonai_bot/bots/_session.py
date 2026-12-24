@@ -28,7 +28,7 @@ import weakref
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 from .._lockmap import LockMap
 from ._model_override import (
     MODEL_OVERRIDE_METADATA_KEY,
@@ -395,6 +395,9 @@ class BotSessionManager:
         # Run timeout and active run tracking for cancellation support
         self._run_timeout = run_timeout
         self._active_runs: Dict[str, Any] = {}  # user_id -> InterruptController
+        # id(controller) -> (controller, raw platform sender id, chat id). One entry
+        # per run: two runs of one sender can share a key in ``_active_runs``.
+        self._run_origins: Dict[int, Tuple[Any, str, str]] = {}
         # In-run progress liveness (Issue #2393): wall-clock timestamp of the
         # most recent real run progress (run start, streamed token/draft edit,
         # tool event). Channel health reads this via ``last_run_progress`` so a
@@ -2042,6 +2045,29 @@ class BotSessionManager:
                 logger.debug("Failed to register outbound messenger: %s", e)
                 _clear_messenger = None  # type: ignore[assignment]
 
+        # Issue #7862: with an identity resolver, long-term memory follows the
+        # person across platforms, as the session does. A shared group session
+        # (per_chat) keeps memories of its own: its transcript mixes speakers, and
+        # a fact told in private must not surface in the group, nor the reverse.
+        # Not read from the session context: its unified id is also set without a
+        # resolver, where memory stays the agent's own.
+        _memory_scope = None
+        if self._identity_resolver is not None:
+            try:
+                from praisonaiagents.memory.scope import memory_user_scope
+
+                _memory_scope = memory_user_scope(self._storage_key(user_id, **route))
+                _memory_scope.__enter__()
+            except ImportError:
+                # Core 1.9.12 and older, which the dependency floor admits,
+                # lack the seam: the turn runs, memory stays per agent.
+                if not getattr(self, "_warned_memory_scope", False):
+                    self._warned_memory_scope = True
+                    logger.warning(
+                        "Long-term memory is not linked across platforms: "
+                        "upgrade praisonaiagents to a release after 1.9.12"
+                    )
+
         # Initialize result variable
         result: Optional[str] = None
         claim_ctx = None
@@ -2214,6 +2240,9 @@ class BotSessionManager:
                             controller = InterruptController() if InterruptController else None
                             if controller:
                                 self._active_runs[storage_key] = controller
+                                self._run_origins[id(controller)] = (
+                                    controller, str(user_id), str(chat_id)
+                                )
                             # Prompt-cache-stability contract (Issue #3352): now
                             # that the per-turn tool/model swaps are applied, meter
                             # whether this turn's cached prompt prefix drifted from
@@ -2461,6 +2490,7 @@ class BotSessionManager:
                                             d_restore_tools()
                                         if d_restore_model is not None:
                                             d_restore_model()
+                                        self._run_origins.pop(id(d_controller), None)
                                         if (
                                             d_controller
                                             and self._active_runs.get(d_storage_key)
@@ -2502,6 +2532,11 @@ class BotSessionManager:
                                 # applied a per-user override for this turn.
                                 if _restore_model is not None:
                                     _restore_model()
+                                # cancel_runs_where() takes the entry of a run whose
+                                # answer must not be sent.
+                                _answer_dropped = bool(controller) and (
+                                    self._run_origins.pop(id(controller), None) is None
+                                )
                                 # Clean up active run tracking only if this
                                 # turn's controller is still the registered one.
                                 if (
@@ -2513,6 +2548,10 @@ class BotSessionManager:
                     finally:
                         if not _deferred_agent_cleanup:
                             agent_lock.release()
+
+                    # The model call that was in flight still returned an answer.
+                    if _answer_dropped:
+                        raise InterruptedError("Run cancelled")
 
                     # Persist outside the agent_lock — it's session-scoped and
                     # the agent is no longer touched. ``route`` keys the shared
@@ -2623,6 +2662,11 @@ class BotSessionManager:
                     _clear_ctx(ctx_token)
                 except Exception as e:
                     logger.debug("Failed to clear task-local session context for ctx_token=%r: %s", ctx_token, e)
+            if _memory_scope is not None:
+                try:
+                    _memory_scope.__exit__(None, None, None)
+                except Exception as e:  # pragma: no cover — defensive
+                    logger.debug("Failed to reset memory user scope: %s", e)
             # Issue #2372: clear the per-turn outbound messenger so it never
             # leaks into an unrelated subsequent call sharing the same task.
             if messenger_token is not None and _clear_messenger is not None:
@@ -3181,6 +3225,24 @@ class BotSessionManager:
             controller.request(reason)
             return True
         return False
+
+    def cancel_runs_where(
+        self, should_cancel: Callable[[str, str], bool], reason: str = "user_cancel"
+    ) -> int:
+        """Cancel active runs for which ``should_cancel(sender_id, chat_id)`` holds.
+
+        The sender is the raw platform id, also when the run is keyed by a
+        linked identity or a profile. ``chat()`` raises ``InterruptedError`` for
+        such a run, also when its agent still finishes with an answer. Returns
+        how many were cancelled.
+        """
+        cancelled = 0
+        for key, (controller, sender_id, chat_id) in list(self._run_origins.items()):
+            if should_cancel(sender_id, chat_id):
+                self._run_origins.pop(key, None)
+                controller.request(reason)
+                cancelled += 1
+        return cancelled
 
     def get_active_runs(self) -> List[str]:
         """Get list of user IDs with active runs."""

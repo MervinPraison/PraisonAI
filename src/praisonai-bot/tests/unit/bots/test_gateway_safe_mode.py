@@ -41,7 +41,7 @@ def test_cli_flag_sets_env(monkeypatch):
 
     from praisonai_bot.cli.commands import gateway as gw
 
-    monkeypatch.delenv("PRAISONAI_NO_PLUGINS", raising=False)
+    monkeypatch.setenv("PRAISONAI_NO_PLUGINS", "")  # so that the value the CLI sets is undone
     seen = {}
 
     class _Handler:

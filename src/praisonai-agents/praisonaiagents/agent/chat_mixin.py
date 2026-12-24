@@ -336,7 +336,8 @@ class _TurnCancelToken:
         if self.timed_out:
             return "timeout"
         if self.stopped:
-            return "run abandoned by caller"
+            reasons = (getattr(s, "reason", None) for s in self._stops if s.is_set())
+            return next(filter(None, reasons), "run abandoned by caller")
         return getattr(self._source, "reason", None)
 
     def check(self) -> None:
@@ -599,7 +600,9 @@ class ChatMixin:
         """Return explicit identity filters for a shared memory backend."""
         config = getattr(self, "_memory_config", None)
         scope: Dict[str, Any] = {}
-        user_id = getattr(config, "user_id", None)
+        from ..memory.scope import get_memory_user_id
+
+        user_id = get_memory_user_id(config)
         session_id = getattr(config, "session_id", None)
         if user_id:
             scope["user_id"] = user_id

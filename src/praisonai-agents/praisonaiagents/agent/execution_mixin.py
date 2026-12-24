@@ -269,13 +269,17 @@ class ExecutionMixin:
                 completion_promise = auto_config.get('completion_promise')
                 clear_context = auto_config.get('clear_context', False)
                 
-                return await self.run_autonomous_async(
-                    prompt=prompt,
-                    max_iterations=max_iterations,
-                    timeout_seconds=timeout,
-                    completion_promise=completion_promise,
-                    clear_context=clear_context,
-                )
+                # The scope also stops the achat() turns that the loop starts.
+                from .chat_mixin import _stop_scope
+                cancel = kwargs.get('cancel_token')
+                with _stop_scope(cancel) if cancel is not None else nullcontext():
+                    return await self.run_autonomous_async(
+                        prompt=prompt,
+                        max_iterations=max_iterations,
+                        timeout_seconds=timeout,
+                        completion_promise=completion_promise,
+                        clear_context=clear_context,
+                    )
             else:
                 # Caller mode: single achat() call, wrapper-equivalent
                 import time as time_module
