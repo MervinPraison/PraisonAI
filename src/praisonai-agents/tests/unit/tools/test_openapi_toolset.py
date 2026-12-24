@@ -202,6 +202,39 @@ class TestRelativeServer:
         assert ts.base_url == "https://api.example.com/v1"
 
 
+TEMPLATED_SERVER_SPEC = {
+    "openapi": "3.0.0",
+    "servers": [{
+        "url": "https://{region}.api.example.com/{version}",
+        "variables": {"region": {"default": "eu", "enum": ["eu", "us"]},
+                      "version": {"default": "v2"}}}],
+    "paths": {"/pets": {"get": {"operationId": "listPets"}}},
+}
+
+
+class TestServerVariables:
+    """A templated server URL must be filled in with its variables' defaults."""
+
+    def test_the_defaults_are_substituted_into_the_base_url(self):
+        ts = OpenAPIToolset(spec_dict=TEMPLATED_SERVER_SPEC)
+        assert ts.base_url == "https://eu.api.example.com/v2"
+
+    def test_requests_go_to_the_substituted_host(self):
+        ts = OpenAPIToolset(spec_dict=TEMPLATED_SERVER_SPEC,
+                            auth={"type": "bearer", "token": "T"})
+        req = ts.get_tools()[0].build_request()
+        assert req["url"] == "https://eu.api.example.com/v2/pets"
+
+    def test_a_relative_templated_server_is_resolved_against_the_spec_url(self):
+        spec = {"openapi": "3.0.0",
+                "servers": [{"url": "/{base}",
+                             "variables": {"base": {"default": "v1"}}}],
+                "paths": {}}
+        ts = OpenAPIToolset(spec_dict=spec,
+                            spec_url="https://api.example.com/openapi.json")
+        assert ts.base_url == "https://api.example.com/v1"
+
+
 class TestBodyDoesNotLeakFrameworkArgs:
     """Framework-injected kwargs (idempotency_key) must not reach the body."""
 

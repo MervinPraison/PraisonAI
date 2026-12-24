@@ -430,6 +430,15 @@ class OpenAPIToolset:
             first = servers[0]
             if isinstance(first, dict) and first.get("url"):
                 url = str(first["url"])
+                # Server URLs may be templated ("https://{region}.example.com");
+                # every variable carries a required default, which is what a
+                # client uses when nothing else is chosen.
+                variables = first.get("variables")
+                if isinstance(variables, dict):
+                    for var, info in variables.items():
+                        if isinstance(info, dict) and "default" in info:
+                            url = url.replace("{" + str(var) + "}",
+                                              str(info["default"]))
                 # A spec loaded from a URL may declare a relative server such
                 # as ``/v1``; resolve it against the origin it was fetched from
                 # so generated operations do not produce hostless URLs.
