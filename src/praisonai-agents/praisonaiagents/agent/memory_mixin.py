@@ -1245,11 +1245,12 @@ class MemoryMixin:
                     recent_messages = self._recent_learning_messages()
                     if recent_messages:
                         # Use same extraction as AGENTIC, but don't auto-store
-                        result = learn_manager.process_conversation(
-                            messages=recent_messages,
-                            llm=getattr(self._learn_config, 'llm', None) or self.llm,
-                            extract_only=True,
-                        )
+                        with self._bind_model_middleware():
+                            result = learn_manager.process_conversation(
+                                messages=recent_messages,
+                                llm=getattr(self._learn_config, 'llm', None) or self.llm,
+                                extract_only=True,
+                            )
                         # Move extracted items to pending queue
                         if result:
                             for p in result.get("persona", []):
@@ -1282,10 +1283,11 @@ class MemoryMixin:
             # Process recent conversation (last 2 messages: user + assistant)
             recent_messages = self._recent_learning_messages()
             if recent_messages:
-                learn_manager.process_conversation(
-                    messages=recent_messages,
-                    llm=getattr(self._learn_config, 'llm', None) or self.llm,
-                )
+                with self._bind_model_middleware():
+                    learn_manager.process_conversation(
+                        messages=recent_messages,
+                        llm=getattr(self._learn_config, 'llm', None) or self.llm,
+                    )
         except Exception as e:
             logger.warning("Auto-learning extraction failed for agent %s: %s", getattr(self, "name", None), e)
 
