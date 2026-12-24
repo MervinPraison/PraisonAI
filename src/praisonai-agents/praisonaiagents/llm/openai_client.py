@@ -2739,10 +2739,7 @@ class OpenAIClient:
             def _unless_cancelled(create):
                 """A hook may cancel the turn after the loop's own check."""
                 async def send(**params):
-                    if _is_cancelled():
-                        self._last_stop_reason = "cancelled"
-                        reason = getattr(cancel_token, "reason", None) or "cancelled"
-                        _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
+                    _raise_if_cancelled()
                     return await create(**params)
                 return send
 

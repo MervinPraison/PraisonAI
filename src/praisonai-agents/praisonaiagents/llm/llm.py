@@ -1926,6 +1926,7 @@ Respond with ONLY a valid JSON tool call in this format:
         return None
 
     def _bound_cancel_token(self):
+        """The cancel token of the agent turn this LLM is serving, if it has one."""
         binding = _agent_request_limiter.get()
         return binding[2] if binding is not None and binding[0] is self else None
 
@@ -1934,35 +1935,30 @@ Respond with ONLY a valid JSON tool call in this format:
         if cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)():
             raise _AgentRequestCancelled(getattr(cancel_token, "reason", None) or "user")
 
-    def _turn_token(self):
-        """The cancel token of the agent turn this LLM is serving, if it has one."""
-        binding = _agent_request_limiter.get()
-        return binding[2] if binding is not None and binding[0] is self else None
-
     def _in_turn(self, func, *args, **kwargs):
         """Run a blocking step, but stop waiting for it when the turn must stop."""
-        if self._turn_token() is None:
+        if self._bound_cancel_token() is None:
             return func(*args, **kwargs)
         from ..utils.turn_limit import call
         return call(self._check_bound_request_cancelled, func, *args, **kwargs)
 
     def _sleep_in_turn(self, seconds):
         """Sleep before a retry, but wake when the turn must stop."""
-        if self._turn_token() is None:
+        if self._bound_cancel_token() is None:
             return time.sleep(seconds)
         from ..utils.turn_limit import sleep
         return sleep(self._check_bound_request_cancelled, seconds)
 
     async def _ain_turn(self, awaitable):
         """Async twin of :meth:`_in_turn`; a stopped step is cancelled."""
-        if self._turn_token() is None:
+        if self._bound_cancel_token() is None:
             return await awaitable
         from ..utils.turn_limit import acall
         return await acall(self._check_bound_request_cancelled, awaitable)
 
     def _send_in_turn(self, func, *args, **params):
         """Send one provider request that ends with the turn, reads of a stream included."""
-        token = self._turn_token()
+        token = self._bound_cancel_token()
         if token is None:
             return func(*args, **params)
         from ..utils.turn_limit import LimitedStream, request_timeout, time_left
@@ -1989,7 +1985,7 @@ Respond with ONLY a valid JSON tool call in this format:
     async def _asend_in_turn(self, func, *args, **params):
         """Async twin of :meth:`_send_in_turn`; cancelling closes the connection."""
         result = await self._ain_turn(func(*args, **params))
-        if self._turn_token() is None or not params.get("stream"):
+        if self._bound_cancel_token() is None or not params.get("stream"):
             return result
         from ..utils.turn_limit import LimitedStream
         return LimitedStream(self._check_bound_request_cancelled, result)

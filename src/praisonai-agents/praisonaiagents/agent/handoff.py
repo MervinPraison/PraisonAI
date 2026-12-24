@@ -701,12 +701,11 @@ class Handoff:
             target_model_ref,
             _get_handoff_depth(),
         )
-        from .chat_mixin import _record_turns
+        from .chat_mixin import _chat_or_raise_if_cut
 
         def _call():
-            with _record_turns() as turns:
-                response = self.agent.chat(prompt, tools=effective_tools)
-            return self._raise_if_target_failed(response, turns)
+            return self._raise_if_target_failed(
+                _chat_or_raise_if_cut(self.agent, prompt, tools=effective_tools))
 
         return self._run_with_limits(source_agent, _call, prior_messages)
 
@@ -819,17 +818,13 @@ class Handoff:
             raise outcome["error"]
         return outcome["response"]
 
-    def _raise_if_target_failed(self, response: Any, turns: Any = ()) -> Any:
+    def _raise_if_target_failed(self, response: Any) -> Any:
         """Re-raise the target's failed turn so every caller reports failure.
 
         ``chat()``/``achat()`` return None and keep the cause on
         ``agent._last_error`` when the LLM call fails; treating that as a
-        successful handoff hid the failure from the source agent. A turn cut
-        by its time limit is a failure too.
+        successful handoff hid the failure from the source agent.
         """
-        from .chat_mixin import _raise_if_cut
-
-        _raise_if_cut(turns, self.agent, response)
         if response is not None:
             return response
         err = getattr(self.agent, '_last_error', None)
@@ -853,19 +848,18 @@ class Handoff:
             target_model_ref,
             _get_handoff_depth(),
         )
-        from .chat_mixin import _record_turns
+        from .chat_mixin import _achat_or_raise_if_cut
 
         async with self._seed_target_history_async(prior_messages):
             async_chat = getattr(self.agent, 'achat', None)
-            with _record_turns() as turns:
-                if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
-                    response = await async_chat(prompt, tools=effective_tools)
-                else:
-                    loop = asyncio.get_running_loop()
-                    response = await loop.run_in_executor(
-                        None, lambda: self.agent.chat(prompt, tools=effective_tools)
-                    )
-            return self._raise_if_target_failed(response, turns)
+            if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
+                response = await _achat_or_raise_if_cut(self.agent, prompt, tools=effective_tools)
+            else:
+                loop = asyncio.get_running_loop()
+                response = await loop.run_in_executor(
+                    None, lambda: self.agent.chat(prompt, tools=effective_tools)
+                )
+            return self._raise_if_target_failed(response)
     
     def _trace_handoff(self, source_agent: 'Agent', context: Optional[Dict[str, Any]], reason: Optional[str] = None) -> None:
         """Record the hand-off on the replay trace (no-op when tracing is off)."""
