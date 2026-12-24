@@ -7652,8 +7652,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     _own_messages.append(message)
 
                 def _add_deferred(message):
-                    if self._tool_call_is_stored(message["tool_call_id"]):
-                        _record_own(message, append=self._append_deferred_tool_message)
+                    with self._history_lock:  # a cut turn removes its messages before this or after it
+                        if self._tool_call_is_stored(message["tool_call_id"]):
+                            _record_own(message, append=self._append_deferred_tool_message)
 
                 _deferred = _DeferredResults(_add_deferred)
 

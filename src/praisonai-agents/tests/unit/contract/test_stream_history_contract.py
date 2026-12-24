@@ -394,3 +394,40 @@ def test_an_exit_leaves_no_deferred_result_of_the_open_round(stub, late):  # noq
     if late:
         get_deferred_resolver().resolve(handle, "ready")
     assert agent.chat_history == BEFORE
+
+
+def test_a_late_deferred_result_never_outlives_the_call_a_cut_stream_removes(stub):  # noqa: F811
+    import threading
+
+    from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver
+
+    cancel, checked, removed = InterruptController(), threading.Event(), threading.Event()
+
+    def lookup(query: str):
+        """Look something up."""
+        return DeferredToolResult(handle_id="cut-while-stored", note="started")
+
+    agent = _with_history(_agent("openai_client", stub, tools=[lookup]))
+    is_stored, remove = agent._tool_call_is_stored, agent._remove_from_chat_history
+    job = threading.Thread(target=lambda: get_deferred_resolver().resolve("cut-while-stored", "ready"))
+
+    def slow_check(call_id):
+        stored = is_stored(call_id)
+        checked.set()
+        removed.wait(0.3)  # the stream removes its messages now, if it can
+        return stored
+
+    def remove_after_check(messages):
+        job.start()
+        assert checked.wait(10)
+        remove(messages)
+        removed.set()
+
+    agent._tool_call_is_stored, agent._remove_from_chat_history = slow_check, remove_after_check
+    stream = agent.start("go", stream=True, cancel_token=cancel)
+    next(stream)  # the answer after the tool round
+    cancel.request("stop")
+    with pytest.raises(InterruptedError):
+        list(stream)
+    job.join(10)
+    assert agent.chat_history == BEFORE
