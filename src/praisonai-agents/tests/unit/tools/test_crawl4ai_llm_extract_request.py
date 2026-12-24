@@ -43,6 +43,7 @@ def test_default_provider_runs_luna_without_reasoning(strategy_calls):
     assert sent["llm_config"].provider == "openai/gpt-6-luna"
     assert sent["extra_args"] == {
         "reasoning_effort": "none", "allowed_openai_params": ["reasoning_effort"],
+        "drop_params": True,
     }
 
 

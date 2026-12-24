@@ -610,6 +610,8 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
                 completion_kwargs["temperature"] = self.temperature
                 completion_kwargs["reasoning_effort"] = "none"
                 completion_kwargs["allowed_openai_params"] = ["reasoning_effort"]
+                # A LiteLLM whose model list predates Luna refuses the temperature.
+                completion_kwargs["drop_params"] = True
                 completion_kwargs["max_completion_tokens"] = 2000
             elif is_reasoning_model(self.model):
                 completion_kwargs["max_completion_tokens"] = 2000

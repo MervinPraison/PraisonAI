@@ -273,6 +273,8 @@ class TestVisionAgentRequest:
             "max_completion_tokens": 4096,
             "reasoning_effort": "none",
             "allowed_openai_params": ["reasoning_effort"],
+            # LiteLLM 1.101.0 without its online model list refuses a temperature.
+            "drop_params": True,
         }
 
     def test_requested_reasoning_effort_is_kept(self):

@@ -486,6 +486,8 @@ class Crawl4AITools:
                 strategy_kwargs["extra_args"] = {
                     "reasoning_effort": "none",
                     "allowed_openai_params": ["reasoning_effort"],
+                    # A LiteLLM whose model list predates Luna refuses it anyway.
+                    "drop_params": True,
                 }
             
             extraction_strategy = LLMExtractionStrategy(
