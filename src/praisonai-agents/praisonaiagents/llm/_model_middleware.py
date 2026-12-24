@@ -37,7 +37,7 @@ def bind(llm, middleware):
     """
     token = _bound.set((llm, middleware))
     try:
-        yield
+        yield middleware
     finally:
         _bound.reset(token)
 
@@ -72,7 +72,7 @@ def _ends_turn(error):
 
 
 @contextmanager
-def _hooks():
+def _hooks(failures):
     """Run hooks: mark what they raise, so that no layer pays for the request again.
 
     Requests a hook makes itself, even with the agent's own model, do not pass through hooks.
@@ -82,6 +82,7 @@ def _hooks():
             yield
     except Exception as error:
         mark_hook_failure(error)
+        failures.append(error)
         raise
 
 
@@ -96,6 +97,15 @@ def _copied(part):
 
 def _put(obj, name, value):
     obj.__setitem__(name, value) if isinstance(obj, dict) else setattr(obj, name, value)
+
+
+def _charge(raw, other):
+    """Give ``raw``, already reported, the usage of ``other``, the paid reply not reported yet."""
+    if hasattr(raw, "chunks"):
+        raw.chunks = None  # they carry the old usage
+    paid, other = (reply[2] if isinstance(reply, tuple) else reply for reply in (raw, other))
+    if paid is not None:
+        _put(paid, "usage", None if other is None else _get(other, "usage"))
 
 
 class _Made(SimpleNamespace):
@@ -168,16 +178,18 @@ class ModelMiddleware:
 
     ``live``: text reaches the caller as it arrives (``iter_stream``), so a reply can be
     observed but not changed. ``caller``: the thread waiting for a synchronous turn
-    (``run_sync_turn``), where its hooks run.
+    (``run_sync_turn``), where its hooks run. ``unused``: reports a paid reply that the
+    request loop will not see.
     """
 
     helper = False
     caller = None
-    unused = None  # reports a paid reply that the request loop will not see
 
-    def __init__(self, agent, manager, *, live=False):
+    def __init__(self, agent, manager, *, live=False, model=None, unused=None):
         self.agent, self.manager, self.live = agent, manager, live
-        self.model = str(getattr(agent, "llm", "") or "")
+        self.model = str(model or getattr(agent, "llm", "") or "")
+        self.unused = unused
+        self.failures = []  # what the hooks raised, shared with ``for_helper``
         if live and manager.has_wrap_model_call:
             logger.warning(
                 f"Agent {agent.name}: wrap_model_call middleware is not applied to streamed "
@@ -223,7 +235,7 @@ class ModelMiddleware:
 
     def prepare(self, params):
         """The request as ``before_model`` leaves it."""
-        with _hooks():
+        with _hooks(self.failures):
             return self._sent(params, self.manager.run_before_model(self._request(params)))
 
     def _settle(self, response, last, shape):
@@ -255,17 +267,21 @@ class ModelMiddleware:
         ``unused`` is told of each paid reply that is not returned, and may raise when that
         spends the budget.
         """
-        last = failed = None
+        last = failed = failed_after = None
+        reported = []
         unused = unused or self.unused
 
         def drop_last():
             nonlocal last
             reply, last = last, None
             if reply is not None and unused is not None:
+                reported.append(reply.extra["raw"])
                 unused(reply.extra["raw"])
 
         def call(request):
             nonlocal last, failed
+            if failed_after is not None:
+                raise failed_after
             if failed is not None and _ends_turn(failed):
                 raise failed
             try:
@@ -276,18 +292,31 @@ class ModelMiddleware:
                 raise
             last, failed = self._reply(raw, shape), None
             return last
+
+        def after(response):
+            nonlocal failed_after
+            try:
+                return self.manager.run_after_model(response)
+            except Exception as error:
+                failed_after = error  # no wrapper may pay for this request again
+                raise
         try:
             with bind(None, None):  # a hook's own requests do not pass through hooks
-                response = self.manager.execute_model_call(self._request(params), call)
+                response = self.manager.execute_model_call(self._request(params), call, after)
         except Exception as error:
             if failed is None:  # not the provider's error, nor a hook's report of it
                 mark_hook_failure(error)
+                self.failures.append(error)
                 with suppress(BudgetExceededError):  # the hook's error ends the turn already
                     drop_last()
             raise
         finally:
             if failed is not None and _ends_turn(failed):
                 raise failed
+        raw = getattr(response, "extra", {}).get("raw")
+        if any(raw is reply for reply in reported):
+            # The wrapper chose an earlier reply, and the request loop reports what it gets.
+            _charge(raw, last and last.extra["raw"])
         return self._settle(response, last, shape)
 
     async def _on_worker(self, chain):
@@ -310,11 +339,17 @@ class ModelMiddleware:
     async def arun(self, params, send, shape=_Chat, unused=None):
         return await self._on_worker(lambda submit: self.run(params, lambda sent: submit(send(sent)), shape, unused))
 
-    def observe(self, raw, shape=_Chat):
+    def observe(self, raw, shape=_Chat, unused=None):
         """Show ``after_model`` a reply the caller already has."""
-        reply = self._reply(raw, shape)
-        with _hooks():
-            response = self.manager.run_after_model(reply)
+        reply, unused = self._reply(raw, shape), unused or self.unused
+        try:
+            with _hooks(self.failures):
+                response = self.manager.run_after_model(reply)
+        except Exception:
+            if raw is not None and unused is not None:
+                with suppress(BudgetExceededError):  # the hook's error ends the turn already
+                    unused(raw)
+            raise
         if getattr(response, "content", response) != reply.extra["_text"]:
             logger.warning(
                 f"Agent {self.agent.name}: an after_model change is not applied to streamed "
@@ -428,7 +463,7 @@ def around_responses(method):
 
         def live():
             result = yield from send(middleware.prepare(request))
-            middleware.observe(result, shape)
+            middleware.observe(result, shape, unused)
             return result
         return live() if inspect.isgeneratorfunction(method) else run(middleware, request, send, shape, unused)
     return call

@@ -9,8 +9,10 @@ import itertools
 import os
 import signal
 import sqlite3
+import sys
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -18,10 +20,11 @@ from praisonaiagents.config.feature_configs import ExecutionConfig, HooksConfig
 from praisonaiagents.errors import BudgetExceededError
 from praisonaiagents.guardrails import LLMGuardrail
 from praisonaiagents.hooks import after_model, before_model, wrap_model_call
+from praisonaiagents.llm.llm import LLM
 from praisonaiagents.tools import tool
 from tests.unit.contract import test_chat_path_contract as contract
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
-    REQUESTS, ROUTES, STATE, _agent, _cells, _turn, stub,
+    REQUESTS, ROUTES, STATE, USAGE_IN, USAGE_OUT, _agent, _cells, _turn, stub,
 )
 from tests.unit.contract.test_model_middleware_paths_contract import NOT_STREAM, redact
 
@@ -128,6 +131,8 @@ def test_interrupt_ends_a_sync_turn_with_hooks(stub, raised_in):
             raise KeyboardInterrupt
         threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
 
+    if raised_in == "wait" and sys.platform == "win32":
+        pytest.skip("os.kill(SIGINT) ends the process on Windows")
     STATE["delay"] = 2.0 if raised_in == "wait" else 0.0
     agent = _agent("openai_client", stub, hooks=[_hook("before", interrupt)])
     started = time.monotonic()
@@ -214,6 +219,177 @@ def test_failed_hook_sends_nothing_again(stub, mode, route, kind, requests, erro
     else:
         assert not answer
     assert len(REQUESTS) == requests
+
+
+# --- every paid reply is counted once --------------------------------------------------------
+
+@pytest.fixture
+def usage_by_request(monkeypatch):
+    """The n-th request costs n times the usual tokens, so counting one twice shows."""
+    send = contract._Handler._send
+
+    def scaled(self, status, body, *args):
+        for name, value in (("prompt_tokens", USAGE_IN), ("input_tokens", USAGE_IN),
+                            ("completion_tokens", USAGE_OUT), ("output_tokens", USAGE_OUT)):
+            body = body.replace(f'"{name}": {value}', f'"{name}": {value * len(REQUESTS)}')
+        if STATE["fail_from"] and len(REQUESTS) >= STATE["fail_from"]:
+            status, body, args = 401, '{"error": {"message": "no"}}', ()
+        return send(self, status, body, *args)
+
+    monkeypatch.setitem(STATE, "fail_from", 0)
+    monkeypatch.setattr(contract._Handler, "_send", scaled)
+
+
+@pytest.mark.usefixtures("usage_by_request")
+@pytest.mark.parametrize("second", ["answers", "fails"])
+@pytest.mark.parametrize("mode,route", NOT_STREAM)
+def test_wrapper_that_keeps_the_first_of_two_replies(stub, mode, route, second):
+    STATE["fail_from"] = 2 if second == "fails" else 0
+
+    @wrap_model_call
+    def ask_twice(request, call_next):
+        first = call_next(request)
+        try:
+            call_next(request)
+        except Exception:
+            assert second == "fails"
+        return first
+
+    agent = _agent(route, stub, hooks=[ask_twice])
+    assert _turn(agent, mode) == "hello"
+    paid = 1 if second == "fails" else 1 + 2
+    assert len(REQUESTS) == 2
+    assert (agent._total_tokens_in, agent._total_tokens_out) == (paid * USAGE_IN, paid * USAGE_OUT)
+
+
+@pytest.mark.parametrize("tools", [False, True], ids=["first", "follow-up"])
+@pytest.mark.parametrize("route", ROUTES)
+def test_stream_counts_the_reply_an_after_model_hook_fails_on(stub, route, tools):
+    seen = []
+
+    def fail_last(_response):
+        seen.append(1)
+        if len(seen) == 1 + tools:
+            raise ValueError("audit failed")
+
+    agent = _agent(route, stub, hooks=[_hook("after", fail_last)], tools=[_lookup] if tools else None)
+    with pytest.raises(ValueError, match="audit failed"):
+        _turn(agent, "stream")
+    assert len(REQUESTS) == 1 + tools
+    assert (agent._total_tokens_in, agent._llm_call_count) == ((1 + tools) * USAGE_IN, 1 + tools)
+
+
+def test_direct_async_request_counts_a_reply_its_wrapper_discards(stub):
+    @wrap_model_call
+    def ask_twice(request, call_next):
+        call_next(request)
+        return call_next(request)
+
+    agent = _agent("openai_client", stub, hooks=[ask_twice])
+    asyncio.run(agent._anative_request(model=agent.llm, messages=[{"role": "user", "content": "go"}]))
+    assert len(REQUESTS) == 2
+    assert agent._total_tokens_in == USAGE_IN  # the caller reports the reply it gets
+
+
+@pytest.mark.parametrize("mode,route", NOT_STREAM)
+def test_hooks_see_the_fallback_model(stub, monkeypatch, mode, route):
+    seen, send, decide = [], contract._Handler._send, LLM.resolve_failover_decision
+    monkeypatch.setattr(LLM, "resolve_failover_decision", lambda *args: replace(decide(*args), backoff_ms=0))
+    for package in ("agent", "llm"):
+        monkeypatch.setattr(f"praisonaiagents.{package}.retry_utils.jittered_backoff", lambda *a, **k: 0.001)
+    monkeypatch.setattr("openai._base_client.INITIAL_RETRY_DELAY", 0.001)
+    monkeypatch.setattr(contract._Handler, "_send", lambda self, status, body, *args: send(
+        self, *((status, body, *args) if REQUESTS[-1][1]["model"] == "gpt-4o"
+                else (503, '{"error": {"message": "overloaded"}}'))))
+
+    agent = _agent(route, stub, hooks=[_hook("before", lambda request: seen.append(request.model))])
+    agent.fallback_models = ["gpt-4o" if route == "openai_client" else "openai/gpt-4o"]
+    assert _turn(agent, mode) == "hello"
+    assert seen[0] == agent.llm and seen[-1] == agent.fallback_models[0]
+
+
+@pytest.mark.parametrize("returns_none", [False, True], ids=["raises", "returns-none"])
+@pytest.mark.parametrize("mode,route", NOT_STREAM)
+def test_wrapper_cannot_ask_again_after_an_after_model_failure(stub, mode, route, returns_none):
+    calls = []
+
+    @after_model
+    def fail_once(response):
+        calls.append(1)
+        if len(calls) > 1:
+            return response
+        if not returns_none:
+            raise ValueError("audit failed")
+
+    assert not _turn(_agent(route, stub, hooks=[_retry([]), fail_once]), mode)
+    assert (len(REQUESTS), len(calls)) == (1, 1)
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+@pytest.mark.parametrize("cancel_in", ["before", "wrap"])
+def test_hook_that_cancels_the_turn_stops_its_request(stub, mode, cancel_in):
+    class Token:
+        cancelled, reason = False, "user"
+
+        def is_set(self):
+            return self.cancelled
+
+    token = Token()
+
+    def cancel(_request):
+        token.cancelled = True
+
+    client = _agent("openai_client", stub)._openai_client
+    middleware = _agent("openai_client", stub, hooks=[_hook(cancel_in, cancel)])._model_middleware()
+    messages = [{"role": "user", "content": "go"}]
+    options = dict(model="gpt-4o-mini", stream=False, cancel_token=token, _model_middleware=middleware)
+    with pytest.raises(InterruptedError):
+        if mode == "chat":
+            client.chat_completion_with_tools(messages, **options)
+        else:
+            asyncio.run(client.achat_completion_with_tools(messages, **options))
+    assert not REQUESTS
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_verbose_turn_sends_nothing_after_the_budget_is_spent(stub, mode, monkeypatch):
+    @wrap_model_call
+    def ask_twice(request, call_next):
+        call_next(request)
+        return call_next(request)
+
+    agent = _agent("openai_client", stub, hooks=[ask_twice], output="verbose",
+                   execution=ExecutionConfig(max_budget=0.005))
+    monkeypatch.setattr(agent, "_estimate_min_call_cost", lambda *args: 0.0)
+    monkeypatch.setattr(agent, "_calculate_llm_cost",
+                        lambda tokens_in, tokens_out, **_: 0.01 if tokens_in + tokens_out else 0.0)
+    if mode == "chat":
+        with pytest.raises(BudgetExceededError):
+            _turn(agent, mode, stream=False)
+    else:
+        with pytest.warns(FutureWarning, match="BudgetExceededError"):
+            assert _turn(agent, mode, stream=False) is None
+    assert len(REQUESTS) == 1
+
+
+def test_hook_failure_is_found_behind_the_error_that_replaced_it():
+    from praisonaiagents.llm.error_classifier import is_hook_failure, mark_hook_failure
+
+    def replaced(hide):
+        try:
+            try:
+                error = ValueError("context length exceeded")
+                mark_hook_failure(error)
+                raise error
+            except ValueError:
+                if hide:
+                    raise RuntimeError("context limit") from None
+                raise RuntimeError("context limit")
+        except RuntimeError as error:
+            return error
+
+    assert is_hook_failure(replaced(hide=False))
+    assert not is_hook_failure(replaced(hide=True))
 
 
 def test_provider_error_reported_by_a_wrapper_is_still_the_providers(stub):
@@ -511,3 +687,32 @@ def test_idle_turn_loop_threads_end(monkeypatch):
     assert started and not any(t.is_alive() for t in started)
     assert async_bridge._idle_loop_threads == []
     assert async_bridge.CallerThread().run_turn(asyncio.sleep(0, "again")) == "again"
+    for thread in [t for t in threading.enumerate() if t not in before]:
+        thread.join(5)  # it must leave the patched list before that is restored
+
+
+def test_interrupt_before_the_turn_starts_ends_it(monkeypatch):
+    from praisonaiagents.utils import async_bridge
+
+    ran, queued = [], []
+
+    class Inbox:
+        put = staticmethod(queued.append)
+
+    class Jobs:
+        put = staticmethod(lambda job: None)
+
+        def get(self):
+            raise KeyboardInterrupt
+
+    async def turn():
+        ran.append(1)
+
+    monkeypatch.setattr(async_bridge, "_idle_loop_threads", [Inbox()])
+    caller = async_bridge.CallerThread()
+    caller._jobs = Jobs()
+    with pytest.raises(KeyboardInterrupt):
+        caller.run_turn(turn())
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(queued[0][1])
+    assert not ran

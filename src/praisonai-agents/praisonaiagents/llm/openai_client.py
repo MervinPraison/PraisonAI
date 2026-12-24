@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 from pathlib import Path
 
 from .._lazy import LazyModule as _LazyModule, create_lazy_getattr as _create_lazy_getattr
-from ..errors import ToolExecutionError
+from ..errors import BudgetExceededError, ToolExecutionError
 from ..secrets import redact_outbound
 from ..model_harness.guard import check_model_request
 from ..tools.call_executor import _durable_iteration_kwargs
@@ -2645,10 +2645,6 @@ class OpenAIClient:
         # Agent(hooks=[...]) model middleware runs around each request of the loop.
         model_middleware = kwargs.pop("_model_middleware", None)
         stream_request, create_request = self.process_stream_response_async, self.acreate_completion
-        if model_middleware is not None:
-            stream_request = partial(model_middleware.acompletion, stream_request)
-            create_request = partial(model_middleware.acompletion, create_request)
-
         def _wrap_followup(create):
             # Only retry opening the request. Never replay tools or a partial stream.
             async def send(**params):
@@ -2707,6 +2703,20 @@ class OpenAIClient:
                     _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
 
             kwargs["_before_request"] = _before_request
+
+        if model_middleware is not None:
+            def _unless_cancelled(create):
+                """A hook may cancel the turn after the loop's own check."""
+                async def send(**params):
+                    if _is_cancelled():
+                        self._last_stop_reason = "cancelled"
+                        reason = getattr(cancel_token, "reason", None) or "cancelled"
+                        _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
+                    return await create(**params)
+                return send
+
+            stream_request = partial(model_middleware.acompletion, _unless_cancelled(stream_request))
+            create_request = partial(model_middleware.acompletion, _unless_cancelled(create_request))
 
         def _inject_steering(msgs) -> None:
             inject_steering(msgs, steering_drain)
@@ -2826,7 +2836,7 @@ class OpenAIClient:
                     except Exception as e:
                         # The agent retries a failed request itself. Fall back only for a
                         # display fault, a broken stream or a server that rejects streaming.
-                        if is_hook_failure(e) or (
+                        if is_hook_failure(e) or isinstance(e, BudgetExceededError) or (
                                 followup_backoff and response_stream is None and isinstance(e, _get_openai().APIError)
                                 and getattr(e, "status_code", None) not in (400, 404, 405, 406, 415, 422, 501)):
                             raise

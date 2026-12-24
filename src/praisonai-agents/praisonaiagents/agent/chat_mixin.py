@@ -3207,6 +3207,11 @@ class ChatMixin:
                 logger.debug(f"Error in on_error hook: {hook_error}")
         raise failure from error
 
+    def _reply_counter(self, model):
+        """Record one paid reply of ``model`` on the native route."""
+        return lambda response: self._record_model_llm_usage(
+            *self._extract_llm_usage(response, model=model), model=model)
+
     def _loop_usage_kwargs(self, *, sync_rate_limit=False, model=None):
         """OpenAI-client route: have the tool loop report each earlier call (F-07).
 
@@ -3217,12 +3222,9 @@ class ChatMixin:
         if getattr(self, "_using_custom_llm", False):
             return {}
         model = model or self.llm
-        kwargs = {"usage_callback": lambda response: self._record_model_llm_usage(
-            *self._extract_llm_usage(response, model=model), model=model
-        ), "_followup_backoff": self._wait_for_followup}
-        model_middleware = self._model_middleware()
+        kwargs = {"usage_callback": self._reply_counter(model), "_followup_backoff": self._wait_for_followup}
+        model_middleware = self._model_middleware(model=model, unused=kwargs["usage_callback"])
         if model_middleware is not None:
-            model_middleware.unused = kwargs["usage_callback"]
             kwargs["_model_middleware"] = model_middleware
         # The native loop accounts for each OpenAI request, including fallbacks.
         rate_limiter = getattr(self, "_rate_limiter", None)
@@ -3334,7 +3336,8 @@ class ChatMixin:
                 tally.append(prompt_tokens + completion_tokens)
             self._record_model_llm_usage(prompt_tokens, completion_tokens, cost, model=model)
         from ..llm._model_middleware import bind as bind_middleware
-        middleware = self._model_middleware(live=live)
+        fallback = None if llm is self.llm_instance else getattr(llm, "model", None)
+        middleware = self._model_middleware(live=live, model=fallback)
 
         @contextlib.contextmanager
         def bind():
@@ -5780,7 +5783,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 _get_display_functions()['display_error'](f"Error in parsing self-reflection json {e}. Retrying", console=self.console)
                                 logger.error("Reflection parsing failed.", exc_info=True)
                                 messages.append({"role": "assistant", "content": "Self Reflection failed."})
-                                reflection_count += 1
+                                reflection_count = self.max_reflect if is_hook_failure(e) else reflection_count + 1
                                 if reflection_count >= self.max_reflect:
                                     # Bound the retry, as the async path does. Without this
                                     # a persistently unparseable reflection (e.g. a
@@ -6665,7 +6668,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     if self.verbose:
                                         _get_display_functions()['display_error'](f"Error in parsing self-reflection json {e}. Retrying", console=self.console)
                                     logger.error("Reflection parsing failed.", exc_info=True)
-                                    reflection_count += 1
+                                    reflection_count = self.max_reflect if is_hook_failure(e) else reflection_count + 1
                                     if reflection_count >= self.max_reflect:
                                         # Return original response after max reflection attempts
                                         try:
@@ -6823,7 +6826,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     if self.verbose:
                                         _get_display_functions()['display_error'](f"Error in parsing self-reflection json {e}. Retrying", console=self.console)
                                     logger.error("Reflection parsing failed.", exc_info=True)
-                                    reflection_count += 1
+                                    reflection_count = self.max_reflect if is_hook_failure(e) else reflection_count + 1
                                     if reflection_count >= self.max_reflect:
                                         break
                                     continue
@@ -7035,11 +7038,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return final_response.choices[0].message.content if final_response else full_response_text
 
                     except Exception as e:
+                        if is_hook_failure(e):
+                            raise
                         _get_display_functions()['display_error'](f"Error in final chat completion: {e}")
                         return formatted_results
                 return formatted_results
             return None
         except Exception as e:
+            if is_hook_failure(e):
+                raise
             _get_display_functions()['display_error'](f"Error in _achat_completion: {e}")
             return None
 
@@ -7574,7 +7581,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     from ..llm.openai_client import _normalize_chat_params, check_stream_end, parse_tool_arguments
                     completion_args = _normalize_chat_params(completion_args)
-                    _model_middleware = self._model_middleware(live=True)
+                    _model_middleware = self._model_middleware(live=True, unused=self._reply_counter(self.llm))
                     request_args = completion_args
                     if _model_middleware is not None:
                         request_args = _normalize_chat_params(_model_middleware.prepare(completion_args))
@@ -8638,7 +8645,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
     async def _anative_request(self, **params):
         """A Chat Completions request made outside the tool loop, through the model hooks."""
         create = self._openai_client.async_client.chat.completions.create
-        middleware = self._model_middleware()
+        middleware = self._model_middleware(unused=self._reply_counter(params["model"]))
         if middleware is None:
             return await create(**params)
         return await middleware.acompletion(create, **params)

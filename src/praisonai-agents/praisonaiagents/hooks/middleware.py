@@ -672,7 +672,8 @@ class MiddlewareManager:
     def execute_model_call(
         self,
         request: ModelRequest,
-        model_fn: Callable[[ModelRequest], ModelResponse]
+        model_fn: Callable[[ModelRequest], ModelResponse],
+        after_model: Optional[Callable[[ModelResponse], ModelResponse]] = None,
     ) -> ModelResponse:
         """Execute a model call with all hooks and middleware.
         
@@ -680,7 +681,7 @@ class MiddlewareManager:
         1. before_model hooks (in order)
         2. wrap_model_call middleware chain
         3. actual model call
-        4. after_model hooks (in reverse order)
+        4. after_model hooks (in reverse order), or ``after_model`` in their place
         """
         # Fast path: no hooks
         if not self.has_model_hooks:
@@ -692,7 +693,7 @@ class MiddlewareManager:
         # Build wrapped handler that includes after hooks
         def wrapped_model_fn(req: ModelRequest) -> ModelResponse:
             response = model_fn(req)
-            return self.run_after_model(response)
+            return (after_model or self.run_after_model)(response)
         
         # Execute through middleware chain
         return _require(wrap_model_call, self._model_chain.execute(request, wrapped_model_fn))

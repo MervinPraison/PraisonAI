@@ -200,10 +200,13 @@ class CallerThread:
     def run_turn(self, coro: Awaitable[T]) -> T:
         from ..agent.turn_lock import awaited
 
-        turn = []
+        turn, interrupted = [], []
 
         async def run():
             turn.extend((asyncio.get_running_loop(), asyncio.current_task()))
+            if interrupted:  # before the turn had started
+                work.close()
+                raise asyncio.CancelledError
             return await work
 
         work = awaited(coro)
@@ -223,6 +226,7 @@ class CallerThread:
                 except BaseException as exc:  # noqa: BLE001 - raised in the turn
                     future.set_exception(exc)
         except BaseException:  # Ctrl-C while waiting: end the turn, do not wait for it
+            interrupted.append(True)
             if turn:
                 turn[0].call_soon_threadsafe(turn[1].cancel)
             raise

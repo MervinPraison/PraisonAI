@@ -4,6 +4,7 @@ Self-reflection, guardrail, planning, learning, goal-judge and panel requests ca
 same conversation. Same stub as test_chat_path_contract; replies depend on the prompt.
 """
 
+import asyncio
 import json
 
 import pytest
@@ -151,6 +152,80 @@ def test_failing_before_model_sends_no_reflection_request(stub, mode, route):  #
     assert len(REQUESTS) == 1
 
 
+@pytest.mark.parametrize("mode,route", NATIVE)
+def test_failing_after_model_pays_for_one_reflection(stub, mode, route):  # noqa: F811
+    calls = []
+
+    @after_model
+    def fail_on_reflection(response):
+        calls.append(1)
+        if len(calls) > 1:
+            raise ValueError("audit failed")
+        return response
+
+    agent = _agent(route, stub, hooks=[fail_on_reflection],
+                   reflection=ReflectionConfig(min_iterations=1, max_iterations=3))
+    assert _turn(agent, mode) == "answer s3cret"
+    assert len(REQUESTS) == 2
+
+
+@pytest.mark.parametrize("mode,route", NOT_STREAM)
+def test_failing_hook_on_a_guardrail_request_blocks_the_answer_at_once(stub, mode, route):  # noqa: F811
+    @before_model
+    def refuse(request):
+        if request.context.metadata.get("internal"):
+            raise ValueError("not allowed")
+        return request
+
+    agent = _agent(route, stub, hooks=[refuse], guardrails="be polite")
+    assert "answer s3cret" not in str(_turn(agent, mode))
+    assert len(REQUESTS) == 1  # no other answer is asked for
+
+
+def test_failing_hook_on_the_goal_judge_pauses_the_goal(stub):  # noqa: F811
+    from praisonaiagents.goal.models import GoalState
+
+    @before_model
+    def refuse(request):
+        if request.context.metadata.get("internal"):
+            raise ValueError("not allowed")
+        return request
+
+    agent = _agent("openai_client", stub, hooks=[refuse])
+    agent._goal_judge_model = "openai/local-model"
+    agent._goal_state = GoalState(goal="ship it")
+    outcome, reason = agent._goal_gate("working on it")
+    assert outcome == "budget_paused" and "not allowed" in reason
+    assert not REQUESTS
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_failing_hook_on_a_panel_reference_ends_the_turn(asynchronous):
+    from types import SimpleNamespace
+
+    from praisonaiagents.llm.error_classifier import mark_hook_failure
+    from praisonaiagents.llm.panel import PanelLLM
+
+    error = ValueError("not allowed")
+    mark_hook_failure(error)
+
+    def fail(**_kwargs):
+        raise error
+
+    async def afail(**_kwargs):
+        raise error
+
+    panel = PanelLLM.__new__(PanelLLM)
+    panel._panel_references, panel._panel_reference_temperature = ["m"], None
+    panel._get_reference_llm = lambda model: SimpleNamespace(
+        model=model, get_response=fail, get_response_async=afail)
+    with pytest.raises(ValueError, match="not allowed"):
+        if asynchronous:
+            asyncio.run(panel._run_references_async([]))
+        else:
+            panel._run_references_sync([])
+
+
 @pytest.mark.parametrize("block", [False, True], ids=["rewrite", "block"])
 @pytest.mark.parametrize("mode,route", NATIVE)
 def test_llm_events_cover_the_reflection_request(stub, mode, route, block):  # noqa: F811
@@ -196,6 +271,8 @@ def test_learning_requests_pass_through_the_hooks(stub, mode, route):  # noqa: F
     agent = _agent(route, stub, hooks=[redact, _observer(steps)],
                    learn=LearnConfig(mode="agentic", llm="openai/local-model"))
     assert _turn(agent, mode, SECRET) == "answer s3cret"
+    # With chromadb installed, memory also embeds the turn; hooks cover model requests only.
+    REQUESTS[:] = [r for r in REQUESTS if r[0] != "/embeddings"]
     _assert_covered(steps, 2)
     assert steps[-1].model == "openai/local-model"
 

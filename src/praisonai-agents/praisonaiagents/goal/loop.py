@@ -170,7 +170,7 @@ class GoalLoopMixin:
         from .judge import judge_goal, _tail  # lazy: goal loop is opt-in
 
         state.turns_used += 1
-        with self._bind_model_middleware():
+        with self._bind_model_middleware() as model_hooks:
             verdict, reason = judge_goal(
                 state,
                 _tail(response),
@@ -189,6 +189,11 @@ class GoalLoopMixin:
             state.status = "done"
             self._persist_goal_state()
             return "done", reason
+
+        if model_hooks is not None and model_hooks.failures:
+            state.status = "paused"
+            self._persist_goal_state()
+            return "budget_paused", f"a model hook failed on the judge's request: {model_hooks.failures[0]}"
 
         if state.consecutive_parse_failures >= _MAX_CONSECUTIVE_PARSE_FAILURES:
             state.status = "paused"

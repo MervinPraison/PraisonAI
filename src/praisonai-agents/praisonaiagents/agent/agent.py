@@ -33,6 +33,7 @@ from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
 from ..goal.loop import GoalLoopMixin
+from ..llm.error_classifier import is_hook_failure
 from ..llm.model_providers import DEFAULT_MODEL
 
 # Module-level logger for thread safety errors and debugging
@@ -6201,7 +6202,7 @@ Answer:"""
             # build a coroutine object (never running its body), which then
             # crashes GuardrailResult.from_tuple and is misreported as a
             # validation failure.
-            with self._bind_model_middleware():
+            with self._bind_model_middleware() as model_hooks:
                 if asyncio.iscoroutinefunction(self._guardrail_fn):
                     from ..utils.async_bridge import run_coroutine_from_any_context
                     result = run_coroutine_from_any_context(self._guardrail_fn(task_output))
@@ -6209,9 +6210,11 @@ Answer:"""
                     result = self._guardrail_fn(task_output)
 
             # Convert the result to a GuardrailResult (mirroring Task._process_guardrail)
-            if isinstance(result, GuardrailResult):
-                return result
-            return GuardrailResult.from_tuple(result)
+            if not isinstance(result, GuardrailResult):
+                result = GuardrailResult.from_tuple(result)
+            if not result.success and model_hooks is not None and model_hooks.failures:
+                raise model_hooks.failures[0]  # another answer would fail the same way
+            return result
 
         except GuardrailRetry as e:
             # Deliberate rejection with a message meant for the model. Keep the
@@ -6223,6 +6226,8 @@ Answer:"""
 
         except Exception as e:
             logger.error(f"Agent {self.name}: Error in guardrail validation: {e}")
+            if is_hook_failure(e):
+                raise
             # On error, return failure
             return GuardrailResult(
                 success=False,

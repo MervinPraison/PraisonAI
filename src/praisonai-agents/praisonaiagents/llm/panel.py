@@ -30,6 +30,7 @@ from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Union
 
 from ._model_middleware import adopt
+from .error_classifier import is_hook_failure
 from .llm import LLM
 
 logger = logging.getLogger(__name__)
@@ -270,6 +271,8 @@ class PanelLLM(LLM):
                     )
                 results.append((label, text if isinstance(text, str) else str(text)))
             except Exception as e:  # partial-failure tolerance
+                if is_hook_failure(e):
+                    raise
                 logger.warning(
                     "Panel reference '%s' failed: %s", model, type(e).__name__
                 )
@@ -295,6 +298,8 @@ class PanelLLM(LLM):
                     )
                 return (label, text if isinstance(text, str) else str(text))
             except Exception as e:  # partial-failure tolerance
+                if is_hook_failure(e):
+                    raise
                 logger.warning(
                     "Panel reference '%s' failed: %s", model, type(e).__name__
                 )
