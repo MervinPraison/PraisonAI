@@ -994,6 +994,8 @@ export class Agent {
   private dbInitialized: boolean = false;
   /** The restore in flight, so turns that start together restore once. */
   private _dbRestore?: Promise<void>;
+  /** When the saved session could not be read. The next turn tries again. */
+  private _restoreFailedAt?: number;
   private historyLimit: number;
   private autoRestore: boolean;
   private autoPersist: boolean;
@@ -2226,27 +2228,34 @@ export class Agent {
    * Initialize DB session - restore history on first chat (lazy)
    */
   private initDbSession(): Promise<void> {
-    return (this._dbRestore ??= this.restoreDbSession());
+    return (this._dbRestore ??= this.restoreDbSession().then(() => {
+      if (this._restoreFailedAt !== undefined) this._dbRestore = undefined;
+    }));
   }
 
   private async restoreDbSession(): Promise<void> {
     if (this.dbInitialized || !this.dbAdapter || !this.autoRestore) return;
+    const failedAt = this._restoreFailedAt;
+    const startedAt = Date.now();
     
     try {
       // Restore previous messages from DB
       const history = await this.dbAdapter.getMessages(this.sessionId, this.historyLimit);
       // dbInitialized: setHistory() was called while the rows were being read.
       if (history.length > 0 && !this.dbInitialized) {
-        this.messages = history.map(m => ({
-          role: m.role,
-          content: m.content
-        }));
+        // Turns taken since a failed read are in memory, and may be saved as well.
+        const earlier = failedAt === undefined ? history : history.filter(m => !(m.createdAt >= failedAt));
+        const since = failedAt === undefined ? [] : this.messages;
+        this.messages = [...earlier.map(m => ({ role: m.role, content: m.content })), ...since];
         Logger.debug(`Restored ${history.length} messages from session ${this.sessionId}`);
       }
     } catch (error) {
-      Logger.warn('Failed to initialize DB session:', error);
+      Logger.warn('Failed to initialize DB session, the next turn tries again:', error);
+      this._restoreFailedAt ??= startedAt;
+      return;
     }
     
+    this._restoreFailedAt = undefined;
     this.dbInitialized = true;
   }
 

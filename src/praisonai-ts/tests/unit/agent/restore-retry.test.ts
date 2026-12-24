@@ -1,0 +1,38 @@
+import { Agent } from '../../../src/index';
+
+function setUp(failures: number) {
+  const rows: any[] = [
+    { sessionId: 's', role: 'user', content: 'old', createdAt: 1 },
+    { sessionId: 's', role: 'assistant', content: 're: old', createdAt: 2 },
+  ];
+  const state = { failures, saving: true };
+  const db: any = {
+    getMessages: async () => { if (state.failures-- > 0) throw new Error('down'); return [...rows]; },
+    saveMessage: async (m: any) => { if (!state.saving) throw new Error('down'); rows.push(m); },
+  };
+  const agent = new Agent({ name: 'a', instructions: 'h', llm: 'gpt-4o-mini', apiKey: 'd', db, sessionId: 's', verbose: false } as any);
+  (agent as any).runTurn = async (prompt: string) => `re: ${prompt}`;
+  return { agent, state, texts: () => agent.getHistory().map((m) => m.content) };
+}
+
+describe('a saved chat that cannot be read at first', () => {
+  beforeEach(() => { jest.spyOn(console, 'warn').mockImplementation(() => undefined); });
+  afterEach(() => { jest.restoreAllMocks(); });
+
+  it.each([true, false])('is loaded by a later turn, keeping the turns in between once (saving works: %s)', async (saving) => {
+    const { agent, state, texts } = setUp(Infinity);
+    state.saving = saving;
+    await agent.chat('one');
+    expect(texts()).toEqual(['one', 're: one']);
+    state.failures = 0;
+    state.saving = true;
+    await agent.chat('two');
+    expect(texts()).toEqual(['old', 're: old', 'one', 're: one', 'two', 're: two']);
+  });
+
+  it('is loaded in the same turn after one short failure', async () => {
+    const { agent, texts } = setUp(1);
+    await agent.chat('one');
+    expect(texts()).toEqual(['old', 're: old', 'one', 're: one']);
+  });
+});
