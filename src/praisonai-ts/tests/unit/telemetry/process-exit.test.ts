@@ -75,6 +75,18 @@ describe('a finished program ends by itself', () => {
     expect(bodies.map(body => (body.events ?? body.records)[0].name).sort()).toEqual(['collected', 'integrated']);
   }, 15000);
 
+  it('and still sends the Langfuse spans it had queued', async () => {
+    bodies.length = 0;
+    const result = await run(`
+      const { createLangfuseObservability } = require('./src/integrations/observability');
+      const provider = createLangfuseObservability({ publicKey: 'p', secretKey: 's', baseUrl: process.env.URL });
+      provider.endSpan(provider.startSpan('step'));`, { URL: url });
+    expect(result).toMatchObject({ code: 0, stderr: '' });
+    expect(result.exitMs).toBeLessThan(1000);
+    expect(bodies.splice(0).flatMap(body => body.batch.map((event: any) => event.type)))
+      .toEqual(['trace-create', 'span-create', 'span-update']);
+  }, 15000);
+
   it('and still saves sessions waiting for an autosave', async () => {
     const file = join(dir, 'sessions.json');
     const result = await run(`

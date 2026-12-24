@@ -3,7 +3,11 @@
  */
 
 import { BaseObservabilityProvider, Span, TraceContext, LogEntry, Metric } from './base';
+import { flushBeforeExit, type ExitFlush } from '../../utils/exit-flush';
 import { timerDelay } from '../../utils/timers';
+
+/** A server that does not answer must not hold up the end of the program. */
+const SEND_TIMEOUT_MS = 10_000;
 
 export interface LangfuseConfig {
   publicKey: string;
@@ -21,6 +25,7 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
   private flushAt: number;
   private flushInterval: number;
   private flushTimer?: NodeJS.Timeout;
+  private exitFlush?: ExitFlush;
 
   constructor(config: LangfuseConfig) {
     super('LangfuseObservability');
@@ -39,6 +44,9 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
         this.flush();
       }
     }, timerDelay(this.flushInterval));
+    // Telemetry must not keep a finished program running
+    this.flushTimer.unref?.();
+    this.exitFlush = flushBeforeExit(() => this.flush());
   }
 
   private async request(path: string, body: any): Promise<any> {
@@ -50,7 +58,8 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
         'Authorization': `Basic ${auth}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS)
     });
 
     if (!response.ok) {
@@ -63,6 +72,7 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
 
   private enqueue(event: any): void {
     this.queue.push(event);
+    this.exitFlush?.arm();
     if (this.queue.length >= this.flushAt) {
       this.flush();
     }
@@ -200,6 +210,7 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
     if (this.flushTimer) {
       clearInterval(this.flushTimer);
     }
+    this.exitFlush?.cancel();
     await this.flush();
   }
 }
