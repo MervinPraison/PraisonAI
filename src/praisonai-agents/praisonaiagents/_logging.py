@@ -3,6 +3,7 @@ Centralized logging configuration for PraisonAI Agents.
 This module consolidates all logging configuration in one place to avoid duplication.
 """
 
+import builtins
 import os
 import re
 import sys
@@ -328,8 +329,11 @@ def _mask_values(value: Any, key: Any = None) -> Any:
     return masked
 
 
-def _error_tree(error: Optional[BaseException]) -> List[BaseException]:
-    """The error with all its causes, contexts and group members, each once."""
+def _error_tree(error: Optional[BaseException], hidden: bool = True) -> List[BaseException]:
+    """The error with all its causes, contexts and group members, each once.
+
+    ``hidden=False`` leaves out a context that ``raise ... from`` hides.
+    """
     found: Dict[int, BaseException] = {}
     todo = [error]
     while todo:
@@ -337,7 +341,8 @@ def _error_tree(error: Optional[BaseException]) -> List[BaseException]:
         if isinstance(item, BaseException) and id(item) not in found:
             found[id(item)] = item
             members = getattr(item, "exceptions", None)
-            todo += [item.__cause__, item.__context__, *(members if isinstance(members, (list, tuple)) else ())]
+            todo += [item.__cause__, item.__context__ if hidden or not item.__suppress_context__ else None,
+                     *(members if isinstance(members, (list, tuple)) else ())]
     return list(found.values())
 
 
@@ -348,37 +353,81 @@ def _as_text(value: Any) -> str:
         return ""
 
 
-def _error_text(error: Optional[BaseException]) -> str:
+def _own_text(error: BaseException) -> str:
+    """The texts of one error, without the errors it is linked to."""
+    notes = getattr(error, "__notes__", ())
+    lines = [f"{type(error).__module__}.{type(error).__qualname__}: {_as_text(error)}",
+             *map(_as_text, notes if isinstance(notes, (list, tuple)) else [notes])]
+    if isinstance(error, SyntaxError):  # printed with the line it is about
+        lines += [str(error.filename or ""), str(error.text or "")]  # raises if it cannot be read
+    return "\n".join(lines)
+
+
+def _error_text(error: Optional[BaseException], hidden: bool = True) -> str:
     """The texts of the whole error tree, without stack frames.
 
     A formatted traceback leaves out some members of a large or deep group. The
     ``traceback`` functions also read all errors below the given one, so each
     error is read here directly: the time grows linearly with the tree.
     """
-    lines = []
-    for item in _error_tree(error):
-        notes = getattr(item, "__notes__", ())
-        lines += [f"{type(item).__module__}.{type(item).__qualname__}: {_as_text(item)}",
-                  *map(_as_text, notes if isinstance(notes, (list, tuple)) else [notes])]
-        if isinstance(item, SyntaxError):  # printed with the line it is about
-            lines += [str(item.filename or ""), str(item.text or "")]  # raises if it cannot be read
-    return "\n".join(lines)
+    return "\n".join(map(_own_text, _error_tree(error, hidden)))
 
 
-def _source_text(error: Optional[BaseException]) -> str:
-    """The source lines a traceback of the error can show, with the 3 lines around that Rich adds."""
+def _key_places(exc_info: tuple) -> set:
+    """The places (file, line) in the tracebacks whose source lines hold a key.
+
+    A handler that formats the error itself reads those lines from disk, Rich with 3 lines around.
+    """
+    from .secrets import redact_outbound
+
     places = {
         (frame.filename, frame.lineno, getattr(frame, "end_lineno", None) or frame.lineno)
-        for item in _error_tree(error) for frame in traceback.extract_tb(item.__traceback__) if frame.lineno
+        for tb in {exc_info[2], *(item.__traceback__ for item in _error_tree(exc_info[1]))}
+        for frame in traceback.extract_tb(tb) if frame.lineno
     }
-    return "\n".join(
-        "".join(linecache.getlines(name)[max(first - 4, 0):last + 3]) for name, first, last in places)
+    found = set()
+    for name, first, last in places:
+        lines = "".join(linecache.getlines(name)[max(first - 4, 0):last + 3])
+        if redact_outbound(lines) != lines:
+            found.add((name, first))
+    return found
 
 
-def _masked_exc_info(exc_info: tuple) -> Optional[tuple]:
+def _without_places(tb: Any, places: set) -> tuple:
+    """The traceback without its frames at ``places``, and a note for each of them.
+
+    The given traceback stays as it is.
+    """
+    frames, notes = [], {}
+    while places and tb is not None:
+        frames.append(tb)
+        tb = tb.tb_next
+    for item in reversed(frames):
+        code = item.tb_frame.f_code
+        if (code.co_filename, item.tb_lineno) in places:
+            notes[_mask(f'File "{code.co_filename}", line {item.tb_lineno}, in {code.co_name}: not shown')] = None
+        else:
+            tb = type(item)(tb, item.tb_frame, item.tb_lasti, item.tb_lineno)
+    return tb, list(notes)
+
+
+def _plain(value: Any) -> bool:
+    """Whether the value is made of texts, numbers, lists and dicts only."""
+    import json
+
+    try:
+        json.dumps(value)
+        return True
+    except Exception:
+        return False
+
+
+def _masked_exc_info(exc_info: tuple, places: set) -> Optional[tuple]:
     """The same exception with masked messages, chained errors included, or None.
 
-    The stand-ins carry a message and a traceback only, no other attributes.
+    The stand-ins carry a message and a traceback only, and their plain attributes
+    if no visible message is masked. They leave out hidden contexts, and name the frames at
+    ``places`` in a note only.
     """
     from .secrets import redact_outbound
 
@@ -387,18 +436,32 @@ def _masked_exc_info(exc_info: tuple) -> Optional[tuple]:
     def copy(error: Optional[BaseException]) -> Optional[BaseException]:
         if error is None or id(error) in copies:
             return copies.get(id(error))
-        message = _mask(str(error))
-        masked = copies[id(error)] = type(error).__new__(type(error), message)
-        masked.args = (message,)
-        masked.__cause__, masked.__context__ = copy(error.__cause__), copy(error.__context__)
+        kind, text, args, attributes = type(error), _own_text(error), (_mask(_as_text(error)),), {}
+        base = next(c for c in kind.__mro__ if getattr(builtins, c.__name__, None) is c)
+        if base.__name__.endswith("ExceptionGroup"):
+            args = (_mask(error.message), [copy(member) for member in error.exceptions])
+        elif (clean or kind.__str__ is base.__str__ and _mask(text) == text) and _plain(base.__reduce__(error)[1]):
+            args = _mask_values(base.__reduce__(error)[1])
+        if clean:  # a type can build its text from its attributes
+            attributes = {k: _mask_values(v, k) for k, v in vars(error).items() if _plain(v)}
+        masked = copies[id(error)] = kind.__new__(kind, *args)
+        base.__init__(masked, *args)
+        vars(masked).update(attributes)
+        masked.__cause__ = copy(error.__cause__)
+        masked.__context__ = None if error.__suppress_context__ else copy(error.__context__)
         masked.__suppress_context__ = error.__suppress_context__
-        return masked.with_traceback(error.__traceback__)
+        if _own_text(masked) != _mask(text):
+            raise ValueError("the copy has another text")
+        frames, left_out = _without_places(error.__traceback__, places)
+        if left_out:
+            masked.__notes__ = [*getattr(masked, "__notes__", ()), *left_out]
+        return masked.with_traceback(frames)
 
     kind, error, tb = exc_info
     try:
-        masked = (kind, copy(error), tb)
-        if _error_text(masked[1]) != _mask(_error_text(error)):
-            return None
+        visible = _error_text(error, hidden=False)
+        clean = _mask(visible) == visible
+        masked = (kind, copy(error), _without_places(tb, places)[0])
         # Source lines of the frames stay readable, except for a key in them.
         text = logging.Formatter().formatException(masked)
         return masked if redact_outbound(text) == text else None
@@ -409,23 +472,25 @@ def _masked_exc_info(exc_info: tuple) -> Optional[tuple]:
 def _redact_exception(record: logging.LogRecord) -> None:
     from .secrets import redact_outbound
 
+    masked_info, places = None, set()
     try:
-        errors, source = _error_text(record.exc_info[1]), _source_text(record.exc_info[1])
-        in_errors, in_source = _mask(errors) != errors, redact_outbound(source) != source
-        if not in_errors and not in_source:
+        errors, places = _error_text(record.exc_info[1]), _key_places(record.exc_info)
+        in_errors = _mask(errors) != errors
+        if not in_errors and not places:
             return
+        masked_info = _masked_exc_info(record.exc_info, places)
     except Exception:  # an error whose attributes cannot be read
-        in_errors = in_source = True
-    masked_info = None if in_source else _masked_exc_info(record.exc_info)
+        in_errors = True
     try:
-        text = logging.Formatter().formatException(masked_info or record.exc_info)
-        if not masked_info:
-            if in_errors:
-                if "+---------------- 1 ----" in text:  # the margin of a group cuts a value of many lines
-                    text = re.sub(r"(?m)^ *\| ", "", text)
-                text = _mask(text)
-            else:
-                text = redact_outbound(text)
+        if masked_info and not places:
+            text = logging.Formatter().formatException(masked_info)
+        else:  # this text also has the frames that the copy leaves out
+            text = logging.Formatter().formatException(record.exc_info)
+            mask, margin = _mask if in_errors else redact_outbound, r"(?m)^ *\| "
+            joined, text = mask(re.sub(margin, "", text)), mask(text)
+            # The margin of a group cuts a value of many lines.
+            if "+---------------- 1 ----" in text and re.sub(margin, "", text) != joined:
+                text = joined
     except Exception:
         text = f"{getattr(record.exc_info[0], '__name__', 'Error')}: <unreadable>"
     # Formatters print the cached text rather than exc_info.

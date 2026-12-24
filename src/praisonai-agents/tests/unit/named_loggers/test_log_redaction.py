@@ -7,6 +7,7 @@ import logging
 import subprocess
 import sys
 import threading
+import traceback
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -459,3 +460,62 @@ def test_a_registered_value_in_a_source_line_is_masked(line, tmp_path, caplog, r
         get_logger("log_redaction_test").error("call failed", exc_info=True, stack_info=True)
     outputs = _printed(caplog.records[-1])
     assert all("ValueError: plain" in out and "job.py" in out and registered not in out for out in outputs)
+
+
+class _ApiError(Exception):
+    def __init__(self, *, body, response):
+        self.body, self.response = body, response
+
+    def __str__(self):
+        return f"api: {self.body}"
+
+
+_CLEAN_ERRORS = {
+    "ValueError": lambda: ValueError("plain"),
+    "KeyError": lambda: KeyError("plain"),
+    "FileNotFoundError": lambda: FileNotFoundError(2, "plain", "a.txt"),
+    "_ApiError": lambda: _ApiError(body="plain", response=object()),
+}
+if sys.version_info >= (3, 11):
+    _CLEAN_ERRORS["ExceptionGroup"] = lambda: ExceptionGroup("plain", [KeyError("member")])  # noqa: F821
+
+
+@pytest.mark.parametrize("name", _CLEAN_ERRORS)
+@pytest.mark.parametrize("body", [
+    "    value = '{0}'\n    raise make()\n",
+    "    try:\n        raise ValueError('{0}')\n    except ValueError as error:\n        raise make() from error\n",
+    "    try:\n        raise ValueError(value)\n    except ValueError:\n        raise make() from None\n",
+])
+def test_handlers_get_the_error_when_its_own_text_is_clean(name, body, tmp_path, caplog, registered):
+    path = tmp_path / "job.py"
+    path.write_text("def outer():\n    run()\n\n\n\n\n\ndef run():\n" + body.format(registered))
+    scope = {"make": _CLEAN_ERRORS[name], "value": registered}
+    exec(compile(path.read_text(), str(path), "exec"), scope)
+    try:
+        scope["outer"]()
+    except Exception as raised:
+        error, frames = raised, traceback.format_tb(raised.__traceback__)
+        get_logger("log_redaction_test").error("call failed", exc_info=True)
+    record = caplog.records[-1]
+    if name == "_ApiError" and "from error" in body:  # its text needs attributes, which can repeat a masked value
+        assert record.exc_info is None and "api: plain" in record.exc_text and registered not in record.exc_text
+        return
+    kind, given, tb = record.exc_info
+    assert kind is type(given) is type(error) and str(given) == str(error)
+    assert getattr(given, "body", None) == getattr(error, "body", None)
+    assert "outer" in [frame.name for frame in traceback.extract_tb(tb)]
+    # A handler that formats the error itself reads the source lines from disk.
+    for text in ("".join(traceback.format_exception(kind, given, tb)), *_printed(record)):
+        assert name in text and "job.py" in text and registered not in text
+    assert "in run" in record.exc_text
+    assert given is not error and traceback.format_tb(error.__traceback__) == frames
+    assert not hasattr(error, "__notes__")
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception groups")
+def test_a_masked_group_keeps_its_margins(caplog, registered):
+    get_logger("log_redaction_test").error("failed", exc_info=ExceptionGroup("g", [  # noqa: F821
+        _ApiError(body=registered, response=None), ValueError("b")]))
+    record = caplog.records[-1]
+    assert "    | " in record.exc_text and "_ApiError: api: [REDACTED]" in record.exc_text
+    assert registered not in record.exc_text
