@@ -195,6 +195,12 @@ def test_saved_account_requires_live_delivery(monkeypatch):
     assert sent == []
 
 
+def test_account_named_after_its_platform_is_the_default_one():
+    """The gateway stamps a channel called "telegram" as account "telegram"."""
+    default = ss.resolve_standalone_sender("telegram")
+    assert ss.resolve_standalone_sender("Telegram", account="telegram") is default
+
+
 def test_unsupported_platform_records_delivery_error():
     ex = _agent_executor(delivery_handler=None)
     result = _run(ex._execute_one(_job(deliver="irc:chan")))
