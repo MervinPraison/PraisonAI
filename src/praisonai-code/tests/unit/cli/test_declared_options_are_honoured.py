@@ -146,6 +146,70 @@ class TestTodoAddPriority:
 
 
 # ---------------------------------------------------------------------------
+# todo done / skills create / skills validate -- forwarded argv the handler
+# behind them always rejected
+# ---------------------------------------------------------------------------
+
+class TestForwardedArgvIsAccepted:
+
+    def _argv(self, monkeypatch, name, fn, value):
+        """Capture the argv the Typer command hands the wrapper."""
+        seen = []
+        monkeypatch.setattr(
+            "praisonai_code._wrapper_bridge.run_wrapper_command",
+            lambda argv, feature=None: seen.append(list(argv)),
+        )
+        result = _invoke(_group(name, fn), [name, value])
+        assert result.exit_code == 0, result.output
+        return seen[0]
+
+    def _run_skills(self, argv):
+        """Parse and run the argv exactly as the legacy dispatcher does."""
+        import argparse
+
+        from praisonai_code.cli.features.skills import (
+            add_skills_parser,
+            handle_skills_command,
+        )
+
+        parser = argparse.ArgumentParser(prog="praisonai skills")
+        add_skills_parser(parser.add_subparsers(dest="skills_command"))
+        return handle_skills_command(parser.parse_args(argv[1:]))
+
+    def test_todo_done_completes_the_todo(self, monkeypatch, tmp_path):
+        from praisonai_code.cli.commands import todo as todo_module
+        from praisonai_code.cli.features.todo import TodoHandler
+
+        TodoHandler(workspace=str(tmp_path)).action_add(["buy milk"])
+        argv = self._argv(monkeypatch, "done", todo_module.todo_done, "1")
+        TodoHandler(workspace=str(tmp_path)).execute(argv[1], argv[2:])
+
+        # A fresh handler, so this reads what was saved to disk.
+        todos = TodoHandler(workspace=str(tmp_path)).action_list([])
+        assert todos[0]["completed"] is True
+
+    def test_skills_create_then_validate(self, monkeypatch, tmp_path):
+        from praisonai_code.cli.commands import skills as skills_module
+        from praisonai_code.cli.features.skills import SkillsHandler
+
+        monkeypatch.setattr(
+            SkillsHandler, "_generate_skill_content_with_ai", lambda *a, **k: None
+        )
+        monkeypatch.chdir(tmp_path)
+
+        argv = self._argv(
+            monkeypatch, "create", skills_module.skills_create, "my-skill"
+        )
+        assert self._run_skills(argv) == 0
+        assert (tmp_path / "my-skill" / "SKILL.md").is_file()
+
+        argv = self._argv(
+            monkeypatch, "validate", skills_module.skills_validate, "my-skill"
+        )
+        assert self._run_skills(argv) == 0
+
+
+# ---------------------------------------------------------------------------
 # config list --scope
 # ---------------------------------------------------------------------------
 

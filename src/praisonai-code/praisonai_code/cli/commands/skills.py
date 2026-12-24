@@ -115,7 +115,7 @@ def skills_validate(
     """Validate a skill."""
     from praisonai_code._wrapper_bridge import run_wrapper_command
     
-    argv = ['skills', 'validate', path]
+    argv = ['skills', 'validate', '--path', path]
     
     run_wrapper_command(argv, feature="skills")
 
@@ -127,7 +127,7 @@ def skills_create(
     """Create a new skill."""
     from praisonai_code._wrapper_bridge import run_wrapper_command
     
-    argv = ['skills', 'create', name]
+    argv = ['skills', 'create', '--name', name]
     
     run_wrapper_command(argv, feature="skills")
 
