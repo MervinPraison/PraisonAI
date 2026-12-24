@@ -836,7 +836,7 @@ const backendSlots = new WeakMap<ApprovalManager, BackendSlot>();
 
 /**
  * Install `backend` as the approval backend of `manager` (default: the global
- * `ApprovalManager`). A single delegating handler is registered per manager
+ * `ApprovalManager`, which also answers for every agent made with `approval: true`). A single delegating handler is registered per manager
  * the first time; later calls swap the backend behind it. Passing `null`
  * detaches the backend (the handler then declines, so the manager's other
  * handlers or its event flow decide).
@@ -852,6 +852,8 @@ export function setApprovalBackend(
   manager: ApprovalManager = getApprovalManager(),
   options: BackendHandlerOptions = {},
 ): void {
+  // Read by agents made with `approval: true`, which must not import this module.
+  manager.hasBackend = backend !== null;
   let slot = backendSlots.get(manager);
   if (!slot) {
     slot = { backend, options };

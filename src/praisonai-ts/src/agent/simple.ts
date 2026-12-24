@@ -4,7 +4,8 @@ import type { ChatCompletionTool } from 'openai/resources/chat/completions';
 import type { DbAdapter, DbMessage, DbRun } from '../db/types';
 import type { LLMProvider } from '../llm/providers/types';
 import type { BackendResolutionResult } from '../llm/backend-resolver';
-import { ApprovalManager, createCLIApprovalPrompt } from '../ai/tool-approval';
+import { ApprovalManager } from '../ai/tool-approval';
+import { createDefaultApprovalManager, resolveApprovalOption } from './features/approval-gate';
 import { getEnv } from '../llm/openaiClientOptions';
 import { resolveDefaultModel } from '../llm/default-model';
 import { randomUUID } from '../utils/uuid';
@@ -260,11 +261,12 @@ export interface SimpleAgentConfig {
   toolFunctions?: Record<string, Function>;
   /**
    * Human-in-the-loop approval gate for tool calls (mirrors Python's
-   * `approval`). When `true`, every tool is gated behind an interactive CLI
-   * prompt (approve/deny per call); pass an `ApprovalManager` instance to use
+   * `approval`). When `true`, every tool call is answered by the backend set
+   * with `setApprovalBackend()`, or by a y/n prompt on the terminal; with
+   * neither, the call is refused. Pass an `ApprovalManager` instance to use
    * custom handlers / auto-approve-deny rules (e.g. a UI responder). Denied
    * calls are reported back to the model as the tool result rather than
-   * throwing, so it can course-correct.
+   * throwing, so it can course-correct. Any other value throws. Default: off.
    */
   approval?: boolean | ApprovalManager;
   /**
@@ -1095,18 +1097,7 @@ export class Agent {
     this.tools = undefined;
     this.outputSchema = config.outputSchema;
     this.outputSchemaName = config.outputSchemaName || 'response';
-    if (config.approval instanceof ApprovalManager) {
-      this.approvalManager = config.approval;
-    } else if (config.approval === true) {
-      // `true` shorthand: gate every tool via an interactive CLI prompt.
-      // Without a handler, requestApproval() would fall through to a Promise
-      // awaiting respond() that nobody calls — stalling every tool for the
-      // full 5-min timeout before denying. Wire the built-in prompt so the
-      // default is usable and safe (blocks until the operator answers).
-      const manager = new ApprovalManager();
-      manager.onApprovalRequest(createCLIApprovalPrompt());
-      this.approvalManager = manager;
-    }
+    this.approvalManager = resolveApprovalOption(config.approval);
     this.maxIterations = config.maxIterations ?? 20;
     this.maxToolCallsPerTurn = config.maxToolCallsPerTurn ?? 10;
     this._budget = resolveBudget(this.name, config.maxBudget, config.onBudgetExceeded ?? 'stop');
@@ -1342,11 +1333,11 @@ export class Agent {
     this._autonomyConfig = resolveAutonomy(config.autonomy);
     if (this._autonomyConfig?.enabled) {
       if (!this.approvalManager) {
-        const manager = new ApprovalManager();
         // `full_auto` never prompts, so it needs no handler; the other levels
         // do, and a manager without one would stall every call until timeout.
-        if (this._autonomyConfig.level !== 'full_auto') manager.onApprovalRequest(createCLIApprovalPrompt());
-        this.approvalManager = manager;
+        this.approvalManager = this._autonomyConfig.level === 'full_auto'
+          ? new ApprovalManager()
+          : createDefaultApprovalManager();
       }
       applyAutonomyToApproval(this._autonomyConfig, this.approvalManager);
       this._doomLoop = new DoomLoopTracker(this._autonomyConfig.doomLoopThreshold);
@@ -1932,9 +1923,7 @@ export class Agent {
     // along.
     if (config.enabled) {
       if (!this.approvalManager) {
-        const manager = new ApprovalManager();
-        if (config.level !== 'full_auto') manager.onApprovalRequest(createCLIApprovalPrompt());
-        this.approvalManager = manager;
+        this.approvalManager = config.level === 'full_auto' ? new ApprovalManager() : createDefaultApprovalManager();
       }
       applyAutonomyToApproval(config, this.approvalManager);
       this._doomLoop = new DoomLoopTracker(config.doomLoopThreshold);
@@ -2434,7 +2423,10 @@ export class Agent {
             toolInvocationId: id,
             toolName: name,
             input: effectiveArgs,
+            signal,
           });
+          // Cancelled while waiting: stop the run, whatever the answer was.
+          if (signal?.aborted) throw signal.reason ?? new Error('The operation was aborted');
           if (!approved) {
             await Logger.debug(`Tool call denied by approval gate: ${name}`);
             const denial = `Error: Tool call "${name}" was denied by the approval gate.`;
