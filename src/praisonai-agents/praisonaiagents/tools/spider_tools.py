@@ -359,6 +359,7 @@ class SpiderTools:
             allowed_domains = {urlparse(start_url).netloc}
             to_visit = {start_url}
             visited = set()
+            crawled = set()  # final URLs of pages already returned
             results = []
             
             while to_visit and len(visited) < max_pages:
@@ -388,8 +389,14 @@ class SpiderTools:
                     logger.warning(f"Error crawling {url}: {result['error']}")
                     continue
                 
+                # Two URLs can redirect to the same page; keep it once.
+                final_url = result['url']
+                if final_url in crawled:
+                    continue
+                crawled.add(final_url)
+                
                 if url == start_url:
-                    allowed_domains.add(urlparse(result['url']).netloc)
+                    allowed_domains.add(urlparse(final_url).netloc)
                 
                 # Save result
                 results.append(result)
@@ -417,7 +424,7 @@ class SpiderTools:
                         continue
                     
                     # Add to visit if not visited
-                    if link_url not in visited:
+                    if link_url not in visited and link_url not in crawled:
                         to_visit.add(link_url)
             
             return results

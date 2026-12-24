@@ -24,6 +24,7 @@ PAGES = {
         '<a href="intro.html">Intro</a>'
         '<a href="/about">About</a>'
         '<a href="https://other.org/x">Elsewhere</a>'
+        '<a href="./">Docs home</a>'
         '<img src="logo.png">'
         '</body></html>'
     ),
@@ -61,6 +62,7 @@ def test_scrape_page_resolves_relative_urls_against_final_url(spider):
         "https://www.example.com/docs/intro.html",
         "https://www.example.com/about",
         "https://other.org/x",
+        FINAL,
     ]
     assert [img["src"] for img in result["images"]] == [
         "https://www.example.com/docs/logo.png"
@@ -73,10 +75,12 @@ def test_extract_links_keeps_links_on_redirected_host(spider):
     assert [link["url"] for link in links] == [
         "https://www.example.com/docs/intro.html",
         "https://www.example.com/about",
+        FINAL,
     ]
 
 
 def test_crawl_follows_links_on_redirected_host(spider):
     results = spider.crawl(START, max_pages=5, delay=0)
 
+    # The start page links back to itself ("./" -> FINAL); it is returned once.
     assert sorted(r["url"] for r in results) == sorted(PAGES)
