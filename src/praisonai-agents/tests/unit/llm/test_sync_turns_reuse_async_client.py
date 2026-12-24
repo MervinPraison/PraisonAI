@@ -57,8 +57,8 @@ def stub(monkeypatch, tmp_path):
     server.shutdown()
 
 
-@needs_runner
-def test_ten_sync_chats_build_one_async_client(stub, monkeypatch):
+@pytest.fixture
+def built(monkeypatch):
     import openai
     built = []
     real_init = openai.AsyncOpenAI.__init__
@@ -68,10 +68,34 @@ def test_ten_sync_chats_build_one_async_client(stub, monkeypatch):
         return real_init(self, *args, **kwargs)
 
     monkeypatch.setattr(openai.AsyncOpenAI, "__init__", counting_init)
+    return built
+
+
+@needs_runner
+def test_ten_sync_chats_build_one_async_client(stub, built):
     agent = Agent(name="c", instructions="hi", llm="gpt-4o-mini", output="silent")
     for i in range(10):
         assert agent.chat(f"hi {i}") == "hello"
     assert len(built) == 1
+
+
+@needs_runner
+def test_threads_that_share_the_client_build_one_async_client_each(stub, built):
+    turn, answers = threading.Barrier(2, timeout=30), []
+
+    def work():
+        agent = Agent(name="c", instructions="hi", llm="gpt-4o-mini", output="silent")
+        for i in range(5):
+            turn.wait()
+            answers.append(agent.chat(f"hi {i}"))
+
+    threads = [threading.Thread(target=work) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert answers == ["hello"] * 10
+    assert len(built) == 2
 
 
 @needs_runner
