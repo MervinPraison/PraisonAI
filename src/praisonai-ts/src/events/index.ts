@@ -5,6 +5,7 @@
 
 import { EventEmitter } from 'events';
 import { timerDelay } from '../utils/timers';
+import { randomUUID } from '../utils/uuid';
 
 export interface Event {
   id: string;
@@ -42,7 +43,7 @@ export class EventEmitterPubSub extends PubSub {
 
   async publish(topic: string, data: any, metadata?: Record<string, any>): Promise<void> {
     const event: Event = {
-      id: crypto.randomUUID(),
+      id: randomUUID(),
       topic,
       data,
       createdAt: new Date(),

@@ -1314,11 +1314,11 @@ export class Agent {
     this.llmService = this.openAIService(modelId);
   }
 
-  /** An OpenAIService on this agent's credentials, metered by `maxBudget` when set. */
-  private openAIService(modelId: string): OpenAIService {
+  /** An OpenAIService on this agent's credentials (or on `apiKey`), metered by `maxBudget` when set. */
+  private openAIService(modelId: string, { apiKey }: { apiKey?: string } = { apiKey: this._apiKey }): OpenAIService {
     const budget = this._budget;
     const service = new OpenAIService(modelId, {
-      apiKey: this._apiKey,
+      apiKey,
       baseURL: this._baseURL,
       fetch: this._fetch,
       // Each turn reads the finish reason of its own calls (`lastStopReason`).
@@ -2891,7 +2891,10 @@ export class Agent {
       ? { providerId: 'openai', modelId: model }
       : parseModelString(model);
     if (parsed.providerId === 'openai') {
-      const service = this.openAIService(parsed.modelId);
+      // The key of an agent on another provider belongs to that provider, so
+      // OpenAI's own server gets the one from the environment.
+      const ownKey = hasCustomEndpoint || parseModelString(this.llm).providerId === 'openai';
+      const service = this.openAIService(parsed.modelId, ownKey ? undefined : {});
       const response = await service.generateChat(
         messages as any, temperature, undefined, undefined,
         opts.schema ? this.getResponseFormat(opts.schema) : undefined, opts.signal,

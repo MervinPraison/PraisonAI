@@ -19,6 +19,10 @@ upgrade.
 - `start()` and `stream()` remember the conversation, as `chat()` does.
 - An answer that was cut short, blocked, cancelled or failed is reported as
   such, never as a complete or empty answer. `lastStopReason` says which.
+- With a `db`, a question and its answer are saved together after the turn. A
+  failed or cancelled turn leaves nothing behind.
+- A reflection model from OpenAI uses `OPENAI_API_KEY` when the agent's own
+  `apiKey` is for another provider.
 - The model object or `Knowledge` object you pass to an Agent is the one it
   uses. An object it cannot use is an error that names the accepted kinds.
 - An Agent with `knowledge` finds texts that share words with the question, also
@@ -37,7 +41,9 @@ upgrade.
 - Every step of a parallel loop sees its own item, and `loop()` runs as the docs
   show.
 - Each handoff has its own conversation, and its callbacks, timeout, depth
-  limit, cycle check and context policy take effect.
+  limit, cycle check and context policy take effect. A tool policy also covers the
+  target's `web` and `toolsets` tools from the first handoff on.
+- A loop's `onError` is called for each failed item, also inside a flow.
 
 ### Tools and MCP
 
@@ -64,6 +70,10 @@ upgrade.
 - `generateText` with tools, the agent loop, the route handler and the dev tools
   work with current versions of the `ai` package.
 - `embed()`, `embedding()` and `embeddings()` from `praisonai` return vectors.
+- `AudioAgent.transcribe(audio, { timestamps: true })` returns the time of each
+  word (with OpenAI, from `whisper-1`), or fails if the provider sends none.
+- A streaming route made with `createRouteHandler({ agent })` or
+  `createPagesHandler({ agent })` stops the model request when the visitor leaves.
 
 ### Package
 
@@ -107,9 +117,10 @@ Each entry says what is different and what to do if you relied on the old way.
 **Teams, workflows and handoffs**
 
 - An answer that a task's guardrail or reviewer rejects is written again, 3 tries
-  in all. Then the task is `failed`, its result is `''` and the run stops. Nothing
-  is thrown, so check the task's `status`. `maxRetries` on the task sets the number
-  of tries; `0` throws at the first rejection.
+  in all, or as many as `maxRetries` on the task or the team's `execution` asks for.
+  Then the task is `failed` and the run stops: `start()` returns `''` for it, and
+  `task.result` is `null`. Nothing is thrown, so check the task's `status`.
+  `maxRetries: 0` throws at the first rejection.
 - A guardrail written as text is judged by a model, one extra call for each try. A
   guardrail that returns `[true, 'text']` replaces the answer with that text.
 - `humanInput: true` waits for a person. Set an approval backend for programs
@@ -131,7 +142,9 @@ Each entry says what is different and what to do if you relied on the old way.
 
 - AgentOS: a request without `session_id` stands alone. Send the same `session_id`
   to continue a conversation. The 1,000 used most recently stay in
-  memory (`config.maxSessions`); give the agent a `db` to keep the rest.
+  memory (`config.maxSessions`); give the agent a `db` to keep the rest. They are
+  saved under `<agent name>:<session_id>`, so agents that share a `db` keep
+  separate conversations. Give each agent a name.
 - `createRouteHandler({ agent })` treats every request as its own conversation and
   answers in JSON. Send `messages` to continue a conversation, and set
   `streaming: true` for a stream.
@@ -160,6 +173,8 @@ Each entry says what is different and what to do if you relied on the old way.
 - `aembed()` and `aembeddings()` now also use `dimensions`, `provider`,
   `backend`, `apiKey`, `baseUrl`, `maxRetries`, `headers` and `abortSignal`. Only
   `model` was used before.
+- An `apiKey` for an embedding provider that is not supported throws. If the
+  service is OpenAI-compatible, pass its `baseUrl` too.
 - The arXiv tools and LangSmith delivery use Node's built-in `fetch`, which does
   not read `HTTPS_PROXY` by default. Behind a proxy, set `NODE_USE_ENV_PROXY=1`
   (Node 22.21 or later, or Node 24).

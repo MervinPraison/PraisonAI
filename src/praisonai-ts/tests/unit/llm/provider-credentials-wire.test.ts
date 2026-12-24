@@ -218,6 +218,26 @@ describe('ollama/ and lm-studio/', () => {
   });
 });
 
+describe('a reflection model of another provider', () => {
+  const env = { ...process.env };
+  afterEach(() => { process.env = { ...env }; });
+
+  it.each([
+    ['anthropic/claude-x', 'env-openai-key'],
+    ['openai/gpt-x', 'agent-key'],
+  ])('with an agent on %s uses the key %s', async (llm, key) => {
+    process.env.OPENAI_API_KEY = 'env-openai-key';
+    process.env.OPENAI_BASE_URL = `${origin}/v1`;
+    process.env.ANTHROPIC_BASE_URL = `${origin}/v1`;
+    seen.length = 0;
+    const agent = new Agent({ instructions: 'x', llm, apiKey: 'agent-key', verbose: false, stream: false, reflection: { llm: 'gpt-4o-mini' } } as any);
+    await agent.chat('hi');
+    const critique = seen.filter((call) => call.model === 'gpt-4o-mini');
+    expect(critique.length).toBeGreaterThan(0);
+    expect(new Set(critique.map((call) => call.key))).toEqual(new Set([key]));
+  });
+});
+
 describe('install hints', () => {
   it('names only packages from our own list that exist', async () => {
     expect(getInstallHint('deepseek')).toContain('npm install ai @ai-sdk/deepseek');
