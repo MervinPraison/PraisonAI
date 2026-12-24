@@ -6,6 +6,7 @@ plain ``session export <id>`` stays byte-for-byte unchanged.
 """
 
 import json
+import time
 
 import pytest
 
@@ -220,3 +221,23 @@ def test_export_default_unchanged_and_sanitise_redacts(tmp_path, monkeypatch):
 
     # Default export path must not change when the flag is absent.
     assert export_session("sess-e2e", format="json") == plain
+
+
+@pytest.mark.parametrize("line, kept", [
+    ("AWS_SECRET_ACCESS_KEY=abcdefgh1234 done", " done"),
+    ("x stripe.secret-key : 'abcdefgh1234' done", "x "),
+    ("password=hunter2222 token=abcdefgh99", " "),
+])
+def test_key_value_secrets_are_masked(line, kept):
+    out = redact_transcript({"chat_history": [{"role": "tool", "content": line}]})
+    content = out["chat_history"][0]["content"]
+    assert kept in content and "[redacted:secret:1]" in content
+    assert not any(v in content for v in ("abcdefgh", "hunter2222", "SECRET", "stripe"))
+
+
+def test_long_tokens_are_scanned_in_linear_time():
+    text = "a" * 100_000 + " " + "token" * 20_000
+    start = time.process_time()
+    out = redact_transcript({"chat_history": [{"role": "tool", "content": text}]})
+    assert out["chat_history"][0]["content"] == text
+    assert time.process_time() - start < 10  # generous; well under a second

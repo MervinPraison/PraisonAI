@@ -53,8 +53,10 @@ _SECRET_PATTERNS: Tuple[re.Pattern, ...] = (
     # key=value / key: value where the key *contains* a secret word anywhere
     # (e.g. AWS_SECRET_ACCESS_KEY, STRIPE_SECRET_KEY), not only ends in one.
     re.compile(
-        r"(?i)[A-Za-z0-9_.\-]*(?:api[_-]?key|secret|token|password|access[_-]?key)"
-        r"[A-Za-z0-9_.\-]*\s*[:=]\s*['\"]?([^\s'\"]{8,})"
+        # The key is taken whole from its first character, so a long token that
+        # is not a key is read once.
+        r"(?i)(?<![A-Za-z0-9_.\-])(?=[A-Za-z0-9_.\-]*(?:api[_-]?key|secret|token|password|access[_-]?key))"
+        r"[A-Za-z0-9_.\-]+\s*[:=]\s*['\"]?([^\s'\"]{8,})"
     ),
 )
 
