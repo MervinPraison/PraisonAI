@@ -1128,11 +1128,12 @@ class MemoryMixin:
                         self._memory_instance,
                         enabled=True,
                         verbose=1 if getattr(self, 'verbose', False) else 0,
-                        metadata=self._turn_memory_metadata(),
                     )
             self._auto_memory_instance.process_interaction(
                 user_message=str(user_message),
                 assistant_response=str(assistant_response),
+                # Per turn: one agent can serve several people.
+                metadata=self._turn_memory_metadata(),
             )
         except Exception as e:
             logger.warning("Auto-memory extraction failed for agent %s: %s", getattr(self, "name", None), e)

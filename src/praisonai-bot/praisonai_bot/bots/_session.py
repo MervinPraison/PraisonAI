@@ -2052,6 +2052,15 @@ class BotSessionManager:
 
                 _memory_scope = memory_user_scope(self._storage_key(user_id))
                 _memory_scope.__enter__()
+            except ImportError:
+                # Core 1.9.12 and older, which the dependency floor admits,
+                # lack the seam: the turn runs, memory stays per agent.
+                if not getattr(self, "_warned_memory_scope", False):
+                    self._warned_memory_scope = True
+                    logger.warning(
+                        "Long-term memory is not linked across platforms: "
+                        "upgrade praisonaiagents to a release after 1.9.12"
+                    )
             except Exception as e:  # pragma: no cover — defensive
                 logger.debug("Failed to bind memory user scope: %s", e)
                 _memory_scope = None

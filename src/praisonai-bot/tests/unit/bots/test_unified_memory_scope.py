@@ -48,3 +48,68 @@ async def test_no_resolver_keeps_agent_memory_scope():
     agent = ScopeRecordingAgent()
     await BotSessionManager(platform="telegram").chat(agent, "12345", "hi")
     assert agent.seen == ["agent-own-scope"]
+
+
+def _linked_resolver():
+    from praisonaiagents.session.identity import InMemoryIdentityResolver
+
+    resolver = InMemoryIdentityResolver()
+    resolver.link("telegram", "12345", "alice-global")
+    resolver.link("slack", "U1", "alice-global")
+    resolver.link("slack", "U2", "bob-global")
+    return resolver
+
+
+@pytest.mark.asyncio
+async def test_fact_saved_with_store_memory_is_recalled_on_another_platform(tmp_path, monkeypatch):
+    """Real agent and SQLite memory: saved on Telegram, recalled on Slack, by the same person only."""
+    from praisonaiagents import Agent, MemoryConfig
+    from praisonaiagents.model_harness import ScriptedModel
+    from praisonaiagents.tools import store_memory
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
+    monkeypatch.chdir(tmp_path)
+    fact = "Preferred drink: BLUEHERON oolong"
+    model = ScriptedModel([
+        ScriptedModel.tool_call("store_memory", {"content": fact}),
+        "Saved.", "answer for alice", "answer for bob",
+    ])
+    agent = Agent(
+        name="helper", instructions="Help.", llm=model, tools=[store_memory], output="silent",
+        memory=MemoryConfig(backend="sqlite", user_id="agent-own-scope"),
+    )
+    resolver = _linked_resolver()
+    telegram = BotSessionManager(platform="telegram", identity_resolver=resolver)
+    slack = BotSessionManager(platform="slack", identity_resolver=resolver)
+
+    await telegram.chat(agent, "12345", "please keep this in mind")
+    await slack.chat(agent, "U1", "What is my preferred drink?")
+    await slack.chat(agent, "U2", "What is my preferred drink?")
+
+    def sent(request):
+        return (request.system_prompt or "") + str(request.messages)
+
+    alice, bob = model.requests[-2:]
+    assert "BLUEHERON" in sent(alice)
+    assert "BLUEHERON" not in sent(bob)
+
+
+@pytest.mark.asyncio
+async def test_core_without_the_scope_warns_once_and_still_answers(monkeypatch, caplog):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "praisonaiagents.memory.scope", None)
+
+    class Agent:
+        chat_history: list = []
+
+        def chat(self, prompt):
+            return "ok"
+
+    manager = BotSessionManager(platform="telegram", identity_resolver=_linked_resolver())
+    with caplog.at_level("WARNING"):
+        assert await manager.chat(Agent(), "12345", "hi") == "ok"
+        assert await manager.chat(Agent(), "12345", "hi") == "ok"
+    warnings = [r for r in caplog.records if "not linked across platforms" in r.message]
+    assert len(warnings) == 1

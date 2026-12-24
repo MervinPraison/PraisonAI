@@ -3,6 +3,13 @@
 A gateway that resolves one person across platforms binds that identity for
 the turn so long-term memory reads and writes share one namespace. Unbound
 (the default), the agent's configured ``MemoryConfig.user_id`` applies.
+
+The bound id applies to every agent that runs in the turn, sub-agents included,
+and takes precedence over their own ``MemoryConfig.user_id``. To write to a
+shared scope from inside such a turn, pass ``metadata={"user_id": ...}``.
+
+Backends that filter by user (``Memory`` and its adapters) honour the scope.
+``FileMemory`` keeps one directory per instance and does not filter by user.
 """
 
 from contextlib import contextmanager

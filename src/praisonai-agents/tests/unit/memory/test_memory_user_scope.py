@@ -1,10 +1,17 @@
 """Issue #7862: a turn-bound memory user scope overrides MemoryConfig.user_id."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import pytest
+
+from praisonaiagents import Agent, MemoryConfig
 from praisonaiagents.agent.chat_mixin import ChatMixin
 from praisonaiagents.agent.memory_mixin import _memory_write_metadata
 from praisonaiagents.memory.scope import get_memory_user_id, memory_user_scope
+from praisonaiagents.model_harness import ScriptedModel
+from praisonaiagents.tools.injected import AgentState
+from praisonaiagents.tools.memory import search_memory, store_memory
 
 
 def _config():
@@ -32,3 +39,119 @@ def test_empty_scope_is_noop():
         assert get_memory_user_id(_config()) == "agent-scope"
     with memory_user_scope("u"):
         assert get_memory_user_id(None) == "u"
+
+
+@pytest.fixture
+def store(tmp_path):
+    from praisonaiagents.memory.memory import Memory
+
+    return Memory({
+        "provider": "sqlite",
+        "user_id": "agent-scope",
+        "short_db": str(tmp_path / "short.db"),
+        "long_db": str(tmp_path / "long.db"),
+    })
+
+
+def _texts(hits):
+    return [h["text"] for h in hits]
+
+
+@pytest.mark.parametrize("memory_type", ["long_term", "short_term"])
+def test_store_memory_tool_saves_for_the_turn_user(store, memory_type):
+    state = AgentState(agent_id="a", run_id="r", session_id="s", memory=store)
+    with memory_user_scope("alice-global"):
+        store_memory("Alice drinks oolong", memory_type, state=state)
+    search = getattr(store, f"search_{memory_type}")
+    assert _texts(search("oolong", user_id="alice-global")) == ["Alice drinks oolong"]
+    assert search("oolong", user_id="agent-scope") == []
+
+
+def test_search_memory_tool_returns_only_the_turn_users_facts(store):
+    state = AgentState(agent_id="a", run_id="r", session_id="s", memory=store)
+    for user in ("alice-global", "bob-global"):
+        with memory_user_scope(user):
+            store_memory(f"{user} favourite tea", state=state)
+    with memory_user_scope("bob-global"):
+        found = search_memory("favourite tea", state=state)
+    assert "bob-global" in found and "alice-global" not in found
+    # Outside a bound turn the tool still searches the whole store.
+    assert "alice-global" in search_memory("favourite tea", state=state)
+
+
+def test_memory_tools_pass_nothing_extra_when_unbound():
+    calls = []
+
+    class Backend:
+        def store_long_term(self, text):
+            calls.append(text)
+
+        def search_long_term(self, query, limit):
+            return ["hit"]
+
+    state = AgentState(agent_id="a", run_id="r", session_id="s", memory=Backend())
+    assert "Stored" in store_memory("fact", state=state)
+    assert "hit" in search_memory("fact", state=state)
+    assert calls == ["fact"]
+
+
+def test_store_context_follows_the_turn_user(store):
+    with memory_user_scope("alice-global"):
+        store.store_long_term("Alice drinks oolong")
+        store.store_entity("Oolong", "tea", "a drink", "none")
+        assert "Alice drinks oolong" in store.get_context("oolong")
+        assert store.search_entity("Oolong")
+    assert store.get_context("oolong") == ""
+    assert store.search_entity("Oolong") == []
+
+
+def test_auto_memory_tags_each_turn_with_its_own_user(store):
+    agent = Agent(
+        name="shared", instructions="Help.", llm=ScriptedModel(["ok"] * 3), output="silent",
+        memory=MemoryConfig(backend="sqlite", user_id="agent-scope", auto_memory=True),
+    )
+    agent._memory_instance = store
+    # The same words from two people are two facts, not a duplicate.
+    for user in ("alice-global", "bob-global", "bob-global"):
+        with memory_user_scope(user):
+            agent._process_auto_memory("I prefer oolong tea.", "Noted.")
+    counts = {
+        user: len(store.search_long_term("oolong", user_id=user))
+        for user in ("alice-global", "bob-global")
+    }
+    assert counts == {"alice-global": 1, "bob-global": 1}
+
+
+def test_auto_memory_retry_keeps_the_original_user():
+    from praisonaiagents.memory import auto_memory
+
+    saved, fail = [], [True]
+
+    class Backend:
+        def store_long_term(self, text, metadata=None):
+            if fail[0]:
+                raise OSError("disk full")
+            saved.append(metadata["user_id"])
+
+    auto = auto_memory.AutoMemory(Backend())
+    with pytest.raises(OSError):
+        auto.process_interaction("I prefer oolong tea.", metadata={"user_id": "alice-global"})
+    fail[0] = False
+    with patch.object(auto_memory, "_MAX_PENDING_INTERACTIONS", 1):
+        auto.process_interaction("I prefer green tea.", metadata={"user_id": "bob-global"})
+    assert saved == ["alice-global", "bob-global"]
+    assert not auto._pending_metadata
+
+
+def test_sync_memory_flush_saves_for_the_turn_user(store):
+    from praisonaiagents.compaction.memory_flush import run_pre_compaction_flush_sync
+
+    model = ScriptedModel([
+        ScriptedModel.tool_call("store_memory", {"content": "Alice drinks oolong"}), "done",
+    ])
+    parent = SimpleNamespace(name="parent", llm=model, _memory_instance=store)
+    messages = [{"role": "user", "content": f"I drink oolong {i}"} for i in range(6)]
+    with memory_user_scope("alice-global"):
+        result = run_pre_compaction_flush_sync(parent, messages)
+    assert result.completed, result
+    assert "Alice drinks oolong" in _texts(store.search_long_term("oolong", user_id="alice-global"))

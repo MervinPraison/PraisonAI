@@ -814,14 +814,20 @@ class Memory(MemoryCoreMixin):
             metadata["origin"] = origin
         return metadata
 
+    def _scope_user_id(self) -> Optional[str]:
+        """The user id bound to the current turn, else this store's own."""
+        from .scope import get_memory_user_id
+
+        return get_memory_user_id() or self.cfg.get("user_id")
+
     def _stamp_user_id(self, metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-        """Default ``metadata["user_id"]`` to this store's configured user_id.
+        """Default ``metadata["user_id"]`` to the turn's or this store's user_id.
 
         User-scoped search post-filters on ``metadata.user_id``; without the
         stamp, facts saved via ``agent.store_memory()`` were invisible to the
         same user's recall (#6040). An explicit metadata user_id still wins.
         """
-        user_id = self.cfg.get("user_id")
+        user_id = self._scope_user_id()
         if not user_id:
             return metadata or {}
         return {"user_id": user_id, **(metadata or {})}
@@ -1790,7 +1796,7 @@ class Memory(MemoryCoreMixin):
         """
         # Only pass user_id when set, so unscoped stores keep calling
         # (possibly overridden) search_long_term with its original signature.
-        user_id = user_id or self.cfg.get("user_id")
+        user_id = user_id or self._scope_user_id()
         scope = {"user_id": user_id} if user_id else {}
         all_hits = self.search_long_term(query, limit=20, **scope)  # gather more
         ents = []
@@ -2095,7 +2101,7 @@ class Memory(MemoryCoreMixin):
         # injects another user's memories into this prompt (#6353).
         # Only pass user_id when one is set, so unscoped stores keep calling
         # (possibly overridden) search methods with the original signature.
-        user_id = user_id or self.cfg.get("user_id")
+        user_id = user_id or self._scope_user_id()
         scope = {"user_id": user_id} if user_id else {}
         short_term = self.search_short_term(q, limit=max_items, **scope)
         long_term = self.search_long_term(q, limit=max_items, **scope)
@@ -2208,7 +2214,7 @@ class Memory(MemoryCoreMixin):
             return ""
         # Propagate the effective user id so user-scoped memories are included and
         # cross-user records are not returned by a shared Memory instance.
-        user_id = kwargs.get("user_id") or self.cfg.get("user_id")
+        user_id = kwargs.get("user_id") or self._scope_user_id()
         return self.build_context_for_task(
             task_descr=query,
             user_id=user_id,
