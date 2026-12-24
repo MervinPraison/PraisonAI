@@ -117,6 +117,16 @@ def test_flow_round_trip_keeps_the_named_model_and_adds_none(model):
     assert [agent.get("llm") for agent in exported["agents"].values()] == [model]
 
 
+@pytest.mark.parametrize("key", ["llm", "default_llm"])
+def test_flow_import_gives_agents_the_workflow_model(key):
+    from praisonai.flow.converter import YAMLToLangflowConverter
+
+    raw = {"workflow": {key: "gemini/x"}, "agents": {"a": {"role": "r"}, "b": {"llm": "groq/y"}}}
+    nodes, _ = YAMLToLangflowConverter()._convert_workflow_to_nodes(None, raw)
+    models = [n["data"]["node"]["template"]["llm"]["value"] for n in nodes[:2]]
+    assert models == ["gemini/x", "groq/y"]
+
+
 @pytest.mark.parametrize(
     "configured, sent",
     [

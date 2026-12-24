@@ -104,9 +104,17 @@ class YAMLToLangflowConverter:
                 agents_dict[agent_name] = agent
             agents_data = agents_dict
         
+        # Agents without a model of their own run on the workflow's, if it names one
+        workflow_config = raw_yaml.get('workflow')
+        if not isinstance(workflow_config, dict):
+            workflow_config = {}
+        workflow_llm = workflow_config.get('llm') or workflow_config.get('default_llm')
+        
         # Create agent nodes
         agent_nodes = []
         for agent_id, agent_config in agents_data.items():
+            if workflow_llm and not agent_config.get('llm'):
+                agent_config = {**agent_config, 'llm': workflow_llm}
             node = self._create_agent_node(agent_id, agent_config)
             nodes.append(node)
             agent_nodes.append(node)
