@@ -356,9 +356,11 @@ _CREDENTIAL_SHAPE_PATTERNS = (
     r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b",
     # Bearer token in an Authorization-style value
     r"\bBearer\s+[A-Za-z0-9._-]{16,}\b",
-    # PEM private-key block
+    # PEM private-key block. It also ends at the next BEGIN line, so text with
+    # many unterminated blocks is scanned once, not once per block.
     r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"
-    r"[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----",
+    r"[\s\S]*?(?:-----END (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"
+    r"|(?=-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----))",
 )
 
 _credential_shape_re = None

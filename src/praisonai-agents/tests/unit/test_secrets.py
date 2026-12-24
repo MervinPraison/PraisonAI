@@ -176,16 +176,27 @@ def test_short_word_value_is_masked_as_a_whole_word():
     "https://u:{}@host/{}?k={}", '{{"k":"{}"}}', r'"a\n{}\n"', r"\x3d{}", r"\u003d{}",
     "k%3D{}%26", "\x1b[31m{}\x1b[0m", "{}", "a_{}_b", "Bearer {}.", "1{}2",
 ])
-@pytest.mark.parametrize("secret", ["swordfish", "hunter2", "pa-ss", "correcthorsebattery"])
+@pytest.mark.parametrize("secret", ["qz" * 4, "qz1" * 2, "qz-qz", "qz" * 8])
 def test_real_values_are_masked_next_to_any_separator(text, secret):
     register_secret_for_redaction(secret)
     assert secret not in redact_secrets(text.format(secret, secret, secret))
 
 
-@pytest.mark.parametrize("secret", ["hunter2", "sk-test", "correcthorsebattery"])
+@pytest.mark.parametrize("secret", ["qz1" * 2, "sk-test", "qz" * 8])
 def test_values_that_are_no_plain_word_are_masked_inside_words(secret):
     register_secret_for_redaction(secret)
     assert redact_secrets(f"abc{secret}def") == "abc[REDACTED]def"
+
+
+def test_key_blocks_are_masked_in_linear_time():
+    import time
+
+    begin, end = "-----BEGIN PRIVATE KEY-----\n", "-----END PRIVATE KEY-----"
+    assert redact_outbound(f"a {begin}x\n{end} b") == "a [REDACTED] b"
+    assert "x" not in redact_outbound(f"{begin}x\n{begin}x\n{end}")
+    start = time.perf_counter()
+    redact_outbound(begin * 10_000)
+    assert time.perf_counter() - start < 5
 
 
 def test_custom_resolver_registration():
