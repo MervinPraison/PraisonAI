@@ -3302,6 +3302,7 @@ class ChatMixin:
         await self._aemit_retry_stream_event(attempt=attempt + 1, max_attempts=self._retry_config.max_retries + 1,
                                              delay=delay, reason=str(error))
         if not await _abackoff(self, delay, cancel_token):
+            _check_chat_cancelled(cancel_token)
             raise InterruptedError("Cancelled during tool follow-up backoff") from error
         _check_chat_cancelled(cancel_token)
         return True
@@ -3765,6 +3766,7 @@ class ChatMixin:
                     and getattr(cancel_token, "is_set", lambda: False)()
                 ),
             ):
+                _check_chat_cancelled(cancel_token)
                 raise InterruptedError("Agent interrupted during recovery backoff")
             state["recovery_cycle"] = cycle
             try:

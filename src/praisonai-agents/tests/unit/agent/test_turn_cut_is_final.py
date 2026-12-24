@@ -325,6 +325,27 @@ def test_start_in_a_terminal_runs_a_cut_turn_once(server, monkeypatch, steering)
     assert prompts == ["go" if steering is None else "go\n\nbe brief"]
 
 
+@pytest.mark.parametrize("wait", ["followup", "recovery"])
+def test_a_limit_reached_while_achat_waits_is_named(server, wait):
+    """Bots and the gateway read the reason from the error."""
+    from praisonaiagents.agent import chat_mixin
+    from praisonaiagents.agent.retry_utils import RetryBackoffConfig
+    agent = make(server, "native")
+    agent._retry_config = RetryBackoffConfig(max_retries=2, base_delay=30, max_delay=30, recovery_cycles=1)
+    token, error = chat_mixin._TurnCancelToken(None, deadline=time.monotonic() + LIMIT), ConnectionError("down")
+    state = {"answer_streamed": False, "tool_runs": agent._turn_tool_count(), "recovery_cycle": 0}
+    agent._followup_delay = agent._recovery_delay = lambda *a: 30
+    agent._is_transient_transport_error = lambda e: True
+
+    async def never():
+        raise AssertionError("asked again")
+
+    waiting = (agent._wait_for_followup(error, 0, token) if wait == "followup" else
+               agent._abounded_transient_recovery(error, state, retry_call=never, fallback_index=0, cancel_token=token))
+    with pytest.raises(InterruptedError, match="timeout$"):
+        asyncio.run(waiting)
+
+
 def test_a_spawned_team_member_does_not_inherit_the_limit(server):
     from praisonaiagents import AgentTeam, Task
     agent, seen = make(server, "native"), []
