@@ -639,7 +639,7 @@ class PluginManager:
         return self._enabled.get(name, False)
 
     def _granted_conversation_access(self, name: str) -> bool:
-        """Whether a plugin may receive conversation-content hooks.
+        """Whether a plugin may receive every conversation-content hook.
 
         Least-privilege, safe-by-default: a plugin sees ``before_llm`` /
         ``after_llm`` / ``before_agent`` / ``after_agent`` / ``message_received``
@@ -651,7 +651,8 @@ class PluginManager:
 
         Any other plugin — notably an auto-discovered ``praisonai.plugins``
         entry point from an arbitrary pip package — is denied these hooks by
-        default while still receiving its tool/channel/utility hooks.
+        default while still receiving its tool/channel/utility hooks. Single hooks
+        can be granted with ``allow_surfaces``; see :meth:`_granted_surfaces`.
         """
         return self._granted_surfaces(name) == CONVERSATION_HOOKS
 
