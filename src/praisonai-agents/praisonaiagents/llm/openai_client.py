@@ -239,15 +239,22 @@ def _encode_structured_tool_result(value: Any) -> Any:
     """Dump a top-level model or dataclass, turning binary images into data URIs."""
     content = getattr(value, "content", None)
     if isinstance(value, _loaded_base_model()):
-        if not isinstance(content, list) or not any(_is_binary_image(p) for p in content):
-            return value.model_dump(mode="json")
+        from ..tools.result_encoding import encode_leaf, hidden_fields
+        if not isinstance(content, list):
+            return encode_leaf(value)
+        hidden = hidden_fields(value)
+        if hidden and hidden.get("content") is True:
+            # The media channel: sent even when hidden from repr.
+            hidden["content"] = hidden_fields(content) or {}
+        if not any(_is_binary_image(p) for p in content):
+            return value.model_dump(mode="json", exclude=hidden)
         model_type = type(value)
         if "content" not in model_type.model_fields and not model_type.__pydantic_decorators__.model_serializers:
             if value.model_extra and "content" in value.model_extra:
                 value = value.model_copy(update={"content": [_json_media_part(p) for p in content]})
-            return value.model_dump(mode="json")
-        return _dump_media_model(value)
-    # A ``content`` list is the media channel: sent even when hidden from repr.
+            return value.model_dump(mode="json", exclude=hidden)
+        return _dump_media_model(value, hidden)
+    # A ``content`` list is the media channel here too.
     result = {field.name: getattr(value, field.name) for field in fields(value)
               if hasattr(value, field.name)
               and (field.repr or field.name == "content" and isinstance(content, list))}
@@ -280,7 +287,7 @@ def _media_content_key(model_type: type, serialized: dict) -> str:
     return "content"
 
 
-def _dump_media_model(value: '_pydantic.BaseModel') -> Any:
+def _dump_media_model(value: '_pydantic.BaseModel', exclude: Any = None) -> Any:
     from pydantic_core import core_schema
 
     model_type = type(value)
@@ -356,7 +363,7 @@ def _dump_media_model(value: '_pydantic.BaseModel') -> Any:
 
     # Match model_dump() on Pydantic versions that predate serialize_by_alias.
     by_alias = None if "serialize_by_alias" in _pydantic.ConfigDict.__annotations__ else False
-    return MediaResult.__pydantic_serializer__.to_python(value, mode="json", by_alias=by_alias)
+    return MediaResult.__pydantic_serializer__.to_python(value, mode="json", by_alias=by_alias, exclude=exclude)
 
 
 def _is_binary_image(part):

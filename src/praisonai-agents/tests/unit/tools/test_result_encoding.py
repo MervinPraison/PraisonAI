@@ -11,7 +11,7 @@ from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, RootModel, computed_field
 
 from praisonaiagents import Agent, BaseTool
 from praisonaiagents.tools.result_encoding import EMPTY_TOOL_RESULT, serialize_tool_result
@@ -32,6 +32,12 @@ class Point:
 class Account:
     name: str
     token: str = dataclasses.field(default="t0k", repr=False)
+
+
+class Login(BaseModel):
+    user: str = "u"
+    token: str = Field(default="t0k", repr=False)
+    account: Account = Field(default_factory=lambda: Account("a"))
 
 
 class Color(Enum):
@@ -98,6 +104,46 @@ class TestSerializeToolResult:
 
         assert serialize_tool_result({"receipt": Partial(0)}) == '{"receipt": {"count": 0}}'
         assert serialize_tool_result(Outer("a", Point(1, 2))) == '{"name": "a", "inner": {"x": 1, "y": 2}}'
+
+    def test_hidden_fields_are_left_out_at_any_depth_of_a_model(self):
+        # Pydantic dumps what is inside a model itself, so it must be told.
+        class Logins(RootModel):
+            root: list[Login]
+
+        class Outer(BaseModel):
+            by_name: dict[str, Login] = Field(default={"x": Login()}, serialization_alias="byName")
+            pair: tuple = (1, Account("b"))
+            logins: Logins = Logins([Login()])
+            untyped: object = Login()
+
+            @computed_field(repr=False)
+            @property
+            def secret(self) -> str:
+                return "t0k"
+
+            @computed_field
+            @property
+            def owner(self) -> Account:
+                return Account("c")
+
+        login = {"user": "u", "account": {"name": "a"}}
+        assert json.loads(serialize_tool_result([Outer()])) == [{
+            "by_name": {"x": login}, "pair": [1, {"name": "b"}], "logins": [login],
+            "untyped": login, "owner": {"name": "c"}}]
+
+    def test_a_set_with_hidden_fields_is_sent_as_text(self):
+        # Pydantic cannot leave a field out of a set's items.
+        @dataclass(frozen=True)
+        class Key:
+            name: str = "k"
+            token: str = dataclasses.field(default="t0k", repr=False)
+
+        class Ring(BaseModel):
+            keys: set[Key]
+
+        value = Ring(keys={Key()})
+        assert json.loads(serialize_tool_result(value)) == {"result": str(value)}
+        assert "t0k" not in str(value)
 
     def test_unencodable_value_falls_back_to_text(self):
         # A dict with tuple keys cannot be JSON-encoded; the text fallback
@@ -213,6 +259,7 @@ VALUES = {
     "dataclass": (Point(1, 2), '{"x": 1, "y": 2}'),
     "hidden_field": (Account("a"), '{"name": "a"}'),
     "hidden_field_nested": ([Account("a")], '[{"name": "a"}]'),
+    "hidden_field_in_model": (Login(), '{"user": "u", "account": {"name": "a"}}'),
     "models": ([Order(name="a", when=WHEN)], '[{"name": "a", "when": "2026-01-02"}]'),
     "tuple_key": ({("k", 1): "v"}, json.dumps({"result": str({("k", 1): "v"})})),
 }
@@ -315,6 +362,26 @@ def test_image_in_a_content_field_hidden_from_repr_still_reaches_the_model(stub)
 
     Agent(name="m", instructions="hi", tools=[fetch], llm="gpt-4o-mini", output="silent").chat("go")
     assert "https://example.com/a.png" in json.dumps(REQUESTS[-1]["messages"])
+
+
+@pytest.mark.parametrize("image, sent", [
+    ({"type": "image", "url": "https://example.com/a.png"}, "https://example.com/a.png"),
+    ({"type": "image", "data": b"\x89PNG", "mime_type": "image/png"}, "data:image/png;base64,"),
+], ids=["url", "bytes"])
+def test_image_in_a_model_is_sent_without_its_hidden_fields(stub, image, sent):
+    class Shot(BaseModel):
+        title: str = "home"
+        token: str = Field(default="t0k", repr=False)
+        content: list = Field(repr=False)
+
+    def fetch():
+        """Take a screenshot."""
+        return Shot(content=[image])
+
+    Agent(name="m", instructions="hi", tools=[fetch], llm="gpt-4o-mini", output="silent").chat("go")
+    messages = json.dumps(REQUESTS[-1]["messages"])
+    assert sent in messages and "home" in messages
+    assert "t0k" not in messages
 
 
 def test_async_execution_returns_the_raw_value_like_sync(stub):
