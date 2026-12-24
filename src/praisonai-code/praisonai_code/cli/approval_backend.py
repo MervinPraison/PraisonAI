@@ -5,6 +5,7 @@ Provides interactive prompts for tool approval with persistent rules.
 """
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -349,8 +350,16 @@ class InteractiveCLIApprovalBackend:
     
     async def _ask(self, request: ApprovalRequest) -> tuple[bool, bool, str, Optional[str]]:
         """Ask for a decision; the TTY prompt runs in a thread to avoid blocking."""
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._prompt_user, request)
+        from praisonaiagents.approval import backends
+
+        # Older cores leave the prompt on the current stdout.
+        visible = getattr(backends, "prompt_on_terminal", contextlib.nullcontext)
+
+        def _prompt():
+            with visible():
+                return self._prompt_user(request)
+
+        return await asyncio.get_running_loop().run_in_executor(None, _prompt)
 
     async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         """

@@ -215,3 +215,26 @@ def test_prompt_of_a_rule_takes_a_piped_answer_without_waiting(monkeypatch, type
         decision = asyncio.run(asyncio.wait_for(backend.request_approval(request), 10))
         os.close(write_fd)
     assert decision.approved is approved
+
+
+def test_a_prompt_is_shown_while_stdout_is_captured(monkeypatch):
+    import asyncio
+    import io
+    import sys
+
+    from praisonai_code.cli.approval_backend import InteractiveCLIApprovalBackend
+    from praisonaiagents.approval import ApprovalRequest
+
+    class _Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    terminal, captured = _Terminal(), io.StringIO()
+    monkeypatch.setattr("sys.stdin", _Terminal("n\n"))
+    monkeypatch.setattr("sys.__stdout__", terminal)
+    monkeypatch.setattr("sys.stdout", captured)
+    backend = InteractiveCLIApprovalBackend()
+    request = ApprovalRequest(tool_name="lookup", arguments={}, risk_level="low")
+    decision = asyncio.run(backend.request_approval(request))
+    assert decision.approved is False and sys.stdout is captured
+    assert "lookup" in terminal.getvalue() and captured.getvalue() == ""

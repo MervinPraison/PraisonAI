@@ -11,6 +11,7 @@ Provides lightweight backends that ship with the core SDK:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import re
 import threading
@@ -34,13 +35,39 @@ _OFF_TERMINAL_WAIT_SECONDS = 300.0
 _stdin_stalled = threading.Event()
 
 
-def _stdin_is_terminal() -> bool:
-    import sys
-    stdin = sys.stdin
+def _is_terminal(stream: Any) -> bool:
     try:
-        return bool(stdin is not None and stdin.isatty())
+        return bool(stream is not None and stream.isatty())
     except (AttributeError, ValueError, OSError):
         return False
+
+
+def _stdin_is_terminal() -> bool:
+    import sys
+    return _is_terminal(sys.stdin)
+
+
+@contextlib.contextmanager
+def prompt_on_terminal():
+    """Print on the terminal inside this block, even while stdout is captured.
+
+    A person whose answer is read from a terminal has to see the question. Does
+    nothing without a terminal to read from or to print to.
+    """
+    import sys
+    captured = sys.stdout
+    terminal = None
+    if _stdin_is_terminal() and not _is_terminal(captured):
+        terminal = next(filter(_is_terminal, (sys.__stdout__, sys.__stderr__)), None)
+    if terminal is None:
+        yield
+        return
+    sys.stdout = terminal
+    try:
+        yield
+    finally:
+        if sys.stdout is terminal:
+            sys.stdout = captured
 
 
 # How long a prompt that takes only answers already sent waits for one.
@@ -443,7 +470,7 @@ class ConsoleBackend:
         """Synchronous approval via Rich console prompt."""
         try:
             if _stdin_is_terminal():
-                with _console_prompt_lock:
+                with _console_prompt_lock, prompt_on_terminal():
                     answer = self._prompt_user(request)
             else:
                 answer = self._prompt_off_terminal(request, timeout)
