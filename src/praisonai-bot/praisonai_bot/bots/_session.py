@@ -3580,10 +3580,11 @@ def build_session_manager(config, platform: str, *, run_control=None) -> BotSess
     Returns:
         Configured BotSessionManager instance
     """
-    # Every adapter builds its session here, so each start route reports this once.
-    from ._channel_access import warn_if_only_listed_chats
+    # Every adapter builds its session here, so each start route reports these once.
+    from ._channel_access import warn_if_only_listed_chats, warn_unmatched_ids
 
     warn_if_only_listed_chats(config, platform)
+    warn_unmatched_ids(config, platform)
 
     # Try to get the default session store. Sessions are durable by default;
     # a genuine store-init failure is recorded as a durability-degraded fact

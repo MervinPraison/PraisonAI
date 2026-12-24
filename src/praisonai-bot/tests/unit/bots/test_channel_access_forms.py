@@ -263,12 +263,11 @@ def test_entries_that_cannot_match_are_reported_once(platform, config, named, ca
 @pytest.mark.parametrize("platform, named", [
     ("whatsapp", "telegram:1, a@x.example"), ("signal", "telegram:1, a@x.example"), ("email", "telegram:1")])
 def test_other_channels_report_entries_too(platform, named, caplog):
-    from praisonai_bot.bots._unknown_user import is_open_channel_sender_allowed
+    from praisonai_bot.bots._session import build_session_manager
 
-    bot = SimpleNamespace(platform=platform, config=BotConfig(
-        allowed_users=["telegram:1", "+1 555-0001", "a@x.example"]))
+    config = BotConfig(allowed_users=["telegram:1", "+1 555-0001", "a@x.example"])
     for _ in range(2):
-        assert not is_open_channel_sender_allowed(bot, "2")
+        build_session_manager(config, platform)
     assert caplog.text.count(f"cannot match anyone: {named}. ") == 1
 
 

@@ -227,7 +227,6 @@ def warn_if_only_listed_chats(config: Any, platform: str) -> None:
 
 def is_sender_blocked(config: Any, user_id: Any, platform: str = "", username: Any = None) -> bool:
     """Whether the channel ``blocklist`` names the user; it wins over every other setting."""
-    warn_unmatched_ids(config, platform)
     return is_listed(user_id, split_ids(access_setting(config, "blocklist")), platform, username)
 
 
