@@ -54,21 +54,28 @@ def server():
 
 def test_usage_footer_and_title_do_not_import_litellm(server, tmp_path):
     out = _python("""
-import sys
+import sys, time
 from praisonaiagents.telemetry.token_collector import TokenMetrics, get_token_collector
 from praisonai_code.cli.commands.run import _record_session_usage
-from praisonai_code.cli.state.project_sessions import get_project_session_store
+from praisonai_code.cli.state.project_sessions import get_project_session_store, maybe_auto_title_session
 store = get_project_session_store()
-store.add_message("s1", "user", "say hi")
-store.add_message("s1", "assistant", "hi")
+for sid in ("s1", "s2"):
+    store.add_message(sid, "user", "say hi")
+    store.add_message(sid, "assistant", "hi")
 get_token_collector().track_tokens("gpt-4.1-mini", None, TokenMetrics(input_tokens=1000000, output_tokens=1000000))
 _record_session_usage("s1", "gpt-4.1-mini", None)
+# The run leaves the title to a background process; s2 makes one in this process.
+deadline = time.monotonic() + 60
+while time.monotonic() < deadline and not store.get_session("s1").metadata.get("title"):
+    time.sleep(0.05)
 print("title:", store.get_session("s1").metadata.get("title"))
+print("title here:", maybe_auto_title_session("s2"))
 print("litellm loaded:", "litellm" in sys.modules)
 """, tmp_path, OPENAI_API_KEY="test", OPENAI_BASE_URL=server, PRAISONAI_AUXILIARY_MODEL="gpt-4.1-mini",
                   OPENAI_MODEL_NAME="gpt-4.1-mini")
     assert "$2.0000" in out  # gpt-4.1-mini: $0.40 in, $1.60 out per 1M tokens
     assert "title: Friendly Greeting" in out
+    assert "title here: Friendly Greeting" in out
     assert "litellm loaded: False" in out
 
 

@@ -6,6 +6,10 @@ from pathlib import Path
 
 import pytest
 
+# Bind its ``get_sessions_dir`` before a test patches ``praisonaiagents.paths``:
+# a first import under that patch would keep the fake for the whole run.
+import praisonaiagents.session.store  # noqa: F401
+
 # Every environment variable ConfigResolver folds into its "environment" layer.
 # Kept in sync with the resolver by test_config_env_isolation.py, which parses
 # the resolver and fails if a new one appears that is not listed here.
