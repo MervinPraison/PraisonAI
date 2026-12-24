@@ -95,9 +95,9 @@ _COMMAND_KEYS = ("command", "cmd", "code", "query")
 _PATH_KEYS = ("file_path", "path", "filename", "file", "target", "filepath", "src")
 
 
-# Tools that return file contents, and tools that only describe or list files.
-# Both answer to ``read:`` rules; only the first are subject to the secret-file
-# default. ``lsp_*`` tools count as the second kind.
+# Tools that return file contents, and tools that describe, list or copy files.
+# Both answer to ``read:`` rules (a copy or move for its source); only the first
+# are subject to the secret-file default. ``lsp_*`` tools count as the second kind.
 READ_CONTENT_TOOLS = frozenset({
     "read_file", "code_read_file", "read_multiple_files", "read_skill_file",
     "grep", "grep_search", "grep_count", "search_files",
@@ -105,7 +105,7 @@ READ_CONTENT_TOOLS = frozenset({
 })
 _READ_LISTING_TOOLS = frozenset({
     "list_files", "code_list_files", "list_directory", "list_skill_scripts",
-    "glob", "glob_search", "glob_files", "get_file_info",
+    "glob", "glob_search", "glob_files", "get_file_info", "copy_file", "move_file",
 })
 _READ_PATH_KEYS = _PATH_KEYS + (
     "directory", "dir", "dir_path", "search_path", "skill_path", "paths", "files",

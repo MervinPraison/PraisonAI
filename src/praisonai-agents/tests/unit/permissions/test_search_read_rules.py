@@ -223,6 +223,19 @@ def test_filter_ends_with_a_failed_or_cancelled_call(tmp_path):
     assert seen == [False] * len(seen) and len(seen) >= 3
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("name", ["copy_file", "move_file"])
+def test_copy_and_move_follow_the_read_rule_of_the_source(tmp_path, workspace, name, is_async):
+    from praisonaiagents.tools import copy_file, move_file
+
+    agent = make(tmp_path, {"read:private/*": "deny"}, copy_file, move_file, approved=True)
+    agent._perm_deny = frozenset()  # as for an agent created with an approval backend
+    out = run(agent, name, {"src": "./private/notes.py", "dst": "new.py"}, is_async)
+    assert "blocked by permission policy for path" in out and not (workspace / "new.py").exists()
+    out = run(agent, name, {"src": "main.py", "dst": "private/new.py"}, is_async)
+    assert (workspace / "private" / "new.py").exists(), out
+
+
 def test_links_need_both_names_permitted(tmp_path, workspace, monkeypatch):
     monkeypatch.setattr("praisonaiagents.tools.search_tools.shutil.which", lambda _name: None)
     (workspace / "alias.txt").symlink_to(workspace / "prod.env")
