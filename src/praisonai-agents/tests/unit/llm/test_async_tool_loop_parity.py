@@ -416,3 +416,36 @@ async def test_after_llm_hook_keeps_its_own_tool_history(monkeypatch, tmp_path):
     assert executed == ["b"]
     stored = agent._session_store.get_chat_history("tool-history")
     assert [m["role"] for m in stored] == ["user", "assistant"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["chat", "achat"])
+async def test_transient_recovery_keeps_the_recovered_tool_exchange(monkeypatch, tmp_path, as_async):
+    from praisonaiagents.agent.retry_utils import RetryBackoffConfig
+
+    replies = iter([("", [_tool_call("step_a", "call_a")]), ("Done", [])])
+    agent, _, executed = _agent_with_history(
+        monkeypatch, tmp_path, replies,
+        retry=RetryBackoffConfig(max_retries=0, base_delay=0.001, max_delay=0.001, recovery_cycles=1, recovery_backoff=(0.001,)),
+    )
+    name = "_acompletion_with_retry" if as_async else "_completion_with_retry"
+    answer, failures = getattr(agent.llm_instance, name), [ConnectionError("Connection error. timed out")]
+
+    def fail_once(**kwargs):
+        if failures:
+            raise failures.pop()
+        return answer(**kwargs)
+
+    monkeypatch.setattr(agent.llm_instance, name, fail_once)
+    ask = agent.achat("Read A", stream=False) if as_async else agent.chat("Read A", stream=False)
+    assert (await ask if as_async else ask) == "Done"
+    assert not failures and executed == ["a"]
+    assert [m["role"] for m in agent.chat_history] == ["user", "assistant", "tool", "assistant"]
+
+
+def test_empty_stream_after_a_tool_leaves_no_unanswered_prompt(monkeypatch, tmp_path):
+    replies = iter([("", [_tool_call("step_a", "call_a")]), ("", [])])
+    agent, _, executed = _agent_with_history(monkeypatch, tmp_path, replies)
+    assert _collect(agent.iter_stream("Read A")) == ""
+    assert executed == ["a"]
+    assert agent.chat_history == []
