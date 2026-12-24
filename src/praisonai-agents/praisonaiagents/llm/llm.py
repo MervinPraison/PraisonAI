@@ -8251,8 +8251,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         """True for a 404/405 that means a custom server has no /responses route.
 
         On OpenAI and Azure hosts it is a real model error. An expired
-        ``previous_response_id`` is a 404 from a server that has the route.
+        ``previous_response_id`` is a 404 from a server that has the route, and
+        Chat Completions cannot load the turns behind an id the caller passed.
         """
+        if params.get("previous_response_id"):
+            return False
         from .error_classifier import _extract_status_code
         host = urlsplit(str(self._responses_target_url(params) or "")).hostname
         if not host or f".{host}".endswith((

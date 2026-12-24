@@ -257,6 +257,17 @@ def test_fallback_chat_request_carries_response_format(missing_404):
     assert chats[0]["seed"] == 3
 
 
+@pytest.mark.parametrize("mode", ["sync", "async", "async-stream"])
+def test_unknown_previous_response_id_is_not_a_missing_route(missing_404, mode):
+    """vLLM answers it with a plain 404: chat would answer without the earlier turns."""
+    base, hits = missing_404
+    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x")
+    with pytest.raises(Exception, match="Not Found"):
+        _run(llm, mode, previous_response_id="resp_gone")
+    assert "/v1/chat/completions" not in hits
+    assert not llm._responses_fallback_marked(base)
+
+
 def test_missing_responses_cache_is_scoped_to_one_route():
     llm = LLM(model="gpt-4o-mini", base_url="https://example.invalid/legacy/v1")
     llm._mark_responses_fallback("https://example.invalid/legacy/v1/")
