@@ -4249,7 +4249,7 @@ Summary:"""
                     # A budget stop keeps its typed budget_exhausted result when a cap applies.
                     return _timeout_result(
                         timeout_seconds, iterations, stage, actions_taken, start_time, started_at,
-                        turn_timed_out=isinstance(e, InterruptedError) and self._last_stop_reason == "timeout"
+                        turn_timed_out=isinstance(e, InterruptedError) and self.last_stop_reason == "timeout"
                     ) or (isinstance(e, BudgetExceededError) and self._autonomy_budget_result(
                         iterations, stage, actions_taken, start_time, started_at,
                         "", spend_baseline
