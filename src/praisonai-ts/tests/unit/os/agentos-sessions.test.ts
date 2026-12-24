@@ -1,7 +1,10 @@
 /** AgentOS keeps one conversation per session, over real HTTP on both sides. */
+import * as fs from 'fs';
 import * as http from 'http';
 import type { AddressInfo } from 'net';
-import { Agent, AgentOS } from '../../../src';
+import * as os from 'os';
+import * as path from 'path';
+import { Agent, AgentOS, db as openDb } from '../../../src';
 import { forkAgent } from '../../../src/agent/fork';
 import { Handoff } from '../../../src/agent/handoff';
 
@@ -157,7 +160,7 @@ describe('AgentOS sessions', () => {
   });
 
   it('loads a session from the agent db and saves it there', async () => {
-    const rows: any[] = [{ sessionId: 'old', role: 'user', content: 'earlier' }];
+    const rows: any[] = [{ sessionId: 'helper:old', role: 'user', content: 'earlier' }];
     const db = {
       getMessages: async (id: string) => rows.filter((r) => r.sessionId === id),
       saveMessage: async (m: any) => { rows.push(m); },
@@ -167,12 +170,12 @@ describe('AgentOS sessions', () => {
     await chat('hello', 'new');
     expect(texts(calls[0])).toEqual(['earlier', 'hello']);
     expect(texts(calls[1])).toEqual(['hello']);
-    expect(rows.filter((r) => r.sessionId === 'new')).toHaveLength(2);
+    expect(rows.filter((r) => r.sessionId === 'helper:new')).toHaveLength(2);
   });
 
   it('loads a saved session also when the agent was used before it was served', async () => {
     const db = {
-      getMessages: async (id: string) => (id === 'old' ? [{ sessionId: 'old', role: 'user', content: 'earlier' }] : []),
+      getMessages: async (id: string) => (id === 'helper:old' ? [{ sessionId: id, role: 'user', content: 'earlier' }] : []),
       saveMessage: async () => undefined,
     };
     const agent = newAgent({ db });
@@ -180,6 +183,69 @@ describe('AgentOS sessions', () => {
     const chat = await serve([agent]);
     await chat('hello', 'old');
     expect(texts(calls[1])).toEqual(['earlier', 'hello']);
+  });
+
+  describe('agents that share one SQLite file', () => {
+    let dir: string;
+    let stores: Array<{ disconnect(): Promise<void> }>;
+    beforeEach(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentos-sessions-'));
+      stores = [];
+    });
+    afterEach(async () => {
+      for (const store of stores) await store.disconnect();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const open = () => {
+      const store = openDb(`sqlite:${path.join(dir, 'chat.db')}`);
+      stores.push(store);
+      return store;
+    };
+    /** Serves new agents on a new connection, as a restarted process would. */
+    const boot = async (...names: Array<string | undefined>) => {
+      if (server) await new Promise((resolve) => server!.close(resolve));
+      const db = open();
+      return serve(names.map((name) => newAgent({ name, db })));
+    };
+    const lastCall = () => texts(calls[calls.length - 1]);
+
+    it('keeps their saved chats apart, live and after a restart', async () => {
+      let chat = await boot('billing', 'support');
+      await chat('card 4242', 's', 'billing');
+      expect((await chat('it crashes', 's', 'support')).body.session_id).toBe('s');
+      expect(lastCall()).toEqual(['it crashes']);
+
+      // The order in which the agents are served does not matter.
+      chat = await boot('support', 'billing');
+      await chat('and now?', 's', 'billing');
+      expect(lastCall()).toEqual(['card 4242', 're: card 4242', 'and now?']);
+      await chat('any news?', 's', 'support');
+      expect(lastCall()).toEqual(['it crashes', 're: it crashes', 'any news?']);
+    });
+
+    it('does not mix up names and session ids that contain the separator', async () => {
+      const chat = await boot('a', 'a:b', 'a%3Ab');
+      await chat('one', 'b:c', 'a');
+      await chat('two', 'c', 'a:b');
+      expect(lastCall()).toEqual(['two']);
+      await chat('three', 'c', 'a%3Ab');
+      expect(lastCall()).toEqual(['three']);
+    });
+
+    it('continues the chat of an agent without a name after a restart', async () => {
+      await (await boot(undefined))('hello', 's');
+      await (await boot(undefined))('again', 's');
+      expect(lastCall()).toEqual(['hello', 're: hello', 'again']);
+    });
+
+    it('leaves the history of an agent used outside AgentOS alone', async () => {
+      const outside = () => newAgent({ name: 'billing', db: open(), sessionId: 's' });
+      await outside().chat('from a script');
+      await (await boot('billing'))('from a client', 's');
+      expect(lastCall()).toEqual(['from a client']);
+      await outside().chat('script again');
+      expect(lastCall()).toEqual(['from a script', 're: from a script', 'script again']);
+    });
   });
 
   it('a copy sends its own seed', async () => {

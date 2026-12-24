@@ -26,7 +26,10 @@
  * see each other's messages. A request without a `session_id` stands alone:
  * nothing is remembered for the next one. AgentOS has one API key, so every
  * client that holds it can continue any session it can name: use ids that
- * cannot be guessed, or set them in your own server.
+ * cannot be guessed, or set them in your own server. Each agent has its own
+ * conversation for a `session_id`, also in a shared `db`, where it is saved
+ * under `<agent name>:<session_id>`. Name your agents and keep the names: a
+ * renamed agent starts afresh, and agents without a name share theirs.
  * 
  * @example With Teams and Flows
  * ```typescript
