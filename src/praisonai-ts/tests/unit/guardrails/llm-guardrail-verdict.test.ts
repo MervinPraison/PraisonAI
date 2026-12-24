@@ -15,6 +15,10 @@ const judge = (answer: string | Error, extra: object = {}) => new LLMGuardrail({
 });
 
 describe('LLMGuardrail verdicts', () => {
+  it('says what is missing when there is no rule to judge by', () => {
+    expect(() => new LLMGuardrail({ name: 'mod', check: async () => true } as any)).toThrow(/"mod" needs `criteria`/);
+  });
+
   it.each([
     ['{"passed": true, "score": 0.9, "reasoning": "fine"}'],
     ['```json\n{"passed": true, "score": 0.9}\n```'],
