@@ -275,4 +275,20 @@ steps:
     expect(results.map(r => r.status)).toEqual(['completed', status, status]);
     expect(output).toBe(published);
   });
+
+  it('should not let a variable named input replace the workflow input', async () => {
+    const definition = parseYAMLWorkflow(`
+name: shadowed
+steps:
+  - name: publish
+    type: agent
+    agent: writer
+    condition: input.length > 0
+`);
+    const { workflow } = createWorkflowFromYAML(definition, { writer: { chat: async () => 'published' } }, {});
+
+    const { output } = await workflow.run('draft', { variables: { input: '' } });
+
+    expect(output).toBe('published');
+  });
 });

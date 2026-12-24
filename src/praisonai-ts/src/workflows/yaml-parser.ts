@@ -226,10 +226,10 @@ function evaluateCondition(condition: string, context: any): boolean {
   try {
     // Create a safe evaluation context
     const evalContext = {
-      input: context?.input,
       context,
       result: context?.get?.('lastResult'),
-      ...context?.metadata
+      ...context?.metadata,
+      input: context?.input
     };
 
     // Simple expression evaluation
