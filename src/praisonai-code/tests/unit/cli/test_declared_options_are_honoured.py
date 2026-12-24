@@ -159,7 +159,7 @@ class TestForwardedArgvIsAccepted:
             "praisonai_code._wrapper_bridge.run_wrapper_command",
             lambda argv, feature=None: seen.append(list(argv)),
         )
-        result = _invoke(_group(name, fn), [name, value])
+        result = _invoke(_group(name, fn), [name, "--", value])
         assert result.exit_code == 0, result.output
         return seen[0]
 
@@ -205,6 +205,14 @@ class TestForwardedArgvIsAccepted:
 
         argv = self._argv(
             monkeypatch, "validate", skills_module.skills_validate, "my-skill"
+        )
+        assert self._run_skills(argv) == 0
+
+        # A path that starts with a dash is still a path.
+        (tmp_path / "-work").mkdir()
+        (tmp_path / "my-skill").rename(tmp_path / "-work" / "my-skill")
+        argv = self._argv(
+            monkeypatch, "validate", skills_module.skills_validate, "-work/my-skill"
         )
         assert self._run_skills(argv) == 0
 
