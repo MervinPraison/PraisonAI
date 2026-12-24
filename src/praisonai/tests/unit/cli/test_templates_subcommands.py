@@ -3,6 +3,7 @@
 import json
 import zipfile
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 
@@ -137,6 +138,31 @@ def test_a_half_downloaded_github_template_is_an_error(templates, monkeypatch):
     monkeypatch.setattr(TemplateRegistry, "_make_request", request)
     for _ in range(2):  # and it is not cached
         assert "connection lost" in templates("init", "app", "--template", "github:a/b/c", code=1)
+
+
+@pytest.mark.parametrize("status, code", [(404, 0), (500, 1)])
+def test_the_raw_fallback_only_skips_missing_files(templates, monkeypatch, status, code):
+    def request(self, url, headers=None):
+        if url.endswith("/agents.yaml") and "/contents/" not in url:
+            return b"steps: []"
+        raise HTTPError(url, status if "/contents/" not in url else 403, "no", None, None)
+
+    monkeypatch.setattr(TemplateRegistry, "_make_request", request)
+    for _ in range(2):  # and an incomplete one is not cached
+        templates("init", f"app{_}", "--template", "github:a/b/c", code=code)
+
+
+def test_agents_only_recipes_are_in_the_catalog_and_validated(templates):
+    for name, text in (("plain", "agents: {}\n"), ("named", "metadata:\n  version: 2.0.0\n  description: Named\n"),
+                       ("broken", "agents: [\n")):
+        Path("src", name).mkdir()
+        Path("src", name, "agents.yaml").write_text(text, encoding="utf-8")
+    templates("catalog", "build", "--source", "src", "--out", "out.json")
+    catalog = json.loads(Path("out.json").read_text(encoding="utf-8"))["templates"]
+    assert {t["name"]: t["version"] for t in catalog} == {"demo": "1.2.0", "plain": "1.0.0", "named": "2.0.0"}
+    results = {r["name"]: r for r in json.loads(templates("validate", "--source", "src", "--json", code=1))}
+    assert [n for n, r in results.items() if not r["valid"]] == ["broken"]
+    assert results["plain"]["warnings"] == ["No description"] and not results["named"]["warnings"]
 
 
 def test_validate_reports_broken_templates(templates):

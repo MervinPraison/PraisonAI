@@ -211,8 +211,11 @@ class TemplateRegistry:
                 url = f"{base_url}/{filename}"
                 content = self._make_request(url)
                 (target_dir / filename).write_bytes(content)
-            except Exception:
-                continue
+            except Exception as exc:
+                # Any of these files may be missing, but a failed download is not a missing file
+                status = getattr(getattr(exc, "response", None), "status_code", getattr(exc, "code", None))
+                if status != 404:
+                    raise
     
     def fetch_http_template(self, url: str) -> Path:
         """

@@ -1100,13 +1100,25 @@ class TemplatesHandler:
             print("Catalog repo not found locally. Generating minimal catalog...")
             return self._generate_minimal_catalog(out_dir, source_dir)
 
+    @staticmethod
+    def _read_metadata(entry: Path) -> Optional[Dict[str, Any]]:
+        """What a template folder says about itself, with the loader's defaults; None if it holds no template."""
+        import yaml
+
+        if (entry / "TEMPLATE.yaml").exists():
+            return yaml.safe_load((entry / "TEMPLATE.yaml").read_text(encoding="utf-8")) or {}
+        if (entry / "agents.yaml").exists():
+            raw = yaml.safe_load((entry / "agents.yaml").read_text(encoding="utf-8")) or {}
+            return {"name": entry.name, "version": "1.0.0", "workflow": "agents.yaml", **(raw.get("metadata") or {})}
+        return None
+
     def _generate_minimal_catalog(self, out_dir: str = None, source_dir: str = None) -> int:
         """Generate minimal catalog JSON using Python."""
         import json
         from datetime import datetime
         
         try:
-            import yaml
+            import yaml  # noqa: F401  (needed by _read_metadata)
         except ImportError:
             print("PyYAML not installed. Install with: pip install pyyaml")
             return 1
@@ -1145,23 +1157,20 @@ class TemplatesHandler:
         for entry in templates_dir.iterdir():
             if not entry.is_dir():
                 continue
-            template_yaml = entry / "TEMPLATE.yaml"
-            if template_yaml.exists():
-                try:
-                    with open(template_yaml) as f:
-                        data = yaml.safe_load(f)
-                    if data:
-                        templates.append({
-                            "name": data.get("name", entry.name),
-                            "version": data.get("version", "1.0.0"),
-                            "description": data.get("description", ""),
-                            "author": data.get("author", "Unknown"),
-                            "license": data.get("license", "Apache-2.0"),
-                            "tags": data.get("tags", []),
-                            "requires": data.get("requires", {}),
-                        })
-                except Exception as e:
-                    print(f"  Warning: Failed to parse {template_yaml}: {e}")
+            try:
+                data = self._read_metadata(entry)
+                if data:
+                    templates.append({
+                        "name": data.get("name", entry.name),
+                        "version": data.get("version", "1.0.0"),
+                        "description": data.get("description", ""),
+                        "author": data.get("author", "Unknown"),
+                        "license": data.get("license", "Apache-2.0"),
+                        "tags": data.get("tags", []),
+                        "requires": data.get("requires", {}),
+                    })
+            except Exception as e:
+                print(f"  Warning: Failed to parse {entry}: {e}")
         
         # Output
         output = {
@@ -1341,20 +1350,20 @@ class TemplatesHandler:
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
             
-            template_yaml = entry / "TEMPLATE.yaml"
-            if not template_yaml.exists():
-                continue
-            
             result = {"name": entry.name, "valid": True, "errors": [], "warnings": []}
             
             try:
-                with open(template_yaml) as f:
-                    data = yaml.safe_load(f)
+                data = self._read_metadata(entry)
+                if data is None:
+                    continue
                 
-                # Check required fields
+                # Check required fields; agents.yaml may leave the description out
                 required = ["name", "version", "description"]
                 for field in required:
                     if not data.get(field):
+                        if field == "description" and not (entry / "TEMPLATE.yaml").exists():
+                            result["warnings"].append("No description")
+                            continue
                         result["errors"].append(f"Missing required field: {field}")
                         result["valid"] = False
                 
