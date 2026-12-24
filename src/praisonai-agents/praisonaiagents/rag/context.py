@@ -184,17 +184,24 @@ def search_knowledge(
     Args:
         knowledge: Knowledge instance to search
         query: Search query
-        top_k: Maximum number of results
+        top_k: Maximum number of results, sent to the store as ``limit``
         min_score: Drop results scored below this (0 keeps everything)
         **scope: Scope ids, filters and backend options; None values are not sent
 
     Returns:
         List of search results (dicts or SearchResultItem objects)
     """
-    if scope.get("visible_to") is not None:
-        # This search fills up to a limit, so it has to know how many are wanted.
-        scope.setdefault("limit", max(top_k, 10))
-    results = knowledge.search(query=query, **{k: v for k, v in scope.items() if v is not None})
+    options = {"limit": top_k, **{k: v for k, v in scope.items() if v is not None}}
+    while True:
+        try:
+            results = knowledge.search(query=query, **options)
+            break
+        except TypeError as e:
+            # A custom store may lack these; the scope ids are never dropped here.
+            extra = [k for k in ("limit", "rerank") if k in options and f"unexpected keyword argument '{k}'" in str(e)]
+            if not extra:
+                raise
+            del options[extra[0]]
     if isinstance(results, dict):
         results = results.get("results")
     elif isinstance(getattr(results, "results", None), list):

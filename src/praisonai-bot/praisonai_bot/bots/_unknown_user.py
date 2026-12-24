@@ -137,6 +137,18 @@ def is_open_channel_sender_allowed(adapter: Any, user_id: Any, channel_id: Any =
     return is_chat_allowed(adapter, user_id, channel_id)
 
 
+def is_signal_sender_allowed(adapter: Any, user_ids: Any, group_id: str = "") -> bool:
+    """Whether Signal answers an account, named by its number, its UUID or both.
+
+    The user list gates direct messages; in a group, membership does.
+    """
+    if any(is_sender_blocked(adapter.config, i, "signal") for i in user_ids):
+        return False
+    if group_id:
+        return any(is_chat_allowed(adapter, i, group_id) for i in user_ids)
+    return any(is_open_channel_sender_allowed(adapter, i, i) for i in user_ids)
+
+
 def is_web_sender_allowed(adapter: Any, user_id: Any, channel_id: Any) -> bool:
     """Whether WhatsApp Web mode answers what *user_id* writes in a chat.
 

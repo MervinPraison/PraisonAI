@@ -818,8 +818,10 @@ class Memory(MemoryCoreMixin):
 
     @property
     def _default_user_id(self) -> Optional[str]:
-        """The user of a write or a context read that names nobody."""
-        return self.owner_id or self.cfg.get("user_id")
+        """The user of a write or a context read that names nobody: the gateway turn's, if any."""
+        from .scope import get_memory_user_id
+
+        return get_memory_user_id() or self.owner_id or self.cfg.get("user_id")
 
     def _stamp_user_id(self, metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         """Default ``metadata["user_id"]`` to this store's configured user_id.

@@ -87,7 +87,8 @@ class LSPHandler:
         runtime = create_runtime(
             workspace=args.workspace,
             lsp=True,
-            acp=False
+            acp=False,
+            lsp_language=getattr(args, 'language', None)
         )
         
         try:
