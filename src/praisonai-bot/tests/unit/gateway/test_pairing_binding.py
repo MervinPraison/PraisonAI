@@ -93,6 +93,32 @@ def test_cli_without_explicit_id_approves_requester(tmp_path, monkeypatch):
     assert not pairing.is_paired(code, "telegram")
 
 
+def test_gateway_pair_lists_approves_and_revokes(tmp_path):
+    """`gateway pair` is the pairing CLI: it reads what a running gateway stored."""
+    from typer.testing import CliRunner
+    from praisonai_bot.cli.commands.gateway import app
+
+    def pair(*args):
+        result = CliRunner().invoke(app, ["pair", *args, "--store-dir", str(tmp_path)])
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    gateway = PairingStore(store_dir=str(tmp_path))
+    assert "No pending" in pair("list", "--pending")
+    code = gateway.generate_code("telegram", "requester")
+    waiting = pair("list", "--pending")
+    assert "telegram" in waiting and "requester" in waiting
+    assert gateway._hash(code) not in waiting
+    assert "requester" not in pair("list")
+
+    pair("approve", "telegram", code)
+    assert gateway.is_paired("requester", "telegram")
+    assert "requester" in pair("list")
+    assert "requester" not in pair("list", "--pending")
+    pair("revoke", "telegram", "requester")
+    assert not gateway.is_paired("requester", "telegram")
+
+
 def test_separate_process_approval_is_visible(tmp_path):
     """An existing bot sees a real other process's write without restart."""
     import subprocess

@@ -1,4 +1,4 @@
-"""The gateway HITL CLI uses the existing operator approval and pairing endpoints."""
+"""The gateway approvals CLI uses the existing operator approval endpoints."""
 
 import json
 from types import SimpleNamespace
@@ -38,28 +38,6 @@ def gateway(monkeypatch, tmp_path):
                     "age_seconds": 3.0,
                     "arguments": {"record": "report-12"},
                 }]}
-            elif self.path == "/api/pairing/pending":
-                status, body = 200, {"pending": [{
-                    "channel_type": "telegram",
-                    "channel_id": "7QX2K9MT",
-                    "code": "ABCD2345",
-                    "age_seconds": 4,
-                }]}
-            elif self.path == "/api/pairing/approve":
-                if self.payload.get("code") == "bad":
-                    status, body = 404, {"error": "Invalid or expired code"}
-                else:
-                    status, body = 200, {
-                        "approved": True,
-                        "channel": self.payload["channel"],
-                        "code": self.payload["code"],
-                    }
-            elif self.path == "/api/pairing/revoke":
-                status, body = 200, {
-                    "revoked": True,
-                    "channel": self.payload["channel"],
-                    "user_id": self.payload["user_id"],
-                }
             elif self.payload["request_id"] == "missing":
                 status, body = 404, {"error": "Request not found"}
             else:
@@ -141,60 +119,5 @@ def test_approve_exits_nonzero_unless_gateway_confirms_the_decision(gateway):
 def test_list_rejects_invalid_response(gateway, response):
     gateway.response = 200, response
     result = CliRunner().invoke(gw.app, ["approvals", "list"])
-    assert result.exit_code == 1
-    assert "invalid" in result.output
-
-
-def test_pair_list_uses_token_and_shows_pending(gateway):
-    result = CliRunner().invoke(gw.app, ["pair", "list"])
-    assert result.exit_code == 0, result.output
-    assert "telegram" in result.output and "7QX2K9MT" in result.output
-    address, method, path, headers, _ = gateway.calls[0]
-    assert address == ("127.0.0.1", 8765)
-    assert (method, path) == ("GET", "/api/pairing/pending")
-    assert headers["Authorization"] == "Bearer tok-123"
-
-
-def test_pair_list_never_shows_code_hash_as_code(gateway):
-    """Cross-process pending codes carry only a hash; never print it as a code."""
-    gateway.response = 200, {"pending": [{
-        "channel_type": "telegram",
-        "channel_id": "7QX2K9MT",
-        "code": None,
-        "code_hash": "deadbeefcafebabe",
-        "age_seconds": 4,
-    }]}
-    result = CliRunner().invoke(gw.app, ["pair", "list"])
-    assert result.exit_code == 0, result.output
-    assert "deadbeefcafebabe" not in result.output
-    assert "<unavailable>" in result.output
-    assert "enter the code shown in chat" in result.output
-
-
-def test_pair_approve_and_revoke_post(gateway):
-    runner = CliRunner()
-    assert runner.invoke(
-        gw.app, ["pair", "approve", "telegram", "ABCD2345"]
-    ).exit_code == 0
-    assert runner.invoke(
-        gw.app, ["pair", "revoke", "telegram", "7QX2K9MT"]
-    ).exit_code == 0
-    assert gateway.calls[0][1:3] == ("POST", "/api/pairing/approve")
-    assert gateway.calls[0][4] == {"channel": "telegram", "code": "ABCD2345"}
-    assert gateway.calls[1][1:3] == ("POST", "/api/pairing/revoke")
-    assert gateway.calls[1][4] == {"channel": "telegram", "user_id": "7QX2K9MT"}
-
-
-def test_pair_invalid_code_exits_nonzero(gateway):
-    result = CliRunner().invoke(
-        gw.app, ["pair", "approve", "telegram", "bad"]
-    )
-    assert result.exit_code == 1
-    assert "HTTP 404" in result.output
-
-
-def test_pair_rejects_invalid_pending_response(gateway):
-    gateway.response = 200, {"pending": [False]}
-    result = CliRunner().invoke(gw.app, ["pair", "list"])
     assert result.exit_code == 1
     assert "invalid" in result.output

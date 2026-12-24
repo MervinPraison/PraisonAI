@@ -2,7 +2,7 @@
 Pairing CLI commands for PraisonAI Gateway.
 
 Provides commands to manage bot user pairing:
-- list: Show all paired channels
+- list: Show all paired channels, or requests waiting for approval
 - approve: Approve a pairing code  
 - revoke: Revoke a paired channel
 - clear: Clear all paired channels
@@ -25,11 +25,20 @@ app = typer.Typer(help="Manage bot user pairing")
 def list_cmd(
     store_dir: Optional[str] = typer.Option(
         None, "--store-dir", help="Custom pairing store directory"
-    )
+    ),
+    pending: bool = typer.Option(False, "--pending", help="List requests waiting for approval"),
 ):
     """List all paired channels."""
     try:
         store = PairingStore(store_dir=store_dir)
+        if pending:
+            # Only a hash of each code is stored, so the code itself cannot be shown.
+            requests = store.list_pending()
+            for item in requests:
+                typer.echo(f"{item['channel_type']}  {item['channel_id']!a}  {item['age_seconds']}s ago")
+            typer.echo("Approve with the code shown in the chat: praisonai pairing approve <platform> <code>"
+                       if requests else "No pending pairing requests.")
+            return
         paired = store.list_paired()
         
         if not paired:
