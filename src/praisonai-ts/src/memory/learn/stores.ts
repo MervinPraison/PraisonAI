@@ -33,6 +33,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { Logger } from '../../utils/logger';
+import { resolveInside } from '../../utils/safe-path';
 import { LearnBackendNotAvailableError, type LearnEntryData, type LearnProtocol } from './protocols';
 
 // ============================================================================
@@ -487,7 +488,7 @@ export abstract class BaseStore implements LearnProtocol {
 
   /** stores.py:121-126 - `<learn dir>/<scope>/<userId>/<storeName>.json`, directory ensured. */
   protected _defaultPath(): string {
-    const base = path.join(getLearnDir(), this.scope, this.userId);
+    const base = resolveInside(getLearnDir(), this.scope, this.userId);
     fs.mkdirSync(base, { recursive: true });
     return path.join(base, `${this.storeName}.json`);
   }

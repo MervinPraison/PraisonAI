@@ -1,0 +1,61 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { CommandValidator, SandboxExecutor } from '../../../src/cli/features/sandbox-executor';
+
+describe('sandbox command filter', () => {
+  const saved = { ...process.env };
+  let dir: string;
+  beforeAll(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')); });
+  afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+  beforeEach(() => { process.env.HOME = '/home/someone'; });
+  afterEach(() => { process.env = { ...saved }; });
+
+  it.each([
+    'echo ok\necho more',
+    'echo ok\recho more',
+    'cat $HOME/notes',
+    'cat ~/.ssh/config',
+    'cat "~/.ssh/config"',
+    'cat /etc//passwd',
+    'cat /etc/./passwd',
+    'cat /etc/x/../passwd',
+    'cat ../../../../../../../../../../etc/passwd',
+    'cat /etc/pa\\sswd',
+    'grep --file=/etc//passwd x',
+  ])('refuses %j', (command) => {
+    expect(new CommandValidator({ cwd: dir }).validate(command).valid).toBe(false);
+  });
+
+  it.each(['ls -la', 'ls -la ./src', 'git log --oneline', 'cat ~/notes.txt', 'cat ../other/file.txt', 'echo "a b"', 'ls *.ts'])(
+    'allows %j',
+    (command) => {
+      expect(new CommandValidator({ cwd: '/home/someone/project' }).validate(command)).toEqual({ valid: true });
+    },
+  );
+
+  it('keeps relative paths usable when the working folder is below a listed one', () => {
+    expect(new CommandValidator({ cwd: '/root/project' }).validate('cat ./src/a.ts').valid).toBe(true);
+    expect(new CommandValidator({ cwd: '/root/project' }).validate('cat /root/x').valid).toBe(false);
+  });
+
+  it('runs without a shell by default, and with one in basic mode', async () => {
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'x');
+    const plain = new SandboxExecutor({ cwd: dir });
+    expect(plain.getMode()).toBe('strict');
+    expect(await plain.execute('echo *.txt')).toMatchObject({ success: true, stdout: '*.txt\n' });
+    expect((await new SandboxExecutor({ cwd: dir, mode: 'basic' }).execute('echo *.txt')).stdout).toBe('a.txt\n');
+  });
+
+  it.each(['strict', 'basic', 'network-isolated'] as const)('passes only basic host variables in %s mode', async (mode) => {
+    process.env.MY_SERVICE_TOKEN = 'host-value';
+    process.env.MY_SETTING = 'allowed-value';
+    process.env.PRAISONAI_SHELL_ENV_ALLOWLIST = 'MY_SETTING';
+    const { stdout, success } = await new SandboxExecutor({ cwd: dir, mode, env: { GIVEN: 'explicit' } }).execute('env');
+    expect(success).toBe(true);
+    expect(stdout).not.toContain('host-value');
+    expect(stdout).toContain('allowed-value');
+    expect(stdout).toContain('GIVEN=explicit');
+    expect(stdout).toContain(`PATH=${saved.PATH}`);
+  });
+});

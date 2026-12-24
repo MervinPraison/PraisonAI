@@ -8,12 +8,20 @@
  * backend from praisonai-sandbox (Docker, Sandlock, E2B, ...).
  *
  * Mode names are kept for compatibility and describe what is filtered:
- * - `basic`: deny-listed commands, paths and shell patterns.
- * - `strict`: as basic, no shell, and a minimal environment.
+ * - `strict` (default): deny-listed commands, paths and shell patterns; no
+ *   shell, so `*`, `~` and shell built-ins are not available.
+ * - `basic`: the same filter, but the command runs through `sh`.
  * - `network-isolated`: as basic, plus network-tool names refused and proxy
  *   variables pointed at a dead port. The process still has network access.
  * - `disabled`: nothing runs.
+ *
+ * Every mode passes only basic host variables (PATH, HOME, locale, ...) to the
+ * command. Pass others with `env`, or name them in
+ * `PRAISONAI_SHELL_ENV_ALLOWLIST`.
  */
+
+import { posix } from 'path';
+import { buildChildEnv } from '../../utils/child-env';
 
 export type SandboxMode = 'disabled' | 'basic' | 'strict' | 'network-isolated';
 
@@ -80,8 +88,8 @@ export const DEFAULT_BLOCKED_PATHS = [
   '/proc'
 ];
 
-/** Shell metacharacters that enable command chaining or substitution */
-export const SHELL_METACHAR_PATTERN = /[;|&`><]|\$\([^)]*\)|\$\{/;
+/** Shell metacharacters that enable command chaining, substitution or variables */
+export const SHELL_METACHAR_PATTERN = /[;|&`><$\r\n]/;
 
 /** Commands that typically require network access */
 export const NETWORK_COMMANDS = [
@@ -107,6 +115,25 @@ function parseCommandParts(command: string): { cmd: string; args: string[] } {
   return { cmd: unquoted[0] ?? '', args: unquoted.slice(1) };
 }
 
+function expandHome(word: string): string {
+  return word.replace(/^~(?=\/|$)/, process.env.HOME || '~');
+}
+
+/**
+ * Where each word of the command would point as a path: quotes and backslashes
+ * removed, `~` expanded, `//`, `.` and `..` resolved, in lower case.
+ */
+function commandPaths(command: string, cwd: string): string[] {
+  return command
+    .replace(/["'\\]/g, '')
+    .split(/[\s=]+/)
+    .map((word) => posix.resolve(cwd, expandHome(word.replace(/^-[^/~]*/, ''))).toLowerCase());
+}
+
+function isWithin(target: string, folder: string): boolean {
+  return target === folder || target.startsWith(folder.endsWith('/') ? folder : `${folder}/`);
+}
+
 /**
  * Command validator: string checks on the command text. A guard rail against
  * mistakes, not a boundary.
@@ -116,12 +143,14 @@ export class CommandValidator {
   private blockedPaths: string[];
   private allowedCommands?: string[];
   private networkIsolated: boolean;
+  private cwd: string;
 
   constructor(config: Partial<SandboxConfig> = {}) {
     this.blockedCommands = config.blockedCommands || DEFAULT_BLOCKED_COMMANDS;
     this.blockedPaths = config.blockedPaths || DEFAULT_BLOCKED_PATHS;
     this.allowedCommands = config.allowedCommands;
     this.networkIsolated = config.mode === 'network-isolated';
+    this.cwd = config.cwd || process.cwd();
   }
 
   /**
@@ -159,10 +188,17 @@ export class CommandValidator {
       }
     }
 
-    // Check blocked paths
+    // Check blocked paths, both as written and as the system would resolve them.
+    // A working directory below a blocked path was chosen by the caller, so
+    // relative paths there stay usable.
+    const paths = commandPaths(trimmed, this.cwd);
+    const cwd = this.cwd.toLowerCase();
     for (const blockedPath of this.blockedPaths) {
-      const expandedPath = blockedPath.replace('~', process.env.HOME || '');
-      if (normalized.includes(expandedPath.toLowerCase())) {
+      const expandedPath = expandHome(blockedPath).toLowerCase();
+      if (
+        normalized.includes(expandedPath) ||
+        (!isWithin(cwd, expandedPath) && paths.some((target) => isWithin(target, expandedPath)))
+      ) {
         return { valid: false, reason: `Blocked path: ${blockedPath}` };
       }
     }
@@ -196,7 +232,7 @@ export class SandboxExecutor {
 
   constructor(config: Partial<SandboxConfig> = {}) {
     this.config = {
-      mode: 'basic',
+      mode: 'strict',
       timeout: 30000,
       maxOutputSize: 1024 * 1024, // 1MB
       cwd: process.cwd(),
@@ -326,40 +362,22 @@ export class SandboxExecutor {
    * Build environment variables based on the filter mode
    */
   private buildEnv(): Record<string, string> {
-    const baseEnv = { ...process.env, ...this.config.env };
+    const env = buildChildEnv(this.config.env);
+    if (this.config.mode !== 'network-isolated') return env;
 
-    switch (this.config.mode) {
-      case 'strict':
-        // Minimal environment
-        return {
-          PATH: '/usr/local/bin:/usr/bin:/bin',
-          HOME: process.env.HOME || '',
-          USER: process.env.USER || '',
-          SHELL: '/bin/sh',
-          TERM: 'dumb',
-          ...this.config.env
-        };
-
-      case 'network-isolated':
-        // Proxy env vars alone do not block network; also reject network commands in validator.
-        // Strip common proxy/network env vars as a defence-in-depth measure.
-        for (const key of NETWORK_ENV_VARS) {
-          delete baseEnv[key];
-        }
-        return {
-          ...baseEnv,
-          http_proxy: 'http://localhost:0',
-          https_proxy: 'http://localhost:0',
-          HTTP_PROXY: 'http://localhost:0',
-          HTTPS_PROXY: 'http://localhost:0',
-          no_proxy: '',
-          NO_PROXY: '',
-        };
-
-      case 'basic':
-      default:
-        return baseEnv as Record<string, string>;
+    // Proxy env vars alone do not block network; the validator also rejects network commands.
+    for (const key of NETWORK_ENV_VARS) {
+      delete env[key];
     }
+    return {
+      ...env,
+      http_proxy: 'http://localhost:0',
+      https_proxy: 'http://localhost:0',
+      HTTP_PROXY: 'http://localhost:0',
+      HTTPS_PROXY: 'http://localhost:0',
+      no_proxy: '',
+      NO_PROXY: '',
+    };
   }
 
   /**
@@ -397,7 +415,7 @@ export function createSandboxExecutor(config?: Partial<SandboxConfig>): SandboxE
 }
 
 /**
- * Quick execute with the default (`basic`) filter, on the host
+ * Quick execute with the default (`strict`) filter, on the host
  */
 export async function sandboxExec(command: string, config?: Partial<SandboxConfig>): Promise<ExecutionResult> {
   const executor = createSandboxExecutor(config);

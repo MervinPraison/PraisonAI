@@ -33,7 +33,7 @@ async function handleExec(args: string[], options: Record<string, unknown>, isJs
     process.exit(1);
   }
 
-  const mode = (options.mode as SandboxMode) || 'basic';
+  const mode = (options.mode as SandboxMode) || 'strict';
   const timeout = (options.timeout as number) || 30000;
   
   const executor = createSandboxExecutor({ mode, timeout });
@@ -83,8 +83,8 @@ async function handleCheck(args: string[], isJson: boolean): Promise<void> {
 async function handleMode(args: string[], isJson: boolean): Promise<void> {
   const modes: Record<SandboxMode, string> = {
     disabled: 'No execution allowed',
-    basic: 'Refuses deny-listed commands and patterns; runs on the host',
-    strict: 'As basic, no shell, minimal environment; runs on the host',
+    strict: 'Refuses deny-listed commands and patterns, no shell; runs on the host (default)',
+    basic: 'As strict, but through a shell, so * and ~ work; runs on the host',
     'network-isolated': 'As basic, refuses network tools, unsets proxies; runs on the host with network access'
   };
 
@@ -114,7 +114,7 @@ function showHelp(isJson: boolean): void {
     },
     examples: [
       'praisonai-ts sandbox exec "ls -la"',
-      'praisonai-ts sandbox exec "npm install" --mode strict',
+      'praisonai-ts sandbox exec "ls *.ts" --mode basic',
       'praisonai-ts sandbox check "rm -rf /"',
       'praisonai-ts sandbox mode'
     ]
