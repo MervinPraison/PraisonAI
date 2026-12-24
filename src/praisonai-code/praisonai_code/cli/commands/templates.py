@@ -27,8 +27,8 @@ def templates_create(
     """Create a new template (not available)."""
     typer.echo(
         "Error: 'praisonai templates create' is not available. "
-        f"Add a TEMPLATE.yaml under .praison/templates/{name}/ instead; "
-        "'praisonai templates list' will then show it.",
+        f"Add a TEMPLATE.yaml under .praison/templates/{name}/ instead, "
+        f"then run it with 'praisonai templates run {name}'.",
         err=True,
     )
     raise typer.Exit(1)
