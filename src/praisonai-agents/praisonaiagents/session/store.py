@@ -2193,8 +2193,13 @@ class DefaultSessionStore:
                 del self._cache[session_id]
         
         try:
-            if os.path.exists(filepath):
-                os.remove(filepath)
+            # Under the writers' lock, so one that already read the session
+            # cannot save it back after the delete.
+            with FileLock(filepath, self.lock_timeout):
+                if os.path.exists(filepath):
+                    os.remove(filepath)
+                with self._lock:
+                    self._cache.pop(session_id, None)
             return True
         except (IOError, OSError) as e:
             logger.error(f"Failed to delete session {session_id}: {e}")

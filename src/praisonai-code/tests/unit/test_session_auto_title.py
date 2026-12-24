@@ -7,6 +7,8 @@ user<->assistant exchange, persist it to `metadata["title"]`, skip when a
 title/`--title` already exists, and degrade silently on failure.
 """
 
+import os
+
 import pytest
 
 
@@ -280,3 +282,32 @@ def test_background_title_survives_a_removed_working_directory(project, monkeypa
     worktree.rmdir()
     project_sessions._title_saved_session(*call["args"])
     assert store.get_session("sess-wt").metadata["title"] == "Kept Title"
+
+
+def test_title_does_not_replace_a_name_given_meanwhile(project, monkeypatch):
+    from praisonai_code.cli.state import project_sessions
+    import praisonaiagents.session.title as title_mod
+
+    store = _store("sess-race", ["hi", "hello"])
+
+    async def _fake(*a, **k):
+        project_sessions.get_project_session_store().rename_session("sess-race", "Mine")
+        return "Generated"
+
+    monkeypatch.setattr(title_mod, "generate_title_async", _fake)
+    assert project_sessions.maybe_auto_title_session("sess-race") is None
+    fresh = project_sessions.get_project_session_store()
+    assert fresh.get_session("sess-race").metadata["title"] == "Mine"
+
+
+def test_detached_python_keeps_relative_pythonpath_entries(tmp_path, monkeypatch):
+    from praisonai_code.cli.utils import detached
+
+    seen = {}
+    monkeypatch.setattr(detached.subprocess, "Popen", lambda cmd, **k: seen.update(k))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(["src", "", str(tmp_path / "lib")]))
+    assert detached.spawn_detached_python("pass", cwd=str(tmp_path / "sessions"))
+    assert seen["env"]["PYTHONPATH"].split(os.pathsep) == [
+        str(tmp_path / "src"), str(tmp_path / "lib")
+    ]

@@ -14,8 +14,9 @@ def spawn_detached_python(code: str, *args: str, cwd: Optional[str] = None) -> b
     """Start ``code`` in a detached Python process and return without waiting.
 
     ``sys`` is already imported for ``code``, and ``args`` arrive in
-    ``sys.argv[1:]``. The process has no terminal, inherits the
-    environment, and runs in ``cwd`` (default: the current directory). Returns ``False`` when it could not start.
+    ``sys.argv[1:]``. The process has no terminal, inherits the environment,
+    and runs in ``cwd`` (default: the current directory). Returns ``False``
+    when it could not start.
     """
     if not sys.executable or getattr(sys, "frozen", False):
         return False
@@ -26,10 +27,18 @@ def spawn_detached_python(code: str, *args: str, cwd: Optional[str] = None) -> b
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
             subprocess, "DETACHED_PROCESS", 0
         )
+    env = dict(os.environ)
+    if cwd and env.get("PYTHONPATH"):
+        # Relative entries would point into ``cwd`` instead of this directory.
+        env["PYTHONPATH"] = os.pathsep.join(
+            os.path.abspath(entry)
+            for entry in env["PYTHONPATH"].split(os.pathsep) if entry
+        )
     try:
         subprocess.Popen(
             [sys.executable, "-c", _DROP_CWD + code, *args],
             cwd=cwd,
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

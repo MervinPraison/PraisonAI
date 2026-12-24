@@ -872,6 +872,33 @@ def _title_saved_session(session_dir: str, session_id: str, llm_model: str) -> N
         )
 
 
+def _save_generated_title(store, session_id: str, title: str) -> bool:
+    """Save ``title`` unless the session was named or deleted meanwhile.
+
+    A manual ``rename_session`` or a delete from another process may land while
+    the model request is in flight, so the check and the write share one lock.
+    """
+    def _is_named(metadata) -> bool:
+        current = (metadata or {}).get("title")
+        return isinstance(current, str) and bool(current.strip())
+
+    modify = getattr(store, "_modify_session_locked", None)
+    if callable(modify):
+        def _apply(session):
+            # A deleted session loads as an empty one.
+            if not session.messages or _is_named(session.metadata):
+                return False
+            session.metadata["title"] = title
+
+        return bool(modify(session_id, _apply, error_label="save generated title"))
+
+    if not store.session_exists(session_id):
+        return False
+    if _is_named(getattr(store.get_session(session_id), "metadata", None)):
+        return False
+    return bool(store.rename_session(session_id, title))
+
+
 def _generate_and_save_title(
     store, session_id: str, user_msg: str, assistant_msg: str,
     primary_model: Optional[str] = None, llm_model: Optional[str] = None,
@@ -903,21 +930,8 @@ def _generate_and_save_title(
                 title = pool.submit(asyncio.run, _run()).result()
 
         if title and title.strip():
-            # Re-check under the freshest read: a manual `rename_session` from
-            # another process may have landed while the model request was in
-            # flight. Never clobber a user-chosen title with a generated one,
-            # nor bring back a session that was deleted meanwhile.
-            try:
-                if not store.session_exists(session_id):
-                    return None
-                latest = store.get_session(session_id)
-                latest_title = dict(getattr(latest, "metadata", {}) or {}).get("title")
-                if isinstance(latest_title, str) and latest_title.strip():
-                    return None
-            except Exception:
-                pass
-            store.rename_session(session_id, title.strip())
-            return title.strip()
+            title = title.strip()
+            return title if _save_generated_title(store, session_id, title) else None
     except Exception:
         return None
 
