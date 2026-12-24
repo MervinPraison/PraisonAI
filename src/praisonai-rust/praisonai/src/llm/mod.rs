@@ -59,7 +59,7 @@ pub(crate) use output::without_fence;
 pub use output::OutputSchema;
 pub use route::provider_for;
 pub(crate) use route::{provider_of, takes_temperature};
-pub(crate) use reply::parse_reply;
+pub(crate) use reply::{invalid, parse_reply};
 pub use responses::OpenAiResponsesProvider;
 pub(crate) use retry::{jittered, with_retries, DEFAULT_MAX_RETRIES, MAX_RETRY_AFTER};
 
