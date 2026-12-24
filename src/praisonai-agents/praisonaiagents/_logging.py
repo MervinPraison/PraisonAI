@@ -5,6 +5,7 @@ This module consolidates all logging configuration in one place to avoid duplica
 
 import os
 import sys
+import linecache
 import logging
 import traceback
 from typing import Any, Dict, List, Optional, Union
@@ -301,6 +302,62 @@ class _ExtraDataAdapter(logging.LoggerAdapter):
         return msg, kwargs
 
 
+def _mask(text: str) -> str:
+    from .secrets import redact_outbound
+
+    return redact_outbound(text, assignments=True)
+
+
+def _mask_values(value: Any, key: Any = None) -> Any:
+    """A copy of ``value`` with its strings masked as they would be in a message."""
+    if isinstance(value, dict):
+        return {k: _mask_values(v, k) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        items = [_mask_values(item, key) for item in value]
+        return tuple(items) if isinstance(value, tuple) else items
+    if not isinstance(value, str):
+        return value
+    masked = _mask(value)
+    if key is not None:  # the key can say what the value is: ``"password": "..."``
+        import json
+
+        pair = json.dumps({str(key): masked}, ensure_ascii=False)
+        if _mask(pair) != pair:
+            return "[REDACTED]"
+    return masked
+
+
+def _error_tree(error: Optional[BaseException]) -> List[BaseException]:
+    """The error with all its causes, contexts and group members, each once."""
+    found: Dict[int, BaseException] = {}
+    todo = [error]
+    while todo:
+        item = todo.pop()
+        if isinstance(item, BaseException) and id(item) not in found:
+            found[id(item)] = item
+            members = getattr(item, "exceptions", None)
+            todo += [item.__cause__, item.__context__, *(members if isinstance(members, (list, tuple)) else ())]
+    return list(found.values())
+
+
+def _error_text(error: Optional[BaseException]) -> str:
+    """The texts of the whole error tree, without stack frames.
+
+    A formatted traceback leaves out some members of a large or deep group.
+    """
+    return "".join(line for item in _error_tree(error) for line in traceback.format_exception_only(type(item), item))
+
+
+def _source_text(error: Optional[BaseException]) -> str:
+    """The source lines a traceback of the error can show, with the 3 lines around that Rich adds."""
+    places = {
+        (frame.filename, frame.lineno, getattr(frame, "end_lineno", None) or frame.lineno)
+        for item in _error_tree(error) for frame in traceback.extract_tb(item.__traceback__) if frame.lineno
+    }
+    return "\n".join(
+        "".join(linecache.getlines(name)[max(first - 4, 0):last + 3]) for name, first, last in places)
+
+
 def _masked_exc_info(exc_info: tuple) -> Optional[tuple]:
     """The same exception with masked messages, chained errors included, or None.
 
@@ -313,7 +370,7 @@ def _masked_exc_info(exc_info: tuple) -> Optional[tuple]:
     def copy(error: Optional[BaseException]) -> Optional[BaseException]:
         if error is None or id(error) in copies:
             return copies.get(id(error))
-        message = redact_outbound(str(error))
+        message = _mask(str(error))
         masked = copies[id(error)] = type(error).__new__(type(error), message)
         masked.args = (message,)
         masked.__cause__, masked.__context__ = copy(error.__cause__), copy(error.__context__)
@@ -323,8 +380,11 @@ def _masked_exc_info(exc_info: tuple) -> Optional[tuple]:
     kind, error, tb = exc_info
     try:
         masked = (kind, copy(error), tb)
-        write = logging.Formatter().formatException
-        return masked if write(masked) == redact_outbound(write(exc_info)) else None
+        if _error_text(masked[1]) != _mask(_error_text(error)):
+            return None
+        # Source lines of the frames stay readable, except for a key in them.
+        text = logging.Formatter().formatException(masked)
+        return masked if redact_outbound(text) == text else None
     except Exception:  # a type that cannot be built from a message alone
         return None
 
@@ -339,19 +399,54 @@ def _redact_record(record: logging.LogRecord) -> bool:
         from .secrets import redact_outbound
 
         message = record.getMessage()
-        masked = redact_outbound(message)
+        masked = _mask(message)
         if masked != message:
             record.msg, record.args = masked, ()
         if record.exc_info and record.exc_info[0] is not None:
-            # The exception texts, chained ones included, without stack frames.
-            errors = "".join(traceback.format_exception(*record.exc_info, limit=0))
-            if redact_outbound(errors) != errors:
+            errors, source = _error_text(record.exc_info[1]), _source_text(record.exc_info[1])
+            in_errors, in_source = _mask(errors) != errors, redact_outbound(source) != source
+            if in_errors or in_source:
+                masked_info = None if in_source else _masked_exc_info(record.exc_info)
+                text = logging.Formatter().formatException(masked_info or record.exc_info)
+                if not masked_info:
+                    text = _mask(text) if in_errors else redact_outbound(text)
                 # Formatters print the cached text rather than exc_info.
-                text = logging.Formatter().formatException(record.exc_info)
-                record.exc_info, record.exc_text = _masked_exc_info(record.exc_info), redact_outbound(text)
+                record.exc_info, record.exc_text = masked_info, text
+        if record.stack_info:
+            record.stack_info = redact_outbound(record.stack_info)
+        extra = getattr(record, "extra_data", None)
+        if extra:
+            masked_extra = _mask_values(extra)
+            if masked_extra != extra:  # the logger's own dict stays as it is
+                record.extra_data = masked_extra
     except Exception:
         return True  # a malformed record is reported by its handler, as usual
     return True
+
+
+def _mask_package_records() -> None:
+    """Give every ``praisonai*`` logger the :func:`_redact_record` filter.
+
+    Those packages create loggers with ``logging.getLogger(__name__)``. A filter
+    on a package's top logger does not see its children's records, and a handler
+    there would turn off Python's default output of warnings. So the filter is
+    added when a logger makes a record. The factory that was there before makes
+    all records, and loggers of the host application are not touched.
+    """
+    previous = logging.getLogRecordFactory()
+    if getattr(previous, "_masks_praisonai", False):
+        return
+
+    def factory(name, *args, **kwargs):
+        # praisonaiagents.secrets logs from the masking itself.
+        if isinstance(name, str) and name.startswith("praisonai") and name != "praisonaiagents.secrets":
+            known = logging.Logger.manager.loggerDict.get(name)
+            if isinstance(known, logging.Logger):
+                known.addFilter(_redact_record)  # adds it once
+        return previous(name, *args, **kwargs)
+
+    factory._masks_praisonai = True
+    logging.setLogRecordFactory(factory)
 
 
 def get_logger(
@@ -426,3 +521,4 @@ get_praisonai_logger = get_logger  # Descriptive alias
 
 # Auto-initialize on import (but NOT litellm)
 initialize_logging()
+_mask_package_records()

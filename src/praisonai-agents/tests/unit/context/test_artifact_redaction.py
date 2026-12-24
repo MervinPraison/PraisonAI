@@ -63,7 +63,7 @@ def test_structured_content_is_loadable_after_redaction(store):
     assert loaded == {
         SECRET: "[REDACTED]", "api_key": "[REDACTED]", "token": "[REDACTED]", "Authorization": "[REDACTED]",
         "secret": None, "auth": True, "max_tokens": 5, "rows": [{"access_token": "[REDACTED]", "id": 1}],
-        "note": "[REDACTED] and more",
+        "note": "password=[REDACTED] and more",
     }
 
 
@@ -102,7 +102,7 @@ def test_masking_a_scheme_keeps_the_next_line():
 @pytest.mark.parametrize("content", [
     "plain text\nauthor: Jane, the token count is 5, task-runner",
     "", b"bytes", {}, [], None, 5, 1.5, True, [1, "a", None, 2.5, False],
-    {"a": {"b": [1, 2]}, "tokens": 7, "author": "Jane", "token": ["the", "cat"]},
+    {"a": {"b": [1, 2]}, "tokens": 7, "author": "Jane", "token": ["the", "cat", 5]},
 ])
 def test_content_without_secrets_is_unchanged(store, content):
     ref, loaded = _roundtrip(store, content)
@@ -219,3 +219,48 @@ def test_large_content_is_redacted_quickly():
     redact_content(unterminated)
     assert json.dumps(redact_content(rows)) == json.dumps(rows)
     assert time.perf_counter() - start < 10
+
+
+def test_jwts_url_passwords_and_cloud_keys_are_masked(store):
+    jwt = ".".join(["eyJ" + "a1B2" * 4] * 3)
+    content = {
+        "out": [jwt, "postgres://" + f"bob:{FAKE}@db/app", f"AWS_SECRET_ACCESS_KEY={FAKE}/K7"],
+        "aws_secret_access_key": f"{FAKE}/K7", "tokens": [1, 2], "max_tokens": 5,
+    }
+    _, loaded = _roundtrip(store, content)
+    assert loaded == {
+        "out": ["[REDACTED]", "postgres://bob:[REDACTED]@db/app", "AWS_SECRET_ACCESS_KEY=[REDACTED]"],
+        "aws_secret_access_key": "[REDACTED]", "tokens": [1, 2], "max_tokens": 5,
+    }
+
+
+def test_a_list_under_a_secret_key_is_masked():
+    content = {SECRET: ("a", ["b"], None, {"id": 1}), "api_key": [FAKE], "names": ["x"]}
+    assert redact_content(content) == {
+        SECRET: ["[REDACTED]", ["[REDACTED]"], None, {"id": 1}], "api_key": ["[REDACTED]"], "names": ["x"]}
+
+
+def test_token_and_scope_lists_stay_readable():
+    content = {"token": ["the", " cat", 5], "tokens": ["the", ["cat"]], "petstore_auth": ["write:pets"]}
+    assert redact_content(content) == content
+    assert redact_content({"token": ["the", GHO], "tokens": [GHO]}) == {
+        "token": ["the", "[REDACTED]"], "tokens": ["[REDACTED]"]}
+
+
+def test_a_masked_key_keeps_its_value():
+    assert redact_content({GHO: "x", "id": 1}) == {"[REDACTED]": "x", "id": 1}
+
+
+def test_json_held_as_text_stays_loadable():
+    text = json.dumps({SECRET: f"{FAKE} b", "id": 1})
+    assert redact_content({"out": text}) == {"out": redact_content(text)}
+    assert json.loads(redact_content(text)) == {SECRET: "[REDACTED]", "id": 1}
+    text = '{"token" : 5, "secret": null, "pwd":" ", "api_key": ["' + FAKE + '"],\n "id": 1}'
+    assert redact_content(text) == (
+        '{"token" : "[REDACTED]", "secret": null, "pwd":"[REDACTED]", "api_key": ["[REDACTED]"],\n "id": 1}')
+
+
+def test_custom_patterns_apply_to_list_items_with_their_key():
+    content = {"pin": [1234, ["56"], {"id": 7}], "ids": [1234]}
+    assert redact_content(content, [r'"pin": "?\d+']) == {
+        "pin": ["[REDACTED]", ["[REDACTED]"], {"id": 7}], "ids": [1234]}

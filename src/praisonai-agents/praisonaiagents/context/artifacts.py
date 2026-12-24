@@ -489,7 +489,7 @@ class TerminalLoggerProtocol(Protocol):
 DEFAULT_SECRET_PATTERNS = (
     r'(?:api[_-]?key|secret|password|passwd|pwd|token|bearer|auth|authorization)'
     r'["\']?\s*[:=]\s*["\']?(?:(?:Bearer|Basic|Token|Digest)[ \t]+)?'
-    r'(?:(?<=": ")(?:[^"\\\r\n]|\\.)+|[\w\-][^\s"\'<>,;&()\[\]{}\\]*)',  # a JSON string, or a word
+    r'(?:(?<=": ")(?!\[REDACTED\]")(?:[^"\\\r\n]|\\.)+|[\w\-][^\s"\'<>,;&()\[\]{}\\]*)',  # a JSON string, or a word
     r'sk-[a-zA-Z0-9]{20,}',  # OpenAI keys
     r'gh[po]_[a-zA-Z0-9]{36}',  # GitHub tokens
     r'xox[baprs]-[a-zA-Z0-9\-]+',  # Slack tokens
@@ -498,7 +498,11 @@ DEFAULT_SECRET_PATTERNS = (
 _MASK = "[REDACTED]"
 # The strings, numbers and constants of a JSON text.
 _JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[^\s\[\]{}:,"]+')
+_COLON = re.compile(r"\s*:")
 _CONSTANTS = ("null", "true", "false")
+_JSON_PART = re.compile(_JSON_TOKEN.pattern + r"|[\[\]{}]")
+# A list under such a key holds tokenizer output or scopes, not credentials.
+_READABLE_LIST_KEY = re.compile(r'(?:token|auth|authorization|bearer)"$', re.IGNORECASE)
 
 
 def _in_mask(match: "re.Match") -> bool:
@@ -508,7 +512,7 @@ def _in_mask(match: "re.Match") -> bool:
 
 
 def _is_key(text: str, token: "re.Match") -> bool:
-    return text[token.end():token.end() + 1] == ":"
+    return _COLON.match(text, token.end()) is not None
 
 
 def _mask_tokens(text: str, mask_text: Any, keys: bool) -> str:
@@ -526,6 +530,31 @@ def _mask_tokens(text: str, mask_text: Any, keys: bool) -> str:
         return done[raw]
 
     return _JSON_TOKEN.sub(token, text)
+
+
+def _mask_fields(text: str, mask_field: Any) -> str:
+    """Apply ``mask_field`` to each value of a JSON text together with its key.
+
+    The items of a list count as values of the list's key.
+    """
+    key, outer = "", []  # the key of the next value, and those of the open lists and objects
+
+    def part(match: "re.Match") -> str:
+        nonlocal key
+        raw = match[0]
+        if raw in ("[", "{"):
+            outer.append(key)
+            if raw == "{" or _READABLE_LIST_KEY.search(key):
+                key = ""
+        elif raw in ("]", "}"):
+            key = outer.pop()
+        elif _is_key(text, match):
+            key = raw
+        elif key and raw != '""' and raw not in _CONSTANTS:
+            return mask_field(key, raw)
+        return raw
+
+    return _JSON_PART.sub(part, text)
 
 
 def _mask_matches(text: str, compiled: Sequence["re.Pattern"]) -> str:
@@ -596,11 +625,13 @@ def redact_content(content: Any, patterns: Optional[Sequence[str]] = None) -> An
     """Mask secrets in artifact content, keeping its structure.
 
     ``patterns`` replaces :data:`DEFAULT_SECRET_PATTERNS`; the credential shapes
-    of :func:`praisonaiagents.secrets.redact_outbound` always apply. Structured
-    content is masked in its serialized form, so nesting depth does not matter:
-    first each decoded value, then the JSON text itself, where a pattern also
-    sees keys, quotes and escapes, and last each decoded key. The result is the
-    JSON data, or ``content`` itself if there was nothing to mask.
+    of :func:`praisonaiagents.secrets.redact_outbound` always apply, and with the
+    default patterns its assignments too. Structured content is masked in its
+    serialized form, so nesting depth does not matter: first each decoded value,
+    then each value and list item with its key, then the JSON text itself, where
+    a pattern also sees keys, quotes and escapes, and last each decoded key. The
+    result is the JSON data, or ``content`` itself if there was nothing to mask.
+    With the default patterns, JSON held as text is masked in the same way.
     Content that is itself bytes is returned as it is.
     """
     from ..secrets import redact_outbound
@@ -612,11 +643,32 @@ def redact_content(content: Any, patterns: Optional[Sequence[str]] = None) -> An
         except re.error:
             logger.warning("Invalid regex pattern: %s", pattern)
 
+    custom = patterns is not None and tuple(patterns) != DEFAULT_SECRET_PATTERNS
+    secret_keys: Dict[str, bool] = {}  # keys repeat across rows
+
+    def mask_json(text: str) -> str:
+        masked = _mask_fields(_mask_tokens(text, mask_text, keys=False), mask_field)
+        return _mask_tokens(_mask_matches(masked, compiled), mask_text, keys=True)
+
     def mask_text(value: str) -> str:
-        value = redact_outbound(value)
+        if not custom and value.lstrip()[:1] in ("{", "["):
+            try:
+                json.loads(value)
+                return mask_json(value)  # JSON held as text stays JSON
+            except (ValueError, RecursionError):
+                pass
+        value = redact_outbound(value, assignments=not custom)
         for regex in compiled:
             value = regex.sub(lambda m: m[0] if _in_mask(m) else _MASK, value)
         return value
+
+    def mask_field(key: str, raw: str) -> str:
+        if custom:
+            return _JSON_TOKEN.findall(_mask_matches(f"{key}: {raw}", compiled))[-1]
+        if key not in secret_keys:
+            probe = '"Xx0Xx0Xx0"'
+            secret_keys[key] = not redact_outbound(f"{key}: {probe}", assignments=True).endswith(probe)
+        return json.dumps(_MASK) if secret_keys[key] else raw
 
     if isinstance(content, bytes):
         return content
@@ -630,8 +682,7 @@ def redact_content(content: Any, patterns: Optional[Sequence[str]] = None) -> An
         return objects[-1]
 
     text = json.dumps(content, indent=2, default=as_text)
-    masked = _mask_matches(_mask_tokens(text, mask_text, keys=False), compiled)
-    masked = _mask_tokens(masked, mask_text, keys=True)
+    masked = mask_json(text)
     if masked == text and not objects:
         return content
     return json.loads(masked, object_pairs_hook=_number_masked_keys)

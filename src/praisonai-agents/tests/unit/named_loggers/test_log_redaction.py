@@ -4,6 +4,7 @@ import importlib
 import io
 import json
 import logging
+import sys
 import threading
 from unittest.mock import AsyncMock, MagicMock
 
@@ -164,8 +165,8 @@ def test_exception_that_needs_more_than_a_message_is_logged_as_text(caplog):
 
 
 def test_records_without_credentials_are_untouched(caplog, monkeypatch):
-    # A value found only in a stack frame (here, this file's name) is no credential.
     monkeypatch.setattr("praisonaiagents.secrets._redaction_values", {"test_log_redaction"})
+    # A value found only in a stack frame (here, this file's name) is no credential.
     error = ValueError("plain")
     try:
         raise error
@@ -228,3 +229,126 @@ def test_structured_output_error_is_masked_in_log(is_async, caplog):
     assert raised.value is error
     assert "401 [REDACTED]" in caplog.text
     assert KEY not in caplog.text
+
+
+@pytest.mark.parametrize("name", [
+    "praisonai.agents_generator", "praisonai_bot.bots.telegram", "praisonai_code.cli", "praisonaiagents.plain",
+])
+def test_every_package_logger_masks_credentials(name, caplog):
+    logger = logging.getLogger(name)  # as those packages create theirs
+    logger.error("failed: %s for password=%s, tokens=%d", Exception(KEY), "x1" * 4, 1234)
+    try:
+        raise RuntimeError(f"401 {KEY}")
+    except RuntimeError:
+        logger.exception("call failed")
+    assert caplog.messages[0] == "failed: [REDACTED] for password=[REDACTED], tokens=1234"
+    assert KEY not in caplog.text and "RuntimeError: 401 [REDACTED]" in caplog.text
+
+
+def test_other_loggers_and_record_factories_are_left_alone(caplog, monkeypatch):
+    from praisonaiagents import _logging
+
+    class HostRecord(logging.LogRecord):
+        pass
+
+    logging.getLogger("host.app").error(f"password={KEY}")
+    assert caplog.messages == [f"password={KEY}"]
+    monkeypatch.setattr(logging, "_logRecordFactory", HostRecord)
+    _logging._mask_package_records()
+    installed = logging.getLogRecordFactory()
+    _logging._mask_package_records()
+    assert logging.getLogRecordFactory() is installed
+    logging.getLogger("praisonai.x").error(f"password={KEY}", extra={"extra_data": {"password": KEY}})
+    assert isinstance(caplog.records[-1], HostRecord)
+    assert caplog.messages[-1] == "password=[REDACTED]"
+    assert caplog.records[-1].extra_data == {"password": "[REDACTED]"}
+
+
+def test_reloading_keeps_one_record_factory(monkeypatch):
+    from praisonaiagents import _logging
+
+    monkeypatch.setattr(logging, "_logRecordFactory", logging.LogRecord)
+    _logging._mask_package_records()
+    installed = logging.getLogRecordFactory()
+    importlib.reload(_logging)
+    assert logging.getLogRecordFactory() is installed
+
+
+def test_source_lines_of_a_masked_error_stay_readable(caplog):
+    def connect(password):
+        raise RuntimeError(f"401 {password}")
+
+    pw = KEY
+    try:
+        connect(password=pw)
+    except RuntimeError:
+        get_logger("log_redaction_test").exception("call failed")
+    record = caplog.records[-1]
+    assert record.exc_info[0] is RuntimeError and str(record.exc_info[1]) == "401 [REDACTED]"
+    assert "connect(password=pw)" in caplog.text and KEY not in caplog.text
+
+
+@pytest.fixture
+def registered(monkeypatch):
+    value = "Zebra9" + "quartz77"
+    monkeypatch.setattr("praisonaiagents.secrets._redaction_values", {value})
+    return value
+
+
+def _printed(record):
+    from rich.console import Console
+    from rich.logging import RichHandler
+
+    out = io.StringIO()
+    RichHandler(rich_tracebacks=True, console=Console(file=out, width=200)).emit(record)
+    return [logging.Formatter().format(record), StructuredFormatter().format(record), out.getvalue()]
+
+
+def test_extra_data_is_masked_in_a_copy(caplog, registered):
+    extra = {"url": f"at {KEY}", "nested": [{"v": (registered, 1)}], "password": "plain-words", "token": "beautiful", "n": 5}
+    before = repr(extra)
+    get_logger("log_redaction_test", extra_data=extra).error("x")
+    out = json.loads(StructuredFormatter().format(caplog.records[-1]))
+    assert {k: out[k] for k in extra} == {
+        "url": "at [REDACTED]", "nested": [{"v": ["[REDACTED]", 1]}], "password": "[REDACTED]", "token": "beautiful", "n": 5}
+    assert repr(extra) == before
+    plain = {"component": "memory", "ids": [1, 2]}
+    get_logger("log_redaction_test", extra_data=plain).error("x")
+    assert caplog.records[-1].extra_data is plain
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception groups")
+@pytest.mark.parametrize("shape", ["wide", "deep", "cause", "cycle"])
+@pytest.mark.parametrize("name", ["praisonaiagents.log_redaction_test", "praisonai.groups"])
+def test_every_member_of_an_exception_group_is_checked(name, shape, caplog, registered):
+    get_logger("log_redaction_test")
+    member = ValueError(f"at {registered}")
+    if shape == "cause":
+        member, member.__cause__ = ValueError("outer"), member
+    if shape == "cycle":
+        member.__context__ = other = ValueError("other")
+        other.__context__ = member
+    error = ExceptionGroup("g", [ValueError(str(i)) for i in range(20)] + [member])  # noqa: F821
+    for _ in range(12 if shape == "deep" else 0):
+        error = ExceptionGroup("g", [error])  # noqa: F821
+    try:
+        raise error
+    except Exception:
+        logging.getLogger(name).exception("call failed")
+    outputs = _printed(caplog.records[-1])
+    assert all("ExceptionGroup" in out and registered not in out for out in outputs)
+    assert registered in str(member) or registered in str(member.__cause__)
+
+
+@pytest.mark.parametrize("line", ["raise ValueError('plain') if '{0}' else None", "x = '{0}'; y = 1\n    raise ValueError('plain')"])
+def test_a_registered_value_in_a_source_line_is_masked(line, tmp_path, caplog, registered):
+    path = tmp_path / "job.py"
+    path.write_text("def run():\n    " + line.format(registered) + "\n")
+    scope = {}
+    exec(compile(path.read_text(), str(path), "exec"), scope)
+    try:
+        scope["run"]()
+    except ValueError:
+        get_logger("log_redaction_test").error("call failed", exc_info=True, stack_info=True)
+    outputs = _printed(caplog.records[-1])
+    assert all("ValueError: plain" in out and "job.py" in out and registered not in out for out in outputs)

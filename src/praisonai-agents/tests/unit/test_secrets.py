@@ -355,3 +355,76 @@ def test_egress_guard_protocol_is_runtime_checkable():
         pass
 
     assert not isinstance(_NotGuard(), EgressGuardProtocol)
+
+
+# Built at run time, so that no literal here looks like a credential.
+JWT = ".".join(["eyJ" + "a1B2" * 4] * 3)
+FAKE = "x1" * 4
+
+
+@pytest.mark.parametrize("text,expected", [
+    (f"got {JWT} back", "got [REDACTED] back"),
+    ("postgres://" + f"bob:{FAKE}@db/app", "postgres://bob:[REDACTED]@db/app"),
+    ("redis://" + f":{FAKE}@{FAKE}@db:6379/0", "redis://:[REDACTED]@db:6379/0"),
+])
+def test_redact_outbound_masks_jwts_and_url_passwords(text, expected):
+    assert redact_outbound(text) == expected
+
+
+@pytest.mark.parametrize("text", [
+    f"password={FAKE}", f'client = Client(api_key="{FAKE}")', "postgres://" + "user:password@localhost/db",
+    "postgres://" + "postgres:postgres@localhost/db", "docker://alpine:3.19@sha256:ab12", "https://example.com/@me",
+    "ssh://git@example.com:22/a", r"http://localhost:8080\nme@example.com",
+    "http://localhost:8080 and me@example.com", "[a](http://h:8080)(mailto:me@example.com)",
+])
+def test_redact_outbound_keeps_examples_in_replies(text):
+    assert redact_outbound(text) == text
+
+
+@pytest.mark.parametrize("text,expected", [
+    (f"api_key={FAKE} x", "api_key=[REDACTED] x"),
+    (f"AWS_SECRET_ACCESS_KEY={FAKE}/K7+bPx==", "AWS_SECRET_ACCESS_KEY=[REDACTED]"),
+    ("dbPassword: hunter", "dbPassword: [REDACTED]"),
+    ('{"password": "a\\"b c", "n": 1}', '{"password": "[REDACTED]", "n": 1}'),
+    ('{\\"token\\": \\"abc def\\", \\"n\\": 1}', '{\\"token\\": \\"[REDACTED]\\", \\"n\\": 1}'),
+    ("password='cut off", "password='[REDACTED]"),
+    (f"Authorization: Basic {FAKE}", "Authorization: Basic [REDACTED]"),
+    (f"/cb?token={FAKE}&n=1", "/cb?token=[REDACTED]&n=1"),
+    (f"password={FAKE}(def", "password=[REDACTED](def"),
+    (f'API_KEY: str = "{FAKE}"', 'API_KEY: str = "[REDACTED]"'),
+    (f'password: Optional[str] = "{FAKE}"', 'password: Optional[str] = "[REDACTED]"'),
+    ('{"password": 12345, "n": 1}', '{"password": "[REDACTED]", "n": 1}'),
+    ('{\\"password\\": 12345}', '{\\"password\\": \\"[REDACTED]\\"}'),
+])
+def test_assignments_are_masked_on_request(text, expected):
+    assert redact_outbound(text, assignments=True) == expected
+    assert redact_outbound(expected, assignments=True) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "tokens=1234", "max_tokens: 4096", "token_count=9", "token: 1234", "time_to_first_token=0.53s",
+    "cost_per_token=1.5e-06", "token='Hello'", "password=", 'password=""', "password= user=x",
+    "password:\n  user: x", "password = getpass()", "token = os.environ['X']", "api_key=self.api_key",
+    "token = await get_token()", "def f(password: str = None)", "api_key=None", "api_key=your_api_key",
+    "password=<your password>", "password=${PW}", "password='%s'", "secret=True", "if password == 'x'",
+    '{"token": "beautiful", "logprob": -0.12345}', "cost_per_token: $0.0000015", "Unexpected token: identifier",
+    "Missing secret: OPENAI_API_KEY", "Invalid token: must be set", "the 'password=' field is", "PWD=/home/me",
+    "PWD=C:\\work", '{"token": "\u2581beautiful"}', '{"ask": ["Enter password: ", 5], "id": "x"}', 'print("token: ", tok, "x")',
+    'headers = {"Authorization": f"Bearer {api_key}"}', "api_key=litellm.api_key", "password: SecretStr | None = None",
+    "api_key: Final = load(name)",
+])
+def test_assignments_keep_usage_data_placeholders_and_code(text):
+    assert redact_outbound(text, assignments=True) == text
+
+
+def test_redaction_time_grows_linearly():
+    import time
+
+    def seconds(unit, size):
+        text = (unit * (size // len(unit) + 1))[:size]
+        start = time.perf_counter()
+        redact_outbound(text, assignments=True)
+        return time.perf_counter() - start
+
+    for unit in ("password", "password= ", 'password="\\', "token: ", "eyJaaaaaaaaa.", "://a:b", "://a:b@", "a", " "):
+        assert seconds(unit, 400_000) < 40 * seconds(unit, 40_000) + 0.2, unit

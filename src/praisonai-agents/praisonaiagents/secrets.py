@@ -356,6 +356,8 @@ _CREDENTIAL_SHAPE_PATTERNS = (
     r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b",
     # Bearer token in an Authorization-style value
     r"\bBearer\s+[A-Za-z0-9._-]{16,}\b",
+    # JSON Web Token: three (signed) or five (encrypted) base64url parts
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+){0,2}",
     # PEM private-key block. It also ends at the next BEGIN line, so text with
     # many unterminated blocks is scanned once, not once per block.
     r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"
@@ -378,7 +380,84 @@ def _get_credential_shape_re():
     return _credential_shape_re
 
 
-def redact_outbound(text: str) -> str:
+# The password of ``scheme://user:password@host``. A match starts at ``://`` and
+# never crosses a ``/``. A port in running text and an image tag do not match.
+_URL_PASSWORD_PATTERN = (
+    r"""(://([^\s/?#:@"'`<>\[\]]*):)(?!\d{1,5}[),;|\\*])([^\s/?#"'`<>\[\]]+)(?=@(?!sha256:))"""
+)
+
+# ``name=value`` / ``"name": "value"`` where the name ENDS in a credential word,
+# so ``max_tokens`` and ``token_count`` do not match. A quoted value runs to its
+# closing quote, or to the end of the line if the text was cut off. A type may
+# stand between: ``name: Optional[str] = "value"``.
+_ASSIGNMENT_PATTERN = r"""(?ix)
+    (?P<key> pass(?:word|wd|phrase|code) | pwd | secret | token | authorization
+        | (?:api|access|secret|private|signing|encryption|account|master|auth)[ _-]?key )
+    (?P<sep> \\{0,3}["']? (?:[ \t]*:[ \t]*
+            (?-i:str|bytes|[A-Z]\w*)(?:\[[\w.,|\[\]\ ]{0,60}\])?(?:[ \t]*\|[ \t]*None)?
+            (?=[ \t]*=[ \t]*[bruf]{0,2}["']))? [ \t]* (?:=>|:=|[:=]) [ \t]*
+        (?:(?:Bearer|Basic|Token|Digest|ApiKey)[ \t]+)? (?:[bruf]{1,2}(?=["']))? )
+    (?: (?P<q>["']) (?P<quoted>(?:(?!(?P=q))[^\\\r\n]|\\.)*) (?:(?P=q)|(?=[\\\r\n]|\Z))
+      | (?P<eq>\\{1,3}["']) (?P<escaped>[^\r\n]*?) (?:(?P=eq)|(?=[\r\n]|\Z))
+      | (?P<bare>[^\s"'`<>,;&()\[\]{}\\=][^\s"'`<>,;&()\[\]{}\\]*) )"""
+
+# Values that stand for a credential: empty, a template, a variable or a type.
+# Also what follows a string that ends in ``password: "``, such as ``", 5]``.
+_PLACEHOLDER_PATTERN = (
+    r"(?is)\W*|\s.*|[,)\]}][\s,)\]}].*|[,)\]}]?\\n.*|<.*>"
+    r"|(?:(?:bearer|basic|token|bot|key) )?(?:\{.*\}|%[srd(].*)|\[\w+\].*|\*\*.*|\$\w+|\$[{(].*|x{3,}|your[ _-].*"
+    r"|(?:self|cls|os|sys|env|args|config|cfg|settings|options|request|process)\.[a-z_].*"
+    r"|[a-z_.]+[._](?:key|token|password)|password|passwd|pass|pwd|secret|token|key|api-?key|null|nil|undefined|true|false"
+    r"|(?:secret)?str|string|bytes|object|any|optional|final"
+    r"|required|missing|invalid|expired|unset|redacted|placeholder|await|bearer|basic|digest"
+)
+# What follows ``token``: a count, a price or a duration, not a credential.
+_MEASURE_PATTERN = r"[-+]?[$\u20ac\u00a3]?[\d.,/]+(?:e[+-]?\d+)?(?:[mnu\u00b5]?s|k|m|%)?"
+
+
+def _is_placeholder(value: str) -> bool:
+    import re
+
+    return value.lower() in _PLACEHOLDER_VALUES or bool(re.fullmatch(_PLACEHOLDER_PATTERN, value))
+
+
+def _mask_url_password(match) -> str:
+    # ``postgres:postgres`` and the like are the defaults of examples.
+    return match[0] if match[3] == match[2] or _is_placeholder(match[3]) else match[1] + _REDACTED
+
+
+def _mask_assignment(match) -> str:
+    """Mask the value of one assignment, unless it is a placeholder, a count or code."""
+    import re
+
+    group = "bare" if match["bare"] else "quoted" if match["q"] else "escaped"
+    value, key, sep = match[group], match["key"].lower(), match["sep"]
+    if _is_placeholder(value):
+        return match[0]
+    if key == "token" and (len(value) < 6 or re.fullmatch(_MEASURE_PATTERN, value)):
+        return match[0]
+    if key in ("token", "authorization") and ":" in sep and re.fullmatch(r"\W{0,2}[^\W\d_]{1,15}\W?", value):
+        return match[0]  # a word: ``"token": "beautiful"``, ``unexpected token: identifier``
+    if key == "pwd" and re.match(r"[/~.]|[A-Za-z]:(?:\\|\Z)", value):  # the working directory
+        return match[0]
+    if group == "bare":
+        after = match.string[match.end():match.end() + 200]
+        if re.match(r"[(\[].*[)\]]", after) and re.fullmatch(r"[A-Za-z_][\w.]*", value):
+            return match[0]  # a call or a lookup: ``password = getpass()``
+        if sep[-1] in " \t":
+            # ``password= user=x`` has no value; ``token: must be set`` is a sentence.
+            if re.fullmatch(r"[A-Za-z_]\w*(?:=[^=].*|:)", value) or (
+                ":" in sep and value.isalpha() and re.match(r"[ \t][A-Za-z]", after)
+            ):
+                return match[0]
+    # The bare value of a quoted key, ``"password": 1234``, becomes a string: valid JSON.
+    quote = re.fullmatch(r"""(\\*["'])[ \t]*:[ \t]*""", sep) if group == "bare" else None
+    mask = quote[1] + _REDACTED + quote[1] if quote else _REDACTED
+    start, end = match.start(group) - match.start(), match.end(group) - match.start()
+    return match[0][:start] + mask + match[0][end:]
+
+
+def redact_outbound(text: str, *, assignments: bool = False) -> str:
     """Scrub secrets from text on its way to a chat user (safe-by-default).
 
     Combines the registered-value registry (:func:`redact_secrets`, holding
@@ -387,6 +466,10 @@ def redact_outbound(text: str) -> str:
     data is intentionally out of scope here — an opt-in PII policy layers on top
     via the wrapper/plugin hook — so ordinary text is never over-redacted.
 
+    ``assignments=True`` also masks the value of ``password=...``-style pairs.
+    Logs and stored artifacts use it; chat replies do not, because there such
+    pairs are mostly examples and code.
+
     Zero dependency, never raises: a scrubber error returns the registered-value
     result rather than blocking delivery.
     """
@@ -394,7 +477,13 @@ def redact_outbound(text: str) -> str:
         return text
     text = redact_secrets(text)
     try:
+        import re
+
         text = _get_credential_shape_re().sub(_REDACTED, text)
+        if "://" in text and "@" in text:
+            text = re.sub(_URL_PASSWORD_PATTERN, _mask_url_password, text)
+        if assignments:
+            text = re.sub(_ASSIGNMENT_PATTERN, _mask_assignment, text)
     except Exception:  # pragma: no cover — never block delivery on a regex bug
         logger.debug("Credential-shape redaction failed; only registered secrets "
                      "were masked", exc_info=True)
