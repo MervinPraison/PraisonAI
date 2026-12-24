@@ -537,7 +537,7 @@ pub fn resolve_reflection_preset(name: &str) -> Option<ReflectionPreset> {
 // GUARDRAIL PRESETS
 // =============================================================================
 
-/// Guardrail preset configuration
+/// Guardrail preset configuration. It holds settings only: agents do not read it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardrailPreset {
     /// Enable guardrails
@@ -692,7 +692,7 @@ pub fn resolve_context_preset(name: &str) -> Option<ContextPreset> {
 // AUTONOMY PRESETS
 // =============================================================================
 
-/// Autonomy preset configuration
+/// Autonomy preset configuration. It holds settings only: agents do not read it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutonomyPreset {
     /// Autonomy level

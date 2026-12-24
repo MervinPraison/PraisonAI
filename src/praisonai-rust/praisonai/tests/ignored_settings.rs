@@ -1,10 +1,10 @@
-//! A temperature that the model does not take must not vanish without a word.
+//! A setting that has no effect must not vanish without a word.
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use praisonai::llm::provider_for;
-use praisonai::{Agent, LlmConfig, OpenAiProvider};
+use praisonai::{Agent, BlocklistGuardrail, GuardrailChain, LlmConfig, Memory, OpenAiProvider};
 
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
@@ -19,8 +19,8 @@ impl Write for Log {
     }
 }
 
-/// How many warnings `work` logs about a temperature.
-fn warnings(work: impl FnOnce()) -> usize {
+/// What `work` logs as a warning.
+fn logged(work: impl FnOnce()) -> String {
     let log = Log::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -30,7 +30,12 @@ fn warnings(work: impl FnOnce()) -> usize {
     tracing::subscriber::with_default(subscriber, work);
     let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert!(!logged.contains("SECRET"), "{logged}");
-    logged.matches("has no effect").count()
+    logged
+}
+
+/// How many warnings `work` logs about a temperature.
+fn warnings(work: impl FnOnce()) -> usize {
+    logged(work).matches("has no effect").count()
 }
 
 #[test]
@@ -42,7 +47,8 @@ fn an_ignored_temperature_gives_one_warning() {
     };
     for (model, effort, expected) in [
         ("o3", None, 1),
-        ("gpt-5.4", Some("none"), 1),
+        ("gpt-5.4", None, 1),
+        ("gpt-5.4", Some("none"), 0),
         ("gpt-6-luna", Some("low"), 1),
         ("gpt-6-luna", Some("none"), 0),
         ("gpt-6-luna", None, 0),
@@ -65,4 +71,23 @@ fn an_ignored_temperature_gives_one_warning() {
 fn building_an_agent_warns() {
     let agent = Agent::new().api_key("SECRET").model("o3").temperature(0.5);
     assert_eq!(warnings(|| drop(agent.build().unwrap())), 1);
+}
+
+#[test]
+fn replaced_guardrails_and_unused_memory_settings_warn() {
+    let chain = || GuardrailChain::new().add(BlocklistGuardrail::new(vec!["x".into()]));
+    let agent = || Agent::new().api_key("SECRET");
+    let memory = Memory::default_memory;
+
+    let text = logged(|| drop(agent().input_guardrails(chain()).input_guardrails(chain())));
+    assert!(
+        text.contains("input_guardrails was called before"),
+        "{text}"
+    );
+    let text = logged(|| drop(agent().memory(false).with_memory(memory()).build().unwrap()));
+    assert!(text.contains("beside with_memory"), "{text}");
+
+    let fine = agent().memory(true).with_memory(memory());
+    let fine = fine.input_guardrails(chain()).output_guardrails(chain());
+    assert_eq!(logged(|| drop(fine.build().unwrap())), "");
 }

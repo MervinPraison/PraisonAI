@@ -457,7 +457,12 @@ mod tests {
             ("gpt-6-luna", (None, Some("none")), (None, Some("none"))),
             ("gpt-6-luna", (Some(0.5), Some("low")), (None, Some("low"))),
             ("gpt-5.4", (Some(0.5), None), (None, None)),
-            ("gpt-5.4", (Some(0.5), Some("none")), (None, Some("none"))),
+            ("gpt-5.4", (None, Some("none")), (None, Some("none"))),
+            (
+                "gpt-5.4",
+                (Some(0.5), Some("none")),
+                (Some(0.5), Some("none")),
+            ),
             ("ft:o4-mini:org::id", (Some(0.5), None), (None, None)),
         ] {
             let mut config = config(model, OFFICIAL);

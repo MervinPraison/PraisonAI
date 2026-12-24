@@ -269,6 +269,9 @@ pub struct LlmConfig {
     /// Base URL (optional, for custom endpoints). When absent, `OPENAI_BASE_URL`
     /// is used by the providers for OpenAI. [`provider_for`] asks any server but
     /// OpenAI itself through Chat Completions.
+    ///
+    /// A user and password in the URL are sent only if there is no API key at all,
+    /// see [`api_key`](Self::api_key).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     /// Temperature (0.0 - 2.0)
@@ -292,8 +295,9 @@ pub struct LlmConfig {
     /// by itself with a custom temperature, and with tools in Chat Completions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    /// Whether `temperature` was explicitly set by the caller (distinguishes explicit `0.7` from default)
-    #[serde(skip)]
+    /// Whether `temperature` was explicitly set by the caller (distinguishes explicit `0.7` from default).
+    /// A plain `temperature: 0.7` in a file counts as the default without this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub temperature_explicit: bool,
     /// Longest wait for one attempt: the whole reply, or the response headers
     /// when streaming. Written as seconds in config files.
@@ -445,8 +449,8 @@ impl LlmConfig {
     }
 
     /// Set the temperature. Claude refuses one other than 1. OpenAI's reasoning
-    /// models take none, and a warning is logged; `gpt-6-luna` stops reasoning for
-    /// it, unless a reasoning effort is set.
+    /// models take one only with the reasoning effort "none", else a warning is
+    /// logged; `gpt-6-luna` stops reasoning for it, unless an effort is set.
     pub fn temperature(mut self, temp: f32) -> Self {
         self.temperature = temp;
         self.temperature_explicit = true;
@@ -683,6 +687,19 @@ mod tests {
             serde_json::to_value(&config).unwrap()["api_key"],
             "sk-secret"
         );
+    }
+
+    #[test]
+    fn a_chosen_temperature_survives_saving() {
+        for (config, chosen) in [
+            (LlmConfig::new("m").temperature(0.7), true),
+            (LlmConfig::new("m"), false),
+        ] {
+            let saved = serde_json::to_string(&config).unwrap();
+            assert_eq!(saved.contains("temperature_explicit"), chosen, "{saved}");
+            let loaded: LlmConfig = serde_json::from_str(&saved).unwrap();
+            assert_eq!(loaded.has_custom_temperature(), chosen);
+        }
     }
 
     #[test]

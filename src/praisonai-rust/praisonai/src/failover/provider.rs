@@ -105,12 +105,16 @@ impl FailoverProvider {
         Self::with_config(providers, FailoverConfig::default())
     }
 
-    /// Use `providers` in this order. In [`status`](Self::status) they are
-    /// named by their model, numbered where that is not unique.
+    /// Use `providers` in this order, or in turns with
+    /// [`rotate_on_success`](FailoverConfig::rotate_on_success). In
+    /// [`status`](Self::status) they are named by their model, numbered where
+    /// that is not unique.
     pub fn with_config(
         providers: Vec<Arc<dyn LlmProvider>>,
         config: FailoverConfig,
     ) -> Result<Self> {
+        // Only equals take turns. They still start in this order.
+        let take_turns = config.rotate_on_success;
         let mut manager = FailoverManager::new(config);
         let mut named: Vec<(String, Arc<dyn LlmProvider>)> = Vec::new();
         for (position, provider) in providers.into_iter().enumerate() {
@@ -121,7 +125,10 @@ impl FailoverProvider {
                 name = format!("{model} #{number}");
                 number += 1;
             }
-            let priority = i32::try_from(position).unwrap_or(i32::MAX);
+            let priority = match take_turns {
+                true => 0,
+                false => i32::try_from(position).unwrap_or(i32::MAX),
+            };
             let profile = AuthProfile::new(name.clone(), "custom", "")
                 .model(model)
                 .priority(priority);
@@ -789,6 +796,25 @@ mod tests {
         // One attempt with the first key: no retries inside.
         assert_eq!(sent, [(true, json!("usual")), (false, json!("other"))]);
         assert!(requests[1].head.contains("bearer sk-second"));
+    }
+
+    #[tokio::test]
+    async fn providers_take_turns_when_asked_to() {
+        for (rotate, expected) in [(true, ["a", "b", "a"]), (false, ["a", "a", "a"])] {
+            let providers = ["a", "b"].map(|name| {
+                let provider = MockLlmProvider::new();
+                (0..3).for_each(|_| provider.add_response(name));
+                Arc::new(provider) as Arc<dyn LlmProvider>
+            });
+            let config = one_pass().rotate_on_success(rotate);
+            let pool = FailoverProvider::with_config(providers.into(), config).unwrap();
+            let mut answers = Vec::new();
+            for _ in 0..3 {
+                let reply = pool.chat(&[Message::user("Hi")], None).await.unwrap();
+                answers.push(reply.content);
+            }
+            assert_eq!(answers, expected);
+        }
     }
 
     #[test]

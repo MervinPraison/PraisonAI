@@ -114,7 +114,7 @@ pub struct AuthProfile {
     /// Cooldown until timestamp
     #[serde(skip)]
     pub cooldown_until: Option<Instant>,
-    /// Additional provider-specific configuration
+    /// For your own use. Failover does not read it
     pub metadata: HashMap<String, String>,
 }
 
@@ -219,7 +219,7 @@ impl AuthProfile {
         self
     }
 
-    /// Add metadata
+    /// Add metadata for your own use. Failover does not read it.
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
@@ -502,9 +502,9 @@ impl FailoverManager {
             .iter()
             .filter(|p| p.status != ProviderStatus::Disabled && !skip(&p.name))
             .collect();
-        // No cooldown sorts first. The sort is stable, so priority decides
-        // between profiles without one.
-        enabled.sort_by_key(|p| p.cooldown_until);
+        // No cooldown sorts first. The priority may have been changed through
+        // `get_profile_mut` since the profile was added.
+        enabled.sort_by_key(|p| (p.cooldown_until, p.priority));
         let first = *enabled.first()?;
         if !self.config.rotate_on_success || first.cooldown_until.is_some() {
             return Some(first);
@@ -945,6 +945,15 @@ mod tests {
         assert_eq!(manager.get_next_profile().unwrap().name, "b");
         manager.mark_failure("b", "e", false);
         assert_eq!(manager.get_next_profile().unwrap().name, "backup");
+    }
+
+    #[test]
+    fn a_priority_can_be_changed_later() {
+        let mut manager = FailoverManager::default();
+        manager.add_profile(AuthProfile::new("a", "openai", "k").priority(1));
+        manager.add_profile(AuthProfile::new("b", "openai", "k").priority(2));
+        manager.get_profile_mut("b").unwrap().priority = 0;
+        assert_eq!(manager.get_next_profile().unwrap().name, "b");
     }
 
     #[test]

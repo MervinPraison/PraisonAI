@@ -509,13 +509,13 @@ impl AudioAgentBuilder {
         self
     }
 
-    /// Set verbose mode
+    /// Set verbose mode. Has no effect.
     pub fn verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
         self
     }
 
-    /// Set the config
+    /// Set the config. It replaces what `voice`, `speed` and the like set before.
     pub fn config(mut self, config: AudioConfig) -> Self {
         self.config = config;
         self
@@ -743,7 +743,7 @@ impl ImageAgentBuilder {
         self
     }
 
-    /// Set verbose mode
+    /// Set verbose mode. Has no effect.
     pub fn verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
         self
@@ -1175,6 +1175,8 @@ impl OCRAgentBuilder {
 // =============================================================================
 
 /// Configuration for code execution settings.
+///
+/// They are for a sandbox of your own: [`CodeAgent`] runs no code itself.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CodeConfig {
     /// Enable sandboxed execution
@@ -1981,7 +1983,7 @@ impl RealtimeAgentBuilder {
         self
     }
 
-    /// Set config
+    /// Set config. It replaces the voice that was set before.
     pub fn config(mut self, config: RealtimeConfig) -> Self {
         self.config = config;
         self

@@ -188,7 +188,7 @@ impl OpenAiProvider {
     ///
     /// Reasoning models (the `gpt-5`, `gpt-6`, `o1`, `o3` and `o4` families, but not
     /// `gpt-5-chat`) use `max_completion_tokens` instead of `max_tokens` and reject
-    /// `temperature` unless `gpt-6-luna` is run with `reasoning_effort = "none"`.
+    /// `temperature` unless they are run with `reasoning_effort = "none"`.
     pub fn build_request_body(
         &self,
         messages: &[Message],
@@ -228,12 +228,15 @@ pub(super) fn never_reasons(model: &str) -> bool {
 }
 
 /// Whether OpenAI's `config.model` accepts a temperature that somebody sets.
-/// Reasoning models take none, except for `gpt-6-luna` when it does not reason.
-/// It stops reasoning for a temperature, unless an effort is set.
+/// Reasoning models take one only with the effort "none". `gpt-6-luna` gets that
+/// by itself for a temperature, unless an effort is set.
 pub(super) fn takes_temperature(config: &LlmConfig) -> bool {
     let family = Family::of(&config.model);
-    let may_not_reason = matches!(config.reasoning_effort.as_deref(), None | Some("none"));
-    !family.is_reasoning || (family.is_luna && may_not_reason)
+    match config.reasoning_effort.as_deref() {
+        Some("none") => true,
+        None => !family.is_reasoning || family.is_luna,
+        Some(_) => !family.is_reasoning,
+    }
 }
 
 /// Say once per provider that the temperature of the caller has no effect.
@@ -241,7 +244,7 @@ pub(super) fn warn_if_temperature_is_ignored(config: &LlmConfig) {
     if config.has_custom_temperature() && !takes_temperature(config) {
         tracing::warn!(
             model = config.model,
-            "the temperature {} has no effect, because this model takes none while it reasons",
+            "the temperature {} has no effect, because this model takes one only with the reasoning effort \"none\"",
             config.temperature
         );
     }

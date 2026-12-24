@@ -6,6 +6,7 @@ license.workspace = true
 readme.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Core library for PraisonAI - Agent, Tools, Workflows"
 keywords = ["ai", "agents", "llm", "tools"]
 categories = ["api-bindings", "asynchronous"]

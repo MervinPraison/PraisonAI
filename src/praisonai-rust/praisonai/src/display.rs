@@ -547,7 +547,10 @@ where
         .push(Arc::new(Box::new(callback)));
 }
 
-/// Register an asynchronous display callback
+/// Register an asynchronous display callback.
+///
+/// The `display_*` functions and verbose teams call only synchronous callbacks.
+/// These here run when you call [`execute_async_callbacks`].
 pub fn register_async_display_callback<F, Fut>(display_type: DisplayType, callback: F)
 where
     F: Fn(&DisplayEvent) -> Fut + Send + Sync + 'static,

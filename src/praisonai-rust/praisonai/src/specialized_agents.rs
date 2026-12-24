@@ -228,7 +228,7 @@ pub struct PromptExpanderConfig {
     /// Verbose output
     pub verbose: bool,
     /// Temperature for LLM. Unless it was set with the builder, it is left out
-    /// for Claude, which takes none.
+    /// for models that take none: Claude and most reasoning models.
     pub temperature: f32,
     /// Max tokens for response
     pub max_tokens: usize,
@@ -279,7 +279,7 @@ impl PromptExpanderAgentBuilder {
         self
     }
 
-    /// Enable verbose output
+    /// Enable verbose output. Has no effect.
     pub fn verbose(mut self) -> Self {
         self.config.verbose = true;
         self
@@ -422,7 +422,8 @@ impl PromptExpanderAgent {
     ///
     /// **Nothing is expanded**: `expanded_prompt` is the prompt as given, and
     /// the metadata says `"expanded": false`. The metadata `expansion_prompt`
-    /// holds the request for a model of your own. Use [`expand`](Self::expand)
+    /// holds the request for a model of your own, without the custom instructions.
+    /// Use [`expand`](Self::expand)
     /// for the real thing.
     pub fn expand_sync(
         &self,
@@ -697,7 +698,7 @@ pub struct QueryRewriterConfig {
     /// Abbreviations to expand
     pub abbreviations: HashMap<String, String>,
     /// Temperature for LLM. Unless it was set with the builder, it is left out
-    /// for Claude, which takes none.
+    /// for models that take none: Claude and most reasoning models.
     pub temperature: f32,
     /// Max tokens for response
     pub max_tokens: usize,
@@ -750,7 +751,7 @@ impl QueryRewriterAgentBuilder {
         self
     }
 
-    /// Enable verbose output
+    /// Enable verbose output. Has no effect.
     pub fn verbose(mut self) -> Self {
         self.config.verbose = true;
         self
@@ -1026,7 +1027,8 @@ impl QueryRewriterAgent {
     ///
     /// **Nothing is rewritten**: `rewritten_queries` holds the query with its
     /// abbreviations expanded, the fields only a model can fill are `None`,
-    /// and the metadata says `"rewritten": false`. Use
+    /// and the metadata says `"rewritten": false`. The number of queries is not
+    /// used. Use
     /// [`rewrite`](Self::rewrite) for the real thing.
     pub fn rewrite_sync(
         &self,

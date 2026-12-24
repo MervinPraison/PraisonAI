@@ -560,6 +560,7 @@ impl AgentTeamBuilder {
 
     /// Report the start and the output or error of each agent through
     /// [`display`](crate::display): to its callbacks, or else to the terminal.
+    /// Of a [`Process::Hierarchical`] team only the manager is reported.
     pub fn verbose(mut self, enabled: bool) -> Self {
         self.verbose = enabled;
         self

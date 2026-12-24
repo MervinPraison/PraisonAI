@@ -283,7 +283,8 @@ impl GuardrailResult {
     }
 }
 
-/// Configuration for guardrails and safety validation
+/// Configuration for guardrails and safety validation. It holds settings only: agents do not
+/// read it, see the [module](self).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuardrailConfig {
@@ -512,7 +513,8 @@ impl KnowledgeConfig {
 // PLANNING CONFIGURATION
 // =============================================================================
 
-/// Configuration for planning mode
+/// Configuration for planning mode. It holds settings only: agents do not
+/// read it, see the [module](self).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlanningConfig {
@@ -810,7 +812,8 @@ pub enum AutonomyLevel {
     FullAuto,
 }
 
-/// Configuration for agent autonomy
+/// Configuration for agent autonomy. It holds settings only: agents do not
+/// read it, see the [module](self).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutonomyConfig {
