@@ -282,13 +282,6 @@ class BlueprintCatalogue:
         bp = self.get_blueprint(name)
         return bp.form_schema() if bp is not None else None
 
-    def deeplink(
-        self, name: str, slots: Optional[Dict[str, Any]] = None
-    ) -> Optional[str]:
-        """Return a shareable ``praisonai://blueprint`` link, or ``None``."""
-        bp = self.get_blueprint(name)
-        return bp.deeplink(slots) if bp is not None else None
-
     # -- slot resolution -----------------------------------------------------
 
     def resolve_slots(

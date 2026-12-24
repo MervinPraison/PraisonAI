@@ -8,6 +8,7 @@ job engine or validation path.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Dict, List, Optional, Sequence
 
 import praisonaiui as aiui
@@ -44,11 +45,8 @@ def _field(spec: Dict[str, Any]) -> Dict[str, Any]:
     value = spec.get("default")
     kind = spec.get("type", "str")
     if kind == "int":
-        try:
-            default = int(value) if value is not None and not isinstance(value, bool) else 0
-        except (TypeError, ValueError):
-            default = 0
-        return ui.number_input(label, value=default, name=name)
+        # No default: show an empty box, so a missing value is reported, not sent as 0.
+        return ui.number_input(label, value="" if value is None else value, name=name)
     if kind == "choice":
         return ui.select_input(
             label,
@@ -69,7 +67,6 @@ def _field(spec: Dict[str, Any]) -> Dict[str, Any]:
 def build_automations(
     schemas: Optional[Sequence[Dict[str, Any]]],
     *,
-    result: Optional[str] = None,
     error: Optional[str] = None,
 ) -> Dict[str, Any]:
     """The page as an ``aiui.layout``; ``schemas=None`` means unavailable."""
@@ -86,8 +83,6 @@ def build_automations(
             ui.empty("Install the PraisonAI scheduler package to configure automations here."),
         ])
     blocks: List[Dict[str, Any]] = []
-    if result:
-        blocks.append(ui.caption(clip(result, 300)))
     if not schemas:
         blocks.append(ui.empty("No automation blueprints are available."))
         return ui.layout(blocks)
@@ -111,37 +106,40 @@ def build_automations(
         blocks.append(ui.form(
             PAGE_ID,
             children=fields,
-            actions=[{
-                "id": name,
-                "label": f"Schedule {name}",
-                "submit": True,
-                "variant": "default",
-            }],
+            submit_label=f"Schedule {name}",
         ))
     return ui.layout(blocks)
 
 
 def _parse_submission(schema: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
+    """Submitted form values as slot values, typed the way ``resolve_slots`` expects."""
     values: Dict[str, Any] = {}
-    for spec in schema.get("fields") or []:
-        if not isinstance(spec, dict):
-            continue
-        name = spec.get("name")
-        if not name or name not in data:
-            continue
+    for spec in schema["fields"]:
+        name = spec["name"]
         raw = data.get(name)
-        if raw is None or raw == "":
-            continue  # let resolve_slots fill the blueprint default
-        if spec.get("type") == "int":
-            if isinstance(raw, bool):
-                raise ValueError(f"Slot '{name}' must be an integer")
+        if raw is None or (raw == "" and spec["default"] is None):
+            continue  # nothing entered: resolve_slots reports it if required
+        if spec["type"] == "int":
             try:
+                if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
+                    raise ValueError(raw)
                 values[name] = int(raw)
             except (TypeError, ValueError):
-                raise ValueError(f"Slot '{name}' must be an integer") from None
+                raise ValueError(f"'{spec['label']}' must be a whole number") from None
         else:
-            values[name] = str(raw)
+            # A form posts text; give a non-text choice (YAML ``choices: [15, 30]``) its type back.
+            text = str(raw)
+            values[name] = next((c for c in spec["choices"] or [] if str(c) == text), text)
     return values
+
+
+def _runs_agent_jobs() -> bool:
+    """True when aiui's scheduler is loaded: it runs the jobs created here."""
+    try:
+        from praisonaiui.features import get_feature
+    except ImportError:
+        return False
+    return get_feature("schedules") is not None
 
 
 async def _handle_action(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -151,24 +149,12 @@ async def _handle_action(data: Dict[str, Any]) -> Dict[str, Any]:
     catalogue = automations._catalogue()
     if catalogue is None:
         return {"error": "Automations are not available (scheduler not installed)."}
+    if not _runs_agent_jobs():
+        return {"error": "This dashboard has no scheduler to run automations, "
+                         "so nothing was scheduled."}
 
-    name = data.get("action") or data.get("blueprint")
-    if not name:
-        params = data.get("_params")
-        if isinstance(params, dict):
-            name = params.get("blueprint")
-
-    schema = catalogue.form_schema(name) if isinstance(name, str) and name else None
-    if schema is None:
-        # Enter-key submits carry no action; match by the submitted slot keys.
-        submitted = {k for k in data if k not in ("action", "blueprint", "_params")}
-        matches = [
-            s for s in list_schemas(catalogue)
-            if {f.get("name") for f in s.get("fields", []) if isinstance(f, dict)} == submitted
-        ]
-        if len(matches) == 1:
-            schema = matches[0]
-            name = schema["name"]
+    name = str(data.get("blueprint") or "")
+    schema = catalogue.form_schema(name)
     if schema is None:
         return {"error": f"Blueprint '{name}' not found." if name else "Blueprint not specified."}
 
@@ -176,9 +162,12 @@ async def _handle_action(data: Dict[str, Any]) -> Dict[str, Any]:
         values = _parse_submission(schema, data)
     except ValueError as exc:
         return {"error": str(exc)}
-    result = automations.create_from_blueprint(str(name), slots=values)
+    # Writes the schedule store on disk: keep it off the event loop.
+    result = await asyncio.to_thread(automations.create_from_blueprint, name, slots=values)
     if result.startswith("✅"):
-        return {"message": result}
+        # The dashboard's scheduler lists results; it does not send them to a chat.
+        return {"message": f"✅ Automation '{name}' scheduled. "
+                           "Its runs and results are listed on the Cron page."}
     return {"error": result}
 
 
@@ -197,4 +186,8 @@ async def automations_page():
 @aiui.register_page_action(PAGE_ID)
 async def automations_action(data: Dict[str, Any]) -> Dict[str, Any]:
     """Create an automation from a submitted blueprint form."""
-    return await _handle_action(data)
+    result = await _handle_action(data)
+    if "error" in result:
+        # The classic dashboard reads only the HTTP status; aiui turns this into an error one.
+        raise ValueError(result["error"])
+    return result

@@ -18,7 +18,6 @@ Usage::
         schedule_template="cron:{minute} {hour} * * {weekdays_expression}",
     )
     schema = bp.form_schema()      # render-ready form/UI schema
-    link = bp.deeplink({"hour": 8})
 """
 
 from __future__ import annotations
@@ -59,6 +58,13 @@ class BlueprintSlot:
 
     description: str = ""
     """Help text explaining what this slot controls."""
+
+
+def _json_scalar(value: Any) -> Any:
+    """*value* as JSON can carry it; YAML turns a bare ``2026-01-01`` into a date."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
 
 
 # ── Blueprint definition ─────────────────────────────────────────────────────
@@ -131,31 +137,17 @@ class Blueprint:
                     "name": s.name,
                     "label": s.label or s.name,
                     "type": s.type,
-                    "default": s.default,
+                    "default": _json_scalar(s.default),
                     "required": s.required and s.default is None,
-                    "choices": list(s.choices) if s.choices is not None else None,
+                    "choices": (
+                        [_json_scalar(c) for c in s.choices]
+                        if s.choices is not None else None
+                    ),
                     "description": s.description,
-                    "help": s.description,
                 }
                 for s in self.slots
             ],
         }
-
-    def deeplink(self, slots: Optional[Dict[str, Any]] = None) -> str:
-        """Return a shareable ``praisonai://blueprint/<name>`` link.
-
-        Slot values supplied in *slots* are encoded as query parameters so
-        the link opens the blueprint form pre-filled.
-        """
-        from urllib.parse import urlencode
-
-        base = f"praisonai://blueprint/{self.name}"
-        if not slots:
-            return base
-        query = urlencode(
-            {str(k): str(v) for k, v in slots.items() if v is not None}
-        )
-        return f"{base}?{query}" if query else base
 
 
 # ── Store protocol ───────────────────────────────────────────────────────────

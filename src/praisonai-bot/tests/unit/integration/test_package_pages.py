@@ -181,7 +181,7 @@ def test_automations_page_renders_a_form_per_blueprint():
     schemas = automations.list_schemas(BlueprintCatalogue())
     layout = automations.build_automations(schemas)
     forms = [c for c in layout["_components"] if c["type"] == "form_action"]
-    names = [f["actions"][0]["id"] for f in forms]
+    names = [f["children"][0]["value"] for f in forms]
     assert "morning-brief" in names and "important-mail" in names and "weekly-review" in names
 
     form = forms[names.index("morning-brief")]
@@ -193,44 +193,91 @@ def test_automations_page_renders_a_form_per_blueprint():
     assert children["focus"]["type"] == "select_input"
 
 
-def test_automations_action_submits_through_blueprint_path(monkeypatch):
+def _schema(*fields):
+    from praisonaiagents.scheduler.blueprint_defs import Blueprint, BlueprintSlot
+
+    return Blueprint(name="x", slots=[BlueprintSlot(**f) for f in fields]).form_schema()
+
+
+def test_automations_int_field_without_a_default_starts_empty():
+    count, hour = _schema({"name": "count", "type": "int"},
+                          {"name": "hour", "type": "int", "default": 0})["fields"]
+    assert automations._field(count)["value"] == ""
+    assert automations._field(hour)["value"] == 0
+
+
+def test_automations_submission_keeps_what_the_user_entered():
+    schema = _schema(
+        {"name": "count", "type": "int"},
+        {"name": "hour", "type": "int", "default": 8},
+        {"name": "keywords", "default": "urgent"},
+        {"name": "focus"},
+        {"name": "every", "type": "choice", "choices": [15, 30], "default": 15},
+    )
+    parse = automations._parse_submission
+    # A cleared text field stays cleared; untouched required fields are left to resolve_slots.
+    assert parse(schema, {"count": "", "hour": "9", "keywords": "", "focus": "", "every": "30"}) == {
+        "hour": 9, "keywords": "", "every": 30,
+    }
+    assert parse(schema, {"hour": 9.0}) == {"hour": 9}
+    for bad in ("", "9.5", 9.5, True, "x", float("inf")):
+        with pytest.raises(ValueError, match="'hour' must be a whole number"):
+            parse(schema, {"hour": bad})
+
+
+@pytest.fixture
+def dashboard_scheduler(monkeypatch):
+    monkeypatch.setattr(automations, "_runs_agent_jobs", lambda: True)
+
+
+def test_automations_action_submits_through_blueprint_path(monkeypatch, dashboard_scheduler):
+    import threading
+
     from praisonai_bot.bots import _automations
 
     calls = []
 
     def _create(name, **kwargs):
-        calls.append((name, kwargs))
-        return f"✅ Automation scheduled from '{name}'. ok"
+        calls.append((name, kwargs, threading.current_thread() is threading.main_thread()))
+        return f"✅ Automation scheduled from '{name}'. ok → deliver to 'telegram'"
 
     monkeypatch.setattr(_automations, "create_from_blueprint", _create)
     result = asyncio.run(automations.automations_action({
-        "action": "morning-brief",
+        "blueprint": "morning-brief",
         "hour": "9",
         "minute": "30",
         "weekdays": "daily",
         "focus": "tech",
     }))
-    assert result["message"].startswith("✅")
+    assert result["message"].startswith("✅") and "Cron page" in result["message"]
+    assert "telegram" not in result["message"]  # the dashboard does not deliver there
     assert calls == [(
         "morning-brief",
         {"slots": {"hour": 9, "minute": 30, "weekdays": "daily", "focus": "tech"}},
+        False,  # the store write stays off the event loop
     )]
 
 
-def test_automations_action_reports_validation_errors(monkeypatch):
+def test_automations_action_reports_errors(dashboard_scheduler):
+    def error(**data):
+        with pytest.raises(ValueError) as raised:
+            asyncio.run(automations.automations_action(data))
+        return str(raised.value)
+
+    assert "must be a whole number" in error(blueprint="morning-brief", hour="not-an-int")
+    assert "not in allowed choices" in error(blueprint="morning-brief", weekdays="bad")
+    assert "Blueprint 'nope' not found" in error(blueprint="nope")
+    assert "not specified" in error(hour="8")
+
+
+def test_automations_action_schedules_nothing_without_a_scheduler(monkeypatch):
     from praisonai_bot.bots import _automations
 
-    result = asyncio.run(automations.automations_action({
-        "action": "morning-brief", "hour": "not-an-int",
-    }))
-    assert "must be an integer" in result["error"]
-
     monkeypatch.setattr(_automations, "create_from_blueprint",
-                        lambda *a, **kw: "❌ Slot 'weekdays' value 'bad' is not in allowed choices")
-    result = asyncio.run(automations.automations_action({
-        "action": "morning-brief", "weekdays": "bad",
-    }))
-    assert "not in allowed choices" in result["error"]
+                        lambda *a, **k: pytest.fail("nothing here would run the job"))
+    monkeypatch.setattr("praisonaiui.features.get_feature", lambda name: None)
+    with pytest.raises(ValueError, match="no scheduler"):
+        asyncio.run(automations.automations_action({"blueprint": "morning-brief"}))
 
 
 def test_automations_states():
@@ -256,35 +303,45 @@ def test_pages_are_served_as_components(isolated_host, page_id):
     assert isinstance(data.get("_components"), list) and data["_components"]
 
 
-def test_automations_action_endpoint_creates_from_form(isolated_host, monkeypatch):
+def test_automation_form_creates_a_job_the_dashboard_runs(isolated_host, monkeypatch):
     import importlib
 
-    from praisonai_bot.bots import _automations
+    from praisonaiagents import scheduler
+    from praisonaiagents.tools import schedule_tools
+    from praisonaiui.features import schedules
 
-    seen = {}
+    # aiui points these at its own store when the server starts; undo that afterwards.
+    monkeypatch.setattr(scheduler, "_default_store", None)
+    monkeypatch.setattr(schedule_tools, "_store_instance", None)
+    for name, value in (("_schedule_store", None), ("_scheduler_task", None), ("_run_history", [])):
+        monkeypatch.setattr(schedules, name, value)
 
-    def _create(name, **kwargs):
-        seen["name"] = name
-        seen["kwargs"] = kwargs
-        return f"✅ Automation scheduled from '{name}'."
+    class _Agent:
+        name = "A"
 
-    monkeypatch.setattr(_automations, "create_from_blueprint", _create)
+        def chat(self, message, **kwargs):
+            return f"ran: {message}"
+
+    async def _agent(*args, **kwargs):
+        return _Agent(), None, None
+
+    monkeypatch.setattr(schedules, "_get_agent_for_execution", _agent)
     importlib.reload(automations)
     isolated_host.configure_host(pages=["chat"])
-    client = TestClient(isolated_host.create_host_app())
-    response = client.post("/api/pages/automations/action", json={
-        "action": "morning-brief",
-        "hour": "7",
-        "minute": "15",
-        "weekdays": "mon-fri",
-        "focus": "general",
-    })
-    assert response.status_code == 200
-    assert response.json()["message"].startswith("✅")
-    assert seen["name"] == "morning-brief"
-    assert seen["kwargs"]["slots"] == {
-        "hour": 7, "minute": 15, "weekdays": "mon-fri", "focus": "general",
-    }
+    with TestClient(isolated_host.create_host_app()) as client:
+        response = client.post("/api/pages/automations/action", json={
+            "blueprint": "important-mail", "interval_minutes": "15", "keywords": "invoice",
+        })
+        assert response.status_code == 200
+        assert response.json()["message"].startswith("✅")
+        # The same name again is refused, with a status the classic dashboard shows as an error.
+        again = client.post("/api/pages/automations/action", json={"blueprint": "important-mail"})
+        assert again.status_code >= 400 and "already exists" in again.json()["error"]
+        (job,) = client.get("/api/schedules").json()["schedules"]
+        assert job["name"] == "important-mail" and job["schedule"]["every_seconds"] == 900
+        client.portal.call(schedules._execute_job, job["id"], job)
+    (run,) = schedules._run_history
+    assert run["status"] == "succeeded" and "invoice" in run["result"]
 
 
 def test_workflow_runs_page_lists_runs_recorded_by_aiui(isolated_host):

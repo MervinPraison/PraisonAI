@@ -123,7 +123,7 @@ class TestBlueprint:
         assert hour["default"] == 8
         assert hour["required"] is False
         assert hour["choices"] is None
-        assert hour["description"] == hour["help"] == "Hour in 24h format"
+        assert hour["description"] == "Hour in 24h format"
         assert weekdays["label"] == "weekdays"  # falls back to slot name
         assert weekdays["required"] is False  # default satisfies requirement
         assert weekdays["choices"] == ["mon-fri", "daily"]
@@ -131,16 +131,18 @@ class TestBlueprint:
         assert focus["default"] is None
 
     def test_form_schema_is_json_serialisable(self):
+        import datetime
         import json
 
-        bp = Blueprint(name="x", slots=[BlueprintSlot(name="a", choices=["y"])])
-        json.dumps(bp.form_schema())
-
-    def test_deeplink(self):
-        bp = Blueprint(name="morning-brief")
-        assert bp.deeplink() == "praisonai://blueprint/morning-brief"
-        link = bp.deeplink({"hour": 8, "focus": "tech news", "minute": None})
-        assert link == "praisonai://blueprint/morning-brief?hour=8&focus=tech+news"
+        # YAML reads a bare 2026-01-01 as a date.
+        day = datetime.date(2026, 1, 1)
+        bp = Blueprint(name="x", slots=[
+            BlueprintSlot(name="a", choices=["y"]),
+            BlueprintSlot(name="start", default=day, choices=[day]),
+        ])
+        fields = json.loads(json.dumps(bp.form_schema()))["fields"]
+        assert fields[1]["default"] == "2026-01-01"
+        assert fields[1]["choices"] == ["2026-01-01"]
 
 
 class TestBlueprintStoreProtocol:

@@ -358,7 +358,7 @@ class TestBlueprintCatalogueInit:
 
 
 class TestFormSchema:
-    """Tests for the catalogue's form/UI schema convenience methods."""
+    """Tests for the catalogue's form/UI schema convenience method."""
 
     def test_form_schema_for_known_blueprint(self):
         schema = BlueprintCatalogue().form_schema("morning-brief")
@@ -374,11 +374,3 @@ class TestFormSchema:
 
     def test_form_schema_for_unknown_blueprint(self):
         assert BlueprintCatalogue().form_schema("missing") is None
-
-    def test_deeplink_for_known_and_unknown_blueprint(self):
-        cat = BlueprintCatalogue()
-        assert cat.deeplink("morning-brief") == "praisonai://blueprint/morning-brief"
-        assert cat.deeplink("morning-brief", {"hour": 9}) == (
-            "praisonai://blueprint/morning-brief?hour=9"
-        )
-        assert cat.deeplink("missing") is None
