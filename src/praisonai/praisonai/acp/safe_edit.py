@@ -395,8 +395,8 @@ class SafeEditPipeline:
         Only applies if auto_approve is True or approval_callback returns True.
         
         An async approval_callback runs on a separate event loop while this call
-        blocks. From async code, use apropose_and_apply instead: a callback that
-        waits for the caller's own loop would never finish here.
+        blocks. From async code, call it with asyncio.to_thread, so that the
+        caller's own loop stays free while the callback waits.
         
         Args:
             file_path: Path to file
@@ -429,31 +429,6 @@ class SafeEditPipeline:
             except Exception as e:
                 self._reject_failed_callback(proposal, e)
         
-        return proposal
-
-    async def apropose_and_apply(
-        self,
-        file_path: Path,
-        new_content: str,
-        description: str,
-    ) -> EditProposal:
-        """
-        Async version of propose_and_apply.
-
-        Awaits an async approval_callback on the running event loop, so the
-        callback may wait for events delivered on that loop.
-        """
-        if self.auto_approve or not self.approval_callback:
-            return self.propose_and_apply(file_path, new_content, description)
-
-        proposal = self.propose_edit(file_path, new_content, description)
-        try:
-            answer = self.approval_callback(proposal)
-            if inspect.isawaitable(answer):
-                answer = await answer
-            self._apply_callback_answer(proposal, answer)
-        except Exception as e:
-            self._reject_failed_callback(proposal, e)
         return proposal
 
     def _apply_callback_answer(self, proposal: EditProposal, answer: Any) -> None:

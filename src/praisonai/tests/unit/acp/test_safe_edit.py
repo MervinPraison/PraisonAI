@@ -375,28 +375,30 @@ class TestSafeEditPipeline:
         (True, EditStatus.APPLIED),
         (False, EditStatus.REJECTED),
     ])
-    def test_async_call_waits_on_the_callers_loop(self, temp_workspace, answer, status):
-        """The answer may arrive through an event on the caller's own loop."""
+    def test_async_caller_keeps_its_loop_free(self, temp_workspace, answer, status):
+        """In a worker thread, the callback may wait for work on the caller's loop."""
         async def scenario():
-            future = asyncio.get_running_loop().create_future()
+            loop = asyncio.get_running_loop()
+
+            async def reviewer():
+                return answer
 
             async def review(proposal):
-                asyncio.get_running_loop().call_soon(future.set_result, answer)
-                return await future
+                return await asyncio.wrap_future(
+                    asyncio.run_coroutine_threadsafe(reviewer(), loop))
 
             pipeline = SafeEditPipeline(workspace=temp_workspace, approval_callback=review)
-            return await asyncio.wait_for(
-                pipeline.apropose_and_apply(temp_workspace / "test.txt", "New", "Async"), 5)
+            return await asyncio.wait_for(asyncio.to_thread(
+                pipeline.propose_and_apply, temp_workspace / "test.txt", "New", "Async"), 5)
 
         assert asyncio.run(scenario()).status == status
 
-    def test_async_call_rejects_when_the_callback_fails(self, temp_workspace):
+    def test_rejects_when_an_async_callback_fails(self, temp_workspace):
         async def review(proposal):
             raise RuntimeError("review service down")
 
         pipeline = SafeEditPipeline(workspace=temp_workspace, approval_callback=review)
-        proposal = asyncio.run(
-            pipeline.apropose_and_apply(temp_workspace / "test.txt", "New", "Failing"))
+        proposal = pipeline.propose_and_apply(temp_workspace / "test.txt", "New", "Failing")
         assert proposal.status == EditStatus.REJECTED
         assert "review service down" in proposal.error
         assert not (temp_workspace / "test.txt").exists()

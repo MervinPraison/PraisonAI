@@ -1,8 +1,4 @@
-"""Approval gates must require an explicit approval, not truthiness.
-
-``bool("false")`` is True, so a reviewer denial encoded as a string used to
-authorise the gated tool. These tests lock the fail-closed coercion.
-"""
+"""Approval gates require an explicit approval."""
 
 import asyncio
 from types import SimpleNamespace
@@ -78,3 +74,34 @@ def test_registry_needs_explicit_approval_from_custom_decision_object(is_async, 
     assert asked == ["deploy"]
     assert not registry.is_already_approved("deploy", {}, "ops")
     assert not registry._is_session_scoped("ops", "deploy", {})
+
+
+@pytest.mark.parametrize("answer, approved", [
+    (True, True), ("approved", True), (False, False), ("false", False), ({"approved": False}, False),
+])
+@pytest.mark.parametrize("is_async", [False, True])
+def test_plan_approval_needs_an_explicit_answer(answer, approved, is_async):
+    from praisonaiagents.planning import ApprovalCallback, Plan
+
+    async def later():
+        return answer
+
+    # A plain function that returns an awaitable is awaited as well.
+    callback = ApprovalCallback(approve_fn=lambda plan: later() if is_async else answer)
+    assert callback(Plan(name="Release")) is approved
+    assert asyncio.run(callback.async_call(Plan(name="Release"))) is approved
+
+
+@pytest.mark.parametrize("answer, status", [
+    ("true", "completed"), ("false", "failed"), ("no", "failed"),
+])
+def test_workflow_manager_answer_is_read_explicitly(answer, status, monkeypatch):
+    from praisonaiagents import Workflow
+    from praisonaiagents.llm import LLM
+
+    monkeypatch.setattr(
+        LLM, "get_response",
+        lambda self, *args, **kwargs: '{"approved": "%s", "reason": "checked"}' % answer)
+    workflow = Workflow(
+        steps=[lambda context: "draft"], process="hierarchical", manager_llm="gpt-4o-mini")
+    assert workflow.run("go")["status"] == status
