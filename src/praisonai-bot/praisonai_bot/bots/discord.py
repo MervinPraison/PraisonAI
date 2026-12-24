@@ -1308,7 +1308,12 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             
             # Check if command exists in handlers
             if cmd_name in self._command_handlers:
-                if self.command_denial(ctx.user_id, cmd_name):
+                if denial := self.command_denial(ctx.user_id, cmd_name):
+                    # Only to this user: the button stays for those who may use it.
+                    try:
+                        await interaction.followup.send(denial, ephemeral=True)
+                    except Exception as e:  # noqa: BLE001 — the notice is best-effort
+                        logger.debug("Could not send the command notice: %s", e)
                     return "Permission denied"
                 handler = self._command_handlers[cmd_name]
                 try:

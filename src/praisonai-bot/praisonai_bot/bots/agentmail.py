@@ -683,10 +683,15 @@ class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if subject.startswith(self.config.command_prefix):
             command = subject[len(self.config.command_prefix):].split()[0].lower()
             if command in self._command_handlers:
-                if self.command_denial(sender, command):
-                    logger.warning("Dropped /%s from %s: not permitted", command, sender)
-                    return
                 try:
+                    if denial := self.command_denial(sender, command):
+                        await self.send_message(
+                            channel_id=sender,
+                            content={"subject": f"Re: {subject}", "body": denial},
+                            reply_to=message.metadata.get("message_id"),
+                            thread_id=message.thread_id,
+                        )
+                        return
                     await self._command_handlers[command](message)
                 except Exception as e:
                     logger.error(f"Command handler error: {e}")

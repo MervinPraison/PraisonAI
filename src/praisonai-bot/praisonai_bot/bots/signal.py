@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 from urllib.parse import quote
@@ -50,9 +51,18 @@ from ._failure import failure_reply_text
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
-from ._unknown_user import is_open_channel_sender_allowed
+from ._unknown_user import is_chat_allowed, is_open_channel_sender_allowed
 
 logger = logging.getLogger(__name__)
+
+_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _user_key(value: Any) -> str:
+    """An account UUID as it is, a phone number by its digits (``+1 555`` = ``1555``)."""
+    text = str(value or "").casefold()
+    uuid = _UUID.search(text)
+    return uuid.group() if uuid else "".join(c for c in text if c.isdigit())
 
 
 class SignalDescriptor:
@@ -126,12 +136,10 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._allow_silence = getattr(self.config, "allow_silence", False)
         self._poll_interval = max(0.2, float(poll_interval))
 
-        # DM allowlist (normalised to digits so "+1 555" and "1555" match).
-        self._allowed_users: set[str] = set()
-        for u in [*split_ids(allowed_users), *self.config.allowed_users]:
-            digits = "".join(c for c in u if c.isdigit())
-            if digits:
-                self._allowed_users.add(digits)
+        # DM allowlist (normalised so "+1 555" and "1555" match).
+        self._allowed_users: set[str] = {
+            key for u in [*split_ids(allowed_users), *self.config.allowed_users] if (key := _user_key(u))
+        }
 
         self._is_running = False
         self._started_at: Optional[float] = None
@@ -393,17 +401,23 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         is_group = bool(group_id)
         chat_id = group_id if is_group else source
 
-        ids = (source, envelope.get("sourceNumber"), envelope.get("sourceUuid"))
+        # One account, named by its number, its UUID or both.
+        ids = [i for i in (source, envelope.get("sourceNumber"), envelope.get("sourceUuid")) if i]
         if any(is_sender_blocked(self.config, i, "signal") for i in ids):
             logger.debug("Signal: sender %s is on the blocklist", source)
             return
 
+        if not any(is_chat_allowed(self, i, group_id or i) for i in ids):
+            logger.debug("Signal: chat %s not in allowed_channels", chat_id)
+            return
+
         # DM allowlist (groups pass through — group membership is the gate there).
+        # The owner needs no entry of their own.
         if not is_group:
-            sender_digits = "".join(c for c in source if c.isdigit())
+            keys = {_user_key(i) for i in ids} - {""}
             if not (
-                sender_digits in self._allowed_users if self._allowed_users
-                else is_open_channel_sender_allowed(self, source, chat_id)
+                keys & {*self._allowed_users, _user_key(self.config.owner_user_id)} if self._allowed_users
+                else any(is_open_channel_sender_allowed(self, i, i) for i in ids)
             ):
                 logger.debug("Signal: sender %s not in allowlist", source)
                 return
@@ -453,7 +467,8 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             cmd_handler = self._command_handlers.get(cmd_name)
             if cmd_handler:
                 try:
-                    response = self.command_denial(source, cmd_name) or await cmd_handler(bot_message)
+                    denials = [self.command_denial(i, cmd_name) for i in ids]
+                    response = denials[0] if all(denials) else await cmd_handler(bot_message)
                     if response:
                         await self.send_message(chat_id, response, group=is_group)
                 except Exception as e:  # noqa: BLE001

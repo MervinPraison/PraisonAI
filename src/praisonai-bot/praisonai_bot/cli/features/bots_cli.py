@@ -831,6 +831,8 @@ class BotHandler:
                 if allowed_groups:
                     parts.append(f"groups: {', '.join(allowed_groups)}")
                 print(f"Filtering: self + {' + '.join(parts)}")
+            elif bot.config.metadata.get("deny_unknown_users"):
+                print("Filtering: self + the owner and paired users")
             else:
                 print("Filtering: self-only (message yourself to interact)")
         else:

@@ -53,7 +53,8 @@ from ._session import BotSessionManager
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
-from ._unknown_user import is_open_channel_sender_allowed
+from ._channel_access import access_setting
+from ._unknown_user import is_chat_allowed, is_open_channel_sender_allowed, is_sender_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -479,6 +480,11 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     and _jid_user(sender_jid) == _jid_user(canonical_chat_jid)
                 )
 
+                sender_num = _jid_user(sender_jid)
+                if not is_self_chat and not is_chat_allowed(self, sender_num, canonical_chat_jid):
+                    logger.debug("Filtered: chat %s not in allowed_channels", chat_jid)
+                    return
+
                 if not self._respond_to_all:
                     if is_self_chat:
                         pass  # true self-chat — always allow
@@ -499,14 +505,10 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                 or chat_jid_str in self._allowed_groups):
                             logger.debug("Filtered: group %s not in allowlist", chat_jid)
                             return
-                    elif not is_group and self._allowed_numbers:
-                        # Inbound DM — check if sender is in allowlist
-                        sender_num = _jid_user(sender_jid)
-                        if sender_num not in self._allowed_numbers:
-                            logger.debug("Filtered: sender %s not in allowlist", sender_num)
-                            return
+                    elif not is_group and self._web_sender_allowed(sender_num, canonical_chat_jid):
+                        pass  # inbound DM from an admitted sender
                     else:
-                        # Not self-chat, not in any allowlist → ignore
+                        # Not self-chat, not admitted → ignore
                         logger.debug(
                             "Filtered: msg %s (from_me=%s, self_chat=%s, group=%s)",
                             msg_id, is_from_me, is_self_chat, is_group,
@@ -648,6 +650,22 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             except Exception:
                 pass
             await self.stop()
+
+    def _web_sender_allowed(self, number: str, chat: str) -> bool:
+        """Whether Web mode answers a DM from *number*.
+
+        Written access settings admit the same senders as in Cloud mode. Without
+        any, only the account itself and ``allowed_numbers`` get an answer.
+        """
+        config = self.config
+        if number in self._allowed_numbers:
+            return True
+        written = (
+            config.allowed_users or getattr(config, "owner_user_id", None)
+            or access_setting(config, "deny_unknown_users")
+            or getattr(config, "unknown_user_policy", "") == "allow"
+        )
+        return bool(written) and is_sender_allowed(self, number, chat)
 
     async def _web_send(self, to: Any, text: str) -> None:
         """Send message via Web mode adapter.

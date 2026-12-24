@@ -1468,12 +1468,13 @@ class GatewayConfigSchema(BaseModel):
                 
         # Expand ``group:<name>`` for loaders that did not (``bot start``). Core
         # is only touched when groups are used, so older releases keep loading.
+        from ._channel_access import split_ids, written_policy
+
         for name, channel in self.channels.items():
             for key in ("allowed_users", "allowlist", "blocklist"):
                 ids = getattr(channel, key)
-                if any(i.startswith("group:") for i in ids):
+                if any(i.startswith("group:") for i in split_ids(ids)):
                     from praisonaiagents.bots.admission import expand_access_groups
-                    from ._channel_access import written_policy
 
                     ids = expand_access_groups(ids, self.access_groups)
                     setattr(channel, key, ids)
