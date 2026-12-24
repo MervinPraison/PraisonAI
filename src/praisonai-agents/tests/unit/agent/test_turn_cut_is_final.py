@@ -166,6 +166,38 @@ def test_an_abandoned_worker_sends_nothing_after_the_turn_returned():
         chat_mixin._sending_for.reset(bound)
 
 
+def test_a_native_request_has_a_timeout_even_if_the_sdk_hook_is_gone():
+    """``_prepare_options`` is private to the SDK; the time limit must not depend on it."""
+    from praisonaiagents.agent import chat_mixin
+    token, sent = Token(), []
+    token.deadline = time.monotonic() + LIMIT
+    client = type("Client", (), {"timeout": 600})()
+
+    def create(**params):
+        sent.append(params)
+        time.sleep(LIMIT * 5)
+
+    token.is_set = lambda: time.monotonic() >= token.deadline
+    started = time.monotonic()
+    with pytest.raises(InterruptedError):
+        chat_mixin._send_natively(client, create, token, {"model": "m"})
+    assert time.monotonic() - started < LIMIT * 5
+    assert sent == [{"model": "m", "timeout": 1}]
+
+
+def test_the_fast_client_starts_no_attempt_after_the_turn(server, monkeypatch):
+    """With PRAISONAI_NATIVE=1 a stream goes through an SDK client inside the fast one."""
+    monkeypatch.setenv("PRAISONAI_NATIVE", "1")
+    agent = make(server, "native")
+    assert type(agent._openai_client.sync_client).__name__ == "FastOpenAIClient"
+    agent.max_execution_time = LIMIT
+    server.mode = "error"
+    with pytest.raises(InterruptedError):
+        "".join(agent.iter_stream("go"))
+    time.sleep(1)  # the SDK retries after about half a second
+    assert server.requests <= 1
+
+
 def test_background_work_does_not_inherit_the_limit(server):
     from praisonaiagents.background import BackgroundRunner
 

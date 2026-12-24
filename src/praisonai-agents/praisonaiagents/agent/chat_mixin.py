@@ -226,7 +226,12 @@ _sending_for = contextvars.ContextVar("praisonai_sending_for", default=None)
 
 
 def _obey_turn(client):
-    """Make each attempt of the SDK ``client`` stop, or time out, with the turn that sends it."""
+    """Let the SDK ``client`` start no further attempt once the turn that sends it is over.
+
+    The SDK has no public hook for this. Without it, a request left behind still
+    ends by its timeout, after the SDK's own retries.
+    """
+    client = getattr(client, "_sdk", lambda: client)()  # the fast client sends these through the SDK's
     prepare = getattr(client, "_prepare_options", None)
     if not hasattr(type(client), "_prepare_options") or getattr(prepare, "obeys_turn", False):
         return  # a stand-in for the SDK, or done before
@@ -237,11 +242,6 @@ def _obey_turn(client):
             _check_chat_cancelled(token)
             if getattr(token, "_observed", False) is True:  # an abandoned worker: its turn has returned
                 raise InterruptedError("Agent chat cancelled: the turn is over")
-            left = time_left(token)
-            if left is not None:
-                own = options.timeout is None or isinstance(options.timeout, (int, float)) or hasattr(
-                    options.timeout, "as_dict")
-                options.timeout = request_timeout(options.timeout if own else client.timeout, left)
         return prepare(options)
 
     prepare_in_turn.obeys_turn = True
@@ -254,6 +254,10 @@ def _send_natively(client, create, cancel_token, params):
         return create(**params)
     check = partial(_check_chat_cancelled, cancel_token)
     _obey_turn(client)
+    left = time_left(cancel_token)
+    if left is not None:
+        params = {**params, "timeout": request_timeout(
+            params.get("timeout", getattr(client, "timeout", None)), left)}
     sending = _sending_for.set(cancel_token)
     try:
         result = run_limited(check, create, **params)
