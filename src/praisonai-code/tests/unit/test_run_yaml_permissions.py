@@ -131,6 +131,40 @@ def test_session_run_without_permission_flags_has_no_approval(profiled):
     assert not hasattr(args, "approve_all_tools")
 
 
+@pytest.mark.parametrize("profiled", [False, True])
+def test_yaml_usage_is_added_to_earlier_totals(monkeypatch, profiled):
+    """YAML agents write no totals of their own, on either route."""
+    from praisonai_code.cli.state import project_sessions
+
+    seen = []
+    monkeypatch.setattr(
+        project_sessions, "accumulate_session_usage",
+        lambda *args, **kwargs: seen.append(kwargs["agent_saves_totals"]) or {},
+    )
+    runner = run_cmd._run_from_file_profiled if profiled else run_cmd._run_from_file
+    runner("workflow.yaml")
+    assert seen == [False]
+
+
+@pytest.mark.parametrize("no_save", [False, True])
+def test_custom_agent_usage_respects_no_save(monkeypatch, no_save):
+    """An agent that saves nothing leaves the session's earlier totals real."""
+    import praisonaiagents
+
+    class _Agent:
+        def __init__(self, **config):
+            pass
+
+        def start(self, prompt):
+            return "done"
+
+    seen = []
+    monkeypatch.setattr(praisonaiagents, "Agent", _Agent)
+    monkeypatch.setattr(run_cmd, "_record_session_usage", lambda *a, **k: seen.append(k))
+    run_cmd._run_custom_agent({"name": "assistant"}, "hi", no_save=no_save)
+    assert seen == [{"agent_saves_totals": not no_save}]
+
+
 @pytest.mark.parametrize("profile_flag", ["--profile", "--profile-deep"])
 @pytest.mark.parametrize("source", ["cli", "project"])
 def test_profiled_cli_resolves_yaml_permissions(monkeypatch, tmp_path, profile_flag, source):

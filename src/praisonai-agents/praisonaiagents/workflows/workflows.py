@@ -325,6 +325,61 @@ def _step_output_text(step: Any, output: Any) -> str:
     return json.dumps(output, ensure_ascii=False, default=str)
 
 
+def _closing_bracket(text: str, start: int) -> Optional[int]:
+    """Return the index after the bracket closing the one at ``start``, if any."""
+    expected = []
+    for token in re.finditer(r'"(?:[^"\\]|\\.)*"|[{}\[\]]', text[start:]):
+        if token.group() in "{[":
+            expected.append("}" if token.group() == "{" else "]")
+        elif token.group() in "}]":
+            if token.group() != expected.pop():
+                return None
+            if not expected:
+                return start + token.end()
+    return None
+
+
+def _holds_object(value: Any) -> bool:
+    return isinstance(value, dict) or (isinstance(value, list) and any(map(_holds_object, value)))
+
+
+def _find_embedded_json(text: str) -> Any:
+    """Return the first complete JSON value holding an object in ``text``.
+
+    Falls back to the first non-empty plain list, so a citation such as ``[1]``
+    does not win over the real payload, and then to an empty ``{}`` or ``[]``.
+    Malformed JSON is skipped as a whole rather than searched for inner
+    fragments.
+    """
+    decoder = json.JSONDecoder()
+    fallback = None
+    unclosed = False
+    bracket = re.compile(r"[{\[]")
+    match = bracket.search(text)
+    while match:
+        start = match.start()
+        try:
+            value, end = decoder.raw_decode(text, start)
+            holds_object = _holds_object(value)
+        except json.JSONDecodeError as e:
+            # Once one bracket is unclosed, later ones are not worth a rescan.
+            end = None if unclosed else _closing_bracket(text, start)
+            if end is None:
+                unclosed = True
+                end = max(e.pos, start + 1)
+                if text[start] == "{" or text[start + 1:end].strip():
+                    break  # Cut-off JSON: what follows is part of it.
+        except RecursionError:
+            break
+        else:
+            if value and holds_object:
+                return value
+            if fallback is None or (value and not fallback):
+                fallback = value
+        match = bracket.search(text, end)
+    return fallback
+
+
 def _parse_json_output(output: Any, step_name: str = "step") -> Any:
     """
     Parse JSON from LLM output if it's a string.
@@ -365,17 +420,9 @@ def _parse_json_output(output: Any, step_name: str = "step") -> Any:
             pass
     
     # Try finding JSON object/array in text
-    # Look for {...} or [...]
-    for pattern in [r'(\{[^}]+\})', r'(\[[^\]]+\])']:
-        match = re.search(pattern, output)
-        if match:
-            try:
-                parsed = json.loads(match.group(1))
-                if isinstance(parsed, dict):
-                    parsed = _extract_from_schema_echo(parsed)
-                return parsed
-            except json.JSONDecodeError:
-                continue
+    embedded = _find_embedded_json(output)
+    if embedded is not None:
+        return _extract_from_schema_echo(embedded) if isinstance(embedded, dict) else embedded
     
     # Return original if can't parse
     logger.debug(f"Could not parse JSON from step '{step_name}' output")
