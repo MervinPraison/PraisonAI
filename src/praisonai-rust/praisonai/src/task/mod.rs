@@ -457,7 +457,7 @@ impl Task {
             return (!matches!(cause, Error::Config(_) | Error::Unsupported(_))).then_some(delay);
         };
         let asked = failure.retry_after.unwrap_or_default();
-        (failure.kind.is_retryable() && asked <= MAX_PROVIDER_WAIT).then_some(delay.max(asked))
+        (failure.is_retryable() && asked <= MAX_PROVIDER_WAIT).then_some(delay.max(asked))
     }
 
     /// Convert to dictionary

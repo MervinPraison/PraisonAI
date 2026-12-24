@@ -4,6 +4,7 @@ This module consolidates all logging configuration in one place to avoid duplica
 """
 
 import os
+import sys
 import logging
 from typing import Any, Dict, List, Optional, Union
 
@@ -105,6 +106,28 @@ def _configure_loggers():
 # ========================================================================
 _litellm_configured = False
 
+def _guard_litellm_stream_finalizer(litellm):
+    """Keep litellm's stream finalizer from crashing Python 3.11 and older.
+
+    There, garbage collection can run inside ``ContextVar.set()``. A finalizer that
+    sets a context variable then frees the map in use: a segmentation fault. litellm's
+    does so even with its correlation logging off, when it has nothing to restore.
+    """
+    if sys.version_info >= (3, 12):
+        return
+    try:
+        from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+        original = CustomStreamWrapper.__del__
+    except (ImportError, AttributeError):
+        return
+
+    def __del__(self):
+        if getattr(litellm, "request_correlation_in_logs", True):
+            original(self)
+
+    CustomStreamWrapper.__del__ = __del__
+
+
 def configure_litellm():
     """Configure litellm after it's imported.
     
@@ -127,6 +150,7 @@ def configure_litellm():
         if hasattr(litellm, 'set_verbose'):
             litellm.set_verbose = False
         
+        _guard_litellm_stream_finalizer(litellm)
         _litellm_configured = True
             
     except (ImportError, AttributeError):

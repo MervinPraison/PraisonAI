@@ -700,6 +700,17 @@ impl ContextManager {
     ///
     /// See [`OptimizerStrategy::fit`] for what is kept.
     pub fn fit(&self, messages: &[Message], tools: &[ToolDefinition]) -> Result<Vec<Message>> {
+        self.fit_beside(0, messages, tools)
+    }
+
+    /// [`fit`](Self::fit), with `reserved` tokens for what is sent beside
+    /// messages and tools.
+    pub(crate) fn fit_beside(
+        &self,
+        reserved: usize,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+    ) -> Result<Vec<Message>> {
         self.config.validate()?;
         let schemas = tools
             .iter()
@@ -708,7 +719,8 @@ impl ContextManager {
         let budget = self
             .budgeter
             .available()
-            .saturating_sub(estimate_tool_schema_tokens(&schemas));
+            .saturating_sub(estimate_tool_schema_tokens(&schemas))
+            .saturating_sub(reserved);
         self.config.strategy.fit(messages, budget)
     }
 

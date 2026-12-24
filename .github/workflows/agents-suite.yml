@@ -43,7 +43,7 @@ jobs:
   unit:
     name: praisonai-agents unit tests
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40  # the suite takes about 24 minutes
     steps:
       - uses: actions/checkout@v4
         with:
