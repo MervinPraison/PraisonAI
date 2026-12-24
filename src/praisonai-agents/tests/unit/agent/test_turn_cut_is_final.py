@@ -8,6 +8,7 @@ import pytest
 
 pytest.importorskip("litellm")
 
+from praisonaiagents import Agent  # noqa: E402
 from praisonaiagents.utils import turn_limit  # noqa: E402
 from tests.unit.agent.test_turn_time_limit import IGNORED, LIMIT, MODES, ROUTES, TOOL_LIMIT, Token, _own_home, make, run, server  # noqa: E402,F401  (fixtures)
 
@@ -441,6 +442,16 @@ def test_a_handoff_answer_counts_even_if_the_caller_wakes_late(server, monkeypat
     result = handoff.execute_programmatic(source, "go")
     assert (result.success, result.error) == (False, "its own error")
 
+    def stop(*args, **kwargs):
+        raise InterruptedError("its own limit")
+
+    target.chat = stop  # its tools may have run: not a timeout, which is tried again
+    try:
+        error = handoff.execute_programmatic(source, "go").error
+    except InterruptedError as raised:
+        error = str(raised)
+    assert error == "its own limit"
+
 
 # Nothing stays open or running after a stop.
 
@@ -694,6 +705,15 @@ def test_a_batch_item_out_of_time_is_a_failed_item(server, script, route, run):
         batch(on_error="fail_fast")
 
 
+def test_a_stopped_batch_item_does_not_stop_the_next_one():
+    from praisonaiagents import AgentTeam, Task
+    agent = Agent(name="t", instructions="x", output="silent")
+    team = AgentTeam(agents=[agent], tasks=[Task(description="go", agent=agent)])
+    team._team_stopped = True
+    team._reset_task_state_for_item()
+    team._raise_if_stopped()
+
+
 @pytest.mark.parametrize("cancel", ["handoff", "subagent"])
 @routes
 def test_an_agent_that_was_cancelled_has_not_done_its_task(server, route, cancel):
@@ -780,6 +800,55 @@ def test_a_sync_limiter_does_not_hold_up_a_loop_that_closes():
             cancel_token=Token().later(), raise_when_cancelled=True))
     end.set()
     assert time.monotonic() - started < IGNORED / 2
+
+
+def test_a_stop_at_a_sync_limiter_reports_the_usage_once(server, script):
+    """The limiter's thread sees the stop too."""
+    from praisonaiagents.llm.openai_client import OpenAIClient
+    end, token, reported = threading.Event(), Token(), []
+
+    class Limiter:
+        waits = 0
+
+        def acquire(self):
+            self.waits += 1
+            if self.waits == 2:
+                token.later()
+                end.wait(IGNORED)
+
+    def look():
+        """Look."""
+
+    async def execute(*args, **kwargs):
+        return "found"
+
+    script(lambda tools, results: (None, "look"))
+    try:
+        with pytest.raises(InterruptedError):  # run() returns after the limiter's thread
+            asyncio.run(OpenAIClient(api_key="x", base_url=server.url).achat_completion_with_tools(
+                [{"role": "user", "content": "go"}], model="gpt-4o-mini", tools=[look], stream=False,
+                execute_tool_fn=execute, rate_limiter=Limiter(), cancel_token=token,
+                raise_when_cancelled=True, usage_callback=reported.append))
+    finally:
+        end.set()
+    assert len(reported) == 1
+
+
+@pytest.mark.parametrize("ends", ["with an answer", "with an error"])
+def test_wait_for_keeps_how_the_work_ended_after_its_time(ends):
+    async def work():
+        try:
+            await asyncio.sleep(LIMIT * 100)
+        except asyncio.CancelledError:
+            if ends == "with an error":
+                raise ValueError("clean-up")
+            return "partial"
+
+    if ends == "with an error":
+        with pytest.raises(ValueError, match="clean-up"):
+            asyncio.run(turn_limit.wait_for(work(), 0.01))
+    else:
+        assert asyncio.run(turn_limit.wait_for(work(), 0.01)) == "partial"
 
 
 @pytest.mark.parametrize("loses", ["a context variable", "a cancel"])

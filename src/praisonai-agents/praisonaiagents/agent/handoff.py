@@ -898,7 +898,9 @@ class Handoff:
             try:
                 outcome["response"] = ctx.run(_limited)
             except BaseException as e:  # re-raised on the caller's thread
-                outcome["error"] = e
+                # A stop at the deadline is the deadline; an earlier one is the target's own.
+                expired = isinstance(e, InterruptedError) and remaining() == 0.0
+                outcome["error"] = timeout_error() if expired else e
 
         try:
             ctx = contextvars.copy_context()
@@ -919,9 +921,7 @@ class Handoff:
         # lock until it exits; only queued work is prevented from starting.
         worker.join(remaining())
         # An answer or an error that is there counts, even if this thread woke up late.
-        # An InterruptedError at the deadline is the deadline itself.
-        late = not outcome or isinstance(outcome.get("error"), InterruptedError)
-        if late and (worker.is_alive() or remaining() == 0.0):
+        if not outcome:
             raise timeout_error()
         if "error" in outcome:
             raise outcome["error"]

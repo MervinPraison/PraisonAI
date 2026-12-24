@@ -478,8 +478,8 @@ def test_code_left_behind_by_a_turn_starts_no_other_tool(monkeypatch, late):
     if late:  # the turn ends while the checks run
         check = agent._check_tool_policy_and_guardrails
         monkeypatch.setattr(agent, "_check_tool_policy_and_guardrails",
-                            lambda *args: (time.sleep(LIMIT), check(*args))[1])
-    bound = turn_limit.run_deadline.set(time.monotonic() + (LIMIT / 2 if late else 0))
+                            lambda *args: (turn_limit.run_deadline.set(0), check(*args))[1])
+    bound = turn_limit.run_deadline.set(time.monotonic() + (3600 if late else 0))
     try:
         with pytest.raises(PermissionError, match="turn was stopped"):
             call()

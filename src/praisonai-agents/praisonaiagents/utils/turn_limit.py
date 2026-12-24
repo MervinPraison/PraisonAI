@@ -174,7 +174,10 @@ async def wait_for(coroutine, timeout):
     task = asyncio.ensure_future(run())
     try:
         if not (await asyncio.wait({task}, timeout=timeout))[0]:
-            raise asyncio.TimeoutError
+            task.cancel()
+            await asyncio.wait({task})
+            if task.cancelled():  # else it still ended with an answer or an error of its own
+                raise asyncio.TimeoutError
         return task.result()
     finally:
         if not task.done():

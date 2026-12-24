@@ -2739,6 +2739,11 @@ class OpenAIClient:
                 reason = getattr(cancel_token, "reason", None) or "cancelled"
                 _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
 
+        def _stop_waiting() -> None:
+            # For another thread: only the loop reports the usage, and only once.
+            if _is_cancelled():
+                raise InterruptedError("cancelled")
+
         def _in_turn(create):
             # End the request, and each read of its stream, with the turn.
             from ..utils.turn_limit import LimitedStream, acall
@@ -2768,7 +2773,7 @@ class OpenAIClient:
                             from ..utils.turn_limit import acall, call
                             # call(): a loop that closes waits for its pool, not for this limiter.
                             await acall(_raise_if_cancelled, acquire_async() if acquire_async else
-                                        asyncio.to_thread(call, _raise_if_cancelled, rate_limiter.acquire))
+                                        asyncio.to_thread(call, _stop_waiting, rate_limiter.acquire))
                     except asyncio.CancelledError as cancelled:
                         _raise_with_pending_usage(_RequestLimitCancelled(*cancelled.args))
                 _raise_if_cancelled()

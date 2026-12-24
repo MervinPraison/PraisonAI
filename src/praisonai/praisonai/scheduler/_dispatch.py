@@ -11,7 +11,8 @@ def _finished(agent: Any, result: Any) -> Any:
     """Return ``result``, or raise if the agent reports a run that a limit or a cancel ended."""
     reason = getattr(result, "completion_reason", None)
     ended = getattr(result, "success", None) is False
-    if isinstance(result, str) and result.startswith("Task interrupted: "):  # LiteLLM's notice
+    output = getattr(result, "output", result)  # caller-mode autonomy wraps the answer
+    if isinstance(output, str) and output.startswith("Task interrupted: "):  # LiteLLM's notice
         reason, ended = getattr(agent, "last_stop_reason", None), True
     if ended and reason in ("timeout", "cancelled", "interrupted"):
         raise InterruptedError(f"Agent run ended early: {reason}")

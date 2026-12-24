@@ -908,8 +908,9 @@ def extract_retry_after(
         except (AttributeError, TypeError):
             retry_after = None
         try:
-            if millis := headers.get("retry-after-ms"):  # OpenAI's, and more exact
-                retry_after = float(millis) / 1000
+            seconds = float(headers.get("retry-after-ms")) / 1000  # OpenAI's, and more exact
+            if math.isfinite(seconds) and seconds >= 0:
+                retry_after = seconds
         except (AttributeError, TypeError, ValueError):
             pass
         if retry_after is not None:

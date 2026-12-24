@@ -129,14 +129,16 @@ def test_failure_message_reports_actual_attempts():
     on_failure.assert_called_once_with("Failed after 1 attempts")
 
 
-@pytest.mark.parametrize("route", ["native", "litellm"])
+@pytest.mark.parametrize("route", ["native", "litellm", "litellm, caller-mode autonomy"])
 def test_a_stopped_agent_is_not_run_again(route):
     """Out of its own time limit, or cancelled: its undeclared tools may have run too."""
     agent = _agent(_tool("lookup"))
     if route == "native":
         agent.start.side_effect = InterruptedError("OpenAI request cancelled: timeout")
     else:
-        agent.start.side_effect, agent.start.return_value = None, "Task interrupted: timeout"
+        notice = "Task interrupted: timeout"
+        agent.start.side_effect, agent.start.return_value = None, notice if route == "litellm" else (
+            SimpleNamespace(success=True, completion_reason="caller_mode", output=notice))
         agent.last_stop_reason = "timeout"
     assert _run_sync(agent)._failure_count == 1
     assert agent.start.call_count == 1

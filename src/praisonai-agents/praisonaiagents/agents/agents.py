@@ -3374,6 +3374,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         re-propagate (see ``_run_task_start_hook``).
         """
         self._task_variable_publications = None
+        self._team_stopped = False
         for task in self.tasks.values():
             task.status = "not started"
             task.result = task._last_error = None
