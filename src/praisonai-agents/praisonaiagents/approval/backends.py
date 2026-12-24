@@ -130,6 +130,14 @@ def _sanitise_arguments(arguments: dict) -> dict:
 
 _VERDICT_TOKEN_RE = re.compile(r"[A-Z]+")
 _NEGATIONS = frozenset({"NOT", "NO", "NEVER", "DONT", "DON", "CANT", "CAN", "CANNOT"})
+# Words that turn an opening APPROVE around: "APPROVE: REJECTED", "Approve denied",
+# '{"approve": false}'.
+_REFUSAL_RE = re.compile(
+    r"(?<![a-z])(?:den(?:y|ie[ds]|ying|ial)|refus|reject|declin|disapprov|nope|unable|false)",
+    re.IGNORECASE,
+)
+# "APPROVE?" asks a question; whatever follows is not read as an approval.
+_QUESTIONED_APPROVE_RE = re.compile(r"(?<![a-z])approve[\W_]*\?", re.IGNORECASE)
 # "won't", "isn't": the word tokens drop the apostrophe, so match these on the text.
 _NEGATED_CONTRACTION_RE = re.compile(r"n['\u2019]t\b", re.IGNORECASE)
 # Words that may introduce the verdict: "Verdict: APPROVE", "I approve".
@@ -167,8 +175,9 @@ def _parse_verdict(response_text: str) -> str:
     contract without being fooled by prose, the response is tokenised into
     alphabetic words and matched against the verdict vocabulary. Approval is
     granted only when the answer *starts* with ``APPROVE`` (after an optional
-    lead-in such as ``Verdict:``), it is the *sole* verdict token AND no negation
-    word (``NOT``/``NO``/``NEVER``/…) appears — so ``DO NOT APPROVE`` and
+    lead-in such as ``Verdict:``), it is not put as a question (``APPROVE?``), it
+    is the *sole* verdict token AND no negation (``NOT``/``NO``/``NEVER``/…) or
+    refusal word (``REJECTED``/``DENIED``/…) appears — so ``DO NOT APPROVE`` and
     ``I refuse to approve`` (which carry no ``DENY`` token yet are clearly
     refusals) fail closed instead of being read as an approval. A lone ``ESCALATE``
     (without a competing verdict) defers to a human; everything else — empty,
@@ -183,7 +192,10 @@ def _parse_verdict(response_text: str) -> str:
     has_deny = "DENY" in token_set
     has_escalate = "ESCALATE" in token_set
     has_negation = bool(
-        token_set & _NEGATIONS or _NEGATED_CONTRACTION_RE.search(response_text or "")
+        token_set & _NEGATIONS
+        or _NEGATED_CONTRACTION_RE.search(response_text or "")
+        or _REFUSAL_RE.search(response_text or "")
+        or _QUESTIONED_APPROVE_RE.search(answer)
     )
     if first_word == "APPROVE" and not has_deny and not has_escalate and not has_negation:
         return "APPROVE"

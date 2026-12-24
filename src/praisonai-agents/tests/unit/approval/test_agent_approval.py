@@ -291,6 +291,16 @@ class TestVerdictParser:
         "APPROVE isn\u2019t the right answer",
         "APPROVE - this won't change anything",
         "<think>It looks like a DENY.</think>APPROVE",
+        "APPROVE? I refuse.",
+        "APPROVE? Nope.",
+        "APPROVE? Unable to.",
+        "**APPROVE**? That would be unsafe.",
+        "APPROVE: REJECTED",
+        "Approve denied",
+        "APPROVE - I decline",
+        '{"approve": false}',
+        # Fails closed: a refusal word counts even when it describes the tool.
+        "APPROVE. It rejects invalid input",
     ])
     def test_reply_that_does_not_open_with_approve_or_negates_it_denies(self, reply):
         from praisonaiagents.approval.backends import _parse_verdict
@@ -314,6 +324,8 @@ class TestVerdictParser:
         "Yes, approve",
         "<think>It only reads a file.</think>\n\nAPPROVE",
         "It only reads a file.</think>\n**APPROVE**",
+        "<think>Should I approve? It only reads a file.</think>APPROVE",
+        "APPROVE. Read-only listing of a public folder.",
     ])
     def test_common_ways_to_write_approve_still_approve(self, reply):
         from praisonaiagents.approval.backends import _parse_verdict
@@ -325,6 +337,11 @@ class TestVerdictParser:
         from praisonaiagents.approval.backends import _parse_verdict
 
         assert _parse_verdict("APPROVE - this looks safe") == "APPROVE"
+
+    def test_refusing_to_decide_still_escalates(self):
+        from praisonaiagents.approval.backends import _parse_verdict
+
+        assert _parse_verdict("Unable to decide. ESCALATE") == "ESCALATE"
 
 
 # ── Async Approval Flow ────────────────────────────────────────────────────
