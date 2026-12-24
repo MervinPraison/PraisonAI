@@ -217,7 +217,10 @@ describe('humanInput', () => {
   it('is refused, not left waiting, when nobody can answer', async () => {
     jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     setApprovalManager(new ApprovalManager());
-    expect(await team({ maxRetries: 1 }).start()).toEqual(['', '']);
+    expect(await team().start()).toEqual(['', '']);
+    // Another try could not be accepted either.
+    expect(prompts()).toHaveLength(1);
+    expect(String(errors.mock.calls[0][0])).toContain('nobody can review it');
   });
 
   it('a person sees only answers the guardrail accepted', async () => {

@@ -33,7 +33,7 @@ async function handleExec(args: string[], options: Record<string, unknown>, isJs
     process.exit(1);
   }
 
-  const mode = (options.mode as SandboxMode) || 'strict';
+  const mode = (options.mode as SandboxMode) || 'basic';
   const timeout = (options.timeout as number) || 30000;
   
   const executor = createSandboxExecutor({ mode, timeout });
@@ -83,8 +83,8 @@ async function handleCheck(args: string[], isJson: boolean): Promise<void> {
 async function handleMode(args: string[], isJson: boolean): Promise<void> {
   const modes: Record<SandboxMode, string> = {
     disabled: 'No execution allowed',
-    strict: 'Refuses deny-listed commands and patterns, no shell; runs on the host (default)',
-    basic: 'As strict, but through a shell, so * and ~ work; runs on the host',
+    strict: 'Refuses deny-listed commands and patterns, no shell; runs on the host',
+    basic: 'As strict, but through a shell, so * and ~ work; runs on the host (default)',
     'network-isolated': 'As basic, refuses network tools, unsets proxies; runs on the host with network access'
   };
 

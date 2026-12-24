@@ -737,6 +737,7 @@ export class AgentTeam {
     // the member already knows but must not reach the next task or run.
     const scoped = supportsRunScope(agent) ? withRunScope(options, {}) : options;
     const attempts = taskAttemptLimit(task, this.execution, this.maxRetries);
+    let tried = 0;
     for (let attempt = 0; attempt < attempts; attempt++) {
       // A cached answer is served once: giving it to a retry would make the
       // retry pointless.
@@ -797,10 +798,12 @@ export class AgentTeam {
       };
       task.recordRetry();
       await Logger.warn(`Task ${entry.name}: ${task.guardrail === undefined ? 'reviewer' : 'guardrail'} rejected attempt ${attempt + 1}/${attempts}: ${rejection}`);
+      tried = attempt + 1;
+      if (checked.final) break;
     }
 
     // A rejected answer is never a result: nothing after this task may use it.
-    if (task && rejection !== undefined) return this.failRejected(entry, task, rejection, attempts);
+    if (task && rejection !== undefined) return this.failRejected(entry, task, rejection, tried);
     if (completed && !task?.handler && key && task?.cache) task.cache.set(key, result);
 
     entry.result = result;

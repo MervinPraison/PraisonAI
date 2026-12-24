@@ -30,7 +30,7 @@ export interface ResolvedKnowledge {
 }
 
 const STORE_KEYS = ['embeddingProvider', 'similarityThreshold', 'maxResults'];
-const UNUSED_KEYS = ['rerank', 'chunkingStrategy', 'chunkSize', 'chunkOverlap'];
+const UNUSED_KEYS = ['rerank', 'chunkingStrategy', 'chunkSize', 'chunkOverlap', 'vectorStore', 'graphRag'];
 const CONFIG_KEYS = new Set([...STORE_KEYS, ...UNUSED_KEYS, 'sources', 'topK']);
 
 function isPathList(value: unknown): value is string[] {

@@ -170,7 +170,7 @@ describe('a knowledge object passed to Agent', () => {
     const kb = new KnowledgeBase();
     await kb.add({ id: 'a', content: 'The sky is green.' });
     expect(await ask(kb, 'sky is')).toContain('[1] The sky is green.');
-    for (const shape of [true, false, undefined, {}, { maxResults: 2 }, { similarityThreshold: 0.5 }]) {
+    for (const shape of [true, false, undefined, {}, { maxResults: 2 }, { similarityThreshold: 0.5 }, { vectorStore: {} }]) {
       expect(await ask(shape, 'q')).not.toContain('Relevant knowledge');
     }
   });

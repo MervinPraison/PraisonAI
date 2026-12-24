@@ -72,6 +72,8 @@ export async function runTaskGuardrail(task: Task, output: TaskOutput, judge?: G
 export interface CheckedOutput {
     output: TaskOutput;
     rejection?: string;
+    /** Nobody can review the answer, so another try cannot be accepted either. */
+    final?: boolean;
 }
 
 /** True when a task's answer has to be accepted before it counts. */
@@ -93,7 +95,13 @@ export async function checkTaskOutput(task: Task, output: TaskOutput, judge: Gua
     const shared = getApprovalManager();
     const approvalManager = shared.canAnswer === false ? createDefaultApprovalManager() : shared;
     const { approved, reason } = await reviewTaskOutput(task, checked.output.raw, { approvalManager });
-    return approved ? checked : { output: checked.output, rejection: reason ?? REJECTED };
+    if (approved) return checked;
+    const nobody = shared.canAnswer === false && !process.stdin?.isTTY;
+    return {
+        output: checked.output,
+        rejection: nobody ? 'nobody can review it: set an approval backend, or run in a terminal' : reason ?? REJECTED,
+        final: nobody,
+    };
 }
 
 /**

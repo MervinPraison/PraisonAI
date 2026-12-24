@@ -210,7 +210,11 @@ export class AISDKBackend implements LLMProvider {
     this.provider = await createAISDKProvider(this.providerId, providerOptions);
     
     // Get the language model from the provider
-    if (typeof this.provider === 'function') {
+    if (this.providerId === 'openai' && providerOptions.baseURL && typeof (this.provider as any)?.chat === 'function') {
+      // A server of the caller's own speaks chat completions; the callable
+      // provider asks for OpenAI's Responses API.
+      this.model = (this.provider as any).chat(this.modelId);
+    } else if (typeof this.provider === 'function') {
       // Provider is callable (e.g., openai('gpt-4o'))
       this.model = (this.provider as Function)(this.modelId);
     } else if (this.provider && typeof (this.provider as any).languageModel === 'function') {

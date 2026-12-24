@@ -118,6 +118,11 @@ describe('over HTTP', () => {
     await expect(agent.chat('hi')).rejects.toThrow(/could not be completed/);
   });
 
+  it('a judge on a server of your own is asked for a chat completion, also with the ai package', async () => {
+    const guard = new LLMGuardrail({ name: 'g', criteria: 'Be polite', llm: 'gpt-4o-mini', apiKey: 'k', baseURL });
+    expect((await guard.check('hi')).status).toBe('passed');
+  });
+
   it('an agent does not return an answer its judge could not check', async () => {
     judgeStatus = 401;
     const guard = new LLMGuardrail({ name: 'g', criteria: 'Be polite', llm: 'gpt-4o-mini', apiKey: 'k', baseURL });

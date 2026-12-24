@@ -39,12 +39,12 @@ describe('sandbox command filter', () => {
     expect(new CommandValidator({ cwd: '/root/project' }).validate('cat /root/x').valid).toBe(false);
   });
 
-  it('runs without a shell by default, and with one in basic mode', async () => {
+  it('runs without a shell in strict mode, and with one by default', async () => {
     fs.writeFileSync(path.join(dir, 'a.txt'), 'x');
+    expect(await new SandboxExecutor({ cwd: dir, mode: 'strict' }).execute('echo *.txt')).toMatchObject({ success: true, stdout: '*.txt\n' });
     const plain = new SandboxExecutor({ cwd: dir });
-    expect(plain.getMode()).toBe('strict');
-    expect(await plain.execute('echo *.txt')).toMatchObject({ success: true, stdout: '*.txt\n' });
-    expect((await new SandboxExecutor({ cwd: dir, mode: 'basic' }).execute('echo *.txt')).stdout).toBe('a.txt\n');
+    expect(plain.getMode()).toBe('basic');
+    expect((await plain.execute('echo *.txt')).stdout).toBe('a.txt\n');
   });
 
   it.each([

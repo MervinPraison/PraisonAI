@@ -8,9 +8,10 @@
  * backend from praisonai-sandbox (Docker, Sandlock, E2B, ...).
  *
  * Mode names are kept for compatibility and describe what is filtered:
- * - `strict` (default): deny-listed commands, paths and shell patterns; no
- *   shell, so `*`, `~` and shell built-ins are not available.
- * - `basic`: the same filter, but the command runs through `sh`.
+ * - `basic` (default): deny-listed commands, paths and shell patterns; the
+ *   command runs through `sh`.
+ * - `strict`: the same filter and no shell, so `*`, `~` and shell built-ins are
+ *   not available.
  * - `network-isolated`: as basic, plus network-tool names refused and proxy
  *   variables pointed at a dead port. The process still has network access.
  * - `disabled`: nothing runs.
@@ -237,7 +238,7 @@ export class SandboxExecutor {
 
   constructor(config: Partial<SandboxConfig> = {}) {
     this.config = {
-      mode: 'strict',
+      mode: 'basic',
       timeout: 30000,
       maxOutputSize: 1024 * 1024, // 1MB
       cwd: process.cwd(),
@@ -420,7 +421,7 @@ export function createSandboxExecutor(config?: Partial<SandboxConfig>): SandboxE
 }
 
 /**
- * Quick execute with the default (`strict`) filter, on the host
+ * Quick execute with the default (`basic`) filter, on the host
  */
 export async function sandboxExec(command: string, config?: Partial<SandboxConfig>): Promise<ExecutionResult> {
   const executor = createSandboxExecutor(config);
