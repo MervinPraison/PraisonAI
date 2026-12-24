@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
+import functools
 import ipaddress
 import os
 import socket
@@ -91,6 +93,105 @@ def is_blocked_ip(ip, loopback_ok: bool = False) -> bool:
 _ip_blocked = is_blocked_ip  # private alias kept for existing callers and tests
 
 
+class EgressBlockedError(UnsafeURLError):
+    """An outbound host was refused by the active network egress policy."""
+
+
+# Engines in force, outermost first. Each one must allow the host.
+_egress_policies: contextvars.ContextVar = contextvars.ContextVar("praisonai_egress_policies", default=())
+
+
+def _governs_network(engine) -> bool:
+    """True when *engine* has an enabled ``net:`` rule, so policies written only
+    for tools (including ``strict_mode`` engines) never start blocking hosts."""
+    if not hasattr(engine, "check_network"):
+        return False
+    if not getattr(getattr(engine, "config", None), "enabled", True):
+        return False
+    for policy in getattr(engine, "policies", None) or []:
+        if getattr(policy, "enabled", True) and any(
+            str(getattr(rule, "resource", None) or "").startswith("net:")
+            for rule in getattr(policy, "rules", None) or []
+        ):
+            return True
+    return False
+
+
+@contextlib.contextmanager
+def egress_policy_scope(engine):
+    """Enforce ``engine.check_network`` on every URL checked in this context.
+
+    The agent tool loop enters this with ``agent.policy``::
+
+        engine = PolicyEngine()
+        engine.add_policy(create_network_policy(allow_hosts=["api.example.com"]))
+        agent.policy = engine
+
+    Scopes nest: an agent called from another agent's tool can narrow the outer
+    policy but not widen it. Engines without ``net:`` rules leave egress
+    unchanged.
+
+    Covers tools that check URLs through this module, and ``search_web``, which
+    checks each provider's API host before it sends the query. Not covered: the
+    direct Tavily, Exa, You.com and DuckDuckGo tools, crawl provider libraries,
+    MCP connections, shell commands and model calls. A redirect that a provider
+    library follows is not checked, and one inside the Crawl4AI browser is
+    checked after the browser followed it.
+
+    The scope belongs to the current context. A thread that a custom tool starts
+    itself does not inherit it; wrap the target in :func:`keep_egress_policy`.
+    """
+    if engine is None or not _governs_network(engine):
+        yield
+        return
+    token = _egress_policies.set((*_egress_policies.get(), engine))
+    try:
+        yield
+    finally:
+        _egress_policies.reset(token)
+
+
+def egress_policy_active() -> bool:
+    """True when an egress policy is in force in this context."""
+    return bool(_egress_policies.get())
+
+
+def keep_egress_policy(func):
+    """Wrap *func* so a new thread runs it under the caller's egress policy.
+
+    Carries nothing else over. ``copy_context_to_callable`` would also hand the
+    thread the caller's approval state.
+    """
+    policies = _egress_policies.get()
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        token = _egress_policies.set(policies)
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _egress_policies.reset(token)
+    return wrapper
+
+
+def check_egress_host(host: str, *, purpose: str = "http") -> None:
+    """Raise :class:`EgressBlockedError` if an active egress policy denies *host*."""
+    for engine in _egress_policies.get():
+        try:
+            verdict = engine.check_network(host, {"purpose": purpose})
+        except Exception as exc:  # fail closed: the operator opted into enforcement
+            raise EgressBlockedError(f"Egress to {host!r} blocked: policy check failed ({exc})") from None
+        if not getattr(verdict, "allowed", False):
+            reason = getattr(verdict, "reason", None) or "denied by egress policy"
+            message = f"Egress to {host!r} blocked: {reason}."
+            # An explicit deny rule wins over allow_hosts, so only point there when
+            # the host was refused for not being listed.
+            if getattr(verdict, "rule_name", None) in (None, "deny_host_default"):
+                message += (" To allow it, add the host to create_network_policy("
+                            "allow_hosts=[...]) on the agent's policy.")
+            raise EgressBlockedError(message)
+
+
 def _pin(url: str, allowlist: FrozenSet[str], allow_local: Optional[bool]):
     """Resolve *url* once, check every address, return ``(dial_url, authority, host)``.
     ``dial_url`` names the checked IP so the connection cannot be rebound."""
@@ -101,6 +202,10 @@ def _pin(url: str, allowlist: FrozenSet[str], allow_local: Optional[bool]):
         host, port = parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
         if parts.scheme not in ("http", "https") or not host or is_ambiguous_numeric_host(host):
             raise ValueError("only http(s) URLs with a plain host")
+    except (OSError, TypeError, ValueError) as exc:
+        raise UnsafeURLError(f"URL blocked: {url!r} ({exc})") from None
+    check_egress_host(host)  # operator policy first; ALLOW_LOCAL_CRAWL does not lift it
+    try:
         ips = [ipaddress.ip_address(i[4][0].split("%")[0])
                for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
     except (OSError, TypeError, ValueError) as exc:

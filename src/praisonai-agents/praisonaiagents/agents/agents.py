@@ -4805,7 +4805,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 self._restore_plan_tasks(original_tasks)
                 raise
             except Exception as e:
-                console.print(f"[red]   ❌ Error: {e}[/red]")
+                from ..secrets import redact_outbound
+                console.print(f"[red]   ❌ Error: {redact_outbound(str(e))}[/red]")
                 logger.error(f"Error executing plan task {task_id}: {e}")
         
         # Final progress

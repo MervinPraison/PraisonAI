@@ -208,7 +208,8 @@ class FunctionTool(BaseTool):
             hints,
             skip={"self", "cls"},
             skip_predicate=lambda name, ptype: name in self._injected_params or is_injected_type(ptype),
-            func_name=func.__name__
+            func_name=func.__name__,
+            docstring=inspect.getdoc(func),
         )
     
     def run(self, **kwargs) -> Any:
@@ -499,7 +500,8 @@ def _schema_from_function(func: Callable) -> Dict[str, Any]:
         hints,
         skip={"self"},
         skip_predicate=lambda name, ptype: name in injected_params or is_injected_type(ptype),
-        func_name=name
+        func_name=name,
+        docstring=inspect.getdoc(func),
     )
     
     return {
