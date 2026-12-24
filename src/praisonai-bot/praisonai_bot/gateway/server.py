@@ -11120,16 +11120,6 @@ class WebSocketGateway:
                 logger.warning(f"Default agent '{default_agent_id}' not found for channel '{channel_name}', skipping")
                 continue
 
-            # Extract allowlist configuration from channel config  
-            _raw_allowed = ch_cfg.get("allowed_users") or []
-            if isinstance(_raw_allowed, str):
-                # Env-expanded string like "12345,67890"; split on commas.
-                _raw_allowed = [s.strip() for s in _raw_allowed.split(",") if s.strip()]
-
-            _raw_channels = ch_cfg.get("allowed_channels") or []
-            if isinstance(_raw_channels, str):
-                _raw_channels = [s.strip() for s in _raw_channels.split(",") if s.strip()]
-
             # Extract group policy setting
             group_policy = ch_cfg.get("group_policy", "mention_only")
             mention_required = (group_policy == "mention_only")
@@ -11145,24 +11135,11 @@ class WebSocketGateway:
 
             config_kwargs = dict(
                 token=token,
-                allowed_users=list(_raw_allowed),
-                allowed_channels=list(_raw_channels),
                 mention_required=mention_required,
                 group_policy=group_policy,
                 auto_approve_tools=auto_approve_tools,
             )
             config_kwargs.update(channel_access_kwargs(ch_cfg))
-
-            # Issue #2855: wire the inbound admission policy from gateway.yaml so
-            # operators can open DMs (``allow``), enable pairing (``pair``), or
-            # keep the secure default (``deny``). Without this, an empty
-            # allowlist silently drops unknown users regardless of YAML.
-            _raw_uup = ch_cfg.get("unknown_user_policy")
-            if isinstance(_raw_uup, str) and _raw_uup.strip():
-                config_kwargs["unknown_user_policy"] = _raw_uup.strip().lower()
-            _raw_owner = ch_cfg.get("owner_user_id")
-            if _raw_owner is not None and str(_raw_owner).strip():
-                config_kwargs["owner_user_id"] = str(_raw_owner).strip()
 
             # Issue #5062: bot-to-bot inbound opt-in + loop guard. When a channel
             # accepts bot-authored messages, the core BotLoopGuard auto-breaks a
@@ -13110,15 +13087,6 @@ class WebSocketGateway:
             logger.warning(f"Default agent '{default_agent_id}' not found for channel '{channel_name}', skipping")
             return
         
-        # Extract configuration (same as in start_channels)
-        _raw_allowed = ch_cfg.get("allowed_users") or []
-        if isinstance(_raw_allowed, str):
-            _raw_allowed = [s.strip() for s in _raw_allowed.split(",") if s.strip()]
-        
-        _raw_channels = ch_cfg.get("allowed_channels") or []
-        if isinstance(_raw_channels, str):
-            _raw_channels = [s.strip() for s in _raw_channels.split(",") if s.strip()]
-        
         group_policy = ch_cfg.get("group_policy", "mention_only")
         mention_required = (group_policy == "mention_only")
         
@@ -13133,22 +13101,11 @@ class WebSocketGateway:
         
         config_kwargs = dict(
             token=token,
-            allowed_users=list(_raw_allowed),
-            allowed_channels=list(_raw_channels),
             mention_required=mention_required,
             group_policy=group_policy,
             auto_approve_tools=auto_approve_tools,
         )
         config_kwargs.update(channel_access_kwargs(ch_cfg))
-
-        # Issue #2855: wire the inbound admission policy on hot-reload too, so a
-        # reloaded channel honours the same YAML knobs as start_channels().
-        _raw_uup = ch_cfg.get("unknown_user_policy")
-        if isinstance(_raw_uup, str) and _raw_uup.strip():
-            config_kwargs["unknown_user_policy"] = _raw_uup.strip().lower()
-        _raw_owner = ch_cfg.get("owner_user_id")
-        if _raw_owner is not None and str(_raw_owner).strip():
-            config_kwargs["owner_user_id"] = str(_raw_owner).strip()
 
         # Issue #5062: honour bot-to-bot opt-in + loop guard on hot-reload too.
         _apply_bot_loop_config(config_kwargs, ch_cfg)
