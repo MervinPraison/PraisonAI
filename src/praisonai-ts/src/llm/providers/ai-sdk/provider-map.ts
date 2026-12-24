@@ -9,9 +9,12 @@ import {
   AISDKError, 
   AISDKProviderOptions, 
   AISDK_PROVIDERS, 
-  PROVIDER_ALIASES 
+  PROVIDER_ALIASES,
+  UNPUBLISHED_PROVIDER_PACKAGES
 } from './types';
 import { getEnv } from '../../openaiClientOptions';
+import { isLocalServerProvider, resolveLocalServer } from '../../local-server';
+import { getAISDKVersion } from './version';
 import { createNvidiaNimProvider, toNvidiaNimModelId } from './nvidia-nim';
 
 /**
@@ -31,6 +34,30 @@ export type ProviderFactory = (options?: AISDKProviderOptions) => unknown;
  * Custom provider registration
  */
 const customProviders = new Map<string, ProviderFactory>();
+
+/** Factory exports that are not `create<ProviderId>` (compared without case or dashes). */
+const FACTORY_EXPORTS: Record<string, string> = {
+  google: 'createGoogleGenerativeAI',
+  'google-vertex': 'createVertex',
+  'azure-ai': 'createAzure',
+  'ai-gateway': 'createGateway',
+  'voyage-ai': 'createVoyage',
+  friendliai: 'createFriendli',
+};
+
+/** Key variables for packages that read another name, or none, by themselves. */
+const API_KEY_ENV: Record<string, readonly string[]> = {
+  google: ['GOOGLE_GENERATIVE_AI_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY'],
+  togetherai: ['TOGETHER_API_KEY'],
+  'openai-compatible': ['OPENAI_COMPATIBLE_API_KEY'],
+};
+
+/** First AI SDK major whose package takes an apiKey; older ones quietly use other credentials. */
+const API_KEY_SINCE: Record<string, number> = { 'amazon-bedrock': 5, 'google-vertex': 6 };
+
+function getApiKeyFromEnv(providerId: string): string | undefined {
+  return API_KEY_ENV[providerId]?.map(getEnv).find(Boolean);
+}
 
 /**
  * Parse a model string into provider and model ID
@@ -215,17 +242,51 @@ export async function createAISDKProvider(
       return await createNvidiaNimProvider(options, providerInfo.package);
     }
 
+    if (isLocalServerProvider(resolved)) {
+      const settings = { ...options, ...resolveLocalServer(resolved, options) };
+      try {
+        const { createOpenAICompatible } = await import(providerInfo.package);
+        return createOpenAICompatible({ ...settings, name: resolved });
+      } catch (error) {
+        // Earlier releases used this package (AI SDK 4 only, Ollama's own protocol).
+        // A variable, so bundlers do not try to resolve it.
+        const legacyPackage = 'ollama-ai-provider';
+        const legacy = resolved === 'ollama' ? await import(legacyPackage).catch(() => null) : null;
+        if (!legacy) throw error;
+        return legacy.createOllama({ ...settings, baseURL: settings.baseURL.replace(/\/v\d+$/, '/api') });
+      }
+    }
+
+    const keySince = API_KEY_SINCE[resolved];
+    if (options?.apiKey && keySince) {
+      const version = await getAISDKVersion();
+      if (Number.parseInt(version ?? '', 10) < keySince) {
+        throw new AISDKError(
+          `Provider '${resolved}' takes an apiKey from AI SDK ${keySince} on (installed: ${version}). ` +
+          `Upgrade 'ai' and '${providerInfo.package}', or leave apiKey out to use your cloud credentials.`,
+          'AUTHENTICATION',
+          false
+        );
+      }
+    }
+
     const providerModule = await import(providerInfo.package);
+    const createFn = findProviderFactory(providerModule, resolved);
     
-    // Most AI SDK providers export a create<Provider> function
-    const createFnName = `create${capitalize(resolved.replace(/-/g, ''))}`;
-    const createFn = providerModule[createFnName] || providerModule.default;
-    
-    if (typeof createFn !== 'function') {
+    if (!createFn) {
       // Try direct provider export (some packages export the provider directly)
-      const providerName = resolved.replace(/-/g, '');
-      const directProvider = providerModule[providerName];
+      const directProvider = providerModule[resolved.replace(/-/g, '')];
       if (directProvider) {
+        const given = (['apiKey', 'baseURL', 'headers'] as const).filter(key => options?.[key]);
+        if (given.length > 0) {
+          // The ready-made instance only knows its own address and key.
+          throw new AISDKError(
+            `'${providerInfo.package}' has no factory function, so ${given.join(', ')} ` +
+            `cannot be applied to provider '${resolved}'. Use registerAISDKCustomProvider() to supply a configured one.`,
+            'PROVIDER_ERROR',
+            false
+          );
+        }
         return directProvider;
       }
       
@@ -236,7 +297,15 @@ export async function createAISDKProvider(
       );
     }
     
-    return createFn(options);
+    const apiKey = options?.apiKey || getApiKeyFromEnv(resolved);
+    const settings = { ...options, ...(apiKey ? { apiKey } : {}) };
+    if (resolved === 'openai-compatible') {
+      if (!settings.baseURL) {
+        throw new AISDKError(`Provider '${resolved}' needs a baseURL.`, 'INVALID_REQUEST', false);
+      }
+      return createFn({ name: resolved, ...settings } as AISDKProviderOptions);
+    }
+    return createFn(settings);
   } catch (error: unknown) {
     if (error instanceof AISDKError) {
       throw error;
@@ -246,10 +315,11 @@ export async function createAISDKProvider(
     
     // Check if it's a missing dependency error
     if (errorMessage.includes('Cannot find module') || 
-        errorMessage.includes('MODULE_NOT_FOUND')) {
+        errorMessage.includes('MODULE_NOT_FOUND') ||
+        (error as { code?: unknown } | null)?.code === 'ERR_MODULE_NOT_FOUND') {
       throw new AISDKError(
         `AI SDK provider package '${providerInfo.package}' is not installed. ` +
-        `Install it with: npm install ${providerInfo.package}`,
+        getInstallHint(resolved),
         'MISSING_DEPENDENCY',
         false,
         error
@@ -266,6 +336,37 @@ export async function createAISDKProvider(
 }
 
 /**
+ * How to get the package for a provider. An install command is offered only for
+ * packages in our own list that have an npm release.
+ */
+export function getInstallHint(providerId: string): string {
+  const resolved = resolveProviderAlias(providerId.toLowerCase());
+  const info = AISDK_PROVIDERS[resolved];
+  if (!info) {
+    return 'Check the provider name, or add your own with registerProvider().';
+  }
+  if (UNPUBLISHED_PROVIDER_PACKAGES.has(info.package)) {
+    return `'${info.package}' is not on npm. If the service is OpenAI-compatible, pass its baseURL and the model name ` +
+      `without the '${resolved}/' prefix; otherwise use registerAISDKCustomProvider().`;
+  }
+  return `Install it with: npm install ai ${info.package}`;
+}
+
+/** Find the package's create function, whatever its capitalisation (createDeepSeek, createTogetherAI). */
+function findProviderFactory(providerModule: any, providerId: string): ProviderFactory | undefined {
+  // A CommonJS package imported from ESM can carry its exports on `default`.
+  const sources = [providerModule, providerModule.default].filter(source => source && typeof source === 'object');
+  for (const name of [FACTORY_EXPORTS[providerId], `create${providerId.replace(/-/g, '')}`]) {
+    if (!name) continue;
+    for (const source of sources) {
+      const key = Object.keys(source).find(candidate => candidate.toLowerCase() === name.toLowerCase());
+      if (key && typeof source[key] === 'function') return source[key];
+    }
+  }
+  return typeof providerModule.default === 'function' ? providerModule.default : undefined;
+}
+
+/**
  * Validate that a provider has the required API key
  */
 export function validateProviderApiKey(providerId: string, explicitApiKey?: string): boolean {
@@ -275,8 +376,9 @@ export function validateProviderApiKey(providerId: string, explicitApiKey?: stri
     return true;
   }
   // NIM resolves its own key (NVIDIA_NIM_API_KEY / NVIDIA_API_KEY, or none for
-  // a local container) when the provider is created.
-  if (resolveProviderAlias(providerId) === 'nvidia-nim') {
+  // a local container) when the provider is created. Ollama and LM Studio need none.
+  const resolved = resolveProviderAlias(providerId);
+  if (resolved === 'nvidia-nim' || isLocalServerProvider(resolved) || getApiKeyFromEnv(resolved)) {
     return true;
   }
   const envKey = getProviderEnvKey(providerId);
@@ -295,11 +397,4 @@ export function getMissingApiKeyMessage(providerId: string): string {
     return `Provider '${providerId}' may require authentication. Check provider documentation.`;
   }
   return `Missing API key for provider '${providerId}'. Set the ${envKey} environment variable.`;
-}
-
-/**
- * Capitalize first letter of a string
- */
-function capitalize(str: string): string {
-  return str.charAt(0).toUpperCase() + str.slice(1);
 }
