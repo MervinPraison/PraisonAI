@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
@@ -564,6 +565,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                 channel_id=channel_id,
                                 config=self._streaming_config,
                                 platform="discord",
+                                **self._reply_senders(message),
                             )
                             await streamer.start()
                             try:
@@ -769,22 +771,34 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         """Get the current agent."""
         return self._agent
     
+    def _reply_senders(self, message: Any) -> Dict[str, Callable[..., Any]]:
+        """Streamer senders: the answer points at *message*, its later chunks do not."""
+        # The answer is still sent if the question was deleted meanwhile.
+        reference = message.to_reference(fail_if_not_exists=False)
+        return {
+            "send_message": partial(self.send_message, reference=reference),
+            "send_follow_on": self.send_message,
+        }
+
+    async def _resolve_channel(self, channel_id: str) -> Any:
+        """The channel from the cache, or from the API: DM channels are not cached."""
+        return self._client.get_channel(int(channel_id)) or await self._client.fetch_channel(int(channel_id))
+
     async def send_message(
         self,
         channel_id: str,
         content: Union[str, Dict[str, Any]],
         reply_to: Optional[str] = None,
         thread_id: Optional[str] = None,
+        *,
+        reference: Any = None,
     ) -> BotMessage:
-        """Send a message to a channel."""
+        """Send a message to a channel, as a reply to *reference* when given."""
         if not self._client:
             raise RuntimeError("Bot not started")
         
         text = content if isinstance(content, str) else str(content)
-        channel = self._client.get_channel(int(channel_id))
-        
-        if not channel:
-            raise ValueError(f"Channel not found: {channel_id}")
+        channel = await self._resolve_channel(channel_id)
         
         if thread_id:
             thread = channel.get_thread(int(thread_id))
@@ -793,8 +807,9 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         
         # Durable delivery: retry transient failures with backoff and park the
         # reply in the outbound DLQ on permanent failure instead of dropping it.
+        send_kwargs = {"reference": reference} if reference is not None else {}
         sent = await self.deliver_outbound(
-            lambda: channel.send(text),
+            lambda: channel.send(text, **send_kwargs),
             channel_id=channel_id,
             reply_text=text,
             thread_id=thread_id,
@@ -889,10 +904,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             raise RuntimeError("Bot not started")
         
         text = content if isinstance(content, str) else str(content)
-        channel = self._client.get_channel(int(channel_id))
-        
-        if not channel:
-            raise ValueError(f"Channel not found: {channel_id}")
+        channel = await self._resolve_channel(channel_id)
         
         message = await channel.fetch_message(int(message_id))
         await message.edit(content=text)
@@ -914,11 +926,10 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             raise RuntimeError("Bot not started")
         
         try:
-            channel = self._client.get_channel(int(channel_id))
-            if channel:
-                message = await channel.fetch_message(int(message_id))
-                await message.delete()
-                return True
+            channel = await self._resolve_channel(channel_id)
+            message = await channel.fetch_message(int(message_id))
+            await message.delete()
+            return True
         except Exception as e:
             logger.error(f"Delete message error: {e}")
         return False
