@@ -425,7 +425,20 @@ class MongoDBKnowledgeAdapter:
         from ..models import AddResult
         try:
             from bson import ObjectId
-            update_fields: Dict[str, Any] = {"content": str(content)}
+            text = str(content)
+            # As in add(). None on failure, so vector search doesn't go on
+            # matching the old text.
+            embedding = None
+            if self.embedding_model and text:
+                try:
+                    response = self.embedding_model.embedding(
+                        model=self.embedding_model_name,
+                        input=[text]
+                    )
+                    embedding = response.data[0].embedding
+                except Exception as e:
+                    logger.warning(f"Failed to generate embedding: {e}")
+            update_fields: Dict[str, Any] = {"content": text, "embedding": embedding}
             if "metadata" in kwargs and kwargs["metadata"] is not None:
                 update_fields["metadata"] = kwargs["metadata"]
             result = self.collection.update_one(
