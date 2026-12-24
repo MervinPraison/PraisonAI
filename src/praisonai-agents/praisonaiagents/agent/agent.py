@@ -3537,11 +3537,25 @@ Summary:"""
         #   in the tool-capable modes.
         policy_hook = None
         if code_tools and code_execution_mode in _tool_capable:
+            from ..permissions import PermissionAction
+
             def policy_hook(name, arguments):
                 if not self._is_bypass_mode():
                     deny = self._check_permission_manager_deny(name, arguments)
                     if isinstance(deny, dict):
                         return deny.get("error", "denied by permission policy"), arguments
+                    # A read that needs approval asks here too, as on the direct path.
+                    if self._permission_manager_read_action(
+                        name, arguments, consume=False
+                    ) == PermissionAction.ASK:
+                        decision = self._resolve_approval_decision(name, arguments)
+                        if decision.approved is not True:
+                            return decision.reason or "approval denied", arguments
+                        if decision.modified_args:
+                            arguments = decision.modified_args
+                            deny = self._check_permission_manager_deny(name, arguments)
+                            if isinstance(deny, dict):
+                                return deny.get("error"), arguments
                 verdict = self._check_tool_policy_and_guardrails(name, arguments)
                 if isinstance(verdict, dict):
                     return verdict.get("error", "denied by policy"), arguments

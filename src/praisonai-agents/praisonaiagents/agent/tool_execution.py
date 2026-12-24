@@ -2799,11 +2799,11 @@ class ToolExecutionMixin:
         # prompts, a ``deny`` rejects, ``PermissionMode.BYPASS`` short-circuits
         # to always-allow, and ``PLAN``/``DONT_ASK`` deny as documented.
         mode_decision = self._resolve_permission_mode_decision(
-            tool_name, is_async=is_async
+            tool_name, is_async=is_async, arguments=tool_args
         )
         if mode_decision is not None:
             return mode_decision
-        manager_forces_approval = self._permission_manager_requires_approval(tool_name)
+        manager_forces_approval = self._permission_manager_requires_approval(tool_name, tool_args)
         mcp_risk = self._mcp_tool_approval_risk(tool_name)
 
         backend = getattr(self, '_approval_backend', None)
@@ -3210,8 +3210,34 @@ class ToolExecutionMixin:
         except Exception:  # noqa: BLE001 — fingerprint is best-effort scoping
             return str(function_name)
 
-    def _permission_manager_requires_approval(self, function_name) -> bool:
+    def _permission_manager_read_action(self, function_name, arguments, consume=True):
+        """Return the ``PermissionManager`` action for the paths a read tool names.
+
+        ``None`` without a manager, for tools that do not read files, and when
+        no rule, saved approval or secret-file default applies.
+        """
+        manager = getattr(self, "_permission_manager", None)
+        resolve = getattr(manager, "resolve_read_action", None)
+        if resolve is None:
+            return None
+        from ..approval.utils import READ_CONTENT_TOOLS, build_call_target, read_tool_paths
+        paths = read_tool_paths(function_name, arguments)
+        if paths is None:
+            return None
+        return resolve(
+            paths, getattr(self, "name", None),
+            read_file=function_name.endswith("read_file"),
+            contents=function_name in READ_CONTENT_TOOLS,
+            call_targets=(function_name, f"tool:{function_name}",
+                          build_call_target(function_name, arguments)),
+            consume=consume,
+        )
+
+    def _permission_manager_requires_approval(self, function_name, arguments=None, consume=True) -> bool:
         """Return ``True`` when an explicit ``ask`` rule gates *function_name*.
+
+        With *arguments*, a read tool is also gated by ``ask`` rules on its path
+        and by the default ``ask`` for secret files.
 
         Consults the attached ``PermissionManager`` so a rule with
         ``action="ask"`` actually drives the approval prompt at execution time
@@ -3227,7 +3253,11 @@ class ToolExecutionMixin:
             action = manager.resolve_tool_action(
                 function_name, getattr(self, "name", None)
             )
-            return action == PermissionAction.ASK
+            if action == PermissionAction.ASK:
+                return True
+            return arguments is not None and self._permission_manager_read_action(
+                function_name, arguments, consume=consume
+            ) == PermissionAction.ASK
         except Exception as e:  # noqa: BLE001
             logger.debug(
                 "permission manager resolve_tool_action failed for %s: %s",
@@ -3235,7 +3265,7 @@ class ToolExecutionMixin:
             )
             return False
 
-    def _resolve_permission_mode_decision(self, function_name, is_async=False):
+    def _resolve_permission_mode_decision(self, function_name, is_async=False, arguments=None):
         """Apply ``PermissionMode`` to *function_name*, if a mode is set.
 
         Returns an ``ApprovalDecision`` (or its awaitable in async context) when
@@ -3286,7 +3316,7 @@ class ToolExecutionMixin:
             # registry-required / explicit ``ask`` rule). This closes the gap
             # where a write-capable tool (e.g. ``send_email``) whose name misses
             # the marker list would otherwise be allowed in plan mode.
-            if self._is_read_only_tool(function_name) and not self._tool_would_prompt(function_name):
+            if self._is_read_only_tool(function_name) and not self._tool_would_prompt(function_name, arguments):
                 return _wrap(ApprovalDecision(
                     approved=True, reason="PermissionMode.PLAN: read-only tool allowed"
                 ))
@@ -3299,7 +3329,7 @@ class ToolExecutionMixin:
             # Auto-deny anything that would otherwise prompt so a non-interactive
             # run never hangs — including tools that prompt only because of their
             # ``external`` trust level or a registry approval requirement.
-            if self._tool_would_prompt(function_name):
+            if self._tool_would_prompt(function_name, arguments):
                 return _wrap(ApprovalDecision(
                     approved=False,
                     reason=f"PermissionMode.DONT_ASK: auto-denied prompt for '{function_name}'",
@@ -3337,7 +3367,7 @@ class ToolExecutionMixin:
                         return "high"
         return None
 
-    def _tool_would_prompt(self, function_name) -> bool:
+    def _tool_would_prompt(self, function_name, arguments=None) -> bool:
         """Return ``True`` when *function_name* would trigger an approval prompt.
 
         Mirrors the ``needs_approval`` criteria in ``_resolve_approval_decision``
@@ -3349,7 +3379,7 @@ class ToolExecutionMixin:
             from ..approval.registry import DEFAULT_DANGEROUS_TOOLS
             if function_name in DEFAULT_DANGEROUS_TOOLS:
                 return True
-            if self._permission_manager_requires_approval(function_name):
+            if self._permission_manager_requires_approval(function_name, arguments, consume=False):
                 return True
             if self._mcp_tool_approval_risk(function_name):
                 return True
@@ -3425,7 +3455,7 @@ class ToolExecutionMixin:
         targets = [function_name]
         if arguments:
             try:
-                from ..approval.utils import build_permission_target
+                from ..approval.utils import build_call_target, build_permission_target
                 # Normalise argument keys the same way ``_cast_arguments`` does
                 # before dispatch (strip trailing '='/whitespace LLMs hallucinate)
                 # so ``command=`` still resolves to the ``command`` command-key
@@ -3438,6 +3468,10 @@ class ToolExecutionMixin:
                         for k, v in arguments.items()
                     }
                 scoped_target = build_permission_target(function_name, normalized_args)
+                if scoped_target.startswith("read:"):
+                    # Paths are checked below; this keeps ``tool:<name>:<args-hash>``
+                    # denials saved for this exact call.
+                    scoped_target = build_call_target(function_name, normalized_args)
                 if scoped_target and scoped_target != function_name:
                     targets.append(scoped_target)
             except Exception as e:  # noqa: BLE001
@@ -3445,15 +3479,21 @@ class ToolExecutionMixin:
                     "could not build argument-scoped permission target for %s: %s",
                     function_name, e,
                 )
+        denied = {
+            "error": f"Tool '{function_name}' blocked by permission policy",
+            "permission_denied": True,
+        }
         for target in targets:
             try:
                 if manager.is_denied(target, agent_name):
-                    return {
-                        "error": f"Tool '{function_name}' blocked by permission policy",
-                        "permission_denied": True,
-                    }
+                    return denied
             except Exception as e:
                 logger.debug("permission manager is_denied failed for %s: %s", target, e)
+        from ..permissions import PermissionAction
+        if self._permission_manager_read_action(
+            function_name, arguments, consume=False
+        ) == PermissionAction.DENY:
+            return denied
         return None
 
     def _check_permission_manager_doom_loop(self, function_name, arguments=None):

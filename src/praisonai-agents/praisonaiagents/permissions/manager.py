@@ -805,6 +805,88 @@ class PermissionManager:
                 best = result.action
         return best
 
+    def resolve_read_action(
+        self,
+        paths: List[str],
+        agent_name: Optional[str] = None,
+        *,
+        read_file: bool = True,
+        contents: bool = True,
+        call_targets: tuple = (),
+        consume: bool = True,
+    ) -> Optional[PermissionAction]:
+        """Return the action that approvals, rules and the secret default give a read.
+
+        Rules are matched against every spelling of each file (see
+        ``path_spellings``), and a symlink's own name and its destination must
+        both be permitted. ``None`` means nothing applies. For secret files a
+        broad allow (``read:*``) is ignored, as in :meth:`check`.
+
+        Args:
+            paths: Paths named by the call.
+            agent_name: Optional agent name for per-agent rules.
+            read_file: Also match ``read_file:`` patterns.
+            contents: The tool returns contents, so the secret default applies.
+            call_targets: Tool-name targets of the call. A saved approval for one
+                answers an ask, and rules matching one are left to the caller.
+            consume: Whether a matching one-time approval is used up.
+        """
+        from ..tools.path_safety import path_spellings
+
+        agent = agent_name or self.agent_name
+        prefixes = self._READ_PREFIXES if read_file else ("read:",)
+        files = []
+        for path in paths:
+            try:
+                files += [(path, f) for root in dict.fromkeys((self.workspace_root, os.getcwd()))
+                          if root for f in path_spellings(path, root)]
+            except (OSError, ValueError):  # not a usable path on this system
+                files.append((path, [path]))
+        with self._lock:
+            if self._rules_unavailable:
+                return PermissionAction.DENY
+            found = {
+                self._read_action(
+                    [p + f for p in prefixes for f in forms], [p + path for p in prefixes],
+                    contents and any(is_secret_path(f) for f in forms), agent, consume, call_targets,
+                )
+                for path, forms in files
+            }
+            if PermissionAction.DENY in found:
+                return PermissionAction.DENY
+            if PermissionAction.ASK in found and not any(
+                a.approved and a.matches(t, agent) for a in self._approvals for t in call_targets
+            ):
+                return PermissionAction.ASK
+            return PermissionAction.ALLOW if found - {None} else None
+
+    def _read_action(self, targets, raw, secret, agent, consume, call_targets) -> Optional[PermissionAction]:
+        """First matching approval or rule for one file, else the secret default."""
+        def _hit(item, allows, *args):
+            # The unresolved text may contain ``..``, so a glob over it can only
+            # restrict; an allow needs the resolved form or the literal text.
+            return any(item.matches(t, *args) for t in targets) or any(
+                item.matches(t, *args) for t in raw if not allows or item.pattern == t)
+
+        for approval in list(self._approvals):
+            if _hit(approval, approval.approved, agent):
+                if approval.scope == "once" and (consume or not approval.approved):
+                    self._approvals.remove(approval)
+                return PermissionAction.ALLOW if approval.approved else PermissionAction.DENY
+        for rule in self._rules:
+            if rule.agent_name and agent and rule.agent_name != agent:
+                continue
+            allows = rule.action == PermissionAction.ALLOW
+            # Rules that name the tool itself (``*``, ``tool:*``) were already
+            # weighed against other tool-name rules by the caller.
+            if not allows and any(rule.matches(t) for t in call_targets):
+                continue
+            if secret and allows and not self._is_specific_secret_allow(rule):
+                continue
+            if _hit(rule, allows):
+                return rule.action
+        return PermissionAction.ASK if secret else None
+
     def check_path_boundary(
         self, path: str, agent_name: Optional[str] = None
     ) -> Optional[PermissionResult]:

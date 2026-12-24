@@ -7,7 +7,8 @@ across the approval system.
 
 import hashlib
 import json
-from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar
+import os
+from typing import Any, Awaitable, Callable, Dict, List, Optional, TypeVar
 
 T = TypeVar('T')
 
@@ -94,6 +95,60 @@ _COMMAND_KEYS = ("command", "cmd", "code", "query")
 _PATH_KEYS = ("file_path", "path", "filename", "file", "target", "filepath", "src")
 
 
+# Tools that return file contents, and tools that only describe or list files.
+# Both answer to ``read:`` rules; only the first are subject to the secret-file
+# default. ``lsp_*`` tools count as the second kind.
+READ_CONTENT_TOOLS = frozenset({
+    "read_file", "code_read_file", "read_multiple_files", "read_skill_file",
+    "grep", "grep_search", "grep_count", "search_files",
+    "ast_grep_search", "ast_grep_scan",
+})
+_READ_LISTING_TOOLS = frozenset({
+    "list_files", "code_list_files", "list_directory", "list_skill_scripts",
+    "glob", "glob_search", "glob_files", "get_file_info",
+})
+_READ_PATH_KEYS = _PATH_KEYS + (
+    "directory", "dir", "dir_path", "search_path", "skill_path", "paths", "files",
+)
+
+
+def read_tool_paths(
+    tool_name: str, arguments: Optional[Dict[str, Any]] = None
+) -> Optional[List[str]]:
+    """Return every path a read-type tool call names, or ``None`` for other tools.
+
+    Argument names are compared the way dispatch does (trailing ``=`` and case
+    are ignored). A call without a path reads the current directory.
+    """
+    if tool_name not in READ_CONTENT_TOOLS and tool_name not in _READ_LISTING_TOOLS \
+            and not str(tool_name).startswith("lsp_"):
+        return None
+    args = {str(k).strip().rstrip("=").strip().lower(): v for k, v in (arguments or {}).items()}
+
+    def _flatten(value: Any) -> List[str]:
+        if isinstance(value, str) and value.lstrip().startswith("["):
+            try:  # a list the model sent as JSON text
+                return [value] + _flatten(json.loads(value))
+            except ValueError:
+                pass
+        if isinstance(value, dict):
+            return [p for key in _READ_PATH_KEYS for p in _flatten(value.get(key))]
+        if isinstance(value, (list, tuple)):
+            return [p for item in value for p in _flatten(item)]
+        return [os.fspath(value)] if isinstance(value, (str, os.PathLike)) and str(value) else []
+
+    skill = args.pop("skill_path", None) if "file_path" in args else None
+    paths = _flatten(args) or ["."]
+    if isinstance(skill, str):
+        paths = [os.path.join(skill, p) for p in paths]
+    if tool_name in READ_CONTENT_TOOLS:  # ``grep(path=".", glob="*.env")``
+        for key in ("glob", "include"):
+            name = args.get(key)
+            if isinstance(name, str) and name and not name.startswith("!"):
+                paths += [os.path.join(p, name) for p in paths]
+    return paths
+
+
 def build_permission_target(
     tool_name: str, arguments: Optional[Dict[str, Any]] = None
 ) -> str:
@@ -104,6 +159,7 @@ def build_permission_target(
 
     * shell tools -> ``bash:<command>``
     * file tools  -> ``<edit|write|delete|…>:<path>``
+    * ``read_file`` -> ``read:<path>`` when it names one literal path
 
     The command identity is preserved verbatim so command-specific rules
     (e.g. ``deny: bash:rm *``) still match. The out-of-workspace boundary is
@@ -140,7 +196,18 @@ def build_permission_target(
             if isinstance(value, str) and value.strip():
                 return f"{prefix}:{value.strip()}"
 
-    return f"tool:{tool_name}:{hash_tool_args(args)}" if args else f"tool:{tool_name}"
+    if tool_name == "read_file" and args:
+        paths = read_tool_paths(tool_name, args)
+        # A path with glob characters would act as a pattern in a saved grant.
+        if len(paths) == 1 and paths[0] in args.values() and not set("*?[") & set(paths[0]):
+            return f"read:{paths[0]}"
+
+    return build_call_target(tool_name, args)
+
+
+def build_call_target(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
+    """Target for one exact call: ``tool:<name>:<args-hash>`` (bare without arguments)."""
+    return f"tool:{tool_name}:{hash_tool_args(arguments)}" if arguments else f"tool:{tool_name}"
 
 
 def build_diff_preview(

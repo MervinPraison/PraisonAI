@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from typing import Optional
+from typing import List, Optional
 
 
 def resolve_path(path: str, root: Optional[str] = None) -> str:
@@ -22,6 +22,31 @@ def resolve_path(path: str, root: Optional[str] = None) -> str:
     # realpath alone: normpath first would fold "link/.." lexically and
     # check a different file than the one the OS opens.
     return os.path.realpath(candidate)
+
+
+def path_spellings(path: str, root: Optional[str] = None) -> List[List[str]]:
+    """Return the equivalent spellings of the file(s) that *path* names.
+
+    Each inner list holds the root-relative, ``./``, absolute and ``~`` forms of
+    one file. A second list is present only when symlinks make *path* lead to a
+    different file than the one it is written as.
+    """
+    base = os.path.abspath(root or os.getcwd())
+    home = os.path.expanduser("~")
+
+    def _forms(file: str, start: str) -> List[str]:
+        rel = os.path.relpath(file, start)
+        forms = [rel, os.path.join(".", rel), file]
+        if file.startswith(home + os.sep):
+            forms.append("~" + file[len(home):])
+        # ``dir/*`` patterns also cover the directory itself.
+        return forms + [f + os.sep for f in forms] if os.path.isdir(file) else forms
+
+    written = _forms(os.path.abspath(os.path.join(base, os.path.expanduser(path))), base)
+    real = _forms(resolve_path(path, base), os.path.realpath(base))
+    if written[0] == real[0] and not real[0].startswith(".."):
+        return [written + [f for f in real if f not in written]]
+    return [written] if written == real else [written, real]
 
 
 def resolve_within_root(path: str, root: Optional[str] = None) -> Optional[str]:
