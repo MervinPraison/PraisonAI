@@ -354,6 +354,7 @@ def check_gateway_env_substitution(config: DoctorConfig) -> CheckResult:
         
     try:
         import re
+        import yaml
         from praisonai_code.cli.utils.env_utils import load_env_file
         
         # Load .env file first to ensure all env vars are available
@@ -367,11 +368,9 @@ def check_gateway_env_substitution(config: DoctorConfig) -> CheckResult:
             
         # Find all ${VAR} references, those from $include files too
         env_refs = re.findall(r'\$\{([^}]+)\}', content)
-        if "$include" in content:
-            import json
-
-            composed = json.dumps(load_bot_yaml(config_path), default=str)
-            env_refs = re.findall(r'\$\{([^}]+)\}', composed)
+        root = yaml.safe_load(content) if "$include" in content else None
+        if isinstance(root, dict) and "$include" in root:
+            env_refs = re.findall(r'\$\{([^}]+)\}', repr(load_bot_yaml(config_path)))
         
         if not env_refs:
             return CheckResult(
