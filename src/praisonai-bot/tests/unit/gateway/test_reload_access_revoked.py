@@ -73,11 +73,13 @@ def test_missing_policy_means_deny_when_the_allow_list_is_emptied():
     assert runs["alice"].reasons == ["access_revoked"]
 
 
-def test_moving_a_user_between_allow_lists_keeps_the_run():
+def test_only_allowed_users_admits_a_sender():
+    """Channels admit senders from ``allowed_users``, so only leaving it counts."""
     gw, runs = _gateway_with_runs("alice")
-    old = _cfg(allowlist=["alice"], allowed_users=["bob"])
-    assert gw._stop_revoked_runs(old, _cfg(allowed_users=["bob", "alice"])) == 0
-    assert runs["alice"].reasons == []
+    listed, unlisted = _cfg(allowed_users=["alice"]), _cfg(allowlist=["alice"])
+    assert gw._stop_revoked_runs(unlisted, listed) == 0
+    assert gw._stop_revoked_runs(listed, unlisted) == 1
+    assert runs["alice"].reasons == ["access_revoked"]
 
 
 @pytest.mark.parametrize(

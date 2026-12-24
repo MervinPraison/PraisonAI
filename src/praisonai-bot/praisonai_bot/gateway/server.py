@@ -12899,28 +12899,25 @@ class WebSocketGateway:
     ) -> Set[str]:
         """Users whose access to one channel a reload really reduces (#7957).
 
-        Counts ids that leave ``allowed_users`` and ``allowlist`` taken
-        together, and ids newly added to ``blocklist``. Re-ordering ids or
-        moving them between the two allow lists is not a reduction, and neither
-        is leaving a list when unknown users are allowed anyway. A missing
-        ``unknown_user_policy`` means ``deny``, as in ``BotConfig``.
+        Counts ids that leave ``allowed_users``, the list channels admit
+        senders from, and ids newly added to ``blocklist``. Re-ordering ids is
+        not a reduction, and neither is leaving the list when unknown users are
+        allowed anyway. A missing ``unknown_user_policy`` means ``deny``, as in
+        ``BotConfig``.
         """
 
-        def _ids(cfg: Dict[str, Any], *keys: str) -> Set[str]:
-            found: Set[str] = set()
-            for key in keys:
-                raw = cfg.get(key) or []
-                if isinstance(raw, str):
-                    raw = raw.split(",")
-                if isinstance(raw, (list, tuple, set)):
-                    found |= {str(v).strip() for v in raw if str(v).strip()}
-            return found
+        def _ids(cfg: Dict[str, Any], key: str) -> Set[str]:
+            raw = cfg.get(key) or []
+            if isinstance(raw, str):
+                raw = raw.split(",")
+            if not isinstance(raw, (list, tuple, set)):
+                return set()
+            return {str(v).strip() for v in raw if str(v).strip()}
 
         revoked = _ids(new_ch, "blocklist") - _ids(old_ch, "blocklist")
         policy = str(new_ch.get("unknown_user_policy") or "deny").strip().lower()
         if policy != "allow":
-            allow_keys = ("allowed_users", "allowlist")
-            revoked |= _ids(old_ch, *allow_keys) - _ids(new_ch, *allow_keys)
+            revoked |= _ids(old_ch, "allowed_users") - _ids(new_ch, "allowed_users")
         return revoked
 
     def _stop_revoked_runs(
