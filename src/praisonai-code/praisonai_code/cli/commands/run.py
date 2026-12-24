@@ -4,7 +4,6 @@ Run command group for PraisonAI CLI.
 Provides agent execution commands.
 """
 
-import os
 from contextlib import contextmanager
 from typing import Any, Dict, Optional, List
 
@@ -301,6 +300,7 @@ def _is_yaml_file(target: Optional[str]) -> bool:
     are recognised as file targets. Shared by the stdin-ingestion gate and the
     downstream file/prompt routing so both decisions stay in lockstep.
     """
+    import os
     return bool(
         target
         and os.path.exists(target)
@@ -1074,6 +1074,7 @@ def _auto_checkpoint(label: str, *, no_checkpoint: bool, workspace_dir: Optional
         return
 
     import asyncio
+    import os
 
     output = get_output_controller()
     try:
@@ -1092,6 +1093,7 @@ def _auto_checkpoint(label: str, *, no_checkpoint: bool, workspace_dir: Optional
 def _durable_journal_path() -> str:
     """Scope replay to the original checkout and working directory."""
     import hashlib
+    import os
     from pathlib import Path
 
     from praisonaiagents.paths import get_runs_dir
@@ -1126,6 +1128,7 @@ def _resolve_resume_run(ref: str) -> tuple:
 def _restore_checkpoint(ref: str, workspace_dir: Optional[str] = None) -> None:
     """Restore the workspace to a checkpoint reference ('last' or an id)."""
     import asyncio
+    import os
 
     from praisonai_code.cli.features.checkpoints import CheckpointsHandler
 
@@ -1177,6 +1180,7 @@ def _revert_checkpoint(
     sync).
     """
     import asyncio
+    import os
 
     from praisonai_code.cli.features.checkpoints import CheckpointsHandler
 
@@ -1455,6 +1459,7 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
         yield None
         return
 
+    import os
     import subprocess
     import uuid
 
@@ -1739,7 +1744,7 @@ def run_main(
     from ..utils.append_prompt import apply_append_system_prompt
     resolved_append_prompt = apply_append_system_prompt(append_system_prompt)
 
-    from ...integration.context_files import scope_workspace_prompt
+    from praisonai_code.integration.workspace_facts import scope_workspace_prompt
 
     def workspace_prompt():
         return scope_workspace_prompt(ctx, resolved_append_prompt, workspace_instructions, git_status)
@@ -3520,6 +3525,7 @@ def _wire_subtree_context_hook(
     ``praisonai`` packages. Honours the existing ``PRAISON_CONTEXT_BUDGET``
     character budget shared with the interactive path.
     """
+    import os
 
     if _rules_disabled(no_rules):
         return
