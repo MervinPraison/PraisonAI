@@ -471,7 +471,7 @@ def test_long_quoted_values_are_scanned_in_linear_time(unit):
         'replace("hi", "")', 'replace("", "hi")', 'split(" ")', 'split(",")', 'f(", ".join(x))', 'say ""hi""',
         'a+" "+b', 'split(" ") key=" x"',
     )],
-    *[(f'password="hunter\nnotes{after}', f"[redacted:secret:1]{after[after.index('"') + 1:]}") for after in (
+    *[(f'password="hunter\nnotes{after}', "[redacted:secret:1]" + after.partition('"')[2]) for after in (
         '" + "" + "b"', '", " ", ""', '"; f("a", "")', '\n  ", " ", "x"', ' " name="x"', ' " and "x"',
         '=" name="x"', '=", ""', '" if x else ""', '", sep=" ", end=""',
     )],
