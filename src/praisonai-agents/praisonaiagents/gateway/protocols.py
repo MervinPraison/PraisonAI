@@ -103,16 +103,11 @@ class GatewayCloseCode(str, Enum):
             but no FIN/RST ever arrives — are the motivating case. Clients
             should reconnect (their own watchdog typically force-reconnects
             first) rather than treating this as a fatal error.
-        RESTARTING: Planned drain (deploy, update, restart, ``SIGTERM``).
-            Normally preceded by an :attr:`EventType.GATEWAY_DRAINING` event
-            carrying a :class:`DrainNotice`; clients keep their session and
-            cursor and resume with ``HelloParams.since``.
     """
 
     SLOW_CONSUMER = "slow_consumer"
     CREDENTIALS_ROTATED = "credentials_rotated"
     LIVENESS_TIMEOUT = "liveness_timeout"
-    RESTARTING = "restarting"
 
 
 class ConnectRecoveryStep(str, Enum):
@@ -221,7 +216,7 @@ class EventType(str, Enum):
     HEALTH = "health"
     ERROR = "error"
     BROADCAST = "broadcast"
-    # Server is draining for a planned restart; payload is a DrainNotice.
+    # Planned shutdown, sent before the socket closes; data: {"reason": str}.
     GATEWAY_DRAINING = "gateway_draining"
 
     # Liveness events (application-level heartbeat, transport-agnostic)
@@ -4534,59 +4529,6 @@ class DrainDecision:
 
     keep_draining: bool
     reason: str = ""
-
-
-@dataclass
-class DrainNotice:
-    """Server-initiated notice that a planned drain has begun (Issue #8066).
-
-    Pushed to connected clients as an :attr:`EventType.GATEWAY_DRAINING`
-    event *before* their sockets close, so a planned restart can be told
-    apart from a crash. Clients that do not know the event ignore it.
-
-    A client should keep its session and cursor, treat ``resume_after_ms``
-    as a *minimum* reconnect wait, and resume with ``HelloParams.since``.
-
-    Attributes:
-        phase: ``"draining"`` or ``"suspended"``.
-        reason: e.g. ``"shutdown"``, ``"deploy"``, ``"hot_reload"``.
-        resume_after_ms: Advisory minimum reconnect wait, if known.
-        deadline_ms: Epoch milliseconds by which the server will close.
-    """
-
-    phase: str = "draining"
-    reason: str = ""
-    resume_after_ms: Optional[int] = None
-    deadline_ms: Optional[int] = None
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "phase": self.phase,
-            "reason": self.reason,
-            "resume_after_ms": self.resume_after_ms,
-            "deadline_ms": self.deadline_ms,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Any) -> "DrainNotice":
-        """Parse a wire payload leniently; bad numbers become ``None``."""
-        data = data if isinstance(data, dict) else {}
-
-        def _ms(value: Any) -> Optional[int]:
-            if value is None or isinstance(value, bool):
-                return None
-            try:
-                ms = int(value)
-            except (TypeError, ValueError):
-                return None
-            return ms if ms >= 0 else None
-
-        return cls(
-            phase=str(data.get("phase") or "draining"),
-            reason=str(data.get("reason") or ""),
-            resume_after_ms=_ms(data.get("resume_after_ms")),
-            deadline_ms=_ms(data.get("deadline_ms")),
-        )
 
 
 @runtime_checkable

@@ -25,7 +25,6 @@ from praisonaiagents.gateway import (
     GatewayEvent,
     EventType,
     ConnectErrorCode,
-    DrainNotice,
     HelloResult,
     PROTOCOL_VERSION,
     MIN_PROTOCOL_VERSION,
@@ -234,33 +233,7 @@ class GatewayClient:
         self.on_reconnect_paused: Optional[
             Callable[[ConnectErrorCode, Optional[str]], None]
         ] = None
-        # Issue #8066: invoked with a DrainNotice when the server announces a
-        # planned restart. Session and cursor are kept; ``resume_after_ms``
-        # becomes the floor of the next reconnect delay.
-        self.on_going_away: Optional[Callable[[DrainNotice], None]] = None
-        self._drain_notice: Optional[DrainNotice] = None
-
-    @property
-    def drain_notice(self) -> Optional[DrainNotice]:
-        """Last planned-restart notice from the server, cleared on reconnect."""
-        return self._drain_notice
-
-    def _handle_drain_notice(self, payload: Any) -> None:
-        """Record a ``gateway_draining`` notice and hold the next reconnect."""
-        notice = DrainNotice.from_dict(payload)
-        self._drain_notice = notice
-        if notice.resume_after_ms is not None:
-            self._retry_after = max(self._retry_after or 0.0, notice.resume_after_ms / 1000.0)
-        logger.info(
-            "Gateway announced planned restart (phase=%s, reason=%s, resume_after_ms=%s)",
-            notice.phase, notice.reason, notice.resume_after_ms,
-        )
-        if self.on_going_away:
-            try:
-                self.on_going_away(notice)
-            except Exception as e:
-                logger.debug(f"on_going_away callback error: {e}")
-
+    
     @property
     def state(self) -> str:
         """Current connection state."""
@@ -388,7 +361,6 @@ class GatewayClient:
                 
                 # Reset reconnect attempts on successful connection
                 self._reconnect_attempts = 0
-                self._drain_notice = None
 
                 # Issue #5193: flush any requests queued while disconnected.
                 # They carry the request_id they were queued with, so the server
@@ -660,7 +632,7 @@ class GatewayClient:
     async def _receive_loop(self) -> None:
         """Receive messages from WebSocket."""
         try:
-            while self._ws and not self._ws.closed:
+            while self._ws and not getattr(self._ws, "closed", False):
                 message = await self._ws.recv()
                 data = json.loads(message)
 
@@ -678,9 +650,6 @@ class GatewayClient:
                     continue
                 if msg_type == EventType.PONG.value:
                     continue
-                if msg_type == EventType.GATEWAY_DRAINING.value:
-                    # Still queued below so consumers can show "restarting".
-                    self._handle_drain_notice(data.get("data"))
 
                 if msg_type == "replay":
                     # Handle replayed event
@@ -820,7 +789,7 @@ class GatewayClient:
         interval = interval_ms / 1000.0
         silence_deadline = interval * 2
         try:
-            while self._running and self._ws is not None and not self._ws.closed:
+            while self._running and self._ws is not None and not getattr(self._ws, "closed", False):
                 await asyncio.sleep(interval)
                 if time.monotonic() - self._last_recv > silence_deadline:
                     logger.warning(
