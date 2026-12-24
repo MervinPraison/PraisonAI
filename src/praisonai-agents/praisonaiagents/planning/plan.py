@@ -213,6 +213,7 @@ class Plan:
             icon = status_icons.get(step.status, "⬜")
             lines.append(f"{i}. {icon} {step.description}")
             
+            lines.append(f"   - ID: {step.id}")
             if step.agent:
                 lines.append(f"   - Agent: {step.agent}")
             if step.tools:
@@ -244,8 +245,20 @@ class Plan:
             except yaml.YAMLError:
                 logger.warning("Failed to parse YAML frontmatter")
                 
+        body = markdown[frontmatter_match.end():] if frontmatter_match else markdown
+
+        # to_markdown writes the description between the title and the last
+        # "## Steps" heading; numbered lines in it are not steps.
+        description = ""
+        headings = list(re.finditer(r'^## Steps[ \t]*$', body, re.MULTILINE))
+        if headings:
+            intro = body[:headings[-1].start()].strip()
+            description = re.sub(r'\A# .*', '', intro).strip()
+            body = body[headings[-1].end():]
+
         # Extract steps from markdown
         steps = []
+        has_ids = False
         # Pattern to capture status icon and description
         # (the skipped icon is two code points: U+23ED plus U+FE0F)
         step_pattern = r'^\d+\.\s*(⬜|🔄|✅|⏭️?)?\s*(.+?)$'
@@ -260,11 +273,34 @@ class Plan:
             "": "pending"
         }
 
-        for match in re.finditer(step_pattern, markdown, re.MULTILINE):
-            icon = (match.group(1) or "").strip()
-            description = match.group(2).strip()
-            status = icon_to_status.get(icon, "pending")
-            steps.append(PlanStep(description=description, status=status))
+        for line in body.splitlines():
+            match = re.match(step_pattern, line)
+            if match:
+                icon = (match.group(1) or "").strip()
+                steps.append(PlanStep(
+                    description=match.group(2).strip(),
+                    status=icon_to_status.get(icon, "pending"),
+                ))
+                continue
+
+            detail = re.match(r'^\s+-\s*(ID|Agent|Tools|Depends on):\s*(.+?)\s*$', line)
+            if not detail or not steps:
+                continue
+            key, value = detail.groups()
+            if key == "ID":
+                steps[-1].id = value
+                has_ids = True
+            elif key == "Agent":
+                steps[-1].agent = value
+            else:
+                names = [name.strip() for name in value.split(",") if name.strip()]
+                setattr(steps[-1], "tools" if key == "Tools" else "dependencies", names)
+
+        if not has_ids:
+            # Plans saved without step IDs name dependencies that no longer
+            # match any step; keeping them would block those steps forever.
+            for step in steps:
+                step.dependencies = []
 
         created_at = _parse_timestamp(data.get("created_at")) or datetime.now()
         approved_at = _parse_timestamp(data.get("approved_at"))
@@ -272,7 +308,7 @@ class Plan:
         return cls(
             id=data.get("id", str(uuid.uuid4())[:8]),
             name=data.get("name", "Untitled Plan"),
-            description=data.get("description", ""),
+            description=data.get("description") or description,
             steps=steps,
             status=data.get("status", "draft"),
             created_at=created_at,
