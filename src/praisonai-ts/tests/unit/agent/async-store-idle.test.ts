@@ -15,6 +15,9 @@ const storeIsOn = async () => {
   return executionAsyncId() !== 0;
 };
 
+/** Node 18 has no async store: the SDK then uses its fallback, which the other tests cover there. */
+const itWithStore = 'getBuiltinModule' in process ? it : it.skip;
+
 describe('the async store is only on while something uses it', () => {
   let server: TinyChatServer;
   beforeEach(async () => {
@@ -51,7 +54,7 @@ describe('the async store is only on while something uses it', () => {
     expect(currentHandoffChain()).toEqual([]);
   });
 
-  it('is released when the work throws before it returns a promise', async () => {
+  itWithStore('is released when the work throws before it returns a promise', async () => {
     const store = createAsyncStore<number>()!;
     expect(() => store.run(1, () => { throw new Error('at once'); })).toThrow('at once');
     expect(await storeIsOn()).toBe(false);
