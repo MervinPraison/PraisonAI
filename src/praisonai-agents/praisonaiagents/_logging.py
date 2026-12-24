@@ -304,10 +304,20 @@ class _ExtraDataAdapter(logging.LoggerAdapter):
         return msg, kwargs
 
 
-def _mask(text: str) -> str:
-    from .secrets import redact_outbound
+# What the patterns of ``redact_outbound`` need, in lower case. Most messages have none of it.
+_NAME_WORDS = ("pass", "pwd", "secret", "token", "author", "key")
+_SHAPE_WORDS = ("://", "sk-", "akia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+                "aiza", "xox", "bearer", "eyj", "private key")
 
-    return redact_outbound(text, assignments=True)
+
+def _mask(text: str) -> str:
+    from .secrets import redact_outbound, redact_secrets
+
+    folded = text.casefold()  # also reads the letters that ``re.IGNORECASE`` takes for k and s
+    assignments = (":" in text or "=" in text) and any(word in folded for word in _NAME_WORDS)
+    if not assignments and not any(word in folded for word in _SHAPE_WORDS):
+        return redact_secrets(text)
+    return redact_outbound(text, assignments=assignments)
 
 
 def _mask_values(value: Any, key: Any = None) -> Any:

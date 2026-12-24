@@ -536,3 +536,29 @@ def test_only_loggers_of_this_project_are_masked(caplog):
         for logger in (logging.getLogger(name), logging.getLogger(f"{name}.x")):
             logger.error(f"password={KEY}")
             assert caplog.messages[-1] == "password=[REDACTED]"
+
+
+def test_a_plain_message_skips_the_patterns(caplog, monkeypatch, registered):
+    monkeypatch.setattr("praisonaiagents.secrets.redact_outbound", MagicMock(side_effect=AssertionError))
+    get_logger("log_redaction_test").error("step 3: wrote 5 lines at %s", registered)
+    assert caplog.messages[-1] == "step 3: wrote 5 lines at [REDACTED]"
+
+
+def test_the_quick_check_finds_every_pattern():
+    import re
+
+    from praisonaiagents import secrets
+    from praisonaiagents._logging import _mask
+
+    pem = "-----BEGIN {0}PRIVATE KEY-----\nabc\n-----END {0}PRIVATE KEY-----"
+    samples = [KEY, "sk-ab****yz", "AKIA" + "A1" * 8, *(f"gh{c}_" + "a1" * 10 for c in "pousr"),
+               "github_pat_" + "a1" * 12, "AIza" + "a" * 35, *(f"xox{c}-" + "1" * 12 for c in "baprs"),
+               "Bearer " + "a1" * 10, "eyJ" + "a" * 9 + ".b." + "c" * 9, pem.format(""), pem.format("RSA ")]
+    for pattern in secrets._CREDENTIAL_SHAPE_PATTERNS:  # a new pattern needs a sample here
+        assert any(re.search(pattern, sample) for sample in samples), pattern
+    names = ["password", "passwd", "PASSPHRASE", "passcode", "pwd", "client_secret", "\u017fecret", "token",
+             "authorization", *(f"{word}_key" for word in (
+                 "api", "access", "private", "signing", "encryption", "account", "master", "auth")), "api\u212aey"]
+    samples += ["db://me:x1y2z3@host", *(f"{name}={'x1' * 6}" for name in names)]
+    for sample in samples:
+        assert _mask(f"at {sample}") == redact_outbound(f"at {sample}", assignments=True) != f"at {sample}"
