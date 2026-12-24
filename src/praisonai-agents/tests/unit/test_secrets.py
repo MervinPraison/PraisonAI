@@ -385,6 +385,44 @@ def test_redact_outbound_masks_jwts_and_url_passwords(text, expected):
     assert redact_outbound(text) == expected
 
 
+def test_url_with_an_apostrophe_in_the_username_is_masked_in_both_modes():
+    text = "'postgres://" + f"o'brien:{FAKE}@db/app'"
+    for assignments in (False, True):
+        assert redact_outbound(text, assignments=assignments) == "'postgres://o'brien:[REDACTED]@db/app'"
+
+
+@pytest.mark.parametrize("assignments", [False, True])
+@pytest.mark.parametrize("first", ["[REDACTED]", "ghp_" + "a1B2" * 9])
+@pytest.mark.parametrize("text,expected", [
+    # The rest of a password whose first part is masked.
+    ("%s@tail9@db/app", "[REDACTED]@db/app"),
+    ("%s@a@b9@db:5432/app", "[REDACTED]@db:5432/app"),
+    ("%s@@db", "[REDACTED]@db"),
+    ("%s@p,q9@db/app", "[REDACTED]@db/app"),
+    ("%s@p,q9@db.example.com/app", "[REDACTED]@db.example.com/app"),
+    ("%s@p,q9@db.example.com:5432", "[REDACTED]@db.example.com:5432"),
+    ("%s@p;q9@10.0.0.5", "[REDACTED]@10.0.0.5"),
+    # Text with email addresses behind the URL stays.
+    ("%s@tail9@db,me@example.com", "[REDACTED]@db,me@example.com"),
+    ("%s@db:5432;me@example.com, x", "[REDACTED]@db:5432;me@example.com, x"),
+    ("%s@db,me@example.com,you@example.org.", "[REDACTED]@db,me@example.com,you@example.org."),
+    ("%s@db)(mailto:me@example.com)", "[REDACTED]@db)(mailto:me@example.com)"),
+    ("%s@db\\nme@example.com", "[REDACTED]@db\\nme@example.com"),
+    ("%s@db&email=me@example.com", "[REDACTED]@db&email=me@example.com"),
+    ("%s@db/app,me@example.com", "[REDACTED]@db/app,me@example.com"),
+    ("%s@db and me@example.com", "[REDACTED]@db and me@example.com"),
+])
+def test_url_password_that_is_partly_masked(text, expected, first, assignments):
+    out = "postgres://bob:" + expected
+    assert redact_outbound("postgres://bob:" + text % first, assignments=assignments) == out
+    assert redact_outbound(out, assignments=assignments) == out
+
+
+def test_partly_masked_url_password_in_single_quotes():
+    text = "['postgres://bob:[REDACTED]@tail9@db','me@example.com']"
+    assert redact_outbound(text) == "['postgres://bob:[REDACTED]@db','me@example.com']"
+
+
 @pytest.mark.parametrize("text", [
     f"password={FAKE}", f'client = Client(api_key="{FAKE}")', "postgres://" + "user:password@localhost/db",
     "postgres://" + "postgres:postgres@localhost/db", "docker://alpine:3.19@sha256:ab12", "https://example.com/@me",
@@ -457,6 +495,6 @@ def test_redaction_time_grows_linearly():
         redact_outbound(text, assignments=True)
         return time.perf_counter() - start
 
-    for unit in ("password", "password= ", 'password="\\', "token: ", "eyJaaaaaaaaa.", "://a:b", "://a:b@", "'://a'b:c'@", "a", " ",
+    for unit in ("password", "password= ", 'password="\\', "token: ", "eyJaaaaaaaaa.", "://a:b", "://a:b@", "://a:[REDACTED]@", "@db,me@example.com", "'://a'b:c'@", "a", " ",
                  'password=" b"', '\\"', "password=' b"):
         assert seconds(unit, 400_000) < 40 * seconds(unit, 40_000) + 0.2, unit

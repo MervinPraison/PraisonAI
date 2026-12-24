@@ -390,6 +390,11 @@ _URL_PLACEHOLDER_PATTERN = (
     r"(?i)[*.\u2026\u2022-]+|\{.*\}|%[srd]|%\(\w+\)s|\$(?-i:\d|[A-Z_][A-Z\d_]*|[a-z_]+)|\$[{(].*|[,)\]}]?\\n.*|x{3,}|your[_-].*"
     r"|password|passwd|pass|pwd|secret|token|key|api[_-]?key|redacted|placeholder"
 )
+# After ``user:[REDACTED]@`` the last ``@`` may belong to an email address in the text
+# behind the URL: ``db:5432,me`` before that ``@`` and ``example.com`` after it. A
+# domain with a port or a path is the host of the URL.
+_HOST_AND_TEXT_PATTERN = r"[\w.-]+(?::\d{1,5})?(?:[,;|()\\*'}]|&\w+=)[^@]*\w"
+_EMAIL_DOMAIN_PATTERN = r"(?:[\w-]+\.)+[^\W\d_]{2,}(?![\w-]|\.\w|/|:\d|[?#]\w)"
 _LOCAL_HOST_PATTERN = r"(?i)(?:localhost|127\.0\.0\.1|\[::1\])(?![\w-]|\.\w)"
 
 # ``name=value`` / ``"name": "value"`` where the name ENDS in a credential word,
@@ -451,17 +456,23 @@ def _follows_a_string(match, group: str) -> bool:
 def _mask_url_password(match) -> str:
     import re
 
-    user, password, text, rest = match[2], match[3], match.string, ""
+    user, password, text = match[2], match[3], match.string
     opened = re.search(r"(?:\A|\W)[A-Za-z]{0,2}'([^'\n]*)\Z", text[max(0, match.start() - 200):match.start()])
     end = opened and re.search(r"'(?!\w)" if re.fullmatch(r"[\w+.:-]*", opened[1]) else r"'(?=[^\w@])",
                                user + ":" + password)
-    if (password + "@").startswith(_REDACTED + "@"):  # masked already
-        return match[0]
     if end:  # The text around the URL is in single quotes: the URL ends at the closing one.
         password, at, _ = password[:max(0, end.start() - len(user) - 1)].rpartition("@")
         if not at:
             return match[0]
-        rest = match[3][len(password):]
+    if password.startswith(_REDACTED + "@"):  # masked already, at least the first part
+        start = match.start(3)
+        stop = start + len(password)
+        host_and_text, domain = re.compile(_HOST_AND_TEXT_PATTERN), re.compile(_EMAIL_DOMAIN_PATTERN)
+        while (at := text.rfind("@", start, stop)) >= 0 and domain.match(text, stop + 1) and (
+                host_and_text.fullmatch(text, at + 1, stop)):
+            stop = at
+        password = text[start:stop]
+    rest = match[3][len(password):]
     # ``postgres:postgres@localhost`` and the like are the defaults of examples.
     if re.fullmatch(_URL_PLACEHOLDER_PATTERN, password) or password.lower() in _PLACEHOLDER_VALUES or (
             password == user and re.compile(_LOCAL_HOST_PATTERN).match(text, match.start(3) + len(password) + 1)):
