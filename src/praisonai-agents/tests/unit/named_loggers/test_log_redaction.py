@@ -63,6 +63,46 @@ def test_tracebacks_are_masked(formatter, caplog):
     assert "ValueError: 401 [REDACTED]" in out
 
 
+def _log_error(error, caplog):
+    try:
+        try:
+            raise ValueError(f"inner {KEY}")
+        except ValueError as inner:
+            raise error from inner
+    except Exception:
+        get_logger("log_redaction_test").error("call failed", exc_info=True)
+    return caplog.records[-1]
+
+
+@pytest.mark.parametrize("error,message", [
+    (ValueError(f"401 {KEY}"), "401 [REDACTED]"),
+    (FileNotFoundError(2, f"no {KEY}"), "[Errno 2] no [REDACTED]"),
+    (RuntimeError("outer"), "outer"),
+])
+def test_masked_record_keeps_exception_type_and_traceback(error, message, caplog):
+    original = str(error)
+    record = _log_error(error, caplog)
+    kind, masked, tb = record.exc_info
+    assert (kind, str(masked), tb) == (type(error), message, error.__traceback__)
+    assert masked.__cause__ is None and str(error) == original
+    for formatter in (logging.Formatter(), StructuredFormatter()):
+        out = formatter.format(record)
+        assert "ValueError: inner [REDACTED]" in out and message in out and KEY not in out
+
+
+def test_exception_that_needs_more_than_a_message_is_logged_as_text(caplog):
+    class ProviderError(Exception):
+        def __init__(self, *, body):
+            self.body = body
+
+        def __str__(self):
+            return f"body {self.body}"
+
+    record = _log_error(ProviderError(body=KEY), caplog)
+    assert record.exc_info is None
+    assert "ProviderError: body [REDACTED]" in record.exc_text and KEY not in record.exc_text
+
+
 def test_records_without_credentials_are_untouched(caplog, monkeypatch):
     # A value found only in a stack frame (here, this file's name) is no credential.
     monkeypatch.setattr("praisonaiagents.secrets._redaction_values", {"test_log_redaction"})

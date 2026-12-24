@@ -239,10 +239,10 @@ class StructuredFormatter(logging.Formatter):
         }
 
         # Include exception info if present
-        if record.exc_info:
-            log_data["exc_info"] = self.formatException(record.exc_info)
-        elif record.exc_text:
+        if record.exc_text:
             log_data["exc_info"] = record.exc_text
+        elif record.exc_info:
+            log_data["exc_info"] = self.formatException(record.exc_info)
         if record.stack_info:
             log_data["stack_info"] = self.formatStack(record.stack_info)
 
@@ -301,6 +301,24 @@ class _ExtraDataAdapter(logging.LoggerAdapter):
         return msg, kwargs
 
 
+def _masked_exc_info(exc_info: tuple) -> Optional[tuple]:
+    """The same exception type and traceback with a masked message, or None.
+
+    The stand-in carries the message only: no attributes and no chained errors.
+    """
+    from .secrets import redact_outbound
+
+    kind, error, tb = exc_info
+    try:
+        message = redact_outbound(str(error))
+        masked = kind.__new__(kind, message)
+        masked.args = (message,)
+        text = logging.Formatter().formatException((kind, masked, tb))
+        return (kind, masked, tb) if str(masked) == message and redact_outbound(text) == text else None
+    except Exception:  # a type that cannot be built from a message alone
+        return None
+
+
 def _redact_record(record: logging.LogRecord) -> bool:
     """Logger filter that masks credentials in a record; it never drops one.
 
@@ -318,9 +336,9 @@ def _redact_record(record: logging.LogRecord) -> bool:
             # The exception texts, chained ones included, without stack frames.
             errors = "".join(traceback.format_exception(*record.exc_info, limit=0))
             if redact_outbound(errors) != errors:
-                # Handlers print the cached text when there is no exc_info.
+                # Formatters print the cached text rather than exc_info.
                 text = logging.Formatter().formatException(record.exc_info)
-                record.exc_info, record.exc_text = None, redact_outbound(text)
+                record.exc_info, record.exc_text = _masked_exc_info(record.exc_info), redact_outbound(text)
     except Exception:
         return True  # a malformed record is reported by its handler, as usual
     return True
