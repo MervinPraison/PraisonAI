@@ -3558,6 +3558,7 @@ Respond with ONLY a valid JSON tool call in this format:
         - Lists of pre-formatted tools
         - Callable functions
         - String function names
+        - MCP servers
         - Gemini internal tools ({"googleSearch": {}}, {"urlContext": {}}, {"codeExecution": {}})
         
         Args:
@@ -3568,6 +3569,13 @@ Respond with ONLY a valid JSON tool call in this format:
         """
         if not tools:
             return None
+
+        # An MCP server in the list stands for all its tools. Expand it before the
+        # cache lookup, so the key follows its tools and not the server object.
+        tools = [
+            tool.to_openai_tool() if hasattr(tool, "to_openai_tool") and not callable(tool) else tool
+            for tool in tools
+        ]
         
         # Check cache first
         tools_key = self._get_tools_cache_key(tools)

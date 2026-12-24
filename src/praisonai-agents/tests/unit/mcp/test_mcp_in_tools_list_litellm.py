@@ -1,0 +1,99 @@
+"""An MCP server in ``Agent(tools=[...])`` is offered on every LiteLLM chat path."""
+import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+ModelResponse = pytest.importorskip("litellm").ModelResponse
+from praisonaiagents import Agent  # noqa: E402
+from praisonaiagents.mcp.mcp import MCP  # noqa: E402
+
+SCHEMA = {"type": "object", "properties": {"topic": {"type": "string"}}, "required": ["topic"]}
+
+
+def _remote_tool(name):
+    return SimpleNamespace(name=name, description=name, inputSchema=SCHEMA)
+
+
+def _server(*names):
+    server = MCP.__new__(MCP)
+    server.is_sse = server.is_http_stream = server.is_websocket = False
+    server._tool_prefix = server.allowed_tools = server.disabled_tools = None
+    server._tools = []
+    server._synthetic_resource_openai_tools = lambda: []
+    server.runner = MagicMock()
+    server.runner.tools = [_remote_tool(name) for name in names]
+    server.runner.call_tool.return_value = "three notes"
+    return server
+
+
+def local_tool():
+    """A Python function next to the server."""
+    return "local"
+
+
+@pytest.fixture
+def agent():
+    agent = Agent(name="mcp-list", instructions="x", llm="openai/gpt-4o-mini",
+                  tools=[_server("read_notes"), local_tool], approval=True)
+    yield agent
+    agent.close()
+
+
+def _names(definitions):
+    return [d["function"]["name"] for d in definitions or []]
+
+
+def _stub_model(monkeypatch, agent):
+    """The model calls read_notes once if it is offered; returns the offered names."""
+    offered = []
+
+    def reply(**kwargs):
+        names = _names(kwargs.get("tools"))
+        offered.append(names)
+        message = {"role": "assistant", "content": "done"}
+        if "read_notes" in names and len(offered) == 1:
+            message = {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "c1", "type": "function",
+                "function": {"name": "read_notes", "arguments": json.dumps({"topic": "tea"})}}]}
+        return ModelResponse(choices=[{"index": 0, "message": message, "finish_reason": "stop"}])
+
+    async def areply(**kwargs):
+        return reply(**kwargs)
+
+    llm = agent.llm_instance
+    monkeypatch.setattr(llm, "_supports_responses_api", lambda: False)
+    monkeypatch.setattr(llm, "_supports_streaming_tools", lambda: False)
+    monkeypatch.setattr(llm, "_completion_with_retry", reply)
+    monkeypatch.setattr(llm, "_acompletion_with_retry", areply)
+    return offered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["chat", "achat", "iter_stream"])
+async def test_server_in_list_is_offered_and_called(monkeypatch, agent, path):
+    offered = _stub_model(monkeypatch, agent)
+    if path == "chat":
+        result = agent.chat("read", stream=False)
+    elif path == "achat":
+        result = await agent.achat("read", stream=False)
+    else:
+        result = "".join(agent.iter_stream("read"))
+
+    assert offered[0] == ["read_notes", "local_tool"]
+    assert result == "done"
+    call = agent.tools[0].runner.call_tool.call_args
+    assert call.args[:2] == ("read_notes", {"topic": "tea"})
+
+
+def test_tools_the_server_adds_later_are_offered(agent):
+    llm = agent.llm_instance
+    assert _names(llm._format_tools_for_litellm(agent.tools)) == ["read_notes", "local_tool"]
+    agent.tools[0].runner.tools.append(_remote_tool("write_note"))
+    assert _names(llm._format_tools_for_litellm(agent.tools)) == ["read_notes", "write_note", "local_tool"]
+
+
+def test_server_without_tools_leaves_the_others(agent):
+    agent.tools[0].runner.tools = []
+    assert _names(agent.llm_instance._format_tools_for_litellm(agent.tools)) == ["local_tool"]
