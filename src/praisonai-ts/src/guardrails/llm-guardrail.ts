@@ -5,6 +5,7 @@
 import { type LLMProvider } from '../llm/providers';
 import { resolveBackend } from '../llm/backend-resolver';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import { Logger } from '../utils/logger';
 
 export interface LLMGuardrailConfig {
   name: string;
@@ -12,6 +13,21 @@ export interface LLMGuardrailConfig {
   llm?: string;
   threshold?: number;
   verbose?: boolean;
+  /** API key for the judge model (default: the provider's environment variable). */
+  apiKey?: string;
+  /** Base URL for the judge model. */
+  baseURL?: string;
+  /**
+   * Sends the prompt to the judge and returns its answer, in place of `llm`,
+   * `apiKey` and `baseURL`. An Agent passes its own model client here.
+   */
+  complete?: (prompt: string) => Promise<string>;
+  /**
+   * What to report when the judge gives no usable verdict (it cannot be reached,
+   * or its answer is unclear). `'fail'` (default, as in Python) fails the check;
+   * `'warn'` reports `status: 'warning'`, which does not block an answer.
+   */
+  onError?: 'fail' | 'warn';
 }
 
 export interface LLMGuardrailResult {
@@ -32,6 +48,7 @@ export class LLMGuardrail {
   private llmModel: string;
   private threshold: number;
   private verbose: boolean;
+  private readonly config: LLMGuardrailConfig;
 
   constructor(config: LLMGuardrailConfig) {
     this.name = config.name;
@@ -39,6 +56,13 @@ export class LLMGuardrail {
     this.llmModel = config.llm || `openai/${FALLBACK_DEFAULT_MODEL}`;
     this.threshold = config.threshold ?? 0.7;
     this.verbose = config.verbose ?? false;
+    this.config = config;
+    if (/^[a-z][\w-]*:[\w-]+$/i.test(config.criteria.trim())) {
+      void Logger.warn(
+        `Guardrail "${config.name}": "${config.criteria}" is not a built-in policy. It is given to a model as a ` +
+        'written rule and never changes the text; pass a check function to redact or match content yourself.',
+      );
+    }
   }
 
   /**
@@ -51,7 +75,11 @@ export class LLMGuardrail {
 
     if (!this.providerPromise) {
       this.providerPromise = (async () => {
-        const result = await resolveBackend(this.llmModel, {
+        const { apiKey, baseURL } = this.config;
+        // As for an Agent: a plain model name on a custom endpoint is served by that endpoint.
+        const model = baseURL && !this.llmModel.includes('/') ? `openai/${this.llmModel}` : this.llmModel;
+        const result = await resolveBackend(model, {
+          ...(apiKey || baseURL ? { config: { apiKey, baseUrl: baseURL } } : {}),
           attribution: { agentId: `LLMGuardrail:${this.name}` },
         });
         this.provider = result.provider;
@@ -60,6 +88,20 @@ export class LLMGuardrail {
     }
 
     return this.providerPromise;
+  }
+
+  private async askJudge(prompt: string): Promise<string> {
+    if (this.config.complete) return this.config.complete(prompt);
+    const provider = await this.getProvider();
+    const result = await provider.generateText({ messages: [{ role: 'user', content: prompt }] });
+    return result.text;
+  }
+
+  /** The judge gave no usable verdict. */
+  private undecided(message: string, reasoning?: string): LLMGuardrailResult {
+    return this.config.onError === 'warn'
+      ? { status: 'warning', score: 0.5, message, reasoning }
+      : { status: 'failed', score: 0, message, reasoning };
   }
 
   /**
@@ -80,24 +122,15 @@ Respond with a JSON object containing:
 JSON response:`;
 
     try {
-      const provider = await this.getProvider();
-      const result = await provider.generateText({
-        messages: [{ role: 'user', content: prompt }]
-      });
+      const parsed = this.parseResponse(await this.askJudge(prompt));
 
-      const parsed = this.parseResponse(result.text);
-      
       if (this.verbose) {
         console.log(`[LLMGuardrail:${this.name}] Score: ${parsed.score}, Passed: ${parsed.status}`);
       }
 
       return parsed;
     } catch (error: any) {
-      return {
-        status: 'warning',
-        score: 0.5,
-        message: `Guardrail check failed: ${error.message}`
-      };
+      return this.undecided(`Guardrail check could not be completed: ${error?.message ?? error}`);
     }
   }
 
@@ -109,29 +142,42 @@ JSON response:`;
   }
 
   private parseResponse(response: string): LLMGuardrailResult {
-    try {
-      const jsonMatch = response.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]);
-        const score = typeof parsed.score === 'number' ? parsed.score : 0.5;
-        return {
-          status: score >= this.threshold ? 'passed' : 'failed',
-          score,
-          reasoning: parsed.reasoning
-        };
-      }
-    } catch (e) {
-      // Parse failed
+    const text = String(response ?? '').trim();
+    const verdict = parseVerdict(text);
+    if (verdict) {
+      // An explicit `passed: false` always fails, whatever the score says.
+      const ok = verdict.passed !== false && (verdict.score ?? 1) >= this.threshold;
+      return {
+        status: ok ? 'passed' : 'failed',
+        score: verdict.score ?? (ok ? 1 : 0),
+        ...(ok ? {} : { message: verdict.reasoning }),
+        reasoning: verdict.reasoning,
+      };
     }
 
-    // Fallback parsing
-    const hasPositive = /pass|good|valid|accept|meets/i.test(response);
-    return {
-      status: hasPositive ? 'passed' : 'failed',
-      score: hasPositive ? 0.8 : 0.3,
-      reasoning: response.substring(0, 200)
-    };
+    // A judge that ignored the JSON request may still answer PASS or FAIL.
+    const reasoning = text.substring(0, 200);
+    if (/^\W*pass(ed)?(\W*$|[.:,;\n]| +[-\u2013\u2014] )/i.test(text) && !/^\W*pass(ed)?\W+(false|no)\W*$/i.test(text)) {
+      return { status: 'passed', score: 1, reasoning };
+    }
+    if (/^\W*fail(ed)?\b/i.test(text)) return { status: 'failed', score: 0, message: reasoning, reasoning };
+    return this.undecided('Guardrail check gave no clear verdict', reasoning);
   }
+}
+
+/** The JSON verdict in `text`, or undefined when it names neither a usable `passed` nor `score`. */
+function parseVerdict(text: string): { passed?: boolean; score?: number; reasoning?: string } | undefined {
+  let data: any;
+  try {
+    data = JSON.parse(text.match(/\{[\s\S]*\}/)?.[0] ?? '');
+  } catch {
+    return undefined;
+  }
+  const flag = String(data.passed).toLowerCase();
+  const passed = flag === 'true' ? true : flag === 'false' ? false : undefined;
+  const score = typeof data.score === 'number' && data.score >= 0 && data.score <= 1 ? data.score : undefined;
+  if (passed === undefined && score === undefined) return undefined;
+  return { passed, score, reasoning: typeof data.reasoning === 'string' ? data.reasoning : undefined };
 }
 
 /**
