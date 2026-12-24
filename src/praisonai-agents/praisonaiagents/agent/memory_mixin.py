@@ -209,16 +209,18 @@ class MemoryMixin:
             return msg
 
     def _remove_unanswered_prompt(self, prompt):
-        """Remove a stream's own user message, by identity (None: it added none).
+        """Remove a stream's own user message (None: it added none)."""
+        self._remove_from_chat_history((prompt,))
+
+    def _remove_from_chat_history(self, messages):
+        """Remove the entries a stream added, by identity.
 
         Everything else stays: another turn, or a deferred tool result, may have
         added messages since, even one with the same text.
         """
+        own = {id(message) for message in messages}
         with self._history_lock:
-            for i, message in enumerate(self.chat_history):
-                if message is prompt:
-                    del self.chat_history[i]
-                    return
+            self.chat_history[:] = [m for m in self.chat_history if id(m) not in own]
 
     def _get_chat_history_length(self):
         """Thread-safe method to get chat history length."""
