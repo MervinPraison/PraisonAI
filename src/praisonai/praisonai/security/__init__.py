@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from .protected import is_protected, get_protection_reason, PROTECTED_PATHS
     from praisonaiagents.hooks import HookRegistry
 
-_THRESHOLD_NAMES = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+_THRESHOLD_NAMES = ("low", "medium", "high", "critical")
 
 
 @dataclass
@@ -41,12 +41,15 @@ class SecurityConfig:
     Applied to a private :class:`~praisonaiagents.hooks.HookRegistry` per host
     instance rather than the process-global registry, so independent hosts or
     tenants cannot leak ``extra_patterns`` or audit sinks into one another.
+
+    ``block_threshold`` is the lowest finding level that blocks. A match of an
+    ``extra_patterns`` entry alone is a "medium" finding, so the default "high"
+    does not block it. No finding is rated "low", so "low" acts like "medium".
     """
 
     injection_defense: bool = False
     block_threshold: Union[int, str] = "high"
     extra_patterns: List[str] = field(default_factory=list)
-    trusted_sources: Optional[List[str]] = None
     audit_enabled: bool = False
     audit_log_path: Optional[str] = None
     include_output_in_audit: bool = False
@@ -56,24 +59,13 @@ class SecurityConfig:
 
     def _resolved_threshold(self) -> int:
         val = self.block_threshold
-        if isinstance(val, bool):
-            raise ValueError(
-                f"Invalid block_threshold {val!r}; expected one of "
-                f"{sorted(_THRESHOLD_NAMES)} or an int in 0..3."
-            )
-        if isinstance(val, int):
-            if 0 <= val <= 3:
-                return int(val)
-            raise ValueError(
-                f"Invalid block_threshold {val!r}; expected an int in 0..3."
-            )
-        if isinstance(val, str):
-            key = val.strip().lower()
-            if key in _THRESHOLD_NAMES:
-                return _THRESHOLD_NAMES[key]
+        if isinstance(val, str) and val.strip().lower() in _THRESHOLD_NAMES:
+            return _THRESHOLD_NAMES.index(val.strip().lower())
+        if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 3:
+            return int(val)
         raise ValueError(
             f"Invalid block_threshold {val!r}; expected one of "
-            f"{sorted(_THRESHOLD_NAMES)} or an int in 0..3."
+            f"{list(_THRESHOLD_NAMES)} or an int in 0..3."
         )
 
     @property

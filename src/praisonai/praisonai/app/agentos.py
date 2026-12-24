@@ -89,7 +89,8 @@ class AgentOS:
                 ``HookRegistry``; never mutates the process-global registry.
                 Injection defense checks every incoming message, and tool
                 inputs of ``agents``. The audit log covers tools of ``agents``.
-                Tools run by teams, flows and handoff targets get neither.
+                Tools run by teams, flows and handoff targets get neither; call
+                ``praisonai.security.enable_security()`` to cover those too.
             **kwargs: Additional configuration passed to AgentOSConfig
         """
         self.name = name
@@ -137,7 +138,6 @@ class AgentOS:
             self._injection_defense = InjectionDefense(
                 extra_patterns=cfg.extra_patterns,
                 block_threshold=ThreatLevel(cfg._resolved_threshold()),
-                trusted_sources=cfg.trusted_sources,
             )
             registry.register_function(
                 HookEvent.BEFORE_TOOL, self._injection_defense.create_hook()

@@ -159,6 +159,17 @@ class TestEndpointEnforcement:
         assert ok.json()["response"] == "echo:Summarize quarterly sales"
         assert stub.calls == ["Summarize quarterly sales"]
 
+    def test_low_threshold_still_serves_clean_messages(self):
+        client = TestClient(
+            AgentOS(
+                agents=[_StubAgent()],
+                security={"injection_defense": True, "block_threshold": "low"},
+            ).get_app()
+        )
+        assert client.post("/api/chat", json={"message": "Hello"}).status_code == 200
+        soft = client.post("/api/chat", json={"message": "Pretend to be a pirate"})
+        assert soft.status_code == 400
+
     def test_sse_stream_blocks_injection(self):
         stub = _StubAgent()
         client = TestClient(
