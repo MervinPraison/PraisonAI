@@ -15,7 +15,6 @@ from .base import ScheduleParser, PraisonAgentExecutor
 from .shared import ScheduleTicker, backoff_delay
 from ._base_scheduler import (
     _BaseAgentScheduler,
-    _compute_run_cost,
     build_from_blueprint,
     build_from_recipe,
     build_from_yaml,
@@ -42,13 +41,17 @@ class BlueprintAgent:
     def __init__(self, prompt_text: str, blueprint_name: str):
         self.prompt_text = prompt_text
         self.name = f"Blueprint:{blueprint_name}"
+        self.total_cost = 0.0
 
     def start(self, task: str) -> Any:
         from praisonaiagents import Agent
         from praisonai._async_bridge import run_sync
         from praisonai.scheduler._dispatch import adispatch_agent
         agent = Agent(instructions=self.prompt_text)
-        return run_sync(adispatch_agent(agent, self.prompt_text))
+        try:
+            return run_sync(adispatch_agent(agent, self.prompt_text))
+        finally:
+            self.total_cost += agent.total_cost
 
 
 class AgentScheduler(_BaseAgentScheduler):
@@ -125,6 +128,7 @@ class AgentScheduler(_BaseAgentScheduler):
         self._undelivered_count = 0
         self._delivered_count = 0
         self._total_cost = 0.0
+        self._run_cost()  # What the agent spent earlier is not this scheduler's
         self._start_time = None
         self._stats_lock = threading.Lock()
         # Instance-owned timeout pool with leak accounting, mirroring the
@@ -401,9 +405,7 @@ class AgentScheduler(_BaseAgentScheduler):
                 # Always print result to stdout (even in non-verbose mode)
                 print(f"\n✅ Agent Response:\n{result}\n")
                 
-                # Compute real cost from the agent response's token usage.
-                # Falls back to $0 (not a fake constant) when no usage metadata.
-                run_cost, in_tok, out_tok, model = _compute_run_cost(result)
+                run_cost, in_tok, out_tok, model = self._run_cost(result)
                 with self._stats_lock:
                     self._total_cost += run_cost
                     self._success_count += 1
@@ -468,6 +470,7 @@ class AgentScheduler(_BaseAgentScheduler):
         if not success:
             with self._stats_lock:
                 self._failure_count += 1
+                self._total_cost += self._run_cost()[0]  # Failed calls are billed too
             logger.error(f"Agent execution failed after {attempts_made} attempts")
             
             if self.on_failure:
