@@ -27,6 +27,28 @@ describe('sandbox command filter', () => {
     expect(new CommandValidator({ cwd: dir }).validate(command).valid).toBe(false);
   });
 
+  it.each([
+    'cat "/data/My Files/a"',
+    'cat "/data//My Files/a"',
+    'cat /data/My\\ Files/a',
+    'cat "x y/../../../data/My Files/a"',
+    'tool --file="/data//My Files/a"',
+    'dd if="/data//My Files/a"',
+  ])('refuses a listed path that has a space in it: %j', (command) => {
+    const validator = new CommandValidator({ cwd: '/srv/app', blockedPaths: ['/data/My Files'] });
+    expect(validator.validate(command).valid).toBe(false);
+    expect(validator.validate(command.replace('My', 'Your')).valid).toBe(true);
+  });
+
+  it.each(['drop --all db', 'DROP --all db', 'drop  --all   db', '"drop" --all db', "d'ro'p --all db", 'd\\rop --all db', 'drop "--all" db'])(
+    'refuses a listed command however it is quoted: %j',
+    (command) => {
+      const validator = new CommandValidator({ cwd: '/srv/app', blockedCommands: ['drop --all'] });
+      expect(validator.validate(command)).toEqual({ valid: false, reason: 'Blocked command pattern: drop --all' });
+      expect(validator.validate(command.replace('all', 'one')).valid).toBe(true);
+    },
+  );
+
   it.each(['ls -la', 'ls -la ./src', 'git log --oneline', 'cat ~/notes.txt', 'cat ../other/file.txt', 'echo "a b"', 'ls *.ts'])(
     'allows %j',
     (command) => {
@@ -37,6 +59,7 @@ describe('sandbox command filter', () => {
   it('keeps relative paths usable when the working folder is below a listed one', () => {
     expect(new CommandValidator({ cwd: '/root/project' }).validate('cat ./src/a.ts').valid).toBe(true);
     expect(new CommandValidator({ cwd: '/root/project' }).validate('cat /root/x').valid).toBe(false);
+    expect(new CommandValidator({ cwd: '/root/project' }).validate('cat /ro"ot"/x').valid).toBe(false);
   });
 
   it('runs without a shell in strict mode, and with one by default', async () => {
