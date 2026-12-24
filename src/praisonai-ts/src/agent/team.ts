@@ -49,7 +49,7 @@ import {
 import { TeamTaskList, agentsOfTasks, chosenInput, type AgentTeamTaskInput, type PreparedTask, type TaskClass } from './team-tasks';
 import { cacheKey } from './engine/task-features';
 import { renderValidationFeedback, type PreviousOutput } from './engine/task-context';
-import { checkTaskOutput, judgeOf } from './engine/task-guardrail';
+import { checkTaskOutput, judgeOf, needsCheck } from './engine/task-guardrail';
 import type { RoutingContext } from './engine/task-routing';
 
 /**
@@ -661,6 +661,22 @@ export class AgentTeam {
     // `hooks`: the task's own onTaskStart fires after the team's.
     if (task) await task.notifyStart(index < 0 ? 0 : index);
 
+    // `shouldRun`: a task that says no is done with an empty result. A check
+    // that throws does not stop the task (Python `_task_should_skip`).
+    if (task?.shouldRun) {
+      const wanted = await task.shouldExecute().catch(async (error) => {
+        await Logger.error(`Task ${entry.name}: shouldRun failed: ${(error as Error)?.message ?? String(error)}`);
+        return true;
+      });
+      if (!wanted) {
+        entry.status = 'completed';
+        entry.result = '';
+        task.markCompleted({ description: task.description, raw: '', agent: agentName, outputFormat: 'RAW' });
+        await Logger.debug(`Task ${entry.name}: skipped by shouldRun.`);
+        return '';
+      }
+    }
+
     // `handler`: the task's own function runs INSTEAD of the model, and its
     // return value is the task's result (Python `Workflows._run_step`).
     // `undefined` when it failed.
@@ -758,10 +774,10 @@ export class AgentTeam {
         if (task && attempt < attempts - 1) await task.waitBeforeRetry(attempt);
         continue;
       }
-      if (task?.guardrail === undefined) { completed = true; break; }
+      if (!task || !needsCheck(task)) { completed = true; break; }
 
-      // `guardrails`: the answer counts only once the check accepts it
-      // (Python `_apply_task_guardrail`).
+      // `guardrails` / `humanInput`: the answer counts only once it is accepted
+      // (Python `_apply_task_guardrail`, `_apply_human_review`).
       const parseErrors = task.nonFatalErrors.length;
       const checked = await checkTaskOutput(task, task.buildOutput(result, agentName), judgeOf(agent));
       if (checked.rejection === undefined) {
@@ -778,7 +794,7 @@ export class AgentTeam {
         rejected_output: checked.output.raw,
       };
       task.recordRetry();
-      await Logger.warn(`Task ${entry.name}: guardrail rejected attempt ${attempt + 1}/${attempts}: ${rejection}`);
+      await Logger.warn(`Task ${entry.name}: ${task.guardrail === undefined ? 'reviewer' : 'guardrail'} rejected attempt ${attempt + 1}/${attempts}: ${rejection}`);
     }
 
     // A rejected answer is never a result: nothing after this task may use it.
@@ -835,7 +851,7 @@ export class AgentTeam {
   }
 
   /**
-   * A task whose guardrail rejected every attempt. Python parity
+   * A task whose guardrail or reviewer rejected every attempt. Python parity
    * (`_apply_task_guardrail`, `_enforce_on_error`): the task fails without a
    * result, and the run stops there unless the task says otherwise with
    * `onError` or `skipOnFailure`, or a manager is in charge. A task that allowed
@@ -846,7 +862,7 @@ export class AgentTeam {
     entry.result = '';
     task.result = null;
     task.markFailed();
-    const message = `Task "${entry.name}" failed: its guardrail rejected ${attempts === 1 ? 'the answer' : `all ${attempts} answers`}. Last reason: ${reason}`;
+    const message = `Task "${entry.name}" failed: its ${task.guardrail === undefined ? 'reviewer' : 'guardrail'} rejected ${attempts === 1 ? 'the answer' : `all ${attempts} answers`}. Last reason: ${reason}`;
     if (task.maxRetries === 0 && !task.continuesOnDependencyFailure()) throw new Error(message);
     await Logger.error(message);
     if (task.onError === 'stop' && !task.skipOnFailure && this.process !== 'hierarchical') this.failedStop = entry;

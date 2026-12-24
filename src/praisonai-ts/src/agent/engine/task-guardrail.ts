@@ -74,11 +74,33 @@ export interface CheckedOutput {
     rejection?: string;
 }
 
+/** True when a task's answer has to be accepted before it counts. */
+export function needsCheck(task: Task): boolean {
+    return task.guardrail !== undefined || task.humanInput;
+}
+
+/**
+ * Run the task's guardrail, then ask a person when the task has `humanInput`
+ * (Python: `_apply_human_review`, which only sees answers that passed the guardrail).
+ * The shared approval manager asks; when nothing answers there, the terminal does.
+ */
+export async function checkTaskOutput(task: Task, output: TaskOutput, judge: GuardrailJudge): Promise<CheckedOutput> {
+    const checked = await applyGuardrail(task, output, judge);
+    if (checked.rejection !== undefined || !task.humanInput) return checked;
+    const [{ reviewTaskOutput }, { getApprovalManager }, { createDefaultApprovalManager }] = await Promise.all([
+        import('../task-review'), import('../../ai/tool-approval'), import('../features/approval-gate'),
+    ]);
+    const shared = getApprovalManager();
+    const approvalManager = shared.canAnswer === false ? createDefaultApprovalManager() : shared;
+    const { approved, reason } = await reviewTaskOutput(task, checked.output.raw, { approvalManager });
+    return approved ? checked : { output: checked.output, rejection: reason ?? REJECTED };
+}
+
 /**
  * Run the task's guardrail and apply a replacement it returned. A replacement
  * for a task that asked for structured output has to parse too.
  */
-export async function checkTaskOutput(task: Task, output: TaskOutput, judge: GuardrailJudge): Promise<CheckedOutput> {
+async function applyGuardrail(task: Task, output: TaskOutput, judge: GuardrailJudge): Promise<CheckedOutput> {
     const original = output.raw;
     const [ok, payload] = await task.runGuardrail(output, judge);
     if (!ok) return { output, rejection: String(payload) };

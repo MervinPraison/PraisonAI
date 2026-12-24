@@ -39,8 +39,11 @@ export function inheritedExecutionConfig(task: Task): Partial<TaskConfig> {
     if (task.outputConfig !== undefined) inherited.outputConfig = task.outputConfig;
     if (task.output !== undefined) inherited.output = task.output;
     if (task.outputFile !== undefined) inherited.outputFile = task.outputFile;
+    if (task.createDirectory) inherited.createDirectory = true;
     if (task.guardrails !== undefined) inherited.guardrails = task.guardrails;
     else if (task.guardrail !== undefined) inherited.guardrail = task.guardrail;
+    if (task.humanInput) inherited.humanInput = true;
+    if (task.humanReviewPrompt !== undefined) inherited.humanReviewPrompt = task.humanReviewPrompt;
     if (task.memory !== undefined) inherited.memory = task.memory;
     if (task.knowledge !== undefined) inherited.knowledge = task.knowledge;
     if (task.hooks !== undefined) inherited.hooks = task.hooks;
