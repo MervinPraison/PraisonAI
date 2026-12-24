@@ -905,6 +905,11 @@ class Memory(MemoryCoreMixin):
             search_params.update(kwargs)
             results = self._safe_mem0_search(self.mem0_client, **search_params)
             filtered = [r for r in results if r.get("score", 1.0) >= relevance_cutoff]
+            if min_quality > 0:
+                filtered = [
+                    r for r in filtered
+                    if (r.get("metadata") or {}).get("quality", 0.0) >= min_quality
+                ]
             filtered = self._apply_metadata_filter(filtered, metadata_filter)
             return self._filter_by_trust(filtered, min_trust)[:limit]
             
