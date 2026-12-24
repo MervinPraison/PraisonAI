@@ -5,6 +5,7 @@ Routes code-related queries to LSP when available, with fallback to grep/file se
 """
 
 import logging
+import os
 import re
 from dataclasses import dataclass
 from enum import Enum
@@ -17,13 +18,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _may_read(path: str) -> bool:
-    """Whether the agent's read rules let a search show lines of *path*."""
+def _may_show(line: str) -> bool:
+    """Whether the agent's read rules let a search show a ``path:line:text`` line."""
     try:
-        from praisonaiagents.tools.path_safety import may_read
+        from praisonaiagents.tools.path_safety import may_read, read_filter
     except ImportError:  # an older core has no such rules
         return True
-    return may_read(path)
+    if read_filter.get() is None:
+        return True
+    # The path itself may hold colons.
+    ends = [m.start() for m in re.finditer(r":\d+:", line)] or [len(line)]
+    return may_read(next((line[:e] for e in ends if os.path.isfile(line[:e])), line[:ends[0]]))
 
 
 class CodeIntent(Enum):
@@ -349,7 +354,7 @@ class CodeIntelligenceRouter:
                     )
                     if result.stdout:
                         for line in result.stdout.strip().split('\n'):
-                            if line and _may_read(line.split(':', 1)[0]):
+                            if line and _may_show(line):
                                 parts = line.split(':', 2)
                                 if len(parts) >= 2:
                                     results.append({
@@ -448,7 +453,7 @@ class CodeIntelligenceRouter:
             results = []
             if result.stdout:
                 for line in result.stdout.strip().split('\n'):
-                    if line and _may_read(line.split(':', 1)[0]):
+                    if line and _may_show(line):
                         parts = line.split(':', 2)
                         if len(parts) >= 2:
                             results.append({
@@ -642,7 +647,7 @@ class CodeIntelligenceRouter:
         results: List[Dict[str, Any]] = []
         if result.stdout:
             for line in result.stdout.strip().split('\n')[:50]:  # Limit results
-                if line and _may_read(line.split(':', 1)[0]):
+                if line and _may_show(line):
                     parts = line.split(':', 2)
                     if len(parts) >= 2:
                         results.append({

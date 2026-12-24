@@ -6,7 +6,7 @@ import contextlib
 import os
 import re
 from contextvars import ContextVar
-from typing import Callable, Iterable, List, Optional
+from typing import Callable, Iterable, List, Optional, Tuple
 
 # Whether the agent's read rules allow one file. Set for the duration of a read
 # tool call; ``None`` when no rules apply.
@@ -29,16 +29,31 @@ def may_read(path: str) -> bool:
     return allowed is None or allowed(path)
 
 
-def skip_globs(files: Iterable[str]) -> List[str]:
-    """Return a ``!`` glob for each of *files* that :func:`may_read` refuses.
+def skip_globs(files: Iterable[str], root: str) -> Tuple[List[str], int]:
+    """Return ``!`` globs for the *files* under *root* that :func:`may_read` refuses, and their number.
 
     For search programs that take gitignore-style globs relative to the current
-    directory. *files* is not consumed when no rules apply.
+    directory. A folder without any other of *files* gets one glob, which keeps
+    the command line short. *files* is not consumed when no rules apply.
     """
     if read_filter.get() is None:
-        return []
-    refused = (os.path.relpath(f).replace(os.sep, "/") for f in files if not may_read(f))
-    return ["!/" + re.sub(r"([\\*?\[\]{}! ])", r"\\\1", f) for f in refused]
+        return [], 0
+    refused = []
+    kept = {root, os.path.dirname(root)}  # folders that hold a readable file
+    for file in files:
+        if not may_read(file):
+            refused.append(file)
+            continue
+        while (file := os.path.dirname(file)) not in kept:
+            kept.add(file)
+
+    def _top(path: str) -> str:
+        while (parent := os.path.dirname(path)) not in kept:
+            path = parent
+        return os.path.relpath(path).replace(os.sep, "/")
+
+    return ["!/" + re.sub(r"([\\*?\[\]{}! ])", r"\\\1", path)
+            for path in dict.fromkeys(map(_top, refused))], len(refused)
 
 
 def with_skipped_note(output: str, skipped: int) -> str:

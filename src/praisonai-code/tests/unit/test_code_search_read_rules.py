@@ -1,12 +1,13 @@
 """The text search behind the ``lsp_*`` tools follows the agent's read rules."""
 
 import asyncio
+import os
 from types import SimpleNamespace
 
 import pytest
 
 from praisonai_code.cli.features.agent_tools import _run_sync
-from praisonai_code.cli.features.code_intelligence import CodeIntelligenceRouter
+from praisonai_code.cli.features.code_intelligence import CodeIntelligenceRouter, _may_show
 
 path_safety = pytest.importorskip("praisonaiagents.tools.path_safety")
 if not hasattr(path_safety, "read_filter_scope"):
@@ -34,3 +35,13 @@ def test_results_leave_out_covered_files(router, search):
     with path_safety.read_filter_scope(lambda path: not path.endswith("closed.py")):
         shown = files()
     assert "open.py" in shown and "closed.py" not in shown
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX file names")
+@pytest.mark.parametrize("name", ["closed:1:a.py", "closed:a.py"])
+def test_paths_may_hold_colons(tmp_path, name):
+    path = tmp_path / name
+    path.write_text("x")
+    with path_safety.read_filter_scope(lambda p: p != str(path)):
+        assert not _may_show(f"{path}:3: text:4:")
+        assert _may_show(f"{tmp_path}/open.py:3: text:4:")

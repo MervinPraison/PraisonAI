@@ -75,20 +75,16 @@ def _bound_output(output: str, kind: str) -> str:
 
 
 def _exclude_unreadable(cmd: List[str], path: str) -> int:
-    """Make *cmd* leave out the files under *path* that read rules cover.
-
-    Returns how many that is, not counting hidden ones, which ast-grep leaves
-    out anyway.
-    """
+    """Make *cmd* leave out the files under *path* that read rules cover; return their number."""
     def _files():
         for folder, dirs, names in os.walk(path):
-            dirs[:] = [d for d in dirs if d != ".git"]
-            yield from (os.path.join(folder, name) for name in names)
+            dirs[:] = [d for d in dirs if not d.startswith(".")]  # as ast-grep does
+            yield from (os.path.join(folder, n) for n in names if not n.startswith("."))
 
-    skip = skip_globs(_files())
-    for glob in skip:
+    globs, skipped = skip_globs(_files(), path)
+    for glob in globs:
         cmd += ["--globs", glob]
-    return sum("/." not in glob for glob in skip)
+    return skipped
 
 
 def is_ast_grep_available() -> bool:

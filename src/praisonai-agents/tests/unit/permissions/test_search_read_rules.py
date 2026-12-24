@@ -11,7 +11,7 @@ import pytest
 from praisonaiagents import Agent
 from praisonaiagents.approval.protocols import ApprovalDecision
 from praisonaiagents.context.fast.search_tools import grep_search
-from praisonaiagents.permissions import PermissionManager
+from praisonaiagents.permissions import PermissionAction, PermissionManager, PermissionRule
 from praisonaiagents.tools import ast_grep_tool, grep
 from praisonaiagents.tools.edit_tools import create_edit_tools
 from praisonaiagents.tools.path_safety import may_read, read_filter, read_filter_scope, skip_globs
@@ -163,6 +163,66 @@ def test_one_time_approval_is_not_used_by_a_search(tmp_path, engine):
     assert "prod.env" in run(agent, "grep", {"pattern": "VALUE", "path": "prod.env"})
 
 
+def test_one_time_approval_does_not_hide_an_ordinary_file(tmp_path, engine):
+    agent = make(tmp_path, {}, grep)
+    agent._permission_manager.approve("read:main.py", True)
+    assert "main.py" in run(agent, "grep", {"pattern": "VALUE"})
+
+
+def test_regex_rules_and_saved_refusals_apply(tmp_path, engine):
+    agent = make(tmp_path, {}, grep)
+    agent._permission_manager.add_rule(PermissionRule(r"read:.*notes", PermissionAction.DENY, is_regex=True))
+    assert "notes.py" not in run(agent, "grep", {"pattern": "VALUE"})
+    agent._permission_manager.clear_rules()
+    agent._permission_manager.approve("read:private/*", False, scope="session")
+    out = run(agent, "grep", {"pattern": "VALUE"})
+    assert "main.py" in out and "notes.py" not in out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX file names")
+@pytest.mark.parametrize("name", [b"a\rb.env", b"a\nb.env", b"caf\xe9.env"])
+def test_any_file_name_can_be_left_out(tmp_path, workspace, engine, name):
+    try:
+        with open(name, "w") as fh:
+            fh.write("LEFT = 'out'")
+    except OSError:
+        pytest.skip("the file system refuses this name")
+    out = run(make(tmp_path, {}, grep), "grep", {"pattern": "VALUE|LEFT"})
+    assert "main.py" in out and "LEFT" not in out
+
+
+def test_filter_ends_with_a_failed_or_cancelled_call(tmp_path):
+    seen = []
+
+    async def _grep(pattern: str) -> str:
+        """Search files."""
+        seen.append(may_read("private/notes.py"))
+        if pattern == "fail":
+            raise ValueError("failed")
+        await asyncio.sleep(30)
+
+    _grep.__name__ = "grep"
+    agent = make(tmp_path, {"read:private/*": "deny"}, _grep)
+
+    async def _cancel():
+        task = asyncio.create_task(agent.execute_tool_async("grep", {"pattern": "wait"}))
+        while not seen:
+            await asyncio.sleep(0.01)
+        assert may_read("private/notes.py")
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert may_read("private/notes.py")
+
+    asyncio.run(_cancel())
+    for is_async in (False, True):
+        try:
+            run(agent, "grep", {"pattern": "fail"}, is_async)
+        except Exception as exc:  # noqa: BLE001 - only the state afterwards matters
+            assert "failed" in str(exc)
+        assert read_filter.get() is None
+    assert seen == [False] * len(seen) and len(seen) >= 3
+
+
 def test_links_need_both_names_permitted(tmp_path, workspace, monkeypatch):
     monkeypatch.setattr("praisonaiagents.tools.search_tools.shutil.which", lambda _name: None)
     (workspace / "alias.txt").symlink_to(workspace / "prod.env")
@@ -218,15 +278,23 @@ def test_skip_globs_match_exactly_one_file(workspace, name):
 
     target = str(workspace / name)
     with read_filter_scope(lambda path: path != target):
-        globs = skip_globs(str(workspace / f) for f in ODD_NAMES)
-    assert len(globs) == 1
+        globs, skipped = skip_globs((str(workspace / f) for f in ODD_NAMES), str(workspace))
+    assert len(globs) == skipped == 1
     assert files() - files("--glob", globs[0]) == {name}
+
+
+def test_a_folder_without_readable_files_takes_one_glob(workspace):
+    files = [str(workspace / f) for f in (
+        "a/x.py", "a/deep/y.py", "b/keep.py", "b/z.py", "b/c/w.py", "top.py")]
+    with read_filter_scope(lambda path: path.endswith("keep.py")):
+        globs, skipped = skip_globs(files, str(workspace))
+    assert sorted(globs) == ["!/a", "!/b/c", "!/b/z.py", "!/top.py"] and skipped == 5
 
 
 def test_filter_is_scoped():
     with read_filter_scope(lambda path: False):
         assert not may_read("main.py")
-    assert may_read("main.py") and skip_globs(iter(["main.py"])) == []
+    assert may_read("main.py") and skip_globs(iter(["main.py"]), ".") == ([], 0)
 
 
 @pytest.mark.parametrize("name,args", [
@@ -246,7 +314,7 @@ def test_ast_grep_is_told_which_files_to_leave_out(tmp_path, monkeypatch, name, 
     out = run(make(tmp_path, {"read:private/*": "deny"}, tool), name, args)
     cmd = commands[-1]
     globs = {cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--globs"}
-    assert globs == {"!/private/notes.py", "!/prod.env", "!/id_rsa"}
+    assert globs == {"!/private", "!/prod.env", "!/id_rsa"}
     assert cmd.index("--") > max(i for i, arg in enumerate(cmd) if arg == "--globs")
     assert out == "main.py:1:VALUE\n(3 file(s) skipped by read rules)"
     run(Agent(name="plain", instructions="x", tools=[tool]), name, args)

@@ -299,15 +299,16 @@ def grep(
         if glob:
             argv += ["--glob", glob]
         try:
-            skip = []
+            skip, skipped = [], 0
             if read_filter.get() is not None:
                 # Listed first, so the count does not depend on the pattern.
                 listing = subprocess.run(
                     [rg, "--files", "--null", *(["--glob", glob] if glob else []), "--", safe],
-                    capture_output=True, text=True, timeout=30, check=False)
+                    capture_output=True, timeout=30, check=False)
                 if listing.returncode not in (0, 1):
                     return _python_grep(pattern, safe, glob, case_insensitive, max_results)
-                skip = skip_globs(listing.stdout.split("\0")[:-1])
+                skip, skipped = skip_globs(
+                    (os.fsdecode(f) for f in listing.stdout.split(b"\0")[:-1]), safe)
             argv += [arg for item in skip for arg in ("--glob", item)]
             argv += ["--", pattern, safe]
             proc = subprocess.run(
@@ -317,7 +318,7 @@ def grep(
                 logger.debug("ripgrep failed (%s); falling back to python grep: %s",
                              proc.returncode, proc.stderr.strip())
                 return _python_grep(pattern, safe, glob, case_insensitive, max_results)
-            return with_skipped_note(_cap_rg_output(proc.stdout, max_results), len(skip))
+            return with_skipped_note(_cap_rg_output(proc.stdout, max_results), skipped)
         except (subprocess.SubprocessError, OSError) as exc:
             logger.debug("ripgrep invocation error; falling back: %s", exc)
 

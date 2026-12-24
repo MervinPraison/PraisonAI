@@ -886,15 +886,26 @@ class PermissionManager:
             return is_secret_path(name) and not any(
                 fnmatch.fnmatch(name.lower(), glob) for glob in secret_globs)
 
+        # One expression for every pattern that can refuse a file. Most files
+        # match none, which spares them the rule by rule evaluation.
+        with self._lock:
+            refusing: list = [a for a in self._approvals if not a.approved]
+            refusing += [r for r in self._rules if r.action != PermissionAction.ALLOW]
+        refusing += [self._resolve_rule_directory(item) for item in refusing]
+        may_refuse = re.compile("|".join(
+            fnmatch.translate(os.path.normcase(item.pattern)) for item in refusing) or "(?!)").match
+        if any(getattr(item, "is_regex", False) for item in refusing):
+            may_refuse = bool
+
         def _decide(path: str, used: list, settled: list) -> set:
-            with self._lock:
-                return {
-                    self._read_action(
-                        ["read:" + f for f in forms], ["read:" + path],
-                        any(map(_secret, {os.path.basename(f.rstrip(os.sep)) for f in forms})),
-                        agent, used, call_targets, settled)
-                    for path, forms in self._spell_paths([path], root)
-                }
+            found = set()
+            for path, forms in self._spell_paths([path], root):
+                secret = any(map(_secret, {os.path.basename(f.rstrip(os.sep)) for f in forms}))
+                targets, raw = ["read:" + f for f in forms], ["read:" + path]
+                if secret or any(may_refuse(os.path.normcase(t)) for t in targets + raw):
+                    with self._lock:
+                        found.add(self._read_action(targets, raw, secret, agent, used, call_targets, settled))
+            return found
 
         settled: list = []
         for path in paths:
@@ -903,8 +914,7 @@ class PermissionManager:
         def _allowed(path: str) -> bool:
             if named and os.path.realpath(path) in named:
                 return True
-            used: list = []  # a one-time approval is kept for a call that names the file
-            return _decide(path, used, settled) <= {None, PermissionAction.ALLOW} and not used
+            return _decide(path, [], settled) <= {None, PermissionAction.ALLOW}
 
         return _allowed
 
@@ -925,12 +935,13 @@ class PermissionManager:
         return files
 
     def _read_action(
-        self, targets, raw, secret, agent, used, call_targets, settled=()
+        self, targets, raw, secret, agent, used, call_targets, settled=None
     ) -> Optional[PermissionAction]:
         """First matching approval or rule for one file, else the secret default.
 
-        One-time approvals and ask rules that decide are added to *used*. Ask
-        rules in *settled* were answered already and allow.
+        One-time approvals and ask rules that decide are added to *used*. A
+        search passes *settled*, the ask rules that were answered already: they
+        allow, and one-time approvals are kept for a call that names the file.
         """
         def _hit(item, allows, *args):
             # The unresolved text may contain ``..``, so a glob over it can only
@@ -942,6 +953,8 @@ class PermissionManager:
             return resolved is not item and any(resolved.matches(t, *args) for t in targets)
 
         for approval in self._approvals:
+            if settled is not None and approval.approved and approval.scope == "once":
+                continue
             if _hit(approval, approval.approved, agent):
                 if approval.scope == "once":
                     used.append(approval)
@@ -957,7 +970,7 @@ class PermissionManager:
             if secret and allows and not self._is_specific_secret_allow(rule):
                 continue
             if _hit(rule, allows):
-                if rule in settled and not secret:
+                if settled and rule in settled and not secret:
                     return PermissionAction.ALLOW
                 if rule.action == PermissionAction.ASK:
                     used.append(rule)
