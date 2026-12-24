@@ -2045,6 +2045,29 @@ class BotSessionManager:
                 logger.debug("Failed to register outbound messenger: %s", e)
                 _clear_messenger = None  # type: ignore[assignment]
 
+        # Issue #7862: with an identity resolver, long-term memory follows the
+        # person across platforms, as the session does. A shared group session
+        # (per_chat) keeps memories of its own: its transcript mixes speakers, and
+        # a fact told in private must not surface in the group, nor the reverse.
+        # Not read from the session context: its unified id is also set without a
+        # resolver, where memory stays the agent's own.
+        _memory_scope = None
+        if self._identity_resolver is not None:
+            try:
+                from praisonaiagents.memory.scope import memory_user_scope
+
+                _memory_scope = memory_user_scope(self._storage_key(user_id, **route))
+                _memory_scope.__enter__()
+            except ImportError:
+                # Core 1.9.12 and older, which the dependency floor admits,
+                # lack the seam: the turn runs, memory stays per agent.
+                if not getattr(self, "_warned_memory_scope", False):
+                    self._warned_memory_scope = True
+                    logger.warning(
+                        "Long-term memory is not linked across platforms: "
+                        "upgrade praisonaiagents to a release after 1.9.12"
+                    )
+
         # Initialize result variable
         result: Optional[str] = None
         claim_ctx = None
@@ -2639,6 +2662,11 @@ class BotSessionManager:
                     _clear_ctx(ctx_token)
                 except Exception as e:
                     logger.debug("Failed to clear task-local session context for ctx_token=%r: %s", ctx_token, e)
+            if _memory_scope is not None:
+                try:
+                    _memory_scope.__exit__(None, None, None)
+                except Exception as e:  # pragma: no cover — defensive
+                    logger.debug("Failed to reset memory user scope: %s", e)
             # Issue #2372: clear the per-turn outbound messenger so it never
             # leaks into an unrelated subsequent call sharing the same task.
             if messenger_token is not None and _clear_messenger is not None:

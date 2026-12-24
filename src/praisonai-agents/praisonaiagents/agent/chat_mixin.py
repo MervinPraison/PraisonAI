@@ -600,7 +600,9 @@ class ChatMixin:
         """Return explicit identity filters for a shared memory backend."""
         config = getattr(self, "_memory_config", None)
         scope: Dict[str, Any] = {}
-        user_id = getattr(config, "user_id", None)
+        from ..memory.scope import get_memory_user_id
+
+        user_id = get_memory_user_id(config)
         session_id = getattr(config, "session_id", None)
         if user_id:
             scope["user_id"] = user_id

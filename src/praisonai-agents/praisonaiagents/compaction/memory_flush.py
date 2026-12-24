@@ -407,8 +407,11 @@ def run_pre_compaction_flush_sync(
         finally:
             done.set()
 
+    # The worker keeps the turn's context, so facts are saved for its user.
+    from ..trace.context_events import copy_context_to_callable
+
     worker = threading.Thread(
-        target=_worker, name="memory-flush", daemon=True
+        target=copy_context_to_callable(_worker), name="memory-flush", daemon=True
     )
     worker.start()
     if not done.wait(timeout=max(0.0, deadline - time.monotonic())):
