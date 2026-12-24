@@ -31,6 +31,7 @@ describe('knowledge from a URL', () => {
       if (req.url === '/deflate') { res.writeHead(200, { 'content-encoding': 'deflate' }); res.end(zlib.deflateSync('packed café')); return; }
       if (req.url === '/raw') { res.writeHead(200, { 'content-encoding': 'deflate' }); res.end(zlib.deflateRawSync('packed café')); return; }
       if (req.url === '/br') { res.writeHead(200, { 'content-encoding': 'br' }); res.end(zlib.brotliCompressSync('packed café')); return; }
+      if (req.url === '/two') { res.writeHead(200, { 'content-encoding': 'gzip, br' }); res.end(zlib.brotliCompressSync(zlib.gzipSync('packed café'))); return; }
       if (req.url === '/cut') { res.writeHead(200, { 'content-encoding': 'gzip' }); res.end(zlib.gzipSync('packed café').subarray(0, 20)); return; }
       if (req.url === '/missing') { res.writeHead(404); res.end('no'); return; }
       if (req.url === '/endless') { res.writeHead(500); res.write('oops'); res.on('close', () => hits.push('closed')); return; }
@@ -74,7 +75,7 @@ describe('knowledge from a URL', () => {
     (dns.lookup as unknown as jest.Mock).mockImplementationOnce(((_h: string, _o: any, cb: any) =>
       cb(null, [{ address: '127.0.0.1', family: 4 }])) as any);
     expect((await safeFetchText(origin.replace('127.0.0.1', 'localhost'))).status).toBe(200);
-    for (const packed of ['gzip', 'deflate', 'raw', 'br']) {
+    for (const packed of ['gzip', 'deflate', 'raw', 'br', 'two']) {
       expect((await safeFetchText(`${origin}/${packed}`)).text).toBe('packed café');
     }
   });

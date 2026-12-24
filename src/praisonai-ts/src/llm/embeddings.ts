@@ -136,8 +136,9 @@ function nativeRefusal(model: string, backend: string, { apiKey, baseUrl }: Embe
  * not for the server of another provider the call names, and a local one may
  * need none.
  */
-function openAIClientKey({ apiKey, baseUrl, provider }: EmbeddingOptions): string | undefined {
-  const other = provider && AI_SDK_EMBEDDING_PROVIDERS[provider.toLowerCase()] !== 'openai';
+function openAIClientKey({ apiKey, baseUrl, provider }: EmbeddingOptions, modelProvider: string): string | undefined {
+  const vendor = AI_SDK_EMBEDDING_PROVIDERS[modelProvider] ?? 'openai';
+  const other = vendor !== 'openai' || (provider && AI_SDK_EMBEDDING_PROVIDERS[provider.toLowerCase()] !== 'openai');
   return !apiKey && baseUrl && other ? 'not-needed' : apiKey;
 }
 
@@ -349,7 +350,7 @@ async function getAISDKEmbeddingModel(
 
   const { createAISDKProvider } = await import('./providers/ai-sdk/provider-map');
   const { baseUrl } = options;
-  const apiKey = resolved === 'openai' ? openAIClientKey(options) : options.apiKey;
+  const apiKey = resolved === 'openai' ? openAIClientKey(options, resolved) : options.apiKey;
   let sdkProvider: any;
   try {
     sdkProvider = await createAISDKProvider(resolved, {
@@ -379,11 +380,11 @@ async function getAISDKEmbeddingModel(
   return factory.call(sdkProvider, modelId);
 }
 
-async function createNativeClient(options: EmbeddingOptions) {
+async function createNativeClient(options: EmbeddingOptions, provider: string) {
   const OpenAI = (await import('openai')).default;
   const { buildOpenAIClientOptions, resolveOpenAIApiKey } = await import('./openaiClientOptions');
   return new OpenAI(buildOpenAIClientOptions({
-    apiKey: resolveOpenAIApiKey(openAIClientKey(options), options.baseUrl),
+    apiKey: resolveOpenAIApiKey(openAIClientKey(options, provider), options.baseUrl),
     baseURL: options.baseUrl,
   }));
 }
@@ -396,9 +397,9 @@ async function embedWithNative(
   model: string,
   options: EmbeddingOptions
 ): Promise<EmbeddingResult> {
-  const { model: modelId } = parseEmbeddingModel(model);
+  const { model: modelId, provider } = parseEmbeddingModel(model);
   
-  const client = await createNativeClient(options);
+  const client = await createNativeClient(options, provider);
   
   const response = await client.embeddings.create({
     model: modelId,
@@ -424,9 +425,9 @@ async function embedManyWithNative(
   model: string,
   options: EmbeddingOptions
 ): Promise<EmbeddingBatchResult> {
-  const { model: modelId } = parseEmbeddingModel(model);
+  const { model: modelId, provider } = parseEmbeddingModel(model);
   
-  const client = await createNativeClient(options);
+  const client = await createNativeClient(options, provider);
   
   const response = await client.embeddings.create({
     model: modelId,

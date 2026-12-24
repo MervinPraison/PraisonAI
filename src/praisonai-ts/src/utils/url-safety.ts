@@ -128,14 +128,20 @@ async function readText(response: http.IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of response) chunks.push(chunk as Buffer);
   const body = Buffer.concat(chunks);
-  const decode = (data: Buffer) => new TextDecoder().decode(data);
-  const encoding = String(response.headers['content-encoding'] ?? '').trim().toLowerCase();
   if (body.length === 0) return '';
+  // Listed in the order they were applied, so the last one comes off first.
+  const encodings = String(response.headers['content-encoding'] ?? '').toLowerCase().split(',').map((name) => name.trim());
+  let data: Buffer = body;
+  for (const encoding of encodings.reverse()) data = await unpack(data, encoding);
+  return new TextDecoder().decode(data);
+}
+
+async function unpack(data: Buffer, encoding: string): Promise<Buffer> {
   // Some servers send `deflate` without its zlib header.
-  if (encoding === 'deflate' && (body[0] & 15) !== 8) return decode(await promisify(zlib.inflateRaw)(body));
-  if (encoding === 'gzip' || encoding === 'x-gzip' || encoding === 'deflate') return decode(await promisify(zlib.unzip)(body));
-  if (encoding === 'br') return decode(await promisify(zlib.brotliDecompress)(body));
-  return decode(body);
+  if (encoding === 'deflate' && (data[0] & 15) !== 8) return promisify(zlib.inflateRaw)(data);
+  if (encoding === 'gzip' || encoding === 'x-gzip' || encoding === 'deflate') return promisify(zlib.unzip)(data);
+  if (encoding === 'br') return promisify(zlib.brotliDecompress)(data);
+  return data;
 }
 
 export interface SafeFetchResult {

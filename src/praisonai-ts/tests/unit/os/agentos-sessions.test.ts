@@ -278,6 +278,7 @@ describe('AgentOS sessions', () => {
   it('refuses a session_id that is not a short string', async () => {
     const chat = await serve([newAgent()]);
     expect((await chat('x', { a: 1 })).status).toBe(400);
+    expect((await chat('x', { toString: null })).status).toBe(400);
     expect((await chat('x', 'y'.repeat(513))).status).toBe(400);
     expect((await chat('x', 42)).body.session_id).toBe(42);
   });

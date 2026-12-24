@@ -118,7 +118,7 @@ export function forkContext(parent: WorkflowContext, shared?: ReadonlySet<object
 }
 
 /**
- * Write what each fork changed back to `parent`, in order, so the last item wins
+ * Write what each fork changed or deleted back to `parent`, in order, so the last item wins
  * whatever finished last. `ctx.set()` counts as a change even when it writes the
  * value the variable had before; `ctx.metadata` only when the value differs.
  *
@@ -140,8 +140,14 @@ export function mergeForks(
       parent.metadata[key] = value;
       outer?.written.add(key);
     }
+    for (const key of Object.keys(metadata)) {
+      if (!own.includes(key) && !(key in fork.metadata)) delete parent.metadata[key];
+    }
     for (const [name, result] of fork.stepResults) {
       if (result !== stepResults.get(name)) parent.stepResults.set(name, result);
+    }
+    for (const name of stepResults.keys()) {
+      if (!fork.stepResults.has(name)) parent.stepResults.delete(name);
     }
   }
 }

@@ -129,6 +129,7 @@ describe('embedding apiKey and baseUrl', () => {
     { provider: 'mistral', model: 'mistral-embed', backend: 'ai-sdk' as const },
     { provider: 'mistral', model: 'mistral-embed', backend: 'native' as const },
     { provider: 'google', backend: 'native' as const },
+    { model: 'google/gemini-embedding-2', backend: 'native' as const },
   ])('the OpenAI key of the environment stays home when the baseUrl is for %j', async (which) => {
     expect((await embed('a', { ...which, baseUrl: named.url })).embedding).toEqual([1, 2]);
     expect(named.requests.map((r) => r.headers.authorization)).toEqual(['Bearer not-needed']);

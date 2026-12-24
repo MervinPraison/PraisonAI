@@ -57,6 +57,22 @@ describe('a parallel loop in a flow', () => {
     expect((await flow(new Parallel([branches[0], async () => 'nothing']))).context.metadata.mode).toBe('new');
   });
 
+  it('a variable or result deleted in a branch or item is gone afterwards', async () => {
+    const remove = async (_: unknown, ctx: WorkflowContext) => { delete ctx.metadata.flag; ctx.stepResults.delete('first'); };
+    const run = async (step: Loop | Parallel) => {
+      const { context } = await new AgentFlow('flow').step('first', async () => 1).addStep(step)
+        .run('go', { variables: { flag: true, other: 1, items } });
+      return [context.metadata.flag, context.metadata.other, context.stepResults.has('first')];
+    };
+    const nothing = async () => 'nothing';
+    const put = async (_: unknown, ctx: WorkflowContext) => { ctx.set('flag', 'back'); };
+    expect(await run(new Parallel([remove, nothing]))).toEqual([undefined, 1, false]);
+    expect(await run(new Loop(remove, { over: 'items', parallel: true }))).toEqual([undefined, 1, false]);
+    expect(await run(new Parallel([nothing, new Parallel([remove, nothing])]))).toEqual([undefined, 1, false]);
+    expect(await run(new Parallel([remove, put]))).toEqual(['back', 1, false]);
+    expect(await run(new Parallel([nothing, nothing]))).toEqual([true, 1, true]);
+  });
+
   describe('with an included workflow, where the last branch or item wins too', () => {
     const write = (value: string) => async (_: unknown, ctx: WorkflowContext) => { ctx.set('mode', value); };
     const writeItem = async (_: unknown, ctx: WorkflowContext) => { ctx.set('mode', ctx.metadata.item); };

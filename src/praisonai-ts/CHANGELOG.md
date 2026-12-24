@@ -185,8 +185,8 @@ Each entry says what is different and what to do if you relied on the old way.
   also leave the prefix off the model name.
 - `praisonai-ts embed --provider` uses that provider. `gemini` used OpenAI before:
   leave the option out to keep that.
-- Embedding models of Google and Cohere need the AI SDK (`npm install ai
-  @ai-sdk/google`). Without it they were sent to OpenAI, which does not have them.
+- Embedding models of Google and Cohere need the AI SDK: `npm install ai`
+  with `@ai-sdk/google` or `@ai-sdk/cohere`. Without it they were sent to OpenAI, which does not have them.
   With `OPENAI_BASE_URL` set they still go to that server.
 - Google's default embedding model is `gemini-embedding-2`, because Google shut
   down `text-embedding-004`. Its vectors have 3072 numbers, not 768, so embed

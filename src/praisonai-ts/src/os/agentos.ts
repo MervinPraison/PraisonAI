@@ -28,7 +28,8 @@
  * client that holds it can continue any session it can name: use ids that
  * cannot be guessed, or set them in your own server. Each agent has its own
  * conversation for a `session_id`, also in a shared `db`, where it is saved
- * under `<agent name>:<session_id>`. Name your agents and keep the names: a
+ * under `<agent name>:<session_id>` (`:` and `%` in the name are saved as `%3A`
+ * and `%25`). Name your agents and keep the names: a
  * renamed agent starts afresh, and agents without a name share theirs.
  * An Agent of your own on that `db` joins the conversation when its `sessionId`
  * is that id. For a separate one, choose a `sessionId` that does not start with
@@ -303,7 +304,7 @@ export class AgentOS implements AgentOSProtocol {
 
                 const validSessionId = session_id === undefined || session_id === null
                     || typeof session_id === 'string' || typeof session_id === 'number';
-                const sessionId = String(session_id ?? '');
+                const sessionId = validSessionId ? String(session_id ?? '') : '';
                 if (!validSessionId || sessionId.length > MAX_SESSION_ID_LENGTH) {
                     return res.status(400).json({
                         error: `session_id must be a string of at most ${MAX_SESSION_ID_LENGTH} characters`,
