@@ -222,53 +222,8 @@ class RecipeHandler:
     
     def _parse_args(self, args: List[str], spec: Dict[str, Any]) -> Dict[str, Any]:
         """Parse command arguments based on spec."""
-        result = {k: v.get("default") for k, v in spec.items()}
-        # Initialize multi-value options as empty lists
-        for k, v in spec.items():
-            if v.get("multi"):
-                result[k] = []
-        positional_keys = [k for k, v in spec.items() if v.get("positional")]
-        positional_idx = 0
-        
-        i = 0
-        while i < len(args):
-            arg = args[i]
-            
-            if arg.startswith("--"):
-                key = arg[2:].replace("-", "_")
-                if key in spec:
-                    if spec[key].get("flag"):
-                        result[key] = True
-                    elif i + 1 < len(args):
-                        # Support multi-value options (--var can be used multiple times)
-                        if spec[key].get("multi"):
-                            result[key].append(args[i + 1])
-                        else:
-                            result[key] = args[i + 1]
-                        i += 1
-                i += 1
-            elif arg.startswith("-") and len(arg) == 2:
-                # Short flag
-                for key, val in spec.items():
-                    if val.get("short") == arg:
-                        if val.get("flag"):
-                            result[key] = True
-                        elif i + 1 < len(args):
-                            if val.get("multi"):
-                                result[key].append(args[i + 1])
-                            else:
-                                result[key] = args[i + 1]
-                            i += 1
-                        break
-                i += 1
-            else:
-                # Positional argument
-                if positional_idx < len(positional_keys):
-                    result[positional_keys[positional_idx]] = arg
-                    positional_idx += 1
-                i += 1
-        
-        return result
+        from ._argspec import parse_spec_args
+        return parse_spec_args(args, spec)
     
     def _parse_agents_spec(self, spec_str: str) -> Dict[str, Dict[str, Any]]:
         """Parse agents specification string.
