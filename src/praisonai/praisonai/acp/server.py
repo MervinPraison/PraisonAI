@@ -38,13 +38,14 @@ _DEFAULT_AGENT_INSTRUCTIONS = (
     "inside the workspace."
 )
 
-_ACCEPTANCE_TEST_GUIDANCE = (
-    "When you write a test or acceptance example, import and call the real "
-    "code under review from the project; every test must exercise that code "
-    "instead of re-implementing or patching it inside the test file. State "
-    "what the test should show on the current code, for example that it must "
-    "fail before the fix and pass after it, and keep any proposed fix "
-    "separate from the test."
+_TEST_GUIDANCE = (
+    "Tests you write must import and call the project's real code, not a copy "
+    "of it; say whether you ran them."
+)
+
+_EVIDENCE_GUIDANCE = (
+    "Base conclusions on the files, logs and tool output: never invent an "
+    "event they do not show, and label anything unproven as an assumption."
 )
 
 
@@ -55,7 +56,7 @@ def _build_agent_instructions(config: ACPConfig) -> str:
     unsaved code or unrun tests as if it had saved or executed them when the
     corresponding tools were filtered out by read-only mode.
     """
-    parts = [_DEFAULT_AGENT_INSTRUCTIONS, _ACCEPTANCE_TEST_GUIDANCE]
+    parts = [_DEFAULT_AGENT_INSTRUCTIONS, _TEST_GUIDANCE, _EVIDENCE_GUIDANCE]
     if not config.can_write():
         parts.append(
             "File writes are disabled in this session, so you cannot save or "
