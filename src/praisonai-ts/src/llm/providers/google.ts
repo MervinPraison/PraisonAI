@@ -17,6 +17,10 @@ import type {
   TokenUsage,
 } from './types';
 import { getEnv } from '../openaiClientOptions';
+import { cutObjectError, readStreamChunk, untilFinished } from '../answer-outcome';
+
+/** Finish reasons that mean Gemini withheld the answer. */
+const BLOCKED_REASONS = new Set(['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY']);
 
 interface GeminiContent {
   role: 'user' | 'model';
@@ -50,10 +54,10 @@ export class GoogleProvider extends BaseProvider {
       const { systemInstruction, contents } = this.formatRequest(options.messages);
       
       const response = await fetch(
-        `${this.baseUrl}/models/${this.modelId}:generateContent?key=${this.apiKey}`,
+        `${this.baseUrl}/models/${this.modelId}:generateContent`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': this.apiKey },
           body: JSON.stringify({
             systemInstruction: systemInstruction ? { parts: [{ text: systemInstruction }] } : undefined,
             contents,
@@ -70,10 +74,7 @@ export class GoogleProvider extends BaseProvider {
       );
 
       if (!response.ok) {
-        const error = await response.json().catch(() => ({}));
-        throw Object.assign(new Error(error.error?.message || `Google API error: ${response.status}`), {
-          status: response.status,
-        });
+        throw await this.apiError(response);
       }
 
       const data = await response.json();
@@ -102,40 +103,43 @@ export class GoogleProvider extends BaseProvider {
         text,
         toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
         usage: this.mapUsage(data.usageMetadata),
-        finishReason: this.mapFinishReason(candidate?.finishReason),
+        finishReason: this.mapFinishReason(candidate?.finishReason, data.promptFeedback?.blockReason),
         raw: data,
       };
-    });
+    }, undefined, options.signal);
   }
 
   async streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>> {
     const self = this;
     const { systemInstruction, contents } = this.formatRequest(options.messages);
     
-    return {
+    return untilFinished<StreamChunk>({
       async *[Symbol.asyncIterator]() {
-        const response = await fetch(
-          `${self.baseUrl}/models/${self.modelId}:streamGenerateContent?key=${self.apiKey}&alt=sse`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              systemInstruction: systemInstruction ? { parts: [{ text: systemInstruction }] } : undefined,
-              contents,
-              generationConfig: {
-                temperature: options.temperature ?? 0.7,
-                maxOutputTokens: options.maxTokens,
-              },
-              tools: options.tools ? self.formatTools(options.tools) : undefined,
-            }),
-            signal: options.signal,
-          }
-        );
+        // Nothing has reached the caller yet, so a failed open can be retried.
+        const response = await self.withRetry(async () => {
+          const response = await fetch(
+            `${self.baseUrl}/models/${self.modelId}:streamGenerateContent?alt=sse`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': self.apiKey },
+              body: JSON.stringify({
+                systemInstruction: systemInstruction ? { parts: [{ text: systemInstruction }] } : undefined,
+                contents,
+                generationConfig: {
+                  temperature: options.temperature ?? 0.7,
+                  maxOutputTokens: options.maxTokens,
+                },
+                tools: options.tools ? self.formatTools(options.tools) : undefined,
+              }),
+              signal: options.signal,
+            }
+          );
 
-        if (!response.ok) {
-          const error = await response.json().catch(() => ({}));
-          throw new Error(error.error?.message || `Google API error: ${response.status}`);
-        }
+          if (!response.ok) {
+            throw await self.apiError(response);
+          }
+          return response;
+        }, undefined, options.signal);
 
         const reader = response.body?.getReader();
         if (!reader) throw new Error('No response body');
@@ -161,6 +165,9 @@ export class GoogleProvider extends BaseProvider {
 
             try {
               const event = JSON.parse(data);
+              if (event.error) {
+                throw Object.assign(new Error(event.error.message || 'Google API error'), { status: event.error.code });
+              }
               const candidate = event.candidates?.[0];
               const usageMetadata: GeminiUsageMetadata | undefined = event.usageMetadata;
               if (!usageSent && usageMetadata) {
@@ -184,23 +191,25 @@ export class GoogleProvider extends BaseProvider {
                 }
               }
               
-              if (candidate?.finishReason) {
+              const blockReason = event.promptFeedback?.blockReason;
+              if (candidate?.finishReason || blockReason) {
                 const terminalUsage = !usageSent && usageMetadata ? usage : undefined;
                 if (terminalUsage) usageSent = true;
                 yield {
-                  finishReason: self.mapFinishReason(candidate.finishReason),
+                  finishReason: self.mapFinishReason(candidate?.finishReason, blockReason),
                   toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
                   usage: terminalUsage,
                 };
               }
             } catch (e) {
               // Skip malformed JSON
+              if (!(e instanceof SyntaxError)) throw e;
             }
           }
         }
         if (!usageSent && usage) yield { usage };
       },
-    };
+    }, readStreamChunk, options.signal);
   }
 
   async generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
@@ -208,10 +217,10 @@ export class GoogleProvider extends BaseProvider {
     
     return this.withRetry(async () => {
       const response = await fetch(
-        `${this.baseUrl}/models/${this.modelId}:generateContent?key=${this.apiKey}`,
+        `${this.baseUrl}/models/${this.modelId}:generateContent`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': this.apiKey },
           body: JSON.stringify({
             systemInstruction: systemInstruction 
               ? { parts: [{ text: `${systemInstruction}\n\nRespond with valid JSON matching this schema:\n${JSON.stringify(options.schema, null, 2)}` }] }
@@ -228,8 +237,7 @@ export class GoogleProvider extends BaseProvider {
       );
 
       if (!response.ok) {
-        const error = await response.json().catch(() => ({}));
-        throw new Error(error.error?.message || `Google API error: ${response.status}`);
+        throw await this.apiError(response);
       }
 
       const data = await response.json();
@@ -239,6 +247,8 @@ export class GoogleProvider extends BaseProvider {
       for (const part of candidate?.content?.parts || []) {
         if (part.text && !part.thought) text += part.text;
       }
+
+      if (candidate?.finishReason === 'MAX_TOKENS') throw cutObjectError(text);
 
       let parsed: T;
       try {
@@ -255,6 +265,13 @@ export class GoogleProvider extends BaseProvider {
         usage: this.mapUsage(data.usageMetadata),
         raw: data,
       };
+    }, undefined, options.signal);
+  }
+
+  private async apiError(response: Response): Promise<Error> {
+    const error = await response.json().catch(() => ({}));
+    return Object.assign(new Error(error.error?.message || `Google API error: ${response.status}`), {
+      status: response.status,
     });
   }
 
@@ -334,12 +351,10 @@ export class GoogleProvider extends BaseProvider {
     };
   }
 
-  private mapFinishReason(reason: string | null): GenerateTextResult['finishReason'] {
-    switch (reason) {
-      case 'STOP': return 'stop';
-      case 'MAX_TOKENS': return 'length';
-      case 'SAFETY': return 'content_filter';
-      default: return 'stop';
-    }
+  private mapFinishReason(reason?: string | null, blockReason?: string): GenerateTextResult['finishReason'] {
+    if (blockReason || BLOCKED_REASONS.has(reason ?? '')) return 'content_filter';
+    if (reason === 'MAX_TOKENS') return 'length';
+    // Such as MALFORMED_FUNCTION_CALL: Gemini stopped without a usable answer.
+    return reason && reason !== 'STOP' ? 'error' : 'stop';
   }
 }

@@ -19,6 +19,7 @@ function streamOf(deltas: any[]): any {
       for (const delta of deltas) {
         yield { choices: [{ delta }] };
       }
+      yield { choices: [{ delta: {}, finish_reason: 'stop' }] };
     },
   };
 }

@@ -1,6 +1,8 @@
 import OpenAI from 'openai';
 import { buildOpenAIClientOptions, resolveOpenAIApiKey, getEnv } from './openaiClientOptions';
 import { Logger } from '../utils/logger';
+import { checkModelRequest } from '../model-harness/guard';
+import { cancelledOr, tokenLimitError, untilFinished } from './answer-outcome';
 import type { ChatCompletionTool, ChatCompletionToolChoiceOption, ChatCompletionMessageParam, ChatCompletionReasoningEffort } from 'openai/resources/chat/completions';
 
 // The API-key check lives in getOpenAIClient(), where the client is actually
@@ -18,6 +20,8 @@ export interface LLMResponse {
             arguments: string;
         };
     }>;
+    /** The provider's finish reason. `length` means `content` was cut at the token limit. */
+    finishReason?: string;
 }
 
 // Using OpenAI's types for compatibility
@@ -161,6 +165,11 @@ export interface OpenAIServiceOptions {
      * ask for usage (`stream_options.include_usage`).
      */
     onUsage?: (usage: unknown) => void;
+    /**
+     * Receives each call's finish reason (`stop`, `length`, `tool_calls`,
+     * `content_filter`, ...), for the calls that return only text.
+     */
+    onFinish?: (finishReason: string) => void;
 }
 
 export const DEFAULT_OPENAI_SERVICE_MODEL = 'gpt-6-luna';
@@ -170,6 +179,60 @@ const REASONING_FAMILY_RE = /^(gpt-5|gpt-6|o1|o3|o4)(?:$|[.-])/i;
 
 function bareOpenAIModel(model: string): string {
     return model.split('/').pop() ?? model;
+}
+
+/**
+ * How current OpenAI models accept function tools on Chat Completions.
+ *
+ * - `effort-none`: only with `reasoning_effort: "none"`.
+ * - `responses-only`: not at all; the model needs the Responses API.
+ *
+ * Checked 24 December 2026 against:
+ * - https://developers.openai.com/api/docs/guides/migrate-to-responses
+ *   ("Starting with GPT-5.4, Chat Completions does not support tool calling
+ *   with `reasoning_effort` values other than `none`.")
+ * - https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra
+ *   (the GPT-6 rules), and https://developers.openai.com/api/docs/models/<id>
+ *   for the efforts each model takes.
+ *
+ * gpt-6.2-sol, gpt-6.2-astra and gpt-6.3-astra are `responses-only` because
+ * they do not take `none`, the one effort the first rule allows. GPT-5.4 is
+ * left out: `none` is already its default.
+ */
+const OPENAI_CHAT_TOOL_RULES: Readonly<Record<string, 'effort-none' | 'responses-only'>> = {
+    'gpt-5.5': 'effort-none',
+    'gpt-5.6': 'effort-none',
+    'gpt-5.6-sol': 'effort-none',
+    'gpt-5.6-terra': 'effort-none',
+    'gpt-5.6-luna': 'effort-none',
+    'gpt-6-sol': 'effort-none',
+    'gpt-6-luna': 'effort-none',
+    'gpt-6-astra': 'responses-only',
+    'gpt-6.1-sol': 'responses-only',
+    'gpt-6.1-terra': 'responses-only',
+    'gpt-6.2-sol': 'responses-only',
+    'gpt-6.2-astra': 'responses-only',
+    'gpt-6.3-astra': 'responses-only',
+};
+
+function chatToolRule(model: string): 'effort-none' | 'responses-only' | undefined {
+    const name = bareOpenAIModel(model).toLowerCase().replace(/-\d{4}-\d{2}-\d{2}$/, '');
+    return Object.prototype.hasOwnProperty.call(OPENAI_CHAT_TOOL_RULES, name) ? OPENAI_CHAT_TOOL_RULES[name] : undefined;
+}
+
+const OPENAI_HOST_RE = /^https?:\/\/(?:[\w-]+\.)?api\.openai\.com(?:[:/]|$)/i;
+
+/**
+ * Reject a tool request that OpenAI's Chat Completions API cannot serve, with
+ * a message that says what to do. Other base URLs are left alone: a gateway
+ * may translate the request to the Responses API itself.
+ */
+export function assertChatToolsSupported(model: string, baseURL: string | undefined): void {
+    if (chatToolRule(model) !== 'responses-only' || !OPENAI_HOST_RE.test(baseURL ?? '')) return;
+    throw new Error(
+        `OpenAI model '${model}' supports tools only through the Responses API, which this SDK does not use yet. ` +
+        `Use a model that supports tools on Chat Completions, such as gpt-6-luna or gpt-6-sol, or remove the tools.`
+    );
 }
 
 export function openaiSamplingParams(
@@ -195,7 +258,9 @@ export function openaiSamplingParams(
         return {};
     }
     if (REASONING_FAMILY_RE.test(bare)) {
-        return {};
+        return hasTools && chatToolRule(bare) === 'effort-none'
+            ? { reasoning_effort: 'none' as ChatCompletionReasoningEffort }
+            : {};
     }
     return { temperature };
 }
@@ -253,7 +318,8 @@ export class OpenAIService {
     }
 
     // Lazy initialization of client
-    private async getClient(): Promise<OpenAI> {
+    private async getClient(hasTools = false): Promise<OpenAI> {
+        checkModelRequest(this.model);
         if (!this.client) {
             // When explicit credentials/transport are supplied, build a
             // dedicated client so they are honoured instead of the shared
@@ -271,11 +337,28 @@ export class OpenAIService {
                 this.client = await getOpenAIClient();
             }
         }
+        if (hasTools) assertChatToolsSupported(this.model, this.client.baseURL);
         return this.client;
     }
 
     private reportUsage(usage: unknown): void {
         if (usage && this.options.onUsage) this.options.onUsage(usage);
+    }
+
+    private reportFinish(finishReason: string | null | undefined): void {
+        if (!finishReason) return;
+        if (this.options.onFinish) this.options.onFinish(finishReason);
+        else if (finishReason === 'length') void Logger.warn(`${this.model}: the answer was cut at the token limit`);
+    }
+
+    /** The chunks of a chat stream; rejects if the stream stops before the answer is finished. */
+    private readStream(stream: AsyncIterable<any>, signal?: AbortSignal): AsyncIterable<any> {
+        return untilFinished(stream, (chunk) => {
+            const choice = chunk.choices?.[0];
+            if (choice?.finish_reason) this.reportFinish(choice.finish_reason);
+            // The usage-only chunk is sent after the answer, so it marks the end too.
+            return { text: choice?.delta?.content, finished: choice?.finish_reason || (!choice && chunk.usage) };
+        }, signal);
     }
 
     /** Ask a stream for its usage only when someone is listening. */
@@ -338,7 +421,7 @@ export class OpenAIService {
             // Convert tools to OpenAI format if provided
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
             
-            const completion = await this.getClient().then(client =>
+            const completion = await this.getClient(Boolean(openAITools?.length)).then(client =>
                 client.chat.completions.create({
                     model: this.model,
                     ...this.samplingParams(temperature, Boolean(openAITools?.length)),
@@ -350,6 +433,8 @@ export class OpenAIService {
             );
 
             this.reportUsage(completion.usage);
+            const finishReason = completion.choices[0]?.finish_reason;
+            this.reportFinish(finishReason);
             const message = completion.choices[0]?.message;
             if (!message) {
                 throw new Error('No response from OpenAI');
@@ -364,6 +449,7 @@ export class OpenAIService {
             
             const response = message.content;
             if (!response) {
+                if (finishReason === 'length') throw tokenLimitError();
                 throw new Error('No content in response from OpenAI');
             }
 
@@ -373,7 +459,7 @@ export class OpenAIService {
         } catch (error) {
             await Logger.stopSpinner(false);
             await Logger.error('Error generating text', error);
-            throw error;
+            throw cancelledOr(error, signal);
         }
     }
 
@@ -394,7 +480,7 @@ export class OpenAIService {
             // Convert tools to OpenAI format if provided
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
             
-            const completion = await this.getClient().then(client =>
+            const completion = await this.getClient(Boolean(openAITools?.length)).then(client =>
                 client.chat.completions.create({
                     model: this.model,
                     ...this.samplingParams(temperature, Boolean(openAITools?.length)),
@@ -406,6 +492,8 @@ export class OpenAIService {
             );
 
             this.reportUsage(completion.usage);
+            const finishReason = completion.choices[0]?.finish_reason;
+            this.reportFinish(finishReason);
             const response = completion.choices[0]?.message;
             if (!response) {
                 throw new Error('No response from OpenAI');
@@ -414,7 +502,8 @@ export class OpenAIService {
             await Logger.stopSpinner(true);
             const result: LLMResponse = {
                 content: response.content || '',
-                role: response.role
+                role: response.role,
+                ...(finishReason ? { finishReason } : {})
             };
             
             // Add tool calls if they exist
@@ -427,7 +516,7 @@ export class OpenAIService {
         } catch (error) {
             await Logger.stopSpinner(false);
             await Logger.error('Error generating chat response', error);
-            throw error;
+            throw cancelledOr(error, signal);
         }
     }
 
@@ -459,7 +548,7 @@ export class OpenAIService {
             // Convert tools to OpenAI format if provided
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
             
-            const client = await this.getClient();
+            const client = await this.getClient(Boolean(openAITools?.length));
             const requestParams = {
                 model: this.model,
                 ...this.samplingParams(temperature, Boolean(openAITools?.length)),
@@ -474,6 +563,7 @@ export class OpenAIService {
                 if (!isUnverifiedStreamError(streamError)) throw streamError;
                 await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
                 const completion = await client.chat.completions.create({ ...requestParams, stream: false }, { signal });
+                this.reportFinish(completion.choices[0]?.finish_reason);
                 const msg = completion.choices[0]?.message;
                 if (msg?.content) onToken(msg.content);
                 if (msg?.tool_calls && onToolCall) {
@@ -485,8 +575,8 @@ export class OpenAIService {
             let fullResponse = '';
             const toolCalls: Record<number, any> = {};
             
-            for await (const chunk of stream) {
-                const delta = chunk.choices[0]?.delta;
+            for await (const chunk of this.readStream(stream, signal)) {
+                const delta = chunk.choices?.[0]?.delta;
                 
                 // Handle content tokens
                 if (delta?.content) {
@@ -527,7 +617,7 @@ export class OpenAIService {
             await Logger.debug('Stream completed successfully');
         } catch (error) {
             await Logger.error('Error in text stream', error);
-            throw error;
+            throw cancelledOr(error, signal);
         }
     }
 
@@ -559,16 +649,21 @@ export class OpenAIService {
                 await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
                 const completion = await client.chat.completions.create({ ...requestParams, stream: false }, { signal });
                 this.reportUsage(completion.usage);
+                const finishReason = completion.choices[0]?.finish_reason;
+                this.reportFinish(finishReason);
                 const content = completion.choices[0]?.message?.content || '';
                 if (content) onToken(content);
+                else if (finishReason === 'length') throw tokenLimitError();
                 return content;
             }
 
             let fullResponse = '';
+            let finishReason: string | undefined;
 
-            for await (const chunk of stream) {
+            for await (const chunk of this.readStream(stream, signal)) {
                 this.reportUsage(chunk.usage);
                 const delta = chunk.choices?.[0]?.delta;
+                finishReason = chunk.choices?.[0]?.finish_reason ?? finishReason;
                 if (delta?.content) {
                     const token = delta.content;
                     fullResponse += token;
@@ -576,11 +671,13 @@ export class OpenAIService {
                 }
             }
 
+            if (!fullResponse && finishReason === 'length') throw tokenLimitError();
+
             await Logger.debug('Chat stream completed');
             return fullResponse;
         } catch (error) {
             await Logger.error('Error in chat stream', error);
-            throw error;
+            throw cancelledOr(error, signal);
         }
     }
 
@@ -611,7 +708,7 @@ export class OpenAIService {
             const openAIMessages = messages.map(convertToOpenAIMessage);
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
 
-            const client = await this.getClient();
+            const client = await this.getClient(Boolean(openAITools?.length));
             const requestParams = {
                 model: this.model,
                 ...this.samplingParams(temperature, Boolean(openAITools?.length)),
@@ -628,22 +725,27 @@ export class OpenAIService {
                 await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
                 const completion = await client.chat.completions.create({ ...requestParams, stream: false }, { signal });
                 this.reportUsage(completion.usage);
+                const finishReason = completion.choices[0]?.finish_reason;
+                this.reportFinish(finishReason);
                 const msg = completion.choices[0]?.message;
                 const content = msg?.content || '';
                 if (content && onToken) onToken(content);
                 return {
                     content,
                     role: msg?.role || 'assistant',
+                    ...(finishReason ? { finishReason } : {}),
                     ...(msg?.tool_calls && msg.tool_calls.length > 0 ? { tool_calls: msg.tool_calls } : {})
                 };
             }
 
             let fullResponse = '';
+            let finishReason: string | undefined;
             const toolCalls: Record<number, any> = {};
 
-            for await (const chunk of stream) {
+            for await (const chunk of this.readStream(stream, signal)) {
                 this.reportUsage(chunk.usage);
                 const delta = chunk.choices?.[0]?.delta;
+                finishReason = chunk.choices?.[0]?.finish_reason ?? finishReason;
                 if (!delta) continue;
 
                 // Stream text deltas as they arrive.
@@ -681,7 +783,8 @@ export class OpenAIService {
 
             const result: LLMResponse = {
                 content: fullResponse,
-                role: 'assistant'
+                role: 'assistant',
+                ...(finishReason ? { finishReason } : {})
             };
             const collected = Object.keys(toolCalls)
                 .map(k => Number(k))
@@ -696,7 +799,7 @@ export class OpenAIService {
             return result;
         } catch (error) {
             await Logger.error('Error in chat stream with tools', error);
-            throw error;
+            throw cancelledOr(error, signal);
         }
     }
 
@@ -715,7 +818,7 @@ export class OpenAIService {
             // Convert tools to OpenAI format if provided
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
             
-            const completion = await this.getClient().then(client =>
+            const completion = await this.getClient(Boolean(openAITools?.length)).then(client =>
                 client.chat.completions.create({
                     model: this.model,
                     ...this.samplingParams(temperature, Boolean(openAITools?.length)),
@@ -730,10 +833,13 @@ export class OpenAIService {
                 throw new Error('No response from OpenAI');
             }
             
+            const finishReason = completion.choices[0].finish_reason;
+            this.reportFinish(finishReason);
             const message = completion.choices[0].message;
             const response: LLMResponse = {
                 content: message.content || '',
-                role: message.role
+                role: message.role,
+                ...(finishReason ? { finishReason } : {})
             };
             
             // Add tool calls if they exist
