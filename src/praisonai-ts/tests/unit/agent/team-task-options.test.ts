@@ -11,6 +11,8 @@ import * as path from 'path';
 import { Agent, AgentTeam, Task, type TeamTask } from '../../../src/index';
 import { runOrder } from '../../../src/agent/team-runner';
 import { ApprovalManager, getApprovalManager, setApprovalManager } from '../../../src/ai/tool-approval';
+import { ModelAnswerError } from '../../../src/llm/answer-outcome';
+import { BudgetExceededError } from '../../../src/tools/registry/types';
 import { Logger } from '../../../src/utils/logger';
 
 let server: TeamModelServer;
@@ -208,6 +210,42 @@ describe('guardrails', () => {
       process, ...quiet,
     });
     expect(await team.start()).toEqual(['good']);
+  });
+});
+
+describe('a task whose model call fails', () => {
+  const build = (over: object, process?: 'parallel') => {
+    const failing = new Agent({ name: 'A', instructions: 'A', llm: 'gpt-4o-mini', verbose: false, stream: false });
+    const a: TeamTask = new Task({ name: 'a', description: 'A.', agent: failing, ...over });
+    const b: TeamTask = new Task({ name: 'b', description: 'B.', agent: agent('B') });
+    return { a, b, failing, team: new AgentTeam({ tasks: [a, b], process, ...quiet }) };
+  };
+  const failWith = (failing: Agent, error: Error) => jest.spyOn(failing, 'start').mockRejectedValue(error);
+
+  it('ends the run, unless the task says to continue', async () => {
+    const strict = build({});
+    failWith(strict.failing, new Error('the model is down'));
+    await expect(strict.team.start()).rejects.toThrow('the model is down');
+    expect(server.seen).toHaveLength(0);
+
+    for (const [over, process] of [[{ onError: 'continue' }], [{ skipOnFailure: true }], [{ onError: 'continue' }, 'parallel']] as const) {
+      const { a, b, failing, team } = build(over, process);
+      failWith(failing, new Error('the model is down'));
+      const results = await team.start();
+      expect(results[0]).toBe('');
+      expect(results[1]).toMatch(/^answer/);
+      expect([a.status, a.result, b.status]).toEqual(['failed', null, 'completed']);
+      expect(errors.mock.calls.join()).toContain('Task "a" failed: the model is down');
+    }
+  });
+
+  it('a cancelled run or a spent budget ends it all the same', async () => {
+    for (const error of [new ModelAnswerError('CANCELLED', 'stopped'), new BudgetExceededError('A', 2, 1)]) {
+      const { failing, team } = build({ onError: 'continue' });
+      failWith(failing, error);
+      await expect(team.start()).rejects.toBe(error);
+    }
+    expect(server.seen).toHaveLength(0);
   });
 });
 

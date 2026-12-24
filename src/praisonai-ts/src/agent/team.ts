@@ -772,7 +772,15 @@ export class AgentTeam {
         } catch (error) {
           entry.status = 'failed';
           task?.markFailed();
-          throw error;
+          // `onError: 'continue'` / `skipOnFailure`: the task fails and the run goes
+          // on, but not when it was cancelled or its budget is spent
+          // (Python `_handle_task_attempt_error`).
+          const { name, message, code } = (error ?? {}) as Partial<Error & { code: unknown }>;
+          const final = code === 'CANCELLED' || name === 'AbortError' || name === 'BudgetExceededError';
+          if (final || !task?.continuesOnDependencyFailure()) throw error;
+          entry.result = '';
+          await Logger.error(`Task "${entry.name}" failed: ${message ?? String(error)}`);
+          return '';
         }
       }
       rejection = undefined;
