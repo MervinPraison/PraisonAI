@@ -76,6 +76,56 @@ def _resolve_shell_word(word: str, env: Dict[str, str], base: Optional[str] = No
     return prefix + path
 
 
+def _respell(pattern: str, env: Dict[str, str], base: Optional[str] = None) -> str:
+    """Spell a rule's pattern the way the words of a command are resolved."""
+    from ..tools.shell_tools import _expand_arg
+
+    kind, colon, rest = pattern.partition(":")
+    words, globs = [], []
+    for word in rest.split(" "):
+        # Resolve only the folders before the first wildcard, so that
+        # ``./*`` never turns into a match-everything ``*``.
+        word = _expand_arg(word, env)
+        glob = _GLOB_RE.search(word)
+        cut = word.rfind("/", 0, glob.start()) + 1 if glob else len(word)
+        words.append(word[:cut])
+        globs.append(word[cut:])
+    resolved = _resolve_shell_words(words, env, base)
+    return kind + colon + " ".join(w + g for w, g in zip(resolved, globs))
+
+
+_GLOB_RE = re.compile(r"[*?[]")
+_NAMED_HOME_RE = re.compile(r"~(?![/ ]|$)")  # ``~user``: a user may be added at any time
+
+
+def _has_any(text: str, *parts: str) -> bool:
+    return any(p in text for p in parts)
+
+
+@lru_cache(maxsize=4096)
+def _respell_cached(pattern: str, home: str, env: tuple) -> str:
+    """:func:`_respell` from no directory: only *home* and *env* can change it."""
+    return _respell(pattern, dict(env))
+
+
+@lru_cache(maxsize=64)
+def _first_texts(patterns: "tuple[str, ...]", home: str, env: tuple) -> "tuple[str, ...]":
+    """Return the texts before the first wildcard, as written and as respelled.
+
+    A target that starts with none of them matches none of *patterns*.
+    """
+    if any(_NAMED_HOME_RE.search(p) for p in patterns):
+        return ("",)
+    spellings = {
+        s for p in patterns
+        for s in (p, _respell_cached(p, home, env if _has_any(p, "$", "%") else ()))
+    }
+    # A derived approval for ``git status *`` covers ``git status`` too.
+    return tuple({
+        os.path.normcase(_GLOB_RE.split(s, maxsplit=1)[0].rstrip(" ")) for s in spellings
+    })
+
+
 def _split_shell_word(word: str, env: Dict[str, str]) -> "tuple[str, str, bool]":
     """Return the flag prefix and expanded rest of *word*, and if that is a path."""
     from ..tools.shell_tools import _expand_arg
@@ -770,16 +820,16 @@ class PermissionManager:
         denials += [a.pattern for a in self._approvals if not a.approved]
         # A word without these is not a path, so it can only match a rule that
         # loses its own slash (``./x``) or is spelled with a variable.
-        has_paths = re.search(r"[/~$%]", command) or any(re.search(r"\./|[$%]", p) for p in denials)
+        has_paths = re.search(r"[/~$%]", command) or _has_any("\n".join(denials), "./", "$", "%")
         if self.workspace_root is None and not (denials and has_paths):
             return None, None
-        from ..tools.shell_tools import _build_subprocess_env, _expand_arg, _expandvars
+        from ..tools.shell_tools import _build_subprocess_env, _expandvars
         from .command_parser import has_unresolvable_expansion, parse_command
 
         cwd, call_env = getattr(self._call, "run", (None, {}))
         rule_env: Dict[str, str] = {}
-        if re.search(r"[$%~]|\.\.|\bcd\b|pushd", command) or any(
-            re.search(r"[$%]", e.pattern) for e in [*self._rules, *self._approvals]
+        if re.search(r"[$%~]|\.\.|\bcd\b|pushd", command) or _has_any(
+            "\n".join([e.pattern for e in [*self._rules, *self._approvals]]), "$", "%"
         ):  # reading the environment is slow, and nothing else needs it
             rule_env = _build_subprocess_env()
         env = {**rule_env, **call_env}
@@ -795,40 +845,46 @@ class PermissionManager:
         # variable hides them from _check_shell_command.
         check_boundary = self.workspace_root is not None and has_unresolvable_expansion(command)
 
-        @lru_cache(maxsize=None)
-        def respell(pattern: str, root: Optional[str]) -> str:
-            kind, colon, rest = pattern.partition(":")
-            words, globs = [], []
-            for word in rest.split(" "):
-                # Resolve only the folders before the first wildcard, so that
-                # ``./*`` never turns into a match-everything ``*``.
-                word = _expand_arg(word, rule_env)
-                glob = re.search(r"[*?[]", word)
-                cut = word.rfind("/", 0, glob.start()) + 1 if glob else len(word)
-                words.append(word[:cut])
-                globs.append(word[cut:])
-            resolved = _resolve_shell_words(words, rule_env, root)
-            return kind + colon + " ".join(w + g for w, g in zip(resolved, globs))
+        def respell(pattern: str, base: Optional[str]) -> str:
+            if base is not None or home is None or _NAMED_HOME_RE.search(pattern):
+                return _respell(pattern, rule_env, base)
+            return _respell_cached(pattern, home, rule_vars if _has_any(pattern, "$", "%") else ())
+
+        respelled: Dict[tuple, list] = {}  # an entry and a directory: its other spellings
 
         def matches(entry: Any, base: Optional[str], *args: Any) -> bool:
             if entry.matches(*args):
                 return True
             if getattr(entry, "is_regex", False) or not re.search(r"[/~$%]", entry.pattern):
                 return False
-            spellings = {respell(entry.pattern, root) for root in (None, base)}
-            return any(replace(entry, pattern=p).matches(*args) for p in spellings if p != entry.pattern)
+            key = (id(entry), base)
+            if key not in respelled:
+                spellings = {respell(entry.pattern, root) for root in {None, base}}
+                respelled[key] = [replace(entry, pattern=p) for p in spellings if p != entry.pattern]
+            return any(e.matches(*args) for e in respelled[key])
+
+        def denies(entry: Any) -> bool:
+            if isinstance(entry, PermissionRule):
+                return entry.action == PermissionAction.DENY
+            return not entry.approved
+
+        def glob_of(entry: Any) -> str:
+            # "" for a regex, or a class whose ``matches`` may be its own.
+            is_glob = type(entry) in (PermissionRule, PersistentApproval) and not getattr(entry, "is_regex", False)
+            return entry.pattern if is_glob else ""
 
         def denied(target: str, written: str, base: Optional[str]) -> Optional[PermissionResult]:
+            if base is None and not os.path.normcase(target).startswith(deny_texts):
+                return None  # no deny can match
             # Same precedence as _check_flat: approvals, then rules by priority.
-            for entry in [*self._approvals, *self._rules]:
+            for entry in entries:
                 is_rule = isinstance(entry, PermissionRule)
                 if is_rule and entry.agent_name and agent and entry.agent_name != agent:
                     continue
                 args = (target,) if is_rule else (target, agent)
                 if not matches(entry, base, *args):
                     continue
-                denies = entry.action == PermissionAction.DENY if is_rule else not entry.approved
-                if not denies or (target == written and entry.matches(*args)):
+                if not denies(entry) or (target == written and entry.matches(*args)):
                     return None  # allowed, or already decided as written
                 if not is_rule and entry.scope == "once":
                     self._approvals.remove(entry)
@@ -846,6 +902,19 @@ class PermissionManager:
             return None
 
         with self._lock:
+            entries = [*self._approvals, *self._rules]
+            patterns = "\n".join([e.pattern for e in entries])
+            rule_vars = tuple(rule_env.items()) if _has_any(patterns, "$", "%") else ()
+            home: Optional[str] = os.path.expanduser("~")
+            deny_texts: "tuple[str, ...]" = ("",)
+            if (
+                "\0" in patterns  # not a path, so the checks below refuse it
+                or _has_any(home, "$", "%", "~")
+                or any(re.search(r"~(?!/)", v) for _, v in rule_vars)
+            ):
+                home = None  # keep nothing: these expand further
+            else:
+                deny_texts = _first_texts(tuple([glob_of(e) for e in entries if denies(e)]), home, rule_vars)
             if self.workspace_root is not None:
                 for ext in self._moved_outside(run):
                     if (res := denied(ext, "", None)) is not None:
