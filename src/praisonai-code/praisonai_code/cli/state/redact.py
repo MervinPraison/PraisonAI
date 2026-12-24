@@ -22,7 +22,7 @@ Design (deliberately lightweight — stdlib only, no new dependencies):
   secret word (``api_key``, ``secret``, ``token``, ``password``, ``access_key``),
   so shapes like ``AWS_SECRET_ACCESS_KEY=…`` and ``STRIPE_SECRET_KEY=…`` are
   caught, not only keys that end in one. The key may be quoted, as in JSON text.
-  In a mapping, the text under such a key is masked and the key is kept.
+  In a mapping, text and long numbers under such a key are masked and the key is kept.
   ``level="strict"`` additionally masks values that look like credentials in a
   broader set of shapes (bearer tokens, PEM private-key blocks) — trading a
   little readability for a stronger guarantee when sharing widely.
@@ -31,9 +31,12 @@ Design (deliberately lightweight — stdlib only, no new dependencies):
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from bisect import bisect_left
+from itertools import accumulate
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 __all__ = ["redact_transcript", "REDACT_LEVELS"]
 
@@ -60,21 +63,32 @@ _SECRET_PATTERNS: Tuple[re.Pattern, ...] = (
     re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),  # JWT
 )
 
-# ``name: value`` / ``name=value`` up to the value, where the name contains a secret
-# word. The name may be quoted, as in JSON text, also with escaped quotes.
+# key=value / key: value where the key *contains* a secret word anywhere
+# (e.g. AWS_SECRET_ACCESS_KEY, STRIPE_SECRET_KEY), not only ends in one.
+_PAIR = re.compile(
+    rf"(?i){_SECRET_KEY}\s*[:=]\s*"
+    # A quoted value is taken up to its closing quote, spaces included. A quote
+    # right after "=" or ":" opens the next value, so it closes nothing.
+    r"(?P<value>(?P<q>['\"])(?:\\.|[:=](?!\s*(?P=q))|(?!(?P=q))[^\r\n\\:=]){8,}\\?(?P=q)"
+    r"|['\"]?[^\s'\"]{8,})"
+)
+
+# The same pairs up to the value, where the name may also be quoted, as in JSON
+# text, with escaped quotes too. ``_name_spans`` finds where the value ends.
 _QUOTE = r"\\{0,3}['\"]"
 _NAME = re.compile(
     rf"(?i)(?:(?P<k>{_QUOTE}){_SECRET_KEY}(?P=k)|{_SECRET_KEY}(?:{_QUOTE})?)\s*[:=]\s*"
 )
-_NAME_LAST = re.compile(rf"(?i){_SECRET_KEY}(?:{_QUOTE})?\s*[:=]\Z")
-_FIELD = re.compile(rf"(?i){_SECRET_KEY}")
+_FIELD = re.compile(rf"(?i){_SECRET_KEY}\s*\Z")
 _OPENER = re.compile(_QUOTE)
-_WORD = re.compile(r"[^\s'\"]{8,}")
-_PLACEHOLDER = re.compile(rf"({_QUOTE})\[redacted:\w+:\d+\]\1")
+_WORD = re.compile(r"[^\s'\"]*")
+_LINE_END = re.compile(r"(?<=\w)[\r\n]")
+_PLACEHOLDER = re.compile(rf"({_QUOTE})\[redacted:(?:secret|path):\d+\]\1")
 # Each quote with the backslashes before it, or the end of the line.
 _QUOTES = {q: re.compile(rf"(?<!\\)(\\*){q}|[\r\n]") for q in "'\""}
-# What may follow a closing quote.
+# What may follow a closing quote, and what may stand before an opening one.
 _SEPARATOR = re.compile(r"[\s,;:)\]}>|&`'\"\\]|\.(?:\s|\Z)|\Z")
+_BEFORE_OPENER = re.compile(r"[\s,(\[{<]")
 _MIN_VALUE = 8
 
 # Extra high-signal shapes only masked under ``strict`` — broader by design, so
@@ -90,13 +104,15 @@ _STRICT_SECRET_PATTERNS: Tuple[re.Pattern, ...] = (
 )
 
 # Absolute POSIX (incl. single-segment like /tmp), drive-letter Windows, and
-# UNC (\\server\share\...) paths. Matched last so secrets embedded in a path
-# are already masked. Ordered longest-shape-first inside the alternation.
+# UNC (\\server\share\...) paths. Matched last, so a path stops where
+# a secret starts. Ordered longest-shape-first inside the alternation.
 _PATH_PATTERN = re.compile(
     r"\\\\[^\s\"'`]+"                # UNC: \\server\share\...
     r"|[A-Za-z]:[\\/][^\s\"'`]+"      # Windows drive: C:\... or C:/...
     r"|/[A-Za-z0-9._\-]+(?:/[^\s\"'`:]*)*"  # POSIX incl. single segment /tmp
 )
+# In rendered JSON each backslash is doubled, so ``dir\\file`` reads like a UNC path.
+_JSON_PATH_PATTERN = re.compile(_PATH_PATTERN.pattern + r"|\\[^\s\"'`]+")
 
 
 class _PlaceholderMap:
@@ -129,73 +145,144 @@ def _collect_registered_secrets() -> List[str]:
     return sorted(values, key=len, reverse=True)
 
 
-def _closing_quote(text: str, start: int, opener: str) -> Optional[Tuple[int, int]]:
-    """Return the span of the quote that closes the value after ``opener``, if any.
+def _quoted_end(text: str, start: int, opener: str) -> Optional[Tuple[int, int]]:
+    """Return where the value after ``opener`` ends, without and with its closing quote.
 
-    A quote after "=" or ":" may close the value or open the next one. It opens the
-    next one if no separator follows. After a secret name it may be either, so the
-    value then runs on to the next closing quote, if there is one.
+    The closing quote is the first one with the same escaping as ``opener``. If that
+    one opens the value of a next pair, this value is not closed.
     """
     level = len(opener) - 1  # backslashes before a quote of this value's own text
-    found = escaped = None
-    part = last = start
+    escaped = None
+    last = start
     for match in _QUOTES[opener[-1]].finditer(text, start):
-        slashes = match.end() - match.start() - 1
         if match.group(1) is None:
             break
+        slashes = len(match.group(1))
         if slashes < level:  # the text that holds this value ends here
-            return found or (match.start(), match.start())
+            return match.start(), match.start()
         span = (match.end() - len(opener), match.end())
+        after_name = text[last:span[0]].rstrip("\\ \t").endswith(("=", ":"))
+        last = match.end()
         if slashes % (2 * level + 2) != level:  # an escaped quote inside the value
-            if not text[last:match.start()].rstrip().endswith(("=", ":")):
+            if not after_name:
                 escaped = span  # closes the value if no other quote does, as in 'C:\\dir\\'
-            last = match.end()
-            continue
-        if found and span[0] - part < _MIN_VALUE:
+        elif after_name and (text.startswith(opener, last) or not _SEPARATOR.match(text, last)):
             break
-        before = text[part:span[0]].rstrip()
-        if before.endswith(("=", ":")):
-            if text.startswith(opener, span[1]) or not _SEPARATOR.match(text, span[1]):
-                break
-            if _NAME_LAST.search(before):
-                found, part = span, span[1]
-                continue
-        return span
-    return found or escaped
+        else:
+            return span
+    return escaped
 
 
-def _value_end(text: str, start: int) -> int:
-    """Return where the value at ``start`` ends, or ``start`` if there is none to mask."""
-    if _PLACEHOLDER.match(text, start):
-        return start
-    opener = _OPENER.match(text, start)
-    inner = opener.end() if opener else start
-    closing = _closing_quote(text, inner, opener.group()) if opener else None
-    if closing:
-        return closing[1] if closing[0] - inner >= _MIN_VALUE else start
-    # Not quoted, or the quote is not closed: one word.
-    word = _WORD.match(text, inner)
-    return word.end() if word else start
+def _is_between(text: str, start: int, end: int, after: int, closed: Set[int]) -> bool:
+    """Whether ``text[start:end]`` stands between two quoted values, and is not one.
+
+    In ``password='my token=' and 'x'`` the quote before "and" closes a value and the
+    quote after it opens one, although "token=" stands before the first.
+    """
+    return (
+        start in closed and _BEFORE_OPENER.match(text, end - 1) is not None
+        and not _SEPARATOR.match(text, after)
+    )
 
 
-def _mask_pairs(text: str, mask: Callable[[str], str]) -> str:
-    """Mask each ``name: value`` pair whose name contains a secret word."""
-    out: List[str] = []
-    done = pos = 0
+def _name_spans(text: str) -> Tuple[List[Tuple[int, int, str]], Set[int]]:
+    """Return the pairs that start at each ``_NAME``, and where closing quotes end.
+
+    Every name is looked at, also inside the value of another pair, so spans may
+    overlap. A value ends at the latest at the next quote like its own, so the
+    text is read a fixed number of times.
+    """
+    spans: List[Tuple[int, int, str]] = []
+    closed: Set[int] = set()
+    pos = word_end = 0
     while match := _NAME.search(text, pos):
-        pos = _value_end(text, match.end())
-        if pos > match.end():
-            out += (text[done:match.start()], mask(text[match.start():pos]))
-            done = pos
+        pos = match.end()
+        if _PLACEHOLDER.match(text, pos):
+            continue
+        opener = _OPENER.match(text, pos)
+        start = opener.end() if opener else pos
+        found = _quoted_end(text, start, opener.group()) if opener else None
+        if found:
+            if found[0] - start < _MIN_VALUE or _is_between(text, start, *found, closed):
+                continue
+            if found[1] > found[0]:
+                closed.add(found[1])
+            spans.append((match.start(), found[1], "secret"))
+        elif start >= word_end:  # else it is part of a word that was read before
+            word_end = _WORD.match(text, start).end()
+            if word_end - start >= _MIN_VALUE:
+                spans.append((match.start(), word_end, "secret"))
+    return spans, closed
+
+
+def _pattern_spans(
+    text: str, closed: Set[int], patterns: List[re.Pattern], chars: Optional[Dict[str, str]] = None
+) -> List[Tuple[int, int, str]]:
+    """Return what ``patterns`` match in ``text``, each in what the ones before it left.
+
+    With ``chars`` the patterns read the text with each character replaced by its
+    entry there; the spans are still those of ``text``.
+    """
+    pieces = [chars[c] for c in text] if chars else text
+    offsets = list(accumulate(map(len, pieces), initial=0))
+    spans: List[Tuple[int, int, str]] = []
+
+    def _note(match: re.Match) -> str:
+        start, end = (bisect_left(offsets, i) for i in match.span())
+        if match.re is _PAIR:
+            value = bisect_left(offsets, match.start("value"))
+            if value + 1 in closed and text[value + 1:value + 2] in ("\r", "\n"):
+                return match.group()  # the quote ends a value and its line
+            if not match.group("q"):  # not closed, so it ends with its line
+                line_end = _LINE_END.search(text, value, end)
+                end = line_end.start() if line_end else end
+            elif _PLACEHOLDER.match(text, value) or _is_between(text, value + 1, end - 1, end, closed):
+                return match.group()
+        category = "path" if match.re in (_PATH_PATTERN, _JSON_PATH_PATTERN) else "secret"
+        spans.append((start, end, category))
+        return ":" * len(match.group())  # like a placeholder, this ends a path or a token
+
+    rest = "".join(pieces)
+    for pattern in patterns:
+        rest = pattern.sub(_note, rest)
+    return spans
+
+
+def _mask_spans(text: str, get: Callable[[str, str], str], strict: bool, as_json: bool) -> str:
+    """Mask everything that ``_pattern_spans`` or ``_name_spans`` finds in ``text``.
+
+    Both read the same text and the result is their union, so what one finds never
+    hides a value from the other. ``as_json`` also reads the text as it looks inside
+    a JSON string, where a value may hold escaped line breaks.
+    """
+    secrets = [_PAIR, *(_STRICT_SECRET_PATTERNS if strict else ())]
+    spans, closed = _name_spans(text)
+    spans += _pattern_spans(text, closed, [*secrets, _JSON_PATH_PATTERN if as_json else _PATH_PATTERN])
+    if as_json:
+        chars = {c: json.dumps(c)[1:-1] for c in set(text)}
+        if any(c != shown for c, shown in chars.items()):
+            spans += _pattern_spans(text, closed, secrets, chars)
+    merged: List[Tuple[int, int, str]] = []
+    for start, end, category in sorted(spans):
+        if merged and start < merged[-1][1]:
+            first, last, other = merged.pop()
+            start, end, category = first, max(end, last), category if category == other else "secret"
+        merged.append((start, end, category))
+    out: List[str] = []
+    done = 0
+    for start, end, category in merged:
+        out += (text[done:start], get(category, text[start:end]))
+        done = end
     return "".join(out) + text[done:]
 
 
 def _is_secret_field(name: Any, value: Any) -> bool:
-    """Whether a mapping entry is a pair that ``_mask_pairs`` would mask as text."""
-    return (
-        isinstance(name, str) and isinstance(value, str) and len(value) >= _MIN_VALUE
-        and _FIELD.fullmatch(name) is not None and not _PLACEHOLDER.fullmatch(f'"{value}"')
-    )
+    """Whether a mapping entry holds a value to mask, by the name rule used for text."""
+    if not isinstance(name, str) or not _FIELD.search(name):
+        return False
+    if isinstance(value, str):
+        return len(value) >= _MIN_VALUE and not _PLACEHOLDER.fullmatch(f'"{value}"')
+    return isinstance(value, (int, float)) and sum(map(str.isdigit, str(value))) >= _MIN_VALUE
 
 
 def _redact_string(
@@ -204,6 +291,7 @@ def _redact_string(
     secrets: List[str],
     paths: List[str],
     strict: bool,
+    as_json: bool,
 ) -> str:
     if not text or not isinstance(text, str):
         return text
@@ -223,17 +311,7 @@ def _redact_string(
 
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(_sub_secret, text)
-    text = _mask_pairs(text, lambda pair: mapper.get("secret", pair))
-
-    if strict:
-        for pattern in _STRICT_SECRET_PATTERNS:
-            text = pattern.sub(_sub_secret, text)
-
-    def _sub_path(match: re.Match) -> str:
-        return mapper.get("path", match.group(0))
-
-    text = _PATH_PATTERN.sub(_sub_path, text)
-    return text
+    return _mask_spans(text, mapper.get, strict, as_json)
 
 
 def _redact_value(
@@ -242,21 +320,30 @@ def _redact_value(
     secrets: List[str],
     paths: List[str],
     strict: bool,
+    as_json: bool,
 ) -> Any:
+    args = (mapper, secrets, paths, strict, as_json)
     if isinstance(value, str):
-        return _redact_string(value, mapper, secrets, paths, strict)
+        return _redact_string(value, *args)
     if isinstance(value, dict):
-        return {
-            _redact_string(k, mapper, secrets, paths, strict): (
-                mapper.get("secret", v) if _is_secret_field(k, v)
-                else _redact_value(v, mapper, secrets, paths, strict)
+        out: Dict[Any, Any] = {}
+        for key, item in value.items():
+            name = base = _redact_string(key, *args)
+            count = 1
+            while name != key and (name in value or name in out):  # keep every entry
+                count += 1
+                name = f"{base} ({count})"
+            out[name] = (
+                mapper.get("secret", str(item)) if _is_secret_field(key, item)
+                else _redact_value(item, *args)
             )
-            for k, v in value.items()
-        }
+        return out
     if isinstance(value, list):
-        return [_redact_value(v, mapper, secrets, paths, strict) for v in value]
+        return [_redact_value(v, *args) for v in value]
     if isinstance(value, tuple):
-        return tuple(_redact_value(v, mapper, secrets, paths, strict) for v in value)
+        return tuple(_redact_value(v, *args) for v in value)
+    if isinstance(value, (int, float)) and any(s in str(value) for s in secrets):
+        return _redact_string(str(value), *args)
     return value
 
 
@@ -264,6 +351,7 @@ def redact_transcript(
     payload: Dict[str, Any],
     level: str = "standard",
     extra_secrets: Optional[List[str]] = None,
+    as_json: bool = False,
 ) -> Dict[str, Any]:
     """Return a redacted copy of a resolved session ``payload``.
 
@@ -279,6 +367,8 @@ def redact_transcript(
             additionally masks bearer tokens and PEM private-key blocks. Any
             other value raises ``ValueError``.
         extra_secrets: Additional literal values to mask (e.g. seeded in tests).
+        as_json: Also mask the pairs that are found once the text is rendered as
+            JSON, where a line break is ``\\n`` and does not end a value.
 
     Raises:
         ValueError: If ``level`` is not one of :data:`REDACT_LEVELS`.
@@ -319,4 +409,4 @@ def redact_transcript(
     paths = _ordered(path_literals)
 
     redacted = copy.deepcopy(payload)
-    return _redact_value(redacted, mapper, secrets, paths, strict)
+    return _redact_value(redacted, mapper, secrets, paths, strict, as_json)

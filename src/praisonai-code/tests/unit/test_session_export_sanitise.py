@@ -6,6 +6,8 @@ plain ``session export <id>`` stays byte-for-byte unchanged.
 """
 
 import json
+import random
+import re
 import time
 
 import pytest
@@ -251,6 +253,12 @@ def test_key_value_secrets_are_masked(line, kept):
     ("password='my secret token=' done", "[redacted:secret:1] done"),
     ("password='my secret token=' user='bob'", "[redacted:secret:1] user='bob'"),
     ('{"password": "my token=", "n": 1}', '{[redacted:secret:1], "n": 1}'),
+    # Text between two quoted values is kept.
+    ("password='my secret token=' followed by 'a note'", "[redacted:secret:1] followed by 'a note'"),
+    ("password='my secret token=' (see 'a note')", "[redacted:secret:1] (see 'a note')"),
+    # The value of each name is masked, also when another value holds the name.
+    (r'token=\"password="two words here" done', "[redacted:secret:1] done"),
+    ('token"=api_key="two words here" done', "[redacted:secret:1] done"),
     # A value may end in "=" or ":".
     ("password='my long passphrase='", "[redacted:secret:1]"),
     ("password='my long passphrase=' done", "[redacted:secret:1] done"),
@@ -267,7 +275,7 @@ def test_quoted_values_are_masked_whole(line, expected):
     ("{'password': 'my long pass=', 'n': 1}", "{[redacted:secret:1], 'n': 1}"),
     (r'{\"api_key\": \"two words here\", \"n\": 1}', r'{[redacted:secret:1], \"n\": 1}'),
     (r'\"token\": \"abcdefgh password=\"hunter2222\"', "[redacted:secret:1] [redacted:secret:2]"),
-    ('"token": "abcdefgh, "password": "hunter2222"', "[redacted:secret:1][redacted:secret:2]"),
+    ('"token": "abcdefgh, "password": "hunter2222"', "[redacted:secret:1]"),
     ("'password=hunter2222'", "'[redacted:secret:1]'"),
     # A literal quote or backslash inside a value that is itself inside a string.
     (r'{\"token\": \"ab\\\"cd efgh\", \"n\": 1}', r'{[redacted:secret:1], \"n\": 1}'),
@@ -292,12 +300,107 @@ def test_json_inside_json_strings_is_masked_whole(value, level):
     assert redact_transcript({"content": text})["content"] == expected
 
 
-def test_text_under_a_secret_name_is_masked_in_mappings():
+def test_values_under_a_secret_name_are_masked_in_mappings():
     source = {"api_key": "two words here", "max_tokens": 4096, "token": "short", "/home/a/b": {"n": 1},
-              "password": "[redacted:secret:7]"}
+              "password": "[redacted:secret:7]", "db password": "hunter2222", "access_token": 12345678,
+              "secret": 1234.56789, "token_hint x": "two words here", "is_token": True, "count": 123456789}
     assert redact_transcript({"metadata": source})["metadata"] == {
         "api_key": "[redacted:secret:1]", "max_tokens": 4096, "token": "short", "[redacted:path:1]": {"n": 1},
-        "password": "[redacted:secret:7]"}
+        "password": "[redacted:secret:7]", "db password": "[redacted:secret:2]",
+        "access_token": "[redacted:secret:3]", "secret": "[redacted:secret:4]",
+        "token_hint x": "two words here", "is_token": True, "count": 123456789}
+
+
+def test_registered_values_are_masked_in_numbers():
+    out = redact_transcript({"metadata": {"pin": 98765, "n": 12}}, extra_secrets=["98765"])
+    assert out["metadata"] == {"pin": "[redacted:secret:1]", "n": 12}
+
+
+@pytest.mark.parametrize("keys", [
+    ["/home/a/b", "[redacted:path:1]"],
+    ["[redacted:path:1]", "/home/a/b"],
+    ["/home/a/b", "[redacted:path:1] (2)", "[redacted:path:1]", "/home/c"],
+])
+def test_mapping_entries_are_all_kept(keys):
+    out = redact_transcript({"metadata": {key: n for n, key in enumerate(keys)}})["metadata"]
+    assert list(out.values()) == list(range(len(keys)))
+    assert not any("/home" in key for key in out)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("password='abc\ndefgh ij' done", "[redacted:secret:1] done"),
+    ("password=hunter2\nnext line", "[redacted:secret:1]\nnext line"),
+    ("password='my secret token='\nnext line", "[redacted:secret:1]\nnext line"),
+    ("see dir\\sub now", "see dir[redacted:path:1] now"),
+])
+def test_text_is_also_read_as_it_looks_in_json(text, expected):
+    assert redact_transcript({"content": [text]}, as_json=True)["content"] == [expected]
+
+
+# The rules before quoted names were recognised, as one pattern each.
+_PLAIN_RULES = [re.compile(rule) for rule in (
+    r"(?i)(?<![A-Za-z0-9_.\-])(?=[A-Za-z0-9_.\-]*(?:api[_-]?key|secret|token|password|access[_-]?key))"
+    r"[A-Za-z0-9_.\-]+\s*[:=]\s*"
+    r"(?:(?P<q>['\"])(?:\\.|[:=](?!\s*(?P=q))|(?!(?P=q))[^\r\n\\:=]){8,}\\?(?P=q)|['\"]?[^\s'\"]{8,})",
+    r"(?i)bearer\s+[A-Za-z0-9._\-]{8,}",
+    r"\\\\[^\s\"'`]+|[A-Za-z]:[\\/][^\s\"'`]+|/[A-Za-z0-9._\-]+(?:/[^\s\"'`:]*)*",
+)]
+
+
+def _plain(text, rules=_PLAIN_RULES):
+    for rule in rules:
+        text = rule.sub("[redacted:x:1]", text)
+    return text
+
+
+def test_what_the_plain_rules_mask_stays_masked():
+    rng = random.Random(8093)
+    parts = [
+        "token", "api_key", "db password", '"password"', r'\"token\"', "user", "=", "=", ": ", " = ", '="', "='",
+        r'=\"', '":', "'", '"', "'", '"', r'\"', r"\'", r'\\\"', "\\", " ", " ", " ", ", ", "\n", "\t", "(", "}", "\u00e9",
+        "\u00a0", " bearer ", "/", "C:\\",
+    ]
+    for _ in range(6000):
+        words, text = [], ""
+        for _ in range(rng.randint(2, 14)):
+            if rng.random() < 0.3:
+                words.append(f"w{len(words):02d}{'xyz' * rng.randint(0, 4)}")
+                text += words[-1]
+            else:
+                text += rng.choice(parts)
+        # Text between two quoted values is kept, which the plain rules do not tell apart.
+        if re.search(r"""[=:]\s*(?=(['"]).*?[\s,(]\1\w)""", text):
+            continue
+        out = redact_transcript({"content": text}, level="strict")["content"]
+        as_json = redact_transcript({"content": {"k": text}}, level="strict", as_json=True)["content"]
+        json_plain = _plain(json.dumps({"k": text}, indent=2), _PLAIN_RULES[:2])
+        for word in words:
+            assert word not in out or word in _plain(text), (word, text)
+            if not re.search(rf"\w\n[^'\"]*{word}", text):  # an unquoted value ends with its line
+                assert word not in as_json["k"] or word in json_plain, (word, text)
+
+
+def test_values_are_masked_and_the_text_around_them_is_kept():
+    rng = random.Random(8093)
+    for _ in range(4000):
+        values, words, parts = [], [], []
+        for n in range(rng.randint(1, 6)):
+            quote = rng.choice("'\"")
+            if rng.random() < 0.5:
+                name = rng.choice(["password", "MY_TOKEN", "client-secret"])
+                new = [f"value{n}{i}zz" for i in range(rng.randint(1, 3))]
+                ending = rng.choice(["", "", "=", ":", " token=", "!"])
+                quoted_name = f"{quote}{name}{quote}" if rng.random() < 0.3 else name
+                parts.append(quoted_name + rng.choice(["=", ": ", " = "]) + quote + " ".join(new) + ending + quote)
+                values += new
+            else:
+                words.append(f"word{n}")
+                parts.append(rng.choice([words[-1], f"{quote}{words[-1]}{quote}", f"name={quote}{words[-1]}{quote}"]))
+        text = rng.choice([" ", ", ", "; ", "\n"]).join(parts)
+        for as_json in (False, True):
+            out = redact_transcript({"content": [text]}, as_json=as_json)["content"][0]
+            assert not [v for v in values if v in out], text
+            assert all(w in out for w in words), text
 
 
 @pytest.mark.parametrize("level", REDACT_LEVELS)
@@ -312,7 +415,8 @@ def test_sanitised_legacy_json_export_is_valid_json(tmp_path, monkeypatch, level
     (folder / "metadata.json").write_text(json.dumps({
         "session_id": "legacy-1", "run_id": "r", "trace_id": "t",
         "created_at": "2026-01-01T00:00:00", "updated_at": "2026-01-01T00:00:00",
-        "config_summary": {"api_key": "two words here", "model": "gpt-4o"},
+        "config_summary": {"api_key": "two words here", "model": "gpt-4o", "db password": "hunter2222",
+                           "password": 12345678, "max_tokens": 4096},
     }))
     (folder / "events.jsonl").write_text(json.dumps(
         {"event": "tool", "message": "password='my long secret' done", "data": {"/home/a/b": "caf\u00e9"}}) + "\n")
@@ -322,8 +426,10 @@ def test_sanitised_legacy_json_export_is_valid_json(tmp_path, monkeypatch, level
     plain = session_resolver.export_session("legacy-1", format="json")
     assert plain == manager.export("legacy-1", format="json")
     out = json.loads(session_resolver.export_session("legacy-1", format="json", redact=True, redact_level=level))
-    assert out["metadata"]["config_summary"] == {"api_key": "[redacted:secret:1]", "model": "gpt-4o"}
-    assert out["events"][0]["message"] == "[redacted:secret:2] done"
+    assert out["metadata"]["config_summary"] == {
+        "api_key": "[redacted:secret:1]", "model": "gpt-4o", "db password": "[redacted:secret:2]",
+        "password": "[redacted:secret:3]", "max_tokens": 4096}
+    assert out["events"][0]["message"] == "[redacted:secret:4] done"
     assert out["events"][0]["data"] == {"[redacted:path:1]": "caf\u00e9"}
 
 
@@ -340,8 +446,9 @@ def test_long_tokens_are_scanned_in_linear_time(text):
     assert time.process_time() - start < 10  # generous; well under a second
 
 
-@pytest.mark.parametrize("unit", ["\\", "\\'", "password=' ", "token='abcdefgh password=' ", "token=\\\"a 'token' "])
+@pytest.mark.parametrize("unit", ["\\", "\\'", "token=", "token=,'token\"=", "password=' ", "token='abcdefgh password=' ", "token=\\\"a 'token' "])
 def test_long_quoted_values_are_scanned_in_linear_time(unit):
     start = time.process_time()
-    redact_transcript({"content": "token='pass " + unit * 50_000})
+    for as_json in (False, True):
+        redact_transcript({"content": "token='pass " + unit * 50_000}, as_json=as_json)
     assert time.process_time() - start < 10  # generous; well under a second

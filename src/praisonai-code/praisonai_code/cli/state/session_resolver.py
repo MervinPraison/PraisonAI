@@ -227,6 +227,7 @@ def export_session(
             content = redact_transcript(
                 {"content": json.loads(content) if is_json else content},
                 level=redact_level,
+                as_json=is_json,
             )["content"]
             if is_json:
                 content = json.dumps(content, indent=2)
