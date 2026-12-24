@@ -116,7 +116,7 @@ Documentation site: the PraisonAIDocs repository, docs/rust/ (Mintlify)
 |--------|---------|-------|
 | `agent/` | `Agent`, `AgentBuilder`; the loop (`run.rs`), its controls (`controls.rs`), events, agent as a tool | Works |
 | `tools/` | `Tool`, `ToolRegistry`, `FunctionTool`; runtime half of `#[tool]` | Works |
-| `llm/` | `LlmProvider`, `OpenAiProvider`, `AnthropicProvider`, `GeminiProvider`, `MockLlmProvider`; the HTTP transport, also used by `embedding/` | Works |
+| `llm/` | `LlmProvider`, `OpenAiProvider` (Chat Completions), `OpenAiResponsesProvider`, `AnthropicProvider`, `GeminiProvider`, `MockLlmProvider`; the HTTP transport, also used by `embedding/` | Works |
 | `failover/` | `FailoverProvider`: several models or keys behind one `LlmProvider` | Works |
 | `sse.rs` | Event-stream parser for `llm/` and `mcp/` | Works |
 | `memory/` | `MemoryAdapter`, in-process conversation history | Works; no long-term backend |
@@ -375,7 +375,7 @@ pub struct Message {
 }
 ```
 
-An agent picks its provider with `provider_for(config)`: `anthropic/…` and `gemini/…` (or `google/…`) models use the vendor's own API, all others and every model behind a configured base URL use `OpenAiProvider`. A new model API is one file with a `Wire` (`llm/driver.rs`), which has the retries, deadlines and streaming.
+An agent picks its provider with `provider_for(config)`: `anthropic/…` and `gemini/…` (or `google/…`) models use the vendor's own API, and OpenAI's models at OpenAI itself use `OpenAiResponsesProvider`, because Chat Completions has no reasoning beside tools from GPT-5.4 on. Every model at another base URL, and models of OpenAI without the Responses API, use `OpenAiProvider`. Code that only wants "this model" calls `provider_for`; `OpenAiProvider::new` always means Chat Completions. The effort is sent only if it is set, so `gpt-6-luna` reasons beside tools at its default, `medium`; `OpenAiProvider` has to send `none` there, and both send `none` beside a custom temperature unless an effort is set. A new model API is one file with a `Wire` (`llm/driver.rs`), which has the retries, deadlines and streaming.
 
 `LlmConfig` (for all of them, or `AgentBuilder::llm_config`) has the model, key, base URL, sampling options, and:
 
@@ -737,6 +737,7 @@ praisonai/src/config.rs           # Inline tests
 praisonai/tests/*.rs                   # Integration tests, one binary per topic
 praisonai-cli/tests/*.rs               # Run the built binary against local servers
 praisonai/examples/real_agent_test.rs  # Real LLM run (needs OPENAI_API_KEY)
+praisonai/examples/openai_responses_check.rs  # Before a release: the Responses API (needs OPENAI_API_KEY)
 ```
 
 CI runs `cargo test --workspace` on Linux, macOS and Windows, and `cargo clippy -- -D warnings` for `praisonai-cli` and `praisonai-derive`, on every PR that touches `src/praisonai-rust/` (`.github/workflows/praisonai-rust-tests.yml`). `praisonai` still has Clippy warnings, so check there that you add none. CI does not run `cargo fmt --check`, because some files are not formatted; do not reformat them along with other changes.
@@ -932,7 +933,7 @@ use praisonai::workflows::{AgentFlow, Route, Parallel, Loop, Repeat, Process, St
 use praisonai::tools::{Tool, ToolRegistry, ToolResult, ToolDefinition};
 
 // LLM
-use praisonai::llm::{AnthropicProvider, GeminiProvider, LlmProvider, LlmResponse, Message, MockLlmProvider, OpenAiProvider, Role};
+use praisonai::llm::{AnthropicProvider, GeminiProvider, LlmProvider, LlmResponse, Message, MockLlmProvider, OpenAiProvider, OpenAiResponsesProvider, Role};
 
 // Memory
 use praisonai::memory::{Memory, MemoryAdapter, ConversationHistory};
@@ -957,6 +958,7 @@ use praisonai::error::{Error, LlmErrorKind, Result};
 | #[tool] macro | `praisonai-derive/src/lib.rs` |
 | LlmProvider | `praisonai/src/llm/mod.rs` |
 | OpenAiProvider | `praisonai/src/llm/openai.rs` |
+| OpenAiResponsesProvider | `praisonai/src/llm/responses/` |
 | AnthropicProvider | `praisonai/src/llm/anthropic.rs`, its schema rules in `anthropic/schema.rs` |
 | GeminiProvider | `praisonai/src/llm/gemini.rs` |
 | Provider for a model name | `praisonai/src/llm/route.rs` |
