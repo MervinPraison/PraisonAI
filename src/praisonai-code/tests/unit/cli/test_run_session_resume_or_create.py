@@ -508,6 +508,11 @@ def test_explicit_session_creation_persists_and_resumes(monkeypatch, tmp_path, m
 
     monkeypatch.setattr(run_cmd, "_try_attach_runtime", lambda *args, **kwargs: False)
     monkeypatch.setattr(run_cmd, "_maybe_autostart_runtime", lambda *args, **kwargs: None)
+    # Title in this process: a detached one would escape the test's patches.
+    monkeypatch.setattr(
+        "praisonai_code.cli.utils.detached.spawn_detached_python",
+        lambda *args, **kwargs: False,
+    )
     monkeypatch.setattr(
         "praisonai_code.llm.credentials.ensure_configured_or_onboard",
         lambda *args, **kwargs: "gpt-4o-mini",
