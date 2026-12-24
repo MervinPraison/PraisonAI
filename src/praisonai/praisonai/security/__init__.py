@@ -41,6 +41,8 @@ class SecurityConfig:
     Applied to a private :class:`~praisonaiagents.hooks.HookRegistry` per host
     instance rather than the process-global registry, so independent hosts or
     tenants cannot leak ``extra_patterns`` or audit sinks into one another.
+    Hosts that leave ``audit_log_path`` unset share ``~/.praisonai/audit.jsonl``,
+    whose entries do not name the host; give each its own path to keep them apart.
 
     ``block_threshold`` is the lowest finding level that blocks. A match of an
     ``extra_patterns`` entry alone is a "medium" finding, so the default "high"
