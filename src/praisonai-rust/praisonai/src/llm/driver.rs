@@ -1,0 +1,418 @@
+//! The part of a model call that is the same for every model API: attempts,
+//! deadlines, retries, dropping what a server refuses, and reading a stream.
+//!
+//! What differs is a [`Wire`]. A provider is a [`Driver`] for its wire.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use reqwest::header::CONTENT_TYPE;
+use reqwest::Response;
+use serde_json::{Map, Value};
+
+use super::endpoint::{read_whole, timed_out, Deadline, Endpoint};
+use super::failure::{failure_from_error, find_error, redact, sanitize, ResponseMeta};
+use super::http::{reply_too_large, transport_failure, Service, MAX_REPLY_BYTES};
+use super::retry::with_retries;
+use super::{
+    events_from_response, LlmConfig, LlmEvent, LlmEventStream, LlmRequest, LlmResponse, Role,
+};
+use crate::error::{self, Error, LlmErrorKind, LlmFailure};
+use crate::sse::{SseDecoder, SseEvent};
+
+/// One model API: how to ask, and how to read the answer.
+///
+/// Everything here is about JSON. Network, time and repetition are the
+/// [`Driver`]'s.
+pub(super) trait Wire: Send + Sync + 'static {
+    /// Where it is and how to sign in.
+    const SERVICE: &'static Service;
+
+    /// What to change when a server refuses a parameter that the caller did not
+    /// ask for.
+    const FALLBACKS: &'static [Fallback] = &[];
+
+    /// The same for what a server refuses in one conversation. It is not
+    /// remembered: the next request is sent unchanged again.
+    const REPAIRS: &'static [Fallback] = &[];
+
+    /// Codes of failures of the model, not of the request, after which the same
+    /// request is sent once more. Such a reply may cost money, so it is not
+    /// done where retries are off.
+    const SENT_ONCE_MORE: &'static [&'static str] = &[];
+
+    /// Builds up a streamed reply.
+    type Stream: StreamReader;
+
+    /// The path below the base URL. May depend on the model and on streaming.
+    fn path(config: &LlmConfig, stream: bool) -> Vec<String>;
+
+    /// The query of a streamed call, if the API needs one.
+    const STREAM_QUERY: Option<(&'static str, &'static str)> = None;
+
+    /// The request, or why it cannot work. `endpoint` tells who gets it.
+    fn body(
+        config: &LlmConfig,
+        request: LlmRequest<'_>,
+        endpoint: &Endpoint,
+        stream: bool,
+    ) -> Result<Value, LlmFailure>;
+
+    /// Read a complete reply. `may_be_empty`: the model is answering tool
+    /// results and may have nothing to add.
+    fn read(body: &[u8], may_be_empty: bool) -> Result<LlmResponse, LlmFailure>;
+}
+
+/// Builds up a reply from stream events.
+pub(super) trait StreamReader: Send + 'static {
+    /// `may_be_empty`: see [`Wire::read`].
+    fn new(may_be_empty: bool) -> Self;
+
+    /// Add the data of one event and report what is new in it. Events that say
+    /// nothing, such as a ping, give no events. Named `error` events do not get
+    /// here.
+    fn apply(&mut self, data: &Value) -> Result<Vec<LlmEvent>, LlmFailure>;
+
+    /// Whether the model said it is done, so that only usage can still follow.
+    /// A connection that ends before that was cut.
+    fn is_done(&self) -> bool;
+
+    /// Whether nothing at all follows, as after `[DONE]`, so that there is no
+    /// need to wait for the connection to close.
+    fn is_over(&self) -> bool {
+        false
+    }
+
+    /// The whole reply, once the stream has ended properly.
+    fn complete(&mut self) -> Result<LlmResponse, LlmFailure>;
+}
+
+/// A parameter that some servers or models refuse although the caller did not
+/// ask for it, and what to send instead. Names cannot tell which ones do: an
+/// Azure deployment may have any name, and new models drop old parameters.
+pub(super) struct Fallback {
+    /// Any of these in the message of an `InvalidRequest` failure means this.
+    pub signs: &'static [&'static str],
+    /// Changes the request. Returns false if there was nothing to change.
+    pub change: fn(&LlmConfig, &mut Map<String, Value>) -> bool,
+}
+
+/// Calls the model API `W`.
+pub(super) struct Driver<W> {
+    pub config: LlmConfig,
+    /// Which of [`Wire::FALLBACKS`] the server has turned out to need.
+    needed: Vec<AtomicBool>,
+    wire: PhantomData<W>,
+}
+
+/// Everything about a call that is the same for each attempt.
+pub(super) struct Call {
+    pub endpoint: Endpoint,
+    pub body: Value,
+    /// Whether the model is answering tool results and may have nothing to add.
+    may_be_empty: bool,
+}
+
+impl<W: Wire> Driver<W> {
+    /// The HTTP client is picked per request, from the runtime that runs it, so
+    /// a provider built in sync code works under any runtime.
+    pub fn new(config: LlmConfig) -> Self {
+        Self {
+            config,
+            needed: W::FALLBACKS
+                .iter()
+                .map(|_| AtomicBool::new(false))
+                .collect(),
+            wire: PhantomData,
+        }
+    }
+
+    /// One call for a whole reply, with retries.
+    pub async fn respond(&self, request: LlmRequest<'_>) -> error::Result<LlmResponse> {
+        let call = self.prepare(request, false)?;
+        let reply = with_retries(self.config.max_retries, self.config.timeout, |limit| {
+            let (call, deadline) = (&call, Deadline::after(limit));
+            self.negotiate(&call.body, deadline, move |body| async move {
+                let parse = |bytes: &[u8]| W::read(bytes, call.may_be_empty);
+                call.endpoint.call(&body, deadline, parse).await
+            })
+        })
+        .await;
+        reply.map_err(|failure| call.endpoint.sanitize(failure).into())
+    }
+
+    /// Returns once the first event has arrived. Failures before that point
+    /// are retried and returned here; later ones end the stream with an error.
+    pub async fn respond_events(&self, request: LlmRequest<'_>) -> error::Result<LlmEventStream> {
+        let call = &self.prepare(request, true)?;
+        let events = with_retries(self.config.max_retries, self.config.timeout, |limit| {
+            let deadline = Deadline::after(limit);
+            self.negotiate(&call.body, deadline, move |body| async move {
+                self.open_stream(call, &body, deadline).await
+            })
+        })
+        .await;
+        events.map_err(|failure| call.endpoint.sanitize(failure).into())
+    }
+
+    /// Check the settings and build the request. Fails before any network use.
+    pub fn prepare(&self, request: LlmRequest<'_>, stream: bool) -> Result<Call, LlmFailure> {
+        let path = W::path(&self.config, stream);
+        let mut endpoint = Endpoint::of(
+            W::SERVICE,
+            self.config.base_url.as_deref(),
+            &path.iter().map(String::as_str).collect::<Vec<_>>(),
+            self.config.api_key.as_deref(),
+            self.config.connect_timeout,
+        )?;
+        if let (true, Some((name, value))) = (stream, W::STREAM_QUERY) {
+            endpoint.add_query(name, value);
+        }
+        Ok(Call {
+            body: W::body(&self.config, request, &endpoint, stream)?,
+            endpoint,
+            may_be_empty: (request.messages.last()).is_some_and(|m| m.role == Role::Tool),
+        })
+    }
+
+    /// Send `body` with `send`, and again with each of [`Wire::FALLBACKS`] that the
+    /// answer calls for. What was learned is used from the start next time. All
+    /// of it shares the `deadline`; once that is over, the answer stands.
+    pub async fn negotiate<T, Fut>(
+        &self,
+        body: &Value,
+        deadline: Deadline,
+        send: impl Fn(Value) -> Fut,
+    ) -> Result<T, LlmFailure>
+    where
+        Fut: Future<Output = Result<T, LlmFailure>>,
+    {
+        let mut body = body.clone();
+        let change = |fallback: &Fallback, body: &mut Value| {
+            let body = body.as_object_mut();
+            body.is_some_and(|body| (fallback.change)(&self.config, body))
+        };
+        for (fallback, needed) in W::FALLBACKS.iter().zip(&self.needed) {
+            if needed.load(Ordering::Relaxed) {
+                change(fallback, &mut body);
+            }
+        }
+        let mut may_send_again = self.config.max_retries > 0;
+        // Ends, because each change can be made only once.
+        loop {
+            let failure = match send(body.clone()).await {
+                Err(LlmFailure {
+                    code: Some(code),
+                    no_retry: false,
+                    ..
+                }) if may_send_again
+                    && W::SENT_ONCE_MORE.contains(&code.as_str())
+                    && !deadline.left().is_zero() =>
+                {
+                    may_send_again = false;
+                    continue;
+                }
+                Err(failure) if failure.kind == LlmErrorKind::InvalidRequest => failure,
+                result => return result,
+            };
+            let named = |fallback: &Fallback| {
+                let message = &failure.message;
+                fallback.signs.iter().any(|sign| message.contains(*sign))
+            };
+            let mut changed = false;
+            for repair in W::REPAIRS {
+                changed |= named(repair) && change(repair, &mut body);
+            }
+            // Repairs come first and alone: their signs are more precise, and
+            // what is changed below is changed for good.
+            if !changed {
+                for (fallback, needed) in W::FALLBACKS.iter().zip(&self.needed) {
+                    if named(fallback) && change(fallback, &mut body) {
+                        needed.store(true, Ordering::Relaxed);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed || deadline.left().is_zero() {
+                return Err(failure);
+            }
+        }
+    }
+
+    /// One attempt at a stream, up to and including its first event: until
+    /// then nothing was handed out, so the attempt can still be repeated.
+    ///
+    /// The `deadline` is for the headers. The first event may take longer, as long as
+    /// the server shows that it is alive (`stream_idle_timeout`).
+    async fn open_stream(
+        &self,
+        call: &Call,
+        body: &Value,
+        deadline: Deadline,
+    ) -> Result<LlmEventStream, LlmFailure> {
+        let sent = call.endpoint.send(body, deadline, "response headers");
+        let response = sent.await?;
+
+        // Some servers ignore `stream` and send the whole reply.
+        let is_json = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().contains("json"));
+        if is_json {
+            let parse = |bytes: &[u8]| W::read(bytes, call.may_be_empty);
+            let reply = deadline.enforce("complete reply", read_whole(response, parse));
+            let reply = reply.await.map_err(|f| redact(f, call.endpoint.key()))?;
+            return Ok(events_from_response(reply));
+        }
+
+        let mut events = EventReader::<W::Stream> {
+            meta: ResponseMeta::new(&response),
+            response,
+            idle_timeout: self.config.stream_idle_timeout,
+            key: call.endpoint.key().map(str::to_string),
+            // The size of the whole stream is limited too, see `read`.
+            decoder: SseDecoder::new(MAX_REPLY_BYTES),
+            received: 0,
+            finished_at: None,
+            reply: W::Stream::new(call.may_be_empty),
+            pending: VecDeque::new(),
+            ended: false,
+        };
+        let first = events.advance().await;
+        let first = first.map_err(|failure| redact(failure, call.endpoint.key()))?;
+        events.ended = matches!(first, LlmEvent::Completed(_));
+        let rest = futures::stream::unfold(events, |mut events| async move {
+            let event = events.next().await?;
+            Some((event.map_err(Error::from), events))
+        });
+        Ok(Box::pin(
+            futures::stream::once(futures::future::ready(Ok(first))).chain(rest),
+        ))
+    }
+}
+
+/// Reads a response body as model events.
+struct EventReader<S> {
+    meta: ResponseMeta,
+    response: Response,
+    idle_timeout: Duration,
+    key: Option<String>,
+    decoder: SseDecoder,
+    /// Bytes so far.
+    received: usize,
+    /// When the finish reason was seen.
+    finished_at: Option<Instant>,
+    reply: S,
+    pending: VecDeque<LlmEvent>,
+    ended: bool,
+}
+
+/// How long to wait for the usage chunk once the reply itself is complete.
+const USAGE_GRACE: Duration = Duration::from_secs(5);
+
+impl<S: StreamReader> EventReader<S> {
+    /// The next event, or `None` after `Completed` or an error.
+    async fn next(&mut self) -> Option<Result<LlmEvent, LlmFailure>> {
+        if self.ended {
+            return None;
+        }
+        let event = self.advance().await;
+        self.ended = matches!(event, Err(_) | Ok(LlmEvent::Completed(_)));
+        Some(event.map_err(|failure| sanitize(failure, self.key.as_deref())))
+    }
+
+    async fn advance(&mut self) -> Result<LlmEvent, LlmFailure> {
+        let event = self.read().await;
+        event.map_err(|failure| self.meta.stamp(failure))
+    }
+
+    async fn read(&mut self) -> Result<LlmEvent, LlmFailure> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Ok(event);
+            }
+            if self.reply.is_over() {
+                return self.reply.complete().map(LlmEvent::Completed);
+            }
+            if let Some(event) = self.decoder.next_event() {
+                if event.data.trim() == "[DONE]" {
+                    return self.reply.complete().map(LlmEvent::Completed);
+                }
+                self.apply(&event)?;
+                continue;
+            }
+
+            // With a finish reason the reply is whole. Not every server sends
+            // `[DONE]` or closes the connection after it, and some go on with
+            // keep-alive comments, so this wait does not start over.
+            let done = self.reply.is_done();
+            let limit = if done {
+                let since = self.finished_at.get_or_insert_with(Instant::now).elapsed();
+                self.idle_timeout.min(USAGE_GRACE).saturating_sub(since)
+            } else {
+                self.idle_timeout
+            };
+            match tokio::time::timeout(limit, self.response.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    self.received = self.received.saturating_add(chunk.len());
+                    if self.received > MAX_REPLY_BYTES || self.decoder.push(&chunk).is_err() {
+                        return Err(reply_too_large());
+                    }
+                }
+                Ok(Ok(None)) => match self.decoder.finish() {
+                    Some(event) if event.data.trim() == "[DONE]" => {
+                        return self.reply.complete().map(LlmEvent::Completed)
+                    }
+                    // Anything else unreadable is an event cut in half.
+                    Some(event) if event.name == "error" || is_json(&event.data) => {
+                        self.apply(&event)?
+                    }
+                    _ if done => return self.reply.complete().map(LlmEvent::Completed),
+                    _ => {
+                        return Err(LlmFailure::new(
+                            LlmErrorKind::Connection,
+                            "the stream ended before the reply was complete",
+                        ))
+                    }
+                },
+                _ if done => return self.reply.complete().map(LlmEvent::Completed),
+                Ok(Err(error)) => return Err(transport_failure(error)),
+                Err(_) => return Err(timed_out(limit, "stream data")),
+            }
+        }
+    }
+
+    fn apply(&mut self, event: &SseEvent) -> Result<(), LlmFailure> {
+        if event.data.trim().is_empty() {
+            return Ok(());
+        }
+        let is_error = event.name == "error";
+        let chunk: Value = match serde_json::from_str(&event.data) {
+            Ok(chunk) => chunk,
+            Err(_) if is_error => event.data.as_str().into(),
+            Err(e) => {
+                return Err(LlmFailure::new(
+                    LlmErrorKind::InvalidResponse,
+                    format!("a stream event is not valid JSON: {e}"),
+                ))
+            }
+        };
+        if is_error {
+            return Err(failure_from_error(
+                find_error(&chunk).unwrap_or(&chunk),
+                None,
+            ));
+        }
+        self.pending.extend(self.reply.apply(&chunk)?);
+        Ok(())
+    }
+}
+
+fn is_json(text: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+}

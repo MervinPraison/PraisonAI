@@ -252,7 +252,7 @@ def _approval_end(token, decision: Any = None, error: Optional[BaseException] = 
     if decision is None:
         approved, reason, approver, modified = False, f"approval failed: {error}", None, False
     else:
-        approved = bool(getattr(decision, "approved", False))
+        approved = getattr(decision, "approved", False) is True
         reason = getattr(decision, "reason", None)
         approver = getattr(decision, "approver", None)
         modified = bool(getattr(decision, "modified_args", None))

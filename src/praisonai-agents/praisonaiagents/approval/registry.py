@@ -571,7 +571,7 @@ class ApprovalRegistry:
         scope = getattr(decision, "scope", "once")
         if scope not in ("session", "always"):
             return
-        if not decision.approved:
+        if decision.approved is not True:
             return
 
         # In-memory "this session" grants are keyed per Agent instance
@@ -864,7 +864,8 @@ class ApprovalRegistry:
                 decision = stale
                 return stale
 
-            if decision.approved:
+            decision = self._validate_backend_decision(decision)
+            if decision.approved is True:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
             self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id)
             return decision
@@ -957,7 +958,8 @@ class ApprovalRegistry:
                 decision = stale
                 return stale
 
-            if decision.approved:
+            decision = self._validate_backend_decision(decision)
+            if decision.approved is True:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
             self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id)
             return decision
@@ -968,6 +970,13 @@ class ApprovalRegistry:
         finally:
             if _trace is not None:
                 _approval_end(_trace, decision)
+
+    @staticmethod
+    def _validate_backend_decision(decision: ApprovalDecision) -> ApprovalDecision:
+        # Keep compatible decision objects, including their backend metadata.
+        if isinstance(getattr(decision, "approved", None), bool):
+            return decision
+        return ApprovalDecision(approved=False, reason="Invalid approval decision from backend")
 
     @staticmethod
     def _reject_if_stale(request: ApprovalRequest, deadline: Optional[float] = None) -> Optional[ApprovalDecision]:

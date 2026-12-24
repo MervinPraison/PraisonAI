@@ -10,7 +10,7 @@ no real waits). The assertions are engine-neutral:
 * the next turn works and sends a valid history.
 
 Cells that fail today are listed in ``KNOWN`` with the checks they fail, and xfail
-only if exactly those fail: whoever fixes one removes its entry.
+only if exactly those fail: whoever fixes one removes its entry. None does today.
 """
 
 import asyncio
@@ -21,6 +21,7 @@ import struct
 import threading
 import warnings
 from dataclasses import replace
+from functools import partial
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -28,7 +29,8 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.config import LLMConfig
-from praisonaiagents.llm.llm import LLM
+from praisonaiagents.llm.llm import LLM, LLMResponseError
+from praisonaiagents.llm.openai_client import check_stream_end
 from tests.unit.contract import test_chat_path_contract as base
 from tests.unit.contract.test_chat_path_contract import REQUESTS, _tool_outputs, stub  # noqa: F401  (fixture)
 
@@ -86,6 +88,30 @@ def _cut(body):
     return "\n\n".join(kept).replace('"hello"', '"hel"') + "\n\n"
 
 
+def _unmarked(ending=None, newline="\n"):
+    """End a complete chat stream without finish_reason or [DONE], as some compatible servers do.
+
+    *ending* changes the list of chunks, which has no usage or finish chunk either.
+    """
+    def edit(body):
+        if not body.startswith("data: "):
+            return body  # not a stream
+        chunks = [json.loads(e[len("data: "):]) for e in body.split("\n\n") if e.startswith("data: {")]
+        chunks = [c for c in chunks if c["choices"] and not c["choices"][0]["finish_reason"]]
+        if ending:
+            ending(chunks)
+        return "".join(f"data: {json.dumps(c)}\n\n" for c in chunks).replace("\n", newline)
+    return edit
+
+
+def _usage_on_last_content(chunks):
+    chunks[-1]["usage"] = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+
+
+def _empty_choices_last(chunks):
+    chunks.append(dict(chunks[-1], choices=[]))
+
+
 class _QuickServer(ThreadingHTTPServer):
     def serve_forever(self, poll_interval=0.01):  # shutdown() waits for one poll, 0.5s by default
         super().serve_forever(poll_interval)
@@ -110,6 +136,8 @@ class _FaultyHandler(base._Handler):
             self.connection.close()  # no FIN first, so the client sees a reset
             return
         if isinstance(action, tuple):
+            if isinstance(action[1], str):
+                return self._send(*action, "text/html")
             return self._send(action[0], json.dumps(action[1]))
         rfile, self.rfile = self.rfile, io.BytesIO(raw)  # the stub reads the body itself
         try:
@@ -144,6 +172,9 @@ def _agent(route, url, monkeypatch, fallbacks, **kwargs):
         # The client uses /responses only when it knows of no base URL. Hide it there;
         # the openai SDK still reads OPENAI_BASE_URL, so the requests stay local.
         monkeypatch.setattr("praisonaiagents.llm.openai_client._env_base_url", lambda: None)
+        # The shared client is cached by that hidden URL: drop the one for an earlier stub.
+        monkeypatch.setattr("praisonaiagents.llm.openai_client._global_client", None)
+        monkeypatch.setattr("praisonaiagents.llm.openai_client._global_client_params", None)
     return Agent(name="c", instructions="hi", output="silent",
                  llm=LLMConfig(model=model, fallback_models=others if fallbacks else None), **kwargs)
 
@@ -201,32 +232,25 @@ CASES = {  # name: (fault, outcome, how often the tool runs; None = agent withou
     "two_models_down": (_only_last_model_up, RECOVERS, None),
     "stream_cut": (_always(_cut), FAILS, None),
     "error_in_200": (_always(_status(200, {"error": {"message": "upstream exploded", "code": 502}})), FAILS, None),
+    "html_in_200": (_always((200, "<html>captive portal</html>")), FAILS, None),
     "malformed_args": (_once(_edit(ARGS, '{"query": ')), RECOVERS, 0),
     "non_object_args": (_once(_edit(ARGS, "[1, 2]")), RECOVERS, 0),
+    "null_args": (_once(_edit(ARGS, "null")), RECOVERS, 0),
     "tool_raises": (_always(None), RECOVERS, 1),
     "empty_reply": (_always(_edit("hello", "")), EMPTY, None),
     "401": (_always(_status(401)), FAILS, None),
 }
 
 # Expected failures, as (case, modes, routes): (failing checks, reason).
-KNOWN = {
-    ("500_forever_after_tool", "stream", "litellm_chat"): ("outcome", "the error text is streamed as the answer"),
-    ("stream_cut", "stream", "native_chat native_responses"): ("outcome", "half an answer is reported as complete"),
-    ("error_in_200", "stream", "native_chat litellm_chat native_responses"):
-        ("outcome answered", "an error body is an empty answer"),
-    ("error_in_200", "chat achat", "native_responses"): ("outcome", "an error body is an empty answer"),
-    ("non_object_args", "chat", "native_chat litellm_chat native_responses"):
-        ("outcome tool_seen answered", "the turn aborts in the loop guard"),
-    ("non_object_args", "stream", "native_chat litellm_chat native_responses"):
-        ("outcome tool_seen", "the turn aborts in the loop guard"),
-    ("empty_reply", "stream", "native_chat litellm_chat native_responses"): ("answered", "the user message stays unanswered"),
-}
+KNOWN = {}
 
 
 def _cells():
     for case in CASES:
         for mode in ["stream"] if case == "stream_cut" else MODES:
             for route in ROUTES:
+                if (case, route) == ("stream_cut", "native_chat"):
+                    continue  # a custom server may never mark the end: test_unmarked_stream
                 known = [value for (name, modes, routes), value in KNOWN.items()
                          if name == case and mode in modes.split() and route in routes.split()]
                 yield pytest.param(case, mode, route, *(known or [("", "")]), id=f"{case}-{mode}-{route}")
@@ -277,3 +301,85 @@ def test_failure_contract(server, monkeypatch, case, mode, route, known):
     assert set(failed) == set(expected.split()), failed or f"fixed, remove it from KNOWN: {reason}"
     if failed:
         pytest.xfail(reason)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+@pytest.mark.parametrize("ending,marked", [(_usage_on_last_content, True), (_empty_choices_last, True), (None, False)],
+                         ids=["usage_on_last_content", "empty_choices_last", "no_marker"])
+@pytest.mark.parametrize("with_tool", [False, True], ids=["text", "tool"])
+@pytest.mark.parametrize("mode,route", [("achat", "native_chat"), ("stream", "native_chat"),
+                                        ("stream", "native_responses")])  # the last one has no custom base URL
+def test_unmarked_stream(server, monkeypatch, caplog, mode, route, with_tool, ending, marked, newline):
+    """Without any end marker a custom server's reply is kept with a warning; OpenAI's own was cut."""
+    ran = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        ran.append(query)
+        return "found it"
+
+    agent = _agent(route, server, monkeypatch, fallbacks=False, tools=[lookup] if with_tool else None)
+    if mode == "achat":
+        monkeypatch.setattr(agent, "achat", partial(agent.achat, stream=True))
+    turn = _turn(agent, mode, _always(_unmarked(ending, newline)), "go")
+    if marked or route == "native_chat":
+        assert (turn.text, turn.error, len(REQUESTS), len(ran)) == ("hello", None, 1 + with_tool, int(with_tool))
+        assert ("without a finish_reason" in caplog.text) == (not marked)
+    elif with_tool:  # nothing was shown yet, so the turn is sent again without streaming
+        assert (turn.text, turn.error, len(ran)) == ("hello", None, 1), "the cut tool call must not run too"
+        assert [bool(req.get("stream")) for _, req in REQUESTS] == [True, False, False]
+    else:
+        assert "cut before it finished" in str(turn.error)
+
+
+@pytest.mark.parametrize("base_url", ["https://api.openai.com/v1", None])
+def test_cut_stream_raises_for_openai_only(base_url):
+    chunk = SimpleNamespace(choices=[SimpleNamespace(delta=None, finish_reason=None)], usage=None)
+    with pytest.raises(LLMResponseError, match="cut before"):
+        check_stream_end([chunk], SimpleNamespace(base_url=base_url))
+    check_stream_end([chunk], SimpleNamespace(base_url="http://localhost:8000/v1"))
+
+
+@pytest.mark.parametrize("fault,route", [(_cut, "litellm_chat"),
+                                         (_status(200, {"error": {"message": "boom"}}), "native_chat"),
+                                         (_status(200, {"error": {"message": "boom"}}), "litellm_chat")])
+def test_achat_that_streams_reports_a_broken_stream(server, monkeypatch, fault, route):
+    agent = _agent(route, server, monkeypatch, fallbacks=False)
+    monkeypatch.setattr(agent, "achat", partial(agent.achat, stream=True))
+    turn = _turn(agent, "achat", _always(fault), "go")
+    assert not turn.text and turn.error is not None
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+@pytest.mark.parametrize("status", ["cancelled", "in_progress", "queued"])
+def test_unfinished_responses_result_is_a_failure(server, monkeypatch, mode, status):
+    def unfinished(body):
+        return json.dumps(dict(json.loads(body), status=status, output=[]))
+
+    turn = _turn(_agent("native_responses", server, monkeypatch, fallbacks=False), mode, _always(unfinished), "go")
+    assert status in str(turn.error)
+    assert [path for path, _ in REQUESTS] == ["/responses"], "a request the provider accepted is not sent again"
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+@pytest.mark.parametrize("item_status", ["completed", None, "in_progress"])
+def test_finished_output_marked_in_progress_is_accepted(server, monkeypatch, mode, item_status):
+    """Some gateways never update the status of the response; an unfinished item is still a failure."""
+    def unfinished(body):
+        reply = json.loads(body)
+        return json.dumps(dict(reply, status="in_progress",
+                               output=[dict(item, status=item_status) for item in reply["output"]]))
+
+    ran = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        ran.append(query)
+        return "found it"
+
+    agent = _agent("native_responses", server, monkeypatch, fallbacks=False, tools=[lookup])
+    turn = _turn(agent, mode, _always(unfinished), "go")
+    if item_status == "in_progress":
+        assert turn.error is not None and not ran
+    else:
+        assert (turn.text, turn.error, ran) == ("hello", None, ["x"])
