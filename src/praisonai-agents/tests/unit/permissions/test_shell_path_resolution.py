@@ -220,3 +220,61 @@ def test_cwd_boundary_follows_links_before_dotdot(linked):
             assert f.read() == "SECRET"  # the command would start in ``outside``
         assert denied(pm, command="cat secret", cwd=cwd)
     assert not denied(pm, command="ls", cwd="sub/..")
+
+
+@pytest.mark.parametrize("command, cwd, refused", [
+    # Relative paths start from the directory the command runs in.
+    ("cat ../note", "sub", False),
+    ("cat $UP/note", "sub", False),
+    ("echo x > ../note", "sub", False),
+    ("cat ../../outside/secret", "sub", True),
+    ("cat $UP/../outside/secret", "sub", True),
+    ("echo x > ../../outside/new", "sub", True),
+    ("cat up/f", "sub", True),
+    ("cat $HERE/up/f", "sub", True),
+    # Absolute and home paths do not depend on it.
+    ("cat {ws}/note", "sub", False),
+    ("cat {outside}/secret", "sub", True),
+    ("cat ~/public", "sub", True),
+    # Without one, they start from the workspace.
+    ("cat sub/../note", None, False),
+    ("cat ../note", None, True),
+    ("cat up/f", None, False),
+    ("cat sub/up/f", None, True),
+])
+def test_workspace_check_starts_from_the_run_directory(linked, monkeypatch, command, cwd, refused):
+    monkeypatch.setenv("UP", "..")
+    monkeypatch.setenv("HERE", ".")
+    monkeypatch.setenv("PRAISONAI_SHELL_ENV_ALLOWLIST", "UP,HERE")
+    pm = linked.manager(("bash:*", ALLOW), ("write:*", ALLOW), ("external_dir:*", DENY), workspace=True)
+    command = command.format(ws=linked.ws, outside=linked.outside)
+    full = f"{linked.ws}/{cwd}" if cwd else None
+    assert (pm.check("bash:" + command, cwd=full).action == DENY) is refused
+    assert pm.is_denied("bash:" + command, cwd=full) is refused
+    assert denied(pm, command=command, **({"cwd": cwd} if cwd else {})) is refused
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_agent_reads_up_from_a_subfolder(linked, is_async):
+    (Path(linked.ws) / "note").write_text("INSIDE")
+    (Path(linked.outside) / "deep" / "f").write_text("OUTSIDE")
+    agent = Agent(name="a", instructions="x", tools=[execute_command], approval=True)
+    agent._permission_manager = linked.manager(("external_dir:*", DENY), workspace=True)
+
+    def run(command):
+        arguments = {"command": command, "cwd": "sub"}
+        if is_async:
+            return asyncio.run(agent.execute_tool_async("execute_command", arguments))
+        return agent.execute_tool("execute_command", arguments)
+
+    assert run("cat ../note")["stdout"].strip() == "INSIDE"
+    for command in ("cat ../../outside/secret", "cat up/f"):
+        assert run(command).get("permission_denied"), command
+
+
+def test_home_run_directory_is_expanded(linked):
+    (Path(linked.home) / "link").symlink_to(Path(linked.outside) / "deep", target_is_directory=True)
+    pm = linked.manager((f"bash:cat {linked.outside}/*", DENY))
+    assert pm.check("bash:cat link/../secret", cwd="~").action == DENY
+    pm = linked.manager(("external_dir:*", DENY), workspace=True)
+    assert pm.check("bash:cat ./public", cwd="~").action == DENY

@@ -501,10 +501,12 @@ class PermissionManager:
         )
         if prefix is not None:
             command = target[len(prefix):]
+            if cwd:
+                cwd = os.path.expanduser(cwd)
             resolved = self._check_resolved_paths(prefix, command, agent, cwd)
             if resolved is not None:
                 return resolved
-            structured = self._check_shell_command(prefix, command, agent)
+            structured = self._check_shell_command(prefix, command, agent, cwd)
             if structured is not None:
                 return structured
             return self._check_flat(target, agent)
@@ -734,7 +736,7 @@ class PermissionManager:
                                 path == "/" and "/" not in resolved.args
                             ):
                                 continue
-                            ext = self._external_dir_target(path)
+                            ext = self._external_dir_target(path, cwd)
                             if ext is not None:
                                 targets.append((ext, ""))
                     for target, written in targets:
@@ -757,7 +759,7 @@ class PermissionManager:
         return paths
 
     def _check_shell_command(
-        self, prefix: str, command: str, agent: Optional[str]
+        self, prefix: str, command: str, agent: Optional[str], cwd: Optional[str] = None
     ) -> Optional[PermissionResult]:
         """Command-structure-aware check for a shell command target.
 
@@ -833,7 +835,7 @@ class PermissionManager:
             # ``external_dir:`` sub-target (default ``ask``).
             if self.workspace_root is not None:
                 for path in self._boundary_paths(op):
-                    ext = self._external_dir_target(path)
+                    ext = self._external_dir_target(path, cwd)
                     if ext is not None:
                         sub_targets.append(ext)
 
@@ -878,12 +880,13 @@ class PermissionManager:
             reason="All shell sub-operations allowed",
         )
 
-    def _external_dir_target(self, path: str) -> Optional[str]:
+    def _external_dir_target(self, path: str, cwd: Optional[str] = None) -> Optional[str]:
         """Return an ``external_dir:<parent>/*`` target if *path* escapes root.
 
         Resolves *path* (``~``, ``$VARS``, ``..``) against ``workspace_root``
         using the shared ``path_safety`` containment logic. In-workspace paths
-        return ``None`` so existing flows are unaffected.
+        return ``None`` so existing flows are unaffected. With *cwd*, a relative
+        path starts from there instead of from the root.
         """
         if self.workspace_root is None:
             return None
@@ -901,6 +904,8 @@ class PermissionManager:
             )
             return fail_closed
         try:
+            if cwd:
+                path = resolve_path(path, cwd)
             if resolve_within_root(path, self.workspace_root) is not None:
                 return None
             resolved = resolve_path(path, self.workspace_root)
