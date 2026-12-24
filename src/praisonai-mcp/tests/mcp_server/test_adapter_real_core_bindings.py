@@ -169,7 +169,7 @@ def _bind_ok(module: str, attr: str, **kwargs):
     "attr,kwargs",
     [
         ("transcribe", {"audio": "x", "model": "whisper-1", "language": None}),
-        ("speech", {"text": "hi", "model": "tts-1", "voice": "alloy"}),
+        ("speech", {"text": "hi", "voice": "alloy"}),
         ("apply_guardrail", {"content": "x", "guardrail_name": "default"}),
         ("ocr", {"document": "x", "model": "gpt-4o"}),
         ("a2a_send", {"target_agent": "url", "message": "hi"}),

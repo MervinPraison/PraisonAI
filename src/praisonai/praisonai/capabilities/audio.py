@@ -211,7 +211,7 @@ async def atranscribe(
 
 def speech(
     text: str,
-    model: str = "tts-1",
+    model: Optional[str] = None,
     voice: str = "alloy",
     response_format: str = "mp3",
     speed: float = 1.0,
@@ -226,7 +226,7 @@ def speech(
     
     Args:
         text: Text to convert to speech
-        model: Model name (e.g., "tts-1", "tts-1-hd", "elevenlabs/...")
+        model: Model name (default: "openai/gpt-audio-1.5")
         voice: Voice name (e.g., "alloy", "echo", "fable", "onyx", "nova", "shimmer")
         response_format: "mp3", "opus", "aac", "flac", "wav", "pcm"
         speed: Speed multiplier (0.25-4.0)
@@ -247,6 +247,13 @@ def speech(
         ...     f.write(result.audio)
     """
     import litellm
+    from praisonaiagents.llm.speech import default_speech_model, speech as _speech
+
+    model = model or default_speech_model(
+        kwargs.get("base_url") or api_base,
+        provider=kwargs.get("custom_llm_provider"),
+        compatible="tts-1",
+    )
     
     call_kwargs = {
         'model': model,
@@ -265,9 +272,9 @@ def speech(
     call_kwargs.update(kwargs)
     
     if metadata:
-        call_kwargs['metadata'] = metadata
+        call_kwargs['metadata'] = dict(metadata)  # LiteLLM adds to it
     
-    response = litellm.speech(**call_kwargs)
+    response = _speech(litellm, **call_kwargs)
     
     # Get audio content
     audio_content = response.content if hasattr(response, 'content') else bytes(response)
@@ -282,7 +289,7 @@ def speech(
 
 async def aspeech(
     text: str,
-    model: str = "tts-1",
+    model: Optional[str] = None,
     voice: str = "alloy",
     response_format: str = "mp3",
     speed: float = 1.0,
@@ -298,6 +305,13 @@ async def aspeech(
     See speech() for full documentation.
     """
     import litellm
+    from praisonaiagents.llm.speech import aspeech as _aspeech, default_speech_model
+
+    model = model or default_speech_model(
+        kwargs.get("base_url") or api_base,
+        provider=kwargs.get("custom_llm_provider"),
+        compatible="tts-1",
+    )
     
     call_kwargs = {
         'model': model,
@@ -316,9 +330,9 @@ async def aspeech(
     call_kwargs.update(kwargs)
     
     if metadata:
-        call_kwargs['metadata'] = metadata
+        call_kwargs['metadata'] = dict(metadata)  # LiteLLM adds to it
     
-    response = await litellm.aspeech(**call_kwargs)
+    response = await _aspeech(litellm, **call_kwargs)
     
     audio_content = response.content if hasattr(response, 'content') else bytes(response)
     
