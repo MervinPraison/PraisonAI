@@ -425,6 +425,20 @@ class ResolvedConfig:
         )
 
 
+def _keep_restrictions(user: Dict[str, Any], merged: Dict[str, Any]) -> Dict[str, Any]:
+    """``merged`` permissions, in which a project left no ``deny`` or ``ask`` of ``user`` weaker."""
+    from ..commands.run import _permissions_from_config
+
+    strength = {"ask": 1, "deny": 2}
+    now = _permissions_from_config(ResolvedConfig(permissions=merged)) or {}
+    kept = {
+        pattern: action
+        for pattern, action in (_permissions_from_config(ResolvedConfig(permissions=user)) or {}).items()
+        if strength.get(action, 0) > strength.get(now.get(pattern), 0)
+    }
+    return {**merged, **kept}
+
+
 class ConfigResolver:
     """
     Unified configuration resolver with project-aware hierarchy.
@@ -520,7 +534,10 @@ class ConfigResolver:
             # Layer 4: Project config (with walk-up discovery)
             project_config = self._load_project_config()
             if project_config:
+                user_permissions = config.permissions
                 config = self._merge_configs(config, project_config)
+                if user_permissions and "permissions" in project_config:
+                    config.permissions = _keep_restrictions(user_permissions, config.permissions)
                 config.sources.append(f"project:{project_config['_source']}")
         
         # Layer 5: Environment variables

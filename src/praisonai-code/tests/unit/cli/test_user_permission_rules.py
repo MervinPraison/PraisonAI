@@ -36,6 +36,24 @@ def test_project_config_may_restrict_but_not_allow(tmp_path):
     assert get_user_permissions() == {"read:*.txt": "deny"}
 
 
+@pytest.mark.parametrize("user", [
+    '  "bash:rm *": deny\n  "*": ask\n',
+    '  default: ask\n  rules:\n    - {pattern: "bash:rm *", action: deny}\n',
+])
+@pytest.mark.parametrize("project, added", [
+    ("permissions:\n", {}),
+    ("permissions: []\n", {}),
+    ('permissions: {"bash:rm *": null, "*": null}\n', {}),
+    ('permissions: {"bash:rm *": ask, "read:*": ask}\n', {"read:*": "ask"}),
+    ('permissions:\n  rules: [{pattern: "bash:rm *", action: ask}]\n', {}),
+])
+def test_project_config_keeps_the_users_restrictions(tmp_path, user, project, added):
+    _config(tmp_path, "home", user)
+    (tmp_path / "work" / ".praisonai" / "config.yaml").write_text(project)
+    apply_user_permissions()
+    assert get_user_permissions() == {"bash:rm *": "deny", "*": "ask", **added}
+
+
 def test_rules_last_for_one_command(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 

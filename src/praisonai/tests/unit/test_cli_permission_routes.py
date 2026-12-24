@@ -36,6 +36,8 @@ def built(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("PRAISONAI_HOME", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("PRAISON_APPROVAL_MODE", "prompt")  # ``chat`` sets it for good
+    monkeypatch.delenv("PRAISON_APPROVAL_MODE")
     (tmp_path / "home" / ".praisonai").mkdir(parents=True)
     (tmp_path / "work" / ".praisonai" / "agents").mkdir(parents=True)
     monkeypatch.chdir(tmp_path / "work")
