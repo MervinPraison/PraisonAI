@@ -8129,12 +8129,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # A cancel or a budget stop is not a streaming failure: no fallback request.
                     self._rollback_chat_history_to(chat_history_length)
                     raise
-                except KeyboardInterrupt:
-                    # Ctrl-C inside a tool: a provider would refuse the calls without
-                    # a reply in every later turn. Finished rounds stay.
-                    if _round_open:
-                        self._rollback_chat_history_to(chat_history_length)
-                    raise
                 except Exception as e:
                     if _open_llm_call is not None:
                         _trace, _started = _open_llm_call
@@ -8158,6 +8152,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         chunk_size = max(1, len(tokens) // 20)
                         for i in range(0, len(tokens), chunk_size):
                             yield "".join(tokens[i:i + chunk_size])
+                except BaseException:
+                    # Ctrl-C or an exit inside a tool: a provider would refuse the calls
+                    # without a reply in every later turn. Finished rounds stay.
+                    if _round_open:
+                        self._rollback_chat_history_to(chat_history_length)
+                    raise
                 finally:
                     close_stream = getattr(provider_stream, "close", None)
                     if callable(close_stream):
