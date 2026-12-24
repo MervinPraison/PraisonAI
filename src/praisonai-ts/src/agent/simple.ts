@@ -2737,7 +2737,7 @@ export class Agent {
     if (scope && !scope.branch) return this.runTurn(prompt, previousResult, onToken, signal, onEvent, options);
     await this.initDbSession();
     const persist = this.dbAdapter !== undefined && this.autoPersist;
-    if (persist) await this.persistMessage('user', prompt);
+    const askedAt = Date.now();
 
     // runTurn() replays this.messages AND appends the prompt itself, so the
     // user message goes into history only AFTER the call — pushing it first
@@ -2745,7 +2745,12 @@ export class Agent {
     const response = await this.runTurn(prompt, previousResult, onToken, signal, onEvent, options);
     if (!scope) this.messages.push({ role: 'user', content: prompt }, { role: 'assistant', content: response });
 
-    if (persist) await this.persistMessage('assistant', response);
+    // Saved together once there is an answer: a question saved on its own would
+    // come back with the next restore as if it still had to be answered.
+    if (persist) {
+      await this.persistMessage('user', prompt, askedAt);
+      await this.persistMessage('assistant', response);
+    }
     return response;
   }
 
@@ -3941,7 +3946,7 @@ export class Agent {
   /**
    * Persist a message to the database
    */
-  private async persistMessage(role: 'user' | 'assistant' | 'system' | 'tool', content: string): Promise<void> {
+  private async persistMessage(role: 'user' | 'assistant' | 'system' | 'tool', content: string, createdAt = Date.now()): Promise<void> {
     if (!this.dbAdapter) return;
     
     try {
@@ -3951,7 +3956,7 @@ export class Agent {
         runId: this.runId,
         role,
         content,
-        createdAt: Date.now()
+        createdAt
       };
       await this.dbAdapter.saveMessage(message);
     } catch (error) {

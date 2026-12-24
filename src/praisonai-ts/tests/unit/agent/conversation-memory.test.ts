@@ -91,6 +91,15 @@ describe('conversation memory', () => {
     expect(a.getHistory()).toEqual([]);
   });
 
+  it.each(Object.entries(ENTRY_POINTS))('%s() saves nothing of a failed turn', async (_name, turn) => {
+    const db = new SqliteDbAdapter({ filename: ':memory:' });
+    await turn(agent({ db, sessionId: 's' }), 'failed').catch(() => undefined);
+    expect(await db.getMessages('s')).toEqual([]);
+
+    await turn(agent({ db, sessionId: 's' }), 'next');
+    expect(talk(server.requests[server.requests.length - 1])).toEqual(['user: next']);
+  });
+
   it('restores the saved session once when the first turns overlap', async () => {
     const db = new SqliteDbAdapter({ filename: ':memory:' });
     await db.saveMessage({ id: '1', sessionId: 's', role: 'user', content: 'old', createdAt: 1 });
