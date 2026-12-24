@@ -155,6 +155,52 @@ describe('retry after a failed model call', () => {
     expect(paid).toBe(1);
     expect(server.requests).toHaveLength(4);
   });
+
+  it('stops waiting for the next try when the run is cancelled', async () => {
+    server.script({ status: 429 });
+    const controller = new AbortController();
+    const agent = agentWith({ retry: { maxRetries: 2, baseDelay: 30, maxDelay: 30 }, stream: false });
+    // The warning is written just before the wait begins.
+    const warn = jest.spyOn(Logger, 'warn').mockImplementation(async () => { setTimeout(() => controller.abort(), 5); });
+    const started = Date.now();
+    await expect(agent.chat('x', undefined, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    warn.mockRestore();
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(agent.lastStopReason).toBe('cancelled');
+    expect(server.requests).toHaveLength(1);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+});
+
+describe('a run cancelled before it starts', () => {
+  it.each([true, false])('does not call a model object (stream: %s)', async (stream) => {
+    const generateText = jest.fn(async () => ({ text: 'late', finishReason: 'stop' }));
+    const model: any = {
+      providerId: 'fake',
+      modelId: 'm',
+      generateText,
+      streamText: async () => (async function* () { yield await generateText(); })(),
+    };
+    const agent = agentWith({ llm: model, stream });
+    await expect(agent.chat('x', undefined, AbortSignal.abort())).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(generateText).not.toHaveBeenCalled();
+    expect(agent.lastStopReason).toBe('cancelled');
+  });
+});
+
+describe('running out of tool rounds', () => {
+  it.each([true, false])('says max_steps with a model object too (stream: %s)', async (stream) => {
+    const reply = { text: '', toolCalls: [{ id: 'c1', type: 'function', function: { name: 'pay', arguments: '{}' } }] };
+    const model: any = {
+      providerId: 'fake',
+      modelId: 'm',
+      generateText: async () => reply,
+      streamText: async () => (async function* () { yield reply; })(),
+    };
+    const agent = agentWith({ ...payTool, llm: model, stream, maxIterations: 2 });
+    await expect(agent.chat('go')).rejects.toThrow(/maximum tool-call iterations/);
+    expect(agent.lastStopReason).toBe('max_steps');
+  });
 });
 
 describe('guardrail retry', () => {

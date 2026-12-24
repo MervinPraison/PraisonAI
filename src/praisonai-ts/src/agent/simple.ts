@@ -1,4 +1,5 @@
 import { stopReasonFor } from './finish-reason';
+import { cancelledOr } from '../llm/answer-outcome';
 import { isSchemaObject, toJsonSchema as convertSchema, toToolParameters } from '../schema/to-json-schema';
 import { OpenAIService } from '../llm/openai';
 import { timerDelay } from '../utils/timers';
@@ -869,8 +870,18 @@ function resolveRetryConfig(retry: boolean | AgentRetryConfig | undefined): Reso
   };
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, timerDelay(ms)));
+/** Wait for `ms`, or until `signal` aborts. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const wake = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', wake);
+      resolve();
+    };
+    const timer = setTimeout(wake, timerDelay(ms));
+    signal?.addEventListener('abort', wake, { once: true });
+  });
 }
 
 function normaliseToolChoice(
@@ -2204,7 +2215,8 @@ export class Agent {
     try {
       // Restore previous messages from DB
       const history = await this.dbAdapter.getMessages(this.sessionId, this.historyLimit);
-      if (history.length > 0) {
+      // dbInitialized: setHistory() was called while the rows were being read.
+      if (history.length > 0 && !this.dbInitialized) {
         this.messages = history.map(m => ({
           role: m.role,
           content: m.content
@@ -2788,6 +2800,7 @@ export class Agent {
         // The retry repeats the failed model call only. A cancelled run is not
         // a transient failure.
         () => !abortSignal?.aborted && turn.transcript.canRepeatModelCall(),
+        abortSignal,
       );
       const reflected = await this.applyReflection(turn, response, signal);
       try {
@@ -2991,7 +3004,7 @@ export class Agent {
     }
   }
 
-  private async withRetry<T>(fn: () => Promise<T>, canRetry: () => boolean): Promise<T> {
+  private async withRetry<T>(fn: () => Promise<T>, canRetry: () => boolean, signal?: AbortSignal): Promise<T> {
     const cfg = this.retryConfig;
     if (!cfg) return fn();
     let attempt = 0;
@@ -3005,7 +3018,8 @@ export class Agent {
         const jitter = delay * cfg.jitterRatio * Math.random();
         attempt++;
         await Logger.warn(`Agent ${this.name}: retrying after a transient error (attempt ${attempt}/${cfg.maxRetries})`);
-        await sleep((delay + jitter) * 1000);
+        // Cancelled while waiting: the next try reports it without calling the model.
+        await sleep((delay + jitter) * 1000, signal);
       }
     }
   }
@@ -3315,6 +3329,8 @@ export class Agent {
       // Use AI SDK backend for non-OpenAI providers
       if (this._useAISDKBackend) {
         const backend = await this.getBackend();
+        // A model object may not look at the signal itself.
+        if (abortSignal?.aborted) throw cancelledOr(undefined, abortSignal);
 
         if (tools && tools.length > 0) {
           // Tools survive on every provider: format once (provider-agnostic
@@ -3413,6 +3429,7 @@ export class Agent {
           }
 
           if (continueConversation && iterations >= maxIterations) {
+            turn.stopReason = 'max_steps';
             await Logger.warn(`Reached maximum iterations (${maxIterations}) for tool calls`);
             throw new Error(
               `Agent ${this.name}: reached maximum tool-call iterations (${maxIterations}) without a final answer. ` +
@@ -4028,6 +4045,8 @@ export class Agent {
     }
 
     this.messages = restored;
+    // The history given here is the conversation: a later restore must not replace it.
+    this.dbInitialized = true;
     // Replacing the conversation invalidates any cached answers keyed by prompt
     // alone: a repeat prompt must be re-evaluated against the restored history,
     // not served the previous conversation's response.

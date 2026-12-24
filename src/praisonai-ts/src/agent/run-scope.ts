@@ -118,9 +118,17 @@ export function createAsyncStore<T>(): AsyncStore<T> | null {
  */
 let seeds: AsyncStore<{ agent: object; seed?: number }> | null | undefined;
 const fallbackSeeds = new WeakMap<object, number>();
+/** Copies of an agent, and the original whose model client writes their requests. */
+const seedOwners = new WeakMap<object, object>();
+
+/** `copy` sends its requests through the model client of `original`. */
+export function shareTurnSeed(copy: object, original: object): void {
+  seedOwners.set(copy, seedOwners.get(original) ?? original);
+}
 
 export function withTurnSeed<R>(agent: object, seed: number | undefined, fn: () => Promise<R>): Promise<R> {
   if (seed === undefined && !seeds?.getStore()) return fn();
+  agent = seedOwners.get(agent) ?? agent;
   if (seeds === undefined) seeds = createAsyncStore();
   if (seeds) return seeds.run({ agent, seed }, fn);
   if (seed === undefined) return fn();

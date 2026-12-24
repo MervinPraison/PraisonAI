@@ -2,6 +2,7 @@
 import * as http from 'http';
 import type { AddressInfo } from 'net';
 import { Agent, AgentOS } from '../../../src';
+import { forkAgent } from '../../../src/agent/fork';
 import { Handoff } from '../../../src/agent/handoff';
 
 // The repo-wide openai mock would answer without a request being made.
@@ -167,6 +168,25 @@ describe('AgentOS sessions', () => {
     expect(texts(calls[0])).toEqual(['earlier', 'hello']);
     expect(texts(calls[1])).toEqual(['hello']);
     expect(rows.filter((r) => r.sessionId === 'new')).toHaveLength(2);
+  });
+
+  it('loads a saved session also when the agent was used before it was served', async () => {
+    const db = {
+      getMessages: async (id: string) => (id === 'old' ? [{ sessionId: 'old', role: 'user', content: 'earlier' }] : []),
+      saveMessage: async () => undefined,
+    };
+    const agent = newAgent({ db });
+    await agent.chat('set-up talk');
+    const chat = await serve([agent]);
+    await chat('hello', 'old');
+    expect(texts(calls[1])).toEqual(['earlier', 'hello']);
+  });
+
+  it('a copy sends its own seed', async () => {
+    const agent = newAgent();
+    const seeds = [1, 2, 3];
+    await Promise.all(seeds.map((seed) => forkAgent(agent).chat(`s${seed}`, undefined, undefined, { seed })));
+    expect(calls.map((call: any) => `${lastText(call)}=${call.seed}`).sort()).toEqual(['s1=1', 's2=2', 's3=3']);
   });
 
   it('refuses a session_id that is not a short string', async () => {
