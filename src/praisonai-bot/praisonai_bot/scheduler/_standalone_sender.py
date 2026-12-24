@@ -374,11 +374,15 @@ _STANDALONE_SENDERS: dict = {
 }
 
 
-def resolve_standalone_sender(channel: str) -> Optional[StandaloneSender]:
+def resolve_standalone_sender(
+    channel: str, *, account: Optional[str] = None,
+) -> Optional[StandaloneSender]:
     """Return the standalone sender for ``channel``, or ``None`` if none exists.
 
     Bundled platforms are checked first; otherwise a ``standalone_sender``
-    declared on the channel's registered ``ChannelDescriptor`` is used.
+    declared on the channel's registered ``ChannelDescriptor`` is used. Bundled
+    senders only have platform-level credentials. Named accounts require a
+    live gateway, while plugin senders receive the original target.
 
     ``None`` means the executor has no out-of-process delivery path for that
     platform and falls back to logging a warning (its prior behaviour when no
@@ -388,6 +392,11 @@ def resolve_standalone_sender(channel: str) -> Optional[StandaloneSender]:
         return None
     sender = _STANDALONE_SENDERS.get(channel.lower())
     if sender is not None:
+        if account:
+            raise RuntimeError(
+                "Standalone delivery cannot resolve named accounts; "
+                "run the gateway to deliver to the configured account"
+            )
         return sender
     # A ``praisonai.channels`` plugin may declare its own stateless sender on
     # its ``ChannelDescriptor`` so gateway-less delivery works for it too.

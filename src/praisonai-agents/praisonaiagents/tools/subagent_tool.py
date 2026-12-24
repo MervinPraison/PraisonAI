@@ -421,6 +421,7 @@ def create_subagent_tool(
                 origin = {
                     "deliver": deliver,
                     "platform": platform or (ctx.platform if use_ctx else ""),
+                    "account": getattr(ctx, "account", "") if use_ctx else "",
                     "chat_id": chat_id or ctx.chat_id,
                     "thread_id": thread_id or (ctx.thread_id if use_ctx else ""),
                     "session_id": session_id,

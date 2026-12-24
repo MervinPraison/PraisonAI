@@ -343,11 +343,14 @@ class BotOS:
 
     # ── Bot management ──────────────────────────────────────────────
 
-    def add_bot(self, bot: Bot) -> None:
+    def add_bot(self, bot: Bot, *, account: Optional[str] = None) -> None:
         """Register a Bot for orchestration.
 
         Args:
             bot: A Bot instance.
+            account: Optional account/channel label so multiple bots on the
+                same platform (e.g. ``work-bot``, ``personal-bot``) stay
+                independently addressable as ``<platform>/<account>`` (#7863).
         """
         # W1: propagate the BotOS-level resolver to bots that don't
         # already have one, so cross-platform unification works whether
@@ -357,15 +360,69 @@ class BotOS:
             and getattr(bot, "_identity_resolver", None) is None
         ):
             bot._identity_resolver = self._identity_resolver
-        self._bots[bot.platform] = bot
+        is_wrapper = isinstance(bot, Bot)
+        acct = (
+            account
+            or getattr(bot, "_routing_account", None)
+            or (getattr(bot, "_account", None) if is_wrapper else None)
+            or (getattr(bot, "account", None) if is_wrapper else None)
+        )
+        plat = str(bot.platform).lower()
+        if acct:
+            acct_str = str(acct).strip()
+            bot._routing_account = acct_str
+            if is_wrapper:
+                bot._account = acct_str
+            session = self._find_session_manager(bot)
+            if session is not None and hasattr(session, "_account"):
+                session._account = acct_str
+            self._bots[f"{plat}/{acct_str.lower()}"] = bot
+        else:
+            self._bots[plat] = bot
 
     def list_bots(self) -> List[str]:
-        """List platform names of all registered bots."""
+        """List platform (or platform/account) keys of all registered bots."""
         return list(self._bots.keys())
 
-    def get_bot(self, platform: str) -> Optional[Bot]:
-        """Get a registered bot by platform name."""
-        return self._bots.get(platform.lower())
+    def get_bot(
+        self, platform: str, *, account: Optional[str] = None
+    ) -> Optional[Bot]:
+        """Get a registered bot by platform and optional account name (#7863)."""
+        if "/" in platform and account is None:
+            plat, acct = platform.split("/", 1)
+            return self.get_bot(plat.strip(), account=acct.strip() or None)
+        plat = platform.lower()
+        if account:
+            acct_low = account.strip().lower()
+            bot = self._bots.get(f"{plat}/{acct_low}")
+            if bot is not None:
+                return bot
+            cand = self._bots.get(acct_low)
+            if cand is not None and str(getattr(cand, "platform", "")).lower() == plat:
+                return cand
+            return None
+        # Check ambiguity across BOTH bare and qualified registrations on ``plat``
+        # before returning a bare registration, so registering ``add_bot(a)`` and
+        # ``add_bot(b, account="work")`` fails closed on bare ``get_bot("telegram")``.
+        matches = []
+        direct = self._bots.get(plat)
+        if direct is not None:
+            matches.append(direct)
+        matches.extend(
+            b for key, b in self._bots.items()
+            if key.startswith(f"{plat}/")
+        )
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    def _get_default_origin_bot(self, platform: str) -> Optional[Bot]:
+        """Resolve an unnamed receiving account by its exact registration,
+        falling back to a sole unambiguous platform bot for legacy origins."""
+        direct = self._bots.get(platform.lower())
+        if direct is not None:
+            return direct
+        return self.get_bot(platform)
 
     def _get_hook_runner(self) -> Any:
         """Resolve a HookRunner from the first registered bot's agent.
@@ -908,11 +965,17 @@ class BotOS:
                 else:
                     source = delivery
                 if source.channel and source.channel_id:
+                    src_plat, src_parsed_acct = (
+                        source.channel.split("/", 1)
+                        if "/" in source.channel
+                        else (source.channel, None)
+                    )
                     origin = SessionSource(
-                        platform=source.channel,
+                        platform=src_plat.strip(),
                         channel_id=source.channel_id,
                         user_id=getattr(source, "user_id", None),
                         thread_id=getattr(source, "thread_id", None) or None,
+                        account=getattr(source, "account", None) or (src_parsed_acct.strip() if src_parsed_acct else None),
                     )
                     target = "origin"
 
@@ -1134,6 +1197,7 @@ class BotOS:
                     platform=platform,
                     channel_id=chat_id,
                     thread_id=origin.get("thread_id") or None,
+                    account=origin.get("account") or None,
                 )
 
             delivered = self._run_coroutine_sync(
@@ -1250,6 +1314,13 @@ class BotOS:
                 session = self._find_session_manager(bot)
                 if session is not None and hasattr(session, "_delivery_router"):
                     session._delivery_router = self._delivery_router
+                acct = getattr(bot, "_routing_account", None)
+                if acct is None and isinstance(bot, Bot):
+                    acct = getattr(bot, "_account", None)
+                if acct is None and "/" in platform:
+                    acct = platform.split("/", 1)[1] or None
+                if acct and session is not None and hasattr(session, "_account"):
+                    session._account = acct
             except Exception as e:  # pragma: no cover — defensive
                 logger.debug(
                     "Failed to wire outbound messenger for %s: %s", platform, e
@@ -1558,12 +1629,16 @@ class BotOS:
         user_id = str(getattr(sender, "user_id", "") or "")
         channel_id = str(getattr(channel, "channel_id", "") or "")
         thread_id = getattr(message, "thread_id", None)
+        origin_plat, origin_acct = (
+            platform.split("/", 1) if "/" in platform else (platform, None)
+        )
         origin = SessionSource(
-            platform=platform,
+            platform=origin_plat,
             channel_id=channel_id,
             user_id=user_id or None,
             thread_id=thread_id,
             message_id=getattr(message, "message_id", None),
+            account=origin_acct or None,
         )
         bot = self.get_bot(platform)
         # Check the privileged-command policy here as well as at dispatch.

@@ -272,15 +272,100 @@ class _ChannelBotOS:
     def list_bots(self) -> List[str]:
         return list(self._channel_bots.keys())
 
-    def get_bot(self, platform: str) -> Optional[Any]:
+    def _get_origin_bot(
+        self, platform: str, account: Optional[str] = None
+    ) -> Optional[Any]:
+        """Resolve a receiving channel by its exact stamped registry key before
+        falling back to standard lookup, so conflicting bare (``work``) and
+        qualified (``telegram/work``) siblings can both reply to their own
+        ``origin`` (#7863)."""
+        plat_low = platform.strip().lower()
+        if account:
+            acct_low = account.strip().lower()
+            for name, candidate in self._channel_bots.items():
+                if name.lower() != acct_low:
+                    continue
+                bot_plat = getattr(candidate, "platform", None)
+                if bot_plat and str(bot_plat).lower() != plat_low:
+                    continue
+                return candidate
+            return self.get_bot(platform, account=account)
+        for name, candidate in self._channel_bots.items():
+            if name.lower() == plat_low:
+                bot_plat = getattr(candidate, "platform", None)
+                if not bot_plat or str(bot_plat).lower() == plat_low:
+                    return candidate
+        return self.get_bot(platform)
+
+    def get_bot(
+        self, platform: str, *, account: Optional[str] = None
+    ) -> Optional[Any]:
+        if "/" in platform and account is None:
+            plat, acct = platform.split("/", 1)
+            return self.get_bot(plat.strip(), account=acct.strip() or None)
+
+        if account:
+            account = account.strip()
+            plat_low = platform.strip().lower()
+            prefix = f"{plat_low}/"
+            if account.lower().startswith(prefix):
+                names: Tuple[str, ...] = (account,)
+            else:
+                names = (account, f"{prefix}{account}")
+            matches: List[Tuple[str, Any]] = []
+            seen_ids: set = set()
+            for key in names:
+                key_low = key.lower()
+                for name, candidate in self._channel_bots.items():
+                    if name.lower() != key_low:
+                        continue
+                    bot_plat = getattr(candidate, "platform", None)
+                    if bot_plat and str(bot_plat).lower() != plat_low:
+                        continue
+                    if id(candidate) not in seen_ids:
+                        seen_ids.add(id(candidate))
+                        matches.append((name, candidate))
+            if len(matches) == 1:
+                return matches[0][1]
+            if len(matches) > 1:
+                matched_names = ", ".join(name for name, _ in matches)
+                logger.warning(
+                    "Ambiguous account target '%s/%s': conflicting channels configured (%s)",
+                    platform,
+                    account,
+                    matched_names,
+                )
+            return None
+
+        plat_low = platform.lower()
+        # Check platform-level ambiguity BEFORE bare channel-name shortcuts so
+        # having both "telegram" and "tg_work" (both with platform="telegram")
+        # fails closed on bare "telegram" instead of picking the bare entry (#7863).
+        plat_matches = [
+            (name, candidate)
+            for name, candidate in self._channel_bots.items()
+            if str(getattr(candidate, "platform", "") or "").lower() == plat_low
+        ]
+        if len(plat_matches) > 1:
+            names = ", ".join(name for name, _ in plat_matches)
+            logger.warning(
+                "Ambiguous platform target '%s': multiple channels configured "
+                "(%s); specify '<platform>/<channel_name>' or the channel name",
+                platform,
+                names,
+            )
+            return None
+
         bot = self._channel_bots.get(platform)
         if bot is not None:
             return bot
-        # Case-insensitive fallback mirrors the gateway's prior lookup so a
-        # configured "Telegram" resolves a "telegram" target and vice versa.
+        # Case-insensitive channel-name lookup mirrors the gateway's prior lookup
+        # so a configured "Telegram" resolves a "telegram" target and vice versa.
         for name, candidate in self._channel_bots.items():
-            if name.lower() == platform.lower():
+            if name.lower() == plat_low:
                 return candidate
+        if len(plat_matches) == 1:
+            return plat_matches[0][1]
         return None
 
 
@@ -7252,18 +7337,10 @@ class WebSocketGateway:
         return self._channel_bots.get(name)
 
     def _resolve_channel_bot(self, name: str) -> Optional[Any]:
-        """Resolve a channel bot with the gateway's case-insensitive fallback.
-
-        Mirrors the lookup the ``_deliver_*`` fallbacks use so a configured
-        "Telegram" resolves a "telegram" target and vice versa.
+        """Resolve a channel bot (supporting ``platform/account``, channel name,
+        and single-account platform fallback via :class:`_ChannelBotOS`, #7863).
         """
-        bot = self._channel_bots.get(name)
-        if bot is not None:
-            return bot
-        for candidate_name, candidate in self._channel_bots.items():
-            if candidate_name.lower() == name.lower():
-                return candidate
-        return None
+        return _ChannelBotOS(self._channel_bots).get_bot(name)
 
     def has_channel_bot(self, name: str) -> bool:
         """Check if a channel bot is registered.
@@ -9386,6 +9463,54 @@ class WebSocketGateway:
 
     # ── Scheduled delivery ────────────────────────────────────────────
 
+    def _qualify_delivery_channel(self, channel: str, account: Optional[str]) -> str:
+        """Combine ``channel`` and ``account`` into an unambiguous delivery head.
+
+        Avoids doubling a ``<channel>/`` prefix for nested channels like
+        ``telegram/team/work``, while keeping conflicting bare (``work``) and
+        qualified (``telegram/work``) siblings distinct and reusable
+        (``work`` vs ``telegram/telegram/work``).
+        """
+        if not account or not channel or "/" in channel:
+            return channel
+        acct = str(account).strip()
+        if not acct:
+            return channel
+        chan_low = channel.strip().lower()
+        prefix = f"{chan_low}/"
+        if acct.lower().startswith(prefix):
+            bare_low = acct[len(prefix):].lower()
+            if "/" not in bare_low and any(
+                name.lower() == bare_low
+                and (
+                    not getattr(cand, "platform", None)
+                    or str(getattr(cand, "platform", "")).strip().lower() == chan_low
+                )
+                for name, cand in self._channel_bots.items()
+            ):
+                return f"{channel}/{acct}"
+            return acct
+        qual_low = f"{prefix}{acct.lower()}"
+        has_bare = any(
+            name.lower() == acct.lower()
+            and (
+                not getattr(cand, "platform", None)
+                or str(getattr(cand, "platform", "")).strip().lower() == chan_low
+            )
+            for name, cand in self._channel_bots.items()
+        )
+        has_qual = any(
+            name.lower() == qual_low
+            and (
+                not getattr(cand, "platform", None)
+                or str(getattr(cand, "platform", "")).strip().lower() == chan_low
+            )
+            for name, cand in self._channel_bots.items()
+        )
+        if has_bare and has_qual:
+            return acct
+        return f"{channel}/{acct}"
+
     async def _deliver_scheduled_result(
         self, delivery: Any, text: str, authored_by: str = "agent",
     ) -> bool:
@@ -9405,6 +9530,8 @@ class WebSocketGateway:
         from praisonai_bot.bots._provenance import delivery_sender
 
         channel = getattr(delivery, "channel", "") or ""
+        account = getattr(delivery, "account", None) or ""
+        channel = self._qualify_delivery_channel(channel, account)
         channel_id = getattr(delivery, "channel_id", "") or ""
         thread_id = getattr(delivery, "thread_id", None)
         session_id = getattr(delivery, "session_id", None)
@@ -9466,14 +9593,8 @@ class WebSocketGateway:
                 )
             return bool(delivered)
 
-        # Fallback: router unavailable — preserve the prior bare-send behaviour.
-        bot = self.get_channel_bot(channel)
-        if bot is None:
-            # Try case-insensitive lookup
-            for name, b in self._channel_bots.items():
-                if name.lower() == channel.lower():
-                    bot = b
-                    break
+        # Fallback: router unavailable — preserve account-aware lookup (#7863).
+        bot = self._resolve_channel_bot(channel)
 
         if bot is None:
             logger.warning(
@@ -9520,15 +9641,12 @@ class WebSocketGateway:
         if not getattr(delivery, "continuable", True):
             return
         channel = getattr(delivery, "channel", "") or ""
+        account = getattr(delivery, "account", None) or ""
+        channel = self._qualify_delivery_channel(channel, account)
         channel_id = getattr(delivery, "channel_id", "") or ""
         if not channel or not channel_id:
             return
-        bot = self.get_channel_bot(channel)
-        if bot is None:
-            for name, b in self._channel_bots.items():
-                if name.lower() == channel.lower():
-                    bot = b
-                    break
+        bot = self._resolve_channel_bot(channel)
         if bot is None:
             return
         # Locate the bot's BotSessionManager across the adapter variants
@@ -9722,6 +9840,8 @@ class WebSocketGateway:
         from praisonai_bot.bots.botos import BotOS
 
         channel = delivery.channel
+        account = getattr(delivery, "account", None) or ""
+        channel = self._qualify_delivery_channel(channel, account)
         chat_id = str(delivery.channel_id) if delivery.channel_id is not None else ""
         if not channel or not chat_id:
             return self
@@ -9732,8 +9852,11 @@ class WebSocketGateway:
         activity = getattr(manager, "_delivery_activity", None)
         if not callable(activity):
             return self
-        channel_name = channel if channel in self._channel_bots else next(
-            (name for name in self._channel_bots if name.lower() == channel.lower()), channel,
+        channel_name = next(
+            (name for name, candidate in self._channel_bots.items() if candidate is bot),
+            channel if channel in self._channel_bots else next(
+                (name for name in self._channel_bots if name.lower() == channel.lower()), channel,
+            ),
         )
         adapter = getattr(bot, "_adapter", None) or bot
         storage_account = getattr(getattr(adapter, "config", None), "account", None) or "default"
@@ -11260,6 +11383,7 @@ class WebSocketGateway:
                 # so polling/socket transports silently lost in-flight messages.
                 self._replay_inbound_journal(bot)
                 self._channel_bots[channel_name] = bot
+                self._stamp_channel_account(bot, channel_name)
                 # Issue #5146: mount webhook-bearing channels that run in
                 # shared-listener mode (no explicit ``webhook_port``) onto the
                 # gateway's single Starlette listener at ``/webhooks/<channel>``
@@ -11643,6 +11767,53 @@ class WebSocketGateway:
         store = identity_cfg.get("store") or identity_cfg.get("path")
         store = os.path.expanduser(str(store)) if store else None
         return (True, store)
+
+    def _stamp_channel_account(self, bot: Any, channel_name: str) -> None:
+        """Stamp the receiving channel name onto ``bot`` and its session manager
+        so inbound ``SessionSource`` preserves account provenance (#7863)."""
+        try:
+            bot._channel_name = channel_name
+        except Exception:  # pragma: no cover - defensive
+            pass
+        self._apply_channel_account_stamp(bot, channel_name)
+        # Reconcile any existing qualified sibling whose bare counterpart just
+        # registered (order-independent across start_channels and hot-reload).
+        if "/" not in channel_name:
+            bot_platform = str(getattr(bot, "platform", "") or "").strip().lower()
+            if bot_platform:
+                qual_low = f"{bot_platform}/{channel_name.strip().lower()}"
+                for other_name, other_bot in list(self._channel_bots.items()):
+                    if other_bot is not bot and other_name.lower() == qual_low:
+                        self._apply_channel_account_stamp(other_bot, other_name)
+
+    def _apply_channel_account_stamp(self, bot: Any, channel_name: str) -> None:
+        sess = (
+            getattr(bot, "_session", None)
+            or getattr(bot, "_session_mgr", None)
+        )
+        if sess is None:
+            return
+        try:
+            from praisonai_bot.bots.delivery import _split_platform_account
+
+            platform, account = _split_platform_account(channel_name)
+            bot_platform = str(getattr(bot, "platform", "") or "").strip().lower()
+            if account and platform == bot_platform and "/" not in account:
+                acct_low = account.lower()
+                has_bare_sibling = any(
+                    name.lower() == acct_low
+                    and candidate is not bot
+                    and (
+                        not getattr(candidate, "platform", None)
+                        or str(getattr(candidate, "platform", "")).strip().lower() == bot_platform
+                    )
+                    for name, candidate in self._channel_bots.items()
+                )
+                sess._account = channel_name if has_bare_sibling else account
+            else:
+                sess._account = channel_name
+        except Exception:  # pragma: no cover - defensive
+            pass
 
     def _stamp_identity_resolver(self, bot: Any, channel_name: Optional[str] = None) -> None:
         """Share the gateway's identity resolver with a channel bot (Issue #3020).
@@ -13212,6 +13383,7 @@ class WebSocketGateway:
             # gateway boot.
             self._replay_inbound_journal(bot)
             self._channel_bots[channel_name] = bot
+            self._stamp_channel_account(bot, channel_name)
             # Issue #5146: a hot-reloaded/restarted webhook channel must be
             # re-mounted on the gateway's shared listener too, otherwise the
             # replacement falls back to its standalone port and
