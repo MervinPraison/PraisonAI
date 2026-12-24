@@ -157,7 +157,10 @@ SUMMARY:"""
                 m for m in messages[-recent_count:]
                 if m.get('role') != 'system'
             ]
-            new_history.extend(recent_messages)
+            # The slice can split a parallel tool turn after its assistant call.
+            from ..context.optimizer import _skip_leading_tool_messages
+
+            new_history.extend(_skip_leading_tool_messages(recent_messages))
             
         self._summarization_count += 1
         logger.info(f"Conversation summarized (count: {self._summarization_count})")
