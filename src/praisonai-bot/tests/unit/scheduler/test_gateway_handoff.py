@@ -2,10 +2,12 @@
 
 import asyncio
 import logging
+import time
 from types import SimpleNamespace
 
 import pytest
 
+from praisonaiagents.scheduler import FileScheduleStore, ScheduleRunner
 from praisonaiagents.scheduler.models import DeliveryTarget, Schedule, ScheduleJob
 from praisonai_bot.bots import OutboundQueue
 from praisonai_bot.bots._resilience import BackoffPolicy
@@ -111,6 +113,46 @@ def test_same_text_from_two_runs_arrives_twice(live):
     asyncio.run(_run_with(gw, _job()))
     asyncio.run(_run_with(gw, _job()))
     assert len(bot.sent) == 2
+
+
+def _tick(gw, store, now, reply):
+    """One scheduler tick of the gateway itself, at ``now``."""
+    agent = SimpleNamespace(chat=lambda message, **_: reply)
+    executor = ScheduledAgentExecutor(
+        runner=ScheduleRunner(store), agent_resolver=lambda _id: agent,
+        delivery_handler=gw._deliver_scheduled_result,
+    )
+    (job,) = store.claim_due(now, f"tick-{now}", lease_seconds=1)
+    return job, asyncio.run(executor._execute_one(job))
+
+
+def test_gateway_sends_the_same_text_of_every_run(tmp_path):
+    """A daily "disk ok" arrives every day."""
+    store = FileScheduleStore(str(tmp_path / "jobs.json"))
+    store.add(_job())
+    bot = _Bot("whatsapp")
+    gw = _gateway(whatsapp=bot)
+    for day in range(1, 4):
+        now = time.time() + day * 86400
+        _, result = _tick(gw, store, now, "disk ok")
+        assert result.delivered is True
+    assert bot.sent == [("15550100", "disk ok")] * 3
+
+
+@pytest.mark.parametrize("second", ["done", "worded differently"])
+def test_run_repeated_after_a_crash_is_sent_once(tmp_path, monkeypatch, second):
+    store = FileScheduleStore(str(tmp_path / "jobs.json"))
+    store.add(_job(delete_after_run=True))
+    bot = _Bot("whatsapp")
+    # The first gateway dies after the send, before the run is recorded.
+    monkeypatch.setattr(ScheduleRunner, "mark_run", lambda *a, **k: None)
+    now = time.time() + 10
+    first, _ = _tick(_gateway(whatsapp=bot), store, now, "done")
+    store = FileScheduleStore(str(tmp_path / "jobs.json"))
+    again, result = _tick(_gateway(whatsapp=bot), store, now + 10, second)
+    assert again.id == first.id and again._retiring == 2
+    assert result.delivered is True
+    assert bot.sent == [("15550100", "done")]
 
 
 @pytest.mark.parametrize("bots", [

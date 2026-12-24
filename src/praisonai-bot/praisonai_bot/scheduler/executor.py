@@ -1753,6 +1753,7 @@ class ScheduledAgentExecutor:
         ``authored_by`` (#5928) is ``"external"`` for non-agent text (command
         stdout, backend output, system notices) so a session-seeding handler
         mirrors it honestly; it is only forwarded to handlers that accept it.
+        So is ``run_key``, which names the run that produced a job's result.
 
         ``job`` is given for a job's result, not for notices. If this process
         cannot send the result itself, a running gateway that has the channel
@@ -1766,11 +1767,16 @@ class ScheduledAgentExecutor:
         if self._deliver is not None:
             kwargs = {}
             if authored_by != "agent":
+                kwargs["authored_by"] = authored_by
+            # The claim sets ``last_run_at``; a run repeated after a crash keeps it.
+            if getattr(job, "last_run_at", None):
+                kwargs["run_key"] = f"{job.id}:{job.last_run_at!r}"
+            if kwargs:
                 try:
-                    if "authored_by" in inspect.signature(self._deliver).parameters:
-                        kwargs["authored_by"] = authored_by
+                    accepted = inspect.signature(self._deliver).parameters
                 except (TypeError, ValueError):  # pragma: no cover - builtins
-                    pass
+                    accepted = ()
+                kwargs = {name: value for name, value in kwargs.items() if name in accepted}
             result = self._deliver(delivery, text, **kwargs)
             if inspect.isawaitable(result):
                 result = await result

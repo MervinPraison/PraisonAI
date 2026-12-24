@@ -355,8 +355,8 @@ def _routing_bot_account(bot: Any) -> Optional[str]:
 def _delivery_text_digest(text: str) -> str:
     """Short, stable digest of a delivery body for idempotency keys.
 
-    Issue #2624: the scheduler/hook delivery callbacks receive only the target
-    and text (not the job id), so a crash-and-resume that re-fires the *same*
+    Issue #2624: hook replies and scheduler notices carry only the target and
+    text (no run key), so a crash-and-resume that re-fires the *same*
     result to the *same* target produces the same key and is deduplicated by
     the router's bounded LRU, preventing a double-post. A genuinely different
     result (different text) yields a different key and is delivered.
@@ -9443,6 +9443,7 @@ class WebSocketGateway:
 
     async def _deliver_scheduled_result(
         self, delivery: Any, text: str, authored_by: str = "agent",
+        run_key: Optional[str] = None,
     ) -> bool:
         """Route a scheduled job result to the correct channel bot.
 
@@ -9456,6 +9457,8 @@ class WebSocketGateway:
             text: The agent response to deliver.
             authored_by: ``"agent"`` or ``"external"`` (non-agent text such as
                 command stdout); decides the seeded mirror role (#5928).
+            run_key: Names the job run that produced ``text``. Each run is sent
+                once, whatever its text. Without it, equal text counts as a repeat.
         """
         from praisonai_bot.bots._provenance import delivery_sender
 
@@ -9474,10 +9477,10 @@ class WebSocketGateway:
             # throttle + LRU idempotency dedup + dead-target skip/self-heal.
             # ``session_id`` (``cron_<job.id>`` for scheduled runs) is folded
             # into the idempotency key so a crash-and-resume that re-fires the
-            # same job result to the same target is deduplicated in-process.
+            # same job run to the same target is deduplicated in-process.
             idem = (
                 f"sched:{channel}:{channel_id}:{session_id or ''}:"
-                f"{_delivery_text_digest(text)}"
+                f"{run_key or _delivery_text_digest(text)}"
             )
             # The router now preserves the thread segment end-to-end, so a
             # threaded delivery routes through the SHARED router directly (its
