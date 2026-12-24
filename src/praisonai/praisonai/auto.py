@@ -10,7 +10,7 @@ This module uses FULL LAZY LOADING for all heavy dependencies:
 
 This ensures minimal import-time overhead.
 """
-from typing import Any, Awaitable, Dict, List, Optional, Type, TypeVar, Union
+from typing import Any, Awaitable, Dict, List, Literal, Optional, Type, TypeVar, Union
 import os
 import json
 import re
@@ -1764,6 +1764,7 @@ def _get_workflow_models():
             async_execution: Optional[bool] = None
             skip_on_failure: Optional[bool] = None
             retry_delay: Optional[float] = None
+            on_error: Optional[Literal['stop', 'continue', 'retry']] = None
             on_failure: Optional[str] = None
 
         class AgentStepOutput(StepOptions):

@@ -399,6 +399,7 @@ async def test_generated_step_options_reach_the_yaml_parser(
         "output_variable": "report_result",
         "skip_on_failure": False,
         "retry_delay": 0,
+        "on_error": "continue",
     }
     payload = {
         "name": "Report",
@@ -438,6 +439,7 @@ async def test_generated_step_options_reach_the_yaml_parser(
     assert step.context == ["research"]
     assert step.guardrail == "Check the report"
     assert step.output_variable == "report_result"
+    assert step.on_error == "continue"
 
 
 @pytest.mark.offline
