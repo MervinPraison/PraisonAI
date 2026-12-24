@@ -519,3 +519,20 @@ def test_a_masked_group_keeps_its_margins(caplog, registered):
     record = caplog.records[-1]
     assert "    | " in record.exc_text and "_ApiError: api: [REDACTED]" in record.exc_text
     assert registered not in record.exc_text
+
+
+def test_only_loggers_of_this_project_are_masked(caplog):
+    from pathlib import Path
+
+    from praisonaiagents._logging import _PACKAGES
+
+    source = Path(__file__).resolve().parents[4]
+    if (source / "praisonai-bot").is_dir():
+        assert _PACKAGES == {path.parent.name for path in source.glob("praisonai*/praisonai*/__init__.py")}
+    for name in ("praisonaiapp", "praisonai_myapp", "praisonai_myapp.db", "praisonai-app"):
+        logging.getLogger(name).error(f"password={KEY}")
+        assert caplog.messages[-1] == f"password={KEY}" and not logging.getLogger(name).filters
+    for name in _PACKAGES:
+        for logger in (logging.getLogger(name), logging.getLogger(f"{name}.x")):
+            logger.error(f"password={KEY}")
+            assert caplog.messages[-1] == "password=[REDACTED]"

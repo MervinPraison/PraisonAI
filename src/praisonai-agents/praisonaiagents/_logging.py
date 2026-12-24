@@ -529,8 +529,15 @@ def _redact_record(record: logging.LogRecord) -> bool:
     return True
 
 
+# The Python packages under src/ in this repository.
+_PACKAGES = frozenset({
+    "praisonai", "praisonaiagents", "praisonai_bot", "praisonai_browser", "praisonai_code",
+    "praisonai_deploy", "praisonai_mcp", "praisonai_sandbox", "praisonai_train",
+})
+
+
 def _mask_package_records() -> None:
-    """Give every ``praisonai*`` logger the :func:`_redact_record` filter.
+    """Give every logger of this project's packages the :func:`_redact_record` filter.
 
     Those packages create loggers with ``logging.getLogger(__name__)``. A filter
     on a package's top logger does not see its children's records, and a handler
@@ -544,7 +551,7 @@ def _mask_package_records() -> None:
 
     def factory(name, *args, **kwargs):
         # praisonaiagents.secrets logs from the masking itself.
-        if isinstance(name, str) and name.startswith("praisonai") and name != "praisonaiagents.secrets":
+        if isinstance(name, str) and name.partition(".")[0] in _PACKAGES and name != "praisonaiagents.secrets":
             known = logging.Logger.manager.loggerDict.get(name)
             if isinstance(known, logging.Logger):
                 known.addFilter(_redact_record)  # adds it once
