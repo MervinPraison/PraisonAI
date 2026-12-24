@@ -10,6 +10,7 @@ import contextvars
 import math
 import queue
 import socket
+import sys
 import threading
 import time
 
@@ -153,6 +154,36 @@ async def acall(check, awaitable):
     return task.result()
 
 
+async def wait_for(coroutine, timeout):
+    """``asyncio.wait_for()`` as Python 3.12 has it, also on older versions.
+
+    They lose a cancel that comes as the work ends, and the context variables it sets.
+    """
+    if sys.version_info >= (3, 12):
+        return await asyncio.wait_for(coroutine, timeout)
+    from ..hooks.middleware import _keep_changes
+
+    before, after = contextvars.copy_context(), []
+
+    async def run():
+        try:
+            return await coroutine
+        finally:
+            after.append(contextvars.copy_context())
+
+    task = asyncio.ensure_future(run())
+    try:
+        if not (await asyncio.wait({task}, timeout=timeout))[0]:
+            raise asyncio.TimeoutError
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task})
+        if after:
+            _keep_changes(after[0], before)
+
+
 class _Reader:
     """The daemon thread that reads one synchronous stream, a chunk each time it is asked."""
 
@@ -210,17 +241,16 @@ class LimitedStream:
     def __next__(self):
         if self._ended:
             raise StopIteration
-        self._check()
-        if self._reader is None:
-            self._reader = _Reader(self._stream)
         try:
+            self._check()
+            if self._reader is None:
+                self._reader = _Reader(self._stream)
             chunk, error = self._reader.next(self._check)
             self._check()  # a read that ended after the limit is the limit
             if error is not None:
                 raise error
         except BaseException:
-            self._ended = True
-            self._reader.close()
+            self.close()
             raise
         if chunk is _END:
             self._ended = True

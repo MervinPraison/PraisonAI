@@ -9,7 +9,7 @@ import pytest
 pytest.importorskip("litellm")
 
 from praisonaiagents.utils import turn_limit  # noqa: E402
-from tests.unit.agent.test_turn_time_limit import LIMIT, MODES, ROUTES, TOOL_LIMIT, Token, make, run, server  # noqa: E402,F401  (fixture)
+from tests.unit.agent.test_turn_time_limit import IGNORED, LIMIT, MODES, ROUTES, TOOL_LIMIT, Token, _own_home, make, run, server  # noqa: E402,F401  (fixtures)
 
 routes = pytest.mark.parametrize("route", ["native", "litellm"])
 
@@ -429,9 +429,17 @@ def test_a_handoff_answer_counts_even_if_the_caller_wakes_late(server, monkeypat
             time.sleep(1)
 
     monkeypatch.setattr(threading.Thread, "join", late)
+    handoff = Handoff(target, config=HandoffConfig(timeout_seconds=1))
     target.chat = lambda *args, **kwargs: "answer"
-    result = Handoff(target, config=HandoffConfig(timeout_seconds=1)).execute_programmatic(source, "go")
+    result = handoff.execute_programmatic(source, "go")
     assert (result.success, result.response) == (True, "answer")
+
+    def fail(*args, **kwargs):
+        raise ValueError("its own error")
+
+    target.chat = fail
+    result = handoff.execute_programmatic(source, "go")
+    assert (result.success, result.error) == (False, "its own error")
 
 
 # Nothing stays open or running after a stop.
@@ -492,6 +500,25 @@ def test_a_stream_opened_as_the_turn_stops_is_closed(how):
         assert source.closed == 1
 
     asyncio.run(main())
+
+
+def test_a_sync_stream_whose_turn_ends_between_two_reads_is_closed():
+    closed, over = [], []
+
+    class Stream(list):
+        def close(self):
+            closed.append(1)
+
+    def check():
+        if over:
+            raise InterruptedError("out of time")
+
+    stream = turn_limit.LimitedStream(check, Stream("ab"))
+    assert next(stream) == "a"
+    over.append(1)
+    with pytest.raises(InterruptedError):
+        next(stream)
+    assert closed == [1]
 
 
 def test_a_sync_stream_that_fails_is_closed():
@@ -645,3 +672,134 @@ def test_start_in_a_terminal_keeps_the_limit_of_the_turn_it_runs_in(server, monk
     [(thread, *limits)] = seen
     assert thread is not threading.main_thread()
     assert limits == [deadline, turn]
+
+
+@pytest.mark.parametrize("run", ["start_for_each", "astart_for_each"])
+@routes
+def test_a_batch_item_out_of_time_is_a_failed_item(server, script, route, run):
+    """The team itself returns normally when a task fails."""
+    from praisonaiagents import AgentTeam, Task
+    agent, charged, _ = _charging_agent(server, route)
+    script(lambda tools, results: _slow_after_charge(server, tools, results))
+    team = AgentTeam(agents=[agent], tasks=[Task(description="go {{n}}", agent=agent)])
+
+    def batch(**options):
+        result = getattr(team, run)([{"n": 1}], **options)
+        return asyncio.run(result) if run == "astart_for_each" else result
+
+    result = batch()
+    assert (result["failed"], len(charged)) == (1, 1)
+    assert "timeout" in result["items"][0]["error"]
+    with pytest.raises(InterruptedError):
+        batch(on_error="fail_fast")
+
+
+@pytest.mark.parametrize("cancel", ["handoff", "subagent"])
+@routes
+def test_an_agent_that_was_cancelled_has_not_done_its_task(server, route, cancel):
+    """LiteLLM answers a cancel with a text, which is not the result."""
+    from praisonaiagents.agent.handoff import Handoff
+    from praisonaiagents.tools.subagent_tool import create_subagent_tool
+    target, source, token = make(server, route), make(server, "native"), Token()
+    chat = target.chat
+    target.chat = lambda *args, **kwargs: chat(*args, **{**kwargs, "cancel_token": token.later()})
+    server.mode = "silent"
+    if cancel == "handoff":
+        try:
+            result = Handoff(target).execute_programmatic(source, "go")
+            success, error = result.success, result.error
+        except InterruptedError as raised:
+            success, error = False, str(raised)
+    else:
+        result = create_subagent_tool(agent_resolver=lambda name: target)["function"](task="go", agent_name="t")
+        success, error = result["success"], result["error"]
+    assert not success and "user" in error
+
+
+def test_the_older_async_route_reads_its_stream_no_longer_than_the_turn(server):
+    from types import SimpleNamespace as Reply
+
+    def first():
+        """First."""
+        return "1"
+
+    agent = make(server, "native", tools=[first])
+    call = Reply(id="c", function=Reply(name="first", arguments="{}"))
+    asked = Reply(choices=[Reply(message=Reply(content=None, tool_calls=[call]))])
+    server.mode = "drip"
+
+    async def turn():
+        from praisonaiagents.agent.chat_mixin import _enter_turn, _exit_turn, _TurnCancelToken
+        token = _TurnCancelToken(None, deadline=time.monotonic() + TOOL_LIMIT)
+        entered = _enter_turn(agent, token)
+        try:
+            return await agent._achat_completion(asked, [first])
+        finally:
+            _exit_turn(agent, entered)
+
+    with pytest.raises(InterruptedError):
+        asyncio.run(turn())
+
+
+def test_an_answer_cut_off_by_its_length_is_no_answer_once_the_turn_is_cancelled(server, monkeypatch):
+    from types import SimpleNamespace
+    from praisonaiagents.llm import _continuation
+    from praisonaiagents.llm.openai_client import OpenAIClient
+    token = Token()
+    # Cancelled once the answer is in, before the request for its rest is out.
+    monkeypatch.setattr(_continuation, "warnings", SimpleNamespace(warn=lambda *args, **kw: token._event.set()))
+
+    def answer(self, mode, body):
+        self.send(200, json.dumps({
+            "id": "r", "created": 1, "object": "chat.completion", "model": body["model"],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "half"}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}).encode())
+
+    monkeypatch.setattr(server.http.RequestHandlerClass, "answer", answer)
+    client = OpenAIClient(api_key="x", base_url=server.url)
+    with pytest.raises(InterruptedError):
+        asyncio.run(client.achat_completion_with_tools(
+            [{"role": "user", "content": "go"}], model="gpt-4o-mini", stream=False,
+            cancel_token=token, raise_when_cancelled=True))
+    assert server.requests == 1
+
+
+def test_a_sync_limiter_does_not_hold_up_a_loop_that_closes():
+    """asyncio.run() waits for the threads of its pool."""
+    from praisonaiagents.llm.openai_client import OpenAIClient
+    end = threading.Event()
+
+    class Limiter:
+        def acquire(self):
+            end.wait(IGNORED)
+
+    started = time.monotonic()
+    with pytest.raises(InterruptedError):
+        asyncio.run(OpenAIClient(api_key="x").achat_completion_with_tools(
+            [{"role": "user", "content": "go"}], model="gpt-4o-mini", rate_limiter=Limiter(),
+            cancel_token=Token().later(), raise_when_cancelled=True))
+    end.set()
+    assert time.monotonic() - started < IGNORED / 2
+
+
+@pytest.mark.parametrize("loses", ["a context variable", "a cancel"])
+def test_wait_for_loses_nothing_on_an_older_python(loses):
+    import contextvars
+    seen = contextvars.ContextVar("seen", default=0)
+
+    async def main():
+        task = asyncio.current_task()
+
+        async def work():
+            seen.set(1)
+            if loses == "a cancel":
+                task.cancel()
+            return "done"
+
+        return await turn_limit.wait_for(work(), 5), seen.get()
+
+    if loses == "a cancel":
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(main())
+    else:
+        assert asyncio.run(main()) == ("done", 1)

@@ -2761,13 +2761,14 @@ class OpenAIClient:
             async def _before_request() -> None:
                 if not _is_cancelled():
                     try:
-                        acquiring = (asyncio.to_thread(rate_limiter.acquire) if acquire_async is None
-                                     else acquire_async())
                         if cancel_token is None:
-                            await acquiring
+                            await (asyncio.to_thread(rate_limiter.acquire) if acquire_async is None
+                                   else acquire_async())
                         else:
-                            from ..utils.turn_limit import acall
-                            await acall(_raise_if_cancelled, acquiring)
+                            from ..utils.turn_limit import acall, call
+                            # call(): a loop that closes waits for its pool, not for this limiter.
+                            await acall(_raise_if_cancelled, acquire_async() if acquire_async else
+                                        asyncio.to_thread(call, _raise_if_cancelled, rate_limiter.acquire))
                     except asyncio.CancelledError as cancelled:
                         _raise_with_pending_usage(_RequestLimitCancelled(*cancelled.args))
                 _raise_if_cancelled()
@@ -2809,11 +2810,11 @@ class OpenAIClient:
             # G2: Check for cancellation at the top of each tool iteration.
             if _is_cancelled():
                 _set_stop_reason("cancelled")
+                if raise_when_cancelled:
+                    _raise_if_cancelled()
                 if _continuation.text and final_response is not None:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
-                elif raise_when_cancelled:
-                    _raise_if_cancelled()
                 break
             # Charge the previous round before acquiring more tokens. Do this
             # outside the transport fallback so a budget stop ends the turn.

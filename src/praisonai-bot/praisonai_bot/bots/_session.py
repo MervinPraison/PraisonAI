@@ -2617,6 +2617,12 @@ class BotSessionManager:
                     
             except Exception as e:
                 # Handle any remaining exceptions and ensure claim is released 
+                if journal_key is not None and isinstance(e, InterruptedError):
+                    # A stopped turn may have run its tools: a redelivery must not repeat them.
+                    try:
+                        self._ingress_journal.complete(journal_key)
+                    except Exception as error:
+                        logger.warning("Failed to complete journal entry: %s", error)
                 if claim_ctx is not None:
                     await claim_ctx.__aexit__(type(e), e, e.__traceback__)
                 raise

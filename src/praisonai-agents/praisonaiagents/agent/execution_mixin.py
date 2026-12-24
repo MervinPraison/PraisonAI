@@ -24,7 +24,7 @@ from uuid import uuid4
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 from .turn_lock import _loop_lock, serial_aturn
 from ..hooks.middleware import work_clock, work_clock_paused
-from ..utils.turn_limit import tool_limit
+from ..utils.turn_limit import tool_limit, wait_for
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 
 logger = get_logger(__name__)
@@ -2631,7 +2631,7 @@ Write the complete compiled report:"""
                             raise
 
                     try:
-                        result = await asyncio.wait_for(_invoke_limited(), timeout=tool_timeout)
+                        result = await wait_for(_invoke_limited(), timeout=tool_timeout)
                     except _CircuitBreakerException as cbe:
                         logger.warning(f"Tool '{function_name}' circuit breaker open: {cbe}")
                         return _circuit_open_result()

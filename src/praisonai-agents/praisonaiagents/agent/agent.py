@@ -3569,6 +3569,8 @@ Summary:"""
                 verdict = self._check_tool_policy_and_guardrails(name, arguments)
                 if isinstance(verdict, dict):
                     return verdict.get("error", "denied by policy"), arguments
+                if self._turn_is_over():  # the checks can take long
+                    return self._tool_not_started(name)["error"], arguments
                 # ``verdict`` is ``(None, rewritten_args)`` when allowed; hand the
                 # possibly-rewritten args back so the proxy dispatches with them.
                 _, rewritten = verdict

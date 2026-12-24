@@ -7,10 +7,13 @@ import inspect
 from typing import Any
 
 
-def _finished(result: Any) -> Any:
+def _finished(agent: Any, result: Any) -> Any:
     """Return ``result``, or raise if the agent reports a run that a limit or a cancel ended."""
     reason = getattr(result, "completion_reason", None)
-    if getattr(result, "success", None) is False and reason in ("timeout", "cancelled", "interrupted"):
+    ended = getattr(result, "success", None) is False
+    if isinstance(result, str) and result.startswith("Task interrupted: "):  # LiteLLM's notice
+        reason, ended = getattr(agent, "last_stop_reason", None), True
+    if ended and reason in ("timeout", "cancelled", "interrupted"):
         raise InterruptedError(f"Agent run ended early: {reason}")
     return result
 
@@ -48,7 +51,7 @@ async def adispatch_agent(agent: Any, task: str) -> Any:
     astart = getattr(agent, "astart", None)
 
     if inspect.iscoroutinefunction(astart):
-        return _finished(await astart(task))
+        return _finished(agent, await astart(task))
 
     # ---------------------------------------------------------------
     # Fall back to synchronous execution.
@@ -56,7 +59,7 @@ async def adispatch_agent(agent: Any, task: str) -> Any:
     start = getattr(agent, "start", None)
 
     if callable(start):
-        return _finished(await asyncio.to_thread(start, task))
+        return _finished(agent, await asyncio.to_thread(start, task))
 
     raise AttributeError(
         f"{type(agent).__name__} must expose either an async 'astart(task)' "

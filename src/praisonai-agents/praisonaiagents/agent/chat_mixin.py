@@ -94,14 +94,16 @@ def _cut_by_limit(turns, agent, outcome):
 
 
 def _raise_if_cut(turns, agent, reply):
-    """Return ``reply``, or raise ``InterruptedError`` if ``agent``'s time limit cut its turn."""
-    if _cut_by_limit(turns, agent, reply):
+    """Return ``reply``, or raise ``InterruptedError`` if a limit or a cancel cut ``agent``'s turn."""
+    turn = _last_turn(turns, agent)
+    cancelled = turn and turn["cancelled"] and str(reply).startswith("Task interrupted: ")
+    if cancelled or _cut_by_limit(turns, agent, reply):
         raise InterruptedError(str(reply or "Task interrupted: timeout"))
     return reply
 
 
 def _chat_or_raise_if_cut(agent, *args, _method="chat", **kwargs):
-    """``agent.chat(...)``, but a turn cut by its time limit raises on every route."""
+    """``agent.chat(...)``, but a turn cut by its time limit or a cancel raises on every route."""
     with _record_turns() as turns:
         return _raise_if_cut(turns, agent, getattr(agent, _method)(*args, **kwargs))
 
@@ -270,7 +272,9 @@ async def _asend_natively(create, cancel_token, params):
     """Async twin of :func:`_send_natively`; cancelling closes the connection."""
     if cancel_token is None:
         return await create(**params)
-    return await arun_limited(partial(_check_chat_cancelled, cancel_token), create(**params))
+    check = partial(_check_chat_cancelled, cancel_token)
+    result = await arun_limited(check, create(**params))
+    return LimitedStream(check, result) if params.get("stream") else result
 
 
 def _note_stopped_turn(agent, cancel_token):
@@ -288,7 +292,7 @@ def _enter_turn(agent, cancel):
     outer = _active_turn_cancel.get()
     deadline = getattr(cancel, "deadline", None)
     limit = _run_deadline.set(deadline) if isinstance(deadline, (int, float)) else None
-    counters = {"tools": 0, "error": None, "timed_out": False, "agent": agent,
+    counters = {"tools": 0, "error": None, "timed_out": False, "cancelled": False, "agent": agent,
                 "outer": outer[2] if outer and len(outer) > 2 else None}
     for turns in _turn_counters.get():
         turns.append(counters)
@@ -304,6 +308,7 @@ def _exit_turn(agent, ctx_token):
     turn = _active_turn_cancel.get()
     if turn and len(turn) > 2:
         turn[2]["timed_out"] = bool(getattr(turn[1], "timed_out", False))
+        turn[2]["cancelled"] = getattr(turn[1], "_observed", False) is True
     cancel_token, guard_token, limit = ctx_token
     bound = [(_active_turn_cancel, cancel_token), (_turn_loop_guard, guard_token)]
     if limit is not None:
@@ -7169,6 +7174,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             return final_response.choices[0].message.reasoning_content
                         return final_response.choices[0].message.content if final_response else full_response_text
 
+                    except InterruptedError:
+                        raise
                     except Exception as e:
                         if is_hook_failure(e):
                             raise
@@ -7176,6 +7183,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return formatted_results
                 return formatted_results
             return None
+        except InterruptedError:
+            raise
         except Exception as e:
             if is_hook_failure(e):
                 raise

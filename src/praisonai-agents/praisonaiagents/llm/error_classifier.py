@@ -907,6 +907,11 @@ def extract_retry_after(
             retry_after = headers.get("retry-after") or headers.get("Retry-After")
         except (AttributeError, TypeError):
             retry_after = None
+        try:
+            if millis := headers.get("retry-after-ms"):  # OpenAI's, and more exact
+                retry_after = float(millis) / 1000
+        except (AttributeError, TypeError, ValueError):
+            pass
         if retry_after is not None:
             try:
                 delay = float(retry_after)

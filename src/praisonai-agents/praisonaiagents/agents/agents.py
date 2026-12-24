@@ -3449,6 +3449,12 @@ class AgentTeam(SpawnAnnounceProtocol):
                 propagated[task_id] = task.variables
         self._propagated_variables = propagated
 
+    def _raise_if_stopped(self):
+        """Raise why a failed task stopped the last run; ``start()`` itself returns normally."""
+        if self._team_stopped:
+            errors = [t._last_error for t in self.tasks.values() if t.status == "failed" and t._last_error]
+            raise errors[0] if errors else RuntimeError("A failed task stopped the team.")
+
     def _build_batch_result(self, batch_id, items):
         """Aggregate per-item results into a batch summary dict.
 
@@ -3538,6 +3544,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                         self.variables = {**base_variables, **item_vars}
                         self._reset_task_state_for_item()
                         result["output"] = self.start(output=output, **kwargs)
+                        self._raise_if_stopped()
                         result["success"] = True
                     except Exception as exc:  # noqa: BLE001
                         if on_error == "fail_fast":
@@ -3589,6 +3596,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                         self.variables = {**base_variables, **item_vars}
                         self._reset_task_state_for_item()
                         result["output"] = await self.astart(**kwargs)
+                        self._raise_if_stopped()
                         result["success"] = True
                     except Exception as exc:  # noqa: BLE001
                         if on_error == "fail_fast":
