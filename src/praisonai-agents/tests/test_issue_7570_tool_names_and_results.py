@@ -249,6 +249,27 @@ class TestDispatchScopePrecedence:
         finally:
             agent._exit_turn_tool_scope(token)
 
+    def test_advertised_name_beats_an_earlier_name_alias(self):
+        # Greptile: a ``@tool(name="find_customer")`` on ``def lookup`` used to
+        # be canonicalized to itself because its ``__name__`` matched before the
+        # later tool advertised as ``lookup``. Advertised names win.
+        from praisonaiagents.tools.decorator import tool
+        from praisonaiagents import Agent
+
+        @tool(name="find_customer")
+        def lookup(query: str) -> str:
+            """First function, advertised as find_customer."""
+            return "first:" + query
+
+        @tool(name="lookup")
+        def find_customer(query: str) -> str:
+            """Second function, advertised as lookup."""
+            return "second:" + query
+
+        agent = Agent(name="a", instructions="x", tools=[lookup, find_customer], output="silent")
+        assert agent.execute_tool("lookup", {"query": "a"}) == "second:a"
+        assert agent.execute_tool("find_customer", {"query": "b"}) == "first:b"
+
 
 # ── Section 2: the shared result serialiser ──────────────────────────────────
 

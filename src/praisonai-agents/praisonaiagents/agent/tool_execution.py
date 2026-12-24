@@ -4552,16 +4552,35 @@ class ToolExecutionMixin:
         if not isinstance(function_name, str):
             return function_name
         if tools is not None:
-            for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
+            candidates = tools if isinstance(tools, (list, tuple)) else [tools]
+            # An advertised name is a stronger match than a ``__name__`` alias:
+            # ``@tool(name="find_customer")`` on ``def lookup`` must not shadow
+            # a later tool that is advertised as ``lookup``.
+            for tool in candidates:
                 name = self._get_tool_display_name(tool)
-                if name == function_name or (name and getattr(tool, '__name__', None) == function_name):
+                if name == function_name:
+                    return name
+            for tool in candidates:
+                name = self._get_tool_display_name(tool)
+                if name and getattr(tool, '__name__', None) == function_name:
                     return name
             return function_name
         # Dispatch also accepts a tool's ``__name__`` (e.g. ``@tool(name="delete_file")``
         # on ``def remove_file``); map that alias to the declared name so gates see it.
+        # Match the advertised name first so it is never shadowed by a ``__name__``
+        # alias on an earlier tool.
+        exact = None
+        alias = None
         for name, tool in self._iter_active_named_tools():
-            if name == function_name or getattr(tool, '__name__', None) == function_name:
-                return name
+            if name == function_name:
+                exact = name
+                break
+            if alias is None and getattr(tool, '__name__', None) == function_name:
+                alias = name
+        if exact is not None:
+            return exact
+        if alias is not None:
+            return alias
         if getattr(self, '_allow_global_tools', False):
             try:
                 from ..tools.registry import get_registry
