@@ -183,3 +183,35 @@ async def test_async_responses_auth_error_does_not_call_chat_completions(monkeyp
 
     assert calls["responses"] == 1
     assert calls["chat"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_stream_auth_error_logs_redact_key(monkeypatch, caplog, use_async):
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    def _raise(**kwargs):
+        raise RuntimeError(_BODY)
+
+    async def _araise(**kwargs):
+        _raise()
+
+    create = _araise if use_async else _raise
+    client = OpenAIClient(api_key="sk-not-a-real-key")
+    client._sync_client = client._async_client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)),
+        responses=types.SimpleNamespace(create=create),
+    )
+    monkeypatch.setattr(OpenAIClient, "_use_responses_api", lambda self, model: True)
+
+    caplog.set_level(logging.DEBUG)
+    messages = [{"role": "user", "content": "ping"}]
+    if use_async:
+        await client.process_stream_response_async(messages, model="gpt-4o-mini")
+    else:
+        client.process_stream_response(messages, model="gpt-4o-mini")
+
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "invalid_api_key" in logged
+    assert "falling back" not in logged
+    _assert_no_key(logged)

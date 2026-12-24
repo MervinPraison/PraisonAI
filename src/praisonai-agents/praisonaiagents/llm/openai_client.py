@@ -2030,7 +2030,7 @@ class OpenAIClient:
             from .llm import LLMResponseError
             if isinstance(e, LLMResponseError) or response_failed(raw) or _is_fatal_model_error(e):
                 raise
-            self.logger.error(f"Error in stream processing: {e}")
+            self.logger.error(f"Error in stream processing: {redact_outbound(str(e))}")
             return None
     
     async def process_stream_response_async(
@@ -2329,7 +2329,7 @@ class OpenAIClient:
             from .llm import LLMResponseError
             if isinstance(e, LLMResponseError) or response_failed(raw) or _is_fatal_model_error(e):
                 raise
-            self.logger.error(f"Error in async stream processing: {e}")
+            self.logger.error(f"Error in async stream processing: {redact_outbound(str(e))}")
             return None
 
     def _track_token_usage(self, response: Any, model: str, agent_name: Optional[str] = None) -> None:
