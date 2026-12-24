@@ -1721,6 +1721,8 @@ Write the complete compiled report:"""
         The model receives the tool's compact view when it declares one, after
         every hook and trace has seen the full result (as on the sync path).
         """
+        if self._turn_is_over():  # e.g. stopped by an earlier tool of the same reply
+            return self._tool_not_started(function_name)
         if (getattr(self, '_tool_search_config', None) is not None and
                 function_name in ("tool_search", "tool_describe", "tool_call")):
             result = self._handle_bridge_tool_call(
