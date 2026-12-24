@@ -556,14 +556,16 @@ Return empty arrays if nothing is found for a category."""
         try:
             # Lazy import to avoid circular dependency
             from ...llm import LLM
+            from ...llm._model_middleware import adopt
             import json
             
             model = default_auxiliary_model(llm)
             llm_instance = LLM(model=model)
-            response = llm_instance.get_response(
-                prompt=extraction_prompt,
-                output_json=True,
-            )
+            with adopt(llm_instance):
+                response = llm_instance.get_response(
+                    prompt=extraction_prompt,
+                    output_json=True,
+                )
             
             # Parse response - handle both string and dict responses
             if isinstance(response, str):

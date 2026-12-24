@@ -109,7 +109,7 @@ class _Handler(BaseHTTPRequestHandler):
             for i, item in enumerate(output):
                 if item["type"] == "message":
                     events.append({"type": "response.output_text.delta", "output_index": i, "content_index": 0,
-                                   "item_id": item["id"], "delta": "hello"})
+                                   "item_id": item["id"], "delta": item["content"][0]["text"]})
                 events.append({"type": "response.output_item.done", "output_index": i, "item": item})
             events.append({"type": "response.completed", "response": resp})
             return self._send(200, _sse(events), "text/event-stream")
