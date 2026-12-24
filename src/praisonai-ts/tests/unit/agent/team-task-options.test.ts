@@ -157,6 +157,20 @@ describe('guardrails', () => {
     expect(String(errors.mock.calls[0][0])).toContain('must return [passed, valueOrReason]');
   });
 
+  it.each([
+    ['balanced', 5],
+    [['thorough', { maxIter: 3 }], 5],
+    ['fast', 3],
+    [{ maxIter: 3 }, 3],
+    [undefined, 3],
+  ] as const)('execution %j gives a checked task %i tries', async (execution, tries) => {
+    await new AgentTeam({
+      tasks: [{ description: 'A.', agent: agent('A'), guardrails: () => [false, 'no'] }],
+      execution: execution as any, ...quiet,
+    }).start();
+    expect(server.seen).toHaveLength(tries);
+  });
+
   it('a second run starts again', async () => {
     let allow = false;
     const team = new AgentTeam({ tasks: [{ description: 'A.', agent: agent('A'), guardrails: () => (allow ? true : [false, 'no']) }], ...quiet });
