@@ -437,6 +437,8 @@ def test_interactive_launch_uses_chosen_tab(chrome, launch, monkeypatch):
     ("gemini/gemini-3.8-flash", "gemini/gemini-3.8-flash"),
     ("gpt-3.5-turbo", "gpt-6-luna"),
     ("gpt-4", "gpt-6-luna"),
+    ("gpt-4-turbo-preview", "gpt-6-luna"),
+    ("gpt-4-turbo", "gpt-4-turbo"),
 ])
 def test_vision_swaps_only_models_that_cannot_take_images(chrome, monkeypatch, model, used):
     created = []

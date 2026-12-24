@@ -427,9 +427,12 @@ def check_readiness(
     workflow = repo_root / ".github" / "workflows" / "openship.yml" if repo_root else None
     has_workflow = bool(workflow and workflow.is_file())
     # Earlier versions wrote this default; OpenAI retires the model on Jan 14, 2027.
-    workflow_model_retiring = has_workflow and (
-        "vars.OPENSHIP_MODEL || 'gpt-4o-mini'" in workflow.read_text(encoding="utf-8", errors="replace")
-    )
+    try:
+        workflow_model_retiring = has_workflow and (
+            "vars.OPENSHIP_MODEL || 'gpt-4o-mini'" in workflow.read_text(encoding="utf-8", errors="replace")
+        )
+    except OSError:  # an unreadable file must not hide the rest of the report
+        workflow_model_retiring = False
     has_policy = bool(repo_root and (repo_root / ".praisonai" / "approvals.yml").is_file())
     has_review_md = bool(
         repo_root and ((repo_root / "REVIEW.md").is_file() or (repo_root / ".praisonai" / "REVIEW.md").is_file())
@@ -497,7 +500,10 @@ def format_readiness(report: ReadinessReport) -> str:
         next_steps.append(f'printf "%s" "${secret_var}" | gh secret set {secret_var}   # once per GitHub repo')
         if secret_var != "OPENAI_API_KEY" or report.workflow_model_retiring:
             matched_model = _PROVIDER_MODEL_MAP[secret_var]
-            next_steps.append(f"gh variable set OPENSHIP_MODEL --body {shlex.quote(matched_model)}")
+            step = f"gh variable set OPENSHIP_MODEL --body {shlex.quote(matched_model)}"
+            if report.workflow_model_retiring:
+                step += "   # gpt-4o-mini stops on Jan 14, 2027; skip if this variable names another model"
+            next_steps.append(step)
     if not report.ui_installed:
         next_steps.append('pip install "praisonai-code[ui]" && praisonai-code ship ui')
     else:

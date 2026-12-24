@@ -1,6 +1,8 @@
 """No default, router choice or generated file may land on a retiring OpenAI model."""
 
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -154,8 +156,16 @@ def test_ship_check_moves_an_earlier_workflow_off_the_retiring_default(tmp_path,
         tmp_path, run=run, env={"OPENAI_API_KEY": "sk-test"}, which=lambda _: None, find_spec=lambda _: None,
     )
     advice = "gh variable set OPENSHIP_MODEL --body gpt-6-luna"
-    assert (advice in onboard.format_readiness(report)) is advised
+    text = onboard.format_readiness(report)
+    assert (advice in text) is advised
+    assert ("skip if this variable names another model" in text) is advised
     assert workflow.read_text(encoding="utf-8") == content
+
+    with patch.object(Path, "read_text", side_effect=PermissionError):
+        unreadable = onboard.check_readiness(
+            tmp_path, run=run, env={}, which=lambda _: None, find_spec=lambda _: None,
+        )
+    assert unreadable.has_workflow and not unreadable.workflow_model_retiring
 
 
 def test_catalogue_prefers_an_active_model_from_a_stale_cache():

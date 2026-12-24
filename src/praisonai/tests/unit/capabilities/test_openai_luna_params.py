@@ -95,6 +95,8 @@ def test_another_model_keeps_its_request(sent):
     {"model": "azure/gpt-6-luna", "max_tokens": 5},
     {"model": "gpt-6-luna", "custom_llm_provider": "azure", "max_tokens": 5},
     {"model": "openai/gpt-6-luna", "api_base": "http://localhost:8000/v1", "max_tokens": 5},
+    {"model": "openai/gpt-6-luna", "api_base": "https://api.openai.com/v1",
+     "base_url": "http://localhost:8000/v1", "max_tokens": 5},
 ])
 def test_other_models_and_custom_endpoints_are_untouched(options):
     assert prepare_chat_options(options) == options
@@ -179,6 +181,9 @@ def test_judge_image_description_is_not_spent_on_reasoning(monkeypatch, model, e
     from praisonai.replay.judge import _read_image_for_judge
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    for name in ("OPENAI_API_BASE", "OPENAI_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_base", None)
     reply = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="A square."))])
     with patch("praisonaiagents.llm.LLM._completion_with_retry", return_value=reply) as complete:
         assert "A square." in _read_image_for_judge("https://example.com/a.png", model=model)

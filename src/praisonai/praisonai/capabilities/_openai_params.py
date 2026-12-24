@@ -25,15 +25,15 @@ def is_openai_luna(model: Any) -> bool:
 
 
 def _is_openai_endpoint(options: Dict[str, Any]) -> bool:
-    base = (
-        options.get("api_base")
-        or options.get("base_url")
-        or getattr(sys.modules.get("litellm"), "api_base", None)
+    # LiteLLM's APIs differ in which alias wins, so one custom URL is enough.
+    bases = [options[key] for key in ("base_url", "api_base") if options.get(key)] or [
+        getattr(sys.modules.get("litellm"), "api_base", None)
         or os.environ.get("OPENAI_BASE_URL")
         or os.environ.get("OPENAI_API_BASE")
-    )
-    host = urlsplit(str(base)).hostname if base else "api.openai.com"
-    return bool(host) and (host == "api.openai.com" or host.endswith(".api.openai.com"))
+        or "https://api.openai.com/v1"
+    ]
+    hosts = [urlsplit(str(base)).hostname or "" for base in bases]
+    return all(host == "api.openai.com" or host.endswith(".api.openai.com") for host in hosts)
 
 
 def _with_luna_route(options: Dict[str, Any]) -> Dict[str, Any]:

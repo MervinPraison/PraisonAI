@@ -1241,8 +1241,9 @@ Respond in this exact JSON format:
             # cannot take images (e.g. gpt-3.5-turbo) is swapped for one that can.
             agent_model = self.model
             model_name = self.model.lower()
-            if self.enable_vision and "gpt" in model_name and not any(
-                m in model_name for m in _GPT_VISION_MODELS
+            if self.enable_vision and "gpt" in model_name and (
+                "gpt-4-turbo-preview" in model_name  # text only, unlike gpt-4-turbo
+                or not any(m in model_name for m in _GPT_VISION_MODELS)
             ):
                 agent_model = "gpt-6-luna"
             agent = BrowserAgent(model=agent_model, max_steps=self.max_steps, verbose=self.verbose)
