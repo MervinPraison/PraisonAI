@@ -106,9 +106,9 @@ def test_removed_or_disabled_channel_stops_all_its_runs(new_channels):
 @pytest.mark.parametrize("new_policy", ["deny", "pair", None])
 def test_closing_an_open_channel_stops_unlisted_unpaired_users(new_policy):
     gw, runs = _gateway_with_runs(
-        "stranger", "listed", "paired", "owner", paired=[("paired", "telegram")]
+        "stranger", "listed", "paired", paired=[("paired", "telegram")]
     )
-    same = {"allowed_users": ["listed"], "owner_user_id": "owner"}
+    same = {"allowed_users": ["listed"]}
     old = _cfg(unknown_user_policy="allow", **same)
     new = _cfg(unknown_user_policy=new_policy, **same)
     assert gw._stop_revoked_runs(old, new) == 1
@@ -134,6 +134,41 @@ def test_unreadable_pairings_count_as_unpaired():
     gw._channel_bots["tg"]._pairing_store.is_paired = _fail
     assert gw._stop_revoked_runs(_cfg(allowed_users=["alice"]), _cfg()) == 1
     assert runs["alice"].reasons == ["access_revoked"]
+
+
+@pytest.mark.parametrize(
+    "platform, stopped",
+    [("telegram", 1), ("discord", 1), ("slack", 1), ("email", 0), ("agentmail", 0)],
+)
+def test_owner_is_exempt_only_where_the_message_handler_exempts_them(platform, stopped):
+    gw, _ = _gateway_with_runs("owner")
+    same = {"platform": platform, "owner_user_id": "owner"}
+    old, new = _cfg(allowed_users=["owner"], **same), _cfg(**same)
+    assert gw._stop_revoked_runs(old, new) == stopped
+
+
+@pytest.mark.parametrize(
+    "platform", ["whatsapp", "webhook", "linear", "local", "some_plugin"]
+)
+def test_platforms_that_ignore_the_lists_keep_runs(platform):
+    gw, runs = _gateway_with_runs("alice")
+    old = _cfg(platform=platform, allowed_users=["alice"], unknown_user_policy="allow")
+    new = _cfg(platform=platform, allowed_users=["bob"], unknown_user_policy="deny")
+    assert gw._stop_revoked_runs(old, new) == 0
+    # A new blocklist entry or a removed channel still stops them.
+    blocked = _cfg(platform=platform, blocklist=["alice"])
+    assert gw._stop_revoked_runs(old, blocked) == 1
+    assert gw._stop_revoked_runs(old, {"channels": {}}) == 1
+    assert runs["alice"].reasons == ["access_revoked"] * 2
+
+
+def test_signal_comma_separated_list_means_the_same_to_bot_and_check():
+    cfg = {"platform": "signal", "account": "+1999", "allowed_users": "+1 555, +1666"}
+    gw, runs = _gateway_with_runs("+1555", "+1777")
+    bot = gw._build_channel_adapter("signal", "", None, None, cfg)
+    assert bot._allowed_users == {"1555", "1666"}
+    assert gw._stop_revoked_runs(_signal(), _cfg(**cfg)) == 1
+    assert runs["+1777"].reasons == ["access_revoked"]
 
 
 def _signal(*allowed):

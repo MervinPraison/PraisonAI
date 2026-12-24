@@ -12084,6 +12084,11 @@ class WebSocketGateway:
             if key in ("platform", "token", "adapter", "system_prompt_hint"):
                 continue
             init_kwargs[key] = value
+        # SignalBot iterates this list, so a comma-separated string must be split.
+        if channel_type == "signal" and isinstance(init_kwargs.get("allowed_users"), str):
+            init_kwargs["allowed_users"] = sorted(
+                self._channel_ids(init_kwargs, "allowed_users")
+            )
 
         supports_streaming = callable(getattr(adapter_cls, "configure_streaming", None))
         streaming = init_kwargs.pop("streaming", None) if supports_streaming else None
@@ -12894,6 +12899,13 @@ class WebSocketGateway:
 
         return plan
 
+    # Adapters whose inbound messages go through ``allowed_users``, pairing and
+    # ``unknown_user_policy``. The email ones also always admit the owner.
+    _OWNER_ADMITTING_PLATFORMS = frozenset({"email", "agentmail"})
+    _LIST_GATED_PLATFORMS = _OWNER_ADMITTING_PLATFORMS | {
+        "telegram", "discord", "slack",
+    }
+
     @staticmethod
     def _channel_ids(ch_cfg: Dict[str, Any], key: str) -> Set[str]:
         """The user ids in one channel list, given as YAML or comma-separated."""
@@ -12915,7 +12927,10 @@ class WebSocketGateway:
     ) -> bool:
         """Whether a channel configured with ``ch_cfg`` admits ``sender`` (#7957).
 
-        ``allowed_channels`` is not considered: this is about the user.
+        Mirrors each adapter's own message handler. Platforms that read neither
+        ``allowed_users`` nor the policy (WhatsApp, webhook, Linear, local,
+        plugins) admit everyone here. ``allowed_channels`` is not considered:
+        this is about the user.
         """
         allowed = cls._channel_ids(ch_cfg, "allowed_users")
         if platform == "signal":
@@ -12927,16 +12942,21 @@ class WebSocketGateway:
             numbers = {digits(u) for u in allowed} - {""}
             is_group = bool(chat_id) and chat_id != sender
             return is_group or not numbers or digits(sender) in numbers
+        if platform not in cls._LIST_GATED_PLATFORMS:
+            return True
 
         from praisonaiagents.bots import BotConfig
         from praisonai_bot.bots._unknown_user import is_sender_allowed
 
+        owner = None
+        if platform in cls._OWNER_ADMITTING_PLATFORMS:
+            owner = str(ch_cfg.get("owner_user_id") or "").strip() or None
         policy = str(ch_cfg.get("unknown_user_policy") or "").strip().lower()
         channel = SimpleNamespace(
             config=BotConfig(
                 allowed_users=sorted(allowed),
                 unknown_user_policy=policy or "deny",
-                owner_user_id=str(ch_cfg.get("owner_user_id") or "").strip() or None,
+                owner_user_id=owner,
             ),
             platform=platform,
             _pairing_store=SimpleNamespace(is_paired=lambda *_: paired),
