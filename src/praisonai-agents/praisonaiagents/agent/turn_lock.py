@@ -31,6 +31,10 @@ class _Turn:
     wants = None  # the lock it waits for
     lent = False  # whether a worker or task may run as it
 
+    def __init__(self, whole=None):
+        self.whole = whole or self  # the turn that a branch belongs to
+        self.branches = []  # calls that the turn runs side by side; it goes on after the last
+
     @contextmanager
     def here(self):
         before, self.place = self.place, _place()
@@ -38,6 +42,19 @@ class _Turn:
             yield
         finally:
             self.place = before
+
+    @contextmanager
+    def branch(self):
+        """One of several calls that the turn waits for together: with a place and a wait of its own."""
+        branch = _Turn(self.whole)
+        self.whole.branches.append(branch)
+        token = _turn.set(branch)
+        try:
+            with branch.here():
+                yield
+        finally:
+            _turn.reset(token)
+            self.whole.branches.remove(branch)
 
 
 _turn = contextvars.ContextVar("praisonai_agent_turn", default=None)
@@ -131,18 +148,20 @@ def _blocked_turn():
     return turn
 
 
-def awaited(work):
+def awaited(work, *, batch=False):
     """Wrap a function for a worker thread, or a coroutine for another task, that the
-    caller waits for without a time limit."""
+    caller waits for without a time limit. ``batch``: it is one of several that run side
+    by side, and the caller waits for all of them."""
     turn = _blocked_turn()
     if turn is None:
         return work
     turn.lent = True
+    here = turn.branch if batch else turn.here
     if not asyncio.iscoroutine(work):
-        return turn.here()(work)
+        return here()(work)
 
     async def run():
-        with turn.here():
+        with here():
             return await work
 
     return run()
@@ -160,10 +179,14 @@ def _waiting(agent, lock):
     # being refused, so it has a limit: a stream collected inside it may hold it up.
     guarded = _graph_guard.acquire(timeout=1)
     try:
-        turn.wants, owner = lock, _owners.get(lock)
-        while owner is not None and owner is not turn:
-            owner = _owners.get(owner.wants)
-        if owner is turn:
+        turn.wants = lock
+        locks, seen = [lock], set()
+        while locks:
+            owner = _owners.get(locks.pop())
+            if owner is not None and owner not in seen:
+                seen.add(owner)
+                locks += [t.wants for t in (owner, *owner.branches) if t.wants is not None]
+        if turn.whole in seen:
             turn.wants = before
             raise AgentTurnDeadlockError(
                 f"Agent {getattr(agent, 'name', None)!r} is busy with a turn that is waiting for "
