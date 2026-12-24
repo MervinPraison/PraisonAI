@@ -56,7 +56,8 @@ export async function executeChat(args: string[], options: AgentOptions): Promis
       instructions: options.instructions || 'You are a helpful AI assistant.',
       llm: config.model,
       stream: config.stream && outputFormat !== 'json',
-      verbose: config.verbose,
+      // Pretty output shows the answer as it streams; a quiet agent prints nothing.
+      verbose: config.verbose || (config.stream && outputFormat === 'pretty'),
       sessionId: options.sessionId
     });
 

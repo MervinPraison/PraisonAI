@@ -102,7 +102,8 @@ export class Guardrail {
   constructor(config: GuardrailConfig) {
     this.name = config.name;
     this.description = config.description || `Guardrail: ${config.name}`;
-    this.check = config.check;
+    // Called on its own object: the check of an LLMGuardrail or another class needs `this`.
+    this.check = (content, context) => config.check(content, context);
     this.onFail = config.onFail || 'block';
   }
 

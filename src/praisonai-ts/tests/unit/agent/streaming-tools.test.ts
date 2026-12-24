@@ -19,6 +19,7 @@ function streamOf(deltas: any[]): any {
       for (const delta of deltas) {
         yield { choices: [{ delta }] };
       }
+      yield { choices: [{ delta: {}, finish_reason: 'stop' }] };
     },
   };
 }
@@ -53,9 +54,8 @@ describe('Agent streaming + tools are no longer mutually exclusive', () => {
     const client = { chat: { completions: { create } } };
     jest.spyOn(OpenAIService.prototype as any, 'getClient').mockResolvedValue(client);
 
-    // Capture streamed text.
+    // Capture streamed text (an agent with `verbose: false` prints nothing).
     let streamed = '';
-    (process.stdout.write as any) = (s: string) => { streamed += s; return true; };
 
     let toolCalled = false;
     const getWeather = (city: string) => { toolCalled = true; return `Weather in ${city}: 20C`; };
@@ -68,7 +68,7 @@ describe('Agent streaming + tools are no longer mutually exclusive', () => {
       tools: [getWeather],
     });
 
-    const result = await agent.start('Weather in Paris?');
+    const result = await agent.start('Weather in Paris?', undefined, (token) => { streamed += token; });
 
     // Streaming happened (text deltas were written) ...
     expect(streamed).toContain('Let me check the weather.');

@@ -266,8 +266,13 @@ export class SlackBot {
   }
 }
 
+/** Slack asks receivers to ignore requests more than five minutes old. */
+const SLACK_MAX_AGE_SECONDS = 60 * 5;
+
 /**
- * Verify Slack request signature.
+ * Verify Slack request signature. Returns false, and never throws, for a
+ * missing or malformed value, a wrong signature, or a timestamp more than five
+ * minutes away from this machine's clock.
  */
 export function verifySlackSignature(
   signingSecret: string,
@@ -275,15 +280,17 @@ export function verifySlackSignature(
   timestamp: string,
   body: string
 ): boolean {
+  if (!signingSecret || typeof signature !== 'string' || !/^\d+$/.test(String(timestamp))) return false;
+  if (Math.abs(Date.now() / 1000 - Number(timestamp)) > SLACK_MAX_AGE_SECONDS) return false;
+
   const crypto = require('crypto');
   const baseString = `v0:${timestamp}:${body}`;
   const hmac = crypto.createHmac('sha256', signingSecret);
   hmac.update(baseString);
   const computedSignature = `v0=${hmac.digest('hex')}`;
-  return crypto.timingSafeEqual(
-    Buffer.from(signature),
-    Buffer.from(computedSignature)
-  );
+  const received = Buffer.from(signature);
+  const expected = Buffer.from(computedSignature);
+  return received.length === expected.length && crypto.timingSafeEqual(received, expected);
 }
 
 /**

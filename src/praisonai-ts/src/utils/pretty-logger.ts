@@ -106,9 +106,9 @@ export class PrettyLogger {
             return;
         }
 
-        console.log(chalk.red('✗'), chalk.red(message));
+        console.error(chalk.red('✗'), chalk.red(message));
         if (error) {
-            console.log(boxen(JSON.stringify(error, null, 2), {
+            console.error(boxen(JSON.stringify(error, null, 2), {
                 padding: 1,
                 margin: 1,
                 borderStyle: 'round',

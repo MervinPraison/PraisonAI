@@ -3,6 +3,8 @@
  * @see https://ollama.com/blog/ollama-now-supports-jev-style-decision-models
  */
 
+import { timerDelay } from '../utils/timers';
+
 export const KNOWN_DECISION_MODELS = new Set(['nimble', 'tev1', 'tev1:0.8b']);
 
 export type QuestionSpec =
@@ -96,7 +98,7 @@ export async function systemOne(
 
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? 120_000;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), timerDelay(timeoutMs));
 
   try {
     const res = await fetchFn(url, {

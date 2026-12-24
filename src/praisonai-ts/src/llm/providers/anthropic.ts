@@ -3,6 +3,7 @@
  */
 
 import { BaseProvider } from './base';
+import { convertContent } from './image-parts';
 import type {
   ProviderConfig,
   GenerateTextOptions,
@@ -16,24 +17,41 @@ import type {
   ToolCall,
 } from './types';
 import { getEnv } from '../openaiClientOptions';
+import { cutObjectError, readStreamChunk, untilFinished } from '../answer-outcome';
+import { readEventData } from '../sse';
 
-const CLAUDE_NO_SAMPLING_RE = /^claude-(?:(?:sonnet|opus)-)?5(?:$|[.-])/i;
+/** Major and minor version of a Claude model id; a date after them is not a version. */
+const CLAUDE_VERSION_RE = /^claude-(?:[a-z]+-)?(\d+)(?:[.-](\d{1,2})(?!\d))?/i;
 
 function bareAnthropicModel(model: string): string {
   return model.split('/').pop() ?? model;
 }
 
 /**
- * Claude 5 models (e.g. `claude-sonnet-5-5`, `claude-opus-5-5`) reject
- * sampling parameters (`temperature`, `top_p`, `top_k`).
+ * Claude models from 4.7 on, of every family (e.g. `claude-opus-4-8`,
+ * `claude-haiku-5-5`), reject sampling parameters (`temperature`, `top_p`, `top_k`).
  */
 export function anthropicRejectsSamplingParams(model: string): boolean {
-  return CLAUDE_NO_SAMPLING_RE.test(bareAnthropicModel(model));
+  const [, major, minor = 0] = CLAUDE_VERSION_RE.exec(bareAnthropicModel(model)) ?? [];
+  return Number(major) > 4 || (Number(major) === 4 && Number(minor) >= 7);
 }
+
+/** HTTP status for an error sent inside a stream, so it reads like any other API error. */
+const STREAM_ERROR_STATUS: Record<string, number> = {
+  invalid_request_error: 400,
+  authentication_error: 401,
+  permission_error: 403,
+  not_found_error: 404,
+  request_too_large: 413,
+  rate_limit_error: 429,
+  api_error: 500,
+  timeout_error: 504,
+  overloaded_error: 529,
+};
 
 interface AnthropicMessage {
   role: 'user' | 'assistant';
-  content: string | Array<{ type: string; text?: string; tool_use_id?: string; content?: string }>;
+  content: string | Array<{ type: string; text?: string; tool_use_id?: string; content?: string; source?: any }>;
 }
 
 interface AnthropicTool {
@@ -81,10 +99,7 @@ export class AnthropicProvider extends BaseProvider {
       });
 
       if (!response.ok) {
-        const error = await response.json().catch(() => ({}));
-        throw Object.assign(new Error(error.error?.message || `Anthropic API error: ${response.status}`), {
-          status: response.status,
-        });
+        throw await this.apiError(response);
       }
 
       const data = await response.json();
@@ -118,120 +133,117 @@ export class AnthropicProvider extends BaseProvider {
         finishReason: this.mapStopReason(data.stop_reason),
         raw: data,
       };
-    });
+    }, undefined, options.signal);
   }
 
   async streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>> {
     const self = this;
     const { systemPrompt, messages } = this.extractSystemPrompt(options.messages);
     
-    return {
+    return untilFinished<StreamChunk>({
       async *[Symbol.asyncIterator]() {
-        const response = await fetch(`${self.baseUrl}/v1/messages`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': self.apiKey,
-            'anthropic-version': '2023-06-01',
-          },
-          body: JSON.stringify({
-            model: self.modelId,
-            max_tokens: options.maxTokens || 4096,
-            system: systemPrompt,
-            messages: self.formatMessages(messages),
-            ...self.samplingParams(options),
-            tools: options.tools ? self.formatTools(options.tools) : undefined,
-            stream: true,
-          }),
-          signal: options.signal,
-        });
+        // Nothing has reached the caller yet, so a failed open can be retried.
+        const response = await self.withRetry(async () => {
+          const response = await fetch(`${self.baseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-api-key': self.apiKey,
+              'anthropic-version': '2023-06-01',
+            },
+            body: JSON.stringify({
+              model: self.modelId,
+              max_tokens: options.maxTokens || 4096,
+              system: systemPrompt,
+              messages: self.formatMessages(messages),
+              ...self.samplingParams(options),
+              stop_sequences: options.stop,
+              tools: options.tools ? self.formatTools(options.tools) : undefined,
+              stream: true,
+            }),
+            signal: options.signal,
+          });
 
-        if (!response.ok) {
-          const error = await response.json().catch(() => ({}));
-          throw new Error(error.error?.message || `Anthropic API error: ${response.status}`);
-        }
+          if (!response.ok) {
+            throw await self.apiError(response);
+          }
+          return response;
+        }, undefined, options.signal);
 
-        const reader = response.body?.getReader();
-        if (!reader) throw new Error('No response body');
-
-        const decoder = new TextDecoder();
-        let buffer = '';
         const toolCalls: ToolCall[] = [];
         let currentToolCall: Partial<ToolCall> | null = null;
         let inputTokens = 0;
         let outputTokens: number | undefined;
         let stopReason: string | null = null;
+        let finished = false;
+        const finalChunk = (): StreamChunk => ({
+          finishReason: self.mapStopReason(stopReason),
+          toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+          usage: outputTokens !== undefined ? {
+            promptTokens: inputTokens,
+            completionTokens: outputTokens,
+            totalTokens: inputTokens + outputTokens,
+          } : undefined,
+        });
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-
-          for (const line of lines) {
-            if (!line.startsWith('data: ')) continue;
-            const data = line.slice(6);
-            if (data === '[DONE]') continue;
-
-            try {
-              const event = JSON.parse(data);
-              
-              if (event.type === 'message_start') {
-                inputTokens = event.message?.usage?.input_tokens ?? 0;
-                outputTokens = event.message?.usage?.output_tokens;
-              } else if (event.type === 'content_block_delta') {
-                if (event.delta?.type === 'text_delta') {
-                  const text = event.delta.text;
-                  if (options.onToken) options.onToken(text);
-                  yield { text };
-                } else if (event.delta?.type === 'input_json_delta') {
-                  if (currentToolCall) {
-                    currentToolCall.function!.arguments += event.delta.partial_json;
-                  }
-                }
-              } else if (event.type === 'content_block_start') {
-                if (event.content_block?.type === 'tool_use') {
-                  currentToolCall = {
-                    id: event.content_block.id,
-                    type: 'function',
-                    function: {
-                      name: event.content_block.name,
-                      arguments: '',
-                    },
-                  };
-                }
-              } else if (event.type === 'content_block_stop') {
+        for await (const data of readEventData(response)) {
+          try {
+            const event = JSON.parse(data);
+            
+            if (event.type === 'error') {
+              throw Object.assign(new Error(event.error?.message || 'Anthropic API error'), {
+                status: STREAM_ERROR_STATUS[event.error?.type],
+                type: event.error?.type,
+              });
+            } else if (event.type === 'message_start') {
+              inputTokens = event.message?.usage?.input_tokens ?? 0;
+              outputTokens = event.message?.usage?.output_tokens;
+            } else if (event.type === 'content_block_delta') {
+              if (event.delta?.type === 'text_delta') {
+                const text = event.delta.text;
+                if (options.onToken) options.onToken(text);
+                yield { text };
+              } else if (event.delta?.type === 'input_json_delta') {
                 if (currentToolCall) {
-                  // A tool without parameters streams no JSON at all.
-                  currentToolCall.function!.arguments ||= '{}';
-                  toolCalls.push(currentToolCall as ToolCall);
-                  currentToolCall = null;
+                  currentToolCall.function!.arguments += event.delta.partial_json;
                 }
-              } else if (event.type === 'message_delta') {
-                // These counts are cumulative across message_delta events.
-                inputTokens = event.usage?.input_tokens ?? inputTokens;
-                outputTokens = event.usage?.output_tokens ?? outputTokens;
-                stopReason = event.delta?.stop_reason ?? stopReason;
-              } else if (event.type === 'message_stop') {
-                yield {
-                  finishReason: self.mapStopReason(stopReason),
-                  toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-                  usage: outputTokens !== undefined ? {
-                    promptTokens: inputTokens,
-                    completionTokens: outputTokens,
-                    totalTokens: inputTokens + outputTokens,
-                  } : undefined,
+              }
+            } else if (event.type === 'content_block_start') {
+              if (event.content_block?.type === 'tool_use') {
+                currentToolCall = {
+                  id: event.content_block.id,
+                  type: 'function',
+                  function: {
+                    name: event.content_block.name,
+                    arguments: '',
+                  },
                 };
               }
-            } catch (e) {
-              // Skip malformed JSON
+            } else if (event.type === 'content_block_stop') {
+              if (currentToolCall) {
+                // A tool without parameters streams no JSON at all.
+                currentToolCall.function!.arguments ||= '{}';
+                toolCalls.push(currentToolCall as ToolCall);
+                currentToolCall = null;
+              }
+            } else if (event.type === 'message_delta') {
+              // These counts are cumulative across message_delta events.
+              inputTokens = event.usage?.input_tokens ?? inputTokens;
+              outputTokens = event.usage?.output_tokens ?? outputTokens;
+              stopReason = event.delta?.stop_reason ?? stopReason;
+            } else if (event.type === 'message_stop') {
+              finished = true;
+              yield finalChunk();
             }
+          } catch (e) {
+            // Skip malformed JSON
+            if (!(e instanceof SyntaxError)) throw e;
           }
         }
+        // Some gateways leave out message_stop. Without a stop reason the answer was cut.
+        if (stopReason && !finished) yield finalChunk();
       },
-    };
+    }, readStreamChunk, options.signal);
   }
 
   async generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
@@ -259,8 +271,7 @@ export class AnthropicProvider extends BaseProvider {
       });
 
       if (!response.ok) {
-        const error = await response.json().catch(() => ({}));
-        throw new Error(error.error?.message || `Anthropic API error: ${response.status}`);
+        throw await this.apiError(response);
       }
 
       const data = await response.json();
@@ -272,9 +283,12 @@ export class AnthropicProvider extends BaseProvider {
         }
       }
 
+      const cut = this.mapStopReason(data.stop_reason) === 'length';
+
       // Extract JSON from response
       const jsonMatch = text.match(/\{[\s\S]*\}/);
       if (!jsonMatch) {
+        if (cut) throw cutObjectError(text);
         throw new Error(`No JSON found in response: ${text}`);
       }
 
@@ -282,6 +296,7 @@ export class AnthropicProvider extends BaseProvider {
       try {
         parsed = JSON.parse(jsonMatch[0]);
       } catch (e) {
+        if (cut) throw cutObjectError(text);
         throw new Error(`Failed to parse JSON: ${jsonMatch[0]}`);
       }
 
@@ -294,6 +309,13 @@ export class AnthropicProvider extends BaseProvider {
         },
         raw: data,
       };
+    }, undefined, options.signal);
+  }
+
+  private async apiError(response: Response): Promise<Error> {
+    const error = await response.json().catch(() => ({}));
+    return Object.assign(new Error(error.error?.message || `Anthropic API error: ${response.status}`), {
+      status: response.status,
     });
   }
 
@@ -305,8 +327,10 @@ export class AnthropicProvider extends BaseProvider {
     if (anthropicRejectsSamplingParams(this.modelId)) {
       return {};
     }
+    // Claude takes temperature or top_p, so a given top_p replaces the default temperature.
+    const temperature = options.temperature ?? (options.topP === undefined ? 0.7 : undefined);
     return {
-      temperature: options.temperature ?? 0.7,
+      ...(temperature !== undefined ? { temperature } : {}),
       ...(options.topP !== undefined ? { top_p: options.topP } : {}),
       ...(options.topK !== undefined ? { top_k: options.topK } : {}),
     };
@@ -321,19 +345,18 @@ export class AnthropicProvider extends BaseProvider {
 
   protected formatMessages(messages: Message[]): AnthropicMessage[] {
     const result: AnthropicMessage[] = [];
+    let previousRole: Message['role'] | undefined;
     
     for (const msg of messages) {
       if (msg.role === 'system') continue; // Handled separately
       
       if (msg.role === 'tool') {
-        // Tool results need to be part of user message in Anthropic
-        result.push({
-          role: 'user',
-          content: [{
-            type: 'tool_result',
-            tool_use_id: msg.tool_call_id || '',
-            content: msg.content || '',
-          }],
+        // Claude takes the results of parallel calls together, in one user message.
+        if (previousRole !== 'tool') result.push({ role: 'user', content: [] });
+        (result[result.length - 1].content as any[]).push({
+          type: 'tool_result',
+          tool_use_id: msg.tool_call_id || '',
+          content: msg.content || '',
         });
       } else if (msg.role === 'assistant' && msg.tool_calls) {
         const content: any[] = [];
@@ -352,9 +375,17 @@ export class AnthropicProvider extends BaseProvider {
       } else {
         result.push({
           role: msg.role as 'user' | 'assistant',
-          content: msg.content || '',
+          content: Array.isArray(msg.content)
+            ? convertContent<any>(msg.content, (text) => ({ type: 'text', text }), (image) => ({
+                type: 'image',
+                source: 'url' in image
+                  ? { type: 'url', url: image.url }
+                  : { type: 'base64', media_type: image.mediaType, data: image.data },
+              }))
+            : msg.content || '',
         });
       }
+      previousRole = msg.role;
     }
     
     return result;
