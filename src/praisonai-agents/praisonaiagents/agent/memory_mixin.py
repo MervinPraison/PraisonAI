@@ -181,7 +181,7 @@ class MemoryMixin:
             if owned is not None:
                 owned.append(msg)
 
-    def _add_to_chat_history_if_not_duplicate(self, role, content) -> bool:
+    def _add_to_chat_history_if_not_duplicate(self, role, content) -> Optional[dict]:
         """Thread-safe method to add messages to chat history only if not duplicate.
         
         Atomically checks for duplicate and adds message under the same lock to prevent TOCTOU races.
@@ -191,14 +191,14 @@ class MemoryMixin:
             content: Message content
             
         Returns:
-            bool: True if message was added, False if duplicate was detected
+            The message that was added, or None if it is a duplicate of the last one
         """
         with self._history_lock:
             # Check for duplicate within the same critical section
             if (self.chat_history and 
                 self.chat_history[-1].get("role") == role and 
                 self.chat_history[-1].get("content") == content):
-                return False
+                return None
             
             # Not a duplicate, add the message
             msg = {"role": role, "content": content}
@@ -206,18 +206,17 @@ class MemoryMixin:
             owned = _active_turn_owned.get()
             if owned is not None:
                 owned.append(msg)
-            return True
+            return msg
 
-    def _remove_unanswered_prompt(self, start, content):
-        """Remove a stream's own user message, added at ``start`` or later.
+    def _remove_unanswered_prompt(self, prompt):
+        """Remove a stream's own user message, by identity (None: it added none).
 
         Everything else stays: another turn, or a deferred tool result, may have
-        added messages since.
+        added messages since, even one with the same text.
         """
         with self._history_lock:
-            for i in range(start, len(self.chat_history)):
-                message = self.chat_history[i]
-                if message.get("role") == "user" and message.get("content") == content:
+            for i, message in enumerate(self.chat_history):
+                if message is prompt:
                     del self.chat_history[i]
                     return
 

@@ -7281,9 +7281,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             else:
                                 tool_param = [openai_tool]
                 
-                # Store chat history length for potential rollback
-                chat_history_length = len(self.chat_history)
-                
+                _own_prompt = None  # the history entry this stream added
                 # Normalize prompt content for chat history
                 normalized_content = prompt
                 if isinstance(prompt, list):
@@ -7399,7 +7397,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             compacted = compacted[:-1]
                         stream_llm_kwargs["chat_history"] = list(compacted)
 
-                    if self._add_to_chat_history_if_not_duplicate("user", normalized_content):
+                    _own_prompt = self._add_to_chat_history_if_not_duplicate("user", normalized_content)
+                    if _own_prompt is not None:
                         # Pair partial streamed output with its accepted prompt on resume.
                         self._persist_message("user", normalized_content)
 
@@ -7434,7 +7433,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if response_content:
                         self._append_to_chat_history({"role": "assistant", "content": response_content})
                     else:  # no reply: leave no unanswered user message, as chat()
-                        self._remove_unanswered_prompt(chat_history_length, normalized_content)
+                        self._remove_unanswered_prompt(_own_prompt)
                     # Finalize the streamed turn (promotes the partial record or
                     # falls back to a single terminal write).
                     self._finalize_assistant_turn(response_content)
@@ -7447,12 +7446,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     raise
                 except (ToolExecutionError, InterruptedError):
                     # A cancel is not a streaming failure: no error log.
-                    self._remove_unanswered_prompt(chat_history_length, normalized_content)
+                    self._remove_unanswered_prompt(_own_prompt)
                     raise
                 except Exception as e:
                     # LLM keeps its tool messages to itself, so even after a tool
                     # ran only the unanswered user message is left here.
-                    self._remove_unanswered_prompt(chat_history_length, normalized_content)
+                    self._remove_unanswered_prompt(_own_prompt)
                     logger.error("Custom LLM streaming error: %s", _redacted(e))
                     raise
                     
@@ -7500,7 +7499,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     normalized_content = next((item["text"] for item in original_prompt if item.get("type") == "text"), "")
                 
                 # Prevent duplicate messages in chat history
-                if self._add_to_chat_history_if_not_duplicate("user", normalized_content):
+                _own_prompt = self._add_to_chat_history_if_not_duplicate("user", normalized_content)
+                if _own_prompt is not None:
                     # Persist the user turn so a recovered partial assistant turn
                     # is paired with its prompt on resume (Issue #5407).
                     self._persist_message("user", normalized_content)
@@ -8133,7 +8133,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if response_text:
                             self._append_to_chat_history({"role": "assistant", "content": response_text})
                         else:
-                            self._remove_unanswered_prompt(chat_history_length, normalized_content)
+                            self._remove_unanswered_prompt(_own_prompt)
                         # Finalize the streamed turn in the store (Issue #5407).
                         self._finalize_assistant_turn(response_text)
                         _finished_text = response_text
