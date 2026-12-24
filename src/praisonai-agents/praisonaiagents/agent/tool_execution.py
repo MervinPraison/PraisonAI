@@ -4827,8 +4827,9 @@ class ToolExecutionMixin:
         # Execute approved tools outside the lock to avoid long lock hold
         for tid, info, decision in approved_items:
             try:
+                # An approver may edit the arguments, as the chat loop already honours
                 tool_result = await self.execute_tool_async(
-                    info["function_name"], info["arguments"],
+                    info["function_name"], decision.modified_args or info["arguments"],
                 )
                 results[tid] = {
                     "status": "approved_and_executed",
