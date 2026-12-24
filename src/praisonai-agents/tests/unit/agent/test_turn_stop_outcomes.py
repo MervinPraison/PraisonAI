@@ -170,8 +170,8 @@ def test_stream_that_falls_back_keeps_its_limit(server):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(chat_mixin, "_enter_turn", watched)
         patch.setattr(chat_mixin.ChatMixin, "_stream_fallback_chat",
-                      lambda self, prompt, kwargs, error, run=chat_mixin.ChatMixin._stream_fallback_chat:
-                      (setattr(server, "mode", "ok"), time.sleep(LIMIT), run(self, prompt, kwargs, error))[-1])
+                      lambda *args, run=chat_mixin.ChatMixin._stream_fallback_chat:
+                      (setattr(server, "mode", "ok"), time.sleep(LIMIT), run(*args))[-1])
         assert "".join(stream) == "late"
     assert deadlines and deadlines[-1] - started < 30 + LIMIT
 
