@@ -1,0 +1,83 @@
+import * as dns from 'dns';
+import * as http from 'http';
+import type { AddressInfo } from 'net';
+import * as zlib from 'zlib';
+import { Knowledge } from '../../../src/knowledge/knowledge';
+import { isBlockedAddress, safeFetchText } from '../../../src/utils/url-safety';
+
+jest.mock('dns', () => {
+  const actual = jest.requireActual('dns');
+  return { ...actual, lookup: jest.fn(actual.lookup) };
+});
+
+describe('knowledge from a URL', () => {
+  let server: http.Server;
+  let origin: string;
+  let hits: string[] = [];
+  const saved = process.env.ALLOW_LOCAL_CRAWL;
+
+  beforeAll(async () => {
+    server = http.createServer((req, res) => {
+      hits.push(req.url!);
+      if (req.url === '/moved') { res.writeHead(302, { location: '/page' }); res.end(); return; }
+      if (req.url === '/loop') { res.writeHead(302, { location: '/loop' }); res.end(); return; }
+      if (req.url === '/file') { res.writeHead(302, { location: 'file:///etc/hostname' }); res.end(); return; }
+      if (req.url === '/gzip') { res.writeHead(200, { 'content-encoding': 'gzip' }); res.end(zlib.gzipSync('packed café')); return; }
+      if (req.url === '/missing') { res.writeHead(404); res.end('no'); return; }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<html><body><p>Office hours are nine to five.</p></body></html>');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+  afterAll(() => new Promise((resolve) => server.close(resolve)));
+  beforeEach(() => { hits = []; delete process.env.ALLOW_LOCAL_CRAWL; });
+  afterEach(() => {
+    if (saved === undefined) delete process.env.ALLOW_LOCAL_CRAWL;
+    else process.env.ALLOW_LOCAL_CRAWL = saved;
+  });
+
+  it('refuses a private address by default and names the opt-in', async () => {
+    const knowledge = new Knowledge();
+    await expect(knowledge.add(`${origin}/page`)).rejects.toThrow(/ALLOW_LOCAL_CRAWL=true/);
+    await expect(knowledge.add(origin.replace('127.0.0.1', 'localhost'))).rejects.toThrow(/URL blocked: localhost/);
+    await expect(knowledge.add(origin.replace('127.0.0.1', '0x7f.1'))).rejects.toThrow(/URL blocked/);
+    expect(hits).toEqual([]);
+    expect(knowledge.getAll().results).toHaveLength(0);
+  });
+
+  it('refuses a public name that resolves to a private address', async () => {
+    (dns.lookup as unknown as jest.Mock).mockImplementationOnce(((_h: string, _o: any, cb: any) =>
+      cb(null, [{ address: '8.8.8.8', family: 4 }, { address: '10.0.0.5', family: 4 }])) as any);
+    await expect(safeFetchText('http://docs.example.com/')).rejects.toThrow(/URL blocked: docs.example.com/);
+  });
+
+  it('loads it with ALLOW_LOCAL_CRAWL=true, following redirects', async () => {
+    process.env.ALLOW_LOCAL_CRAWL = 'true';
+    const knowledge = new Knowledge();
+    await knowledge.add(`${origin}/moved`);
+    expect(hits).toEqual(['/moved', '/page']);
+    const [item] = knowledge.getAll().results;
+    expect(item.text).toContain('Office hours are nine to five.');
+    expect(item.metadata).toMatchObject({ source_type: 'url', source: `${origin}/moved` });
+    expect((await safeFetchText(origin.replace('127.0.0.1', 'localhost'))).status).toBe(200);
+    expect((await safeFetchText(`${origin}/gzip`)).text).toBe('packed café');
+  });
+
+  it('reports HTTP errors, endless redirects and redirects to other schemes', async () => {
+    process.env.ALLOW_LOCAL_CRAWL = 'true';
+    await expect(new Knowledge().add(`${origin}/missing`)).rejects.toThrow(/HTTP 404/);
+    await expect(safeFetchText(`${origin}/loop`)).rejects.toThrow(/Too many redirects/);
+    await expect(safeFetchText(`${origin}/file`)).rejects.toThrow(/only http\(s\)/);
+  });
+
+  it.each(['127.0.0.1', '10.1.2.3', '172.31.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1',
+    '::1', '::', 'fe80::1', 'fe80::1%eth0', 'fd00::1', 'ff02::1', '::ffff:127.0.0.1', '::ffff:a00:1', '64:ff9b::a00:1',
+    '2002:a00:1::1', 'nonsense'])('blocks %s', (address) => {
+    expect(isBlockedAddress(address)).toBe(true);
+  });
+
+  it.each(['8.8.8.8', '1.1.1.1', '172.32.0.1', '2606:4700:4700::1111', '::ffff:8.8.8.8', '64:ff9b::808:808'])('allows %s', (address) => {
+    expect(isBlockedAddress(address)).toBe(false);
+  });
+});
