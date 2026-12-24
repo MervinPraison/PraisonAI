@@ -269,6 +269,7 @@ def _invoke_with_approval(
     )
 
     if needs_gate:
+        from ..agent.tool_execution import _active_turn_cancel
         from ..utils.async_bridge import (
             is_async_context,
             run_coroutine_from_any_context,
@@ -287,6 +288,9 @@ def _invoke_with_approval(
             raise PermissionError(
                 f"Execution of {name} denied: {decision.reason}"
             )
+        turn = _active_turn_cancel.get()
+        if turn is not None and turn[0]._turn_is_over():  # stopped while the question was open
+            raise PermissionError(turn[0]._tool_not_started(name)["error"])
         if decision.modified_args:
             effective_kwargs.update(decision.modified_args)
             use_kwargs_only = True

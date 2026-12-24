@@ -446,3 +446,33 @@ def test_code_left_behind_by_a_turn_starts_no_other_tool():
     finally:
         turn_limit.run_deadline.reset(bound)
     assert started == ["first"]
+
+
+def test_code_starts_no_tool_approved_after_the_turn_was_cancelled(monkeypatch):
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+    from praisonaiagents.approval import ApprovalDecision, get_approval_registry
+    from praisonaiagents.tools import tool_proxy
+    started, token, registry = [], Token(), get_approval_registry()
+
+    def first():
+        """First."""
+        started.append("first")
+
+    class LateYes:
+        async def request_approval(self, request):
+            if len(started) == 1:
+                token._event.set()
+            return ApprovalDecision(approved=True)
+
+    agent = Agent(name="t", instructions="x", llm=ROUTES["native"], tools=[first], output="silent")
+    monkeypatch.setattr(registry, "_global_backend", LateYes())
+    registry.add_requirement("first")
+    turn = _active_turn_cancel.set((agent, token))
+    try:
+        tool_proxy._invoke_with_approval("first", first, (), {})
+        with pytest.raises(PermissionError, match="turn was stopped"):
+            tool_proxy._invoke_with_approval("first", first, (), {})
+    finally:
+        _active_turn_cancel.reset(turn)
+        registry.remove_requirement("first")
+    assert started == ["first"]
