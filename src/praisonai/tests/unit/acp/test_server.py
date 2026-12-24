@@ -106,6 +106,43 @@ class TestACPServer:
             "execute_command", "internet_search",
         } <= names
 
+    def test_instructions_require_code_under_review_call(self, monkeypatch):
+        server = ACPServer(config=ACPConfig(read_only=True))
+        monkeypatch.setattr(server, "_load_workspace_tools", lambda _workspace: [])
+
+        instructions = server._get_agent().instructions
+
+        assert "real code under review" in instructions
+        assert "fail before the fix" in instructions
+        assert "separate from the test" in instructions
+
+    def test_read_only_instructions_disclose_disabled_tools(self, monkeypatch):
+        server = ACPServer(config=ACPConfig(read_only=True))
+        monkeypatch.setattr(server, "_load_workspace_tools", lambda _workspace: [])
+
+        instructions = server._get_agent().instructions
+
+        assert "File writes are disabled" in instructions
+        assert "not saved" in instructions
+        assert "Shell commands are disabled" in instructions
+        assert "tests were not run" in instructions
+
+    def test_writable_instructions_omit_disabled_notices(self, monkeypatch):
+        config = ACPConfig(
+            read_only=False,
+            allow_write=True,
+            allow_shell=True,
+            approval_mode="auto",
+        )
+        server = ACPServer(config=config)
+        monkeypatch.setattr(server, "_load_workspace_tools", lambda _workspace: [])
+
+        instructions = server._get_agent().instructions
+
+        assert "real code under review" in instructions
+        assert "File writes are disabled" not in instructions
+        assert "Shell commands are disabled" not in instructions
+
     @staticmethod
     def _fake_tools():
         def make(name):
