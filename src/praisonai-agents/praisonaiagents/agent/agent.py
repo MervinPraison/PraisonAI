@@ -1073,7 +1073,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         # DEPRECATION WARNINGS for params consolidated into configs
         # Old params still work but emit warnings pointing to new API
         # ============================================================
-        from ..utils.deprecation import warn_deprecated_param
+        from ..utils import warn_deprecated_param
         
         if allow_delegation:
             warn_deprecated_param(
@@ -2328,7 +2328,7 @@ Your Role: {self.role}
         # CLI Backend - external CLI backend for delegating full turns (DEPRECATED)
         self._cli_backend = None
         if cli_backend is not None:
-            from ..utils.deprecation import warn_deprecated_param
+            from ..utils import warn_deprecated_param
             warn_deprecated_param(
                 "cli_backend",
                 since="1.0.0",

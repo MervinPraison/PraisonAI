@@ -922,7 +922,7 @@ def resolve_agent_model(
             auth = llm_config_obj.auth
         auth_profiles = llm_config_obj.auth_profiles
     elif llm is not None and model is None:
-        from ..utils.deprecation import warn_deprecated_param
+        from ..utils import warn_deprecated_param
         warn_deprecated_param(
             "llm",
             since="1.0.0",
@@ -1200,7 +1200,7 @@ def resolve_agent_tools(
     if toolsets:
         # Bound before the try: if the toolsets import fails, the except
         # clauses below must still be able to name ToolResolutionError.
-        from ..tools.resolver import ToolResolutionError
+        from ..tools import ToolResolutionError
         try:
             from ..toolsets import resolve_toolsets_for_model
             # Advertise the model-family's preferred edit primitive first
