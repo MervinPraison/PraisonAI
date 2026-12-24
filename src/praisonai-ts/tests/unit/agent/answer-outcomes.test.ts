@@ -4,6 +4,7 @@ jest.unmock('openai');
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Agent } from '../../../src/agent/simple';
+import { ScriptedModel } from '../../../src/model-harness/scripted';
 import { AnthropicProvider } from '../../../src/llm/providers/anthropic';
 
 let mode: 'length' | 'emptyLength' | 'cut' | 'hang' | 'stop' = 'stop';
@@ -95,4 +96,19 @@ describe.each(VARIANTS)('%s, stream %s, tools %s', (vendor, stream, tools) => {
     expect(agent.lastStopReason).toBe('cancelled');
     expect(JSON.stringify(agent.getHistory())).not.toContain('half');
   });
+});
+
+/** A model object may report a failure through the finish reason instead of throwing. */
+class FailingModel extends ScriptedModel {
+  async generateText(options: any): Promise<any> {
+    return { ...(await super.generateText(options)), finishReason: 'error' };
+  }
+}
+
+it('reports an answer that stopped with an error', async () => {
+  const agent = new Agent({ instructions: 'x', llm: new FailingModel(['half', '']), stream: false, verbose: false });
+  expect(await agent.chat('hi')).toBe('half');
+  expect(agent.lastStopReason).toBe('error');
+  await expect(agent.chat('hi')).rejects.toThrow('stopped with an error');
+  expect(agent.lastStopReason).toBe('error');
 });

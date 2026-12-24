@@ -1,4 +1,5 @@
 import { PrettyLogger } from './pretty-logger';
+import { createAsyncStore, type AsyncStore } from '../agent/run-scope';
 
 export enum LogLevel {
     DEBUG = 0,
@@ -247,8 +248,12 @@ export class Logger {
     private static verbose: boolean = true;
     private static pretty: boolean = false;
     private static formatter: LogFormatter | null = null;
-    /** Runs in progress that asked for silence (see {@link Logger.mute}). */
+    /** Agent runs in progress (see {@link Logger.duringRun}). */
+    private static runs = { quiet: 0, verbose: 0 };
+    /** Quiet runs in progress that `runVerbosity` does not know about. */
     private static mutes = 0;
+    /** Whether the run this code belongs to prints. */
+    private static runVerbosity: AsyncStore<boolean> | null | undefined;
 
     private static get level(): LogLevel {
         if (this._level === undefined) {
@@ -277,17 +282,38 @@ export class Logger {
     }
 
     /**
-     * Silence everything but errors until the returned function is called. An
-     * agent with `verbose: false` uses it for each run, because `setVerbose` is
-     * shared and an agent made later may have turned output back on.
+     * Run one agent turn, printing only errors when the agent is not `verbose`.
+     * `setVerbose` cannot do that: it is shared, and an agent made later may
+     * have turned output back on.
+     *
+     * An async store slows every `await` of the process, so a run is marked
+     * with one only while quiet and verbose runs overlap. The run that starts
+     * second is the one marked, so unmarked runs are always all of one kind.
+     * @internal
      */
-    static mute(): () => void {
-        this.mutes++;
-        return () => { this.mutes--; };
+    static async duringRun<T>(verbose: boolean, run: () => Promise<T>): Promise<T> {
+        const kind = verbose ? 'verbose' : 'quiet';
+        const inherited = this.runVerbosity?.getStore();
+        let marked = this.runs[verbose ? 'quiet' : 'verbose'] > 0 || (inherited !== undefined && inherited !== verbose);
+        if (marked) {
+            if (this.runVerbosity === undefined) this.runVerbosity = createAsyncStore<boolean>();
+            marked = this.runVerbosity !== null;
+        }
+        const mutes = !verbose && !marked;
+        this.runs[kind]++;
+        if (mutes) this.mutes++;
+        try {
+            return await (marked ? this.runVerbosity!.run(verbose, run) : run());
+        } finally {
+            this.runs[kind]--;
+            if (mutes) this.mutes--;
+        }
     }
 
     private static get silent(): boolean {
-        return !this.verbose || this.mutes > 0;
+        if (!this.verbose) return true;
+        const verbose = this.runVerbosity?.getStore();
+        return verbose === undefined ? this.mutes > 0 : !verbose;
     }
 
     static setPretty(pretty: boolean): void {

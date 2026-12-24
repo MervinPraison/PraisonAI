@@ -13,7 +13,6 @@ export const knownFailures: readonly string[] = [
   'The step limit ends with an answer and the reason',
   // conversation
   'A tool result is still there in the next turn',
-  'A failed turn leaves no question behind in the database',
   'The context limit bounds what is sent',
   // cancel
   'Cancelling while a tool runs rejects at once',

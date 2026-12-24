@@ -13,14 +13,13 @@ import { registerScopedAgent, shareTurnSeed } from './run-scope';
 const PREPARE_STEPS = [
     'ensureAuthCredentials',
     'ensureSkillsPrompt',
-    'ensureWebTool',
-    'ensureToolsetTools',
+    'loadConfiguredTools',
     'ensureKnowledgeLoaded',
     'ensureLearnManager',
 ];
 
 /** Helpers that record the conversation and so need a copy per session. */
-const PER_SESSION_HELPERS = ['memory', 'contextManager', '_doomLoop'];
+const PER_SESSION_HELPERS = ['contextManager', '_doomLoop'];
 
 /** Results of the last turn, meaningless on a new copy. */
 const LAST_TURN_FIELDS = ['_lastResult', 'lastPlan', 'lastStopReason', '_taskContext'];
@@ -42,13 +41,20 @@ function copyInstance<T extends object>(source: T): T {
     return copy;
 }
 
+/** The same memory settings and hand-made entries, without what conversations recorded. */
+function forkMemory(source: Memory): Memory {
+    const copy = copyInstance(source);
+    for (const { id, metadata } of copy.getAll()) if (metadata?.sessionId !== undefined) copy.delete(id);
+    return copy;
+}
+
 /** A copy of an SDK Agent with an empty conversation, bound to `sessionId` when given. */
 export function forkAgent(template: any, sessionId?: string): any {
     const fork = copyInstance(template) as any;
     for (const key of PER_SESSION_HELPERS) {
-        const helper = fork[key];
-        if (helper && (key !== 'memory' || helper instanceof Memory)) fork[key] = copyInstance(helper);
+        if (fork[key]) fork[key] = copyInstance(fork[key]);
     }
+    if (fork.memory instanceof Memory) fork.memory = forkMemory(fork.memory);
     for (const key of LAST_TURN_FIELDS) if (key in fork) fork[key] = null;
     fork.setHistory([]);
     fork.sessionId = sessionId ?? randomUUID();

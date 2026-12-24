@@ -1092,6 +1092,7 @@ export class Agent {
   private _skillsInput?: string | string[] | SkillDiscoveryOptions | SkillManager;
   private _webInput?: SimpleAgentConfig['web'];
   private _webAttached = false;
+  private _toolsLoading?: Promise<void>;
   private _skillsPrompt?: string;
   private retryConfig?: ResolvedRetryConfig;
 
@@ -1162,7 +1163,7 @@ export class Agent {
     // Either may also be a model object, which then answers every turn itself.
     const fromModel = resolveModelInput('model', config.model);
     const fromLlm = resolveModelInput('llm', config.llm);
-    const llmConfig: LLMConfig | undefined = fromLlm.config ?? fromModel.config;
+    const llmConfig: LLMConfig | undefined = fromModel.config ?? fromLlm.config;
     const llmName = fromLlm.name;
     this._modelObject = fromModel.name ? fromModel.provider : fromLlm.provider;
     // Python parity (`Agent._resolve_default_model`): an unnamed model is
@@ -1810,6 +1811,19 @@ export class Agent {
     await this._authPromise;
   }
 
+  /** Attach the `web` and `toolsets` tools once. A turn that starts meanwhile waits for them. */
+  private loadConfiguredTools(): Promise<void> {
+    return (this._toolsLoading ??= (async () => {
+      try {
+        await this.ensureWebTool();
+        await this.ensureToolsetTools();
+      } catch (error) {
+        this._toolsLoading = undefined;
+        throw error;
+      }
+    })());
+  }
+
   /**
    * Attach the tools behind `toolsets` (Python `agent.py` lines 2358-2392).
    * Idempotent, and lazy so the provider SDKs load only for an agent that
@@ -2241,18 +2255,16 @@ export class Agent {
    * input and must not share a cache entry. Omitting it let `execute(task,
    * contextA)` return the response computed for `execute(task, contextB)`.
    * The same goes for attachments: one question about two pictures is two turns.
+   * `history` is what a workflow branch said before, when the turn is part of one.
    */
-  private cacheKeyFor(prompt: string, previousResult?: string, attachments: string[] = []): string {
-    return JSON.stringify([this.sessionId, previousResult ?? '', prompt, ...attachments]);
+  private cacheKeyFor(prompt: string, previousResult?: string, attachments: string[] = [], history?: readonly any[]): string {
+    return JSON.stringify([this.sessionId, previousResult ?? '', prompt, history ?? null, ...attachments]);
   }
 
   /**
    * Get cached response if available and not expired
    */
-  private getCachedResponse(prompt: string, previousResult?: string, attachments?: string[]): string | null {
-    if (!this.cache) return null;
-    
-    const cacheKey = this.cacheKeyFor(prompt, previousResult, attachments);
+  private getCachedResponse(cacheKey: string): string | null {
     const cached = this.responseCache.get(cacheKey);
     
     if (cached) {
@@ -2270,10 +2282,7 @@ export class Agent {
   /**
    * Cache a response
    */
-  private cacheResponse(prompt: string, response: string, previousResult?: string, attachments?: string[]): void {
-    if (!this.cache) return;
-    
-    const cacheKey = this.cacheKeyFor(prompt, previousResult, attachments);
+  private cacheResponse(cacheKey: string, response: string): void {
     const now = Date.now();
     // Oldest first, so the expired answers are at the front: drop them, or the
     // cache of a long-lived agent only ever grows.
@@ -2723,7 +2732,7 @@ export class Agent {
     if (scope && !scope.branch) return this.runTurn(prompt, previousResult, onToken, signal, onEvent, options);
     await this.initDbSession();
     const persist = this.dbAdapter !== undefined && this.autoPersist;
-    if (persist) await this.persistMessage('user', prompt);
+    const askedAt = Date.now();
 
     // runTurn() replays this.messages AND appends the prompt itself, so the
     // user message goes into history only AFTER the call — pushing it first
@@ -2731,7 +2740,12 @@ export class Agent {
     const response = await this.runTurn(prompt, previousResult, onToken, signal, onEvent, options);
     if (!scope) this.messages.push({ role: 'user', content: prompt }, { role: 'assistant', content: response });
 
-    if (persist) await this.persistMessage('assistant', response);
+    // Saved together once there is an answer: a question saved on its own would
+    // come back with the next restore as if it still had to be answered.
+    if (persist) {
+      await this.persistMessage('user', prompt, askedAt);
+      await this.persistMessage('assistant', response);
+    }
     return response;
   }
 
@@ -2752,14 +2766,13 @@ export class Agent {
     // drift away from the turn machinery as entry points are added. A turn
     // that throws leaves the previous result in place rather than clearing it.
     const link = linkAbortSignal(signal ?? this.signal);
-    const unmute = this.verbose ? undefined : Logger.mute();
     try {
-      const result = await this.runTurnUnrecorded(prompt, previousResult, onToken, link.signal, onEvent, options);
+      const result = await Logger.duringRun(this.verbose, () =>
+        this.runTurnUnrecorded(prompt, previousResult, onToken, link.signal, onEvent, options));
       this._lastResult = result;
       return result;
     } finally {
       link.unlink();
-      unmute?.();
     }
   }
 
@@ -3078,8 +3091,7 @@ export class Agent {
     const extraSystem: string[] = [];
     await this.ensureAuthCredentials();
     await this.ensureSkillsPrompt();
-    await this.ensureWebTool();
-    await this.ensureToolsetTools();
+    await this.loadConfiguredTools();
     if (!opts.skipRetrieval) {
       const knowledgeContext = await this.retrieveKnowledge(prompt);
       if (knowledgeContext) extraSystem.push(`Relevant knowledge:\n${knowledgeContext}`);
@@ -3869,7 +3881,8 @@ export class Agent {
     // Check cache first. previousResult is part of the key: it is substituted
     // into the prompt before the model sees it, so a different chained context
     // is a different call and must miss the cache.
-    const cached = this.getCachedResponse(prompt, previousResult, options?.attachments);
+    const cacheKey = this.cache ? this.cacheKeyFor(prompt, previousResult, options?.attachments, scope?.history) : undefined;
+    const cached = cacheKey === undefined ? null : this.getCachedResponse(cacheKey);
     if (cached) {
       // A served cache hit is still what the agent produced this turn, so
       // getResult() must reflect it -- runTurn (which records _lastResult) is
@@ -3881,7 +3894,7 @@ export class Agent {
     const response = await this.runRecorded(prompt, previousResult, undefined, signal, undefined, options);
     
     // Cache the response under the same key.
-    this.cacheResponse(prompt, response, previousResult, options?.attachments);
+    if (cacheKey !== undefined) this.cacheResponse(cacheKey, response);
     
     return response;
   }
@@ -3928,7 +3941,7 @@ export class Agent {
   /**
    * Persist a message to the database
    */
-  private async persistMessage(role: 'user' | 'assistant' | 'system' | 'tool', content: string): Promise<void> {
+  private async persistMessage(role: 'user' | 'assistant' | 'system' | 'tool', content: string, createdAt = Date.now()): Promise<void> {
     if (!this.dbAdapter) return;
     
     try {
@@ -3938,7 +3951,7 @@ export class Agent {
         runId: this.runId,
         role,
         content,
-        createdAt: Date.now()
+        createdAt
       };
       await this.dbAdapter.saveMessage(message);
     } catch (error) {

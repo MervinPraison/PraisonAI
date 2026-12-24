@@ -80,6 +80,18 @@ it('items that run at once still start from the saved session, and are saved to 
   expect(rows).toHaveLength(8);
 });
 
+it('a cached answer is not used in a branch that said something else before', async () => {
+  const a = agent('A', { cache: true });
+  const branch = (first: string) => new Include(null, new AgentFlow(first)
+    .addStep({ name: 'first', execute: async () => first }).agent(a)
+    .addStep({ name: 'second', execute: async () => 'and now?' }).agent(a));
+  const run = () => new AgentFlow('flow').addStep(new Parallel([branch('p'), branch('q')], 1)).run('go');
+  await run();
+  expect(userTurns()).toEqual([['p'], ['p', 'and now?'], ['q'], ['q', 'and now?']]);
+  await run();
+  expect(server.seen).toHaveLength(4);
+});
+
 it('a cached answer is used inside a parallel loop too', async () => {
   const a = agent('A', { cache: true });
   await new AgentFlow('flow').addStep(new Loop(a, { over: 'items', parallel: true, maxWorkers: 1 }))
