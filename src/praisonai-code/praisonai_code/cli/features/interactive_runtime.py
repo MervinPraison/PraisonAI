@@ -47,6 +47,7 @@ class RuntimeConfig:
     timeout: float = 60.0
     model: Optional[str] = None
     verbose: bool = False
+    lsp_language: Optional[str] = None  # None: detect from the workspace
 
 
 @dataclass
@@ -234,8 +235,8 @@ class InteractiveRuntime:
             # Lazy import LSP client
             from praisonaiagents.lsp import LSPClient
             
-            # Detect language from workspace
-            language = self._detect_workspace_language()
+            # Use the requested language, else detect it from the workspace
+            language = self.config.lsp_language or self._detect_workspace_language()
             
             self._lsp_client = LSPClient(
                 language=language,
@@ -567,7 +568,8 @@ def create_runtime(
     json_output: bool = False,
     timeout: float = 60.0,
     model: str = None,
-    verbose: bool = False
+    verbose: bool = False,
+    lsp_language: str = None
 ) -> InteractiveRuntime:
     """
     Factory function to create an InteractiveRuntime.
@@ -583,6 +585,7 @@ def create_runtime(
         timeout: Operation timeout
         model: LLM model to use
         verbose: Enable verbose output
+        lsp_language: Language server to start (default: detect from workspace)
         
     Returns:
         Configured InteractiveRuntime instance
@@ -597,6 +600,7 @@ def create_runtime(
         json_output=json_output,
         timeout=timeout,
         model=model,
-        verbose=verbose
+        verbose=verbose,
+        lsp_language=lsp_language
     )
     return InteractiveRuntime(config)

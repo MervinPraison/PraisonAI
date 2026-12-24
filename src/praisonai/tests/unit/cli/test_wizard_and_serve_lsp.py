@@ -71,3 +71,32 @@ def test_lsp_start_is_reached(monkeypatch, argv, language, code):
 
     assert _run(monkeypatch, *argv) == code
     assert [(a.workspace, a.language, a.json) for a in seen] == [(".", language, False)]
+
+
+@pytest.mark.parametrize("argv, language", [
+    (["serve", "lsp", "--language", "go"], "go"),
+    (["serve", "lsp"], "python"),
+])
+def test_lsp_starts_the_requested_language(monkeypatch, tmp_path, argv, language):
+    import praisonaiagents.lsp
+
+    started = []
+
+    class Client:
+        is_running = False
+
+        def __init__(self, language, root_uri):
+            started.append(language)
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+    (tmp_path / "main.py").write_text("")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(praisonaiagents.lsp, "LSPClient", Client)
+
+    assert _run(monkeypatch, *argv) == 1
+    assert started == [language]
