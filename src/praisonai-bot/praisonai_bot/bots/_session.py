@@ -252,6 +252,52 @@ def _bind_turn_clarify(asked: List[Any]):
     return set_clarify_handler(ClarifyHandler(ask_callback=_ask))
 
 
+_CHECKED_MEMORY_OWNERS: set = set()
+
+
+def warn_unlinked_memories(*agents: Any) -> None:
+    """Say once per agent that memories saved under its own user id are out of reach.
+
+    Call at start-up when an identity resolver is on. Only SQLite is checked.
+    Without a ``user_id`` each start has a random one, so no row matches.
+    """
+    for agent in agents:
+        try:
+            import sqlite3
+            from pathlib import Path
+            import praisonaiagents.memory.scope  # noqa: F401 - older cores still recall them
+
+            if isinstance(getattr(agent, "agents", None), (list, tuple)):  # a team
+                warn_unlinked_memories(*agent.agents)
+            memory = getattr(agent, "_memory_instance", None)
+            if getattr(memory, "provider", None) != "sqlite":
+                continue
+            owner = getattr(memory, "owner_id", None) or memory.cfg.get("user_id")
+            path = Path(memory.long_db).absolute()
+            key = (getattr(agent, "name", None), owner, str(path))
+            if not owner or key in _CHECKED_MEMORY_OWNERS or not path.is_file():
+                continue
+            _CHECKED_MEMORY_OWNERS.add(key)
+            # Read-only, and only the oldest rows: those saved before linking.
+            conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)
+            try:
+                found = conn.execute(
+                    "SELECT 1 FROM (SELECT metadata FROM long_term_memory ORDER BY id LIMIT 10000) WHERE "
+                    "CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.user_id') END = ? LIMIT 1",
+                    (str(owner),),
+                ).fetchone()
+            finally:
+                conn.close()
+            if found:
+                logger.warning(
+                    "Agent %r: long-term memories saved under user id %r in %s are no longer recalled in "
+                    "chats, because memory now follows each person. They are still in the file. To keep "
+                    "using them, see https://docs.praison.ai/docs/features/gateway-linked-memory", *key,
+                )
+        except Exception as e:
+            logger.debug("Could not check for unlinked memories: %s", e)
+
+
 class BotSessionManager:
     """Lightweight per-user session store for bot agents.
 
