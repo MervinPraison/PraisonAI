@@ -1,0 +1,133 @@
+/**
+ * Items of a loop stay apart when they run at the same time, and `loop()` runs
+ * an agent once per item, as on the Loops page of the docs.
+ */
+import { startTeamModelServer, type TeamModelServer } from '../agent/team-model-server';
+import { Agent, AgentFlow, If, Loop, Parallel, Task, loop, type LoopResult, type WorkflowContext } from '../../../src/index';
+
+const items = ['x', 'y', 'z'];
+/** Lets the others run first, in a different order each time. */
+const pause = async () => {
+  for (let i = Math.floor(Math.random() * 4); i > 0; i--) await new Promise((resolve) => setImmediate(resolve));
+};
+
+describe('a parallel loop in a flow', () => {
+  it('gives the second step its own item and its own first step, 100 times in 100', async () => {
+    for (let run = 0; run < 100; run++) {
+      const flow = new AgentFlow('flow').addStep(new Loop([
+        new Task({ name: 'first', execute: async (item: string) => { await pause(); return `1${item}`; } }),
+        new Task({
+          name: 'second',
+          execute: async (_input: string, ctx: WorkflowContext) => {
+            await pause();
+            return `${ctx.metadata.item}${ctx.metadata.loopIndex}${ctx.metadata.loop_index}:${ctx.get('first')}`;
+          },
+        }),
+      ], { over: 'items', parallel: true }));
+      const { context } = await flow.run('go', { variables: { items } });
+      expect(context.metadata.loop_outputs).toEqual(['x00:1x', 'y11:1y', 'z22:1z']);
+    }
+  });
+
+  it('keeps what the steps wrote, in item order, but not the current item', async () => {
+    const flow = new AgentFlow('flow').addStep(new Loop(
+      async (item: string, ctx: WorkflowContext) => {
+        // The first item finishes last.
+        for (let i = items.indexOf(item); i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
+        ctx.set(`seen_${item}`, true);
+        ctx.set('last', item);
+      },
+      { over: 'items', parallel: true },
+    ));
+    const { context } = await flow.run('go', { variables: { items, item: 'mine' } });
+    expect(context.metadata).toMatchObject({ seen_x: true, seen_y: true, seen_z: true, last: 'z', item: 'mine' });
+    expect(context.metadata).not.toHaveProperty('loopIndex');
+  });
+
+  it('keeps nested loops and conditions apart too', async () => {
+    const inner = new Loop([pause, async (_: unknown, ctx: WorkflowContext) => `${ctx.metadata.outer}${ctx.metadata.item}`], { over: 'inner', parallel: true });
+    const flow = new AgentFlow('flow').addStep(new Loop(
+      [pause, new If('{{outer}} == b', [inner], [async (_: unknown, ctx: WorkflowContext) => `only ${ctx.metadata.outer}`])],
+      { over: 'items', varName: 'outer', parallel: true },
+    ));
+    const { context } = await flow.run('go', { variables: { items: ['a', 'b'], inner: ['1', '2'] } });
+    expect(context.metadata.loop_outputs).toEqual(['only a', 'b1\n---\nb2']);
+  });
+
+  it('keeps loops in separate Parallel branches apart', async () => {
+    const branch = (over: string) => new Loop([pause, async (_: unknown, ctx: WorkflowContext) => ctx.metadata.item], { over });
+    for (let run = 0; run < 20; run++) {
+      const flow = new AgentFlow('flow').addStep(new Parallel([branch('left'), branch('right')]));
+      const { context } = await flow.run('go', { variables: { left: ['a', 'b'], right: ['c', 'd'] } });
+      expect(context.metadata.parallel_outputs).toEqual(['a\n---\nb', 'c\n---\nd']);
+    }
+  });
+});
+
+describe('Loop.run()', () => {
+  it('honours parallel and maxWorkers, and answers in item order', async () => {
+    let open = 0;
+    let peak = 0;
+    const step = async (item: string, ctx: WorkflowContext) => {
+      peak = Math.max(peak, ++open);
+      await pause();
+      await new Promise((resolve) => setTimeout(resolve, item === 'x' ? 15 : 5));
+      open -= 1;
+      return `${ctx.metadata.item}${ctx.metadata.loopIndex}`;
+    };
+    const run = async (config: object) => {
+      peak = 0;
+      const { results } = await new Loop(step, { over: 'items', ...config }).run({ items: ['x', 'y', 'z', 'w'] });
+      expect(results).toEqual(['x0', 'y1', 'z2', 'w3']);
+      return peak;
+    };
+    expect(await run({})).toBe(1);
+    expect(await run({ parallel: true })).toBe(3);
+    expect(await run({ parallel: true, maxWorkers: 2 })).toBe(2);
+    expect(await run({ parallel: true, maxWorkers: 9 })).toBe(4);
+  });
+
+  it.each([false, true])('reports the items that failed (parallel: %s)', async (parallel) => {
+    const failed: string[] = [];
+    const step = async (item: string) => { if (item !== 'y') return item; throw new Error('bad y'); };
+    const onError = (error: Error, item: string) => { failed.push(`${item}: ${error.message}`); };
+    const all = await new Loop(step, { over: 'items', parallel, continueOnError: true, onError }).run({ items });
+    expect(all).toMatchObject({ results: ['x', 'z'], iterations: 3, success: false, errors: [{ index: 1 }] });
+    expect(failed).toEqual(['y: bad y']);
+    const stopped = await new Loop(step, { over: 'items', parallel, maxWorkers: 1 }).run({ items });
+    expect(stopped).toMatchObject({ results: ['x'], iterations: 2, success: false });
+  });
+});
+
+describe('loop()', () => {
+  let server: TeamModelServer;
+  let savedEnv: NodeJS.ProcessEnv;
+  beforeEach(async () => {
+    savedEnv = { ...process.env };
+    server = await startTeamModelServer((request) => `summary of ${request.prompt}`);
+    process.env.OPENAI_BASE_URL = server.url;
+    process.env.OPENAI_API_KEY = 'dummy';
+  });
+  afterEach(async () => { process.env = savedEnv; await server.close(); });
+
+  it.each([false, true])('runs the example on the Loops page (parallel: %s)', async (parallel) => {
+    const agent = new Agent({ instructions: 'Summarize the given text concisely', llm: 'gpt-4o-mini', verbose: false, stream: false });
+    const texts = ['First article', 'Second article', 'Third article'];
+    const seen: string[] = [];
+    const result: LoopResult<string> = await loop(agent, {
+      over: 'texts',
+      parallel,
+      onIteration: (item, index, total) => { seen.push(`${item} ${index + 1} of ${total}`); },
+      onError: (error, item) => { seen.push(`${item}: ${error.message}`); },
+    }).run({ texts });
+    expect(result.results).toEqual(texts.map((text) => `summary of ${text}`));
+    expect(result.success).toBe(true);
+    expect(seen).toEqual(['First article 1 of 3', 'Second article 2 of 3', 'Third article 3 of 3']);
+  });
+
+  it('still repeats a function until its condition says stop', async () => {
+    const numbers: number[] = await loop(async (i) => i * 2, (result, i) => result < 4 && i < 9);
+    expect(numbers).toEqual([0, 2, 4]);
+    expect(await loop(async (i) => i, () => true, 2)).toEqual([0, 1]);
+  });
+});
