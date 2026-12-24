@@ -2409,8 +2409,9 @@ class BotSessionManager:
                             updated_history = agent.chat_history
                         except Exception as exc:
                             # N4: persist the failed inbound message before bubbling.
-                            # Skip DLQ for timeout exceptions to prevent infinite retry loops
-                            if self._dlq is not None and not isinstance(exc, BotRunTimeout):
+                            # Skip DLQ for timeout exceptions to prevent infinite retry loops,
+                            # and for a turn that was stopped: its tools may have run.
+                            if self._dlq is not None and not isinstance(exc, (BotRunTimeout, InterruptedError)):
                                 try:
                                     from ._dlq import enqueue_inbound
 
@@ -2629,6 +2630,12 @@ class BotSessionManager:
                     
             except Exception as e:
                 # Handle any remaining exceptions and ensure claim is released 
+                if journal_key is not None and isinstance(e, InterruptedError):
+                    # A stopped turn may have run its tools: a redelivery must not repeat them.
+                    try:
+                        self._ingress_journal.complete(journal_key)
+                    except Exception as error:
+                        logger.warning("Failed to complete journal entry: %s", error)
                 if claim_ctx is not None:
                     await claim_ctx.__aexit__(type(e), e, e.__traceback__)
                 raise

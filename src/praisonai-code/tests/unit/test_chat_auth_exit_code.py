@@ -6,7 +6,11 @@ silently exiting 0. These tests exercise the failure-detection plumbing in
 ``AsyncTUI`` without making any real network calls.
 """
 
+import asyncio
 import logging
+from types import SimpleNamespace
+
+import pytest
 
 from praisonai_code.cli.interactive.async_tui import (
     AsyncTUI,
@@ -101,6 +105,45 @@ def test_execution_failed_flag_set_on_logged_auth_error(monkeypatch):
     tui.run_single("Hello")
 
     assert tui.execution_failed is True
+
+
+@pytest.mark.parametrize("way", ["astart", "standalone", "no_astart"])
+@pytest.mark.parametrize("reason, failed", [("cancelled", False), ("timeout", True)])
+def test_a_stopped_turn_is_not_run_again(monkeypatch, reason, failed, way):
+    """The sync fallback is for a broken async path, not for a turn the user or a limit stopped."""
+    tui, runs = _make_tui(), []
+
+    class _StoppedAgent:
+        name = "ChatAgent"
+        tools = ()
+        last_stop_reason = reason
+
+        async def astart(self, prompt):
+            runs.append("astart")
+            raise InterruptedError(f"OpenAI request cancelled: {reason}")
+
+        def start(self, prompt):
+            runs.append("start")
+            if way == "astart":
+                return "a second run"
+            raise InterruptedError(f"OpenAI request cancelled: {reason}")
+
+    def wrapper(name):
+        if way == "standalone":  # praisonai-code without the praisonai wrapper
+            raise ImportError(name)
+        return SimpleNamespace(run_sync_or_offload=lambda coro, **kw: asyncio.run(coro))
+
+    if way == "no_astart":
+        del _StoppedAgent.astart
+    monkeypatch.setattr(tui, "_get_agent", lambda *a, **k: _StoppedAgent())
+    monkeypatch.setattr("praisonai_code._wrapper_bridge.import_wrapper_module", wrapper)
+
+    result = tui.run_single("Hello")
+
+    assert runs == ["astart" if way == "astart" else "start"]
+    assert tui.execution_failed is failed
+    assert "second run" not in result
+    assert ("Task interrupted" in result) is not failed
 
 
 def test_execution_not_failed_on_success(monkeypatch):

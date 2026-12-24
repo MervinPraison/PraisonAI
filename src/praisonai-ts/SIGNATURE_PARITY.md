@@ -99,7 +99,7 @@ TS-only members: `config`, `pretty`?, `fetch`?, `outputSchema`?, `outputSchemaNa
 
 ### `AgentTeam.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:952`
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:953`
 - TypeScript: `src/praisonai-ts/src/agent/team.ts:108` (ctor `src/praisonai-ts/src/agent/team.ts:449`)
 - Python aliases: PraisonAIAgents, Agents
 - Counts: 24 python params: 20 exact, 3 camelCase, 0 alias, 0 flattened, 1 missing; 1 mismatches; 2 waived; 3 TS-only of 26
@@ -208,7 +208,7 @@ TS-only members: `expectedOutput`?, `dependencies`?
 
 ### `Agent.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1152`
+- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1120`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:2663`
 - Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 20 TS-only of 21
 
@@ -220,7 +220,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5076`
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5211`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:3892`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 2 TS-only of 19
 
@@ -248,7 +248,7 @@ TS-only members: `previousResult`?, `options`?
 
 ### `AgentTeam.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3041`
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3047`
 - TypeScript: `src/praisonai-ts/src/agent/team.ts:1454`
 - Counts: 3 python params: 2 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 4 TS-only of 7
 
@@ -280,7 +280,7 @@ TS-only members: `condition`?, `contextPolicy`?, `maxContextTokens`?, `maxContex
 
 ### `LLM.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:853`
+- Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:871`
 - TypeScript: `src/praisonai-ts/src/llm/index.ts:243` (ctor `src/praisonai-ts/src/llm/index.ts:423`)
 - Counts: 26 python params: 8 exact, 16 camelCase, 1 alias, 0 flattened, 1 missing; 1 mismatches; 2 waived; 1 TS-only of 26
 
