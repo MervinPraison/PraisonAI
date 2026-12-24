@@ -293,7 +293,7 @@ def build_default_stt_fn(
 
     Order:
     1. When ``not local_only`` and an OpenAI key is available (explicit or ``OPENAI_API_KEY``),
-       calls OpenAI ``/v1/audio/transcriptions`` (``gpt-4o-mini-transcribe`` -> ``whisper-1``).
+       calls OpenAI ``/v1/audio/transcriptions`` (``gpt-transcribe`` -> ``whisper-1``).
     2. Local probe order: ``mlx_whisper``, ``faster_whisper``, ``whisper-cli`` / ``whisper``.
     3. Otherwise returns ``(None, "unavailable", actionable_hint)``.
     """
@@ -314,12 +314,12 @@ def build_default_stt_fn(
             buf.name = "audio.wav"
             try:
                 resp = client.audio.transcriptions.create(
-                    model="gpt-4o-mini-transcribe",
+                    model="gpt-transcribe",
                     file=buf,
                 )
             except Exception as primary_exc:
                 logger.debug(
-                    "gpt-4o-mini-transcribe failed (%s); falling back to whisper-1",
+                    "gpt-transcribe failed (%s); falling back to whisper-1",
                     primary_exc,
                 )
                 buf.seek(0)

@@ -220,7 +220,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5074`
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5076`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:3633`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 2 TS-only of 19
 
@@ -262,7 +262,7 @@ TS-only members: `options`?
 
 ### `Handoff.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:429`
+- Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:540`
 - TypeScript: `src/praisonai-ts/src/agent/handoff.ts:510` (ctor `src/praisonai-ts/src/agent/handoff.ts:764`)
 - Counts: 7 python params: 2 exact, 2 camelCase, 3 alias, 0 flattened, 0 missing; 2 mismatches; 2 waived; 13 TS-only of 21
 
@@ -280,7 +280,7 @@ TS-only members: `condition`?, `contextPolicy`?, `maxContextTokens`?, `maxContex
 
 ### `LLM.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:845`
+- Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:853`
 - TypeScript: `src/praisonai-ts/src/llm/index.ts:237` (ctor `src/praisonai-ts/src/llm/index.ts:417`)
 - Counts: 26 python params: 8 exact, 16 camelCase, 1 alias, 0 flattened, 1 missing; 1 mismatches; 2 waived; 1 TS-only of 26
 

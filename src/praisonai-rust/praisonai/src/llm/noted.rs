@@ -15,7 +15,6 @@ use super::{Message, ToolCall};
 const OURS: &str = "praisonai_";
 
 /// What one noted item stands for.
-#[allow(dead_code)] // The provider for OpenAI's Responses API will need the rest.
 pub(super) enum Part {
     /// The next `length` bytes of the text.
     Text,
@@ -150,7 +149,11 @@ mod tests {
 
     #[test]
     fn the_keys_of_all_providers_are_known_as_ours() {
-        let key = super::super::anthropic::EXTRA;
-        assert!(key.starts_with(OURS), "{key}");
+        for key in [
+            super::super::anthropic::EXTRA,
+            super::super::responses::EXTRA,
+        ] {
+            assert!(key.starts_with(OURS), "{key}");
+        }
     }
 }
