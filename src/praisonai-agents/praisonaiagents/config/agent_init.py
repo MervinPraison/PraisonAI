@@ -502,6 +502,8 @@ def resolve_agent_knowledge(knowledge: Any, user_retrieval_config: Any
     # the downstream RetrievalConfig resolver (in Agent.__init__) receives it unchanged.
     if user_retrieval_config is not None:
         if isinstance(user_retrieval_config, dict) and isinstance(retrieval_config, dict):
+            if not user_retrieval_config.keys().isdisjoint(("policy", "auto_keywords", "auto_min_length")):
+                retrieval_config.pop("policy_chosen", None)  # from a copied config; chosen here
             retrieval_config.update(user_retrieval_config)
         else:
             retrieval_config = user_retrieval_config

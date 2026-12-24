@@ -101,7 +101,6 @@ class Session:
             if agent_url is None:
                 while self._get_session_dir().exists():
                     self.session_id = uuid.uuid4().hex[:16]
-        user_id = user_id or (memory_config or {}).get("user_id")  # memory writes are stamped with it
         self._user_named = bool(user_id)
         self.user_id = user_id or "default_user"
         self.agent_url = agent_url
@@ -166,9 +165,12 @@ class Session:
             raise ValueError("Memory operations are not available for remote agent sessions")
         if self._memory is None:
             from ..memory.memory import Memory
-            self._memory = Memory(config=self.memory_config)
-            # search_memory() is scoped to this user, so direct writes must carry the id too.
-            self._memory.owner_id = self.user_id
+            memory = Memory(config=self.memory_config)
+            if self._user_named:
+                # Direct writes and an agent's recall belong to the user search_memory() is scoped to.
+                # Not set in the config: it would move the store.
+                memory.owner_id = self.user_id
+            self._memory = memory
         return self._memory
 
     @property
@@ -233,6 +235,8 @@ class Session:
             agent_kwargs["knowledge"] = knowledge
 
         agent = AgentClass(**agent_kwargs)
+        if self._user_named:
+            agent.user_id = self.user_id
         
         agent_key = f"{name}:{role}"
         
@@ -683,9 +687,11 @@ class Session:
         found = search(query, limit=limit, user_id=self.user_id)
         if len(found) >= limit:
             return found
-        # Records written before writes carried the session's user name nobody.
-        # Over-fetch: other users' records may rank ahead of them.
-        unowned = [r for r in search(query, limit=limit * 10) if not (r.get("metadata") or {}).get("user_id")]
+        # Direct writes of a session without a named user, and older ones, name nobody or
+        # the user in memory_config. Over-fetch: other users' records may rank ahead of them.
+        others = {None, ""} if self._user_named else {None, "", self.memory_config.get("user_id")}
+        unowned = [r for r in search(query, limit=limit * 10)
+                   if (r.get("metadata") or {}).get("user_id") in others]
         if not self._user_named:
             return (found + unowned)[:limit]
         if unowned:

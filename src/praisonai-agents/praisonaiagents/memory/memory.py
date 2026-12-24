@@ -814,7 +814,7 @@ class Memory(MemoryCoreMixin):
             metadata["origin"] = origin
         return metadata
 
-    owner_id = None  # a session's user: stamped on writes that name no user, reads are not narrowed
+    owner_id = None  # the named user of a session, who wins over the one in cfg
 
     def _stamp_user_id(self, metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         """Default ``metadata["user_id"]`` to this store's configured user_id.
@@ -829,8 +829,12 @@ class Memory(MemoryCoreMixin):
         return {"user_id": user_id, **(metadata or {})}
 
     # The mixin's writers reach the adapter directly, so they are stamped here.
-    def store_short_term_structured(self, content: str, metadata: Optional[Dict] = None, *args, **kwargs):
-        return super().store_short_term_structured(content, self._stamp_user_id(metadata), *args, **kwargs)
+    def store_short_term_structured(self, content: str, metadata: Optional[Dict] = None,
+                                    quality_score: Optional[float] = None, user_id: Optional[str] = None, **kwargs):
+        if user_id:
+            metadata = {"user_id": user_id, **(metadata or {})}
+        metadata = self._stamp_user_id(metadata)
+        return super().store_short_term_structured(content, metadata, quality_score, user_id, **kwargs)
 
     async def store_short_term_async(self, content: str, metadata: Optional[Dict] = None, *args, **kwargs) -> str:
         return await super().store_short_term_async(content, self._stamp_user_id(metadata), *args, **kwargs)
@@ -2220,7 +2224,7 @@ class Memory(MemoryCoreMixin):
             return ""
         # Propagate the effective user id so user-scoped memories are included and
         # cross-user records are not returned by a shared Memory instance.
-        user_id = kwargs.get("user_id") or self.cfg.get("user_id")
+        user_id = kwargs.get("user_id") or self.owner_id or self.cfg.get("user_id")
         return self.build_context_for_task(
             task_descr=query,
             user_id=user_id,

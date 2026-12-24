@@ -427,3 +427,18 @@ def test_dict_copy_keeps_a_policy_set_after_construction():
     copied = RetrievalConfig.from_dict(config.to_dict())
     assert copied == config
     assert copied.should_retrieve("what is it?") is False
+
+
+def test_a_heuristic_set_after_construction_is_followed():
+    config = RetrievalConfig()
+    config.auto_min_length = 100
+    assert config.should_retrieve("hi") is False
+
+
+def test_a_policy_given_to_the_agent_wins_over_a_copied_config():
+    from praisonaiagents import Agent
+    from praisonaiagents.config.feature_configs import KnowledgeConfig
+
+    knowledge = KnowledgeConfig(sources=["x.txt"], config=RetrievalConfig().to_dict())
+    agent = Agent(name="a", knowledge=knowledge, retrieval_config={"policy": "auto"})
+    assert agent._retrieval_config.should_retrieve("hi") is False

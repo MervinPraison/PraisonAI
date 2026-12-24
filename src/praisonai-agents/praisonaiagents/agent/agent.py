@@ -63,6 +63,13 @@ _stream_emitter_class = None
 
 # Scope of agents that were given no user_id.
 _DEFAULT_USER_ID = "praison"
+
+
+def _knowledge_scope(agent) -> Dict[str, Any]:
+    """Ids that every knowledge read and write of ``agent`` is scoped to."""
+    return {"user_id": agent.user_id, "agent_id": agent.agent_id}
+
+
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
 
 
@@ -2705,6 +2712,7 @@ Your Role: {self.role}
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
+        clone.user_id = self.user_id  # memory and knowledge are scoped to it
         # Team autonomy and runtime registration can change the live hook list.
         clone._verification_hooks = list(self._verification_hooks or [])
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
@@ -5701,7 +5709,7 @@ Summary:"""
             return "", None
         
         rag = self.rag
-        scope = self._knowledge_scope()
+        scope = _knowledge_scope(self)
         # Use RAG pipeline for token-aware context building (DRY - single path)
         if use_rag and rag:
             try:
@@ -5742,10 +5750,6 @@ Summary:"""
         context, _ = build_context(results, max_tokens=max_tokens)
         return context, None
     
-    def _knowledge_scope(self) -> Dict[str, Any]:
-        """Ids that every knowledge read and write of this agent is scoped to."""
-        return {"user_id": self.user_id, "agent_id": self.agent_id}
-    
     def retrieve(self, query: str, **kwargs) -> "ContextPack":
         """
         Retrieve context from knowledge without LLM generation.
@@ -5776,7 +5780,7 @@ Summary:"""
         if not self.rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
-        kwargs = {**self._knowledge_scope(), **kwargs}
+        kwargs = {**_knowledge_scope(self), **kwargs}
         
         return self.rag.retrieve(query, **kwargs)
     
@@ -5811,7 +5815,7 @@ Summary:"""
         if not self.rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
-        kwargs = {**self._knowledge_scope(), **kwargs}
+        kwargs = {**_knowledge_scope(self), **kwargs}
         
         return self.rag.query(question, **kwargs)
     
@@ -5846,7 +5850,7 @@ Summary:"""
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
         # Pass agent context
-        kwargs = {**self._knowledge_scope(), **kwargs}
+        kwargs = {**_knowledge_scope(self), **kwargs}
         
         return self.rag.query(question, **kwargs)
     
@@ -5911,7 +5915,7 @@ Answer:"""
         try:
             if os.path.exists(knowledge_item):
                 # It's a file path
-                self.knowledge.add(knowledge_item, **self._knowledge_scope())
+                self.knowledge.add(knowledge_item, **_knowledge_scope(self))
             elif knowledge_item.startswith("http://") or knowledge_item.startswith("https://"):
                 # It's a URL. URL knowledge ingestion is not yet implemented in the
                 # core SDK, so warn instead of silently dropping the source. Log only
@@ -5928,7 +5932,7 @@ Answer:"""
                 )
             else:
                 # It's a string content
-                self.knowledge.store(knowledge_item, **self._knowledge_scope())
+                self.knowledge.store(knowledge_item, **_knowledge_scope(self))
         except Exception as e:
             logger.error(f"Error processing knowledge item: {knowledge_item}, error: {e}")
 

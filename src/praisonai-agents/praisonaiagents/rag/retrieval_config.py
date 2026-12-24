@@ -365,7 +365,10 @@ class RetrievalConfig:
         elif self.policy == RetrievalPolicy.NEVER:
             return False
         else:  # AUTO
-            return not self._policy_chosen or self._needs_retrieval(query)
+            fields = self.__dataclass_fields__
+            chosen = (self._policy_chosen or self.auto_min_length != fields["auto_min_length"].default
+                      or self.auto_keywords != fields["auto_keywords"].default_factory())
+            return not chosen or self._needs_retrieval(query)
     
     def _needs_retrieval(self, query: str) -> bool:
         """Check if query needs retrieval based on heuristics."""
