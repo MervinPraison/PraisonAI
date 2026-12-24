@@ -361,7 +361,7 @@ def _error_text(error: Optional[BaseException]) -> str:
         lines += [f"{type(item).__module__}.{type(item).__qualname__}: {_as_text(item)}",
                   *map(_as_text, notes if isinstance(notes, (list, tuple)) else [notes])]
         if isinstance(item, SyntaxError):  # printed with the line it is about
-            lines += [_as_text(item.filename or ""), _as_text(item.text or "")]
+            lines += [str(item.filename or ""), str(item.text or "")]  # raises if it cannot be read
     return "\n".join(lines)
 
 

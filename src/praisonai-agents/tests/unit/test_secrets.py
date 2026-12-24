@@ -375,6 +375,9 @@ FAKE = "x1" * 4
     ("smtp://" + f"bob@example.com:{FAKE}@smtp.example.com:587", "smtp://bob@example.com:[REDACTED]@smtp.example.com:587"),
     ("postgres://" + f"bob:$a{FAKE}@db", "postgres://bob:[REDACTED]@db"),
     ("don't: postgres://" + f"bob:{FAKE}'!x@db", "don't: postgres://bob:[REDACTED]@db"),
+    ("'postgres://" + f"o'brien:{FAKE}@db/app'", "'postgres://o'brien:[REDACTED]@db/app'"),
+    ("postgres://" + f"ghp_{'a1B2' * 9}:{FAKE}@db/app", "postgres://[REDACTED]:[REDACTED]@db/app"),
+    ("postgres://" + f"bob:x,ghp_{'a1B2' * 9},{FAKE}@db/app", "postgres://bob:[REDACTED]@db/app"),
     ("postgres://" + "app:!!$$@db/app", "postgres://app:[REDACTED]@db/app"),
     ("postgres://" + "app:db_password@prod.example.com/app", "postgres://app:[REDACTED]@prod.example.com/app"),
 ])

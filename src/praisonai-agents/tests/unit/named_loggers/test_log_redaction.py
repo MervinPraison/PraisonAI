@@ -414,6 +414,12 @@ def test_unreadable_parts_do_not_stop_the_masking(kind, notes, caplog, registere
     assert record.extra_data == {"k": "[REDACTED]"}
 
 
+def test_an_unreadable_source_line_is_masked(caplog, registered):
+    error = SyntaxError("bad", ("a.py", 1, 1, _Unreadable(f"x = {registered}")))
+    get_logger("log_redaction_test").error("failed", exc_info=error)
+    assert registered not in logging.Formatter().format(caplog.records[-1])
+
+
 @pytest.mark.parametrize("exc_info", [(), (None, None, None), False])
 def test_a_record_without_an_error_is_logged(exc_info, caplog):
     get_logger("log_redaction_test").error("failed", exc_info=exc_info)

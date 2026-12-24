@@ -382,7 +382,9 @@ def _get_credential_shape_re():
 
 # The password of ``scheme://user:password@host``. A match starts at ``://`` and
 # never crosses a ``/``. An image tag does not match.
-_URL_PASSWORD_PATTERN = r"""(://([^\s/?#:"`<>\[\]]*):)([^\s/?#"`<>\[\]]+)(?=@(?!sha256:))"""
+# A part of it may be masked already.
+_URL_PASSWORD_PATTERN = (
+    r"""(://((?:\[REDACTED\]|[^\s/?#:"`<>\[\]])*):)((?:\[REDACTED\]|[^\s/?#"`<>\[\]])+)(?=@(?!sha256:))""")
 # What stands there in an example. Any other word or symbols can be a real password.
 _URL_PLACEHOLDER_PATTERN = (
     r"(?i)[*.\u2026\u2022-]+|\{.*\}|%[srd]|%\(\w+\)s|\$(?-i:\d|[A-Z_][A-Z\d_]*|[a-z_]+)|\$[{(].*|[,)\]}]?\\n.*|x{3,}|your[_-].*"
@@ -451,8 +453,10 @@ def _mask_url_password(match) -> str:
 
     user, password, text, rest = match[2], match[3], match.string, ""
     opened = re.search(r"(?:\A|\W)[A-Za-z]{0,2}'([^'\n]*)\Z", text[max(0, match.start() - 200):match.start()])
-    end = opened and re.search("'" if re.fullmatch(r"[\w+.:-]*", opened[1]) else r"'(?=[^\w@])",
+    end = opened and re.search(r"'(?!\w)" if re.fullmatch(r"[\w+.:-]*", opened[1]) else r"'(?=[^\w@])",
                                user + ":" + password)
+    if password == _REDACTED:
+        return match[0]
     if end:  # The text around the URL is in single quotes: the URL ends at the closing one.
         password, at, _ = password[:max(0, end.start() - len(user) - 1)].rpartition("@")
         if not at:
