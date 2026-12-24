@@ -7,14 +7,15 @@
 import { getEnv, resolveOpenAIApiKey } from '../llm/openaiClientOptions';
 import { checkModelRequest } from '../model-harness/guard';
 import { chatAudioBytes, chatAudioRequest, defaultSpeechModel, usesChatAudio } from './chat-audio';
+import { base64Bytes } from '../utils/base64';
 
 // ============================================================================
 // Types
 // ============================================================================
 
 export interface GenerateSpeechOptions {
-  /** Model to use (e.g., 'openai/gpt-audio-1.5', 'elevenlabs/eleven_multilingual_v2') */
-  model: string;
+  /** Model to use, such as 'elevenlabs/eleven_multilingual_v2'. Default: 'openai/gpt-audio-1.5'. */
+  model?: string;
   /** Text to convert to speech */
   text: string;
   /** Voice to use */
@@ -102,7 +103,7 @@ export interface TranscriptionSegment {
  */
 export async function generateSpeech(options: GenerateSpeechOptions): Promise<GenerateSpeechResult> {
   checkModelRequest(options.model);
-  const [provider, model] = parseModel(options.model);
+  const [provider, model] = parseModel(options.model ?? '');
   
   switch (provider) {
     case 'openai':
@@ -254,7 +255,7 @@ async function transcribeOpenAI(model: string, options: TranscribeOptions): Prom
       audioData = new Uint8Array(await response.arrayBuffer());
     } else {
       // Assume base64
-      audioData = Uint8Array.from(atob(options.audio), c => c.charCodeAt(0));
+      audioData = base64Bytes(options.audio);
     }
   } else if (options.audio instanceof ArrayBuffer) {
     audioData = new Uint8Array(options.audio);

@@ -47,7 +47,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 ### `Agent.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:644`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:198` (ctor `src/praisonai-ts/src/agent/simple.ts:1157`)
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:199` (ctor `src/praisonai-ts/src/agent/simple.ts:1158`)
 - Counts: 42 python params: 29 exact, 8 camelCase, 2 alias, 3 flattened, 0 missing; 8 mismatches; 8 waived; 14 TS-only of 62
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -209,7 +209,7 @@ TS-only members: `expectedOutput`?, `dependencies`?
 ### `Agent.start`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1152`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2662`
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2663`
 - Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 20 TS-only of 21
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -221,7 +221,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 ### `Agent.chat`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5076`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:3883`
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:3891`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 2 TS-only of 19
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -281,7 +281,7 @@ TS-only members: `condition`?, `contextPolicy`?, `maxContextTokens`?, `maxContex
 ### `LLM.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:853`
-- TypeScript: `src/praisonai-ts/src/llm/index.ts:242` (ctor `src/praisonai-ts/src/llm/index.ts:422`)
+- TypeScript: `src/praisonai-ts/src/llm/index.ts:243` (ctor `src/praisonai-ts/src/llm/index.ts:423`)
 - Counts: 26 python params: 8 exact, 16 camelCase, 1 alias, 0 flattened, 1 missing; 1 mismatches; 2 waived; 1 TS-only of 26
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |

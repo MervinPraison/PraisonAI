@@ -10,6 +10,7 @@
 import { APIConnectionError, APIConnectionTimeoutError, APIError, APIUserAbortError, OpenAIError } from 'openai/core/error';
 import { linkAbortSignal, type AbortLink } from '../utils/abort-link';
 import { timerDelay } from '../utils/timers';
+import { setHidden } from '../utils/hidden';
 import { getEnv, isBrowserLikeRuntime } from './openaiClientOptions';
 import { readLines } from './sse';
 
@@ -49,8 +50,10 @@ export class OpenAIFetchClient implements ChatClient {
     completions: { create: (params: any, options?: RequestOptions): Promise<any> => this.post('/chat/completions', params, options) },
   };
   private readonly defaults: HeaderValues;
+  private readonly options!: OpenAIFetchOptions;
 
-  constructor(private readonly options: OpenAIFetchOptions) {
+  constructor(options: OpenAIFetchOptions) {
+    setHidden(this, { options });
     if (options.apiKey == null) {
       throw new OpenAIError('Missing credentials. Please pass an `apiKey`, or set the `OPENAI_API_KEY` environment variable.');
     }

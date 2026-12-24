@@ -83,9 +83,9 @@ export interface JobListResponse {
 
 export interface JobsClientOptions {
   /** Jobs server URL, including any reverse proxy path prefix. */
-  baseUrl?: string;
+  baseUrl?: string | undefined;
   /** The server's PRAISONAI_JOBS_API_KEY, sent as a Bearer token. */
-  apiKey?: string;
+  apiKey?: string | undefined;
   /** Deadline for the HTTP request and its response body. Defaults to 30 seconds. */
   requestTimeoutMs?: number;
   fetch?: typeof globalThis.fetch;

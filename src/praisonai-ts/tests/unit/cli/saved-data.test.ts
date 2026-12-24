@@ -265,3 +265,21 @@ describe('with a model', () => {
   expect(all.length).toBeGreaterThanOrEqual(4);
   expect(all.filter((file) => fs.statSync(file).mode & 0o077)).toEqual([]);
 });
+
+it('--help after a command shows its help and does not run it', async () => {
+  await runCli('memory', 'add', 'the sky is blue');
+  const help = await runCli('memory', 'clear', '--help');
+  expect({ code: help.code, out: help.out }).toEqual({ code: 0, out: expect.stringContaining('memory') });
+  expect(JSON.stringify(await json('memory', 'list'))).toContain('the sky is blue');
+});
+
+it('a flag that takes a number gets one', async () => {
+  expect(JSON.stringify(await json('sandbox', 'exec', 'echo hello', '--timeout', '5000'))).toMatch(/"stdout":"hello/);
+});
+
+it('a missing API key exits with 5', async () => {
+  delete process.env.OPENAI_API_KEY;
+  delete process.env.OPENAI_BASE_URL;
+  const result = await runCli('chat', 'hi', '--json');
+  expect({ code: result.code, error: result.json.error.code }).toEqual({ code: 5, error: 'MISSING_API_KEY' });
+});

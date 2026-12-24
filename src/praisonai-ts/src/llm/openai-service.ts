@@ -1,6 +1,7 @@
 import { buildOpenAIClientOptions, resolveOpenAIApiKey, isOpenAIHost } from './openaiClientOptions';
 import { Logger } from '../utils/logger';
 import { logErrorOnce } from '../utils/log-once';
+import { setHidden } from '../utils/hidden';
 import { checkModelRequest } from '../model-harness/guard';
 import { cancelledOr, readUntilFinished, tokenLimitError } from './answer-outcome';
 import { OpenAIFetchClient, type ChatClient } from './openai-fetch';
@@ -308,12 +309,12 @@ export async function openCountedStream(
 export class OpenAIService {
     private model: string;
     private client: ChatClient | null = null;
-    private options: OpenAIServiceOptions;
+    private options!: OpenAIServiceOptions;
     private unverifiedStreamWarned = new Set<string>();
 
     constructor(model: string = DEFAULT_OPENAI_SERVICE_MODEL, options: OpenAIServiceOptions = {}) {
         this.model = model;
-        this.options = options;
+        setHidden(this, { options });
         Logger.debug(`OpenAIService initialized with model: ${model}`);
     }
 
@@ -323,7 +324,7 @@ export class OpenAIService {
         if (!this.client) {
             const { baseURL, fetch, dangerouslyAllowBrowser } = this.options;
             const apiKey = resolveOpenAIApiKey(this.options.apiKey, baseURL || undefined);
-            if (apiKey === undefined) throw new Error('OPENAI_API_KEY not found in environment variables');
+            if (apiKey === undefined) throw new Error('OPENAI_API_KEY not found in environment variables. Set it, or pass `apiKey`.');
             this.client = new OpenAIFetchClient(buildOpenAIClientOptions(
                 { apiKey, baseURL: baseURL || undefined },
                 { fetch, dangerouslyAllowBrowser }

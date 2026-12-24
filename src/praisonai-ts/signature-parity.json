@@ -1358,8 +1358,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:1157",
-        "location": "src/praisonai-ts/src/agent/simple.ts:198",
+        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:1158",
+        "location": "src/praisonai-ts/src/agent/simple.ts:199",
         "options_parameters": [
           "config"
         ]
@@ -1852,7 +1852,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:3883",
+        "location": "src/praisonai-ts/src/agent/simple.ts:3891",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2111,7 +2111,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2662",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2663",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -4776,8 +4776,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/llm/index.ts:422",
-        "location": "src/praisonai-ts/src/llm/index.ts:242",
+        "ctor_location": "src/praisonai-ts/src/llm/index.ts:423",
+        "location": "src/praisonai-ts/src/llm/index.ts:243",
         "options_parameters": [
           "config"
         ]

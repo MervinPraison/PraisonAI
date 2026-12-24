@@ -5,6 +5,8 @@
  * Extracts text from documents and images using AI models.
  */
 
+import { setHidden } from '../utils/hidden';
+
 // ============================================================================
 // Configuration Types
 // ============================================================================
@@ -155,7 +157,7 @@ export class OCRAgent {
   private readonly instructions?: string;
   private readonly llm: string;
   private readonly baseUrl?: string;
-  private readonly apiKey?: string;
+  private readonly apiKey!: string | undefined;
   private readonly ocrConfig: Required<OCRConfig>;
   private readonly verbose: boolean | number;
   private readonly extractor?: OCRExtractor;
@@ -168,7 +170,7 @@ export class OCRAgent {
     this.instructions = config.instructions;
     this.llm = llm || process.env.PRAISONAI_OCR_MODEL || OCRAgent.DEFAULT_MODEL;
     this.baseUrl = config.baseUrl;
-    this.apiKey = config.apiKey;
+    setHidden(this, { apiKey: config.apiKey });
     this.verbose = config.verbose ?? true;
     this.extractor = config.extractor;
 

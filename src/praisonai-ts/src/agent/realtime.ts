@@ -22,6 +22,7 @@
  */
 
 import { timerDelay } from '../utils/timers';
+import { setHidden } from '../utils/hidden';
 
 // ============================================================================
 // WebSocket transport abstraction
@@ -375,7 +376,7 @@ export class RealtimeAgent {
   private readonly instructions?: string;
   private readonly verbose: boolean;
   private readonly realtimeConfig: Required<RealtimeConfig>;
-  private readonly apiKey?: string;
+  private readonly apiKey!: string | undefined;
   private readonly urlOverride?: string;
   private readonly extraHeaders: Record<string, string>;
   private readonly webSocketImpl?: WebSocketConstructorLike;
@@ -399,7 +400,7 @@ export class RealtimeAgent {
     this.llm = config.llm || process.env.OPENAI_REALTIME_MODEL || RealtimeAgent.DEFAULT_MODEL;
     this.instructions = config.instructions;
     this.verbose = config.verbose ?? true;
-    this.apiKey = config.apiKey || process.env.OPENAI_API_KEY;
+    setHidden(this, { apiKey: config.apiKey || process.env.OPENAI_API_KEY });
     this.urlOverride = config.url;
     this.extraHeaders = { ...(config.headers ?? {}) };
     this.webSocketImpl = config.webSocket;

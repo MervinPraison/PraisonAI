@@ -21,6 +21,7 @@ import { getEnv } from '../openaiClientOptions';
 import { readObject, readStreamChunk, untilFinished } from '../answer-outcome';
 import { readEventData } from '../sse';
 import { toolCallInput } from '../tool-arguments';
+import { setHidden } from '../../utils/hidden';
 
 /** Finish reasons that mean Gemini withheld the answer. */
 const BLOCKED_REASONS = new Set(['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY']);
@@ -48,12 +49,12 @@ export function googleApiKey(): string | undefined {
 
 export class GoogleProvider extends BaseProvider {
   readonly providerId = 'google';
-  private apiKey: string;
+  private apiKey!: string;
   private baseUrl: string;
 
   constructor(modelId: string, config: ProviderConfig = {}) {
     super(modelId, config);
-    this.apiKey = config.apiKey || googleApiKey() || '';
+    setHidden(this, { apiKey: config.apiKey || googleApiKey() || '' });
     this.baseUrl = (config.baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
     
     if (!this.apiKey) {

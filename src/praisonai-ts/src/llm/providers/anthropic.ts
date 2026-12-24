@@ -20,6 +20,7 @@ import { getEnv } from '../openaiClientOptions';
 import { readObject, readStreamChunk, untilFinished } from '../answer-outcome';
 import { readEventData } from '../sse';
 import { toolCallInput } from '../tool-arguments';
+import { setHidden } from '../../utils/hidden';
 
 /** Major and minor version of a Claude model id; a date after them is not a version. */
 const CLAUDE_VERSION_RE = /^claude-(?:[a-z]+-)?(\d+)(?:[.-](\d{1,2})(?!\d))?/i;
@@ -73,12 +74,12 @@ interface AnthropicTool {
 
 export class AnthropicProvider extends BaseProvider {
   readonly providerId = 'anthropic';
-  private apiKey: string;
+  private apiKey!: string;
   private baseUrl: string;
 
   constructor(modelId: string, config: ProviderConfig = {}) {
     super(modelId, config);
-    this.apiKey = config.apiKey || getEnv('ANTHROPIC_API_KEY') || '';
+    setHidden(this, { apiKey: config.apiKey || getEnv('ANTHROPIC_API_KEY') || '' });
     // Written with /v1 by the AI SDK, and without it by Anthropic's own client.
     this.baseUrl = (config.baseUrl || getEnv('ANTHROPIC_BASE_URL') || 'https://api.anthropic.com').replace(/\/+$/, '').replace(/\/v1$/, '');
     

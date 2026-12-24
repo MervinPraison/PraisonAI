@@ -29,6 +29,7 @@ import { OpenAIFetchClient, type ChatClient } from './openai-fetch';
 import { createChat } from './chat-request';
 import { FunctionTool, type ToolConfig, type ToolContext } from '../tools/decorator';
 import { timerDelay } from '../utils/timers';
+import { setHidden } from '../utils/hidden';
 
 // ============================================================================
 // Events (Python parity: `events: List[Any]` -> litellm callbacks)
@@ -412,18 +413,15 @@ function profileKey(profile: LLMFailoverProfile | null): string {
  * const { text } = await llm.generate('Say hi');
  */
 export class BaseLLM implements LLM {
-  config: LLMConfig;
+  config!: LLMConfig;
   private client: OpenAI | null = null;
   private chatClients = new Map<string, ChatClient>();
   private listeners: LLMEventListener[];
-  private resolvedAuth: LLMAuth | null = null;
+  private resolvedAuth!: LLMAuth | null;
   private initialProfile: LLMFailoverProfile | null | undefined = undefined;
 
   constructor(config: LLMConfig) {
-    this.config = {
-      ...config,
-      events: config.events ?? [],
-    };
+    setHidden(this, { config: { ...config, events: config.events ?? [] }, resolvedAuth: null });
     this.listeners = [...(this.config.events ?? [])];
     this.validateAnthropicOnlyOptions(config);
   }
