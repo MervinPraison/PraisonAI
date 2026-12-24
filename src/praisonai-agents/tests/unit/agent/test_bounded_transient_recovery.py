@@ -497,7 +497,9 @@ def test_recovery_records_usage_hook_and_trace_once(monkeypatch):
     assert len(successful_responses) == 1
 
 
-def test_fallback_recovery_prices_usage_with_the_answering_model():
+def test_fallback_recovery_prices_usage_with_the_answering_model(monkeypatch):
+    monkeypatch.setattr("praisonaiagents.agent.chat_mixin._sleep_unless_cancelled", lambda *args: None)
+
     class Usage:
         prompt_tokens = 120
         completion_tokens = 80
