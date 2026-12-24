@@ -1,7 +1,19 @@
-import { MarkdownReader } from '../../../src/knowledge/readers';
+import { MarkdownReader, type ParsedDocument } from '../../../src/knowledge/readers';
+
+/** The parts of a document that do not depend on its line endings. */
+const comparable = ({ title, content, metadata, sections }: ParsedDocument) =>
+  JSON.parse(JSON.stringify({ title, content, headers: metadata.headers, links: metadata.links, sections })
+    .replace(/\\r\\n/g, '\\n'));
 
 describe('MarkdownReader fenced code', () => {
-  const parse = (...lines: string[]) => new MarkdownReader().parse(lines.join('\n'), 'docs/guide.md');
+  // Every document here must also read the same when it is saved with Windows line endings.
+  const parse = (...lines: string[]) => {
+    const text = lines.join('\n');
+    const doc = new MarkdownReader().parse(text, 'docs/guide.md');
+    const windows = new MarkdownReader().parse(text.replace(/\r?\n/g, '\r\n'), 'docs/guide.md');
+    expect(comparable(windows)).toEqual(comparable(doc));
+    return doc;
+  };
 
   it('does not read code as the title, headers, links or plain text', () => {
     const doc = parse(
@@ -104,5 +116,33 @@ describe('MarkdownReader fenced code', () => {
 
   it('keeps triple-backtick inline code as text', () => {
     expect(parse('```inline``` code', '# Title').metadata.headers).toEqual(['Title']);
+  });
+});
+
+describe('MarkdownReader Windows line endings', () => {
+  const parse = (...lines: string[]) => new MarkdownReader().parse(lines.join('\r\n'), 'docs/guide.md');
+
+  it('starts a section at each heading and keeps the line endings in its content', () => {
+    const doc = parse(
+      'Intro.', '', '# Setup', '', 'One', 'Two', '',
+      '```sh', '# code', '```', '', '    # indented code', '', '> # quoted', '',
+      '## Usage', '- a', '- b',
+    );
+
+    expect(doc.title).toBe('Setup');
+    expect(doc.metadata.headers).toEqual(['Setup', 'Usage']);
+    expect(doc.sections).toEqual([
+      { content: 'Intro.' },
+      {
+        title: 'Setup',
+        level: 1,
+        content: 'One\r\nTwo\r\n\r\n```sh\r\n# code\r\n```\r\n\r\n    # indented code\r\n\r\n> # quoted',
+      },
+      { title: 'Usage', level: 2, content: '- a\r\n- b' },
+    ]);
+  });
+
+  it('keeps list items on their own lines in the plain text', () => {
+    expect(parse('Steps:', '- a', '  * b', '1. c', '2. d').content).toBe('Steps:\r\na\r\nb\r\nc\r\nd');
   });
 });

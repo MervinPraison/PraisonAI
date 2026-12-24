@@ -27,11 +27,12 @@ string through unchanged because resolution happens in core model resolution.
 import hashlib
 import logging
 from collections import OrderedDict
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Union
 
 from ._model_middleware import adopt
 from .error_classifier import is_hook_failure
-from .llm import LLM
+from .llm import LLM, _bind_agent_request_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +220,8 @@ class PanelLLM(LLM):
 
     def _cache_guidance(self, sig: str, guidance: str) -> None:
         """Store guidance under ``sig`` with a bounded FIFO eviction policy."""
+        if getattr(self._bound_cancel_token(), "is_set", lambda: False)():
+            return  # an interrupted reference gave no advice to keep
         cache = self._panel_ref_cache
         cache[sig] = guidance
         cache.move_to_end(sig)
@@ -253,13 +256,19 @@ class PanelLLM(LLM):
 
     # -- reference execution ------------------------------------------------
 
+    @contextmanager
+    def _reference_turn(self, ref_llm):
+        """Run a reference with this turn's model hooks and cancel token."""
+        with adopt(ref_llm, self), _bind_agent_request_limiter(ref_llm, None, self._bound_cancel_token()):
+            yield
+
     def _run_references_sync(self, view: List[Dict[str, str]]) -> str:
         results: List[tuple] = []
         for model in self._panel_references:
             label = f"Reference: {model}"
             try:
                 ref_llm = self._get_reference_llm(model)
-                with adopt(ref_llm, self):
+                with self._reference_turn(ref_llm):
                     text = ref_llm.get_response(
                         prompt=view[-1]["content"] if view else "",
                         chat_history=view[:-1] if len(view) > 1 else None,
@@ -286,7 +295,7 @@ class PanelLLM(LLM):
             label = f"Reference: {model}"
             try:
                 ref_llm = self._get_reference_llm(model)
-                with adopt(ref_llm, self):
+                with self._reference_turn(ref_llm):
                     text = await ref_llm.get_response_async(
                         prompt=view[-1]["content"] if view else "",
                         chat_history=view[:-1] if len(view) > 1 else None,

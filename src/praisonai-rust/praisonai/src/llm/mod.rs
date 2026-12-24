@@ -4,13 +4,15 @@
 //! OpenAI-compatible endpoints, Anthropic and Gemini are called directly over HTTP.
 //!
 //! The types shared by every provider live here. The rest is split by concern:
-//! `openai`, `anthropic` and `gemini` (providers and their request bodies),
-//! `driver` (what all of them do the same), `endpoint` (URL, credentials, one
-//! call), `http` (client, URL rules, bounded reads), `failure` (HTTP answer to
-//! typed error), `retry`, `reply` (reply JSON to [`LlmResponse`], whole or
-//! streamed), `output` (what an answer must be), `schema` (checks JSON against a
-//! schema), `strict` (OpenAI's rules for schemas) and `mock`. `embedding` uses
-//! the same transport.
+//! `openai` (Chat Completions), `anthropic`
+//! and `gemini` (providers and their request bodies), `route` (which of them
+//! answers for a model), `driver` (what all of them do the same), `endpoint`
+//! (URL, credentials, one call), `http` (client, URL rules, bounded reads),
+//! `failure` (HTTP answer to typed error), `retry`, `reply` (Chat Completions
+//! JSON to [`LlmResponse`], whole or streamed), `noted` (what a provider needs
+//! back in the next request), `output` (what an answer must be), `schema` (checks
+//! JSON against a schema), `strict` (OpenAI's rules for schemas) and `mock`.
+//! `embedding` uses the same transport.
 //!
 //! To use several models or keys with automatic switching, see
 //! [`FailoverProvider`](crate::failover::FailoverProvider).
@@ -31,6 +33,7 @@ mod failure;
 mod gemini;
 mod http;
 mod mock;
+mod noted;
 mod openai;
 mod output;
 mod reply;
@@ -155,7 +158,7 @@ impl Message {
 /// That is Claude's thinking. Gemini's thought signatures stay: its docs ask for
 /// them unchanged, and do not say that they depend on what came before.
 pub(crate) fn forget_context<'a>(calls: impl IntoIterator<Item = &'a mut ToolCall>) {
-    anthropic::forget_thinking(calls);
+    noted::forget(calls);
 }
 
 /// Function details within a tool call

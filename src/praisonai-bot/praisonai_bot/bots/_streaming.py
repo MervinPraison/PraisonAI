@@ -415,10 +415,13 @@ class DraftStreamer:
         platform: str = "",
         *,
         send_message: Optional[Callable[[str, str], Awaitable[Any]]] = None,
+        send_follow_on: Optional[Callable[[str, str], Awaitable[Any]]] = None,
     ):
         self._adapter = adapter
         self._channel_id = channel_id
         self._send_override = send_message
+        # Sends the chunks after the first one of a long answer.
+        self._follow_on_override = send_follow_on
         self._config = config
         self._rate_limiter = rate_limiter
         self._platform = platform
@@ -601,10 +604,9 @@ class DraftStreamer:
         except asyncio.CancelledError:
             pass
 
-    async def _send_message(self, content: str) -> Any:
-        if self._send_override is not None:
-            return await self._send_override(self._channel_id, content)
-        return await self._adapter.send_message(self._channel_id, content)
+    async def _send_message(self, content: str, *, follow_on: bool = False) -> Any:
+        override = (follow_on and self._follow_on_override) or self._send_override
+        return await (override or self._adapter.send_message)(self._channel_id, content)
 
     async def _push_status_text(self, text: str) -> None:
         """Push a textual status line; skips unchanged lines (no API cost).
@@ -1019,7 +1021,7 @@ class DraftStreamer:
             if self._rate_limiter:
                 await self._rate_limiter.acquire(self._channel_id)
             try:
-                await self._send_message(chunk)
+                await self._send_message(chunk, follow_on=True)
             except Exception as chunk_exc:  # noqa: BLE001 - keep delivering remaining chunks
                 delivered = False
                 logger.warning("DraftStreamer follow-on chunk send failed: %s", chunk_exc)
