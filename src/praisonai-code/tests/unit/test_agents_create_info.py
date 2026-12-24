@@ -12,6 +12,7 @@ from typer.testing import CliRunner
 from praisonai_code.cli.commands import agents
 from praisonai_code.cli.commands.agents import app
 from praisonai_code.cli.features import agent_scaffold
+from praisonai_code.cli.output import console
 from praisonai_code.cli.output.console import OutputController, OutputMode
 
 
@@ -19,6 +20,8 @@ from praisonai_code.cli.output.console import OutputController, OutputMode
 def _project(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setattr(console, "_output_controller", OutputController())
     monkeypatch.setattr(
         agent_scaffold, "resolve_agents_dir", lambda global_: tmp_path / ".praisonai" / "agents"
     )
@@ -55,11 +58,12 @@ def test_info_reports_an_unknown_agent_once(capfd):
     assert output.count("❌") == 1, output
 
 
-def test_create_rejects_a_template_instead_of_ignoring_it(tmp_path, capfd, monkeypatch):
+@pytest.mark.parametrize("template", ["x", ""])
+def test_create_rejects_a_template_instead_of_ignoring_it(template, tmp_path, capfd, monkeypatch):
     monkeypatch.setattr(
         agents, "get_output_controller", lambda: OutputController(mode=OutputMode.JSON)
     )
-    result = CliRunner().invoke(app, ["create", "reviewer", "--template", "x"])
+    result = CliRunner().invoke(app, ["create", "reviewer", "--template", template])
 
     assert result.exit_code == 1, result.output
     error = json.loads(result.output + capfd.readouterr().err)

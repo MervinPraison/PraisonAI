@@ -33,7 +33,7 @@ def agents_create(
     """Create a new agent (same as ``praisonai agent create``)."""
     from .agent import create
 
-    if template:
+    if template is not None:
         get_output_controller().print_error(
             "Agent templates are not supported.",
             remediation=f"Run 'praisonai agent create {name} --describe \"...\"' instead.",
