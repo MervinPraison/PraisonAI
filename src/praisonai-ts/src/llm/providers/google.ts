@@ -24,6 +24,10 @@ import { readEventData } from '../sse';
 /** Finish reasons that mean Gemini withheld the answer. */
 const BLOCKED_REASONS = new Set(['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY']);
 
+/** Marks an id made here because Gemini gave none (before Gemini 3); it is not sent back. */
+const LOCAL_CALL_ID = 'gemini_call_';
+const sentCallId = (id?: string): string | undefined => (id?.startsWith(LOCAL_CALL_ID) ? undefined : id);
+
 interface GeminiContent {
   role: 'user' | 'model';
   parts: Array<{ text?: string; thought?: boolean; functionCall?: any; functionResponse?: any; thoughtSignature?: string; inlineData?: any; fileData?: any }>;
@@ -90,7 +94,7 @@ export class GoogleProvider extends BaseProvider {
           text += part.text;
         } else if (part.functionCall) {
           toolCalls.push({
-            id: `call_${Math.random().toString(36).substr(2, 9)}`,
+            id: part.functionCall.id || `${LOCAL_CALL_ID}${Math.random().toString(36).slice(2, 11)}`,
             type: 'function',
             function: {
               name: part.functionCall.name,
@@ -130,6 +134,8 @@ export class GoogleProvider extends BaseProvider {
                 generationConfig: {
                   temperature: options.temperature ?? 0.7,
                   maxOutputTokens: options.maxTokens,
+                  topP: options.topP,
+                  stopSequences: options.stop,
                 },
                 tools: options.tools ? self.formatTools(options.tools) : undefined,
               }),
@@ -165,7 +171,7 @@ export class GoogleProvider extends BaseProvider {
                 yield { text: part.text };
               } else if (part.functionCall) {
                 toolCalls.push({
-                  id: `call_${Math.random().toString(36).substr(2, 9)}`,
+                  id: part.functionCall.id || `${LOCAL_CALL_ID}${Math.random().toString(36).slice(2, 11)}`,
                   type: 'function',
                   function: {
                     name: part.functionCall.name,
@@ -273,6 +279,7 @@ export class GoogleProvider extends BaseProvider {
 
   protected formatMessages(messages: Message[]): GeminiContent[] {
     const result: GeminiContent[] = [];
+    let previousRole: Message['role'] | undefined;
     
     for (const msg of messages) {
       if (msg.role === 'system') continue;
@@ -280,14 +287,14 @@ export class GoogleProvider extends BaseProvider {
       const role = msg.role === 'assistant' ? 'model' : 'user';
       
       if (msg.role === 'tool') {
-        result.push({
-          role: 'user',
-          parts: [{
-            functionResponse: {
-              name: msg.name || 'function',
-              response: { result: msg.content },
-            },
-          }],
+        // Gemini takes the results of parallel calls together, in one content.
+        if (previousRole !== 'tool') result.push({ role: 'user', parts: [] });
+        result[result.length - 1].parts.push({
+          functionResponse: {
+            id: sentCallId(msg.tool_call_id),
+            name: msg.name || 'function',
+            response: { result: msg.content },
+          },
         });
       } else if (msg.role === 'assistant' && msg.tool_calls) {
         const parts: any[] = [];
@@ -295,6 +302,7 @@ export class GoogleProvider extends BaseProvider {
         for (const tc of msg.tool_calls) {
           parts.push({
             functionCall: {
+              id: sentCallId(tc.id),
               name: tc.function.name,
               args: JSON.parse(tc.function.arguments),
             },
@@ -311,6 +319,7 @@ export class GoogleProvider extends BaseProvider {
             : { inlineData: { mimeType: image.mediaType, data: image.data } }),
         });
       }
+      previousRole = msg.role;
     }
     
     return result;

@@ -157,6 +157,7 @@ export class AnthropicProvider extends BaseProvider {
               system: systemPrompt,
               messages: self.formatMessages(messages),
               ...self.samplingParams(options),
+              stop_sequences: options.stop,
               tools: options.tools ? self.formatTools(options.tools) : undefined,
               stream: true,
             }),
@@ -344,19 +345,18 @@ export class AnthropicProvider extends BaseProvider {
 
   protected formatMessages(messages: Message[]): AnthropicMessage[] {
     const result: AnthropicMessage[] = [];
+    let previousRole: Message['role'] | undefined;
     
     for (const msg of messages) {
       if (msg.role === 'system') continue; // Handled separately
       
       if (msg.role === 'tool') {
-        // Tool results need to be part of user message in Anthropic
-        result.push({
-          role: 'user',
-          content: [{
-            type: 'tool_result',
-            tool_use_id: msg.tool_call_id || '',
-            content: msg.content || '',
-          }],
+        // Claude takes the results of parallel calls together, in one user message.
+        if (previousRole !== 'tool') result.push({ role: 'user', content: [] });
+        (result[result.length - 1].content as any[]).push({
+          type: 'tool_result',
+          tool_use_id: msg.tool_call_id || '',
+          content: msg.content || '',
         });
       } else if (msg.role === 'assistant' && msg.tool_calls) {
         const content: any[] = [];
@@ -385,6 +385,7 @@ export class AnthropicProvider extends BaseProvider {
             : msg.content || '',
         });
       }
+      previousRole = msg.role;
     }
     
     return result;
