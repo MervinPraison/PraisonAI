@@ -26,7 +26,7 @@ from contextlib import suppress
 from urllib.parse import urljoin, urlsplit
 
 from .._logging import get_logger
-from ..utils.async_bridge import _sync_caller_alone
+from ..utils.async_bridge import _sync_caller_alone, close_with_loop
 from .protocols import LLMTransportError
 
 logger = get_logger(__name__)
@@ -201,10 +201,10 @@ class FastTransport:
         self._ssl = {}  # (SSL_CERT_FILE, SSL_CERT_DIR) -> context
         self._ssl_lock = threading.Lock()
         self._proxy_cache = (None, None)
-        self._sessions = {}  # event loop -> (aiohttp session, closing generator)
+        self._sessions = {}  # event loop -> (aiohttp session, closing generator, thread, process)
 
     def __del__(self):
-        for session, _ in list(getattr(self, "_sessions", {}).values()):
+        for session, *_ in list(getattr(self, "_sessions", {}).values()):
             _discard(session)
 
     def _ssl_context(self):
@@ -585,32 +585,26 @@ class FastTransport:
             entry = self._sessions.get(loop)
             if entry is not None and not entry[0].closed:
                 return entry[0]
-            for other in [lp for lp in self._sessions if lp.is_closed()]:
+            # An ended thread may leave its loop open. After a fork the parent's threads only look ended.
+            for other in [lp for lp, (_, _, thread, pid) in self._sessions.items() if lp.is_closed()
+                          or (pid == os.getpid() and not thread.is_alive() and not lp.is_running())]:
                 _discard(self._sessions.pop(other)[0])
         connector = aiohttp.TCPConnector(limit=1000, limit_per_host=0, keepalive_timeout=_KEEPALIVE_EXPIRY)
         session = aiohttp.ClientSession(connector=connector, trust_env=False, auto_decompress=False,
                                         headers=_BASE_HEADERS,
                                         cookie_jar=aiohttp.DummyCookieJar())  # shared by clients: keep no cookies
-        closer = _close_on_shutdown(session)
-        await closer.__anext__()  # registers with the loop's async-generator shutdown
+        closer = close_with_loop(session.close)
         with self._lock:
             entry = self._sessions.get(loop)
             if entry is None or entry[0].closed:
-                self._sessions[loop] = (session, closer)
+                self._sessions[loop] = (session, closer, threading.current_thread(), os.getpid())
                 return session
         await closer.aclose()  # another first call on this loop stored its session meanwhile
         return entry[0]
 
 
-async def _close_on_shutdown(session):
-    try:
-        yield
-    finally:
-        await session.close()
-
-
 def _discard(session):
-    """Mark a session of a closed loop closed (its sockets die with the loop)."""
+    """Mark a session of a loop that will not run again closed (its sockets die with the loop)."""
     connector = session.connector
     if connector is not None and not connector.closed:
         try:

@@ -543,3 +543,43 @@ def test_ssl_context_cache_is_safe_across_threads(tmp_path, monkeypatch):
         th.join()
     assert errors == []
     assert len(t._ssl) == 1
+
+
+def test_sessions_of_ended_threads_are_dropped(server):
+    transport, live, url = FastTransport(), asyncio.new_event_loop(), server(lambda r: ok()).url
+
+    def send(loop):
+        loop.run_until_complete(transport._asend_aiohttp("POST", url + "/v1/x", H, b"{}", (5, 5)))
+
+    try:
+        send(live)
+        mine = transport._sessions[live][0]
+        for _ in range(5):  # threads that end without closing their loop
+            thread = threading.Thread(target=lambda: send(asyncio.new_event_loop()))
+            thread.start()
+            thread.join()
+        assert len(transport._sessions) == 2  # the live loop and the last thread, until the next new one
+        assert transport._sessions[live][0] is mine and not mine.closed
+        send(live)
+    finally:
+        live.run_until_complete(live.shutdown_asyncgens())
+        live.close()
+    assert mine.closed
+
+
+def test_a_forked_process_leaves_its_parents_sessions_alone(monkeypatch):
+    """After a fork the parent's threads look ended, but their loops share a selector with the parent."""
+    import aiohttp
+    transport = FastTransport()
+    first, second = asyncio.new_event_loop(), asyncio.new_event_loop()
+    thread = threading.Thread(target=lambda: first.run_until_complete(transport._session(aiohttp)))
+    thread.start()
+    thread.join()
+    monkeypatch.setattr(_fast_transport.os, "getpid", lambda pid=_fast_transport.os.getpid(): pid + 1)
+    try:
+        second.run_until_complete(transport._session(aiohttp))
+        assert not transport._sessions[first][0].closed
+    finally:
+        for loop in (first, second):
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.close()

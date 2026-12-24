@@ -233,7 +233,7 @@ def _fast_or_sdk(owner, build, is_async):
 
 
 def _clients_of(loop):
-    """The async clients ``loop`` keeps: ``{OpenAIClient: (generation, client, closer)}``.
+    """The async clients ``loop`` keeps: ``{OpenAIClient: (client, its settings, closer)}``.
 
     They are kept on the loop because a client's open sockets refer to their loop: a table
     here would keep the loop of every ended thread, and its sockets, for ever.
@@ -247,34 +247,24 @@ def _clients_of(loop):
         return clients
 
 
-def _keep_on_running_loop(owner, loop, client):
+def _keep_on_running_loop(owner, loop, client, settings):
     """Keep ``client`` for ``owner`` on the running ``loop``, which closes it when it shuts down."""
+    from ..utils.async_bridge import close_with_loop
     clients, owner_ref = _clients_of(loop), weakref.ref(owner)
 
-    async def closer():
-        try:
-            yield
-        finally:  # the loop's shutdown_asyncgens(), as asyncio.run and Runner.close call it
-            kept = owner_ref()
-            if kept is not None:
-                with kept._async_client_lock:
-                    if clients.get(kept, (None, None))[1] is client:
-                        del clients[kept]
-                    if kept._async_client is client:
-                        kept._async_client = None
-            with suppress(Exception):
-                await client.close()
+    async def close():
+        kept = owner_ref()
+        if kept is not None:
+            with kept._async_client_lock:  # not held while the client closes
+                if clients.get(kept, (None,))[0] is client:
+                    del clients[kept]
+                if kept._async_client is client:
+                    kept._async_client = kept._async_client_loop = None
+        with suppress(Exception):
+            await client.close()
 
-    generator = closer()
-    finalizer = _sys.get_asyncgen_hooks().finalizer
-    # Collected instead (its thread ended without closing the loop): there is no loop left to close it on.
-    _sys.set_asyncgen_hooks(finalizer=lambda _generator: None)
-    try:
-        with suppress(StopIteration):  # runs to the yield, which registers it with the loop
-            generator.__anext__().send(None)
-    finally:
-        _sys.set_asyncgen_hooks(finalizer=finalizer)
-    clients[owner] = (owner._async_client_generation, client, generator)
+    clients[owner] = (client, settings, close_with_loop(close))
+    owner.__dict__.setdefault("_async_loops", weakref.WeakSet()).add(loop)
 
 
 from ..agent.tool_execution import (
@@ -891,7 +881,8 @@ class OpenAIClient:
     interface for chat completions, streaming, and structured outputs.
     """
 
-    _async_client_generation = 0  # raised by close(): async clients built before it are not used again
+    # What the clients made here were built with (``None``: made elsewhere).
+    _sync_settings = _async_client_settings = None
 
     def __init__(self, api_key: Optional[str] = None, base_url: Optional[str] = None, max_retries: Optional[int] = None):
         """
@@ -946,8 +937,8 @@ class OpenAIClient:
         self._async_client_owned = False
         # Guards the loop-change swap of the async client so concurrent
         # sync callers (each on its own ``asyncio.run`` loop) cannot observe a
-        # half-swapped client or a transient ``None``.
-        self._async_client_lock = threading.Lock()
+        # half-swapped client or a transient ``None``. Reentrant: a finaliser may call close().
+        self._async_client_lock = threading.RLock()
         
         # Set up logging
         self.logger = get_logger(__name__)
@@ -973,6 +964,11 @@ class OpenAIClient:
             self._console = Console()
         return self._console
     
+    def _client_settings(self):
+        """What an openai client is built with; a client built with other values is not used again."""
+        settings = {k: getattr(self, k, None) for k in ("api_key", "base_url", "max_retries", "timeout")}
+        return {k: v for k, v in settings.items() if v is not None or k in ("api_key", "base_url")}
+
     @property
     def sync_client(self):
         """Get the synchronous OpenAI client (lazy initialization).
@@ -984,17 +980,13 @@ class OpenAIClient:
                 guarding it here covers the whole OpenAI-native path.
         """
         check_model_request(getattr(self, "model", None), "openai.chat.completions")
-        if self._sync_client is None:
-            client_kwargs = {"api_key": self.api_key, "base_url": self.base_url}
-            if self.max_retries is not None:
-                client_kwargs["max_retries"] = self.max_retries
-            if getattr(self, "timeout", None) is not None:
-                client_kwargs["timeout"] = self.timeout
-
+        settings = self._client_settings()
+        if self._sync_client is None or self._sync_settings not in (None, settings):
             def build():
                 OpenAI, _ = _get_openai_classes()
-                return OpenAI(**client_kwargs)
+                return OpenAI(**settings)
             self._sync_client = _fast_or_sdk(self, build, is_async=False)
+            self._sync_settings = settings
         return self._sync_client
     
     @property
@@ -1010,37 +1002,30 @@ class OpenAIClient:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
             running_loop = None
+        settings = self._client_settings()
         # Serialise the swap so concurrent sync callers (each on their
         # own ``asyncio.run`` loop) cannot observe a transient ``None`` or a
         # half-swapped client. Clients built via ``__new__`` in tests may lack
-        # the lock, so fall back to a throwaway lock.
-        lock = getattr(self, "_async_client_lock", None)
-        if lock is None:
-            lock = threading.Lock()
-            self._async_client_lock = lock
-        with lock:
-            # Swap a client bound to a different (often already closed) loop for
-            # this loop's own, so we never call into a transport whose loop is
-            # gone and threads that take turns do not rebuild it each time. Only
-            # clients we built here are loop-bound; an externally injected client
-            # (e.g. a stubbed transport in tests) is left untouched.
-            if running_loop is not None and (
-                self._async_client is None
-                or (
-                    self._async_client_owned
-                    and self._async_client_loop is not None
-                    and self._async_client_loop is not running_loop
-                )
+        # the lock, so fall back to a new one.
+        with self.__dict__.setdefault("_async_client_lock", threading.RLock()):
+            client, bound = self._async_client, self._async_client_loop
+            current = self._async_client_settings == settings
+            # Only clients we built here are loop-bound; an externally injected
+            # client (e.g. a stubbed transport in tests) is left untouched.
+            if client is not None and (
+                not self._async_client_owned or (current and running_loop in (None, bound))
             ):
-                generation, kept = _clients_of(running_loop).get(self, (None, None))[:2]
-                self._async_client = kept if generation == self._async_client_generation else None
-                self._async_client_loop = running_loop
-            if self._async_client is None:
-                client_kwargs = {"api_key": self.api_key, "base_url": self.base_url}
-                if self.max_retries is not None:
-                    client_kwargs["max_retries"] = self.max_retries
-                if getattr(self, "timeout", None) is not None:
-                    client_kwargs["timeout"] = self.timeout
+                return client
+            if running_loop is None or client is None or bound is not None or not current:
+                # This loop's own client, so we never call into a transport whose
+                # loop is gone and threads that take turns do not rebuild it.
+                kept = _clients_of(running_loop).get(self) if running_loop is not None else None
+                client = kept[0] if kept and kept[1] == settings else None
+            else:
+                # Built with no running loop (e.g. sync-path construction): it
+                # belongs to the first loop that actually uses it.
+                _keep_on_running_loop(self, running_loop, client, settings)
+            if client is None:
                 # Use the plain default httpx client rather than openai's
                 # internal wrapper: the wrapper's ``__del__`` schedules
                 # ``aclose()`` on whichever loop is running at GC time. When a
@@ -1051,25 +1036,14 @@ class OpenAIClient:
                 def build():
                     _, AsyncOpenAI = _get_openai_classes()
                     from openai import DefaultAsyncHttpxClient
-                    return AsyncOpenAI(**client_kwargs, http_client=DefaultAsyncHttpxClient())
-                self._async_client = _fast_or_sdk(self, build, is_async=True)
-                self._async_client_loop = running_loop
-                self._async_client_owned = True
+                    return AsyncOpenAI(**settings, http_client=DefaultAsyncHttpxClient())
+                client = _fast_or_sdk(self, build, is_async=True)
                 if running_loop is not None:
-                    _keep_on_running_loop(self, running_loop, self._async_client)
-            elif (
-                self._async_client_owned
-                and running_loop is not None
-                and self._async_client_loop is None
-            ):
-                # The client was first built with no running loop (e.g.
-                # sync-path construction). Bind it to the first loop that
-                # actually uses it so a later loop change is detected.
-                self._async_client_loop = running_loop
-                _keep_on_running_loop(self, running_loop, self._async_client)
-            # Return a local reference taken under the lock so a concurrent
-            # drop on another thread cannot turn the caller's result into None.
-            client = self._async_client
+                    _keep_on_running_loop(self, running_loop, client, settings)
+            self._async_client, self._async_client_loop = client, running_loop
+            self._async_client_settings, self._async_client_owned = settings, True
+            # A local reference taken under the lock, so a concurrent close()
+            # on another thread cannot turn the caller's result into None.
         return client
     
     def build_messages(
@@ -3553,17 +3527,32 @@ class OpenAIClient:
         if self._sync_client and hasattr(self._sync_client, 'close'):
             self._sync_client.close()
         # AsyncOpenAI.close() is a coroutine and cannot be awaited here; calling
-        # it only produced a never-awaited coroutine. Drop the reference so the
-        # client is not reused after close (use ``aclose()`` for async teardown).
-        self._async_client = None
-        self._async_client_generation += 1  # nor the ones other event loops keep
+        # it only produced a never-awaited coroutine. Drop the clients of every
+        # loop so none is reused after close (use ``aclose()`` for async teardown).
+        # One in use by another agent's call lives until that call ends.
+        self._drop_async_clients()
+
+    def _drop_async_clients(self):
+        with self.__dict__.setdefault("_async_client_lock", threading.RLock()):
+            self._async_client = self._async_client_loop = None
+            for loop in list(self.__dict__.pop("_async_loops", ())):
+                _clients_of(loop).pop(self, None)
 
     async def aclose(self):
-        """Asynchronously close the OpenAI clients."""
+        """Asynchronously close the OpenAI clients.
+
+        The running loop's async client is closed now. Those of other loops cannot be closed
+        from here; they are dropped as :meth:`close` does.
+        """
         if self._sync_client and hasattr(self._sync_client, 'close'):
             await asyncio.to_thread(self._sync_client.close)
-        if self._async_client and hasattr(self._async_client, 'aclose'):
-            await self._async_client.aclose()
+        client, bound = self._async_client, self._async_client_loop
+        running_loop = asyncio.get_running_loop()
+        if client is None or (self._async_client_owned and bound not in (None, running_loop)):
+            client = _clients_of(running_loop).get(self, (None,))[0]
+        self._drop_async_clients()
+        if client is not None:
+            await (getattr(client, "aclose", None) or client.close)()
 
 # Global client instance (similar to main.py pattern)
 _global_client = None

@@ -1,6 +1,7 @@
 """The async client belongs to one event loop: one per loop, closed with it, no orphan aclose tasks (#5858)."""
 
 import asyncio
+import copy
 import gc
 import json
 import os
@@ -259,3 +260,65 @@ def test_a_forked_child_uses_its_own_client_and_leaves_the_parents_open(client):
     assert (done.returncode, done.stdout.strip()) == (0, "ok"), done.stderr[-2000:]
     for noise in ("Event loop is closed", "Task was destroyed", "never retrieved", "never awaited", "Traceback"):
         assert noise not in done.stderr, done.stderr[-2000:]
+
+
+def test_close_lets_go_of_the_clients_idle_loops_keep(client):
+    with _LoopThread() as one, _LoopThread() as two:
+        kept = [weakref.ref(thread.run(_get(client))) for thread in (one, two)]
+        client.close()
+        gc.collect()
+        assert [ref() for ref in kept] == [None, None]
+
+
+def test_aclose_closes_the_running_loops_client_and_lets_go_of_the_others(any_client):
+    async def used_and_closed():
+        mine = any_client.async_client
+        await any_client.aclose()
+        return mine
+
+    with _LoopThread() as one, _LoopThread() as two:
+        mine, others = one.run(_get(any_client)), two.run(_get(any_client))
+        assert one.run(used_and_closed()) is mine and mine.is_closed()
+        assert two.run(_get(any_client)) is not others
+        assert one.run(_ask(any_client)) == two.run(_ask(any_client)) == "hi"
+
+
+@pytest.mark.parametrize("name, value", [
+    ("api_key", "other"), ("base_url", "http://127.0.0.1:9/v1"), ("max_retries", 7), ("timeout", 3.5)])
+def test_a_changed_setting_takes_effect_on_every_loop(any_client, name, value):
+    with _LoopThread() as one, _LoopThread() as two:
+        before = [one.run(_get(any_client)), two.run(_get(any_client)), any_client.sync_client]
+        setattr(any_client, name, value)
+        after = [one.run(_get(any_client)), two.run(_get(any_client)), any_client.sync_client]
+        for old, new in zip(before, after):
+            assert new is not old
+            assert str(getattr(new, name)).rstrip("/") == str(value)
+        assert [one.run(_get(any_client)), two.run(_get(any_client)), any_client.sync_client] == after
+
+
+def test_a_client_put_in_after_use_is_used(any_client):
+    with _LoopThread() as one:
+        one.run(_ask(any_client))
+        mine = any_client._async_client = object()
+        assert one.run(_get(any_client)) is mine
+
+
+def test_close_may_run_inside_the_client_lock(client):
+    """As a finaliser that the garbage collector starts there does."""
+    done = threading.Event()
+
+    def nested():
+        with client._async_client_lock:
+            client.close()
+        done.set()
+
+    threading.Thread(target=nested, daemon=True).start()
+    assert done.wait(10)
+
+
+def test_a_shallow_copy_keeps_working_when_the_original_is_closed(any_client):
+    with _LoopThread() as one:
+        one.run(_ask(any_client))
+        twin = copy.copy(any_client)
+        any_client.close()
+        assert one.run(_ask(twin)) == one.run(_ask(any_client)) == "hi"
