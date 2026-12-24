@@ -477,6 +477,10 @@ class Bot:
 
         self._adapter = self._build_adapter()
         self._is_running = True
+        if self._identity_resolver is not None:
+            from ._session import warn_unlinked_memories
+
+            warn_unlinked_memories(self._agent)
 
         if not self._supervision_enabled():
             await self._adapter.start()
