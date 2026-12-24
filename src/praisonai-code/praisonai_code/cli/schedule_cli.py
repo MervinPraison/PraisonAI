@@ -5,16 +5,12 @@ This provides a standalone entry point that can be called from main.py
 """
 
 import sys
-
-from praisonai_code._wrapper_bridge import get_wrapper_attr
+from .features.agent_scheduler import AgentSchedulerHandler
 
 
 def main():
     """Main entry point for schedule CLI command."""
     import argparse
-
-    AgentSchedulerHandler = get_wrapper_attr(
-        "praisonai.cli.features.agent_scheduler", "AgentSchedulerHandler")
     
     parser = argparse.ArgumentParser(
         description='Schedule an agent to run continuously at regular intervals'
