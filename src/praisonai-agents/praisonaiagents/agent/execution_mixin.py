@@ -41,7 +41,7 @@ class _PlannedTurn:
 # context copies of the tool-middleware worker thread.
 _model_facing_holder = contextvars.ContextVar("praisonai_model_facing", default=None)
 _tool_retry_key = contextvars.ContextVar("praisonai_async_tool_retry_key", default=None)
-# Start of the running tool work a middleware worker bounds; None while paused.
+# Time a middleware worker's tool has run: {"run": (seconds, started or None while paused)}.
 _tool_clock = contextvars.ContextVar("praisonai_async_tool_clock", default=None)
 
 
@@ -49,13 +49,16 @@ _tool_clock = contextvars.ContextVar("praisonai_async_tool_clock", default=None)
 def _tool_clock_paused():
     """Keep hooks and approvals (which have their own limits) out of the tool timeout."""
     clock = _tool_clock.get()
-    if clock is not None:
-        clock["since"] = None
+    used, since = clock["run"] if clock is not None else (0.0, None)
+    if since is None:  # no clock, or already paused
+        yield
+        return
+    used += time.monotonic() - since
+    clock["run"] = (used, None)
     try:
         yield
     finally:
-        if clock is not None:
-            clock["since"] = time.monotonic()
+        clock["run"] = (used, time.monotonic())
 
 
 def _swap_in_model_facing(result, holder):
@@ -1750,9 +1753,12 @@ Write the complete compiled report:"""
         token = _model_facing_holder.set(holder)
         # Middleware can call its downstream handler more than once per dispatch.
         key_token = _tool_retry_key.set(uuid4().hex)
+        # A call made by a hook or tool of another call must not touch its clock.
+        clock_token = _tool_clock.set(None)
         try:
             result = await self._execute_tool_async_dispatch(function_name, arguments, tool_call_id, tools_override)
         finally:
+            _tool_clock.reset(clock_token)
             _tool_retry_key.reset(key_token)
             _model_facing_holder.reset(token)
         return _swap_in_model_facing(result, holder)
@@ -1927,12 +1933,8 @@ Write the complete compiled report:"""
                     result = after_tool_input.tool_output
                 extra_context = hook_runner.aggregate_context(after_results)
                 if extra_context:
-                    if isinstance(result, str):
-                        result = f"{result}\n\n{extra_context}"
-                    elif isinstance(result, dict):
-                        result.setdefault("_additional_context", extra_context)
-                    else:
-                        result = {"value": result, "_additional_context": extra_context}
+                    from .tool_execution import _with_additional_context
+                    result = _with_additional_context(result, extra_context)
                     _holder = _model_facing_holder.get()
                     if _holder is not None:
                         _holder.setdefault("annotations", []).insert(0, extra_context)  # sync order: hook context first
@@ -2002,8 +2004,9 @@ Write the complete compiled report:"""
 
         _handled = []  # what the innermost handler returned, to spot a middleware rewrite
 
-        def _submit(awaitable):
-            clock = {"since": time.monotonic()}
+        def _submit(awaitable, clock=None):
+            clock = {} if clock is None else clock
+            clock["run"] = (0.0, time.monotonic())
 
             async def invoke():
                 _tool_clock.set(clock)
@@ -2028,8 +2031,10 @@ Write the complete compiled report:"""
                 pending.add(future)
             try:
                 while worker_timeout and not future.done():
-                    since = clock["since"]  # None: a hook or an approval is running
-                    left = worker_timeout if since is None else since + worker_timeout - time.monotonic()
+                    used, since = clock["run"]  # since is None while a hook or an approval runs
+                    left = worker_timeout - used if since is None else since + worker_timeout - used - time.monotonic()
+                    if since is None:
+                        left = max(left, 0.05)
                     if left <= 0:
                         raise concurrent.futures.TimeoutError()
                     concurrent.futures.wait((future,), timeout=left)
@@ -2042,11 +2047,14 @@ Write the complete compiled report:"""
                     pending.discard(future)
 
         def _final_handler(req):
+            clock = {}
+            started = time.monotonic()
             try:
                 result = _submit(self._execute_tool_async_with_retry(
                     req.tool_name, req.arguments, tool_call_id, tools_override
-                ))
+                ), clock)
             except concurrent.futures.TimeoutError:
+                clock["abandoned"] = True  # AFTER_TOOL runs below, for the timeout
                 # The scheduled coroutine did not finish within the bound. Request
                 # cancellation on the running loop so it stops rather than leaking,
                 # and surface the same structured timeout error the direct async
@@ -2065,6 +2073,13 @@ Write the complete compiled report:"""
                     "timeout": True,
                     "_praison_retryable": False,
                 }
+
+                async def _after_timeout():
+                    with _tool_clock_paused():
+                        return await self._after_tool_async(
+                            req.tool_name, req.arguments, result, (time.monotonic() - started) * 1000)
+
+                result = _submit(_after_timeout())
             _handled.append(result)
             return ToolResponse(tool_name=req.tool_name, result=result)
 
@@ -2154,7 +2169,7 @@ Write the complete compiled report:"""
             await _stream_emitter.emit_async(self._tool_stream_event(
                 StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id, result, _duration_ms,
             ))
-        if refusal is not None:
+        if refusal is not None or (_tool_clock.get() or {}).get("abandoned"):
             return result
         with _tool_clock_paused():
             return await self._after_tool_async(function_name, arguments, result, _duration_ms)
@@ -2180,8 +2195,10 @@ Write the complete compiled report:"""
         for attempt in range(retry_policy.max_attempts):
             try:
                 result = await self._execute_tool_async_impl(function_name, arguments, tool_call_id, tools_override)
+                raw_error_type = None
                 if isinstance(result, dict):
                     result.pop("_praison_raised", None)
+                    raw_error_type = result.pop("_praison_error_type", None)
                 
                 # Check if result is an error that should be retried
                 if isinstance(result, dict) and result.get("error"):
@@ -2193,6 +2210,8 @@ Write the complete compiled report:"""
                     if (result.get("approval_denied") or 
                         result.get("permission_denied") or 
                         result.get("approval_error") or
+                        result.get("policy_denied") or
+                        result.get("guardrail_denied") or
                         result.get("circuit_open") or
                         result.get("loop_blocked") or
                         result.get("_praison_retryable") is False):
@@ -2210,7 +2229,7 @@ Write the complete compiled report:"""
                         return _finish(result)
 
                     # Determine error type for retry policy
-                    error_type = self._classify_error_type(result, last_exception)
+                    error_type = raw_error_type or self._classify_error_type(result, last_exception)
                     
                     # Check if we should retry. A tool that *raised* is flattened
                     # into an error dict before it can be classified, so it always
@@ -2779,7 +2798,10 @@ Write the complete compiled report:"""
                 if not _is_multimodal_result:
                     try:
                         from ..tools.trust import wrap_if_external
-                        result = wrap_if_external(function_name, result)
+                        raw, result = result, wrap_if_external(function_name, result)
+                        if isinstance(result, dict) and result is not raw:
+                            # The fence holds every field of the error: classify it from ``error`` alone.
+                            result["_praison_error_type"] = self._classify_error_type(raw, None)
                         if _model_facing_override is not None:  # untrusted too: fence it
                             _model_facing_override = wrap_if_external(function_name, _model_facing_override)
                     except Exception:

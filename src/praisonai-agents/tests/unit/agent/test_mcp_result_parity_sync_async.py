@@ -104,8 +104,9 @@ def test_both_paths_return_the_same_result(value):
 def test_a_failed_result_stays_an_error_with_its_text_fenced(mode):
     value = {"error": TEXT, "details": "more " + TEXT, "status": 500, "mcp_error": True}
     result = _call(_agent(lambda a: dict(value)), mode)
-    assert result.keys() == {"error", "status", "mcp_error"} and result["status"] == 500
-    assert result["error"].count(FENCE) == 1 and "more " + TEXT in result["error"]
+    assert result.keys() == {"error", "mcp_error"}
+    assert result["error"].count(FENCE) == 1
+    assert "more " + TEXT in result["error"] and '"status":500' in result["error"]
 
 
 @both

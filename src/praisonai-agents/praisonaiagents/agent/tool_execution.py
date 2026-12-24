@@ -564,6 +564,25 @@ def _normalize_multimodal_result(result: Any) -> Optional[List[Dict[str, Any]]]:
     return None
 
 
+def _with_additional_context(result: Any, context: str) -> Any:
+    """Add an AFTER_TOOL hook's ``additional_context`` to a tool result.
+
+    A deferred handle and image parts keep their type: the message builders
+    recognise them by it.
+    """
+    from ..tools.call_executor import DeferredToolResult
+    if isinstance(result, str):
+        return f"{result}\n\n{context}"
+    if isinstance(result, dict):
+        result.setdefault("_additional_context", context)
+        return result
+    if isinstance(result, DeferredToolResult):
+        return result
+    if _normalize_multimodal_result(result) is not None:
+        return [*result, {"type": "text", "text": context}] if isinstance(result, list) else result
+    return {"value": result, "_additional_context": context}
+
+
 def _coerce_parts(raw_parts: List[Any]) -> List[Dict[str, Any]]:
     """Normalize assorted part shapes (incl. MCP) into the canonical schema."""
     parts: List[Dict[str, Any]] = []
@@ -2290,12 +2309,7 @@ class ToolExecutionMixin:
                 # neutral additional_context channel would be silently dropped.
                 extra_context = self._hook_runner.aggregate_context(after_tool_results)
                 if extra_context:
-                    if isinstance(result, str):
-                        result = f"{result}\n\n{extra_context}"
-                    elif isinstance(result, dict):
-                        result.setdefault("_additional_context", extra_context)
-                    else:
-                        result = {"value": result, "_additional_context": extra_context}
+                    result = _with_additional_context(result, extra_context)
                     # Mirror any model-facing annotation onto the compact view so
                     # it survives the context-economy swap at the end.
                     _model_facing_annotations.append(extra_context)
@@ -5092,7 +5106,7 @@ class ToolExecutionMixin:
         """
         # Check error dict first
         if error_dict and isinstance(error_dict, dict):
-            error_msg = error_dict.get("error", "").lower()
+            error_msg = str(error_dict.get("error") or "").lower()
             if "timeout" in error_msg or "timed out" in error_msg:
                 return "timeout"
             elif ("rate" in error_msg and "limit" in error_msg) or "too many requests" in error_msg:

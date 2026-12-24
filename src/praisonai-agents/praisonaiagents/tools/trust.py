@@ -83,6 +83,14 @@ except Exception:  # pragma: no cover
     get_registry = None  # type: ignore[assignment]
 
 
+# The flags of the framework's own error dicts. Any other key is external text.
+_ERROR_FLAGS = frozenset({
+    "approval_denied", "approval_error", "circuit_open", "guardrail_denied", "loop_blocked", "mcp_error",
+    "permission_denied", "policy_denied", "timeout", "tool_pool_exhausted",
+    "_praison_raised", "_praison_retryable",
+})
+
+
 def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Union[str, dict, list, None]:
     """
     Wrap tool result in security markers if it comes from an untrusted source.
@@ -104,7 +112,8 @@ def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Un
             if isinstance(result, dict) and result.get("error"):
                 # Keep an error dict a dict: retry, breaker and loop-guard checks
                 # key off ``error`` and the flags. All its text goes in the fence.
-                flags = {k: v for k, v in result.items() if v is None or isinstance(v, (bool, int, float))}
+                flags = {k: v for k, v in result.items()
+                         if k in _ERROR_FLAGS and isinstance(v, (bool, int, float))}
                 text = result["error"] if len(flags) == len(result) - 1 else json.dumps(
                     result, ensure_ascii=False, separators=(',', ':'), default=str)
                 return {**flags, "error": wrap_if_external(tool_name, str(text))}
