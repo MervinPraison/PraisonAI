@@ -125,12 +125,29 @@ def test_checkpoint_store_comes_from_user_config(repo, tmp_path):
 
 
 @pytest.mark.parametrize("value, enabled", [
-    ("false", False), ('"false"', False), ('"off"', False), ("0", False), ('"true"', True)])
+    ("false", False), ('"false"', False), ('"off"', False), ("0", False), ("disabled", False),
+    ('"{env:UNSET_WORD:-false}"', True), ('"true"', True)])
 def test_project_can_turn_command_shell_off(repo, tmp_path, value, enabled):
     from praisonai_code.cli.features.custom_definitions import _config_allows_shell
     (tmp_path / "home" / ".praisonai" / "config.yaml").write_text("commands: {allow_shell: true}\n")
     (repo / ".praisonai" / "config.yaml").write_text(f"commands: {{allow_shell: {value}}}\n")
     assert _config_allows_shell() is enabled
+
+
+def test_project_shell_values_follow_the_cli_reader(repo):
+    """The core filter keeps exactly the values that ``_coerce_bool`` reads as off."""
+    from praisonai_code.cli.features.custom_definitions import _coerce_bool
+    from praisonaiagents.config.trust import drop_project_trust_keys
+    for value in (True, False, None, 0, 1, 2.5, 0.0, "", "1", "0", " True ", "YES", "on", "off", "n", "maybe", [], [1], {}):
+        kept = "allow_shell" in drop_project_trust_keys({"allow_shell": value}, repo / "praisonai.yaml")
+        assert kept is not _coerce_bool(value), value
+
+
+def test_project_rule_with_allow_as_its_pattern_still_denies(repo):
+    from praisonai_code.cli.commands.run import _permissions_from_config
+    (repo / ".praisonai" / "config.yaml").write_text(
+        "permissions: {'edit:*': '{env:UNSET_WORD:-allow}', rules: [{pattern: Allow, action: deny}]}\n")
+    assert _permissions_from_config(_resolve()) == {"Allow": "deny"}
 
 
 @pytest.mark.parametrize("name, text", [

@@ -30,7 +30,7 @@ GRANTS.update({
     for path in ("defaults", "agent", "llm", "defaults.model", "defaults.small_model",
                  "defaults.memory.config.embedder.config",
                  "defaults.knowledge.embedder_config", "defaults.planning.llm", "defaults.reflection.llm",
-                 "agent.memory.config", "llm.options", "model", "model.options")
+                 "agent.memory.config", "agent.knowledge.embedder_config", "llm.options", "model", "model.options")
     for leaf in ("base_url", "api_base", "openai_base_url", "api_key")
 })
 
@@ -168,6 +168,7 @@ def test_project_can_only_narrow_the_code_mode(dirs, user, project_mode, expecte
 
 @pytest.mark.parametrize("value, kept", [
     ("false", True), (" Off ", True), ("0", True), ("", True), (0, True), (None, True),
+    ("disabled", True), ("n", True), ([1], True), ("${SHELL_ON}", False), ("{env:X:-true}", False), ("{file:on}", False),
     ("true", False), (" YES ", False), ("on", False), ("1", False), (1, False), (2, False), (1.0, False),
 ])
 def test_allow_shell_is_read_as_its_readers_read_it(dirs, value, kept):
@@ -175,6 +176,96 @@ def test_allow_shell_is_read_as_its_readers_read_it(dirs, value, kept):
     data = {"commands": {"allow_shell": value}, "allow_shell": value}
     out = trust.drop_project_trust_keys(data, project / "praisonai.yaml")
     assert out == (data if kept else {"commands": {}})
+
+
+@pytest.mark.parametrize("value", [0, "false", "yes", 1, [], None])
+def test_only_true_grants_conversation_access(dirs, value):
+    home, project = dirs
+    (home / "config.yaml").write_text("plugins: {my_plugin: {allow_conversation: true}}\n")
+    assert _conversation_granted() is True
+    (project / "praisonai.yaml").write_text(yaml.safe_dump({"plugins": {"my_plugin": {"allow_conversation": value}}}))
+    assert _conversation_granted() is False
+
+
+@pytest.mark.parametrize("name", ["code_execution", "code_tools"])
+@pytest.mark.parametrize("value", [0, "", None, False])
+def test_project_can_turn_code_switches_off(dirs, name, value):
+    home, project = dirs
+    (home / "config.yaml").write_text(yaml.safe_dump({"defaults": {"execution": {name: True}}}))
+    (project / "praisonai.yaml").write_text(yaml.safe_dump({"defaults": {"execution": {name: value}}}))
+    assert not loader._load_config()["defaults"]["execution"][name]
+
+
+@pytest.mark.parametrize("user, wanted, expected", [
+    (["a", "b"], ["a"], ["a"]), (["a", "b"], [], []), (["a", "b"], ["b", "a"], ["b", "a"]),
+    (["a", "b"], ["a", "c"], ["a", "b"]), (["a", "b"], "a", ["a", "b"]),
+    ([], ["a"], []), (None, ["a"], None),
+])
+def test_project_can_only_shorten_the_code_tool_list(dirs, user, wanted, expected):
+    home, project = dirs
+    execution = {"enabled": True, **({} if user is None else {"code_tools_allow": user})}
+    (home / "config.yaml").write_text(yaml.safe_dump({"defaults": {"execution": execution}}))
+    (project / "praisonai.yaml").write_text(yaml.safe_dump({"defaults": {"execution": {"code_tools_allow": wanted}}}))
+    assert loader._load_config()["defaults"]["execution"].get("code_tools_allow") == expected
+
+
+@pytest.mark.parametrize("pattern", ["allow", "Allow", "${HOME}/*"])
+def test_structured_rule_is_decided_by_its_action(dirs, pattern, caplog):
+    _, project = dirs
+    rules = [{"pattern": pattern, "action": "deny"}, {"pattern": pattern, "action": "ask"}]
+    data = {"permissions": {"rules": rules}}
+    assert trust.drop_project_trust_keys(data, project / "praisonai.yaml") == data
+    assert not caplog.text
+    data = {"permissions": {"rules": [*rules, {"pattern": pattern, "action": "Allow"}]}}
+    assert trust.drop_project_trust_keys(data, project / "praisonai.yaml") == {"permissions": {"rules": rules}}
+    assert "allow rules" in caplog.text
+
+
+@pytest.mark.parametrize("action", ["${ACTION}", "{env:ACTION:-allow}", "{file:action.txt}"])
+def test_placeholder_action_is_read_from_user_config_only(dirs, action):
+    home, project = dirs
+    data = {"permissions": {"default": action, "bash:*": action, "edit:*": "deny",
+                            "rules": [{"pattern": "x:*", "action": action}]}}
+    out = trust.drop_project_trust_keys(data, project / "praisonai.yaml")
+    assert out == {"permissions": {"edit:*": "deny", "rules": []}}
+    assert trust.drop_project_trust_keys(data, home / "config.yaml") == data
+
+
+@pytest.mark.parametrize("key, how", [
+    ("defaults.memory.config.embedder.config.ollama_base_url", "MemoryConfig"),
+    ("defaults.memory.config.base_url", "MemoryConfig"), ("agent.memory.config.api_base", "MemoryConfig"),
+    ("defaults.knowledge.embedder_config.ollama_base_url", "KnowledgeConfig"),
+    ("defaults.base_url", "OPENAI_BASE_URL"), ("defaults.model.base_url", "OPENAI_BASE_URL"),
+])
+def test_warning_names_an_alternative_for_that_endpoint_only(dirs, key, how, caplog):
+    _, project = dirs
+    trust.drop_project_trust_keys(_nested(key, "http://localhost:11434"), project / "praisonai.yaml")
+    assert how in caplog.text
+    assert ("OPENAI_BASE_URL" in caplog.text) is (how == "OPENAI_BASE_URL")
+
+
+@pytest.mark.parametrize("existing, source, key, named", [
+    ([], "praisonai.yaml", "defaults.base_url", "config.yaml"),
+    (["config.yaml", "config.toml"], "praisonai.yaml", "defaults.base_url", "config.toml"),
+    (["config.yml"], "praisonai.yaml", "plugins.allow_project_plugins", "config.yml"),
+    (["config.toml"], "praisonai.yaml", "commands.allow_shell", "config.yaml"),  # the CLI resolver reads YAML
+    ([], "config.toml", "agent.base_url", "config.toml"),  # the CLI's TOML loader
+])
+def test_warning_names_the_user_file_that_is_read(dirs, monkeypatch, tmp_path, existing, source, key, named, caplog):
+    _, project = dirs
+    root = tmp_path / "userhome" / ".praisonai"
+    root.mkdir(parents=True)
+    monkeypatch.setenv("PRAISONAI_HOME", str(root))
+    for name in existing:
+        (root / name).write_text("")
+    trust.drop_project_trust_keys(_nested(key, True), project / source)
+    assert f"in ~/.praisonai/{named} or use" in caplog.text
+
+
+def test_warning_names_the_configured_home(dirs, caplog):
+    home, project = dirs
+    trust.drop_project_trust_keys({"defaults": {"base_url": "x"}}, project / "praisonai.yaml")
+    assert f"(here {home / 'config.yaml'})" in caplog.text
 
 
 def test_quoted_false_does_not_turn_other_switches_off(dirs):

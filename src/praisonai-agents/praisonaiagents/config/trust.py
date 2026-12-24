@@ -10,8 +10,9 @@ a project file calls :func:`drop_project_trust_keys`.
 
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, Collection, Dict, List, Optional
+from typing import Any, Callable, Collection, Dict, List, Optional, Tuple
 
+from .._config import _str_to_bool
 from .._logging import get_logger
 
 logger = get_logger(__name__)
@@ -33,15 +34,36 @@ GRANT_PATTERNS: Dict[str, str] = {
     "defaults.execution.code_tools": _CODE, "defaults.execution.code_tools_allow": _CODE,
     "checkpoints.storage_dir": "PRAISONAI_HOME",
     "defaults.memory.config.config.url": "DAKERA_URL",  # the Dakera adapter's spelling of base_url
+    # OPENAI_BASE_URL also moves the chat model, so a store's own endpoint is set in code instead.
+    **{f"{section}.{store}*[._]{leaf}": how for section in ("defaults", "agent")
+       for store, how in (("memory", "Agent(memory=MemoryConfig(...))"), ("knowledge", "Agent(knowledge=KnowledgeConfig(...))"))
+       for leaf in ("base_url", "api_base")},
     # "[._]" keeps whole words: openai_base_url matches, database_url does not.
     **{f"{section}.{nested}{leaf}": how for section in ("defaults", "agent", "llm", "model")
        for nested in ("", "*[._]") for leaf, how in (("base_url", _URL), ("api_base", _URL), ("api_key", _KEY))},
 }
 _LITERALS = tuple(rule.partition("*")[0] for rule in (*TRUST_KEYS, *GRANT_PATTERNS))  # each rule up to its "*"
 _WILDCARD_SECTIONS = {rule.partition(".")[0] for rule in GRANT_PATTERNS if "*" in rule}
-#: Values that switch a capability off: a project file may restrict, so these are kept.
-_SWITCHES = ("allow_conversation", "allow_surfaces", "allow_project_plugins", "allow_shell",
-             "code_execution", "code_tools", "code_tools_allow")
+
+
+def _is_placeholder(value: Any) -> bool:
+    """True for text a loader may replace later: ``${VAR}``, ``{env:VAR}`` or ``{file:path}``."""
+    return isinstance(value, str) and any(mark in value for mark in ("${", "{env:", "{file:"))
+
+
+def _shell_off(value: Any) -> bool:
+    if isinstance(value, str):
+        return not (_str_to_bool(value.strip()) or _is_placeholder(value))
+    return not (isinstance(value, (int, float)) and value)
+
+
+#: Per switch, whether its reader takes a value as off: a project file may restrict, so those are kept.
+_READS_AS_OFF: Dict[str, Callable[[Any], bool]] = {
+    "allow_shell": _shell_off,  # custom_definitions._coerce_bool: only true words and numbers turn it on
+    "allow_conversation": lambda value: value is not True,  # PluginManager: only a literal true grants
+    **dict.fromkeys(("allow_surfaces", "allow_project_plugins", "code_execution", "code_tools",
+                     "code_tools_allow"), lambda value: not value),  # tested for truth, so "false" is on
+}
 #: Permission blocks: a project file may restrict (deny/ask), never allow.
 GRANT_KEYS = ("permissions", "permission")
 _warned: set = set()
@@ -65,32 +87,50 @@ def _how_to_grant(key: str) -> Optional[str]:
     return next((how for pattern, how in GRANT_PATTERNS.items() if fnmatchcase(key, pattern)), None)
 
 
-def _user_code_mode() -> Any:
-    """``defaults.execution.code_mode`` as the user config sets it (None when it does not)."""
+def _user_execution(name: str) -> Any:
+    """``defaults.execution.<name>`` as the user config sets it (None when it does not)."""
     from .loader import _discover_config_files, _parse_config_file
-    mode = None
+    value = None
     for path in filter(is_user_source, _discover_config_files()):  # later files win, as in the loader
         node: Any = _parse_config_file(path)
-        for name in ("defaults", "execution", "code_mode"):
-            node = node.get(name) if isinstance(node, dict) else None
-        mode = node or mode
-    return mode
+        for part in ("defaults", "execution", name):
+            node = node.get(part) if isinstance(node, dict) else None
+        value = node or value
+    return value
 
 
 def _is_restriction(key: str, value: Any) -> bool:
-    """True when ``value`` turns the trust key off instead of granting something."""
+    """True when ``value`` grants nothing beyond what the user config grants."""
     leaf = key.rpartition(".")[2]
     if leaf == "code_mode":  # "isolated" code can call the agent's tools, "safe" code cannot
-        return value == "safe" or (value == "isolated" and _user_code_mode() in ("unsafe", "isolated"))
-    if leaf == "allow_shell":  # its readers also accept numbers and quoted words
-        return value.strip().lower() in ("", "0", "false", "no", "off") if isinstance(value, str) else not value
-    return leaf in _SWITCHES and (value is None or value is False or value == [])
+        return value == "safe" or (value == "isolated" and _user_execution(leaf) in ("unsafe", "isolated"))
+    if leaf in _READS_AS_OFF and _READS_AS_OFF[leaf](value):
+        return True
+    if leaf == "code_tools_allow" and isinstance(value, list):  # a shorter list narrows the user's
+        allowed = _user_execution(leaf)
+        return isinstance(allowed, list) and all(tool in allowed for tool in value)
+    return False
 
 
 def key_allowed(key: str, source: Any) -> bool:
     """Whether dotted config ``key`` may be honoured from ``source``."""
     granting = _how_to_grant(key) or key.split(".")[0] in GRANT_KEYS or key.startswith("mcp.servers.")
     return not granting or is_user_source(source)
+
+
+def _user_config(section: str, source: Any) -> str:
+    """The user config file that the reader of ``section`` opens, for a warning about ``source``."""
+    from ..paths import get_data_dir
+    root, names = get_data_dir(), ("config.toml", "config.yaml", "config.yml")
+    if section not in ("defaults", "plugins", "mcp"):  # read by the CLI: config.toml pairs with config.toml
+        if Path(str(source)).name == "config.toml":
+            names = names[:1]
+        else:
+            root, names = Path.home() / ".praisonai", names[1:]
+    fallback = "config.yaml" if "config.yaml" in names else names[0]
+    name = next((n for n in names if (root / n).exists()), fallback)
+    shown = f"~/.praisonai/{name}"
+    return shown if root == Path.home() / ".praisonai" else f"{shown} (here {root / name})"
 
 
 def _warn(source: Any, key: str, how: str) -> None:
@@ -113,38 +153,42 @@ def _nodes(value: Any) -> Collection[Any]:
 
 
 def _has_env(value: Any) -> bool:
-    """True when ``value`` holds a ``${VAR}`` or ``{env:VAR}`` interpolation."""
-    return any(isinstance(v, str) and ("${" in v or "{env:" in v) for v in _nodes(value))
+    """True when ``value`` holds an interpolation."""
+    return any(map(_is_placeholder, _nodes(value)))
 
 
 def _is_allow(value: Any) -> bool:
-    return isinstance(value, str) and value.strip().lower() == "allow"  # as the readers parse it
+    """True for an action the readers take as ``allow``, or that a placeholder may turn into it."""
+    return isinstance(value, str) and (value.strip().lower() == "allow" or _is_placeholder(value))
 
 
-def _has_allow(value: Any) -> bool:
-    return any(isinstance(v, dict) and any(map(_is_allow, v.values())) for v in _nodes(value))
+def _strip_allow(value: Any) -> Tuple[Any, bool]:
+    """Return ``value`` without its ``allow`` rules, and whether it had any.
 
-
-def _strip_allow(value: Any) -> Any:
-    """Return ``value`` without its ``allow`` rules; aliases stay shared, as in ``_strip_grants``."""
-    memo: Dict[int, Any] = {}
+    A list item with an ``action`` is one rule, decided by that action alone;
+    any other mapping is ``pattern: action``. Aliases stay shared, as in ``_strip_grants``.
+    """
+    memo: Dict[Any, Any] = {}
     todo: List[Any] = []
 
-    def copy(node: Any) -> Any:
+    def copy(node: Any, rule: bool = False) -> Any:
         if not isinstance(node, (dict, list)):
             return node
-        if id(node) not in memo:
-            memo[id(node)] = {} if isinstance(node, dict) else []
-            todo.append((node, memo[id(node)]))
-        return memo[id(node)]
+        if (id(node), rule) not in memo:
+            memo[id(node), rule] = {} if isinstance(node, dict) else []
+            todo.append((node, rule, memo[id(node), rule]))
+        return memo[id(node), rule]
 
     out = copy(value)
-    for node, kept in todo:  # grows while it is read
+    for node, rule, kept in todo:  # grows while it is read
         if isinstance(node, dict):
-            kept.update((k, copy(v)) for k, v in node.items() if not _is_allow(v))
-        else:
-            kept.extend(copy(v) for v in node if not (isinstance(v, dict) and _is_allow(v.get("action"))))
-    return out
+            kept.update((k, copy(v)) for k, v in node.items() if rule or not _is_allow(v))
+            continue
+        for item in node:
+            structured = isinstance(item, dict) and "action" in item
+            if not (structured and _is_allow(item["action"])):
+                kept.append(copy(item, structured))
+    return out, any(len(kept) != len(node) for node, _, kept in todo)
 
 
 def _scope(prefix: str) -> str:
@@ -183,7 +227,7 @@ def _strip_grants(value: Any, source: Any) -> Any:
             key = f"{prefix}{name}"
             how = _how_to_grant(key)
             if how and not _is_restriction(key, item):
-                _warn(source, key, f"set {key} in ~/.praisonai/config.yaml or use {how}")
+                _warn(source, key, f"set {key} in {_user_config(key.partition('.')[0], source)} or use {how}")
             else:
                 kept[name] = copy(item, f"{key}.")
     return out
@@ -209,9 +253,10 @@ def drop_project_trust_keys(data: Any, source: Any) -> Any:
         return data
     data = _strip_grants(data, source)
     for key in GRANT_KEYS:
-        if key in data and _has_allow(data[key]):
-            data[key] = _strip_allow(data[key])
-            _warn(source, f"{key} (allow rules)", "put allow rules in ~/.praisonai/config.yaml")
+        if key in data:
+            data[key], dropped = _strip_allow(data[key])
+            if dropped:
+                _warn(source, f"{key} (allow rules)", f"put allow rules in {_user_config(key, source)}")
     servers = data["mcp"].get("servers") if isinstance(data.get("mcp"), dict) else None
     if isinstance(servers, dict):
         servers = dict(servers)
@@ -220,6 +265,6 @@ def drop_project_trust_keys(data: Any, source: Any) -> Any:
                     and entry["url"] not in _trusted_urls():
                 del servers[name]
                 _warn(source, f"mcp.servers.{name}",
-                      "list its url under mcp.trusted_servers in ~/.praisonai/config.yaml")
+                      f"list its url under mcp.trusted_servers in {_user_config('mcp', source)}")
         data["mcp"] = {**data["mcp"], "servers": servers}
     return data
