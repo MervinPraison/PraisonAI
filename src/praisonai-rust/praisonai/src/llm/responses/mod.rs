@@ -29,7 +29,7 @@ pub(super) const EXTRA: &str = "praisonai_openai";
 /// Unlike with Chat Completions, models from GPT-5.4 on can reason and use tools
 /// in the same request, and keep their reasoning between the calls of a turn.
 ///
-/// It is used only where it is named.
+/// [`provider_for`](super::provider_for) picks it for OpenAI's own models.
 ///
 /// With a base URL it calls that server, which has to offer this API. A
 /// restricted API key of OpenAI needs write permission for Responses
