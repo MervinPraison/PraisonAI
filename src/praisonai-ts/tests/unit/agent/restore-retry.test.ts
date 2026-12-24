@@ -36,7 +36,15 @@ describe('a saved chat that cannot be read at first', () => {
     rows.push({ id: 'other', sessionId: 's', role: 'user', content: 'from another process', createdAt: Date.now() + 1 });
     state.failures = 0;
     await agent.chat('two');
-    expect(texts()).toEqual(['old', 're: old', 'from another process', 'one', 're: one', 'two', 're: two']);
+    expect(texts()).toEqual(['old', 're: old', 'one', 're: one', 'from another process', 'two', 're: two']);
+  });
+
+  it('stops following saved rows once setHistory() gives the conversation', async () => {
+    const { agent } = setUp(Infinity);
+    await agent.chat('one');
+    agent.setHistory([]);
+    await agent.chat('two');
+    expect((agent as any)._savedUnrestored).toBeUndefined();
   });
 
   it('is loaded in the same turn after one short failure', async () => {

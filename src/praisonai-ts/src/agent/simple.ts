@@ -2243,9 +2243,14 @@ export class Agent {
       // dbInitialized: setHistory() was called while the rows were being read.
       if (history.length > 0 && !this.dbInitialized) {
         // Turns taken since a failed read are in memory, and may be saved as well.
-        const earlier = saved ? history.filter(m => !saved.has(m.id)) : history;
-        const since = saved ? this.messages : [];
-        this.messages = [...earlier.map(m => ({ role: m.role, content: m.content })), ...since];
+        const first = saved ? history.findIndex(m => saved.has(m.id)) : -1;
+        const split = first < 0 ? history.length : first;
+        const plain = (rows: DbMessage[]) => rows.map(m => ({ role: m.role, content: m.content }));
+        this.messages = [
+          ...plain(history.slice(0, split)),
+          ...(saved ? this.messages : []),
+          ...plain(history.slice(split).filter(m => !saved!.has(m.id))),
+        ];
         Logger.debug(`Restored ${history.length} messages from session ${this.sessionId}`);
       }
     } catch (error) {
@@ -4111,6 +4116,7 @@ export class Agent {
     this.messages = restored;
     // The history given here is the conversation: a later restore must not replace it.
     this.dbInitialized = true;
+    this._savedUnrestored = undefined;
     // Replacing the conversation invalidates any cached answers keyed by prompt
     // alone: a repeat prompt must be re-evaluated against the restored history,
     // not served the previous conversation's response.

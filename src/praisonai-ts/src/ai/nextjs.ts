@@ -9,7 +9,9 @@ import type { RouteAgent } from './request-agent';
 export interface RouteHandlerConfig {
   /**
    * Agent that answers `{ message }` or `{ messages }`. Each request is its own
-   * conversation; send `messages` to continue one.
+   * conversation; send `messages` to continue one. That is for an `Agent`: any
+   * other object with `chat()` serves every request itself and gets only the last
+   * message, so use `handler` if it needs the earlier ones.
    */
   agent?: RouteAgent;
   /** Handler function, when not using `agent` */

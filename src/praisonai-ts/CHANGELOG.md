@@ -152,8 +152,9 @@ Each entry says what is different and what to do if you relied on the old way.
   separate conversations. Give each agent its own name and keep it. Chats saved
   before were one conversation for all visitors, under the agent's own
   `sessionId`, and are not continued. They stay in the database. If one belongs
-  to a single visitor, you can continue it by changing its session id there to
-  `<agent name>:<session_id>`, with `:` and `%` in the name as `%3A` and `%25`.
+  to a single visitor, you can continue it: with the server stopped, change its
+  session id there to `<agent name>:<session_id>`, with a `session_id` nobody has
+  used and with `:` and `%` in the name as `%3A` and `%25`.
 - If a saved chat cannot be read, the next turn tries again. Before, the agent
   went on without it until a restart.
 - `createRouteHandler({ agent })` treats every request as its own conversation and
