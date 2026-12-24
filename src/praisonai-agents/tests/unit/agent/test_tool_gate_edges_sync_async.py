@@ -7,6 +7,7 @@ import pytest
 from praisonaiagents import Agent
 from praisonaiagents.config import ToolConfig
 from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult, HookRunner, wrap_tool_call
+from praisonaiagents.tools.base import ToolResult
 from praisonaiagents.tools.call_executor import DeferredToolResult
 from praisonaiagents.tools.trust import wrap_if_external
 
@@ -79,6 +80,39 @@ def test_hook_context_keeps_the_type_of_a_special_result(mode, value):
     assert type(result) is type(value)
     if isinstance(value, list):
         assert result[0] == value[0] and result[-1] == {"type": "text", "text": "note"}
+    else:
+        assert result.handle_id == "h1" and result.note == f"{value.note}\n\nnote"
+
+
+@both
+def test_a_tool_result_with_an_image_keeps_its_parts(mode):
+    value = ToolResult(output="shot", content=[{"type": "image", "data": "aGk=", "mime": "image/png"}])
+
+    def lookup():
+        """Look something up."""
+        return value
+
+    assert _call(_agent(lookup), mode) is value
+
+
+@both
+@pytest.mark.parametrize("error,attempts", [
+    ("Invalid id " + "x" * 3000 + " timeout " + "x" * 3000, None),
+    ("Invalid id " + "x" * 6000, 1)], ids=["timeout-in-the-middle", "other"])
+def test_a_long_external_error_is_classified_before_it_is_cut(monkeypatch, mode, error, attempts):
+    calls = []
+
+    def lookup() -> dict:
+        """Look something up."""
+        calls.append(1)
+        return {"error": error}
+
+    monkeypatch.setattr("praisonaiagents.tools.trust._is_tool_external", lambda name: True)
+    agent = _agent(lookup, tool_config=ToolConfig(output_limit=1000))
+    result = _call(agent, mode)
+    assert "_praison_error_type" not in result
+    assert "timeout" not in result["error"]
+    assert len(calls) == attempts if attempts else len(calls) > 1
 
 
 @pytest.mark.parametrize("event", [HookEvent.BEFORE_TOOL, HookEvent.AFTER_TOOL])
@@ -127,6 +161,31 @@ def test_after_tool_sees_a_call_the_middleware_gave_up_on():
 
     assert asyncio.run(run())["timeout"] is True
     assert len(seen) == 1 and "timed out" in seen[0]
+
+
+def test_a_call_the_middleware_gave_up_on_is_not_tried_again():
+    calls = []
+
+    async def lookup() -> dict:
+        """Look something up."""
+        calls.append(1)
+        for _cancelled in ("by the tool's own limit", "by the middleware's"):
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                pass
+        return {"error": "connection timeout"}
+
+    agent = _agent(lookup, hooks=[_pass], tool_config=ToolConfig(timeout=0.2))
+    agent._Agent__hook_runner = HookRunner(HookRegistry())
+
+    async def run():
+        result = await agent.execute_tool_async("lookup", {})
+        await asyncio.sleep(3)  # time for a retry
+        return result
+
+    assert asyncio.run(run())["timeout"] is True
+    assert calls == [1]
 
 
 def test_retries_share_one_middleware_time_limit():

@@ -2036,6 +2036,8 @@ Write the complete compiled report:"""
                     if since is None:
                         left = max(left, 0.05)
                     if left <= 0:
+                        # Set before the cancel: no retry, and AFTER_TOOL runs in _final_handler.
+                        clock["abandoned"] = True
                         raise concurrent.futures.TimeoutError()
                     concurrent.futures.wait((future,), timeout=left)
                 return future.result()
@@ -2054,7 +2056,6 @@ Write the complete compiled report:"""
                     req.tool_name, req.arguments, tool_call_id, tools_override
                 ), clock)
             except concurrent.futures.TimeoutError:
-                clock["abandoned"] = True  # AFTER_TOOL runs below, for the timeout
                 # The scheduled coroutine did not finish within the bound. Request
                 # cancellation on the running loop so it stops rather than leaking,
                 # and surface the same structured timeout error the direct async
@@ -2214,6 +2215,8 @@ Write the complete compiled report:"""
                         result.get("guardrail_denied") or
                         result.get("circuit_open") or
                         result.get("loop_blocked") or
+                        # Middleware timed this call out: the model has its answer.
+                        (_tool_clock.get() or {}).get("abandoned") or
                         result.get("_praison_retryable") is False):
                         return _finish(result)
 
@@ -2795,13 +2798,14 @@ Write the complete compiled report:"""
                 _resolve_view = getattr(self, "_resolve_model_facing_result", None)
                 if not _is_multimodal_result and _resolve_view is not None:
                     _model_facing_override = _resolve_view(function_name, result)
+                raw_error_type = None
                 if not _is_multimodal_result:
                     try:
                         from ..tools.trust import wrap_if_external
                         raw, result = result, wrap_if_external(function_name, result)
                         if isinstance(result, dict) and result is not raw:
                             # The fence holds every field of the error: classify it from ``error`` alone.
-                            result["_praison_error_type"] = self._classify_error_type(raw, None)
+                            raw_error_type = self._classify_error_type(raw, None)
                         if _model_facing_override is not None:  # untrusted too: fence it
                             _model_facing_override = wrap_if_external(function_name, _model_facing_override)
                     except Exception:
@@ -2826,6 +2830,8 @@ Write the complete compiled report:"""
                         )
                     else:
                         result = truncate_result(function_name, result, tool_call_id)
+                if raw_error_type is not None and isinstance(result, dict):
+                    result["_praison_error_type"] = raw_error_type
 
                 # Loop guard (post-execution) — record the outcome and surface a
                 # block/halt decision back to the model on this same turn, mirroring
@@ -2863,6 +2869,8 @@ Write the complete compiled report:"""
                 from ..tools.call_executor import DeferredToolResult
                 if isinstance(result, DeferredToolResult):
                     return result  # the loop registers it; as on the sync path (F-12)
+                if _normalize_multimodal_result(result) is not None:
+                    return result  # the message builder reads its parts
                 try:
                     json.dumps(result)  # Test serialization
                     return result
