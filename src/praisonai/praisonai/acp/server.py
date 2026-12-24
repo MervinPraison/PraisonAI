@@ -32,6 +32,44 @@ def _setup_stderr_logging(debug: bool = False) -> None:
     root_logger.setLevel(logging.DEBUG if debug else logging.INFO)
 
 
+_DEFAULT_AGENT_INSTRUCTIONS = (
+    "You are a coding assistant inside an editor. Use the provided tools to "
+    "inspect and modify files when permitted. Keep all file operations "
+    "inside the workspace."
+)
+
+_ACCEPTANCE_TEST_GUIDANCE = (
+    "When you write a test or acceptance example, import and call the real "
+    "code under review from the project; every test must exercise that code "
+    "instead of re-implementing or patching it inside the test file. State "
+    "what the test should show on the current code, for example that it must "
+    "fail before the fix and pass after it, and keep any proposed fix "
+    "separate from the test."
+)
+
+
+def _build_agent_instructions(config: ACPConfig) -> str:
+    """Compose the default agent instructions for the configured capabilities.
+
+    Disabled capabilities are named explicitly so the model does not present
+    unsaved code or unrun tests as if it had saved or executed them when the
+    corresponding tools were filtered out by read-only mode.
+    """
+    parts = [_DEFAULT_AGENT_INSTRUCTIONS, _ACCEPTANCE_TEST_GUIDANCE]
+    if not config.can_write():
+        parts.append(
+            "File writes are disabled in this session, so you cannot save or "
+            "edit files. Label any code you show as not saved."
+        )
+    if not config.can_execute_shell():
+        parts.append(
+            "Shell commands are disabled in this session, so you cannot run "
+            "tests or commands. Say plainly that tests were not run instead "
+            "of presenting a test as ready to pass."
+        )
+    return " ".join(parts)
+
+
 class ACPServer:
     """
     ACP Server that exposes PraisonAI agents to IDE clients.
@@ -86,11 +124,7 @@ class ACPServer:
             )
             agent = Agent(
                 name="PraisonAI",
-                instructions=(
-                    "You are a coding assistant inside an editor. Use the "
-                    "provided tools to inspect and modify files when permitted. "
-                    "Keep all file operations inside the workspace."
-                ),
+                instructions=_build_agent_instructions(self.config),
                 model=self.config.model or DEFAULT_MODEL,
                 tools=tools,
                 output="minimal",
