@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, Tuple, List, Optional
 
+from ..errors import is_hook_failure, mark_hook_failure  # noqa: F401  (also imported from here)
+
 __all__ = [
     "ErrorCategory",
     "LLMErrorClassification", 
@@ -132,28 +134,6 @@ def is_shutdown_error(error: object) -> bool:
     Retrying fails the same way, and it is not a model failure worth a panel.
     """
     return "cannot schedule new futures after" in str(error)
-
-
-def mark_hook_failure(error: BaseException) -> None:
-    """Record that a user's model hook raised ``error``, not the provider.
-
-    Sending the paid request again cannot help, whatever the error's type or text.
-    """
-    try:
-        error._praisonai_hook_failed = True
-    except (AttributeError, TypeError):  # a type that refuses new attributes
-        pass
-
-
-def is_hook_failure(error: Optional[BaseException]) -> bool:
-    """True if ``error``, or an error it replaced, was raised by a model hook."""
-    seen = set()
-    while error is not None and id(error) not in seen:
-        if getattr(error, "_praisonai_hook_failed", False):
-            return True
-        seen.add(id(error))
-        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
-    return False
 
 
 def is_unverified_stream_error(exc: BaseException) -> bool:

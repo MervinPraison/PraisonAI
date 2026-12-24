@@ -23,7 +23,6 @@ from uuid import uuid4
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 from .turn_lock import _loop_lock, serial_aturn
-from ..hooks.middleware import work_clock, work_clock_paused
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 
 logger = get_logger(__name__)
@@ -1742,6 +1741,7 @@ Write the complete compiled report:"""
                 execute=lambda *call: self.execute_tool_async(*call, tools_override=tools_override),
             )
             return await result if inspect.isawaitable(result) else result
+        from ..hooks.middleware import work_clock
         holder = {}
         token = _model_facing_holder.set(holder)
         # Middleware can call its downstream handler more than once per dispatch.
@@ -1962,7 +1962,7 @@ Write the complete compiled report:"""
         audit, and argument-mutation semantics for async tools.
         """
         from ..hooks import ToolRequest, ToolResponse, InvocationContext
-        from ..hooks.middleware import run_sync_chain
+        from ..hooks.middleware import run_sync_chain, work_clock_paused
 
         import concurrent.futures
         from .tool_execution import _hook_depth, _loop_tool_pool
@@ -2056,6 +2056,7 @@ Write the complete compiled report:"""
         sync ``_execute_tool_with_context`` does. The default emitter is a
         disabled NoOp, so this costs nothing unless tracing is on.
         """
+        from ..hooks.middleware import work_clock, work_clock_paused
         from ..trace.context_events import get_context_emitter
         from ..streaming.events import StreamEventType
         (_model_facing_holder.get() or {}).clear()  # a middleware retry must not inherit an earlier view
@@ -2113,6 +2114,7 @@ Write the complete compiled report:"""
     async def _execute_tool_async_retry_loop(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
         """Async tool execution with retry policy (middleware-agnostic core)."""
         from ..errors import ToolExecutionError
+        from ..hooks.middleware import work_clock
 
         # Get retry policy (tool-level > agent-level > default)
         retry_policy = self._get_tool_retry_policy(function_name)
@@ -2245,6 +2247,7 @@ Write the complete compiled report:"""
     async def _execute_tool_async_impl(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
         """Internal async tool execution implementation"""
         from ..errors import ToolExecutionError
+        from ..hooks.middleware import work_clock_paused
         from .tool_execution import (
             _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments, _class_tool_method,
             _raised_retry_verdict, _with_tool_idempotency_key,
