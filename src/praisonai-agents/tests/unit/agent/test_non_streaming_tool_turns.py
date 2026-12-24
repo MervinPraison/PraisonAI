@@ -335,22 +335,39 @@ def test_sync_reflection_persists_the_tool_exchange(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
+async def test_learning_receives_the_user_message_after_a_tool_turn(tmp_path, as_async):
+    client = _ScriptedClient(_response(call_id="call_1"), _response("Found order 42."))
+    agent = _agent(client, "learning", DefaultSessionStore(session_dir=str(tmp_path)), learn="agentic")
+    received = []
+    done = Event()
+
+    def record(messages, **kwargs):
+        received.extend((msg["role"], msg["content"]) for msg in messages)
+        done.set()
+
+    agent._memory_instance = SimpleNamespace(learn=SimpleNamespace(process_conversation=record))
+    await _chat(agent, "Where is order 42?", as_async)
+    assert await asyncio.to_thread(done.wait, 5)
+    assert received == [("user", "Where is order 42?"), ("assistant", "Found order 42.")]
+
+
+@pytest.mark.asyncio
 async def test_async_cancel_during_persistence_keeps_complete_exchange(tmp_path, monkeypatch):
     client = _ScriptedClient(_response(call_id="cancelled"), _response("Found order 42."))
     store = DefaultSessionStore(session_dir=str(tmp_path))
     agent = _agent(client, "cancel-history", store)
-    persist = agent._persist_message
+    persist = agent._persist_messages
     loop = asyncio.get_running_loop()
     first_write = asyncio.Event()
     release_write = Event()
 
-    def block_on_tool_call(role, content, tool_calls=None, tool_call_id=None):
-        persist(role, content, tool_calls, tool_call_id)
-        if tool_calls:
-            loop.call_soon_threadsafe(first_write.set)
-            assert release_write.wait(timeout=5)
+    def block_before_write(messages):
+        loop.call_soon_threadsafe(first_write.set)
+        assert release_write.wait(timeout=5)
+        persist(messages)
 
-    monkeypatch.setattr(agent, "_persist_message", block_on_tool_call)
+    monkeypatch.setattr(agent, "_persist_messages", block_before_write)
     pending = asyncio.create_task(agent.achat("Where is order 42?", stream=False))
     try:
         await asyncio.wait_for(first_write.wait(), timeout=5)

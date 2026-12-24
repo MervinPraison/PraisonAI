@@ -1416,19 +1416,16 @@ class ChatMixin:
         Called only after guardrail validation so a rejected answer never
         reaches history, the session store or the next turn's context.
         """
-        for turn in tool_turns or ():
-            normalized = self._normalize_tool_turn(turn)
-            self._append_to_chat_history(normalized)
-            if persist:
-                self._persist_message(
-                    normalized["role"],
-                    normalized.get("content") or "",
-                    tool_calls=normalized.get("tool_calls"),
-                    tool_call_id=normalized.get("tool_call_id"),
-                )
+        turns = [self._normalize_tool_turn(turn) for turn in tool_turns or ()]
         text = self._assistant_reply_text(reply)
-        self._append_to_chat_history({"role": "assistant", "content": text})
-        if persist:
+        turns.append({"role": "assistant", "content": text})
+        for turn in turns:
+            self._append_to_chat_history(turn)
+        if not persist:
+            return
+        if tool_turns:
+            self._persist_messages(turns)
+        else:
             self._persist_message("assistant", text)
 
     async def _acommit_assistant_messages(self, reply, persist, tool_turns=()):

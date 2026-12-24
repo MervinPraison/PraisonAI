@@ -241,6 +241,24 @@ async def test_followup_replays_each_tool_exchange_once(monkeypatch, tmp_path, e
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("as_async", [False, True], ids=["chat", "achat"])
+async def test_tool_rounds_do_not_add_session_writes(monkeypatch, tmp_path, as_async):
+    agent, _, executed = _agent_with_history(monkeypatch, tmp_path)
+    agent._init_session_store()  # records the agent once per session
+    writes = []
+    write = agent._session_store._atomic_write_json
+    monkeypatch.setattr(
+        agent._session_store, "_atomic_write_json", lambda *args: writes.append(1) or write(*args))
+    if as_async:
+        await agent.achat("Read A and B", stream=False)
+    else:
+        agent.chat("Read A and B", stream=False)
+    assert executed == ["a", "b"]
+    assert len(agent._session_store.get_chat_history("tool-history")) == 6
+    assert len(writes) == 2  # the prompt, then the tool turns, reply and run stats together
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["chat", "achat"])
 async def test_guardrail_retries_keep_tool_calls_without_rejected_text(monkeypatch, tmp_path, as_async):
     from praisonaiagents.config import GuardrailConfig
 

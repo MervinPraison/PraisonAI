@@ -107,6 +107,82 @@ class TestPersistMessageForwardsToolTurns:
         assert history[2]["tool_call_id"] == "call_1"
 
 
+def _stores(tmp_path):
+    from praisonaiagents.session.hierarchy import HierarchicalSessionStore
+    from praisonaiagents.session.sqlite_store import SqliteSessionStore
+    from praisonaiagents.session.sqlite_transcript_store import SqliteTranscriptStore
+
+    yield DefaultSessionStore(session_dir=str(tmp_path / "json"))
+    yield HierarchicalSessionStore(session_dir=str(tmp_path / "tree"))
+    yield SqliteSessionStore(session_dir=str(tmp_path / "indexed"))
+    yield SqliteTranscriptStore(session_dir=str(tmp_path / "rows"), db_path=str(tmp_path / "rows.db"))
+
+
+def _agent_on(store, session_id="turn"):
+    from praisonaiagents import Agent
+
+    agent = Agent(name="t", instructions="t")
+    agent._db = None
+    agent._session_store = store
+    agent._session_id = session_id
+    return agent
+
+
+TOOL_TURNS = [
+    {"role": "assistant", "content": "", "tool_calls": TOOL_CALLS},
+    {"role": "tool", "content": "file body", "tool_call_id": "call_1"},
+]
+
+
+class TestOneWritePerReply:
+    """A reply, its tool turns and the run stats are one write of the session."""
+
+    @pytest.mark.parametrize("index", range(4), ids=["json", "hierarchy", "sqlite-index", "sqlite"])
+    def test_tool_turns_reply_and_stats_share_a_write(self, tmp_path, monkeypatch, index):
+        store = list(_stores(tmp_path))[index]
+        agent = _agent_on(store)
+        agent._total_tokens_in = 7
+        writes = []
+        modify = store._modify_session_locked
+        monkeypatch.setattr(
+            store, "_modify_session_locked", lambda *a, **kw: writes.append(1) or modify(*a, **kw))
+
+        agent._commit_assistant_reply("Here it is.", tool_turns=TOOL_TURNS)
+
+        assert len(writes) == 1
+        session = store.get_session("turn")
+        assert [(m.role, m.content) for m in session.messages] == [
+            ("assistant", ""), ("tool", "file body"), ("assistant", "Here it is."),
+        ]
+        assert session.messages[0].tool_calls == TOOL_CALLS
+        assert session.messages[1].tool_call_id == "call_1"
+        assert session.metadata["total_tokens"] == 7
+        # Spill recovery and the mirror identify a message by its timestamp.
+        assert len({m.timestamp for m in session.messages}) == 3
+
+    @pytest.mark.parametrize("method", ["add_message", "add_assistant_message"])
+    def test_subclass_with_its_own_add_method_still_sees_every_message(self, tmp_path, method):
+        class Redacting(DefaultSessionStore):
+            pass
+
+        def add(self, session_id, *args, **kwargs):
+            args = [a.replace("secret", "***") if isinstance(a, str) else a for a in args]
+            return getattr(super(Redacting, self), method)(session_id, *args, **kwargs)
+
+        setattr(Redacting, method, add)
+        store = Redacting(session_dir=str(tmp_path))
+        _agent_on(store)._commit_assistant_reply("a secret", tool_turns=TOOL_TURNS)
+
+        assert [m["content"] for m in store.get_chat_history("turn")] == ["", "file body", "a ***"]
+
+    def test_unwritable_tool_result_does_not_cost_the_reply(self, tmp_path):
+        store = DefaultSessionStore(session_dir=str(tmp_path))
+        bad = {"role": "tool", "content": "\ud800", "tool_call_id": "call_1"}
+        _agent_on(store)._commit_assistant_reply("Done.", tool_turns=[TOOL_TURNS[0], bad])
+
+        assert store.get_chat_history("turn")[-1]["content"] == "Done."
+
+
 class _LegacyStore:
     """A store matching the pre-#3089 SessionStoreProtocol shape: its
     ``add_message`` does not accept tool_calls / tool_call_id kwargs."""
