@@ -14,8 +14,8 @@
 //!
 //! // `knowledge` is a `Knowledge` with documents in it.
 //! let rag = RAG::new().build()?;
-//! let llm = OpenAiProvider::new(LlmConfig::new(&rag.model));
-//! let result = rag.aquery("What is the main finding?", &knowledge, &llm).await?;
+//! let llm = provider_for(LlmConfig::new(&rag.model));
+//! let result = rag.aquery("What is the main finding?", &knowledge, &*llm).await?;
 //! println!("{}", result.answer);
 //! for citation in &result.citations {
 //!     println!("{} {}", citation.id, citation.source);
@@ -42,7 +42,7 @@ use crate::llm::{LlmProvider, Message};
 /// A citation referencing a source document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Citation {
-    /// Citation ID (e.g., "[1]")
+    /// Citation ID (e.g., `"[1]"`)
     pub id: String,
     /// Source document or URL
     pub source: String,

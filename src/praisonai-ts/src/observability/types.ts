@@ -2,7 +2,9 @@
  * Observability Types - Unified tracing interface for all observability integrations
  */
 
-export type SpanKind = 'llm' | 'tool' | 'agent' | 'workflow' | 'embedding' | 'retrieval' | 'custom';
+export type SpanKind =
+  | 'llm' | 'tool' | 'agent' | 'workflow' | 'task' | 'step' | 'handoff'
+  | 'embedding' | 'retrieval' | 'custom';
 export type SpanStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
 
 /**

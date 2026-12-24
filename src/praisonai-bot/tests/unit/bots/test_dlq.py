@@ -145,6 +145,26 @@ class TestSessionManagerEnqueuesOnFailure:
         assert "LLM 503" in e.error
 
     @pytest.mark.asyncio
+    async def test_a_stopped_turn_is_not_kept_for_replay(self, tmp_path):
+        """A turn that was stopped or ran out of time may have run its tools already."""
+        from praisonai_bot.bots import BotSessionManager, InboundDLQ
+        from praisonai_bot.bots._ingress import InboundJournal
+
+        class StoppedAgent:
+            chat_history = []
+
+            def chat(self, prompt):
+                raise InterruptedError("OpenAI request cancelled: user_stop_command")
+
+        dlq = InboundDLQ(path=tmp_path / "dlq.sqlite")
+        journal = InboundJournal(path=tmp_path / "ingress.sqlite")
+        with pytest.raises(InterruptedError):
+            await BotSessionManager(platform="telegram", dlq=dlq, ingress_journal=journal).chat(
+                StoppedAgent(), "1", "hello", message_id="m", account="acct")
+        assert dlq.size() == 0
+        assert journal.receive("telegram", "acct", "1", "m", {}) is None  # a redelivery is a duplicate
+
+    @pytest.mark.asyncio
     async def test_chat_no_dlq_when_no_dlq_configured(self, tmp_path):
         """Default behaviour preserved: no DLQ, error bubbles up."""
         from praisonai_bot.bots import BotSessionManager

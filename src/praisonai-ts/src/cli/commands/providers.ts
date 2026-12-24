@@ -58,11 +58,11 @@ interface ProviderInfo {
 const BUILTIN_PROVIDERS = ['openai', 'anthropic', 'google', 'gemini', 'oai', 'claude'];
 
 const PROVIDER_MODELS: Record<string, string[]> = {
-  openai: ['gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-4', 'gpt-3.5-turbo', 'gpt-5', 'gpt-5-mini', 'gpt-6-luna'],
-  anthropic: ['claude-sonnet-4-20250514', 'claude-3-5-sonnet-20241022', 'claude-3-opus-20240229', 'claude-3-haiku-20240307', 'claude-opus-4-5'],
-  google: ['gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash'],
+  openai: ['gpt-6-luna', 'gpt-6-sol', 'gpt-5', 'gpt-5-mini', 'gpt-4-turbo', 'gpt-4', 'gpt-3.5-turbo'],
+  anthropic: ['claude-sonnet-5-5', 'claude-sonnet-4-20250514', 'claude-3-5-sonnet-20241022', 'claude-3-opus-20240229', 'claude-3-haiku-20240307', 'claude-opus-4-5'],
+  google: ['gemini-3.8-flash', 'gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash'],
   xai: ['grok-4', 'grok-3', 'grok-3-fast', 'grok-3-mini'],
-  groq: ['llama-3.3-70b-versatile', 'mixtral-8x7b-32768', 'gemma2-9b-it'],
+  groq: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
   mistral: ['mistral-large-latest', 'mistral-medium-latest', 'mistral-small-latest'],
   deepseek: ['deepseek-chat', 'deepseek-reasoner'],
   cerebras: ['llama3.1-8b', 'llama3.3-70b'],
@@ -312,7 +312,7 @@ async function testCommand(providerName: string | undefined, modelName: string |
     const result = await provider.generateText({
       messages: [{ role: 'user', content: 'Say "test ok" and nothing else.' }],
       temperature: 0,
-      maxTokens: 10
+      maxTokens: 512
     });
     
     const latency = Date.now() - startTime;

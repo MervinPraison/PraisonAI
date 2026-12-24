@@ -258,7 +258,7 @@ SPECIALIZED AGENT TYPES (Use `agent:` field to specify type)
 
 ### AudioAgent - Text-to-Speech (TTS) and Speech-to-Text (STT)
 Keywords: "audio", "speech", "voice", "tts", "stt", "transcribe", "speak", "narrate", "read aloud"
-- TTS models: openai/tts-1, openai/tts-1-hd, elevenlabs/eleven_multilingual_v2
+- TTS models: openai/gpt-audio-1.5, elevenlabs/eleven_multilingual_v2
 - STT models: openai/gpt-transcribe, groq/whisper-large-v3, deepgram/nova-2
 - Use `agent: AudioAgent` in the agent definition
 - Action for TTS: "Convert the text to speech and save as audio file"
@@ -509,7 +509,7 @@ CRITICAL: TOOL USAGE RULES
 - **writer**: Gets `tools: []` - uses LLM to create reports
 
 4. **SPECIALIZED AGENT TASKS** → Use specialized agent types
-   - Audio/Speech tasks → Use `agent: AudioAgent` with llm: openai/tts-1 or openai/gpt-transcribe
+   - Audio/Speech tasks → Use `agent: AudioAgent` with llm: openai/gpt-audio-1.5 or openai/gpt-transcribe
    - Image generation → Use `agent: ImageAgent` with llm: openai/dall-e-3
    - Video generation → Use `agent: VideoAgent` with llm: openai/sora-2
    - OCR/Document extraction → Use `agent: OCRAgent` with llm: mistral/mistral-ocr-latest (needs MISTRAL_API_KEY)

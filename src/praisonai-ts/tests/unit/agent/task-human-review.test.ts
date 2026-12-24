@@ -50,6 +50,21 @@ describe('task output review', () => {
     expect(seen[0].input.output).toContain('the draft text');
   });
 
+  it('refuses at once when nobody can be asked, instead of waiting for minutes', async () => {
+    const terminal = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+    Object.defineProperty(process.stdin, 'isTTY', { value: undefined, configurable: true });
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const outcome = await reviewTaskOutput({ name: 't', humanInput: true }, 'draft');
+      expect(outcome.approved).toBe(false);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/no terminal to ask on.*setApprovalBackend/));
+    } finally {
+      warn.mockRestore();
+      if (terminal) Object.defineProperty(process.stdin, 'isTTY', terminal);
+      else delete (process.stdin as any).isTTY;
+    }
+  }, 2000);
+
   it('a custom prompt reaches the reviewer', async () => {
     const seen: any[] = [];
     await reviewTaskOutput(
