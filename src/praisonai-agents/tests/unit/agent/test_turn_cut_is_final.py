@@ -97,6 +97,15 @@ def test_a_workflow_step_out_of_time_fails_once(server, script, route):
     assert "timeout" in errors[0]
 
 
+@routes
+def test_a_step_inside_a_pattern_out_of_time_fails_once(server, script, route):
+    from praisonaiagents.workflows import Workflow, parallel
+    agent, charged, _ = _charging_agent(server, route)
+    script(lambda tools, results: _slow_after_charge(server, tools, results))
+    result = Workflow(steps=[parallel([agent])]).run("go")
+    assert (result["status"], len(charged)) == ("failed", 1)
+
+
 class _Stream:
     """An async provider stream that sends one chunk and then stays silent or fails."""
 
