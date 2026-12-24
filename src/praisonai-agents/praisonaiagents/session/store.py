@@ -1631,8 +1631,8 @@ class DefaultSessionStore:
 
     def _append_messages(
         self, session_id: str, messages: List[Dict[str, Any]], metadata: Dict[str, Any]
-    ) -> None:
-        """Append message dicts and merge run stats in one write of the session."""
+    ) -> bool:
+        """Append message dicts and merge run stats in one write; False if nothing was written."""
         now = time.time()
         rows = [
             SessionMessage(
@@ -1650,15 +1650,10 @@ class DefaultSessionStore:
             session.messages.extend(rows)
             self._merge_metadata(session, metadata)
 
-        if self._modify_session_locked(session_id, _apply, error_label="add messages to session"):
-            self._mirror_append(session_id, rows)
-            return
-        # One message that cannot be written must not cost the others.
-        for row in rows:
-            self.add_message(
-                session_id, row.role, row.content,
-                tool_calls=row.tool_calls, tool_call_id=row.tool_call_id,
-            )
+        if not self._modify_session_locked(session_id, _apply, error_label="add messages to session"):
+            return False
+        self._mirror_append(session_id, rows)
+        return True
 
     def _mirror_append(
         self, session_id: str, messages: List["SessionMessage"]

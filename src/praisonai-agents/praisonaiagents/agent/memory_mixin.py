@@ -99,6 +99,26 @@ def _exchange_spans(history: list) -> list:
         i = j
     return spans
 
+
+def _complete_exchanges(history: list) -> list:
+    """Leave out tool exchanges that a store did not keep whole.
+
+    A store that refuses a tool result, or drops the call ids, would otherwise
+    hand back messages that providers reject on every later turn.
+    """
+    kept = []
+    for start, end in _exchange_spans(history):
+        first = history[start]
+        if first.get("role") == "tool":
+            if kept and kept[-1].get("role") == "assistant" and not (
+                    kept[-1].get("content") or kept[-1].get("tool_calls")):
+                kept.pop()  # its call, stored without the call fields
+            continue
+        calls = {call.get("id") for call in first.get("tool_calls") or ()}
+        if calls <= {msg.get("tool_call_id") for msg in history[start + 1:end]}:
+            kept.extend(history[start:end])
+    return kept
+
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 
@@ -698,6 +718,7 @@ class MemoryMixin:
                     n = len(self.chat_history)
                     if n and list(map(key, history[-n:])) == list(map(key, self.chat_history)):
                         history = history[:-n]  # those turns were already stored
+                    history = _complete_exchanges(history)
                     # The store returns LLM-shaped dicts (to_llm_message), so
                     # keep tool_calls / tool_call_id intact (#6217).
                     self.chat_history[:0] = [dict(msg) for msg in history]
@@ -889,27 +910,32 @@ class MemoryMixin:
         if store is None or session_id is None:
             return False
         # A custom store, or a subclass with its own add_message, sees every message.
+        # functools.wraps copies __module__ to such an override, but not __globals__.
         bulk = hasattr(type(store), "_append_messages") and all(
-            str(getattr(getattr(store, name), "__module__", "")).startswith("praisonaiagents.session.")
+            getattr(getattr(store, name), "__globals__", {}).get("__name__", "").startswith("praisonaiagents.session.")
             for name in ("add_message", "add_user_message", "add_assistant_message", "update_session_metadata")
         )
+        saved = 0
         try:
-            if bulk:
-                store._append_messages(session_id, messages, self._session_stats())
-            else:
-                for message in messages:
-                    self._store_message(store, message)
-                self._persist_session_stats()
-            # Keep auto_save index in sync when per-turn persist shares session_id
-            if self.auto_save and self.auto_save == session_id:
-                with self._history_lock:
-                    self._auto_save_last_index = (
-                        getattr(self, "_auto_save_last_index", 0) + len(messages)
-                    )
-            return True
+            if bulk and store._append_messages(session_id, messages, self._session_stats()):
+                saved = len(messages)
         except Exception as e:
-            logger.warning(f"Failed to persist message to session store: {e}")
-            return False
+            logger.warning(f"Failed to persist messages in one write: {e}")
+        if not saved:
+            # One message that cannot be written must not cost the others.
+            for message in messages:
+                try:
+                    self._store_message(store, message)
+                    saved += 1
+                except Exception as e:
+                    logger.warning(f"Failed to persist message to session store: {e}")
+            if saved:
+                self._persist_session_stats()
+        # Keep auto_save index in sync when per-turn persist shares session_id
+        if saved and self.auto_save and self.auto_save == session_id:
+            with self._history_lock:
+                self._auto_save_last_index = getattr(self, "_auto_save_last_index", 0) + saved
+        return saved == len(messages)
 
     def _store_message(self, store, message):
         """Add one message; tool calls and results stay linked for resume (Issue #3089)."""

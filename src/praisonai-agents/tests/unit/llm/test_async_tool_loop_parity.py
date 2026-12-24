@@ -239,6 +239,22 @@ async def test_followup_replays_each_tool_exchange_once(monkeypatch, tmp_path, e
     assert "".join(msg["content"] or "" for msg in stored if msg["role"] == "assistant") == reply
 
 
+def test_history_does_not_point_to_an_image_it_dropped(monkeypatch, tmp_path):
+    image = {"type": "image", "data": "aGk=", "mime_type": "image/png"}
+    agent, requests, _ = _agent_with_history(monkeypatch, tmp_path, a_results=iter([image]))
+    agent.chat("Read A and B", stream=False)
+    agent.chat("What was in A?", stream=False)
+
+    def note(messages):
+        return next(msg["content"] for msg in messages if msg.get("tool_call_id") == "call_a")
+
+    # The model sees the image in the turn that made it; later turns are told it is gone.
+    assert note(requests[1]) == "[tool returned media; see attached content]"
+    assert any(isinstance(msg["content"], list) for msg in requests[1])
+    gone = "[tool returned media; not kept in history]"
+    assert note(requests[-1]) == note(agent._session_store.get_chat_history("tool-history")) == gone
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("as_async", [False, True], ids=["chat", "achat"])
 async def test_tool_rounds_do_not_add_session_writes(monkeypatch, tmp_path, as_async):

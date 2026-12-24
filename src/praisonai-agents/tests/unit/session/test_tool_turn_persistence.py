@@ -4,11 +4,19 @@ tool-result turns so resuming a tool-using agent reconstructs the same message
 list the model saw before — not a text-only summary of it.
 """
 
+import functools
 import tempfile
 
 import pytest
 
 from praisonaiagents.session.store import DefaultSessionStore, SessionMessage
+
+
+@pytest.fixture(autouse=True)
+def _own_home(tmp_path, monkeypatch):
+    # A failed write is salvaged in PRAISONAI_HOME, not in the store's directory.
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture
@@ -182,6 +190,55 @@ class TestOneWritePerReply:
 
         assert store.get_chat_history("turn")[-1]["content"] == "Done."
 
+    def test_custom_store_that_refuses_a_tool_result_still_gets_the_reply(self, tmp_path):
+        class NoTools(DefaultSessionStore):
+            def add_message(self, session_id, role, content, *args, **kwargs):
+                if role == "tool":
+                    raise ValueError("no tool messages")
+                return super().add_message(session_id, role, content, *args, **kwargs)
+
+        store = NoTools(session_dir=str(tmp_path))
+        agent = _agent_on(store)
+        agent._total_tokens_in = 7
+        agent._commit_assistant_reply("Done.", tool_turns=TOOL_TURNS)
+
+        session = store.get_session("turn")
+        assert [m.content for m in session.messages] == ["", "Done."]
+        assert session.metadata["total_tokens"] == 7
+
+    def test_override_made_with_functools_wraps_sees_every_message(self, tmp_path):
+        seen = []
+
+        class Watching(DefaultSessionStore):
+            @functools.wraps(DefaultSessionStore.add_message)
+            def add_message(self, session_id, role, *args, **kwargs):
+                seen.append(role)
+                return super().add_message(session_id, role, *args, **kwargs)
+
+        _agent_on(Watching(session_dir=str(tmp_path)))._commit_assistant_reply("Done.", tool_turns=TOOL_TURNS)
+
+        assert seen == ["assistant", "tool", "assistant"]
+
+    @pytest.mark.parametrize("failure", ["refused", "raised"])
+    def test_a_failed_batch_is_saved_one_by_one_with_the_run_stats(self, tmp_path, monkeypatch, failure):
+        store = DefaultSessionStore(session_dir=str(tmp_path))
+        agent = _agent_on(store)
+        agent._total_tokens_in = 7
+        modify, failures = store._modify_session_locked, iter([failure])
+
+        def fail_once(*args, **kwargs):
+            problem = next(failures, None)
+            if problem == "raised":
+                raise TimeoutError("lock held")
+            return False if problem else modify(*args, **kwargs)
+
+        monkeypatch.setattr(store, "_modify_session_locked", fail_once)
+        agent._commit_assistant_reply("Done.", tool_turns=TOOL_TURNS)
+
+        session = store.get_session("turn")
+        assert [m.content for m in session.messages] == ["", "file body", "Done."]
+        assert session.metadata["total_tokens"] == 7
+
 
 class _LegacyStore:
     """A store matching the pre-#3089 SessionStoreProtocol shape: its
@@ -248,3 +305,39 @@ class TestHistoryLimitPreservesToolExchanges:
         # the tool result. The boundary must skip forward past it.
         history = temp_store.get_chat_history("s6", max_messages=2)
         assert history[0]["role"] != "tool"
+
+
+class TestResumeFromAStoreThatLosesToolFields:
+    """A resumed request must stay valid when the store could not keep an exchange."""
+
+    @pytest.mark.parametrize("refuses", [False, True], ids=["no-call-ids", "no-tool-rows"])
+    @pytest.mark.parametrize("how", ["session_id", "history"])
+    def test_broken_exchange_is_left_out(self, refuses, how):
+        class Store(_LegacyStore):
+            def add_message(self, session_id, role, content, metadata=None):
+                self.calls.append({"role": role, "content": content})
+
+            if refuses:
+                def add_message(self, session_id, role, content, metadata=None, tool_calls=None, tool_call_id=None):
+                    if role == "tool":
+                        raise ValueError("no tool messages")
+                    self.calls.append({"role": role, "content": content, "tool_calls": tool_calls})
+
+            def add_assistant_message(self, session_id, content):
+                self.calls.append({"role": "assistant", "content": content})
+
+            def get_chat_history(self, session_id, max_messages=None):
+                return [{"role": "user", "content": "Read a.txt"}, *self.calls]
+
+        store = Store()
+        _agent_on(store)._commit_assistant_reply("Done.", tool_turns=TOOL_TURNS)
+        assert len(store.calls) == (2 if refuses else 3)
+
+        resumed = _agent_on(store)
+        if how == "history":
+            resumed._history_enabled, resumed._history_session_id = True, "other"
+            history = resumed._load_session_history()
+        else:
+            resumed._init_session_store()
+            history = resumed.chat_history
+        assert [(m["role"], m["content"]) for m in history] == [("user", "Read a.txt"), ("assistant", "Done.")]

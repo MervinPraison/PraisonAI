@@ -26,7 +26,7 @@ from ..llm._helpers import (
 )
 from ..llm.error_classifier import is_hook_failure, mark_hook_failure
 from ..llm.model_providers import DEFAULT_MODEL
-from .tool_execution import _active_turn_cancel
+from .tool_execution import MEDIA_ATTACHED_NOTE, MEDIA_DROPPED_NOTE, _active_turn_cancel
 from .interrupt import protect_turn
 from .turn_lock import serial_aturn, serial_stream_turn, serial_turn
 
@@ -1411,6 +1411,8 @@ class ChatMixin:
                         ),
                     })
             normalized["tool_calls"] = serializable
+        elif normalized.get("content") == MEDIA_ATTACHED_NOTE:
+            normalized["content"] = MEDIA_DROPPED_NOTE
         return normalized
 
     def _commit_assistant_reply(self, reply, persist=True, tool_turns=None, deferred=None):
@@ -1618,7 +1620,8 @@ class ChatMixin:
             session_history = self._read_session_view(
                 self._history_session_id, max_messages=self._history_limit
             )
-            return list(session_history) if session_history else []
+            from .memory_mixin import _complete_exchanges
+            return _complete_exchanges(session_history) if session_history else []
         except Exception as e:
             logger.debug(f"Failed to load session history: {e}")
             return []
