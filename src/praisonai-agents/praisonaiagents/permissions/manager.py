@@ -11,6 +11,7 @@ import json
 import posixpath
 import re
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import replace
 from glob import escape as _glob_escape
 from praisonaiagents._logging import get_logger
@@ -1250,6 +1251,16 @@ class PermissionManager:
             if result.action != PermissionAction.DENY:
                 self._approvals = approvals
             return result
+
+    @contextmanager
+    def preview(self):
+        """Checks inside this block use up no one-time approval or denial."""
+        with self._lock:
+            approvals = list(self._approvals)
+            try:
+                yield
+            finally:
+                self._approvals = approvals
 
     def is_denied(
         self, tool_name: str, agent_name: Optional[str] = None, *, consume: bool = True
