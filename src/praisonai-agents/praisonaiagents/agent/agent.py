@@ -6221,6 +6221,8 @@ Answer:"""
             # author's wording verbatim - it is fed back into the conversation
             # by _apply_guardrail_with_retry - rather than wrapping it as an
             # internal validation *error*.
+            if is_hook_failure(e):
+                raise
             logger.warning(f"Agent {self.name}: Guardrail asked for a retry: {e.feedback}")
             return GuardrailResult(success=False, result=None, error=e.feedback)
 

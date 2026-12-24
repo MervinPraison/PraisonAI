@@ -305,7 +305,14 @@ class PanelLLM(LLM):
                 )
                 return (label, "(unavailable: reference call failed)")
 
-        results = await asyncio.gather(*[_one(m) for m in self._panel_references])
+        tasks = [asyncio.ensure_future(_one(m)) for m in self._panel_references]
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException:  # the turn has ended: no reference goes on
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         return self._format_reference_guidance(list(results))
 
     # -- overridden entry points -------------------------------------------

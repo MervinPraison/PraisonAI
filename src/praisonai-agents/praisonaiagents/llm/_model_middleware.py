@@ -303,12 +303,18 @@ class ModelMiddleware:
         try:
             with bind(None, None):  # a hook's own requests do not pass through hooks
                 response = self.manager.execute_model_call(self._request(params), call, after)
+            if failed_after is not None:  # a wrapper may not answer in its place
+                raise failed_after
         except Exception as error:
             if failed is None:  # not the provider's error, nor a hook's report of it
                 mark_hook_failure(error)
                 self.failures.append(error)
                 with suppress(BudgetExceededError):  # the hook's error ends the turn already
                     drop_last()
+            raise
+        except BaseException:  # cancelled after a paid reply
+            with suppress(BudgetExceededError):
+                drop_last()
             raise
         finally:
             if failed is not None and _ends_turn(failed):
@@ -421,7 +427,13 @@ def around_completion(method):
     @wraps(method)
     def call(self, **params):
         middleware = _for(self)
-        return method(self, **params) if middleware is None else run(middleware, partial(method, self), **params)
+        if middleware is None:
+            return method(self, **params)
+
+        def send(**sent):
+            self._check_bound_request_cancelled()  # a hook may cancel the turn
+            return method(self, **sent)
+        return run(middleware, send, **params)
     return call
 
 
@@ -452,6 +464,7 @@ def around_responses(method):
         stop_reason = self._last_stop_reason
 
         def send(sent):
+            self._check_bound_request_cancelled()
             self._last_stop_reason = stop_reason  # drop that of an attempt a wrapper discarded
             built = self._build_responses_params(**sent)
             built.pop(_REQUEST, None)

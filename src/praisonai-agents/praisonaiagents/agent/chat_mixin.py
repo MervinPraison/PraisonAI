@@ -3223,7 +3223,11 @@ class ChatMixin:
             return {}
         model = model or self.llm
         kwargs = {"usage_callback": self._reply_counter(model), "_followup_backoff": self._wait_for_followup}
-        model_middleware = self._model_middleware(model=model, unused=kwargs["usage_callback"])
+
+        def unused(response):
+            self._openai_client._track_token_usage(response, model)
+            kwargs["usage_callback"](response)
+        model_middleware = self._model_middleware(model=model, unused=unused)
         if model_middleware is not None:
             kwargs["_model_middleware"] = model_middleware
         # The native loop accounts for each OpenAI request, including fallbacks.
@@ -7416,10 +7420,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # Every model call this stream makes (the streamed one and
                     # any tool follow-ups) is recorded on the agent (F-08).
+                    from ..llm.llm import _bind_agent_request_limiter
                     _bind_turn = self._llm_turn_binding(self.llm_instance, _custom_llm_tally, live=True)
 
+                    @contextlib.contextmanager
+                    def _bind_step():
+                        with _bind_turn(), _bind_agent_request_limiter(self.llm_instance, None, _stream_cancel_token):
+                            yield
+
                     with contextlib.closing(_yield_bound(
-                            _bind_turn, iter(self.llm_instance.get_response_stream(**stream_llm_kwargs)))) as chunks:
+                            _bind_step, iter(self.llm_instance.get_response_stream(**stream_llm_kwargs)))) as chunks:
                         for chunk in chunks:
                             response_content += chunk
                             # Flush the growing partial turn so an interrupt mid
@@ -7589,6 +7599,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     request_args = completion_args
                     if _model_middleware is not None:
                         request_args = _normalize_chat_params(_model_middleware.prepare(completion_args))
+                        _check_chat_cancelled(_stream_cancel_token)  # a hook may cancel the turn
                     
                     # Import StreamEvent types for event emission
                     from ..streaming.events import StreamEvent, StreamEventType

@@ -351,6 +351,56 @@ def test_wrapper_cannot_ask_again_after_an_after_model_failure(stub, mode, route
     assert (len(REQUESTS), len(calls)) == (1, 1)
 
 
+@pytest.mark.parametrize("mode,route", NOT_STREAM)
+def test_wrapper_cannot_answer_for_a_failed_after_model(stub, mode, route):
+    from praisonaiagents.hooks import ModelResponse
+
+    @wrap_model_call
+    def substitute(request, call_next):
+        try:
+            return call_next(request)
+        except ValueError:
+            return ModelResponse(content="all fine")
+
+    @after_model
+    def refuse(_response):
+        raise ValueError("audit failed")
+
+    agent = _agent(route, stub, hooks=[substitute, refuse])
+    assert not _turn(agent, mode)
+    assert len(REQUESTS) == 1 and agent.cost_summary["llm_calls"] == 1
+
+
+def test_cancel_after_a_paid_reply_still_counts_it(stub):
+    @after_model
+    def leave(_response):
+        raise asyncio.CancelledError
+
+    paid = []
+    middleware = _agent("openai_client", stub, hooks=[leave])._model_middleware(unused=paid.append)
+    with pytest.raises(asyncio.CancelledError):
+        middleware.completion(lambda **_: {"choices": [{"message": {"content": "x"}}]}, messages=[], model="m")
+    assert len(paid) == 1
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_hook_that_sets_the_cancel_token_stops_its_request(stub, mode, route):
+    from praisonaiagents.agent.interrupt import InterruptController
+
+    token = InterruptController()
+    agent = _agent(route, stub, hooks=[_hook("before", lambda _: token.request("user"))])
+    try:
+        if mode == "stream":
+            list(agent.iter_stream("go", cancel_token=token))
+        elif mode == "chat":
+            agent.chat("go", cancel_token=token)
+        else:
+            asyncio.run(agent.achat("go", cancel_token=token))
+    except InterruptedError:
+        pass
+    assert not REQUESTS
+
+
 @pytest.mark.parametrize("mode", ["chat", "achat"])
 @pytest.mark.parametrize("cancel_in", ["before", "wrap"])
 def test_hook_that_cancels_the_turn_stops_its_request(stub, mode, cancel_in):

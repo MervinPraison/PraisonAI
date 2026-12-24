@@ -11,6 +11,7 @@ import pytest
 from pydantic import BaseModel
 
 from praisonaiagents.config.feature_configs import ReflectionConfig
+from praisonaiagents.guardrails import GuardrailRetry
 from praisonaiagents.hooks import HookResult, ModelResponse, after_model, before_model, wrap_model_call
 from praisonaiagents.hooks.registry import HookRegistry
 from praisonaiagents.hooks.types import HookEvent
@@ -169,12 +170,13 @@ def test_failing_after_model_pays_for_one_reflection(stub, mode, route):  # noqa
     assert len(REQUESTS) == 2
 
 
+@pytest.mark.parametrize("error", [ValueError, GuardrailRetry])
 @pytest.mark.parametrize("mode,route", NOT_STREAM)
-def test_failing_hook_on_a_guardrail_request_blocks_the_answer_at_once(stub, mode, route):  # noqa: F811
+def test_failing_hook_on_a_guardrail_request_blocks_the_answer_at_once(stub, mode, route, error):  # noqa: F811
     @before_model
     def refuse(request):
         if request.context.metadata.get("internal"):
-            raise ValueError("not allowed")
+            raise error("not allowed")
         return request
 
     agent = _agent(route, stub, hooks=[refuse], guardrails="be polite")
@@ -197,6 +199,37 @@ def test_failing_hook_on_the_goal_judge_pauses_the_goal(stub):  # noqa: F811
     outcome, reason = agent._goal_gate("working on it")
     assert outcome == "budget_paused" and "not allowed" in reason
     assert not REQUESTS
+
+
+def test_panel_references_end_with_the_turn():
+    from types import SimpleNamespace
+
+    from praisonaiagents.llm.error_classifier import mark_hook_failure
+    from praisonaiagents.llm.panel import PanelLLM
+
+    ended = []
+
+    async def ask(model):
+        if model == "bad":
+            await asyncio.sleep(0)
+            error = ValueError("not allowed")
+            mark_hook_failure(error)
+            raise error
+        try:
+            await asyncio.sleep(30)
+        finally:
+            ended.append(model)
+
+    panel = PanelLLM.__new__(PanelLLM)
+    panel._panel_references, panel._panel_reference_temperature = ["slow", "bad"], None
+    panel._get_reference_llm = lambda model: SimpleNamespace(
+        model=model, get_response_async=lambda **_: ask(model))
+
+    async def run():
+        with pytest.raises(ValueError):
+            await panel._run_references_async([])
+        assert ended == ["slow"]
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])

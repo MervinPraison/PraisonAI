@@ -1912,7 +1912,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
     def _check_bound_request_cancelled(self):
         binding = _agent_request_limiter.get()
-        if binding is not None and binding[0] is self and binding[1] is not None:
+        if binding is not None and binding[0] is self:
             cancel_token = binding[2]
             if cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)():
                 raise _AgentRequestCancelled(getattr(cancel_token, "reason", None) or "user")
