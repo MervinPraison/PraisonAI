@@ -223,11 +223,15 @@ function evaluateCondition(condition: string, context: any): boolean {
   // Simple condition evaluation
   // Supports: "result.success", "input.length > 0", etc.
   // `input` is the workflow's input, as in `If` conditions and the Python SDK.
+  // `result` is the output of the last step that ran; skipped steps do not change it.
   try {
+    const completed = Array.from((context as WorkflowContext).stepResults.values())
+      .filter(step => step.status === 'completed');
+
     // Create a safe evaluation context
     const evalContext = {
       context,
-      result: context?.get?.('lastResult'),
+      result: completed[completed.length - 1]?.output,
       ...context?.metadata,
       input: context?.input
     };
