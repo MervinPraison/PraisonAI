@@ -7,6 +7,17 @@
 
 import type { Message } from './types';
 import { requireAISDK } from './load-ai-sdk';
+import { checkModelObject, checkModelRequest } from '../model-harness/guard';
+import { withDevTools } from './devtools';
+import {
+  fromSDKResult,
+  fromSDKStep,
+  fromSDKStream,
+  fromSDKStreamPart,
+  toSDKPrompt,
+  toSDKStepLimit,
+  toSDKTools,
+} from './sdk-compat';
 
 export interface GenerateTextOptions {
   /** Model to use (e.g., 'gpt-4o', 'claude-3-sonnet', 'openai/gpt-4o') */
@@ -140,6 +151,7 @@ export interface StreamTextResult {
  * Resolve model string to AI SDK model instance
  */
 async function resolveModel(modelString: string) {
+  checkModelRequest(modelString);
   const sdk = await requireAISDK('aiGenerateText');
 
   // Parse provider/model format
@@ -180,7 +192,8 @@ async function resolveModel(modelString: string) {
         return providerModule.openai(modelId);
     }
   } catch (error: any) {
-    throw new Error(`Failed to load provider '${provider}': ${error.message}. Install with: npm install @ai-sdk/${provider}`);
+    const { getInstallHint } = await import('../llm/providers/ai-sdk/provider-map');
+    throw new Error(`Failed to load provider '${provider}': ${error.message}. ${getInstallHint(provider)}`);
   }
 }
 
@@ -229,13 +242,13 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
   const model = typeof options.model === 'string' 
     ? await resolveModel(options.model)
     : options.model;
+  if (typeof options.model !== 'string') checkModelObject(model);
 
   const result = await sdk.generateText({
-    model,
+    model: withDevTools(model, sdk),
     prompt: options.prompt,
-    messages: options.messages,
-    system: options.system,
-    tools: options.tools,
+    ...toSDKPrompt(options.system, options.messages, sdk),
+    tools: toSDKTools(options.tools, sdk),
     toolChoice: options.toolChoice,
     maxOutputTokens: options.maxTokens,
     maxTokens: options.maxTokens,
@@ -249,21 +262,12 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
     maxRetries: options.maxRetries,
     abortSignal: options.abortSignal,
     headers: options.headers,
-    maxSteps: options.maxSteps,
-    onStepFinish: options.onStepFinish,
-    onFinish: options.onFinish,
+    ...toSDKStepLimit(options.maxSteps, sdk),
+    onStepFinish: options.onStepFinish && ((step: any) => options.onStepFinish!(fromSDKStep(step))),
+    onFinish: options.onFinish && ((event: any) => options.onFinish!(fromSDKResult(event))),
   });
 
-  return {
-    text: result.text,
-    toolCalls: result.toolCalls || [],
-    toolResults: result.toolResults || [],
-    usage: result.usage || { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-    finishReason: result.finishReason || 'stop',
-    steps: result.steps || [],
-    responseMessages: result.responseMessages || [],
-    warnings: result.warnings,
-  };
+  return fromSDKResult(result);
 }
 
 /**
@@ -301,13 +305,13 @@ export async function streamText(options: StreamTextOptions): Promise<StreamText
   const model = typeof options.model === 'string' 
     ? await resolveModel(options.model)
     : options.model;
+  if (typeof options.model !== 'string') checkModelObject(model);
 
   const result = sdk.streamText({
-    model,
+    model: withDevTools(model, sdk),
     prompt: options.prompt,
-    messages: options.messages,
-    system: options.system,
-    tools: options.tools,
+    ...toSDKPrompt(options.system, options.messages, sdk),
+    tools: toSDKTools(options.tools, sdk),
     toolChoice: options.toolChoice,
     maxOutputTokens: options.maxTokens,
     maxTokens: options.maxTokens,
@@ -321,13 +325,14 @@ export async function streamText(options: StreamTextOptions): Promise<StreamText
     maxRetries: options.maxRetries,
     abortSignal: options.abortSignal,
     headers: options.headers,
-    maxSteps: options.maxSteps,
-    onStepFinish: options.onStepFinish,
-    onFinish: options.onFinish,
-    onChunk: options.onChunk ? async (chunk: any) => {
-      await options.onChunk!(chunk as TextStreamPart);
+    ...toSDKStepLimit(options.maxSteps, sdk),
+    onStepFinish: options.onStepFinish && ((step: any) => options.onStepFinish!(fromSDKStep(step))),
+    onFinish: options.onFinish && ((event: any) => options.onFinish!(fromSDKResult(event))),
+    // ai 5+ passes `{ chunk }`; the wrapper stays readable for code that used it.
+    onChunk: options.onChunk ? async (event: any) => {
+      await options.onChunk!({ ...event, ...fromSDKStreamPart(event.chunk ?? event) } as TextStreamPart);
     } : undefined,
   });
 
-  return result as StreamTextResult;
+  return fromSDKStream(result);
 }

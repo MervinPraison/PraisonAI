@@ -23,7 +23,11 @@ import OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 import { buildOpenAIClientOptions, resolveOpenAIApiKey } from './openaiClientOptions';
 import { openaiSamplingParams, openaiTokenLimitParam } from './openai';
+import { checkModelRequest } from '../model-harness/guard';
+import { untilFinished } from './answer-outcome';
+import { createChat } from './chat-request';
 import { FunctionTool, type ToolConfig, type ToolContext } from '../tools/decorator';
+import { timerDelay } from '../utils/timers';
 
 // ============================================================================
 // Events (Python parity: `events: List[Any]` -> litellm callbacks)
@@ -712,7 +716,8 @@ export class BaseLLM implements LLM {
       model,
       typeof out.temperature === 'number' ? out.temperature : 0.7,
       hasTools,
-      hasExplicitSampling
+      hasExplicitSampling,
+      this.config.baseURL
     );
     if (lunaSampling.reasoning_effort) {
       out.reasoning_effort = lunaSampling.reasoning_effort;
@@ -787,7 +792,7 @@ export class BaseLLM implements LLM {
 
   /** Overridable for tests; mirrors Python's `time.sleep(retry_delay)`. */
   protected sleep(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    return new Promise(resolve => setTimeout(resolve, timerDelay(ms)));
   }
 
   /** Python parity: `resolve_failover_decision`. `attempt` is 1-based. */
@@ -854,6 +859,7 @@ export class BaseLLM implements LLM {
    * request is made once (the OpenAI SDK's own transport retries still apply).
    */
   protected async completion(body: Record<string, unknown>, signal?: AbortSignal): Promise<any> {
+    checkModelRequest(String(body.model ?? this.config.model));
     const options = this.buildRequestOptions(signal);
     const manager = this.config.failoverManager;
     let active = this.startingProfile();
@@ -866,7 +872,7 @@ export class BaseLLM implements LLM {
       this.emit({ type: 'llm_start', request, model: String(request.model) });
       try {
         const client = await this.getClientFor(active);
-        const response = await client.chat.completions.create(request as any, options as any);
+        const response = await createChat(client, request as any, options as any);
         this.managerMarkSuccess(active);
         this.emit({ type: 'llm_end', request, response, durationMs: Date.now() - started, model: String(request.model) });
         return response;
@@ -956,7 +962,11 @@ export class BaseLLM implements LLM {
     const messages = this.buildMessages(prompt, options);
     const body = { ...this.buildRequestParams(messages), stream: true };
     const stream: any = await this.completion(body, options?.signal);
-    for await (const chunk of stream) {
+    const chunks = untilFinished(stream as AsyncIterable<any>, (chunk) => {
+      const choice = chunk?.choices?.[0];
+      return { text: choice?.delta?.content, finished: choice?.finish_reason };
+    }, options?.signal);
+    for await (const chunk of chunks) {
       const token = chunk?.choices?.[0]?.delta?.content;
       if (token) yield token;
     }

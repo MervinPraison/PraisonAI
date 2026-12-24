@@ -10,6 +10,9 @@ export interface PineconeConfig {
   projectId?: string;
 }
 
+/** Metadata key for a document's text. Prefixed, so it can't hide a caller's own key. */
+const CONTENT_KEY = '_praisonai_content';
+
 export class PineconeVectorStore extends BaseVectorStore {
   private apiKey: string;
   private baseUrl: string;
@@ -134,7 +137,8 @@ export class PineconeVectorStore extends BaseVectorStore {
     const vectors = params.vectors.map(v => ({
       id: v.id,
       values: v.vector,
-      metadata: v.metadata
+      // Pinecone keeps only vectors and metadata, so the text goes in there.
+      metadata: v.content === undefined ? v.metadata : { ...v.metadata, [CONTENT_KEY]: v.content }
     }));
 
     // Batch upsert in chunks of 100
@@ -165,12 +169,16 @@ export class PineconeVectorStore extends BaseVectorStore {
       })
     });
 
-    return (response.matches || []).map((match: any) => ({
-      id: match.id,
-      score: match.score,
-      metadata: match.metadata,
-      vector: match.values
-    }));
+    return (response.matches || []).map((match: any) => {
+      const { [CONTENT_KEY]: content, ...metadata } = match.metadata ?? {};
+      return {
+        id: match.id,
+        score: match.score,
+        metadata: match.metadata && metadata,
+        content,
+        vector: match.values
+      };
+    });
   }
 
   async delete(params: DeleteParams): Promise<void> {

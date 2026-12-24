@@ -142,6 +142,12 @@ export interface JudgeProtocol {
 // Prompt Templates
 // ============================================================================
 
+/** Fill `{name}` placeholders in one pass, so filled-in text is never read as a pattern or placeholder. */
+function fillTemplate(template: string, values: Record<string, string>): string {
+  return template.replace(/\{(\w+)\}/g, (match, key: string) =>
+    Object.prototype.hasOwnProperty.call(values, key) ? values[key] : match);
+}
+
 /** Default prompt for accuracy evaluation */
 const ACCURACY_PROMPT = `You are an expert evaluator. Compare the actual output against the expected output.
 
@@ -374,11 +380,12 @@ export class Judge implements JudgeProtocol {
   ): string {
     // Use criteriaConfig custom prompt template if available
     if (this.criteriaConfig?.promptTemplate) {
-      return this.criteriaConfig.promptTemplate
-        .replace('{output}', output)
-        .replace('{input}', input || 'Not provided')
-        .replace('{input_text}', input || 'Not provided')
-        .replace('{expected}', expected || 'Not specified');
+      return fillTemplate(this.criteriaConfig.promptTemplate, {
+        output,
+        input: input || 'Not provided',
+        input_text: input || 'Not provided',
+        expected: expected || 'Not specified',
+      });
     }
 
     // Use instance criteria if not provided
@@ -386,20 +393,13 @@ export class Judge implements JudgeProtocol {
 
     if (expected !== null) {
       // Accuracy mode
-      return ACCURACY_PROMPT
-        .replace('{input}', input || 'Not provided')
-        .replace('{expected}', expected)
-        .replace('{output}', output);
+      return fillTemplate(ACCURACY_PROMPT, { input: input || 'Not provided', expected, output });
     } else if (effectiveCriteria) {
       // Criteria mode
-      return CRITERIA_PROMPT
-        .replace('{criteria}', effectiveCriteria)
-        .replace('{output}', output);
+      return fillTemplate(CRITERIA_PROMPT, { criteria: effectiveCriteria, output });
     } else {
       // Default: general quality evaluation
-      return GENERAL_PROMPT
-        .replace('{input}', input || 'Not provided')
-        .replace('{output}', output);
+      return fillTemplate(GENERAL_PROMPT, { input: input || 'Not provided', output });
     }
   }
 
@@ -574,10 +574,11 @@ export class RecipeJudge extends Judge {
     criteria: string | null,
     input: string
   ): string {
-    return RECIPE_PROMPT
-      .replace('{output}', output)
-      .replace('{expected}', expected ?? 'Complete workflow execution')
-      .replace('{criteria}', criteria ?? this.criteria ?? `Recipe quality in ${this.mode} mode`);
+    return fillTemplate(RECIPE_PROMPT, {
+      output,
+      expected: expected ?? 'Complete workflow execution',
+      criteria: criteria ?? this.criteria ?? `Recipe quality in ${this.mode} mode`,
+    });
   }
 }
 

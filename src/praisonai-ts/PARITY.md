@@ -1,6 +1,6 @@
 # Feature Parity Tracker
 
-> **Version:** 1.7.6 | **Last Updated:** 2026-12-23
+> **Version:** 1.7.6 | **Last Updated:** 2026-12-24
 > **Source of Truth:** Python SDK (praisonaiagents)
 
 > [!IMPORTANT]
@@ -24,7 +24,7 @@
 |--------|-------|
 | Python Core Features | 433 |
 | Python Wrapper Features | 21 |
-| TypeScript Features | 2127 |
+| TypeScript Features | 2135 |
 | **Gap Count** | **3** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
@@ -757,7 +757,7 @@ from praisonaiagents import AgentFlow, If, Include, Loop, MAX_NESTING_DEPTH, Par
 **Path:** `src/praisonai-ts/src`
 
 <details>
-<summary><strong>agent</strong> (187 exports)</summary>
+<summary><strong>agent</strong> (194 exports)</summary>
 
 ```typescript
 import { AGENT_RUN_STATUSES, Agent, AgentChatCallOptions, AgentChatOptions, AgentEvent, AgentExecuteTask, AgentGuardrailEntry, AgentGuardrailFunction, AgentGuardrailInput, AgentHooksInput... } from 'praisonai';
@@ -874,7 +874,7 @@ import { AddResult, BackendNotAvailableError, BaseKnowledgeBase, BaseReranker, C
 </details>
 
 <details>
-<summary><strong>llm</strong> (97 exports)</summary>
+<summary><strong>llm</strong> (98 exports)</summary>
 
 ```typescript
 import { ADAPTERS, AISDK_PROVIDERS, AdapterInfo, AnthropicProvider, BackendResolutionResult, BackendSource, BaseLLM, BaseProvider, CLAUDE_MEMORY_BETA_HEADER, CLAUDE_MEMORY_TOOL_DEFINITION... } from 'praisonai';
@@ -991,10 +991,10 @@ import { AgentStats, AgentTelemetry, MetricEntry, MinimalTelemetry, PerformanceM
 </details>
 
 <details>
-<summary><strong>tools</strong> (139 exports)</summary>
+<summary><strong>tools</strong> (140 exports)</summary>
 
 ```typescript
-import { ArxivDownloadTool, ArxivPaper, ArxivSearchTool, BaseTool, BudgetExceededError, DelegatorConfig, FunctionTool, InstallHints, MCP, MCPTool... } from 'praisonai';
+import { ArxivDownloadTool, ArxivPaper, ArxivSearchTool, BaseTool, BudgetExceededError, DelegatorConfig, FunctionTool, InstallHints, MCP, MCPConnectionOptions... } from 'praisonai';
 ```
 
 </details>
@@ -1009,7 +1009,7 @@ import { AdapterBackendNotAvailableError, AdapterClass, AdapterCreationError, Ad
 </details>
 
 <details>
-<summary><strong>workflows</strong> (58 exports)</summary>
+<summary><strong>workflows</strong> (57 exports)</summary>
 
 ```typescript
 import { AgentFlow, AgentLikeStep, DEFAULT_MAX_PARALLEL_WORKERS, FlowStep, If, IncludableWorkflow, Include, Loop, LoopConfig, LoopResult... } from 'praisonai';
