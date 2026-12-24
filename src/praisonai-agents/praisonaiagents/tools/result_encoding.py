@@ -33,9 +33,13 @@ def encode_leaf(value: Any) -> Any:
     return str(value)
 
 
+# Kept, so a tool call does not build an encoder of its own; it holds no state.
+_encode = json.JSONEncoder(default=encode_leaf, ensure_ascii=False).encode
+
+
 def dump_tool_json(value: Any) -> str:
     """JSON text for ``value``, with text in any language kept as written."""
-    text = json.dumps(value, default=encode_leaf, ensure_ascii=False)
+    text = _encode(value)
     if text.isascii():
         return text
     # A lone surrogate cannot be sent as UTF-8; only that character is escaped.

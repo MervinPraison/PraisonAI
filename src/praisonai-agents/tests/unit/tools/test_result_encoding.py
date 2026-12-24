@@ -239,6 +239,44 @@ def test_every_path_sends_the_same_content(stub, route, mode, value, expected):
     assert sent and sent[-1] == expected
 
 
+@pytest.mark.parametrize("route", ["native", "litellm"])
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+@pytest.mark.parametrize("key", ["none", "text", "tamil", "surrogate", "model", "hidden_field_nested", "tuple_key"])
+def test_durable_runs_send_the_same_content(stub, tmp_path, route, mode, key):
+    """Any result keeps a durable turn alive and reads as on a normal one."""
+    from praisonaiagents import ExecutionConfig
+
+    value, expected = VALUES[key]
+
+    def fetch():
+        """Fetch the record."""
+        return value
+
+    path = str(tmp_path / "journal.db")
+    kw = dict(llm="gpt-4o-mini") if route == "native" else \
+        dict(llm="openai/local-model", base_url=stub, api_key="sk-local-fake")
+    agent = Agent(name="m", instructions="hi", tools=[fetch], output="silent",
+                  execution=ExecutionConfig(durable=True, journal_path=path), **kw)
+    answer = agent.chat("go") if mode == "chat" else asyncio.run(agent.achat("go"))
+    assert answer == "All done now."
+    sent = [m["content"] for r in REQUESTS for m in r["messages"] if m.get("role") == "tool"]
+    assert sent and sent[-1] == expected
+
+
+@pytest.mark.parametrize("value, expected", VALUES.values(), ids=VALUES.keys())
+def test_resumed_durable_run_restores_what_the_model_read(tmp_path, value, expected):
+    from praisonaiagents.agent.durable import DurableRunContext
+    from praisonaiagents.runtime.journal import RunJournal
+
+    journal = RunJournal(str(tmp_path / "journal.db"))
+    journal.open_run("run", task="go")
+    run = DurableRunContext(journal, "run", replaying=False)
+    live = run.wrap_sync(lambda *a, **k: value)("fetch", {}, tool_call_id="c1")
+    resumed = DurableRunContext(journal, "run", replaying=True).restore_messages([])
+    assert serialize_tool_result(live) == resumed[-1]["content"] == expected
+    journal.close()
+
+
 class Greeter(BaseTool):
     name = "greet"
     description = "Greet someone."

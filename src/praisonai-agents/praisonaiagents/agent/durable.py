@@ -348,7 +348,9 @@ class DurableRunContext:
         result: Any,
         iteration_index: Optional[int],
     ) -> Any:
-        safe_result = _json_safe(result)
+        # Journal what the model reads: a resumed run then sends the same content.
+        from ..tools.result_encoding import serialize_tool_result
+        safe_result = None if result is None else json.loads(serialize_tool_result(result))
         with self._lock:
             self.journal.append(
                 JournalEvent(
