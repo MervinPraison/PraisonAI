@@ -5700,10 +5700,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # After streaming completes, handle tool calls if present
                     if tool_calls and execute_tool_fn:
                         # Guardrail: Check tool call limit to prevent infinite loops
-                        if len(tool_calls) > max_tool_calls_per_turn:
+                        if max_tool_calls_per_turn <= 0:
                             logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
                             yield _answer_at_cap([])
                             return
+                        if len(tool_calls) > max_tool_calls_per_turn:
+                            logger.warning(f"Limiting batch to {max_tool_calls_per_turn} tool calls to stay within the limit.")
+                            tool_calls = tool_calls[:max_tool_calls_per_turn]
                         
                         # Add assistant message with tool calls to conversation
                         if self._is_ollama_provider():
@@ -5901,6 +5904,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     yield f"Task interrupted: {_stream_cancel_reason()}"
                                     return
                                 inject_steering(messages, steering_drain)
+                                # The streamed request already ran one round.
+                                if follow_up_iterations >= max_iterations:
+                                    logger.warning(
+                                        f"Tool round limit reached ({max_iterations}) on the streaming path.")
+                                    self._last_stop_reason = "max_steps"
+                                    yield self._finalise_on_limit(
+                                        messages, "", temperature=temperature, agent_name=agent_name, **kwargs)
+                                    break
                                 self._notify_llm_start(agent_name)
 
                                 follow_up_response = self._completion_with_retry(
@@ -5926,8 +5937,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         yield follow_content
                                     break
 
-                                if (total_tool_calls_executed + len(follow_tool_calls)
-                                        > max_tool_calls_per_turn):
+                                room = max_tool_calls_per_turn - total_tool_calls_executed
+                                if room <= 0:
                                     logger.warning(
                                         f"Tool call limit reached ({max_tool_calls_per_turn}). "
                                         "Stopping to prevent infinite loop.")
@@ -5935,18 +5946,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         yield follow_content
                                     yield _answer_at_cap([result.result for result in tool_results])
                                     break
+                                if len(follow_tool_calls) > room:
+                                    logger.warning(
+                                        f"Limiting batch to {room} tool calls to stay within limit of "
+                                        f"{max_tool_calls_per_turn}.")
+                                    follow_tool_calls = follow_tool_calls[:room]
                                 total_tool_calls_executed += len(follow_tool_calls)
 
                                 # Any prose emitted alongside the calls is part
                                 # of the answer.
                                 if follow_content:
                                     yield follow_content
-
-                                # The streamed request already ran one round.
-                                if follow_up_iterations >= max_iterations:
-                                    logger.warning(
-                                        f"Tool round limit reached ({max_iterations}) on the streaming path.")
-                                    break
 
                                 # Record the assistant turn, then execute the new
                                 # tool calls with the same executor path as the
@@ -6304,6 +6314,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             f"Iteration limit reached ({max_iterations}) on the "
                             "non-streaming fallback.")
                         stall_reason = "iteration limit"
+                        self._last_stop_reason = "max_steps"
 
                     # The loop ended without the provider ever writing an answer,
                     # but every tool result is in `messages`. Ask once more with

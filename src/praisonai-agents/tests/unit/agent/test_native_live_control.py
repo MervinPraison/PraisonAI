@@ -131,6 +131,44 @@ def test_steering_survives_the_fallback_to_a_plain_request(stub):
     assert str(_messages(-1)).count("focus on cost") == str(agent.chat_history).count("focus on cost") == 1
 
 
+def test_streamed_image_prompt_keeps_a_note_in_the_fallback(stub):
+    STATE["reject_stream"] = True
+    agent = _agent(ROUTE, stub, message_steering=True)
+    agent.steer("focus on cost")
+    prompt = [{"type": "text", "text": "look"},
+              {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+    assert _turn(agent, "stream", prompt) == "hello"
+    sent = str(REQUESTS[-1][1])
+    assert "focus on cost" in sent and "image_url" in sent
+
+
+def test_a_note_taken_by_a_blocked_stream_reaches_the_next_turn(stub):
+    from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
+    blocked = [True]
+    hooks = HookRegistry()
+
+    @hooks.on(HookEvent.BEFORE_LLM)
+    def gate(event):
+        return HookResult.deny("no") if blocked[0] else HookResult.allow()
+
+    agent = _agent(ROUTE, stub, message_steering=True, hooks=hooks)
+    agent.steer("focus on cost")
+    _turn(agent, "stream")
+    assert not REQUESTS
+    blocked[0] = False
+    assert _turn(agent, "stream") == "hello"
+    assert str(REQUESTS[-1][1]).count("focus on cost") == 1
+
+
+def test_a_stream_without_a_reply_leaves_no_note_behind(stub, monkeypatch):
+    from tests.unit.contract import test_chat_path_contract as server
+    monkeypatch.setattr(server, "_chat_reply", lambda req: ({"role": "assistant", "content": ""}, "stop"))
+    agent = _agent(ROUTE, stub, message_steering=True)
+    agent.steer("focus on cost")
+    _turn(agent, "stream")
+    assert agent.chat_history == []
+
+
 @modes
 def test_parallel_turns_deliver_a_note_once(stub, mode):
     agent = _agent(ROUTE, stub, message_steering=True)

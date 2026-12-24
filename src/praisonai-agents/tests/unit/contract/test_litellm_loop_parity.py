@@ -61,6 +61,31 @@ def test_stream_answers_when_the_last_allowed_round_was_enough(stub, route):
 
 
 @stream_loops
+@on_litellm
+def test_stream_at_max_steps_ends_with_an_answer_and_says_why(stub, new_query_each_round, route, fallback):
+    STATE.update(tool_rounds=9, reject_stream=fallback)
+    agent = _agent(route, stub, tools=[_counting_lookup([])], execution=ExecutionConfig(max_steps=2))
+    assert _turn(agent, "stream")
+    assert agent.llm_instance._last_stop_reason == "max_steps"
+
+
+@on_litellm
+@pytest.mark.parametrize("rounds,batch,cap", [(1, 5, 2), (3, 2, 3)], ids=["first-reply", "later-reply"])
+def test_stream_runs_the_calls_that_still_fit_the_cap(stub, route, rounds, batch, cap):
+    """An oversized reply runs in part, as in the other loops, and no call is left unanswered."""
+    STATE.update(tool_rounds=rounds, tool_batch=batch)
+    calls = []
+    agent = _agent(route, stub, tools=[_counting_lookup(calls)],
+                   execution=ExecutionConfig(max_tool_calls_per_turn=cap))
+    assert _turn(agent, "stream")
+    assert len(calls) == cap
+    for _, request in REQUESTS:
+        messages = request.get("messages") or []
+        asked = [c["id"] for m in messages for c in m.get("tool_calls") or ()]
+        assert asked == [m["tool_call_id"] for m in messages if m.get("role") == "tool"]
+
+
+@stream_loops
 def test_stream_honours_the_agents_own_max_steps_on_a_shared_llm(stub, new_query_each_round, fallback):
     """An LLM object passed in keeps its own ``max_iter``; the agent's limit still applies."""
     from praisonaiagents.llm import LLM

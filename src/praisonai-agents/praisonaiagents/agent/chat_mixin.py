@@ -7488,6 +7488,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     messages, kwargs.get('temperature', 1.0)
                 )
                 if _before_llm_block is not None:
+                    self._record_steering(_steering_notes)  # taken from the queue: the next turn sends them
                     return "failed"
 
                 # Store chat history length for potential rollback
@@ -8133,7 +8134,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if response_text:
                             self._append_to_chat_history({"role": "assistant", "content": response_text})
                         else:
-                            self._remove_unanswered_prompt(_own_prompt)
+                            for _unanswered in (_own_prompt, *_steering_notes):
+                                self._remove_unanswered_prompt(_unanswered)
                         # Finalize the streamed turn in the store (Issue #5407).
                         self._finalize_assistant_turn(response_text)
                         _finished_text = response_text
@@ -8168,9 +8170,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if _tools_ran or _yielded_text or _no_replay or is_hook_failure(e):
                         raise
                     # Fall back to simulated streaming (preserving newlines/indentation)
-                    if _steering_notes and isinstance(prompt, str):
+                    if _steering_notes:
                         # Rolled back above; fold them into the prompt as chat() does.
-                        prompt = "\n\n".join([prompt, *(note["content"] for note in _steering_notes)])
+                        _notes = "\n\n".join(note["content"] for note in _steering_notes)
+                        prompt = (f"{prompt}\n\n{_notes}" if isinstance(prompt, str)
+                                  else [*prompt, {"type": "text", "text": _notes}])
                     response = self._stream_fallback_chat(prompt, kwargs, e)
                     if response:
                         tokens = re.findall(r'\S+\s*|\s+', str(response))
