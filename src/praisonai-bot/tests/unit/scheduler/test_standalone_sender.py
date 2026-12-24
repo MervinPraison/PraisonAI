@@ -212,6 +212,12 @@ def test_saved_account_waits_for_gateway(monkeypatch):
     assert sent == []
 
 
+def test_account_named_after_its_platform_is_the_default_one():
+    """The gateway stamps a channel called "telegram" as account "telegram"."""
+    default = ss.resolve_standalone_sender("telegram")
+    assert ss.resolve_standalone_sender("Telegram", account="telegram") is default
+
+
 def test_adapter_only_platform_waits_for_gateway(monkeypatch):
     from praisonai_bot.gateway.port_utils import resolve_state_dir
     from praisonai_bot.scheduler._handoff import SQLiteHandoff

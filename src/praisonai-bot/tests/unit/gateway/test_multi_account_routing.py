@@ -387,6 +387,15 @@ class TestReviewRegressionFixes:
         assert gw_view.get_bot("telegram/tg_work") is work_bot
         assert gw_view.get_bot("tg_work") is work_bot
 
+    def test_channel_name_with_a_slash_is_still_reachable(self):
+        sales = _AccountBot("telegram", "sales")
+        support = _AccountBot("telegram", "support")
+        gw_view = _ChannelBotOS({"team/sales": sales, "team/support": support})
+        assert gw_view.get_bot("team/sales") is sales
+        assert gw_view.get_bot("telegram/team/support") is support
+        assert gw_view.get_bot("team/other") is None
+        assert gw_view.get_bot("telegram/support") is None
+
     @pytest.mark.asyncio
     async def test_named_account_home_does_not_fall_back_to_bare_platform_home(self):
         work = _AccountBot("telegram", "work")

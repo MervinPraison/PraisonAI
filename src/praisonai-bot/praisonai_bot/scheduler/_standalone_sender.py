@@ -392,7 +392,9 @@ def resolve_standalone_sender(
         return None
     sender = _STANDALONE_SENDERS.get(channel.lower())
     if sender is not None:
-        if account:
+        # A channel named after its platform is the default account, and that is
+        # the one these credentials belong to.
+        if account and account.lower() != channel.lower():
             raise RuntimeError(
                 "Standalone delivery cannot resolve named accounts; "
                 "run the gateway to deliver to the configured account"

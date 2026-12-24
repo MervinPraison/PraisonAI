@@ -336,7 +336,14 @@ class _ChannelBotOS:
                     account,
                     matched_names,
                 )
-            return None
+                return None
+            # A channel may itself be called ``team/work``: its exact name still
+            # reaches it although "team" is not its platform.
+            full_low = f"{plat_low}/{account.lower()}"
+            return next(
+                (bot for name, bot in self._channel_bots.items() if name.lower() == full_low),
+                None,
+            )
 
         # The exact channel name wins: ``telegram:<chat>`` keeps reaching the
         # channel named "telegram" after a sibling such as "tg_work" is added.
