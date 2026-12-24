@@ -115,6 +115,7 @@ class HierarchicalSummarizer:
         self._persist_path = persist_path
         self._verbose = verbose
         self._hierarchy: Dict[str, SummaryNode] = {}
+        self._built: List[str] = []  # Corpora built here; newer than any snapshot on disk
     
     def build_hierarchy(
         self,
@@ -149,11 +150,12 @@ class HierarchicalSummarizer:
         files = self._collect_files(corpus_path)
         result.total_files = len(files)
         
-        # Forget this corpus's earlier build, so deleted files do not linger. Keep
-        # nested corpora marked as loaded, or their old snapshot would be read back.
-        for path, node in self._corpus_nodes(corpus_path).items():
-            if node.level < 3:
-                del self._hierarchy[path]
+        # Forget this corpus's earlier build, so deleted files do not linger.
+        self._hierarchy.pop(corpus_path, None)
+        for path in self._corpus_nodes(corpus_path):
+            del self._hierarchy[path]
+        if corpus_path not in self._built:
+            self._built.append(corpus_path)
         
         # Build file-level summaries (Level 1)
         for filepath in files:
@@ -203,16 +205,13 @@ class HierarchicalSummarizer:
         Returns:
             List of relevant chunks with paths
         """
-        # Load hierarchy if not in memory
-        if corpus_path not in self._hierarchy:
+        # Load hierarchy if not in memory, unless a build here already covers it
+        inside = os.path.join(corpus_path, "")
+        built = any(inside.startswith(os.path.join(root, "")) for root in self._built)
+        if not built and corpus_path not in self._hierarchy:
             cached = self._load_hierarchy(corpus_path)
             if cached:
                 self._hierarchy.update(cached.nodes)
-        
-        # Start at project level
-        project_node = self._hierarchy.get(corpus_path)
-        if not project_node:
-            return []
         
         # Score folders by relevance
         query_words = set(query.lower().split())

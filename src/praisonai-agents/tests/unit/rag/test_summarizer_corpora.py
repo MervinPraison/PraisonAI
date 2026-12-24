@@ -89,3 +89,35 @@ def test_parent_rebuild_is_not_undone_by_a_nested_snapshot(summarizer, tmp_path)
 
     assert _query(summarizer, guide) == []
     assert [r["path"] for r in summarizer.query_hierarchy("beta", guide)] == [str(page)]
+
+
+def test_deleted_file_stays_gone_from_a_nested_corpus(summarizer, tmp_path):
+    guide = tmp_path / "docs" / "guide"
+    guide.mkdir(parents=True)
+    (tmp_path / "docs" / "root.md").write_text("alpha")
+    page = guide / "page.md"
+    page.write_text("alpha")
+    docs = str(tmp_path / "docs")
+    summarizer.build_hierarchy(str(guide))
+    summarizer.build_hierarchy(docs, force=True)
+    page.unlink()
+    summarizer.build_hierarchy(docs, force=True)
+    summarizer.build_hierarchy(docs, force=True)
+
+    assert _query(summarizer, str(guide)) == []
+
+
+def test_nested_query_ignores_an_older_snapshot_from_another_run(corpora, tmp_path):
+    docs = corpora[0]
+    sub = os.path.join(docs, "sub", "deep")
+    os.mkdir(sub)
+    page = os.path.join(sub, "page.md")
+    with open(page, "w") as f:
+        f.write("alpha")
+    persist = str(tmp_path / "summaries")
+    HierarchicalSummarizer(persist_path=persist).build_hierarchy(sub)
+    os.remove(page)
+
+    later = HierarchicalSummarizer(persist_path=persist)
+    later.build_hierarchy(docs, force=True)
+    assert _query(later, sub) == []
