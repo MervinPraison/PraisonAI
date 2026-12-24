@@ -1212,7 +1212,7 @@ def handle_model_command(
         if current is None:
             return (
                 "No model configured. Use /model <name> to set one "
-                "(e.g., /model gpt-4o or /model llama3 --base-url "
+                "(e.g., /model gpt-6-luna or /model llama3 --base-url "
                 "http://127.0.0.1:11434/v1)."
             )
         lines = [f"Current model: {current.model}"]
@@ -1222,7 +1222,7 @@ def handle_model_command(
             lines.append(f"Endpoint: {current.display_base_url}")
         lines.append(
             "Use /model <name> [--provider <p>] [--base-url <url>] to switch "
-            "(e.g., /model gpt-4o)"
+            "(e.g., /model gpt-6-luna)"
         )
         return "\n".join(lines)
 

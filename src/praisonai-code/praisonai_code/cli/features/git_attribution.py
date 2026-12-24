@@ -35,12 +35,12 @@ class AttributionManager:
     Manages git commit attribution for AI-assisted changes.
     
     Usage:
-        manager = AttributionManager(model="gpt-4o")
+        manager = AttributionManager(model="gpt-6-luna")
         
         # Add attribution to commit message
         message = "Fix bug in parser"
         attributed = manager.add_attribution(message)
-        # "Fix bug in parser\n\nAssisted-by: gpt-4o via PraisonAI <ai@praison.ai>"
+        # "Fix bug in parser\n\nAssisted-by: gpt-6-luna via PraisonAI <ai@praison.ai>"
     """
     
     def __init__(

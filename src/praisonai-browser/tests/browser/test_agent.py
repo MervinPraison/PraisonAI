@@ -387,6 +387,38 @@ class TestGpt6LunaVisionSupport:
         assert captured["model"] == "gpt-6-luna"
         assert captured.get("max_completion_tokens") == 500
         assert "max_tokens" not in captured
+        # Hidden reasoning would be paid from the 500 tokens above.
+        assert captured.get("reasoning_effort") == "none"
+        assert captured.get("allowed_openai_params") == ["reasoning_effort"]
+
+    @pytest.mark.parametrize(("model", "expected"), [
+        ("gpt-4o", {"max_tokens": 200}),
+        ("gemini/gemini-3.8-flash", {"max_tokens": 200}),
+        ("gpt-6.2-sol", {"max_completion_tokens": 200}),
+        ("openai/gpt-6-luna", {"max_completion_tokens": 200, "reasoning_effort": "none",
+                               "allowed_openai_params": ["reasoning_effort"]}),
+    ])
+    def test_action_verification_request(self, model, expected):
+        import asyncio
+        import sys
+        import types
+        from praisonai_browser.cdp_agent import CDPBrowserAgent
+
+        captured = {}
+
+        def _fake_completion(**kwargs):
+            captured.update(kwargs)
+            msg = types.SimpleNamespace(content='{"success": true, "confidence": 0.9}')
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+        browser = CDPBrowserAgent(model=model, record_session=False)
+        with patch.dict(sys.modules, {"litellm": types.SimpleNamespace(completion=_fake_completion)}):
+            result = asyncio.run(browser._verify_action_success({"action": "click"}, "AA", "BB"))
+
+        assert result["confidence"] == 0.9
+        assert captured.pop("model") == model
+        captured.pop("messages")
+        assert captured == expected
 
     def test_check_api_key_valid_fallback_when_model_capabilities_missing_helpers(self):
         """Backward-compat: check_api_key_valid works on older praisonaiagents installs."""

@@ -106,7 +106,7 @@ stops with status='failed' and includes a failure_reason.
 ## MANDATORY YAML Fields (NEVER REMOVE):
 ```yaml
 process: hierarchical
-manager_llm: gpt-4o-mini
+manager_llm: gpt-6-luna
 ```
 
 ## Why Hierarchical Matters:
@@ -147,11 +147,11 @@ SPECIALIZED AGENT TYPES
 
 ## ImageAgent - Image Generation
 - Use `agent: ImageAgent` in agent definition
-- llm: openai/dall-e-3 or openai/dall-e-2
+- llm: openai/gpt-image-2.5-flare or openai/gpt-image-2.6-sunburst
 
 ## VideoAgent - Video Generation
 - Use `agent: VideoAgent` in agent definition
-- llm: openai/sora-2 or gemini/veo-3.1-generate-preview
+- llm: gemini/veo-3.1-generate-preview (needs GEMINI_API_KEY)
 
 ## OCRAgent - Text Extraction from Documents
 - Use `agent: OCRAgent` in agent definition

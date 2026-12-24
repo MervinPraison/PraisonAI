@@ -428,3 +428,24 @@ def test_interactive_launch_uses_chosen_tab(chrome, launch, monkeypatch):
     assert decision.await_args.args[0]["url"] == FINAL
     assert socket.tab["id"] == "b"
     assert all(method != "Page.navigate" for method, _ in socket.calls)
+
+
+@pytest.mark.parametrize(("model", "used"), [
+    ("gpt-6-luna", "gpt-6-luna"),
+    ("gpt-6.2-sol", "gpt-6.2-sol"),
+    ("azure/gpt-4o", "azure/gpt-4o"),
+    ("gemini/gemini-3.8-flash", "gemini/gemini-3.8-flash"),
+    ("gpt-3.5-turbo", "gpt-6-luna"),
+    ("gpt-4", "gpt-6-luna"),
+])
+def test_vision_swaps_only_models_that_cannot_take_images(chrome, monkeypatch, model, used):
+    created = []
+    init = agent.BrowserAgent.__init__
+
+    def record(self, *args, **kwargs):
+        created.append(kwargs["model"])
+        init(self, *args, **kwargs)
+
+    monkeypatch.setattr(agent.BrowserAgent, "__init__", record)
+    asyncio.run(CDPBrowserAgent(model=model, record_session=False, enable_vision=True).run("inspect", START))
+    assert created == [used]

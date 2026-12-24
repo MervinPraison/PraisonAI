@@ -23,6 +23,8 @@ from .cdp_utils import js_string
 logger = logging.getLogger("praisonai.browser.cdp_agent")
 
 _CDP_TIMEOUT = 30
+# GPT families that accept images. Plain gpt-4 and gpt-3.5 do not.
+_GPT_VISION_MODELS = ("gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-4-vision", "gpt-5", "gpt-6")
 
 # Suppress verbose LiteLLM and HTTP client debug logs
 logging.getLogger("LiteLLM").setLevel(logging.WARNING)
@@ -1049,8 +1051,7 @@ Analyze both images and determine:
 Respond in this exact JSON format:
 {{"success": true/false, "confidence": 0.0-1.0, "reason": "brief explanation"}}"""
 
-            from ._model_utils import is_reasoning_model
-            _token_key = "max_completion_tokens" if is_reasoning_model(self.model) else "max_tokens"
+            from ._model_utils import completion_limit_kwargs
             response = completion(
                 model=self.model,
                 messages=[
@@ -1069,7 +1070,7 @@ Respond in this exact JSON format:
                         ],
                     }
                 ],
-                **{_token_key: 200},
+                **completion_limit_kwargs(self.model, 200),
             )
             
             import json
@@ -1236,10 +1237,14 @@ Respond in this exact JSON format:
             logger.info(f"Connecting to Chrome on port {self.port}")
             initial_url = await self._connect_to_page(start_url, target_id)
             
-            # Create browser agent - use vision model if enabled
+            # Create browser agent. Vision needs image input: a GPT model that
+            # cannot take images (e.g. gpt-3.5-turbo) is swapped for one that can.
             agent_model = self.model
-            if self.enable_vision and "gpt" in self.model.lower():
-                agent_model = "gpt-4o"  # Upgrade to vision-capable model
+            model_name = self.model.lower()
+            if self.enable_vision and "gpt" in model_name and not any(
+                m in model_name for m in _GPT_VISION_MODELS
+            ):
+                agent_model = "gpt-6-luna"
             agent = BrowserAgent(model=agent_model, max_steps=self.max_steps, verbose=self.verbose)
             
             # Reset action history for this run

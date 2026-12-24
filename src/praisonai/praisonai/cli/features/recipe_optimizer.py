@@ -126,7 +126,7 @@ stops with status='failed' and includes a failure_reason.
 ## MANDATORY YAML Fields (NEVER REMOVE):
 ```yaml
 process: hierarchical
-manager_llm: gpt-4o-mini
+manager_llm: gpt-6-luna
 ```
 
 ## Why Hierarchical Matters:
@@ -167,7 +167,7 @@ SPECIALIZED AGENT TYPES
 
 ## ImageAgent - Image Generation
 - Use `agent: ImageAgent` in agent definition
-- llm: openai/dall-e-3 or openai/dall-e-2
+- llm: openai/gpt-image-2.5-flare
 
 ## VideoAgent - Video Generation
 - Use `agent: VideoAgent` in agent definition
@@ -232,7 +232,7 @@ class RecipeOptimizer:
         """
         self.max_iterations = max_iterations
         self.score_threshold = score_threshold
-        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-6-luna")
         self.custom_judge = judge
         self.custom_rules = rules or []
         self.custom_criteria = criteria
@@ -671,7 +671,7 @@ agents:
     tools:
       - search_web
     tool_choice: required  # <-- ADD THIS to force tool usage
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 ```
 - "Hallucination detected" → Add grounding instruction
 - "Context not used" → Reference {{previous_agent}}_output explicitly
@@ -688,7 +688,7 @@ agents:
     tools:
       - search_web
     tool_choice: required
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
 steps:
   - agent: researcher
@@ -985,7 +985,7 @@ HIERARCHICAL PROCESS PRESERVATION (CRITICAL - NEVER REMOVE):
 
 If the original YAML contains these fields, you MUST preserve them EXACTLY:
 - process: hierarchical
-- manager_llm: gpt-4o-mini
+- manager_llm: gpt-6-luna
 
 These fields enable manager-based validation. NEVER remove them.
 If they are missing, ADD them after the metadata section.
@@ -1076,7 +1076,7 @@ Output the complete, updated agents.yaml file now:
                 new_data['process'] = 'hierarchical'
             
             if had_manager_llm or 'manager_llm' not in new_data:
-                new_data['manager_llm'] = original_data.get('manager_llm', 'gpt-4o-mini')
+                new_data['manager_llm'] = original_data.get('manager_llm', 'gpt-6-luna')
             
             # Rebuild YAML with proper ordering
             ordered_data = {}

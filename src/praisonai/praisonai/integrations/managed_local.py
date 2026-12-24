@@ -13,7 +13,7 @@ Usage::
 
     managed = LocalManagedAgent(
         config=LocalManagedConfig(
-            model="gpt-4o",
+            model="gpt-6-luna",
             system="You are a coding assistant.",
         )
     )
@@ -72,7 +72,7 @@ class LocalManagedConfig:
     Example::
 
         cfg = LocalManagedConfig(
-            model="gpt-4o",
+            model="gpt-6-luna",
             system="You are a coding assistant.",
             tools=["execute_command", "read_file", "write_file"],
         )
@@ -80,7 +80,7 @@ class LocalManagedConfig:
 
     # ── Agent fields ──
     name: str = "Agent"
-    model: str = "gpt-4o"
+    model: str = "gpt-6-luna"
     system: str = _DEFAULT_SYSTEM
     tools: List[str] = field(default_factory=lambda: list(_DEFAULT_TOOLS))
     max_turns: int = 25
@@ -305,7 +305,7 @@ class LocalManagedAgent(ManagedBackendBase):
     # ------------------------------------------------------------------
     def _resolve_model(self) -> str:
         """Resolve the model string from config, provider, or env."""
-        model = self._cfg.get("model", "gpt-4o")
+        model = self._cfg.get("model", "gpt-6-luna")
 
         # Provider-specific prefixes for litellm routing
         if self.provider == "ollama" and "/" not in model:

@@ -49,3 +49,39 @@ def test_router_agent_reports_the_selected_profile_price(tmp_path, monkeypatch):
     monkeypatch.setattr(agent, "_chat_completion_with_retry", fixture_completion)
     assert agent.execute("Read the fixture.") == "gpt-4o-mini"
     assert agent.get_usage_report()["total_cost_estimate"] == pytest.approx(0.000375)
+
+
+TASKS = {
+    TaskComplexity.SIMPLE: "What is 2+2?",
+    TaskComplexity.MODERATE: "Summarize this article",
+    TaskComplexity.COMPLEX: "Implement and debug a parser",
+    TaskComplexity.VERY_COMPLEX: "Deep dive research and system design",
+}
+
+
+@pytest.mark.parametrize("task", TASKS.values())
+@pytest.mark.parametrize("budget_conscious", [True, False])
+@pytest.mark.parametrize("preferred", [None, ["openai"]])
+def test_automatic_choice_is_never_a_retiring_model(task, budget_conscious, preferred):
+    chosen = ModelRouter(preferred_providers=preferred).select_model(task, budget_conscious=budget_conscious)
+    assert chosen not in {"gpt-4o", "gpt-4o-mini"}
+
+
+def test_preferred_openai_keeps_an_openai_model_for_complex_work():
+    router = ModelRouter(preferred_providers=["openai"])
+    assert router.select_model(TASKS[TaskComplexity.COMPLEX]) == "gpt-6-luna"
+
+
+def test_named_retiring_models_are_still_used():
+    from praisonaiagents.agent.router_agent import RouterAgent
+
+    task = TASKS[TaskComplexity.COMPLEX]
+    named = [ModelRouter().get_model_info("gpt-4o")]
+    assert ModelRouter(models=named).select_model(task) == "gpt-4o"
+    assert ModelRouter()._select_model(task, allowed_models=["gpt-6-luna", "gpt-4o"]) == "gpt-4o"
+
+    router = ModelRouter(preferred_providers=["openai"])
+    listed = RouterAgent(models=["gpt-4o-mini", "gpt-4o"], model_router=router, instructions="x", api_key="k", rules=False)
+    assert listed._select_model_for_task(task) == "gpt-4o"
+    unlisted = RouterAgent(model_router=router, instructions="x", api_key="k", rules=False)
+    assert unlisted._select_model_for_task(task) == "gpt-6-luna"

@@ -138,7 +138,7 @@ class YAMLToLangflowConverter:
             "goal": {"value": agent_config.get('goal', '')},
             "backstory": {"value": agent_config.get('backstory', '')},
             "instructions": {"value": agent_config.get('instructions', '')},
-            "llm": {"value": agent_config.get('llm', 'openai/gpt-4o-mini')},
+            "llm": {"value": agent_config.get('llm', 'openai/gpt-6-luna')},
             "tools": {"value": agent_config.get('tools', [])},
             "memory": {"value": agent_config.get('memory', False)},
             "allow_delegation": {"value": agent_config.get('allow_delegation', False)},
@@ -187,7 +187,7 @@ class YAMLToLangflowConverter:
         
         # Add manager LLM for hierarchical process
         if process == 'hierarchical':
-            manager_llm = raw_yaml.get('manager_llm', 'openai/gpt-4o')
+            manager_llm = raw_yaml.get('manager_llm', 'openai/gpt-6-luna')
             template["manager_llm"] = {"value": manager_llm}
         
         # Add variables if present
@@ -328,7 +328,7 @@ class YAMLToLangflowConverter:
             if 'llm' in role_config:
                 llm_config = role_config['llm']
                 if isinstance(llm_config, dict):
-                    agent['llm'] = llm_config.get('model', 'openai/gpt-4o-mini')
+                    agent['llm'] = llm_config.get('model', 'openai/gpt-6-luna')
                 else:
                     agent['llm'] = llm_config
             
@@ -462,7 +462,7 @@ class LangflowToYAMLConverter:
     def _is_non_default_value(self, field: str, value: Any) -> bool:
         """Check if value is different from default to avoid cluttering YAML."""
         defaults = {
-            "llm": "openai/gpt-4o-mini",
+            "llm": "openai/gpt-6-luna",
             "memory": False,
             "allow_delegation": False,
             "allow_code_execution": False,

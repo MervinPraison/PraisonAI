@@ -29,6 +29,7 @@ def _complete(
 ) -> str:
     """Run a non-streaming completion through the core LLM client."""
     from praisonaiagents.llm import LLM
+    from praisonai.capabilities._openai_params import is_openai_luna, prepare_chat_options
 
     configure = getattr(LLM, "_ensure_configured", None)
     if configure is None:
@@ -37,20 +38,22 @@ def _complete(
         from litellm import completion
 
         options = {"temperature": temperature} if temperature is not None else {}
-        response = completion(
+        response = completion(**prepare_chat_options(dict(
             model=model, messages=[{"role": "user", "content": prompt}],
             max_tokens=max_tokens, **options,
-        )
+        )))
         return response.choices[0].message.content or ""
 
     configure(keep_callbacks=True)
     llm = LLM(model=model, max_tokens=max_tokens)
+    # Luna's hidden reasoning is paid from max_tokens and can leave no answer.
+    options = {"reasoning_effort": "none"} if is_openai_luna(model) else {}
     return llm.response(
-        prompt, temperature=temperature, stream=False, verbose=False,
+        prompt, temperature=temperature, stream=False, verbose=False, **options,
     ) or ""
 
 
-def _read_image_for_judge(image_path: str, model: str = "gpt-4o-mini") -> str:
+def _read_image_for_judge(image_path: str, model: str = "gpt-6-luna") -> str:
     """
     Read and describe an image for judge context.
     
@@ -218,7 +221,7 @@ def _estimate_tokens(text: str) -> int:
 def _llm_summarize(
     text: str,
     max_chars: int = 2000,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     context: str = "tool result",
 ) -> str:
     """
@@ -475,7 +478,7 @@ class ChunkedEvaluator:
     
     def __init__(
         self,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         temperature: float = 0.1,
         max_tokens: int = 800,
         chunk_size: int = 8000,
@@ -896,7 +899,7 @@ SUGGESTIONS:
         Initialize the judge.
         
         Args:
-            model: LLM model for judging (default: gpt-4o-mini)
+            model: LLM model for judging (default: gpt-6-luna)
             temperature: LLM temperature
             max_tokens: Max tokens for LLM response
             reports_dir: Directory to save judge reports
@@ -912,7 +915,7 @@ SUGGESTIONS:
                 - 'min': Use minimum score (conservative)
                 - 'max': Use maximum score (optimistic)
         """
-        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        self.model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-6-luna")
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.reports_dir = reports_dir or Path.home() / ".praison" / "judge_reports"

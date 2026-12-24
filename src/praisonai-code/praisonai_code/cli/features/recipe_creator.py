@@ -265,17 +265,17 @@ Keywords: "audio", "speech", "voice", "tts", "stt", "transcribe", "speak", "narr
 
 ### VideoAgent - Video Generation
 Keywords: "video", "generate video", "create video", "animation", "sora"
-- Models: openai/sora-2, gemini/veo-3.1-generate-preview
+- Models: gemini/veo-3.1-generate-preview (needs GEMINI_API_KEY)
 - Use `agent: VideoAgent` in the agent definition
 - Action: "Generate a video based on the prompt"
 
 ### ImageAgent - Image Generation
 Keywords: "generate image", "create image", "dall-e", "illustration", "draw"
-- Models: openai/dall-e-3, openai/dall-e-2, stability/stable-diffusion
+- Models: openai/gpt-image-2.5-flare, openai/gpt-image-2.6-sunburst, stability/stable-diffusion
 - Use `agent: ImageAgent` in the agent definition
 - Action: "Generate an image based on the description"
 - YAML supports `output:` field to save image to a file path
-- Generated image URL is stored in `_last_image_url` variable for next steps
+- With `output:`, the saved file path is stored in `_last_image_file` variable for next steps
 
 ### Image Analysis (Vision) - Analyzing/Understanding Images
 Keywords: "analyze image", "describe image", "understand image", "what's in the image", "image analysis"
@@ -509,8 +509,8 @@ CRITICAL: TOOL USAGE RULES
 
 4. **SPECIALIZED AGENT TASKS** → Use specialized agent types
    - Audio/Speech tasks → Use `agent: AudioAgent` with llm: openai/tts-1 or openai/whisper-1
-   - Image generation → Use `agent: ImageAgent` with llm: openai/dall-e-3
-   - Video generation → Use `agent: VideoAgent` with llm: openai/sora-2
+   - Image generation → Use `agent: ImageAgent` with llm: openai/gpt-image-2.5-flare
+   - Video generation → Use `agent: VideoAgent` with llm: gemini/veo-3.1-generate-preview (needs GEMINI_API_KEY)
    - OCR/Document extraction → Use `agent: OCRAgent` with llm: mistral/mistral-ocr-latest (needs MISTRAL_API_KEY)
 
 **TOOL CALL RELIABILITY (CRITICAL):**
@@ -581,8 +581,8 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
 5. Only include: metadata.name, metadata.requires.env (just OPENAI_API_KEY), process, manager_llm, agents, steps
 6. Writer should NOT save to file unless explicitly requested - just return the report as output
 7. Does the goal involve audio/speech? YES → Use `agent: AudioAgent` with appropriate llm
-8. Does the goal involve image generation? YES → Use `agent: ImageAgent` with llm: openai/dall-e-3
-9. Does the goal involve video generation? YES → Use `agent: VideoAgent` with llm: openai/sora-2
+8. Does the goal involve image generation? YES → Use `agent: ImageAgent` with llm: openai/gpt-image-2.5-flare
+9. Does the goal involve video generation? YES → Use `agent: VideoAgent` with llm: gemini/veo-3.1-generate-preview and add GEMINI_API_KEY
 10. Does the goal involve OCR/document extraction? YES → Use `agent: OCRAgent` with llm: mistral/mistral-ocr-latest and add MISTRAL_API_KEY
 """
         

@@ -63,6 +63,7 @@ class RouterAgent(Agent):
 
         # Process models configuration
         self.available_models = self._process_models_config(models)
+        self._default_pool = not models
 
         # Set primary model for parent class initialization
         if primary_model:
@@ -417,6 +418,8 @@ class RouterAgent(Agent):
             selected_model = self.model_router._select_model(
                 task_description, allowed_models=configured_models, **selection
             )
+            if self._default_pool:
+                selected_model = self.model_router._automatic_choice(selected_model)
         else:
             selected_model = select_model(task_description=task_description, **selection)
 

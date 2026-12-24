@@ -95,11 +95,11 @@ class PraisonAIAgentComponent(Component):
             display_name="Model",
             info="LLM model to use (provider/model-name format).",
             options=[
-                "openai/gpt-4o-mini",
-                "openai/gpt-4o",
                 "openai/gpt-6-luna",
                 "openai/gpt-6.1-terra",
                 "openai/gpt-6.2-sol",
+                "openai/gpt-4o-mini",
+                "openai/gpt-4o",
                 "openai/o1-mini",
                 "anthropic/claude-sonnet-5-5",
                 "anthropic/claude-opus-5-5",
@@ -113,7 +113,7 @@ class PraisonAIAgentComponent(Component):
                 "ollama/llama3.2",
                 "ollama/mistral",
             ],
-            value="openai/gpt-4o-mini",
+            value="openai/gpt-6-luna",
         ),
         HandleInput(
             name="llm_handle",
