@@ -15,26 +15,16 @@ import time
 from typing import Any, Iterable, List, Optional, Set, Tuple, Union
 
 try:
-    from praisonaiagents.approval.utils import explicit_approval, explicit_flag
+    from praisonaiagents.approval.utils import explicit_approval
 except ImportError:
     # Core 1.9.12 and older, which the dependency floor admits, lack these
     # helpers. Same rules as core: only an explicit approval counts.
     _TRUE_TOKENS = {"true", "yes", "1", "on", "approve", "approved"}
-    _FALSE_TOKENS = {
-        "", "false", "no", "0", "off", "deny", "denied", "reject", "rejected", "n",
-    }
 
     def explicit_approval(value: Any) -> bool:
         if isinstance(value, str):
             return value.strip().lower() in _TRUE_TOKENS
         return isinstance(value, (int, float)) and value == 1
-
-    def explicit_flag(value: Any, default: bool = False) -> bool:
-        if explicit_approval(value):
-            return True
-        if isinstance(value, str):
-            return False if value.strip().lower() in _FALSE_TOKENS else default
-        return False if isinstance(value, (int, float)) and value == 0 else default
 
 logger = logging.getLogger(__name__)
 

@@ -2654,7 +2654,7 @@ class WebSocketGateway:
                     {"error": "request_id is required"}, status_code=400,
                 )
 
-            from ..bots._approval_base import explicit_approval, explicit_flag
+            from ..bots._approval_base import explicit_approval
 
             approved = explicit_approval(body.get("approved", False))
             resolution = Resolution(
@@ -2662,9 +2662,9 @@ class WebSocketGateway:
                 reason=str(body.get("reason", "")),
                 # A standing grant is only valid together with an approval.
                 allow_always=approved and explicit_approval(body.get("allow_always", False)),
-                scope_to_agent=explicit_flag(body.get("scope_to_agent", True), True),
-                # An unrecognised value keeps the grant narrow.
-                scope_to_args=explicit_flag(body.get("scope_to_args", False), True),
+                # An explicit scope opt-out uses the Boolean fields in the API.
+                scope_to_agent=body.get("scope_to_agent") is not False,
+                scope_to_args=body.get("scope_to_args", False) is not False,
                 resolver=_resolve_operator_identity(request),
             )
 

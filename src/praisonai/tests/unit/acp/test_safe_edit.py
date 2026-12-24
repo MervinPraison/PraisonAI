@@ -393,6 +393,22 @@ class TestSafeEditPipeline:
 
         assert asyncio.run(scenario()).status == status
 
+    def test_rejects_when_an_async_callback_times_out(self, temp_workspace, monkeypatch):
+        from praisonai.acp import safe_edit
+
+        monkeypatch.setattr(safe_edit, "_APPROVAL_TIMEOUT_SECONDS", 0.01)
+
+        async def review(proposal):
+            await asyncio.Event().wait()
+            return True
+
+        pipeline = SafeEditPipeline(workspace=temp_workspace, approval_callback=review)
+        path = temp_workspace / "test.txt"
+        proposal = pipeline.propose_and_apply(path, "New", "Timed approval")
+
+        assert proposal.status == EditStatus.REJECTED
+        assert not path.exists()
+
     def test_rejects_when_an_async_callback_fails(self, temp_workspace):
         async def review(proposal):
             raise RuntimeError("review service down")

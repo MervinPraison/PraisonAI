@@ -54,7 +54,6 @@ def _load_copy(module, name):
 def older_core(monkeypatch):
     """The bot's approval helpers as loaded next to a core without them."""
     monkeypatch.delattr(core_utils, "explicit_approval")
-    monkeypatch.delattr(core_utils, "explicit_flag")
     base = _load_copy(_approval_base, "praisonai_bot.bots._approval_base_older_core")
     monkeypatch.setitem(sys.modules, "praisonai_bot.bots._approval_base", base)
     return base
@@ -68,13 +67,11 @@ VALUES = [
 
 
 def test_fallback_matches_core(request):
-    core_approval, core_flag = core_utils.explicit_approval, core_utils.explicit_flag
+    core_approval = core_utils.explicit_approval
     base = request.getfixturevalue("older_core")
     assert base.explicit_approval is not core_approval
     for value in VALUES:
         assert base.explicit_approval(value) is core_approval(value), value
-        for default in (True, False):
-            assert base.explicit_flag(value, default) is core_flag(value, default), value
 
 
 def test_webhook_backend_loads_on_older_core(older_core):
@@ -130,7 +127,7 @@ def test_gateway_resolve_requires_explicit_approval(monkeypatch, tmp_path, reque
         request.getfixturevalue("older_core")
     status, denied = _resolve_over_http(
         monkeypatch, tmp_path,
-        {"approved": "false", "allow_always": True, "scope_to_args": "false"})
+        {"approved": "false", "allow_always": True, "scope_to_args": False})
     assert status == 200
     assert (denied.approved, denied.allow_always, denied.scope_to_args) == (False, False, False)
     assert denied.scope_to_agent is True
@@ -141,10 +138,13 @@ def test_gateway_resolve_requires_explicit_approval(monkeypatch, tmp_path, reque
     assert granted.approved is True and granted.allow_always is True
     assert granted.scope_to_args is False
 
-    for scope_value in ("maybe", None, [], {}):
-        status, unclear = _resolve_over_http(
+    for scope_value, scoped in [(False, False), (True, True), ("false", True),
+                                ("maybe", True), (None, True), ([], True), ({}, True)]:
+        status, granted = _resolve_over_http(
             monkeypatch, tmp_path,
-            {"approved": True, "allow_always": True, "scope_to_args": scope_value},
+            {"approved": True, "allow_always": True,
+             "scope_to_agent": scope_value, "scope_to_args": scope_value},
         )
         assert status == 200
-        assert unclear.scope_to_args is True
+        assert granted.scope_to_agent is scoped
+        assert granted.scope_to_args is scoped

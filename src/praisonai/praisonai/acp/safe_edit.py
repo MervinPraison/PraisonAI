@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+_APPROVAL_TIMEOUT_SECONDS = 300.0
 
 
 class EditStatus(str, Enum):
@@ -394,9 +395,9 @@ class SafeEditPipeline:
         
         Only applies if auto_approve is True or approval_callback returns True.
         
-        An async approval_callback runs on a separate event loop while this call
-        blocks. From async code, call it with asyncio.to_thread, so that the
-        caller's own loop stays free while the callback waits.
+        An async approval callback has five minutes to respond. From async code,
+        call this method with asyncio.to_thread so the caller's event loop can
+        continue while the callback waits.
 
         Args:
             file_path: Path to file
@@ -422,7 +423,7 @@ class SafeEditPipeline:
                     async def wait():  # the bridge takes coroutines only
                         return await result
 
-                    answer = run_coroutine_safely(wait())
+                    answer = run_coroutine_safely(wait(), timeout=_APPROVAL_TIMEOUT_SECONDS)
                 else:
                     answer = result
                 self._apply_callback_answer(proposal, answer)

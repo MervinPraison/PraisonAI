@@ -9,7 +9,13 @@ import pytest
 from praisonaiagents.approval import ApprovalDecision, ApprovalRequest
 from praisonaiagents.approval.backends import CallbackBackend
 from praisonaiagents.approval.registry import ApprovalRegistry
-from praisonaiagents.approval.utils import explicit_approval, explicit_flag
+from praisonaiagents.approval.utils import explicit_approval
+
+
+@pytest.fixture(autouse=True)
+def isolate_approval_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praison"))
+    monkeypatch.chdir(tmp_path)
 
 
 def test_explicit_approval_rejects_denial_strings():
@@ -24,13 +30,6 @@ def test_explicit_approval_rejects_denial_strings():
     assert explicit_approval(None) is False
     assert explicit_approval("maybe") is False
     assert explicit_approval(object()) is False
-
-
-def test_explicit_flag_keeps_default_for_unknown_values():
-    assert explicit_flag("false", True) is False
-    assert explicit_flag("true", False) is True
-    assert explicit_flag(None, True) is True
-    assert explicit_flag("maybe", True) is True
 
 
 def test_approval_decision_coerces_string_denial():
