@@ -2,6 +2,8 @@
 Configuration validator with fail-fast validation and aggregated error reporting.
 """
 
+import os
+
 import yaml
 from pathlib import Path
 from typing import Dict, Any, List, Optional
@@ -210,6 +212,11 @@ class ConfigValidator:
         if resolve_tool is None:
             resolve_tool = self.tool_resolver.resolve
 
+        tools_py = Path(str(getattr(self.tool_resolver, "_tools_py_path", "tools.py")))
+        local_tools_off = os.environ.get("PRAISONAI_ALLOW_LOCAL_TOOLS", "").lower() != "true"
+        hint = (f" {tools_py.name} was not loaded: set PRAISONAI_ALLOW_LOCAL_TOOLS=true in the environment "
+                "(a project .env cannot set it).") if local_tools_off and tools_py.is_file() else ""
+
         for tool_name in tool_refs:
             try:
                 resolved = resolve_tool(tool_name)
@@ -223,7 +230,7 @@ class ConfigValidator:
                     else:
                         errors.append(
                             f"{file_prefix}Unknown tool '{tool_name}'. "
-                            f"Ensure it's properly installed or defined in your configuration."
+                            f"Ensure it's properly installed or defined in your configuration.{hint}"
                         )
             except Exception as e:
                 # Tool resolution failed

@@ -120,6 +120,22 @@ def test_config_validator_defaults_to_shared_resolver(tmp_path, monkeypatch):
     assert ConfigValidator(tool_resolver=explicit).tool_resolver is explicit
 
 
+@pytest.mark.parametrize("has_file,allowed,hinted", [
+    (True, None, True), (True, "true", False), (False, None, False)])
+def test_unknown_tool_error_names_the_switch_for_a_skipped_tools_py(tmp_path, monkeypatch, has_file, allowed, hinted):
+    from praisonai.config.validator import ConfigValidator
+    from praisonai.tool_resolver import ToolResolver
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_ALLOW_LOCAL_TOOLS", allowed or "false")
+    if has_file:
+        (tmp_path / "tools.py").write_text("def other(): pass\n")
+    result = ConfigValidator(ToolResolver()).validate_yaml_string(
+        "roles:\n  a: {role: r, goal: g, backstory: b, tools: [zz_local_only]}\n")
+    error, = [e for e in result.errors if "Unknown tool 'zz_local_only'" in e]
+    assert ("PRAISONAI_ALLOW_LOCAL_TOOLS=true in the environment" in error) is hinted
+
+
 def test_yaml_runner_accepts_tool_alias(tmp_path, monkeypatch):
     import yaml
 
