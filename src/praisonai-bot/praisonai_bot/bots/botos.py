@@ -401,28 +401,19 @@ class BotOS:
             if cand is not None and str(getattr(cand, "platform", "")).lower() == plat:
                 return cand
             return None
-        # Check ambiguity across BOTH bare and qualified registrations on ``plat``
-        # before returning a bare registration, so registering ``add_bot(a)`` and
-        # ``add_bot(b, account="work")`` fails closed on bare ``get_bot("telegram")``.
-        matches = []
+        # The unnamed registration is the platform's default, so ``telegram:<chat>``
+        # keeps reaching it after a named account is added. Named accounts alone
+        # resolve only when there is exactly one.
         direct = self._bots.get(plat)
         if direct is not None:
-            matches.append(direct)
-        matches.extend(
+            return direct
+        matches = [
             b for key, b in self._bots.items()
             if key.startswith(f"{plat}/")
-        )
+        ]
         if len(matches) == 1:
             return matches[0]
         return None
-
-    def _get_default_origin_bot(self, platform: str) -> Optional[Bot]:
-        """Resolve an unnamed receiving account by its exact registration,
-        falling back to a sole unambiguous platform bot for legacy origins."""
-        direct = self._bots.get(platform.lower())
-        if direct is not None:
-            return direct
-        return self.get_bot(platform)
 
     def _get_hook_runner(self) -> Any:
         """Resolve a HookRunner from the first registered bot's agent.

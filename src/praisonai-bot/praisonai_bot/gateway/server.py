@@ -337,10 +337,19 @@ class _ChannelBotOS:
                 )
             return None
 
+        # The exact channel name wins: ``telegram:<chat>`` keeps reaching the
+        # channel named "telegram" after a sibling such as "tg_work" is added.
+        bot = self._channel_bots.get(platform)
+        if bot is not None:
+            return bot
         plat_low = platform.lower()
-        # Check platform-level ambiguity BEFORE bare channel-name shortcuts so
-        # having both "telegram" and "tg_work" (both with platform="telegram")
-        # fails closed on bare "telegram" instead of picking the bare entry (#7863).
+        # Case-insensitive channel-name lookup mirrors the gateway's prior lookup
+        # so a configured "Telegram" resolves a "telegram" target and vice versa.
+        for name, candidate in self._channel_bots.items():
+            if name.lower() == plat_low:
+                return candidate
+        # No channel has that name: accept it as a platform only when a single
+        # channel runs on it, never guessing between accounts (#7863).
         plat_matches = [
             (name, candidate)
             for name, candidate in self._channel_bots.items()
@@ -355,15 +364,6 @@ class _ChannelBotOS:
                 names,
             )
             return None
-
-        bot = self._channel_bots.get(platform)
-        if bot is not None:
-            return bot
-        # Case-insensitive channel-name lookup mirrors the gateway's prior lookup
-        # so a configured "Telegram" resolves a "telegram" target and vice versa.
-        for name, candidate in self._channel_bots.items():
-            if name.lower() == plat_low:
-                return candidate
         if len(plat_matches) == 1:
             return plat_matches[0][1]
         return None

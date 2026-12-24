@@ -150,7 +150,7 @@ class TestSessionSourceAndBotOSMultiAccount:
         assert solo.sends == [("c1", "hello", None), ("c2", "direct", None)]
 
     @pytest.mark.asyncio
-    async def test_default_origin_is_distinct_from_bare_platform_lookup(self):
+    async def test_bare_platform_reaches_default_bot_beside_platform_named_account(self):
         default = _AccountBot("telegram", "default")
         named = _AccountBot("telegram", "named")
         botos = BotOS()
@@ -161,10 +161,13 @@ class TestSessionSourceAndBotOSMultiAccount:
 
         assert router.adapter_for(origin) is default
         assert await router.deliver("origin", "origin reply", origin) is True
-        assert await router.deliver("telegram:c1", "ambiguous") is False
+        assert await router.deliver("telegram:c1", "bare send") is True
         assert await router.deliver("telegram/telegram:c1", "named reply") is True
         assert await router.react("origin", "👍", "m1", origin) == ("ok", "telegram:c1")
-        assert default.sends == [("c1", "origin reply", None)]
+        assert default.sends == [
+            ("c1", "origin reply", None),
+            ("c1", "bare send", None),
+        ]
         assert named.sends == [("c1", "named reply", None)]
         assert default.reactions
         assert named.reactions == []
@@ -366,19 +369,20 @@ class TestReviewRegressionFixes:
         bot._attach_gateway_runtime(fake_adapter)
         assert fresh_session._account == "work-bot"
 
-    def test_bare_and_named_registrations_fail_closed_on_ambiguous_bare_lookup(self):
+    def test_bare_platform_name_keeps_reaching_channel_of_that_name(self):
         default_bot = _AccountBot("telegram", "default")
         work_bot = _AccountBot("telegram", "work")
 
         botos = BotOS()
         botos.add_bot(default_bot)
         botos.add_bot(work_bot, account="work")
-        assert botos.get_bot("telegram") is None
+        assert botos.get_bot("telegram") is default_bot
         assert botos.get_bot("telegram/work") is work_bot
         assert botos.get_bot("telegram/telegram") is default_bot
 
         gw_view = _ChannelBotOS({"telegram": default_bot, "tg_work": work_bot})
-        assert gw_view.get_bot("telegram") is None
+        assert gw_view.get_bot("telegram") is default_bot
+        assert gw_view.get_bot("Telegram") is default_bot
         assert gw_view.get_bot("telegram/telegram") is default_bot
         assert gw_view.get_bot("telegram/tg_work") is work_bot
         assert gw_view.get_bot("tg_work") is work_bot
@@ -518,7 +522,7 @@ class TestReviewRegressionFixes:
         assert ctx.account == ""
 
     @pytest.mark.asyncio
-    async def test_notification_gate_canonicalizes_sole_named_account_and_isolates_siblings(
+    async def test_notification_gate_uses_plain_chat_entry_unless_account_sets_its_own(
         self,
     ):
         sole = _AccountBot("telegram", "work")
@@ -544,7 +548,8 @@ class TestReviewRegressionFixes:
         )
         assert sole.sends and "secret payload" not in sole.sends[-1][1]
 
-        # Adding a sibling account must NOT let telegram/personal:100 borrow bare telegram:100.
+        # With siblings, telegram:100 covers the chat on every account except
+        # the one that has its own entry.
         personal = _AccountBot("telegram", "personal")
         botos.add_bot(personal, account="personal")
         router2 = DeliveryRouter(
@@ -555,10 +560,21 @@ class TestReviewRegressionFixes:
                     "telegram:100": {
                         "categories": ["agent_finished"],
                         "detail": "private",
-                    }
+                    },
+                    "telegram/personal:100": {
+                        "categories": ["agent_finished"],
+                        "detail": "detailed",
+                    },
                 },
             },
         )
+        assert (
+            await router2.deliver(
+                "telegram/work:100", "hidden payload", category="agent_finished"
+            )
+            is True
+        )
+        assert "hidden payload" not in sole.sends[-1][1]
         assert (
             await router2.deliver(
                 "telegram/personal:100", "visible payload", category="agent_finished"
@@ -642,15 +658,14 @@ class TestReviewRegressionFixes:
             "origin", "follow-up", origin
         )
         assert status == "ok"
-        assert resolved_target == "telegram/telegram:100"
+        assert resolved_target == "telegram:100"
         assert thread_id == "thread-default"
 
-        # Composing target:thread_id works for subsequent sends, while bare stays rejected.
+        # Composing target:thread_id works for subsequent sends.
         assert (
             await router.deliver(f"{resolved_target}:{thread_id}", "seeded reply")
             is True
         )
-        assert await router.deliver(f"telegram:100:{thread_id}", "ambiguous") is False
         assert default_bot.sends == [("100", "seeded reply", "thread-default")]
         assert work_bot.sends == []
 
@@ -987,3 +1002,99 @@ class TestReviewRegressionFixes:
         botos2._wire_outbound_messenger()
         assert default_signal._account == "+15559876543"
         assert default_sess._account is None
+
+
+class TestSecondAccountKeepsExistingSetup:
+    """Adding a second account must not change what the first one does."""
+
+    @staticmethod
+    def _gateway(*recipients):
+        default_bot = _AccountBot("telegram", "default")
+        work_bot = _AccountBot("telegram", "work")
+        gw = WebSocketGateway()
+        for name, bot in (("telegram", default_bot), ("tg_work", work_bot)):
+            bot._session = BotSessionManager(platform="telegram")
+            gw._channel_bots[name] = bot
+            gw._stamp_channel_account(bot, name)
+        router = DeliveryRouter(
+            _ChannelBotOS(gw._channel_bots),
+            notifications={
+                "defaults": {"categories": ["agent_finished"], "detail": "detailed"},
+                "recipients": {key: {"detail": "private"} for key in recipients},
+            },
+        )
+        return gw, router, default_bot, work_bot
+
+    @pytest.mark.asyncio
+    async def test_plain_platform_target_still_delivers(self):
+        gw, router, default_bot, work_bot = self._gateway()
+        assert await router.deliver("telegram:1", "daily brief") is True
+        assert default_bot.sends == [("1", "daily brief", None)]
+        assert work_bot.sends == []
+        assert gw._resolve_channel_bot("telegram") is default_bot
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("recipient", ["telegram:1", "account"])
+    @pytest.mark.parametrize("account", [None, "telegram", "tg_work"])
+    async def test_private_detail_applies_to_every_account(self, account, recipient):
+        if recipient == "account":
+            recipient = f"{account or 'telegram'}:1"
+        _, router, default_bot, work_bot = self._gateway(recipient)
+        origin = SessionSource(platform="telegram", channel_id="1", account=account)
+        assert await router.deliver(
+            "origin", "full result", origin, category="agent_finished"
+        )
+        bot = work_bot if account == "tg_work" else default_bot
+        assert len(bot.sends) == 1
+        assert "full result" not in bot.sends[0][1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("account", [None, "telegram", "tg_work"])
+    async def test_scheduled_result_keeps_private_detail(self, account):
+        from praisonaiagents.scheduler.models import DeliveryTarget
+
+        gw, router, default_bot, work_bot = self._gateway("telegram:1")
+        gw._delivery_router = router
+        assert await gw._deliver_scheduled_result(
+            DeliveryTarget(channel="telegram", channel_id="1", account=account),
+            "full result",
+        )
+        bot = work_bot if account == "tg_work" else default_bot
+        assert len(bot.sends) == 1
+        assert "full result" not in bot.sends[0][1]
+
+    @pytest.mark.parametrize("platform, sender", [
+        (None, "work"),
+        ("telegram/personal", "personal"),
+    ])
+    def test_subagent_result_returns_through_its_account(self, platform, sender):
+        from praisonaiagents.background.job_manager import get_job_manager
+        from praisonaiagents.session.context import (
+            clear_session_context,
+            set_session_context,
+        )
+        from praisonaiagents.tools.subagent_tool import create_subagent_tool
+
+        bots = {name: _AccountBot("telegram", name) for name in ("work", "personal")}
+        botos = BotOS()
+        for name, bot in bots.items():
+            botos.add_bot(bot, account=name)
+        tool = create_subagent_tool(
+            agent_factory=lambda **kw: SimpleNamespace(chat=lambda prompt: "job done"),
+            on_job_complete=lambda info: None,
+        )
+        ctx = set_session_context(platform="telegram", chat_id="1", account="work")
+        try:
+            kwargs = {"platform": platform} if platform else {}
+            job_id = tool["function"](
+                task="t", background=True, deliver="origin", **kwargs
+            )["job_id"]
+        finally:
+            clear_session_context(ctx)
+        jobs = get_job_manager()
+        jobs.get_result(job_id, timeout=5)
+
+        assert botos.on_background_job_complete(jobs.get_job_info(job_id)) is True
+        assert {n: len(b.sends) for n, b in bots.items()} == {
+            n: int(n == sender) for n in bots
+        }

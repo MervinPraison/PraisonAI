@@ -637,10 +637,6 @@ class DeliveryRouter:
                 if not bot_plat or str(bot_plat).lower() == platform.lower():
                     return bot
             return None
-        if receiving:
-            get_default_origin = getattr(self._botos, "_get_default_origin_bot", None)
-            if callable(get_default_origin):
-                return get_default_origin(platform)
         return self._botos.get_bot(platform)
 
     def _reusable_route_key(
@@ -1048,12 +1044,11 @@ class DeliveryRouter:
             if category is not None and self._notification_gate is not None:
                 recipient_key = f"{dead_key}:{channel_id}"
                 recipients = getattr(self._notification_gate, "_recipients", None)
-                if (
-                    isinstance(recipients, dict)
-                    and recipient_key not in recipients
-                    and self._lookup_bot(platform, None) is bot
-                ):
-                    for fallback_scope in (route_key, platform):
+                # An account-specific entry wins; otherwise the chat's plain
+                # ``platform:chat`` entry applies whichever account sends.
+                if isinstance(recipients, dict) and recipient_key not in recipients:
+                    channel_name = getattr(bot, "_channel_name", None)
+                    for fallback_scope in (route_key, channel_name, platform):
                         fallback_key = f"{fallback_scope}:{channel_id}"
                         if fallback_key != recipient_key and fallback_key in recipients:
                             recipient_key = fallback_key
