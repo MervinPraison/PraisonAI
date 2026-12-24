@@ -147,6 +147,16 @@ describe('guardrails', () => {
     expect(prompts().pop()).not.toContain('input');
   });
 
+  it('a list that does not start with true or false is a rejection, not a pass', async () => {
+    const task: TeamTask = new Task({
+      name: 't', description: 'Write.', agent: agent('W'), maxRetries: 1,
+      guardrails: () => ['failed', 'too short'],
+    });
+    expect(await new AgentTeam({ tasks: [task], ...quiet }).start()).toEqual(['']);
+    expect(task.status).toBe('failed');
+    expect(String(errors.mock.calls[0][0])).toContain('must return [passed, valueOrReason]');
+  });
+
   it('a second run starts again', async () => {
     let allow = false;
     const team = new AgentTeam({ tasks: [{ description: 'A.', agent: agent('A'), guardrails: () => (allow ? true : [false, 'no']) }], ...quiet });

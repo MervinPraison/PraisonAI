@@ -16,7 +16,9 @@ const REJECTED = 'Guardrail validation failed';
 function readVerdict(value: unknown): [boolean, unknown] {
     if (Array.isArray(value)) {
         const [ok, payload] = value;
-        return ok ? [true, payload] : [false, payload || REJECTED];
+        if (ok === true) return [true, payload];
+        // `['too short', 'no title']` is a list of problems, not a yes.
+        if (!ok) return [false, payload || REJECTED];
     }
     if (typeof value === 'boolean') return value ? [true, undefined] : [false, REJECTED];
     // Python's GuardrailResult, and the result this SDK's own Guardrail returns.
