@@ -81,6 +81,21 @@ describe('MarkdownReader fenced code', () => {
     expect(doc.content).not.toContain('code');
   });
 
+  it.each([
+    ['tab before the closing fence', ['> ```sh', '> # code', '>\t```']],
+    ['unclosed fence in a nested quote', ['> > ```sh', '> > # code', '>']],
+    ['closed fence in a nested quote', ['> > ```sh', '> > # code', '> > ```']],
+    ['quoted fence inside a longer block', ['~~~', '> ```', '# code', '~~~']],
+    ['quoted fence line as code', ['```', '> ```', '# code', '```']],
+  ])('keeps the quoted text after the block: %s', (_, block) => {
+    const doc = parse(...block, '> See [docs](http://docs).');
+
+    expect(doc.metadata.headers).toEqual([]);
+    expect(doc.metadata.links).toEqual(['http://docs']);
+    expect(doc.content).toMatch(/See docs\.$/);
+    expect(doc.content).not.toContain('code');
+  });
+
   it('does not close a fence on a shorter one', () => {
     expect(parse('~~~~', '~~~', '# code').metadata.headers).toEqual([]);
   });
