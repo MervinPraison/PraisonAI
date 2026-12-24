@@ -11,7 +11,9 @@ This is an internal module — end users import the concrete classes.
 from __future__ import annotations
 
 import logging
+import re
 import time
+from dataclasses import replace
 from typing import Any, Iterable, List, Optional, Set, Tuple, Union
 
 try:
@@ -94,6 +96,46 @@ def is_authorized_actor(
     if allowed_approvers is None:
         return True
     return actor is not None and str(actor) in allowed_approvers
+
+
+# Characters that a chat or a browser hides, drops or uses to reorder text.
+_HIDDEN = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f-\x9f\xad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff\ud800-\udfff"
+    r"\U000e0000-\U000e007f]"
+)
+
+
+def visible(value: Any) -> str:
+    """Return *value* as text, with hidden characters as escapes such as ``\\r``."""
+    return _HIDDEN.sub(lambda match: ascii(match[0])[1:-1], str(value))
+
+
+def format_arguments(request: Any, limit: int = 3900, escape=str) -> tuple[str, bool]:
+    """Return the tool arguments as a code block, and whether the request is deny-only.
+
+    A reviewer must be able to read everything they approve. If the block is over
+    *limit*, only its start is shown and the caller must neither offer nor accept an
+    approval. The default fits a Telegram message or a Discord embed (4096 characters).
+    """
+    # Indented, the further lines of a value can't pass for another argument.
+    lines = [visible(f"{key}: {value}").replace("\n", "\n  ") for key, value in request.arguments.items()]
+    # A ``` in a value must not end the code block.
+    text = "\n".join(lines).replace("``", "`\u200b`") or "(none)"
+    block = f"```\n{escape(text)}\n```"
+    # The two names are in the message as well. Telegram counts UTF-16 units.
+    counted = f"{request.tool_name}{request.agent_name or ''}{block}"
+    if len(counted.encode("utf-16-le", "surrogatepass")) // 2 <= limit:
+        return block, False
+    from praisonaiagents.bots.presentation import APPROVAL_TRUNCATED_NOTE
+    return f"```\n{escape(text[:500])}...\n```\n{APPROVAL_TRUNCATED_NOTE}", True
+
+
+def enforce_deny_only(decision: Any, deny_only: bool) -> Any:
+    """Turn an approval of a deny-only request, such as a typed "yes", into a denial."""
+    if deny_only and decision.approved:
+        from praisonaiagents.bots.presentation import APPROVAL_TRUNCATED_NOTE
+        return replace(decision, approved=False, reason=APPROVAL_TRUNCATED_NOTE)
+    return decision
 
 
 async def classify_with_llm(
