@@ -28,6 +28,7 @@
  * ```
  */
 
+import { checkModelRequest } from '../model-harness/guard';
 import { randomUUID } from '../utils/uuid';
 
 /**
@@ -212,6 +213,7 @@ export class AudioAgent {
         if (this.config.verbose) {
             console.log(`[AudioAgent] Speaking with ${this.config.provider}/${model}, voice: ${voice}`);
         }
+        checkModelRequest(`${this.config.provider}/${model}`);
 
         try {
             // Lazy import AI SDK
@@ -300,6 +302,7 @@ export class AudioAgent {
         if (this.config.verbose) {
             console.log(`[AudioAgent] Transcribing with ${this.config.provider}`);
         }
+        checkModelRequest(`${this.config.provider} transcription`);
 
         try {
             // Lazy import AI SDK
