@@ -123,6 +123,8 @@ await agent.chat('Why is the sky blue?');
 await agent.chat('Now explain it to a five-year-old.'); // remembers the first question
 ```
 
+An agent remembers everything said to it, so create one agent for each conversation.
+
 ### 5. Choose a Model
 
 Set `llm` on any agent. One team can mix providers, and a local model needs no API key.

@@ -2,31 +2,38 @@
 
 What changed in each release of the `praisonai` npm package.
 
-## 1.10.1 (not released yet)
+## 1.10.1 (2026-12-24, not released yet)
 
 This release makes the README and the main docs pages work as written, and
-stops options from failing silently.
+stops options from failing silently. Some of the corrections change what
+existing programs do: read [Behaviour changes](#behaviour-changes) before you
+upgrade.
 
 ### Agents
 
 - `maxTokens`, `reasoningEffort`, `seed` and parallel tool calls work. They used
-  to break every OpenAI request.
-- Tools work on GPT-5.5, GPT-5.6 and GPT-6 Sol. A model that needs OpenAI's
-  Responses API gives an error that says so.
+  to break OpenAI requests.
+- When a model takes tools only without reasoning, the request is sent again in
+  the form the model accepts. A model that needs OpenAI's Responses API gives an
+  error that says so.
 - `start()` and `stream()` remember the conversation, as `chat()` does.
-- An answer that was cut short, cancelled or failed is reported as such, never
-  as a complete or empty answer.
+- An answer that was cut short, blocked, cancelled or failed is reported as
+  such, never as a complete or empty answer. `lastStopReason` says which.
 - The model object or `Knowledge` object you pass to an Agent is the one it
   uses. An object it cannot use is an error that names the accepted kinds.
+- An Agent with `knowledge` finds texts that share words with the question, also
+  without an embedding model.
 - `verbose: false` prints nothing. A guardrail retry tells the model what was
   wrong. A retry after a rate limit does not run a finished tool again.
 - The approval backend you set is the one that is asked. `approval: true` in a
   program without a terminal refuses quickly instead of waiting.
+- An `LLMGuardrail` object can be given to an Agent directly.
 
 ### Teams, workflows and handoffs
 
 - `AgentTeam` accepts the exported `Task` and plain task objects.
-- Task guardrails, `context` and `outputFile` do their job.
+- Task options that were accepted but ignored now work: guardrails, `context`,
+  `outputFile`, `humanInput` and `shouldRun`.
 - Every step of a parallel loop sees its own item, and `loop()` runs as the docs
   show.
 - Each handoff has its own conversation, and its callbacks, timeout, depth
@@ -37,7 +44,8 @@ stops options from failing silently.
 - Tools written with zod 3 or zod 4 send their full parameters, including nested
   objects, choices and records.
 - Tools keep their parameters when the `ai` package (4, 5, 6 or 7) is installed.
-- `new MCP(url)` connects to streamable HTTP servers instead of hanging.
+- `new MCP(url)` connects to streamable HTTP servers instead of hanging, and
+  sends the `headers` you give it.
 - arXiv search finds papers for several words, quoted titles and field prefixes
   such as `cat:cs.AI`. These used to match nothing.
 
@@ -45,7 +53,9 @@ stops options from failing silently.
 
 - Your `apiKey` and `baseURL` are used for every provider, and names such as
   `ollama/llama3.2` work with a local server.
-- `allowModelRequests(false)` blocks every model call, including embeddings.
+- Google models accept `GOOGLE_API_KEY` or `GEMINI_API_KEY` with the AI SDK too.
+- `allowModelRequests(false)` blocks every model call, including embeddings,
+  images and audio.
 - Image analysis, video frames, transcription and speech reach the model and
   return real results.
 - `generateText` with tools, the agent loop, the route handler and the dev tools
@@ -70,13 +80,85 @@ stops options from failing silently.
 
 ### Behaviour changes
 
-<!-- To be completed from the merged changes before release. -->
+Each entry says what is different and what to do if you relied on the old way.
 
+**Agents**
+
+- `start()` and `stream()` remember earlier turns, so requests grow. Do not
+  share one Agent between visitors: create one per conversation. For unrelated
+  prompts, use a new Agent or call `clearHistory()`.
+- `llm`, `model`, `knowledge` or `approval` values that an Agent cannot use throw
+  when it is created or first used. They used to be ignored. In particular,
+  `knowledge: { vectorStore }` and `knowledge: { graphRag }` never had an effect.
+  Pass an object with a `search(query)` function instead.
+- An answer without any text because it hit the token limit is an error, and so
+  is a stream that breaks off. Catch `ModelAnswerError`, or raise `maxTokens`.
+- `approval: true` refuses when there is no terminal, also when input is piped in
+  (`echo y | node app.js`). Answer in code with `setApprovalBackend(...)`, or use
+  `createCLIApprovalPrompt({ input: process.stdin })` from `praisonai/ai`.
+- `verbose: false` no longer prints streamed text. Use `stream()` to show it.
+- A guardrail written as a rule blocks the answer when its judge fails or gives
+  no clear verdict. To let such answers through, use
+  `new LLMGuardrail({ ..., onError: 'warn' })`.
+
+**Teams, workflows and handoffs**
+
+- An answer that a task's guardrail or reviewer rejects is written again, 3 tries
+  in all. Then the task is `failed`, its result is `''` and the run stops. Nothing
+  is thrown, so check the task's `status`. `maxRetries` on the task sets the number
+  of tries; `0` throws at the first rejection.
+- A guardrail written as text is judged by a model, one extra call for each try. A
+  guardrail that returns `[true, 'text']` replaces the answer with that text.
+- `humanInput: true` waits for a person. Set an approval backend for programs
+  without a terminal, or the answer is refused.
+- A task with `context` or `dependsOn` gets only those results.
+- `outputFile` must be inside the working folder. To write elsewhere, set
+  `PRAISONAI_PROJECT_ROOT`.
+- Parallel branches and loops work on their own copy of the context, and an Agent
+  they share has one conversation per branch or item. Return what later steps
+  need.
+- A handoff's target sees a recent part of the caller's conversation and not its
+  own earlier turns. By default it has 300 seconds, a depth limit of 10 and no
+  cycles. Set `contextPolicy`, `timeoutSeconds`, `maxDepth` or `detectCycles` on
+  the handoff to change that.
+- To limit a target's tools, set `toolPolicy` on the handoff. When the model hands
+  over and nothing is set, the target keeps its own tools, as before.
+
+**Servers, tools and files**
+
+- AgentOS: a request without `session_id` stands alone. Send the same `session_id`
+  to continue a conversation. The 1,000 used most recently stay in
+  memory (`config.maxSessions`); give the agent a `db` to keep the rest.
+- `createRouteHandler({ agent })` treats every request as its own conversation and
+  answers in JSON. Send `messages` to continue a conversation, and set
+  `streaming: true` for a stream.
+- A tool whose parameters are not an object, or have a required field that JSON
+  cannot carry, throws when it is defined. Wrap the value in `z.object({ ... })`.
+- Sandbox: the default mode is `strict`, which runs one program without a shell,
+  so `*`, `~` and `cd` have no effect. Use `basic` if you need a shell. `$` and
+  line breaks are refused, and programs get only a small part of your
+  environment. Pass what they need in `env`.
+- Loading knowledge from a URL works for public addresses. For a server on your
+  own network, set `ALLOW_LOCAL_CRAWL=true`. This load does not use a proxy.
+- MCP server: request bodies over 10 MB are refused. Raise `maxBodyBytes` if yours
+  are larger.
+- Slack: requests more than 5 minutes old are refused. Keep the server's clock
+  right.
+- File cache: entries whose keys have special characters or are very long are
+  missed once after the upgrade. `keys()` returns the keys as you wrote them.
+
+**Models, media and package**
+
+- A missing image file, or a video without `ffmpeg` installed, is an error. It
+  used to give an invented answer.
+- `AudioAgent` no longer assumes English. Set `language` if the detection is
+  wrong.
+- The dev tools use port 4983, not 3001.
 - `embed()`, `embedding()` and `embeddings()` return a promise, so `await` them.
   They used to throw.
 - `aembed()` and `aembeddings()` now also use `dimensions`, `provider`,
-  `backend`, `maxRetries`, `headers` and `abortSignal`. Only `model` was used
-  before.
+  `backend`, `apiKey`, `baseUrl`, `maxRetries`, `headers` and `abortSignal`. Only
+  `model` was used before.
 - The arXiv tools and LangSmith delivery use Node's built-in `fetch`, which does
   not read `HTTPS_PROXY` by default. Behind a proxy, set `NODE_USE_ENV_PROXY=1`
   (Node 22.21 or later, or Node 24).

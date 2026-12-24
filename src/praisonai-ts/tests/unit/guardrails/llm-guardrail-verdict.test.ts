@@ -127,4 +127,15 @@ describe('over HTTP', () => {
     });
     await expect(agent.chat('hi')).rejects.toThrow(/could not be completed/);
   });
+
+  it('an LLMGuardrail given to an agent as it is asks its judge', async () => {
+    let verdict = '{"passed": true}';
+    const guard = new LLMGuardrail({ name: 'g', criteria: 'Be polite', complete: async () => verdict });
+    const agent = new Agent({
+      instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'dummy', baseURL, stream: false, verbose: false, guardrails: guard,
+    });
+    expect(await agent.chat('hi')).toBe('the answer');
+    verdict = '{"passed": false, "reasoning": "rude"}';
+    await expect(agent.chat('hi')).rejects.toThrow(/rude/);
+  });
 });
