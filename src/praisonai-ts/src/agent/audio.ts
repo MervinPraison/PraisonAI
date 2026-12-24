@@ -240,9 +240,8 @@ export class AudioAgent {
         } catch (error: any) {
             // Check for common issues
             if (error.message?.includes('Cannot find module')) {
-                throw new Error(
-                    `AI SDK not installed. Run: npm install ai @ai-sdk/${this.config.provider}`
-                );
+                const { getInstallHint } = await import('../llm/providers/ai-sdk/provider-map');
+                throw new Error(`AI SDK not installed. ${getInstallHint(this.config.provider)}`);
             }
             throw error;
         }
@@ -330,9 +329,8 @@ export class AudioAgent {
             };
         } catch (error: any) {
             if (error.message?.includes('Cannot find module')) {
-                throw new Error(
-                    `AI SDK not installed. Run: npm install ai @ai-sdk/${this.config.provider}`
-                );
+                const { getInstallHint } = await import('../llm/providers/ai-sdk/provider-map');
+                throw new Error(`AI SDK not installed. ${getInstallHint(this.config.provider)}`);
             }
             throw error;
         }

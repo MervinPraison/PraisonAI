@@ -190,7 +190,8 @@ async function resolveModel(modelString: string) {
         return providerModule.openai(modelId);
     }
   } catch (error: any) {
-    throw new Error(`Failed to load provider '${provider}': ${error.message}. Install with: npm install @ai-sdk/${provider}`);
+    const { getInstallHint } = await import('../llm/providers/ai-sdk/provider-map');
+    throw new Error(`Failed to load provider '${provider}': ${error.message}. ${getInstallHint(provider)}`);
   }
 }
 

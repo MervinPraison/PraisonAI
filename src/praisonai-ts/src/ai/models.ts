@@ -149,9 +149,9 @@ export async function getModel(model: ModelId): Promise<any> {
         return providerModule.openai(config.modelId);
     }
   } catch (error: any) {
+    const { getInstallHint } = await import('../llm/providers/ai-sdk/provider-map');
     throw new Error(
-      `Failed to load provider '${config.provider}': ${error.message}. ` +
-      `Install with: npm install @ai-sdk/${config.provider}`
+      `Failed to load provider '${config.provider}': ${error.message}. ${getInstallHint(config.provider)}`
     );
   }
 }
