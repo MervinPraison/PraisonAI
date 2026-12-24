@@ -16,7 +16,7 @@
  *                                 -> `currentHandoffChain` / `runWithHandoffChain`
  */
 
-import { estimateMessagesTokens } from '../context/policy';
+import { estimateMessageTokens } from '../context/policy';
 import { createAsyncStore, type AsyncStore } from './run-scope';
 
 // ============================================================================
@@ -63,6 +63,9 @@ function lastN<T>(items: readonly T[], n: number): T[] {
   return items.slice(Math.max(0, items.length - n));
 }
 
+/** What `estimateMessagesTokens` adds for the list itself. */
+const LIST_TOKENS = 3;
+
 /**
  * Trim a message list to `maxTokens` estimated tokens by dropping the oldest
  * messages first. With `preserveSystem` the `system` messages are never
@@ -81,15 +84,21 @@ function lastN<T>(items: readonly T[], n: number): T[] {
  * than Python rather than the same.
  */
 export function fitToTokenBudget<T>(messages: readonly T[], maxTokens: number, preserveSystem: boolean): T[] {
-  const kept = [...messages];
-  if (!(maxTokens > 0) || kept.length === 0) return kept;
+  if (!(maxTokens > 0)) return [...messages];
+  const tokensOf = (message: T) => estimateMessageTokens(message as Record<string, any>);
+  const isProtected = (message: T) => preserveSystem && isSystemMessage(message);
 
-  while (kept.length > 0 && estimateMessagesTokens(kept as Record<string, any>[]) > maxTokens) {
-    const index = kept.findIndex(message => !(preserveSystem && isSystemMessage(message)));
-    if (index === -1) break; // only protected messages remain
-    kept.splice(index, 1);
+  // Counted from the newest back, so a long conversation is not read in full.
+  let left = maxTokens - LIST_TOKENS;
+  for (const message of messages) if (isProtected(message)) left -= tokensOf(message);
+  let first = messages.length;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isProtected(messages[i])) continue;
+    left -= tokensOf(messages[i]);
+    if (left < 0) break;
+    first = i;
   }
-  return kept;
+  return messages.filter((message, i) => i >= first || isProtected(message));
 }
 
 /**

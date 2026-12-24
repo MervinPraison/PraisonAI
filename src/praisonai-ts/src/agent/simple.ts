@@ -4,7 +4,7 @@ import { isSchemaObject, toJsonSchema as convertSchema, toToolParameters } from 
 import { OpenAIService } from '../llm/openai';
 import { timerDelay } from '../utils/timers';
 import { Logger } from '../utils/logger';
-import { logErrorOnce } from '../utils/log-once';
+import { expectAbort, logErrorOnce } from '../utils/log-once';
 import type { ChatCompletionTool } from 'openai/resources/chat/completions';
 import type { DbAdapter, DbMessage, DbRun } from '../db/types';
 import type { LLMProvider } from '../llm/providers/types';
@@ -2813,21 +2813,23 @@ export class Agent {
     // One place to record what the agent produced, so `getResult()` cannot
     // drift away from the turn machinery as entry points are added. A turn
     // that throws leaves the previous result in place rather than clearing it.
-    const link = linkAbortSignal(signal ?? this.signal);
+    const source = signal ?? this.signal;
+    // Without a signal nothing can cancel the run, so there is nothing to follow.
+    const link = source && linkAbortSignal(source);
     this.lastStopReason = null;
     try {
       const result = await Logger.duringRun(this.verbose, () =>
-        this.runTurnUnrecorded(prompt, previousResult, onToken, link.signal, onEvent, options));
+        this.runTurnUnrecorded(prompt, previousResult, onToken, link?.signal, onEvent, options));
       this._lastResult = result;
       return result;
     } catch (error) {
       // The model call itself was fine, or never made: a guardrail, rule, hook or reflection ended the run.
       if (!this.lastStopReason || this.lastStopReason === 'completed') {
-        this.lastStopReason = link.signal.aborted ? 'cancelled' : 'error';
+        this.lastStopReason = link?.signal.aborted ? 'cancelled' : 'error';
       }
       throw error;
     } finally {
-      link.unlink();
+      link?.unlink();
     }
   }
 
@@ -3854,7 +3856,11 @@ export class Agent {
       // billing) rather than running to completion detached.
       cancelled = true;
       controller.unlink();
-      controller.abort();
+      if (!controller.signal.aborted) {
+        controller.abort();
+        // Not reading on is a choice, not a failure to report.
+        expectAbort(controller.signal.reason);
+      }
     }
   }
 
