@@ -175,4 +175,78 @@ def test_code_command_wires_auto_title(project):
 
     src = inspect.getsource(code_cmd._run_print_code)
     assert "maybe_auto_title_session" in src
-    assert "maybe_auto_title_session(resolved_session)" in src
+    assert "maybe_auto_title_session(resolved_session, background=True)" in src
+
+
+def test_background_title_does_not_wait_for_the_model(project, monkeypatch):
+    """A one-shot run hands the request to a detached process and returns."""
+    from praisonai_code.cli.state import project_sessions
+    from praisonai_code.cli.utils import detached
+    import praisonaiagents.session.title as title_mod
+
+    async def _fake(*a, **k):  # pragma: no cover
+        raise AssertionError("the foreground must not call the model")
+
+    spawned = []
+    monkeypatch.setattr(title_mod, "generate_title_async", _fake)
+    monkeypatch.setattr(
+        detached, "spawn_detached_python",
+        lambda code, *args: spawned.append(args) or True,
+    )
+
+    _store("sess-bg", ["hi", "hello"])
+    assert project_sessions.maybe_auto_title_session("sess-bg", background=True) is None
+    assert spawned == [("sess-bg", "")]
+
+    # Nothing is started for a session that already has a title.
+    project_sessions.get_project_session_store().rename_session("sess-bg", "Mine")
+    project_sessions.maybe_auto_title_session("sess-bg", background=True)
+    assert len(spawned) == 1
+
+
+def test_background_title_runs_here_when_no_process_can_start(project, monkeypatch):
+    from praisonai_code.cli.state import project_sessions
+    from praisonai_code.cli.utils import detached
+    import praisonaiagents.session.title as title_mod
+
+    async def _fake(*a, **k):
+        return "A Title"
+
+    monkeypatch.setattr(title_mod, "generate_title_async", _fake)
+    monkeypatch.setattr(detached, "spawn_detached_python", lambda *a: False)
+
+    _store("sess-nospawn", ["hi", "hello"])
+    assert project_sessions.maybe_auto_title_session("sess-nospawn", background=True) == "A Title"
+
+
+def test_title_does_not_bring_back_a_deleted_session(project, monkeypatch):
+    from praisonai_code.cli.state import project_sessions
+    import praisonaiagents.session.title as title_mod
+
+    store = _store("sess-gone", ["hi", "hello"])
+
+    async def _fake(*a, **k):
+        store.delete_session("sess-gone")
+        return "Too Late"
+
+    monkeypatch.setattr(title_mod, "generate_title_async", _fake)
+    assert project_sessions.maybe_auto_title_session("sess-gone") is None
+    assert not store.session_exists("sess-gone")
+
+
+def test_detached_python_ignores_modules_in_the_working_directory(tmp_path, monkeypatch):
+    """A user's own json.py must not run in, or break, the background process."""
+    import time
+    from praisonai_code.cli.utils.detached import spawn_detached_python
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "json.py").write_text("raise RuntimeError('shadowed')")
+    done = tmp_path / "done.txt"
+    assert spawn_detached_python(
+        "import json, pathlib; pathlib.Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))",
+        str(done), "a b",
+    )
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not (done.exists() and done.read_text()):
+        time.sleep(0.02)
+    assert done.read_text() == '["a b"]'

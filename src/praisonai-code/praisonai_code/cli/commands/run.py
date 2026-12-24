@@ -3213,7 +3213,7 @@ def _record_session_usage(session_id, model, output, *, suppress_info: bool = Fa
     # Auto-title the session from its first exchange when unnamed so
     # `session list`/resume show meaningful names (Issue #5141). Best-effort.
     try:
-        maybe_auto_title_session(session_id)
+        maybe_auto_title_session(session_id, background=True)
     except Exception:
         pass
 

@@ -778,6 +778,8 @@ def maybe_auto_title_session(
     session_id: str,
     project_path: Optional[str] = None,
     explicit_title: bool = False,
+    *,
+    background: bool = False,
 ) -> Optional[str]:
     """Auto-generate a human-readable title after the first CLI exchange.
 
@@ -787,8 +789,12 @@ def maybe_auto_title_session(
     given (``explicit_title``), or before the first user↔assistant pair lands.
 
     Best-effort: any failure degrades silently to the existing id/agent-name
-    fallback and never blocks or errors the run. Returns the generated title
-    when one was set, else ``None``.
+    fallback and never errors the run. Returns the generated title when one was
+    set, else ``None``.
+
+    ``background=True`` leaves the model request to a detached process, so a
+    one-shot command can exit right after its answer; it returns ``None``.
+    Until the title lands, listings show their usual untitled fallback.
     """
     if not session_id or explicit_title:
         return None
@@ -815,6 +821,17 @@ def maybe_auto_title_session(
     user_msg, assistant_msg = _first_exchange(history)
     if not user_msg or not assistant_msg:
         return None
+
+    if background:
+        from ..utils.detached import spawn_detached_python
+
+        if spawn_detached_python(
+            "from praisonai_code.cli.state.project_sessions import "
+            "maybe_auto_title_session as title; title(sys.argv[1], sys.argv[2] or None)",
+            session_id,
+            project_path or "",
+        ):
+            return None
 
     try:
         from praisonaiagents.session.title import generate_title_async
@@ -849,8 +866,11 @@ def maybe_auto_title_session(
         if title and title.strip():
             # Re-check under the freshest read: a manual `rename_session` from
             # another process may have landed while the model request was in
-            # flight. Never clobber a user-chosen title with a generated one.
+            # flight. Never clobber a user-chosen title with a generated one,
+            # nor bring back a session that was deleted meanwhile.
             try:
+                if not store.session_exists(session_id):
+                    return None
                 latest = store.get_session(session_id)
                 latest_title = dict(getattr(latest, "metadata", {}) or {}).get("title")
                 if isinstance(latest_title, str) and latest_title.strip():
