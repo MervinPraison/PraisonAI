@@ -771,7 +771,8 @@ class RulesManager:
 
         if previous_rules != self._rules:
             self._revision += 1
-        self._source_stats = self._collect_source_stats()
+        # Snapshot only paths we read; full tree scan stays in is_stale().
+        self._source_stats = self._snapshot_loaded_source_stats()
         self._log(f"Loaded {len(self._rules)} rules total")
 
     @staticmethod
@@ -801,14 +802,23 @@ class RulesManager:
             if child.is_file():
                 self._note_rule_file(entries, child)
 
-    def _collect_source_stats(self) -> Dict[str, tuple]:
-        """Cheap snapshot of on-disk rule sources (mtime + size only)."""
+    def _snapshot_loaded_source_stats(self) -> Dict[str, tuple]:
+        """Stats for files actually loaded (no discovery tree walk)."""
         entries: Dict[str, tuple] = {}
         for rule in self._rules.values():
             if rule.file_path:
                 self._note_rule_file(entries, rule.file_path)
         for import_path in self._import_paths:
             self._note_rule_file(entries, import_path)
+        for path in self._extra_rule_files:
+            candidate = Path(path)
+            if candidate.is_absolute() and candidate.is_file():
+                self._note_rule_file(entries, candidate)
+        return entries
+
+    def _collect_source_stats(self) -> Dict[str, tuple]:
+        """Cheap snapshot of on-disk rule sources (mtime + size only)."""
+        entries = self._snapshot_loaded_source_stats()
 
         workspace = _resolve(self.workspace_path)
         git_root = self._find_git_root()
