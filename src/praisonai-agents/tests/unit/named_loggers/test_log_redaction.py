@@ -4,6 +4,7 @@ import importlib
 import io
 import json
 import logging
+import subprocess
 import sys
 import threading
 from unittest.mock import AsyncMock, MagicMock
@@ -411,6 +412,23 @@ def test_unreadable_parts_do_not_stop_the_masking(kind, notes, caplog, registere
     record = caplog.records[-1]
     assert registered not in logging.Formatter().format(record)
     assert record.extra_data == {"k": "[REDACTED]"}
+
+
+@pytest.mark.parametrize("exc_info", [(), (None, None, None), False])
+def test_a_record_without_an_error_is_logged(exc_info, caplog):
+    get_logger("log_redaction_test").error("failed", exc_info=exc_info)
+    assert caplog.records[-1].getMessage() == "failed"
+
+
+def test_a_record_made_while_python_stops_is_logged():
+    code = (
+        "import logging; logging.basicConfig(); from praisonaiagents._logging import get_logger\n"
+        "class Client:\n"
+        "    def __del__(self, log=get_logger('client')): log.warning('client not closed')\n"
+        "client = Client()\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert "client not closed" in done.stderr and "ImportError" not in done.stderr
 
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="exception groups")

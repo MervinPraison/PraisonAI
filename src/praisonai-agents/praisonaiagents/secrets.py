@@ -385,7 +385,7 @@ def _get_credential_shape_re():
 _URL_PASSWORD_PATTERN = r"""(://([^\s/?#:"`<>\[\]]*):)([^\s/?#"`<>\[\]]+)(?=@(?!sha256:))"""
 # What stands there in an example. Any other word or symbols can be a real password.
 _URL_PLACEHOLDER_PATTERN = (
-    r"(?i)[*.\u2026\u2022_-]+|\{.*\}|%[srd]|%\(\w+\)s|\$[a-z_]+|\$[{(].*|[,)\]}]?\\n.*|x{3,}|your[_-].*"
+    r"(?i)[*.\u2026\u2022-]+|\{.*\}|%[srd]|%\(\w+\)s|\$(?-i:\d|[A-Z_][A-Z\d_]*|[a-z_]+)|\$[{(].*|[,)\]}]?\\n.*|x{3,}|your[_-].*"
     r"|password|passwd|pass|pwd|secret|token|key|api[_-]?key|redacted|placeholder"
 )
 _LOCAL_HOST_PATTERN = r"(?i)(?:localhost|127\.0\.0\.1|\[::1\])(?![\w-]|\.\w)"
@@ -393,7 +393,8 @@ _LOCAL_HOST_PATTERN = r"(?i)(?:localhost|127\.0\.0\.1|\[::1\])(?![\w-]|\.\w)"
 # ``name=value`` / ``"name": "value"`` where the name ENDS in a credential word,
 # so ``max_tokens`` and ``token_count`` do not match. A quoted value runs to its
 # closing quote, or to the end of the line if the text was cut off. A type may
-# stand between: ``name: Optional[str] = "value"``.
+# stand between: ``name: Optional[str] = "value"``. A bare value may be a URL
+# whose password is masked already.
 _ASSIGNMENT_PATTERN = r"""(?ix)
     (?P<key> pass(?:word|wd|phrase|code) | pwd | secret | token | authorization
         | (?:api|access|secret|private|signing|encryption|account|master|auth)[ _-]?key )
@@ -403,7 +404,7 @@ _ASSIGNMENT_PATTERN = r"""(?ix)
         (?:(?:Bearer|Basic|Token|Digest|ApiKey)[ \t]+)? (?:[bruf]{1,2}(?=["']))? )
     (?: (?P<q>["']) (?P<quoted>(?:(?!(?P=q))[^\\\r\n]|\\.)*) (?:(?P=q)|(?=[\\\r\n]|\Z))
       | (?P<eq>\\{1,3}["']) (?P<escaped>[^\r\n]*?) (?:(?P=eq)|(?=[\r\n]|\Z))
-      | (?P<bare>[^\s"'`<>,;&()\[\]{}\\=][^\s"'`<>,;&()\[\]{}\\]*) )"""
+      | (?P<bare>[^\s"'`<>,;&()\[\]{}\\=](?:[^\s"'`<>,;&()\[\]{}\\]|(?<=:)\[REDACTED\](?=@))*) )"""
 
 # Values that stand for a credential: empty, a template, a variable or a type.
 # Also what follows a string that ends in ``password: "``, such as ``", 5]``.
@@ -449,7 +450,7 @@ def _mask_url_password(match) -> str:
     import re
 
     user, password, text, rest = match[2], match[3], match.string, ""
-    opened = re.search(r"(?:\A|\W)'([^'\n]*)\Z", text[max(0, match.start() - 200):match.start()])
+    opened = re.search(r"(?:\A|\W)[A-Za-z]{0,2}'([^'\n]*)\Z", text[max(0, match.start() - 200):match.start()])
     end = opened and re.search("'" if re.fullmatch(r"[\w+.:-]*", opened[1]) else r"'(?=[^\w@])",
                                user + ":" + password)
     if end:  # The text around the URL is in single quotes: the URL ends at the closing one.

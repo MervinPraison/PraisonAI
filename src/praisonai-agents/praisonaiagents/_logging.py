@@ -420,12 +420,14 @@ def _redact_exception(record: logging.LogRecord) -> None:
     try:
         text = logging.Formatter().formatException(masked_info or record.exc_info)
         if not masked_info:
-            if in_errors:  # without the margin of a group, which cuts a value of many lines
-                text = _mask(re.sub(r"(?m)^ *\| ", "", text))
+            if in_errors:
+                if "+---------------- 1 ----" in text:  # the margin of a group cuts a value of many lines
+                    text = re.sub(r"(?m)^ *\| ", "", text)
+                text = _mask(text)
             else:
                 text = redact_outbound(text)
     except Exception:
-        text = f"{record.exc_info[0].__name__}: <unreadable>"
+        text = f"{getattr(record.exc_info[0], '__name__', 'Error')}: <unreadable>"
     # Formatters print the cached text rather than exc_info.
     record.exc_info, record.exc_text = masked_info, text
 
@@ -436,8 +438,10 @@ def _redact_record(record: logging.LogRecord) -> bool:
     Provider and tool errors can echo an API key. Records without a credential
     pass through untouched.
     """
-    from .secrets import redact_outbound
-
+    try:
+        from .secrets import redact_outbound
+    except ImportError:  # Python is shutting down
+        return True
     try:
         message = record.getMessage()
         masked = _mask(message)
@@ -445,11 +449,11 @@ def _redact_record(record: logging.LogRecord) -> bool:
             record.msg, record.args = masked, ()
     except Exception:
         pass  # a malformed record is reported by its handler, as usual
-    if isinstance(record.exc_info, tuple) and record.exc_info[0] is not None:
+    if isinstance(record.exc_info, tuple) and len(record.exc_info) == 3 and record.exc_info[0] is not None:
         _redact_exception(record)
-    if record.stack_info:
-        record.stack_info = redact_outbound(record.stack_info)
     try:
+        if record.stack_info:
+            record.stack_info = redact_outbound(record.stack_info)
         extra = getattr(record, "extra_data", None)
         if extra:
             masked_extra = _mask_values(extra)
