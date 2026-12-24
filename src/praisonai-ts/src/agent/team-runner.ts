@@ -108,25 +108,26 @@ export function runOrder(entries: readonly RunnerEntry[]): number[] {
   // Iterative depth-first walk, so a long chain cannot exhaust the stack.
   const order: number[] = [];
   const state = new Map<number, 'open' | 'done'>();
+  const stack: Array<{ index: number; waitsFor: readonly Task[]; seen: number }> = [];
+  const open = (index: number): void => {
+    state.set(index, 'open');
+    stack.push({ index, waitsFor: dependenciesOf(entries[index]), seen: 0 });
+  };
   for (const root of asGiven) {
     if (state.has(root)) continue;
-    const stack = [root];
+    open(root);
     while (stack.length > 0) {
-      const index = stack[stack.length - 1];
-      if (state.get(index) === 'done') { stack.pop(); continue; }
-      state.set(index, 'open');
-      const next = dependenciesOf(entries[index])
-        .map((dependency) => byTask.get(dependency))
-        .find((i): i is number => i !== undefined && i !== index && state.get(i) !== 'done');
-      if (next === undefined) {
-        state.set(index, 'done');
-        order.push(index);
+      const top = stack[stack.length - 1];
+      if (top.seen === top.waitsFor.length) {
+        state.set(top.index, 'done');
+        order.push(top.index);
         stack.pop();
-      } else if (state.get(next) === 'open') {
-        return asGiven;
-      } else {
-        stack.push(next);
+        continue;
       }
+      const next = byTask.get(top.waitsFor[top.seen++]);
+      if (next === undefined || next === top.index || state.get(next) === 'done') continue;
+      if (state.get(next) === 'open') return asGiven;
+      open(next);
     }
   }
   return order;

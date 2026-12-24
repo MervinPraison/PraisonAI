@@ -9,6 +9,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { Agent, AgentTeam, Task, type TeamTask } from '../../../src/index';
+import { runOrder } from '../../../src/agent/team-runner';
 import { ApprovalManager, getApprovalManager, setApprovalManager } from '../../../src/ai/tool-approval';
 import { Logger } from '../../../src/utils/logger';
 
@@ -307,6 +308,19 @@ describe('chosen context', () => {
     expect(await new AgentTeam({ tasks: [last, first], ...quiet }).start()).toEqual(['answer2', 'answer1']);
     expect(prompts()[0]).toMatch(/^Do one\./);
     expect(prompts()[1]).toContain('answer1');
+  });
+
+  it('looks at a long dependency list once, not again after each task in it', () => {
+    let reads = 0;
+    const others = Array.from({ length: 50 }, (_, i) => new Task({ name: `t${i}`, description: 'x' }) as TeamTask);
+    const last: TeamTask = new Task({ name: 'last', description: 'x' });
+    const order = runOrder([
+      { task: last, get dependencies() { reads += 1; return others; } },
+      ...others.map((task) => ({ task })),
+    ]);
+    expect(order).toEqual([...others.map((_, i) => i + 1), 0]);
+    expect(reads).toBe(1);
+    expect(runOrder([{ task: last, dependencies: [others[0]] }, { task: others[0], dependencies: [last] }])).toEqual([0, 1]);
   });
 
   it('without a choice a task still gets the previous answer', async () => {
