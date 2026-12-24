@@ -3480,7 +3480,9 @@ export class Agent {
               // the loop.
               if (outputSchema) {
                 const structured = await backend.generateObject({
-                  messages,
+                  // Without the draft just added: Claude refuses a structured
+                  // request that ends with an assistant message.
+                  messages: messages.slice(0, -1),
                   schema: outputSchema,
                   temperature,
                   signal: abortSignal,

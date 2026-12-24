@@ -45,4 +45,24 @@ describe('structured output schemas', () => {
     const agent = new Agent({ instructions: 'x', apiKey: 'k', outputSchema: z.object({ city: z.string() }) as any });
     expect((agent as any).getResponseFormat().json_schema.schema).toMatchObject(plain);
   });
+
+  it('asks for the object after the tool results, not after an answer of its own', async () => {
+    const agent = new Agent({
+      instructions: 'x', llm: 'anthropic/claude-haiku-4-5', verbose: false, outputSchema: plain, stream: false,
+      tools: [function weather(city: string) { return `sunny in ${city}`; }],
+    });
+    const answers = [
+      { text: '', toolCalls: [{ id: 'c1', type: 'function', function: { name: 'weather', arguments: '{"city":"Paris"}' } }] },
+      { text: 'It is sunny.' },
+    ];
+    const generateObject = jest.fn(async (_options: any) => ({ object: { city: 'Paris' } }));
+    jest.spyOn(agent as any, 'getBackend').mockResolvedValue({
+      generateText: async () => answers.shift(), generateObject,
+    });
+
+    expect(await agent.start('Weather?')).toBe('{"city":"Paris"}');
+    const roles = generateObject.mock.calls[0][0].messages.map((message: any) => message.role);
+    // Claude refuses a structured request that ends with an assistant message.
+    expect(roles).toEqual(['system', 'user', 'assistant', 'tool']);
+  });
 });
