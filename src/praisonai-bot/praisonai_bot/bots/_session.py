@@ -2367,8 +2367,9 @@ class BotSessionManager:
                             updated_history = agent.chat_history
                         except Exception as exc:
                             # N4: persist the failed inbound message before bubbling.
-                            # Skip DLQ for timeout exceptions to prevent infinite retry loops
-                            if self._dlq is not None and not isinstance(exc, BotRunTimeout):
+                            # Skip DLQ for timeout exceptions to prevent infinite retry loops,
+                            # and for a turn that was stopped: its tools may have run.
+                            if self._dlq is not None and not isinstance(exc, (BotRunTimeout, InterruptedError)):
                                 try:
                                     from ._dlq import enqueue_inbound
 
