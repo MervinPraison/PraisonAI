@@ -84,13 +84,117 @@ def test_missing_policy_means_deny_when_the_allow_list_is_emptied():
     assert runs["alice"].reasons == ["access_revoked"]
 
 
-def test_only_allowed_users_admits_a_sender():
-    """Channels admit senders from ``allowed_users``, so only leaving it counts."""
-    gw, runs = _gateway_with_runs("alice")
-    listed, unlisted = _cfg(allowed_users=["alice"]), _cfg(allowlist=["alice"])
-    assert gw._stop_revoked_runs(unlisted, listed) == 0
-    assert gw._stop_revoked_runs(listed, unlisted) == 1
+@pytest.mark.parametrize("platform, sender", [
+    ("telegram", "alice"), ("slack", "alice"), ("discord", "alice"), ("email", "a@x.example"),
+    ("agentmail", "a@x.example"), ("whatsapp", "15550001"), ("signal", "+15550001"),
+])
+def test_allowlist_admits_like_allowed_users(platform, sender):
+    gw, runs = _gateway_with_runs(sender)
+    users = _cfg(platform=platform, allowed_users=[sender])
+    allowlist = _cfg(platform=platform, allowlist=[sender])
+    assert gw._stop_revoked_runs(users, allowlist) == gw._stop_revoked_runs(allowlist, users) == 0
+    other = _cfg(platform=platform, allowlist=["15550009"])
+    assert gw._stop_revoked_runs(allowlist, other) == 1
+    assert runs[sender].reasons == ["access_revoked"]
+
+
+OPEN, UUID = {}, "9b2f0c1e-0000-4000-8000-00000000000a"
+
+
+@pytest.mark.parametrize("old, new, stopped", [
+    (OPEN, {"unknown_user_policy": "deny"}, 1),
+    (OPEN, {"allowed_users": "${UNSET_USERS}"}, 1),
+    (OPEN, {"allowed_users": [""]}, 1),
+    (OPEN, {"allowed_users": ["*"]}, 1),
+    (OPEN, {"allowlist": ["15550009"]}, 1),
+    (OPEN, {"allowlist": ["+1 555-0001"]}, 0),
+    (OPEN, {"unknown_user_policy": "deny", "owner_user_id": "+1 555-0001"}, 0),
+    (OPEN, {"blocklist": ["+1 555-0001"]}, 1),
+    (OPEN, {"blocklist": "15550009, +1 (555) 0001"}, 1),
+    ({"blocklist": ["15550001"]}, {"blocklist": ["+1 555-0001"]}, 0),
+    ({"allowed_users": ["15550001"]}, OPEN, 0),
+    ({"allowed_users": ["15550001"]}, {"allowed_users": ["+1 555-0001"], "allowed_channels": ["g1"]}, 0),
+    ({"allowed_channels": ["15550001"]}, {"allowed_users": ["15550001"], "allowed_channels": ["g1"]}, 0),
+    ({"allowed_channels": ["15550001"]}, {"allowed_channels": ["15550009"]}, 1),
+])
+@pytest.mark.parametrize("platform, mode, sender", [
+    ("whatsapp", "cloud", "15550001"), ("signal", "", "+15550001"),
+    ("whatsapp", "web", "15550001:3@s.whatsapp.net"),
+])
+def test_phone_channels_follow_every_access_setting(platform, mode, sender, old, new, stopped):
+    gw, _ = _gateway_with_runs(sender)
+    same = {"platform": platform, "mode": mode}
+    if mode == "web":  # answers only its own account until it is opened
+        old, new = ({"respond_to_all": True} if cfg is OPEN else cfg for cfg in (old, new))
+    assert gw._stop_revoked_runs(_cfg(**same, **old), _cfg(**same, **new)) == stopped
+
+
+def test_signal_judges_a_run_by_every_id_of_its_sender():
+    gw, _ = _gateway_with_runs("+15550001")
+    gw._channel_bots["tg"]._sender_ids = {"+15550001": ("+15550001", UUID)}
+    by_uuid, by_number = _signal(UUID), _signal("+15550001")
+    assert gw._stop_revoked_runs(by_uuid, by_number) == gw._stop_revoked_runs(by_number, by_uuid) == 0
+    assert gw._stop_revoked_runs(by_uuid, _signal("+15550009")) == 1
+    assert gw._stop_revoked_runs(by_uuid, _cfg(platform="signal", blocklist=[UUID])) == 1
+
+
+def test_signal_records_the_ids_of_an_admitted_sender():
+    from praisonai_bot.bots.signal import SignalBot
+
+    bot = SignalBot()
+    asyncio.run(bot._handle_envelope({
+        "source": "+15550001", "sourceUuid": UUID, "dataMessage": {"message": "hi"}}))
+    assert set(bot._sender_ids["+15550001"]) == {"+15550001", UUID}
+
+
+def test_whatsapp_web_group_runs_follow_the_group_rule():
+    def web(**channel):
+        return _cfg(platform="whatsapp", mode="web", **channel)
+
+    sender = "15550001@s.whatsapp.net"
+    gw, runs = _gateway_with_runs(sender)
+    session = gw._channel_bots["tg"]._session
+    session._run_origins[id(runs[sender])] = (runs[sender], sender, "g1@g.us")
+    old = web(allowed_users=["15550001"], allowed_channels=["g1@g.us"])
+    assert gw._stop_revoked_runs(old, web(allowlist=["15550001"], allowed_channels=["g1@g.us"])) == 0
+    assert gw._stop_revoked_runs(old, web(allowed_users=["15550009"], allowed_channels=["g1@g.us"])) == 1
+    assert gw._stop_revoked_runs(old, web(allowed_users=["15550001"], allowed_channels=["g2@g.us"])) == 1
+
+
+def test_whatsapp_web_keeps_runs_in_the_accounts_own_chat_only():
+    own = "15557777@s.whatsapp.net"
+    gw, runs = _gateway_with_runs(own, "15557777:2@s.whatsapp.net")
+    gw._channel_bots["tg"]._own_chats = {own}  # the other run answers in a friend's chat
+    same = {"platform": "whatsapp", "mode": "web"}
+    assert gw._stop_revoked_runs(_cfg(**same, respond_to_all=True), _cfg(**same)) == 1
+    assert runs[own].reasons == []
+    assert gw._stop_revoked_runs(_cfg(**same), _cfg(**same, blocklist=["15557777"])) == 2
+
+
+def test_whatsapp_web_pairings_are_looked_up_by_number():
+    sender = "15550001@s.whatsapp.net"
+    gw, _ = _gateway_with_runs(sender, paired=[("15550001", "whatsapp")])
+    same = {"platform": "whatsapp", "mode": "web"}
+    assert gw._stop_revoked_runs(
+        _cfg(**same, allowed_users=["15550001"]), _cfg(**same, unknown_user_policy="deny")) == 0
+
+
+@pytest.mark.parametrize("platform", ["telegram", "slack", "discord"])
+def test_a_chat_that_leaves_allowed_channels_stops_its_runs(platform):
+    gw, runs = _gateway_with_runs("alice", "bob")
+    session = gw._channel_bots["tg"]._session
+    for user, chat in ("alice", "c1"), ("bob", "c2"):
+        session._run_origins[id(runs[user])] = (runs[user], user, chat)
+    same = {"platform": platform, "allowed_users": ["alice", "bob"]}
+    both, one = _cfg(**same, allowed_channels=["c1", "c2"]), _cfg(**same, allowed_channels=["c2"])
+    assert gw._stop_revoked_runs(one, both) == gw._stop_revoked_runs(both, _cfg(**same)) == 0
+    assert gw._stop_revoked_runs(both, one) == 1
     assert runs["alice"].reasons == ["access_revoked"]
+
+
+def test_blocklist_spelling_follows_the_platform():
+    gw, _ = _gateway_with_runs("U1")
+    assert gw._stop_revoked_runs(_cfg(platform="slack"), _cfg(platform="slack", blocklist="u1")) == 1
 
 
 @pytest.mark.parametrize(
@@ -148,7 +252,7 @@ def test_owner_is_exempt_only_where_the_message_handler_exempts_them(platform, s
 
 
 @pytest.mark.parametrize(
-    "platform", ["whatsapp", "webhook", "linear", "local", "some_plugin"]
+    "platform", ["webhook", "linear", "local", "some_plugin"]
 )
 def test_platforms_that_ignore_the_lists_keep_runs(platform):
     gw, runs = _gateway_with_runs("alice")
@@ -165,10 +269,12 @@ def test_platforms_that_ignore_the_lists_keep_runs(platform):
 @pytest.mark.parametrize(
     "old, new, stopped",
     [
-        # WhatsApp admits everyone and Telegram does not, whatever WhatsApp's keys say.
+        # WhatsApp is open until its keys say otherwise; Telegram is not.
         (dict(platform="whatsapp"), dict(platform="telegram"), ["stranger"]),
         (dict(platform="telegram", unknown_user_policy="allow"),
-         dict(platform="whatsapp", unknown_user_policy="deny"), []),
+         dict(platform="whatsapp"), []),
+        (dict(platform="telegram", unknown_user_policy="allow"),
+         dict(platform="whatsapp", unknown_user_policy="deny"), ["paired", "stranger"]),
         # Pairing belongs to one platform.
         (dict(platform="slack", unknown_user_policy="allow"),
          dict(platform="telegram"), ["stranger"]),
@@ -186,7 +292,7 @@ def test_signal_comma_separated_list_means_the_same_to_bot_and_check():
     cfg = {"platform": "signal", "account": "+1999", "allowed_users": "+1 555, +1666"}
     gw, runs = _gateway_with_runs("+1555", "+1777")
     bot = gw._build_channel_adapter("signal", "", None, None, cfg)
-    assert bot._allowed_users == {"1555", "1666"}
+    assert bot.config.allowed_users == ["+1 555", "+1666"]
     assert gw._stop_revoked_runs(_signal(), _cfg(**cfg)) == 1
     assert runs["+1777"].reasons == ["access_revoked"]
 
@@ -210,11 +316,10 @@ def test_signal_ids_are_compared_by_their_digits():
     assert runs["+1666"].reasons == ["access_revoked"]
 
 
-def test_signal_ignores_the_unknown_user_policy():
+def test_signal_user_list_takes_precedence_over_allow():
     gw, _ = _gateway_with_runs("+1555")
-    old = _cfg(platform="signal", unknown_user_policy="allow")
-    new = _cfg(platform="signal", unknown_user_policy="deny")
-    assert gw._stop_revoked_runs(old, new) == 0
+    new = _cfg(platform="signal", allowed_users=["+1666"], unknown_user_policy="allow")
+    assert gw._stop_revoked_runs(_signal(), new) == 1
 
 
 class _LinkedIdentity:

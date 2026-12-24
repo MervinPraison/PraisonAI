@@ -201,6 +201,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._respond_to_all = respond_to_all
         self._allowed_numbers: set[str] = set()
         self._allowed_groups: set[str] = set()
+        self._own_chats: set[str] = set()  # the account's chat with itself, as seen
         listed = [*(allowed_numbers or []), *self.config.allowed_users]
         self._allowed_numbers.update(key for n in listed if (key := user_key(n, "whatsapp")))
         warn_if_nobody_matches(listed if self._mode == "web" else self.config.allowed_users, "whatsapp")
@@ -480,7 +481,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
                 sender_num = _jid_user(sender_jid)
                 if is_self_chat:
-                    pass  # always allow
+                    self._own_chats.add(chat_jid)  # always allowed
                 elif is_from_me and not self._respond_to_all:
                     # Outgoing message to someone else's chat — NEVER process.
                     # This prevents the bot from responding when the user

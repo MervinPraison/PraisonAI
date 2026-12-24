@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import functools
 import hashlib
 import inspect
 import logging
@@ -12064,11 +12063,6 @@ class WebSocketGateway:
             if key in ("platform", "token", "adapter", "system_prompt_hint"):
                 continue
             init_kwargs[key] = value
-        # SignalBot iterates this list, so a comma-separated string must be split.
-        if channel_type == "signal" and isinstance(init_kwargs.get("allowed_users"), str):
-            init_kwargs["allowed_users"] = sorted(
-                self._channel_ids(init_kwargs, "allowed_users")
-            )
 
         supports_streaming = callable(getattr(adapter_cls, "configure_streaming", None))
         streaming = init_kwargs.pop("streaming", None) if supports_streaming else None
@@ -12883,101 +12877,93 @@ class WebSocketGateway:
 
         return plan
 
-    # Adapters whose inbound messages go through ``allowed_users``, pairing and
-    # ``unknown_user_policy``. The email ones also always admit the owner.
-    _OWNER_ADMITTING_PLATFORMS = frozenset({"email", "agentmail"})
-    _LIST_GATED_PLATFORMS = _OWNER_ADMITTING_PLATFORMS | {
-        "telegram", "discord", "slack",
-    }
+    def _channel_gate(
+        self, name: str, ch_cfg: Dict[str, Any]
+    ) -> Callable[[str, str], Tuple[bool, bool]]:
+        """The access check of a channel configured with ``ch_cfg`` (#7957).
 
-    @staticmethod
-    def _channel_ids(ch_cfg: Dict[str, Any], key: str) -> Set[str]:
-        """The user ids in one channel list, given as YAML or comma-separated."""
-        raw = ch_cfg.get(key) or []
-        if isinstance(raw, str):
-            raw = raw.split(",")
-        if not isinstance(raw, (list, tuple, set)):
-            return set()
-        return {str(v).strip() for v in raw if str(v).strip()}
-
-    @classmethod
-    def _channel_admits(
-        cls,
-        platform: str,
-        ch_cfg: Dict[str, Any],
-        sender: str,
-        chat_id: str,
-        paired: bool,
-    ) -> bool:
-        """Whether a channel configured with ``ch_cfg`` admits ``sender`` (#7957).
-
-        Mirrors each adapter's own message handler. Platforms that read neither
-        ``allowed_users`` nor the policy (WhatsApp, webhook, Linear, local,
-        plugins) admit everyone here. ``allowed_channels`` is not considered:
-        this is about the user.
+        Maps a run's ``(sender, chat_id)`` to ``(blocked, admitted)`` by asking
+        the functions that the platform's message handler asks. Platforms whose
+        handler has no such check admit everyone who is not on ``blocklist``.
         """
-        allowed = cls._channel_ids(ch_cfg, "allowed_users")
-        if platform == "signal":
-            # SignalBot gates direct messages only, on digits, and an empty
-            # list is open. In a direct message the chat id is the sender's.
-            def digits(value: str) -> str:
-                return "".join(c for c in value if c.isdigit())
+        from praisonaiagents.bots import BotConfig
+        from praisonai_bot.bots import _unknown_user as access
+        from praisonai_bot.bots._channel_access import (
+            channel_access_kwargs, is_sender_blocked, user_key,
+        )
 
-            numbers = {digits(u) for u in allowed} - {""}
-            is_group = bool(chat_id) and chat_id != sender
-            return is_group or not numbers or digits(sender) in numbers
-        if platform not in cls._LIST_GATED_PLATFORMS:
+        bot = self._channel_bots.get(name)
+        store = getattr(bot, "_pairing_store", None) or self.pairing_store
+        # A reload can change the platform, so each config has its own rule.
+        platform = str(ch_cfg.get("platform") or name).lower()
+
+        def is_paired(user_id: str, channel_type: str) -> bool:
+            try:
+                return store.is_paired(user_id, channel_type)
+            except Exception as e:
+                logger.warning("Pairing lookup failed on channel '%s': %s", name, e)
+                return False
+
+        settings = channel_access_kwargs(ch_cfg)
+        if platform in ("telegram", "discord", "slack"):
+            # Their message handlers do not exempt the owner.
+            settings.pop("owner_user_id", None)
+        channel = SimpleNamespace(
+            config=BotConfig(**settings),
+            platform=platform,
+            _pairing_store=SimpleNamespace(is_paired=is_paired),
+        )
+        web = platform == "whatsapp" and str(ch_cfg.get("mode")).lower().strip() == "web"
+        if web:
+            channel._respond_to_all = ch_cfg.get("respond_to_all")
+            channel._allowed_groups = {g.strip() for g in ch_cfg.get("allowed_groups") or ()}
+            channel._allowed_numbers = [
+                *(ch_cfg.get("allowed_numbers") or ()), *channel.config.allowed_users
+            ]
+
+        def admits(ids: List[str], sender: str, chat_id: str) -> bool:
+            if platform == "signal":
+                group = "" if chat_id == sender else chat_id
+                return access.is_signal_sender_allowed(channel, ids, group)
+            if web:
+                chat = chat_id if "@g.us" in chat_id else ids[0]
+                return chat_id in getattr(bot, "_own_chats", ()) or (
+                    access.is_web_sender_allowed(channel, ids[0], chat)
+                )
+            if platform == "whatsapp":
+                return access.is_open_channel_sender_allowed(channel, ids[0], ids[0])
+            if platform in ("telegram", "discord", "slack", "email", "agentmail"):
+                return access.is_sender_allowed(channel, sender, chat_id)
             return True
 
-        from praisonaiagents.bots import BotConfig
-        from praisonai_bot.bots._unknown_user import is_sender_allowed
+        def gate(sender: str, chat_id: str) -> Tuple[bool, bool]:
+            ids = [sender]
+            if platform == "signal":  # one account has a number and a UUID
+                ids = getattr(bot, "_sender_ids", {}).get(sender) or ids
+            elif platform == "whatsapp":  # Web runs carry the JID, the check takes its number
+                ids = [user_key(sender, platform) or sender]
+            if any(is_sender_blocked(channel.config, i, platform) for i in ids):
+                return True, False
+            return False, admits(ids, sender, chat_id)
 
-        owner = None
-        if platform in cls._OWNER_ADMITTING_PLATFORMS:
-            owner = str(ch_cfg.get("owner_user_id") or "").strip() or None
-        policy = str(ch_cfg.get("unknown_user_policy") or "").strip().lower()
-        channel = SimpleNamespace(
-            config=BotConfig(
-                allowed_users=sorted(allowed),
-                unknown_user_policy=policy or "deny",
-                owner_user_id=owner,
-            ),
-            platform=platform,
-            _pairing_store=SimpleNamespace(is_paired=lambda *_: paired),
-        )
-        return is_sender_allowed(channel, sender)
+        return gate
 
     def _access_revoked(
-        self,
-        name: str,
-        old_ch: Dict[str, Any],
-        new_ch: Dict[str, Any],
-        sender: str,
-        chat_id: str,
-    ) -> bool:
-        """Whether a reload takes away ``sender``'s access to a channel (#7957).
+        self, name: str, old_ch: Dict[str, Any], new_ch: Dict[str, Any]
+    ) -> Callable[[str, str], bool]:
+        """Whether a reload takes away the access of a run's ``(sender, chat_id)`` (#7957).
 
         True when the sender is newly on ``blocklist``, or was admitted under
         the old config and is not under the new one.
         """
-        blocked = self._channel_ids(new_ch, "blocklist") - self._channel_ids(
-            old_ch, "blocklist"
-        )
-        if sender in blocked:
-            return True
-        store = getattr(self._channel_bots.get(name), "_pairing_store", None)
+        old_gate, new_gate = self._channel_gate(name, old_ch), self._channel_gate(name, new_ch)
 
-        def admits(ch_cfg: Dict[str, Any]) -> bool:
-            # A reload can change the platform, so each config has its own rule.
-            platform = str(ch_cfg.get("platform") or name).lower()
-            try:
-                paired = (store or self.pairing_store).is_paired(sender, platform)
-            except Exception as e:
-                logger.warning("Pairing lookup failed on channel '%s': %s", name, e)
-                paired = False
-            return self._channel_admits(platform, ch_cfg, sender, chat_id, paired)
+        def revoked(sender: str, chat_id: str) -> bool:
+            was_blocked, was_admitted = old_gate(sender, chat_id)
+            blocked, admitted = new_gate(sender, chat_id)
+            return (blocked and not was_blocked) or (was_admitted and not admitted)
 
-        return admits(old_ch) and not admits(new_ch)
+        return revoked
 
     def _stop_revoked_runs(
         self, old_cfg: Dict[str, Any], new_cfg: Dict[str, Any]
@@ -12997,15 +12983,15 @@ class WebSocketGateway:
             session = getattr(bot, "_session", None) or getattr(
                 bot, "_session_mgr", None
             )
-            if session is None or not isinstance(old_ch, dict):
-                continue
             new_ch = new_channels.get(name)
-            if not isinstance(new_ch, dict) or new_ch.get("enabled") is False:
-                def revoked(sender: str, chat_id: str) -> bool:
-                    return True
-            else:
-                revoked = functools.partial(self._access_revoked, name, old_ch, new_ch)
+            if session is None or not isinstance(old_ch, dict) or new_ch == old_ch:
+                continue
             try:
+                if not isinstance(new_ch, dict) or new_ch.get("enabled") is False:
+                    def revoked(sender: str, chat_id: str) -> bool:
+                        return True
+                else:
+                    revoked = self._access_revoked(name, old_ch, new_ch)
                 stopped = session.cancel_runs_where(revoked, reason="access_revoked")
             except Exception as e:
                 logger.warning(
