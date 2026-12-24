@@ -56,10 +56,10 @@ def test_block_reports_the_directory_and_never_runs_git(monkeypatch, tmp_path):
 
 
 def test_directory_is_absolute_and_escaped(monkeypatch, tmp_path):
-    odd = tmp_path / "<script>&"
+    odd = tmp_path / "<script>&'"
     odd.mkdir()
-    block = build_workspace_block("<script>&")
-    assert f"Working directory: {tmp_path}{os.sep}&lt;script&gt;&amp;" in block
+    block = build_workspace_block("<script>&'")
+    assert f"Working directory: {tmp_path}{os.sep}&lt;script&gt;&amp;'" in block
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
@@ -234,3 +234,20 @@ def test_run_uses_selected_worktree_once_and_restores_prompt(tmp_path, monkeypat
     assert f"Working directory: {selected}" in prompt
     assert lookups == [str(selected)]
     assert os.environ[ENV_VAR] == "caller text"
+
+
+@pytest.mark.parametrize("flags, env", [
+    (["--workspace-instructions"], {}),
+    (["--git-status"], {}),
+    ([], {WORKSPACE_INSTRUCTIONS_ENV: "1"}),
+])
+def test_run_rejects_attach_instead_of_running_unobserved(monkeypatch, flags, env):
+    ran = []
+    monkeypatch.setattr(run, "_run_prompt", lambda *args, **kwargs: ran.append(args))
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    result = CliRunner().invoke(run.app, ["--attach", "live", "--no-save", *flags, "test"])
+    assert result.exit_code == 1
+    assert "--attach cannot be combined" in result.output
+    assert ran == []
+    assert ENV_VAR not in os.environ

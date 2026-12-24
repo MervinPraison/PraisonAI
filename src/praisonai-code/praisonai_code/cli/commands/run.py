@@ -1751,7 +1751,16 @@ def run_main(
 
     # With isolation the effective directory is known only inside the worktree.
     if not worktree:
-        resolved_append_prompt = workspace_prompt()
+        merged_append_prompt = workspace_prompt()
+        # The warm runtime cannot receive the block, so --attach would run
+        # in-process and publish no events.
+        if attach and merged_append_prompt != resolved_append_prompt:
+            get_output_controller().print_error(
+                "--attach cannot be combined with --workspace-instructions or --git-status "
+                "(or PRAISON_WORKSPACE_INSTRUCTIONS / PRAISON_GIT_STATUS)"
+            )
+            raise typer.Exit(1)
+        resolved_append_prompt = merged_append_prompt
 
     # Merge config-declared instruction sources (layered global→project) with
     # repeatable ``--instructions`` flags so both the prompt and profiled run

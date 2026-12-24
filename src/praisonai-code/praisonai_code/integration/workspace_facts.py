@@ -58,7 +58,7 @@ def _git_summary(cwd: str) -> Optional[str]:
     for line in completed.stdout.splitlines():
         if line.startswith(prefix):
             head = line[len(prefix):].strip()
-            branch = "detached HEAD" if head == "(detached)" else f"branch {escape(head)}"
+            branch = "detached HEAD" if head == "(detached)" else f"branch {escape(head, quote=False)}"
         elif line.startswith(("1 ", "2 ", "u ")):
             modified += 1
         elif line.startswith("? "):
@@ -74,7 +74,7 @@ def _git_summary(cwd: str) -> Optional[str]:
 def build_workspace_block(cwd: Optional[str] = None, *, include_git: bool = False) -> str:
     """Return the ``<workspace>`` block; git runs only when ``include_git`` is set."""
     workdir = os.path.abspath(cwd or os.getcwd())
-    shown = escape(workdir.replace("\r", r"\r").replace("\n", r"\n"))
+    shown = escape(workdir.replace("\r", r"\r").replace("\n", r"\n"), quote=False)
     lines = [
         "<workspace>",
         f"Date: {datetime.now():%Y-%m-%d}",
