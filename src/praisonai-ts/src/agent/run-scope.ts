@@ -93,22 +93,51 @@ export function replayableHistory(messages: readonly any[]): any[] {
 /** The part of `AsyncLocalStorage` the agent uses. */
 export interface AsyncStore<T> {
   getStore(): T | undefined;
-  run<R>(value: T, fn: () => R): R;
+  run<R>(value: T, fn: () => Promise<R>): Promise<R>;
 }
 
 /**
  * An `AsyncLocalStorage`, or `null` where the runtime has none. Reached through
  * `process.getBuiltinModule` (Node 20.16+/22.3+) because this file is on the
  * mobile graph, where a static import or `require` of a Node builtin fails.
+ *
+ * It is switched off again when the last `run` settles: before Node 24 one
+ * store in use makes every `await` in the process about four times slower.
  */
 export function createAsyncStore<T>(): AsyncStore<T> | null {
   try {
     const proc = (globalThis as { process?: { getBuiltinModule?: (name: string) => any } }).process;
     const AsyncLocalStorage = proc?.getBuiltinModule?.('async_hooks')?.AsyncLocalStorage;
-    return typeof AsyncLocalStorage === 'function' ? new AsyncLocalStorage() : null;
+    return typeof AsyncLocalStorage === 'function' ? releasedWhenIdle<T>(new AsyncLocalStorage()) : null;
   } catch {
     return null;
   }
+}
+
+function releasedWhenIdle<T>(store: AsyncStore<T> & { disable?(): void }): AsyncStore<T> {
+  let running = 0;
+  const release = () => {
+    if (--running > 0) return;
+    try {
+      store.disable?.();
+    } catch {
+      // Not every runtime can switch a store off; it then simply stays on.
+    }
+  };
+  return {
+    getStore: () => store.getStore(),
+    run: (value, fn) => {
+      running++;
+      try {
+        const result = store.run(value, fn);
+        Promise.resolve(result).then(release, release);
+        return result;
+      } catch (error) {
+        release();
+        throw error;
+      }
+    },
+  };
 }
 
 /**
