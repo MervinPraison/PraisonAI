@@ -283,6 +283,22 @@ class TestEnforceHardCap:
         assert all(len(piece) <= 20 for piece in result)
         assert "".join(p[len("```\n"):-len("\n```")] for p in result) == "a" * 12 + "\n" + "b" * 12
 
+    def test_empty_fence_over_the_cap_returns_an_empty_fence(self):
+        """Callers use the first chunk, so there is always one."""
+        assert self._cap(["```\n" + "`" * 200], 100) == ["```\n\n```"]
+
+    def test_fence_with_room_for_one_character_stays_balanced(self):
+        """The pieces are fences as long as every character fits."""
+        assert self._cap(["```\nab\n```"], 9) == ["```\na\n```", "```\nb\n```"]
+
+    def test_character_wider_than_the_room_left_stays_under_the_cap(self):
+        """An emoji takes two UTF-16 units, so it does not fit in a fence with room for one."""
+        from praisonai_bot.bots._chunk import _calculate_length, enforce_hard_cap
+
+        result = enforce_hard_cap(["```\n\U0001f600\U0001f600\n```"], 9, "utf16")
+        assert all(_calculate_length(piece, "utf16") <= 9 for piece in result)
+        assert "".join(result).count("\U0001f600") == 2
+
     @pytest.mark.parametrize("unit", ["codepoints", "utf16"])
     def test_split_lines_fill_each_piece(self, unit):
         """The running length counts the newlines, so a piece is full but never over."""

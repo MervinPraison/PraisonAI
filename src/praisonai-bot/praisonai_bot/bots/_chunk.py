@@ -227,6 +227,9 @@ def _split_fence_block(
     ]
     if marker:
         blocks[0] = f"{marker}{reopen}\n{pieces[0]}\n{' ' * width}{fence}"
+    if any(_calculate_length(block, length_unit) > max_length for block in blocks):
+        # One character can take two UTF-16 units where only one is left.
+        return _split_long_paragraph(text, max_length, length_unit)
     return blocks
 
 
