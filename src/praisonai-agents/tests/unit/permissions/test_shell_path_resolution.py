@@ -2,6 +2,7 @@
 
 import asyncio
 import types
+from pathlib import Path
 
 import pytest
 
@@ -108,6 +109,7 @@ def test_variables_are_checked_against_the_workspace(box):
     ([("bash:rm -rf ./*", DENY)], "rm -rf build"),
     # Relative paths, URLs and quoted text keep their spelling.
     ([("bash:rm /*", DENY)], "rm ./build/x"),
+    ([("bash:rm /*", DENY)], "rm ./x sub/../y"),
     ([("bash:curl https:/x*", DENY)], "curl https://x/a"),
     ([("bash:* / *", DENY)], 'git commit -m "fix // path and $HOME"'),
 ])
@@ -149,3 +151,72 @@ def test_agent_tool_call(box, is_async):
     assert run(command="pwd", cwd=box.outside).get("permission_denied")
     assert "PUBLIC" in str(run(command="cat $HOME/public"))
     assert run(command="pwd", cwd="sub")["stdout"].strip().endswith("sub")
+
+
+@pytest.fixture
+def linked(box):
+    """``ws/link`` and ``ws/sub/up`` point to ``outside/deep``."""
+    outside = Path(box.outside)
+    (outside / "deep").mkdir()
+    (outside / "secret").write_text("SECRET")
+    for link in ("link", "sub/up"):
+        try:
+            (Path(box.ws) / link).symlink_to(outside / "deep", target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks are not available")
+    return box
+
+
+def test_a_deny_as_written_beats_a_higher_allow_for_the_resolved_path(box):
+    pm = box.manager(
+        ("bash:cat ~/private/*", DENY), (f"bash:cat {box.home}/private/*", ALLOW, 10),
+    )
+    assert pm.check("bash:cat ~/private/note").action == DENY
+    assert pm.check(f"bash:cat {box.home}/private/note").action == ALLOW
+
+
+@pytest.mark.parametrize("path", ["{ws}/link/../secret", "link/../secret", "./link/.././secret"])
+def test_link_dotdot_is_judged_as_text_and_as_the_os_opens_it(linked, path):
+    path = path.format(ws=linked.ws)
+    command = "cat " + path
+    with open(path) as f:
+        assert f.read() == "SECRET"  # what the command would print
+    for rule in (f"{linked.outside}/*", f"{linked.outside}/secret", f"{linked.ws}/link/../secret"):
+        assert linked.manager((f"bash:cat {rule}", DENY)).check("bash:" + command).action == DENY
+
+
+def test_link_dotdot_keeps_the_deny_on_the_folded_text(linked):
+    pm = linked.manager((f"bash:cat {linked.ws}/secret", DENY))
+    assert pm.check(f"bash:cat {linked.ws}/link/../secret").action == DENY
+
+
+def test_link_dotdot_in_writes_and_variables(linked, monkeypatch):
+    monkeypatch.setenv("HOME", linked.ws)
+    pm = linked.manager((f"write:{linked.outside}/*", DENY))
+    assert pm.check("bash:echo x > link/../secret").action == DENY
+    pm = linked.manager(("external_dir:*", DENY), workspace=True)
+    assert pm.check("bash:cat $HOME/link/../secret").action == DENY
+    assert pm.check("bash:cat $HOME/sub/../secret").action != DENY
+
+
+def test_deny_rule_through_a_symlinked_folder_covers_link_dotdot(linked):
+    alias = Path(linked.ws).parent / "alias"
+    alias.symlink_to(linked.outside, target_is_directory=True)
+    pm = linked.manager((f"bash:cat {alias}/*", DENY))
+    assert pm.check("bash:cat link/../secret").action == DENY
+
+
+def test_link_dotdot_starts_from_the_directory_the_command_runs_in(linked):
+    pm = linked.manager((f"bash:cat {linked.outside}/*", DENY))
+    assert denied(pm, command="cat up/../secret", cwd="sub")
+    assert not denied(pm, command="cat up/../secret")
+    assert not denied(pm, command="cat link/../secret", cwd="sub")
+
+
+def test_cwd_boundary_follows_links_before_dotdot(linked):
+    pm = linked.manager(("external_dir:*", DENY), workspace=True)
+    for cwd in ("link/..", f"{linked.ws}/link/.."):
+        with open(f"{cwd}/secret") as f:
+            assert f.read() == "SECRET"  # the command would start in ``outside``
+        assert denied(pm, command="cat secret", cwd=cwd)
+    assert not denied(pm, command="ls", cwd="sub/..")

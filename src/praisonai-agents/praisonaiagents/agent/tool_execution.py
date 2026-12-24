@@ -3420,6 +3420,7 @@ class ToolExecutionMixin:
             return None
         agent_name = getattr(self, "name", None)
         targets = [function_name]
+        run_dir = {}
         if arguments:
             try:
                 from ..approval.utils import build_permission_target
@@ -3455,10 +3456,13 @@ class ToolExecutionMixin:
                             targets.append(command)
                     if cwd and isinstance(cwd, str):
                         cwd = shell_tools._resolve_cwd(cwd, shell_tools._build_subprocess_env(env))
+                        # Follow symlinks before ``..``, as the OS does.
+                        cwd = os.path.realpath(cwd)
+                        run_dir = {"cwd": cwd}
                         # A name inside the directory, so the target is
                         # ``external_dir:<cwd>/*`` and not its parent.
                         boundary = manager.check_path_boundary(
-                            os.path.join(os.path.abspath(cwd), "_"), agent_name
+                            os.path.join(cwd, "_"), agent_name
                         )
                         if boundary is not None and boundary.is_denied:
                             return {
@@ -3472,7 +3476,7 @@ class ToolExecutionMixin:
                 )
         for target in targets:
             try:
-                if manager.is_denied(target, agent_name):
+                if manager.is_denied(target, agent_name, **run_dir):
                     return {
                         "error": f"Tool '{function_name}' blocked by permission policy",
                         "permission_denied": True,

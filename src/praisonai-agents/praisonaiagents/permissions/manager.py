@@ -44,20 +44,37 @@ def is_secret_path(path: "str | os.PathLike[str]") -> bool:
 _PATH_PREFIX_RE = re.compile(r"-{0,2}[\w-]+=|-[A-Za-z](?=/)")
 
 
-def _resolve_shell_words(words: List[str], env: Dict[str, str]) -> List[str]:
+def _resolve_shell_words(
+    words: List[str], env: Dict[str, str], base: Optional[str] = None
+) -> List[str]:
     """Spell the words of a command the way ``execute_command`` resolves them."""
-    resolved = [_resolve_shell_word(w, env) for w in words]
+    resolved = [_resolve_shell_word(w, env, base) for w in words]
     # ``./tool`` is a local file, while ``tool`` is looked up on PATH.
     if resolved and "/" in words[0] and "/" not in resolved[0]:
         resolved[0] = f"./{resolved[0]}"
     return resolved
 
 
-def _resolve_shell_word(word: str, env: Dict[str, str]) -> str:
+def _resolve_shell_word(word: str, env: Dict[str, str], base: Optional[str] = None) -> str:
     """Expand variables and ``~``, then collapse ``//``, ``/./`` and ``/../``.
 
-    A trailing slash is kept. URLs and quoted sentences are left alone.
+    A trailing slash is kept. URLs and quoted sentences are left alone. With
+    *base*, a path is instead made absolute from there and symlinked folders
+    are followed first, as the OS does for ``link/..``.
     """
+    prefix, path, is_path = _split_shell_word(word, env)
+    if is_path:
+        clean = posixpath.normpath(path) if base is None else _follow_folders(path, base)
+        if clean.startswith("//"):  # normpath keeps exactly two leading slashes
+            clean = clean[1:]
+        if path.endswith(("/", "/.")) and clean != "/":
+            clean += "/"
+        path = clean
+    return prefix + path
+
+
+def _split_shell_word(word: str, env: Dict[str, str]) -> "tuple[str, str, bool]":
+    """Return the flag prefix and expanded rest of *word*, and if that is a path."""
     from ..tools.shell_tools import _expand_arg
 
     word = _expand_arg(word, env)
@@ -65,14 +82,31 @@ def _resolve_shell_word(word: str, env: Dict[str, str]) -> str:
     prefix = match.group() if match else ""
     path = os.path.expanduser(word[len(prefix):])
     is_text = " " in path and not path.startswith(("/", "./", "../"))
-    if "/" in path and "://" not in path and not is_text:
-        clean = posixpath.normpath(path)
-        if clean.startswith("//"):  # normpath keeps exactly two leading slashes
-            clean = clean[1:]
-        if path.endswith(("/", "/.")) and clean != "/":
-            clean += "/"
-        path = clean
-    return prefix + path
+    return prefix, path, "/" in path and "://" not in path and not is_text
+
+
+def _folds_to_another_file(word: str, env: Dict[str, str], base: str) -> bool:
+    """Whether collapsing ``link/..`` as text names a file the OS would not open."""
+    _, path, is_path = _split_shell_word(word, env)
+    if not is_path or "/.." not in path:
+        return False
+    try:
+        path = os.path.join(base, path)
+        return os.path.realpath(path) != os.path.realpath(posixpath.normpath(path))
+    except (OSError, ValueError):  # the current directory is gone, or a NUL byte
+        return False
+
+
+def _follow_folders(path: str, base: str) -> str:
+    """Return *path* from *base* with its folders resolved and its name kept."""
+    path = os.path.join(base, path)
+    folder, name = os.path.split(path)
+    try:
+        if name in ("", ".", ".."):
+            return os.path.realpath(path)
+        return os.path.join(os.path.realpath(folder), name)
+    except (OSError, ValueError):  # the current directory is gone, or a NUL byte
+        return posixpath.normpath(path)
 
 
 class PermissionManager:
@@ -433,13 +467,16 @@ class PermissionManager:
                 return False
         return True
 
-    def check(self, target: str, agent_name: Optional[str] = None) -> PermissionResult:
+    def check(
+        self, target: str, agent_name: Optional[str] = None, cwd: Optional[str] = None
+    ) -> PermissionResult:
         """
         Check permission for a target.
         
         Args:
             target: The target to check (e.g., "bash:rm -rf /tmp")
             agent_name: Optional agent name
+            cwd: Directory a shell command runs in (default: the current one)
             
         Returns:
             PermissionResult with the decision
@@ -464,7 +501,7 @@ class PermissionManager:
         )
         if prefix is not None:
             command = target[len(prefix):]
-            resolved = self._check_resolved_paths(prefix, command, agent)
+            resolved = self._check_resolved_paths(prefix, command, agent, cwd)
             if resolved is not None:
                 return resolved
             structured = self._check_shell_command(prefix, command, agent)
@@ -599,7 +636,7 @@ class PermissionManager:
         )
 
     def _check_resolved_paths(
-        self, prefix: str, command: str, agent: Optional[str]
+        self, prefix: str, command: str, agent: Optional[str], cwd: Optional[str] = None
     ) -> Optional[PermissionResult]:
         """Return a deny that applies once the command's paths are resolved.
 
@@ -607,7 +644,11 @@ class PermissionManager:
         ``~/x``, ``$HOME/x`` and the full path name the same file. Rules may be
         written with ``~`` or a variable too. Only a deny is reported: allow
         and ask keep matching the command as written, and a higher-priority
-        allow for the same path still wins.
+        allow for the same path still wins over a deny found here. A deny that
+        matches the command as written is left to the checks that follow.
+
+        ``link/..`` is judged twice when the two readings differ: folded as
+        text, and as the OS opens it (relative to *cwd*). A deny on either wins.
         """
         from ..tools.shell_tools import _build_subprocess_env, _expand_arg
         from .command_parser import has_unresolvable_expansion, parse_command
@@ -617,7 +658,7 @@ class PermissionManager:
         # variable hides them from _check_shell_command.
         check_boundary = self.workspace_root is not None and has_unresolvable_expansion(command)
 
-        def matches(entry: Any, *args: Any) -> bool:
+        def matches(entry: Any, base: Optional[str], *args: Any) -> bool:
             if entry.matches(*args):
                 return True
             if getattr(entry, "is_regex", False) or not re.search(r"[/~$%]", entry.pattern):
@@ -632,18 +673,21 @@ class PermissionManager:
                 cut = word.rfind("/", 0, glob.start()) + 1 if glob else len(word)
                 words.append(word[:cut])
                 globs.append(word[cut:])
-            words = [w + g for w, g in zip(_resolve_shell_words(words, env), globs)]
-            pattern = kind + colon + " ".join(words)
-            return pattern != entry.pattern and replace(entry, pattern=pattern).matches(*args)
+            for root in dict.fromkeys((None, base)):
+                resolved = _resolve_shell_words(words, env, root)
+                pattern = kind + colon + " ".join(w + g for w, g in zip(resolved, globs))
+                if pattern != entry.pattern and replace(entry, pattern=pattern).matches(*args):
+                    return True
+            return False
 
-        def denied(target: str, written: str) -> Optional[PermissionResult]:
+        def denied(target: str, written: str, base: Optional[str]) -> Optional[PermissionResult]:
             # Same precedence as _check_flat: approvals, then rules by priority.
             for entry in [*self._approvals, *self._rules]:
                 is_rule = isinstance(entry, PermissionRule)
                 if is_rule and entry.agent_name and agent and entry.agent_name != agent:
                     continue
                 args = (target,) if is_rule else (target, agent)
-                if not matches(entry, *args):
+                if not matches(entry, base, *args):
                     continue
                 denies = entry.action == PermissionAction.DENY if is_rule else not entry.approved
                 if not denies or (target == written and entry.matches(*args)):
@@ -665,32 +709,37 @@ class PermissionManager:
 
         with self._lock:
             for op in parse_command(command):
-                executable, *args = _resolve_shell_words([op.executable, *op.args], env)
-                resolved = replace(
-                    op,
-                    executable=executable,
-                    args=args,
-                    write_targets=[_resolve_shell_word(p, env) for p in op.write_targets],
-                )
-                targets = [(prefix + resolved.command_string, prefix + op.command_string)]
-                targets += [
-                    (f"write:{p}", f"write:{w}")
-                    for p, w in zip(resolved.write_targets, op.write_targets)
-                ]
-                if check_boundary:
-                    for path in self._boundary_paths(resolved):
-                        # Not a path: a list such as $PATH, or the separator
-                        # in ``awk -F/``.
-                        if (f"{os.pathsep}/" in path and not os.path.exists(path)) or (
-                            path == "/" and "/" not in resolved.args
-                        ):
-                            continue
-                        ext = self._external_dir_target(path)
-                        if ext is not None:
-                            targets.append((ext, ""))
-                for target, written in targets:
-                    if (res := denied(target, written)) is not None:
-                        return res
+                bases: List[Optional[str]] = [None]
+                words = [op.executable, *op.args, *op.write_targets]
+                if any(_folds_to_another_file(w, env, cwd or ".") for w in words):
+                    bases.append(cwd or ".")
+                for base in bases:
+                    executable, *args = _resolve_shell_words([op.executable, *op.args], env, base)
+                    resolved = replace(
+                        op,
+                        executable=executable,
+                        args=args,
+                        write_targets=[_resolve_shell_word(p, env, base) for p in op.write_targets],
+                    )
+                    targets = [(prefix + resolved.command_string, prefix + op.command_string)]
+                    targets += [
+                        (f"write:{p}", f"write:{w}")
+                        for p, w in zip(resolved.write_targets, op.write_targets)
+                    ]
+                    if check_boundary:
+                        for path in self._boundary_paths(resolved):
+                            # Not a path: a list such as $PATH, or the separator
+                            # in ``awk -F/``.
+                            if (f"{os.pathsep}/" in path and not os.path.exists(path)) or (
+                                path == "/" and "/" not in resolved.args
+                            ):
+                                continue
+                            ext = self._external_dir_target(path)
+                            if ext is not None:
+                                targets.append((ext, ""))
+                    for target, written in targets:
+                        if (res := denied(target, written, base)) is not None:
+                            return res
         return None
 
     @staticmethod
@@ -865,7 +914,9 @@ class PermissionManager:
             )
             return fail_closed
 
-    def is_denied(self, tool_name: str, agent_name: Optional[str] = None) -> bool:
+    def is_denied(
+        self, tool_name: str, agent_name: Optional[str] = None, cwd: Optional[str] = None
+    ) -> bool:
         """Return ``True`` if *tool_name* resolves to a hard ``deny``.
 
         Cheap exposure-time helper used to shape the advertised tool surface:
@@ -883,6 +934,7 @@ class PermissionManager:
         Args:
             tool_name: The tool name to evaluate (native or MCP-namespaced).
             agent_name: Optional agent name for per-agent rule filtering.
+            cwd: Directory a shell command runs in (default: the current one).
 
         Returns:
             ``True`` only when a matching rule/approval yields ``DENY``.
@@ -891,7 +943,7 @@ class PermissionManager:
             return False
         for target in (tool_name, f"tool:{tool_name}"):
             try:
-                result = self.check(target, agent_name)
+                result = self.check(target, agent_name, cwd)
             except Exception as e:  # noqa: BLE001
                 logger.warning(
                     "Permission check failed for tool '%s' (target '%s'): %s. "
