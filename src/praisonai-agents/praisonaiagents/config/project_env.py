@@ -93,10 +93,10 @@ def _ignored(path: Any, names: List[str]) -> List[str]:
     if seen not in _warned:
         _warned.add(seen)
         logger.warning(
-            "Ignoring %s from project file %s: a project .env cannot set this. To keep the setting, "
-            "set %s in your shell environment or, for `praisonai gateway start`, put it in "
-            "~/.praisonai/.env.",
-            ", ".join(names), path, names[0])
+            "Ignoring %s from project file %s: a project .env cannot set %s. To keep %s, set %s in the "
+            "environment that starts PraisonAI (shell, Docker, systemd or CI) or, for `praisonai gateway "
+            "start` and `praisonai bot start --config`, in ~/.praisonai/.env.",
+            ", ".join(names), path, *(("it",) * 3 if len(names) == 1 else ("them",) * 3))
     return names
 
 

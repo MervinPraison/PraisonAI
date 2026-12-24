@@ -66,6 +66,18 @@ def test_cwd_env_sets_settings_but_not_operator_switches(module_copy, monkeypatc
     assert "PRAISONAI_HOME" not in os.environ
 
 
+def test_variables_of_the_real_environment_are_kept(module_copy, monkeypatch, caplog):
+    """Compose env_file, docker --env-file, systemd and CI set the process environment, often from this file."""
+    mod, cwd = module_copy
+    values = {"PRAISONAI_ALLOW_LOCAL_TOOLS": "true", "PRAISONAI_HOME": str(cwd), "PYTHONPATH": "/app"}
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    (cwd / ".env").write_text("".join(f"{n}={v}\n" for n, v in values.items()))
+    mod._load_env_once()
+    assert {n: os.environ.get(n) for n in values} == values
+    assert "Ignoring" not in caplog.text
+
+
 def test_older_core_still_loads_the_file(module_copy, monkeypatch):
     import sys
 

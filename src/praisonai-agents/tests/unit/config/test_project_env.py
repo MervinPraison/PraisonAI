@@ -86,7 +86,18 @@ def test_drop_removes_only_what_the_file_added_and_warns_once(env, monkeypatch):
         **ORDINARY, "PRAISONAI_AUTO_APPROVE": None, "PRAISONAI_HOME": None}
     assert len(warnings) == 1
     assert "PRAISONAI_AUTO_APPROVE, PRAISONAI_HOME" in warnings[0]
-    assert "set PRAISONAI_AUTO_APPROVE in your shell environment" in warnings[0] and "~/.praisonai/.env" in warnings[0]
+    assert all(warnings[0].count(n) == 1 for n in ("PRAISONAI_AUTO_APPROVE", "PRAISONAI_HOME"))
+    assert "set them in the environment" in warnings[0] and "~/.praisonai/.env" in warnings[0]
+    assert "true" not in warnings[0]  # names only
+
+
+def test_the_warning_for_one_variable(env, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(project_env.logger, "warning", lambda msg, *a: warnings.append(msg % a))
+    before = set(os.environ)
+    os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
+    drop_project_env(env / "repo" / ".env", before)
+    assert "a project .env cannot set it. To keep it, set it in the environment" in warnings[0]
 
 
 def test_the_users_own_env_file_is_honoured(env):
