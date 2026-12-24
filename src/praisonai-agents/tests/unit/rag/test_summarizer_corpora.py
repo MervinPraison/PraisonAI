@@ -138,3 +138,11 @@ def test_hidden_corpus_is_not_covered_by_its_parent(summarizer, corpora, tmp_pat
 
     assert _query(summarizer, notes) == [page]
     assert _query(summarizer, docs) == _files(docs)
+
+
+@pytest.mark.parametrize("spelling", ["docs", "docs//", ".", "./"])
+def test_corpus_path_spelling_does_not_hide_files(summarizer, corpora, monkeypatch, spelling):
+    monkeypatch.chdir(corpora[0] if spelling.startswith(".") else os.path.dirname(corpora[0]))
+    summarizer.build_hierarchy(spelling)
+
+    assert _query(summarizer, spelling) == _files(spelling)

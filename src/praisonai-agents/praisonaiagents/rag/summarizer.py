@@ -241,7 +241,7 @@ class HierarchicalSummarizer:
     @staticmethod
     def _covers(corpus_path: str, folder: str) -> bool:
         """Whether _collect_files(corpus_path) looks into folder: hidden ones are skipped."""
-        root, inner = os.path.join(corpus_path, ""), os.path.join(folder, "")
+        root, inner = (os.path.join(os.path.abspath(p), "") for p in (corpus_path, folder))
         return inner.startswith(root) and not any(
             part.startswith(".") for part in inner[len(root):].split(os.sep)
         )
