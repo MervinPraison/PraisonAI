@@ -104,6 +104,14 @@ def _pause():
     time.sleep(0.05)
 
 
+def _until_waits(waiter, agent):
+    """Wait until the turn that runs on ``waiter`` waits for ``agent``."""
+    end = time.monotonic() + LIMIT
+    while turn_lock._owners[waiter._turn_lock].wants is not agent._turn_lock:
+        assert time.monotonic() < end
+        time.sleep(0.001)
+
+
 def _refusals(results):
     return [r for r in results if REFUSED in str(r)]
 
@@ -1091,7 +1099,7 @@ def test_a_worker_that_starts_after_its_stream_step_is_not_a_wait_of_the_stream(
         end.set()
         done()
         b_calls.set()
-        _pause()  # b waits for a, so a must not wait for b
+        _until_waits(b, a)  # so a must not wait for b
         with pytest.raises(turn_lock.AgentTurnDeadlockError):
             b.chat()
         return "refused"
@@ -1130,5 +1138,56 @@ def test_a_stream_whose_cleanup_raises_frees_its_agent():
     next(stream)
     with pytest.raises(ValueError, match="cleanup"):
         stream.close()
-    assert id(a) not in turn_lock._held.get()
+    assert not turn_lock._held.get().get(id(a))
     assert _start(a.chat)() == ["a"]
+
+
+def test_a_stream_that_ends_on_another_thread_leaves_no_mark_where_it_began():
+    """The first thread then ran a turn of the same agent without its lock."""
+    a, inside, end, log = Bot("a"), threading.Event(), threading.Event(), []
+    stream = a.stream(None, None)
+    began_in = contextvars.copy_context()
+    began_in.run(next, stream)
+    _start(lambda: list(stream))()  # ends in another context
+
+    def busy():
+        inside.set()
+        assert end.wait(LIMIT)
+        log.append("other ends")
+
+    other = _start(lambda: a.chat(busy))
+    assert inside.wait(LIMIT)
+    second = _start(lambda: began_in.run(a.chat, lambda: log.append("second begins")))
+    _pause()  # the second turn waits for its lock
+    end.set()
+    other(), second()
+    assert log == ["other ends", "second begins"]
+
+
+def test_a_stream_closed_inside_another_turn_is_a_wait_of_that_turn():
+    """Its cleanup calls c, c waits for b, and b waits for the cleanup: refuse, do not hang."""
+    a, b, c = Bot("a"), Bot("b"), Bot("c")
+    c_busy, c_calls = threading.Event(), threading.Event()
+
+    class Cleans(Bot):
+        @turn_lock.serial_stream_turn
+        def stream(self):
+            try:
+                yield 1
+            finally:
+                c_calls.set()
+                _until_waits(c, b)
+                with pytest.raises(turn_lock.AgentTurnDeadlockError):
+                    c.chat()
+
+    def c_calls_b():
+        c_busy.set()
+        assert c_calls.wait(LIMIT)
+        return b.chat()
+
+    stream = Cleans("a").stream()
+    next(stream)
+    c_turn = _start(lambda: c.chat(c_calls_b))
+    assert c_busy.wait(LIMIT)
+    _start(lambda: b.chat(stream.close))()
+    assert c_turn() == ["b"]

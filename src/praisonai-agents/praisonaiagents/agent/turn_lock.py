@@ -46,7 +46,9 @@ _turn = contextvars.ContextVar("praisonai_agent_turn", default=None)
 _owners = weakref.WeakValueDictionary()
 _graph_guard = threading.RLock()
 _create_guard = threading.Lock()
-_held = contextvars.ContextVar("praisonai_agent_turn_held", default=frozenset())
+# id(agent) -> a mark that is true while the turn holds the agent. A stream may end in another
+# context than one that it ran in, so it empties its mark instead of only dropping it.
+_held = contextvars.ContextVar("praisonai_agent_turn_held", default={})
 _turn_ids = contextvars.ContextVar("praisonai_agent_turn_ids", default={})
 
 
@@ -230,12 +232,12 @@ def serial_turn(method):
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         held = _held.get()
-        if id(self) in held:
+        if held.get(id(self)):
             with _bind_turn_id(self):
                 return method(self, *args, **kwargs)
         lock = _thread_lock(self)
         with _waiting(self, lock) as waiter, lock, _running(lock, waiter), _bind_turn_id(self):
-            token = _held.set(held | {id(self)})
+            token = _held.set({**held, id(self): True})
             try:
                 return method(self, *args, **kwargs)
             finally:
@@ -248,13 +250,13 @@ def serial_aturn(method):
     @functools.wraps(method)
     async def wrapper(self, *args, **kwargs):
         held = _held.get()
-        if id(self) in held:
+        if held.get(id(self)):
             with _bind_turn_id(self):
                 return await method(self, *args, **kwargs)
         lock = _loop_lock(self)
         with _waiting(self, lock):
             async with lock:
-                token = _held.set(held | {id(self)})
+                token = _held.set({**held, id(self): True})
                 try:
                     with _running(lock), _bind_turn_id(self):
                         return await method(self, *args, **kwargs)
@@ -268,9 +270,10 @@ def serial_stream_turn(method):
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         held = _held.get()
-        if id(self) in held:
+        if held.get(id(self)):
             return (yield from method(self, *args, **kwargs))
         run_id, turn = uuid4().hex, _Turn()  # one turn, in no place while the stream is paused
+        mark = [run_id]
         lock = _thread_lock(self)
 
         def step(call, *values):
@@ -288,6 +291,12 @@ def serial_stream_turn(method):
                 if turn.lent:  # a worker may be left behind, or start late: not our wait
                     turn = _owners[lock] = _Turn()
 
+        def advance(call, *values):
+            if _turn.get() is None:
+                return step(call, *values)
+            with _waiting(self, lock):  # inside another turn, which waits for this step
+                return step(call, *values)
+
         with _waiting(self, lock):
             lock.acquire()
         gen = method(self, *args, **kwargs)
@@ -298,25 +307,22 @@ def serial_stream_turn(method):
                 # Mark on every step: a stream may resume in a fresh context
                 # (thread pool), where a nested chat() would wait on itself.
                 held = _held.get()
-                if id(self) not in held:
-                    _held.set(held | {id(self)})
+                if not held.get(id(self)):
+                    _held.set({**held, id(self): mark})
                 try:
-                    if _turn.get() is None:
-                        chunk = step(gen.send, sent)
-                    else:  # inside another turn, which waits for this step
-                        with _waiting(self, lock):
-                            chunk = step(gen.send, sent)
+                    chunk = advance(gen.send, sent)
                 except StopIteration as stop:
                     return stop.value
                 sent = yield chunk
         finally:
             try:
-                step(gen.close)
+                advance(gen.close)
             finally:
+                mark.clear()
                 _owners.pop(lock, None)
                 # Not reset(token): streams can end out of order, and a token
                 # restore would drop or revive another agent's mark.
-                _held.set(_held.get() - {id(self)})
+                _held.set({k: v for k, v in _held.get().items() if k != id(self)})
                 lock.release()
 
     return wrapper
