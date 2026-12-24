@@ -12,6 +12,8 @@ Example:
 """
 
 import os
+import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
@@ -134,31 +136,16 @@ class MultiAgentHandler:
         tools = []
         
         try:
-            from praisonaiagents.tools import (
-                internet_search, read_file, write_file, list_files,
-                execute_command, read_csv, write_csv, analyze_csv
-            )
+            from praisonai_code.tool_resolver import ToolResolver
             
-            tool_map = {
-                'internet_search': internet_search,
-                'read_file': read_file,
-                'write_file': write_file,
-                'list_files': list_files,
-                'execute_command': execute_command,
-                'read_csv': read_csv,
-                'write_csv': write_csv,
-                'analyze_csv': analyze_csv,
+            available_tools = {
+                'internet_search', 'read_file', 'write_file', 'list_files',
+                'execute_command', 'read_csv', 'write_csv', 'analyze_csv',
             }
-            
             # Apply ALLOWED_TOOLS filter if enabled
             try:
                 from praisonaiagents.allowed_tools_filter import filter_tools_with_allowed_tools
-                available_tools = set(tool_map.keys())
-                filtered_tools = filter_tools_with_allowed_tools(available_tools, log_diagnostics=False)
-                
-                # Filter tool_map to only include whitelisted tools
-                tool_map = {name: func for name, func in tool_map.items() if name in filtered_tools}
-                
+                available_tools = set(filter_tools_with_allowed_tools(available_tools, log_diagnostics=False))
             except ImportError:
                 # ALLOWED_TOOLS filter not available, proceed normally
                 pass
@@ -170,12 +157,17 @@ class MultiAgentHandler:
                     print(f"⚠ ALLOWED_TOOLS filter error: {e}")
                 raise
             
+            # Only allowed names are looked up, and one by one, so a missing tool does
+            # not drop the others: the csv tools are no longer in praisonaiagents.
+            resolver = ToolResolver()
+            tool_map = {name: resolver.resolve(name) for name in tool_names if name in available_tools}
+            
             for name in tool_names:
-                if name in tool_map:
+                if tool_map.get(name) is not None:
                     tools.append(tool_map[name])
                 else:
-                    if self.verbose:
-                        print(f"⚠ Tool '{name}' not found, skipping")
+                    # Always said, on stderr: the agents run without this tool.
+                    print(f"⚠ Tool '{name}' not found, skipping", file=sys.stderr)
         except ImportError as e:
             if self.verbose:
                 print(f"⚠ Could not load tools: {e}")
@@ -211,12 +203,15 @@ class MultiAgentHandler:
                 # Load tools for this agent
                 tools = self._load_tools(config.get('tools', []))
                 
+                # Agent leaves instructions out of the prompt when a role, goal
+                # and backstory are given, so carry them in the backstory.
+                instructions = config.get('instructions', '')
                 agent = Agent(
                     name=config['name'],
                     role=config['role'],
                     goal=config.get('goal') or f"Complete tasks as {config['role']}",
-                    backstory=f"You are a skilled {config['role']}.",
-                    instructions=config.get('instructions', ''),
+                    backstory=f"You are a skilled {config['role']}. {instructions}".strip(),
+                    instructions=instructions,
                     tools=tools if tools else None,
                     llm=config.get('llm') or llm or os.environ.get('OPENAI_MODEL_NAME', 'gpt-6-luna'),
                     output="verbose" if self.verbose else "silent"
@@ -295,7 +290,10 @@ def handle_agents_command(args) -> int:
     Returns:
         Exit code (0 for success, non-zero for error)
     """
-    handler = MultiAgentHandler(verbose=True)
+    from ..output.console import OutputMode, get_output_controller
+
+    output = get_output_controller()
+    handler = MultiAgentHandler(verbose=not output.is_json_mode)
     
     try:
         if args.agents_command == "run":
@@ -307,13 +305,26 @@ def handle_agents_command(args) -> int:
                 print("Error: --task is required")
                 return 1
             
-            result = handler.run(
-                agent_definitions=args.agent,
-                task=args.task,
-                process=getattr(args, 'process', 'sequential'),
-                llm=getattr(args, 'llm', None),
-                instructions=getattr(args, 'instructions', None)
-            )
+            # In JSON mode stdout holds only the JSON; what a run prints goes to stderr.
+            with redirect_stdout(sys.stderr if output.is_json_mode else sys.stdout):
+                result = handler.run(
+                    agent_definitions=args.agent,
+                    task=args.task,
+                    process=getattr(args, 'process', 'sequential'),
+                    llm=getattr(args, 'llm', None),
+                    instructions=getattr(args, 'instructions', None)
+                )
+            
+            # A failed run returns the status of every task instead of an answer.
+            if isinstance(result, dict) and "failed" in result.get("task_status", {}).values():
+                errors = result.get("task_errors", {}).values()
+                raise RuntimeError("; ".join(errors) or "a task failed")
+            
+            output.emit_result("Agents finished", data={"result": result})  # stream-json only
+            if output.is_json_mode:
+                if output.mode == OutputMode.JSON:
+                    output.print_success("Agents finished", {"result": result})
+                return 0
             
             print("\n" + "="*50)
             print("RESULT:")
@@ -342,7 +353,11 @@ def handle_agents_command(args) -> int:
             return 1
             
     except Exception as e:
-        print(f"Error: {e}")
+        output.emit_error(str(e))  # stream-json only
+        if output.is_json_mode:
+            output.print_error(str(e))
+        else:
+            print(f"Error: {e}")
         return 1
     
     return 0

@@ -292,9 +292,13 @@ def export_effective_config(
 
 def _run_gateway_config_action(args, section, edit) -> int:
     """Run a hooks or schedules command against one config snapshot."""
+    from copy import deepcopy
+
     import yaml
 
-    from ...gateway.admin import _atomic_write_yaml, _config_edit_lock
+    from ...bots._config_compose import load_composed_yaml
+    from ...gateway._layered_edit import files_defining
+    from ...gateway.admin import _config_edit_lock, _save_config_edit
 
     action = getattr(args, f"{section}_command", None)
     config_path = getattr(args, "config_file", None) or "gateway.yaml"
@@ -302,11 +306,10 @@ def _run_gateway_config_action(args, section, edit) -> int:
     mutating = action in {"add", "remove"}
     with _config_edit_lock(target) if mutating else nullcontext():
         try:
-            with open(target, encoding="utf-8") as file:
-                config = yaml.safe_load(file)
+            config = load_composed_yaml(target)
         except FileNotFoundError:
             config = None
-        except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        except (OSError, ValueError, yaml.YAMLError) as exc:
             print(f"Error reading {config_path}: {exc}")
             return 1
 
@@ -316,10 +319,24 @@ def _run_gateway_config_action(args, section, edit) -> int:
             print(f"Error: {config_path} must contain a YAML mapping at the root.")
             return 1
 
-        def save() -> None:
-            _atomic_write_yaml(target, config)
+        before = deepcopy(config)
 
-        return edit(args, action, config_path, config, save)
+        def save() -> None:
+            sources = files_defining(target, (section,)) if before.get(section) else []
+            if isinstance(before.get(section), list) and sources and target not in sources:
+                # Lists are replaced, not merged, so an override would drop or
+                # freeze the included entries.
+                raise ValueError(
+                    f"{section} come from {', '.join(sources)}, which {config_path} includes. "
+                    f"Edit that file, or define the full {section} list in {config_path}."
+                )
+            _save_config_edit(target, before, config)
+
+        try:
+            return edit(args, action, config_path, config, save)
+        except ValueError as exc:
+            print(f"Error: {exc}")
+            return 1
 
 
 class GatewayHandler:
