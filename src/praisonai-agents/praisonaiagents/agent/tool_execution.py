@@ -2866,7 +2866,7 @@ class ToolExecutionMixin:
                                 reason="Turn no longer live (stopped or superseded)",
                             )
                     try:
-                        if getattr(decision, "approved", False):
+                        if getattr(decision, "approved", False) is True:
                             approval_registry.mark_approved(
                                 tool_name, tool_args, agent_name_for_registry, scope_id
                             )
@@ -3056,7 +3056,7 @@ class ToolExecutionMixin:
                 **self._doom_loop_backend_kwargs(),
                 liveness=self._current_turn_liveness(),
             )
-            return bool(getattr(decision, "approved", False))
+            return getattr(decision, "approved", False) is True
         except Exception as e:  # noqa: BLE001 — fail closed to the block path
             logger.debug(
                 "doom_loop approval routing failed for %s (%s); blocking",
@@ -3114,7 +3114,7 @@ class ToolExecutionMixin:
                 **self._doom_loop_backend_kwargs(),
                 liveness=self._current_turn_liveness(),
             )
-            return bool(getattr(decision, "approved", False))
+            return getattr(decision, "approved", False) is True
         except Exception as e:  # noqa: BLE001 — fail closed to the block path
             logger.debug(
                 "doom_loop async approval routing failed for %s (%s); blocking",
@@ -3473,7 +3473,7 @@ class ToolExecutionMixin:
 
         decision = self._resolve_approval_decision(function_name, arguments, is_async=False)
         
-        if not decision.approved:
+        if decision.approved is not True:
             error_msg = f"Tool execution denied: {decision.reason}"
             logger.warning(error_msg)
             feedback = getattr(decision, "feedback", None)
@@ -3528,7 +3528,7 @@ class ToolExecutionMixin:
         decision_coro = self._resolve_approval_decision(function_name, arguments, is_async=True)
         decision = await decision_coro
         
-        if not decision.approved:
+        if decision.approved is not True:
             error_msg = f"Tool execution denied: {decision.reason}"
             logger.warning(error_msg)
             feedback = getattr(decision, "feedback", None)
@@ -4758,7 +4758,7 @@ class ToolExecutionMixin:
                     completed_ids.append(tid)
                     try:
                         decision = task.result()
-                        if decision.approved:
+                        if decision.approved is True:
                             approved_items.append((tid, info, decision))
                         else:
                             denied_items.append((tid, info, decision))

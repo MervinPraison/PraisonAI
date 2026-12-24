@@ -2,6 +2,7 @@
 Unit tests for ACP Safe Edit Pipeline.
 """
 
+import asyncio
 import tempfile
 import pytest
 from pathlib import Path
@@ -332,6 +333,129 @@ class TestSafeEditPipeline:
         
         assert proposal.proposal_id in approved_proposals
         assert proposal.status == EditStatus.APPLIED
+
+    def test_async_approval_callback_denial_does_not_apply(self, temp_workspace):
+        """An async callback that returns False must reject the edit."""
+        asked = []
+
+        async def review(proposal):
+            asked.append(proposal.proposal_id)
+            return False
+
+        pipeline = SafeEditPipeline(
+            workspace=temp_workspace,
+            approval_callback=review,
+        )
+        test_file = temp_workspace / "test.txt"
+        test_file.write_text("Original")
+
+        proposal = pipeline.propose_and_apply(
+            file_path=test_file,
+            new_content="Should not apply",
+            description="Async denial",
+        )
+
+        assert asked == [proposal.proposal_id]
+        assert proposal.status == EditStatus.REJECTED
+        assert test_file.read_text() == "Original"
+
+    def test_sync_call_accepts_any_awaitable(self, temp_workspace):
+        """A callback may return an awaitable that is not a coroutine."""
+        class Answer:
+            def __await__(self):
+                yield from ()
+                return True
+
+        pipeline = SafeEditPipeline(
+            workspace=temp_workspace, approval_callback=lambda proposal: Answer())
+        proposal = pipeline.propose_and_apply(temp_workspace / "test.txt", "New", "Awaitable")
+        assert proposal.status == EditStatus.APPLIED
+
+    @pytest.mark.parametrize("answer, status", [
+        (True, EditStatus.APPLIED),
+        (False, EditStatus.REJECTED),
+    ])
+    def test_async_caller_keeps_its_loop_free(self, temp_workspace, answer, status):
+        """In a worker thread, the callback may wait for work on the caller's loop."""
+        async def scenario():
+            loop = asyncio.get_running_loop()
+
+            async def reviewer():
+                return answer
+
+            async def review(proposal):
+                return await asyncio.wrap_future(
+                    asyncio.run_coroutine_threadsafe(reviewer(), loop))
+
+            pipeline = SafeEditPipeline(workspace=temp_workspace, approval_callback=review)
+            return await asyncio.wait_for(asyncio.to_thread(
+                pipeline.propose_and_apply, temp_workspace / "test.txt", "New", "Async"), 5)
+
+        assert asyncio.run(scenario()).status == status
+
+    def test_rejects_when_an_async_callback_times_out(self, temp_workspace, monkeypatch):
+        from praisonai.acp import safe_edit
+
+        monkeypatch.setattr(safe_edit, "_APPROVAL_TIMEOUT_SECONDS", 0.01)
+
+        async def review(proposal):
+            await asyncio.Event().wait()
+            return True
+
+        pipeline = SafeEditPipeline(workspace=temp_workspace, approval_callback=review)
+        path = temp_workspace / "test.txt"
+        proposal = pipeline.propose_and_apply(path, "New", "Timed approval")
+
+        assert proposal.status == EditStatus.REJECTED
+        assert not path.exists()
+
+    def test_rejects_an_async_verdict_received_after_the_deadline(self, temp_workspace, monkeypatch):
+        from praisonai.acp import safe_edit
+
+        times = iter([10.0, 10.0 + safe_edit._APPROVAL_TIMEOUT_SECONDS])
+        monkeypatch.setattr(safe_edit, "monotonic", lambda: next(times))
+
+        async def review(proposal):
+            return True
+
+        pipeline = SafeEditPipeline(workspace=temp_workspace, approval_callback=review)
+        path = temp_workspace / "test.txt"
+        proposal = pipeline.propose_and_apply(path, "New", "Expired approval")
+
+        assert proposal.status == EditStatus.REJECTED
+        assert "deadline elapsed" in proposal.error
+        assert not path.exists()
+
+    def test_rejects_when_an_async_callback_fails(self, temp_workspace):
+        async def review(proposal):
+            raise RuntimeError("review service down")
+
+        pipeline = SafeEditPipeline(workspace=temp_workspace, approval_callback=review)
+        proposal = pipeline.propose_and_apply(temp_workspace / "test.txt", "New", "Failing")
+        assert proposal.status == EditStatus.REJECTED
+        assert "review service down" in proposal.error
+        assert not (temp_workspace / "test.txt").exists()
+
+    @pytest.mark.parametrize("answer, status", [
+        (True, EditStatus.APPLIED),
+        ({"approved": True}, EditStatus.APPLIED),
+        (False, EditStatus.REJECTED),
+        ("false", EditStatus.REJECTED),
+    ])
+    def test_callback_answers_with_older_core(self, temp_workspace, monkeypatch, answer, status):
+        """Core releases without the helper still honour a real True only."""
+        from praisonaiagents.approval import utils
+        monkeypatch.delattr(utils, "explicit_approval", raising=False)
+        pipeline = SafeEditPipeline(
+            workspace=temp_workspace,
+            approval_callback=lambda proposal: answer,
+        )
+        proposal = pipeline.propose_and_apply(
+            file_path=temp_workspace / "test.txt",
+            new_content="New",
+            description="Older core",
+        )
+        assert proposal.status == status
     
     def test_clear_proposals(self, pipeline, temp_workspace):
         """Test clearing proposals."""
