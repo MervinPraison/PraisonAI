@@ -27,6 +27,7 @@ import type {
 } from './types';
 
 import { AISDKError, SAFE_DEFAULTS } from './types';
+import { timerDelay } from '../../../utils/timers';
 import { parseModelString, createAISDKProvider, validateProviderApiKey, getMissingApiKeyMessage } from './provider-map';
 import { toAISDKPrompt, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage } from './adapter';
 import { getAISDKVersion } from './version';
@@ -282,7 +283,7 @@ export class AISDKBackend implements LLMProvider {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => {
           controller.abort();
-        }, this.config.timeout || SAFE_DEFAULTS.timeout);
+        }, timerDelay(this.config.timeout || SAFE_DEFAULTS.timeout));
         const merged = mergeSignals(controller.signal, options.signal);
         
         try {
@@ -379,7 +380,7 @@ export class AISDKBackend implements LLMProvider {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
       controller.abort();
-    }, this.config.timeout || SAFE_DEFAULTS.timeout);
+    }, timerDelay(this.config.timeout || SAFE_DEFAULTS.timeout));
     
     const merged = mergeSignals(controller.signal, options.signal);
     callOptions.abortSignal = merged.signal;
@@ -496,7 +497,7 @@ export class AISDKBackend implements LLMProvider {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
       controller.abort();
-    }, this.config.timeout || SAFE_DEFAULTS.timeout);
+    }, timerDelay(this.config.timeout || SAFE_DEFAULTS.timeout));
     
     const merged = mergeSignals(controller.signal, options.signal);
     try {

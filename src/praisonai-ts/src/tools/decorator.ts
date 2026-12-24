@@ -5,6 +5,7 @@
  */
 
 import { getApprovalManager, ToolApprovalDeniedError } from '../ai/tool-approval';
+import { timerDelay } from '../utils/timers';
 import {
   INPUT,
   OUTPUT,
@@ -368,7 +369,7 @@ export class FunctionTool<TParams = any, TResult = any> {
               resolve(value);
             };
             const onAbort = () => finish(false);
-            timer = setTimeout(() => finish(true), delay);
+            timer = setTimeout(() => finish(true), timerDelay(delay));
             signal?.addEventListener('abort', onAbort, { once: true });
             if (signal?.aborted) finish(false);
           });

@@ -3,6 +3,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { timerDelay } from '../utils/timers';
 import { Loop, type LoopConfig } from './loop';
 import { chatInScope, effectiveWorkers, forkContext, mergeForks, runPool } from './loop-scope';
 import { Repeat } from './repeat';
@@ -347,7 +348,7 @@ export class Task<TInput = any, TOutput = any> {
   }
 
   private delay(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    return new Promise(resolve => setTimeout(resolve, timerDelay(ms)));
   }
 
   private async executeWithTimeout(input: TInput, context: WorkflowContext): Promise<TOutput> {
@@ -360,7 +361,7 @@ export class Task<TInput = any, TOutput = any> {
       return await Promise.race([
         this.execute(input, context),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`Step ${this.name} timed out after ${this.timeout}ms`)), this.timeout);
+          timer = setTimeout(() => reject(new Error(`Step ${this.name} timed out after ${this.timeout}ms`)), timerDelay(this.timeout!));
         }),
       ]);
     } finally {

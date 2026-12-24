@@ -1,5 +1,6 @@
 import { isSchemaObject, toJsonSchema as convertSchema, toToolParameters } from '../schema/to-json-schema';
 import { OpenAIService } from '../llm/openai';
+import { timerDelay } from '../utils/timers';
 import { Logger } from '../utils/logger';
 import type { ChatCompletionTool } from 'openai/resources/chat/completions';
 import type { DbAdapter, DbMessage, DbRun } from '../db/types';
@@ -858,7 +859,7 @@ function resolveRetryConfig(retry: boolean | AgentRetryConfig | undefined): Reso
 }
 
 function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve) => setTimeout(resolve, timerDelay(ms)));
 }
 
 function normaliseToolChoice(

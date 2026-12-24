@@ -20,6 +20,7 @@
 import { toToolParameters } from '../schema/to-json-schema';
 import type { EnhancedAgent } from './enhanced';
 import type { Agent } from './simple';
+import { timerDelay } from '../utils/timers';
 import { ToolRegistry, FunctionTool } from '../tools/decorator';
 import {
   currentHandoffChain,
@@ -994,7 +995,7 @@ export class Handoff {
         });
         reject(error);
         controller.abort(error);
-      }, seconds * 1000);
+      }, timerDelay(seconds * 1000));
       // A pending handoff timer must not keep a Node process alive on its own.
       (timer as unknown as { unref?: () => void }).unref?.();
     });

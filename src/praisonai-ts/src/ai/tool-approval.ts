@@ -6,6 +6,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { timerDelay } from '../utils/timers';
 
 // ============================================================================
 // Internal Event Emitter
@@ -331,7 +332,7 @@ export class ApprovalManager extends SimpleEventEmitter {
         this.pendingRequests.delete(requestId);
         this.emit('timeout', request);
         resolve(false); // Default to deny on timeout
-      }, options.timeout ?? this.defaultTimeout);
+      }, timerDelay(options.timeout ?? this.defaultTimeout));
 
       this.pendingRequests.set(requestId, {
         request,
