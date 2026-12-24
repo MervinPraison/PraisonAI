@@ -901,7 +901,10 @@ export class AgentFlow<TInput = any, TOutput = any> {
       scope.metadata['loop_index'] = i;
       const outcome = await this.executeSequence(steps, item, scope, depth + 1, state);
       outcomes[i] = outcome;
-      if (outcome.error !== undefined && firstError === undefined) firstError = outcome.error;
+      if (outcome.error !== undefined) {
+        if (firstError === undefined) firstError = outcome.error;
+        loopStep.config.onError(outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error)), item);
+      }
       if (outcome.stop) stop = true;
     };
 

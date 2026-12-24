@@ -57,6 +57,22 @@ describe('a parallel loop in a flow', () => {
     expect((await flow(new Parallel([branches[0], async () => 'nothing']))).context.metadata.mode).toBe('new');
   });
 
+  it.each([false, true])('reports each item that failed to onError (parallel: %s)', async (parallel) => {
+    const run = async (continueOnError: boolean, last: any) => {
+      const failed: string[] = [];
+      const flow = new AgentFlow('flow').addStep(new Loop([async (item: string) => item, last], {
+        over: 'items', parallel, maxWorkers: 1, continueOnError,
+        onError: (error, item) => { failed.push(`${item}: ${error.message}`); },
+      }));
+      const { context } = await flow.run('go', { variables: { items } });
+      return { failed, outputs: context.metadata.loop_outputs };
+    };
+    const step = async (item: string) => { if (item === 'x') return item; throw new Error(`bad ${item}`); };
+    expect(await run(true, step)).toEqual({ failed: ['y: bad y', 'z: bad z'], outputs: ['x', undefined, undefined] });
+    expect((await run(false, step)).failed).toEqual(['y: bad y']);
+    expect((await run(false, new Task({ name: 'optional', onError: 'skip', execute: step }))).failed).toEqual(['y: bad y', 'z: bad z']);
+  });
+
   it('keeps nested loops and conditions apart too', async () => {
     const inner = new Loop([pause, async (_: unknown, ctx: WorkflowContext) => `${ctx.metadata.outer}${ctx.metadata.item}`], { over: 'inner', parallel: true });
     const flow = new AgentFlow('flow').addStep(new Loop(
