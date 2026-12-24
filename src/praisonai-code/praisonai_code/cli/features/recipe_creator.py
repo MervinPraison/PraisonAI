@@ -265,7 +265,7 @@ Keywords: "audio", "speech", "voice", "tts", "stt", "transcribe", "speak", "narr
 
 ### VideoAgent - Video Generation
 Keywords: "video", "generate video", "create video", "animation", "sora"
-- Models: gemini/veo-3.1-generate-preview (needs GEMINI_API_KEY)
+- Models: vertex_ai/veo-3.1-generate-001 (needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT)
 - Use `agent: VideoAgent` in the agent definition
 - Action: "Generate a video based on the prompt"
 
@@ -510,7 +510,7 @@ CRITICAL: TOOL USAGE RULES
 4. **SPECIALIZED AGENT TASKS** → Use specialized agent types
    - Audio/Speech tasks → Use `agent: AudioAgent` with llm: openai/gpt-audio-1.5 or openai/gpt-transcribe
    - Image generation → Use `agent: ImageAgent` with llm: openai/gpt-image-2.5-flare
-   - Video generation → Use `agent: VideoAgent` with llm: gemini/veo-3.1-generate-preview (needs GEMINI_API_KEY)
+   - Video generation → Use `agent: VideoAgent` with llm: vertex_ai/veo-3.1-generate-001 (needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT)
    - OCR/Document extraction → Use `agent: OCRAgent` with llm: mistral/mistral-ocr-latest (needs MISTRAL_API_KEY)
 
 **TOOL CALL RELIABILITY (CRITICAL):**
@@ -582,7 +582,7 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
 6. Writer should NOT save to file unless explicitly requested - just return the report as output
 7. Does the goal involve audio/speech? YES → Use `agent: AudioAgent` with appropriate llm
 8. Does the goal involve image generation? YES → Use `agent: ImageAgent` with llm: openai/gpt-image-2.5-flare
-9. Does the goal involve video generation? YES → Use `agent: VideoAgent` with llm: gemini/veo-3.1-generate-preview and add GEMINI_API_KEY
+9. Does the goal involve video generation? YES → Use `agent: VideoAgent` with llm: vertex_ai/veo-3.1-generate-001 and add GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT
 10. Does the goal involve OCR/document extraction? YES → Use `agent: OCRAgent` with llm: mistral/mistral-ocr-latest and add MISTRAL_API_KEY
 """
         

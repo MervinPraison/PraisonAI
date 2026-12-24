@@ -132,6 +132,7 @@ def test_flow_import_gives_agents_the_workflow_model(key):
     [
         (None, {"model": MODEL, "reasoning_effort": "none", "max_completion_tokens": 500}),
         ("gpt-4o-mini", {"model": "gpt-4o-mini", "max_tokens": 500}),
+        ("openai/gpt-4o-mini", {"model": "gpt-4o-mini", "max_tokens": 500}),
         ("my-local-model", {"model": "my-local-model", "max_tokens": 500}),
     ],
 )
@@ -153,6 +154,8 @@ def test_lightrag_calls_the_configured_model(monkeypatch, configured, sent):
     monkeypatch.setitem(sys.modules, "lightrag", lightrag)
     monkeypatch.setitem(sys.modules, "lightrag.llm", lightrag_llm)
 
+    for name in ("OPENAI_API_BASE", "OPENAI_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
     store = LightRAGKnowledgeStore(**({"llm_model": configured} if configured else {}))
     store._init_client()
     result = asyncio.run(

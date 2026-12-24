@@ -84,6 +84,21 @@ def test_sampling_options_luna_refuses_are_left_out(sent):
     assert _params(sent[1]) == {"model": "gpt-6-luna", "reasoning_effort": "high"}
 
 
+def test_stop_is_left_out_because_luna_refuses_it(sent):
+    completions.chat_completion(MESSAGES, stop=["END"])
+
+    assert _params(sent[0]) == {"model": "gpt-6-luna", "reasoning_effort": "none"}
+
+
+def test_a_custom_endpoint_receives_the_callers_sampling_options(sent, monkeypatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:8000/v1")
+    completions.chat_completion(MESSAGES, temperature=0.2, top_p=0.5, stop=["END"])
+
+    assert _params(sent[0]) == {
+        "model": "gpt-6-luna", "temperature": 0.2, "top_p": 0.5, "stop": ["END"],
+    }
+
+
 def test_another_model_keeps_its_request(sent):
     completions.chat_completion(MESSAGES, model="gpt-4o-mini", max_tokens=20)
 

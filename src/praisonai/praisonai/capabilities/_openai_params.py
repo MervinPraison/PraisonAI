@@ -1,8 +1,8 @@
 """Request parameters GPT-6 Luna needs when litellm is called directly.
 
 ``praisonaiagents.llm`` already normalises its own requests. These helpers cover
-the few places that call litellm themselves. Every other model, and every custom
-endpoint, keeps the parameters it was given.
+the few places that call litellm themselves. Every other model keeps the
+parameters it was given, and a custom endpoint receives the same values.
 """
 
 import os
@@ -16,7 +16,7 @@ _LUNA_ROUTE = f"openai/{_LUNA}"
 # the model refuse them too, so they travel in ``extra_body``.
 _SAMPLING_PARAMS = ("temperature", "top_p", "logprobs", "top_logprobs")
 # Refused at every effort. The core drops them for this model too.
-_REFUSED_PARAMS = ("presence_penalty", "frequency_penalty", "logit_bias")
+_REFUSED_PARAMS = ("presence_penalty", "frequency_penalty", "logit_bias", "stop")
 
 
 def is_openai_luna(model: Any) -> bool:
@@ -54,6 +54,21 @@ def core_llm_options(model: str) -> Tuple[str, Dict[str, Any]]:
     return _LUNA_ROUTE, {"reasoning_effort": "none"} if _is_openai_endpoint({}) else {}
 
 
+def _for_custom_endpoint(options: Dict[str, Any]) -> Dict[str, Any]:
+    """Send the caller's values as they are.
+
+    A custom server decides what it accepts, but LiteLLM applies OpenAI's rules
+    to the model name and raises before sending. ``extra_body`` passes it by.
+    """
+    moved = {
+        name: options.pop(name) for name in (*_SAMPLING_PARAMS, *_REFUSED_PARAMS)
+        if options.get(name) is not None and (name, options[name]) != ("temperature", 1.0)
+    }
+    if moved:
+        options["extra_body"] = {**moved, **(options.get("extra_body") or {})}
+    return options
+
+
 def _is_luna_request(options: Dict[str, Any]) -> bool:
     return is_openai_luna(options.get("model")) and options.get("custom_llm_provider") in (
         None, "openai",
@@ -71,7 +86,7 @@ def prepare_chat_options(options: Dict[str, Any]) -> Dict[str, Any]:
         return options
     options = _with_luna_route(options)
     if not _is_openai_endpoint(options):
-        return options
+        return _for_custom_endpoint(options)
 
     extra_body = dict(options.get("extra_body") or {})
     effort = options.get("reasoning_effort") or extra_body.get("reasoning_effort")

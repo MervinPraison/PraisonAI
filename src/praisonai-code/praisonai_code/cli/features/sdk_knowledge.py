@@ -341,7 +341,7 @@ agents:
     type: video  # Use VideoAgent
     role: Video Generator
     goal: Create videos from descriptions
-    llm: gemini/veo-3.1-generate-preview  # needs GEMINI_API_KEY
+    llm: vertex_ai/veo-3.1-generate-001  # needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT
 ```
 
 ### DeepResearchAgent
@@ -352,7 +352,7 @@ agents:
     type: deep_research  # Use DeepResearchAgent
     role: Deep Researcher
     goal: Conduct comprehensive research
-    llm: gpt-5.6-sol  # or deep-research-pro for Gemini
+    llm: gpt-5.6-sol
 ```
 
 ### OCRAgent

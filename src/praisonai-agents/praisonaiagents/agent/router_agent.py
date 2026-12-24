@@ -419,7 +419,8 @@ class RouterAgent(Agent):
             selected_model = self.model_router._select_model(
                 task_description, allowed_models=configured_models, **selection
             )
-            if self._default_pool and selected_model != self._primary_model:
+            primary = (self._primary_model or "").removeprefix("openai/")
+            if self._default_pool and selected_model != primary:
                 selected_model = self.model_router._automatic_choice(selected_model)
         else:
             selected_model = select_model(task_description=task_description, **selection)

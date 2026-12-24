@@ -76,7 +76,12 @@ class LightRAGKnowledgeStore(KnowledgeStore):
         """Return a LightRAG completion function that calls ``self.llm_model``."""
         from praisonaiagents.llm.model_capabilities import is_gpt6_luna_model
         
+        from praisonai.capabilities._openai_params import _is_openai_endpoint
+        
         model = self.llm_model
+        if _is_openai_endpoint({}):
+            # LightRAG calls the OpenAI SDK, which does not know LiteLLM's prefix.
+            model = model.removeprefix("openai/")
         is_luna = is_gpt6_luna_model(model)
         
         async def llm_model_func(prompt, system_prompt=None, history_messages=(), **kwargs):

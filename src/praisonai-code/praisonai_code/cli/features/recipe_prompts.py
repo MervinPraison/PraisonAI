@@ -151,7 +151,7 @@ SPECIALIZED AGENT TYPES
 
 ## VideoAgent - Video Generation
 - Use `agent: VideoAgent` in agent definition
-- llm: gemini/veo-3.1-generate-preview (needs GEMINI_API_KEY)
+- llm: vertex_ai/veo-3.1-generate-001 (needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT)
 
 ## OCRAgent - Text Extraction from Documents
 - Use `agent: OCRAgent` in agent definition
