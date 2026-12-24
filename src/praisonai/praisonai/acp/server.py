@@ -35,7 +35,7 @@ def _setup_stderr_logging(debug: bool = False) -> None:
 _DEFAULT_AGENT_INSTRUCTIONS = (
     "You are a coding assistant inside an editor. Use the provided tools to "
     "inspect and modify files when permitted. Keep all file operations "
-    "inside the workspace."
+    "inside the workspace. Answer every part of the request."
 )
 
 _TEST_GUIDANCE = (

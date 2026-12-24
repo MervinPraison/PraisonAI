@@ -109,12 +109,13 @@ class TestACPServer:
             "execute_command", "internet_search",
         } <= names
 
-    def test_instructions_cover_real_code_tests_and_evidence(self, monkeypatch):
+    def test_instructions_cover_full_answers_real_code_tests_and_evidence(self, monkeypatch):
         server = ACPServer(config=ACPConfig(read_only=True))
         monkeypatch.setattr(server, "_load_workspace_tools", lambda _workspace: [])
 
         instructions = server._get_agent().instructions
 
+        assert "Answer every part of the request" in instructions
         assert "import and call the project's real code" in instructions
         assert "never invent an event" in instructions
         assert "label anything unproven as an assumption" in instructions
