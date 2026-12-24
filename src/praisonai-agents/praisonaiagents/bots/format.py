@@ -62,7 +62,9 @@ def escape_markdown_v2(text: str) -> str:
 
 # Inline markdown -> Slack mrkdwn conversions (order matters: bold before italic).
 _MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
-_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
+# The URL part is optional so that a "[" without a link is stepped over once;
+# callers leave such a match unchanged.
+_MD_LINK_RE = re.compile(r"\[([^\]]+)(?:\]\((https?://[^\s)]{1,8192})\))?")
 _MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*)$", re.MULTILINE)
 
 
@@ -76,7 +78,9 @@ def markdown_to_slack(text: str) -> str:
     if not text:
         return ""
     # Links: [label](url) -> <url|label>
-    text = _MD_LINK_RE.sub(lambda m: f"<{m.group(2)}|{m.group(1)}>", text)
+    text = _MD_LINK_RE.sub(
+        lambda m: f"<{m.group(2)}|{m.group(1)}>" if m.group(2) else m.group(0), text
+    )
     # Bold: **x** -> *x* (do before single-asterisk handling is unnecessary here)
     text = _MD_BOLD_RE.sub(lambda m: f"*{m.group(1)}*", text)
     # Headings: "# Title" -> "*Title*" (Slack has no headings)
@@ -85,13 +89,39 @@ def markdown_to_slack(text: str) -> str:
 
 
 # Markdown constructs to drop when falling back to plain text.
-_STRIP_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:https?://[^\s)]+)\)")
 _STRIP_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+", re.MULTILINE)
 # Only unwrap *paired* emphasis/code delimiters so literal characters
 # (e.g. ``svc_1``, ``*.py``, ``a*b``) are preserved rather than deleted.
-_STRIP_BOLD_RE = re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1", re.DOTALL)
-_STRIP_ITALIC_RE = re.compile(r"(?<![*_\w])([*_])(?=\S)(.+?)(?<=\S)\1(?![*_\w])")
+_BOLD_OPEN_RE = re.compile(r"(\*\*|__)(?=\S)")
+_ITALIC_OPEN_RE = re.compile(r"(?<![*_\w])([*_])(?=\S)")
+_EMPHASIS_CLOSE_RE = {
+    "**": re.compile(r"(?<=\S)\*\*"),
+    "__": re.compile(r"(?<=\S)__"),
+    "*": re.compile(r"(?<=\S)\*(?![*_\w])"),
+    "_": re.compile(r"(?<=\S)_(?![*_\w])"),
+}
 _STRIP_CODE_RE = re.compile(r"`([^`]+)`")
+
+
+def _unwrap_emphasis(text: str, opener: "re.Pattern[str]") -> str:
+    """Drop paired emphasis delimiters, keeping the text between them.
+
+    Once a delimiter has no closing partner, later ones of the same kind have
+    none either, so the rest of the text is searched for it only once.
+    """
+    parts, pos, scan, unpaired = [], 0, 0, set()
+    while start := opener.search(text, scan):
+        mark = start.group(1)
+        end = None
+        if mark not in unpaired:
+            end = _EMPHASIS_CLOSE_RE[mark].search(text, start.end() + 1)
+        if end is None:
+            unpaired.add(mark)
+            scan = start.start() + 1
+            continue
+        parts += text[pos:start.start()], text[start.end():end.start()]
+        pos = scan = end.end()
+    return "".join(parts) + text[pos:]
 
 
 def strip_markdown(text: str) -> str:
@@ -105,12 +135,12 @@ def strip_markdown(text: str) -> str:
     """
     if not text:
         return ""
-    text = _STRIP_LINK_RE.sub(r"\1", text)
+    text = _MD_LINK_RE.sub(lambda m: m.group(1) if m.group(2) else m.group(0), text)
     text = _STRIP_HEADING_RE.sub("", text)
     text = _STRIP_CODE_RE.sub(r"\1", text)
-    text = _STRIP_BOLD_RE.sub(r"\2", text)
-    text = _STRIP_ITALIC_RE.sub(r"\2", text)
-    return text
+    text = _unwrap_emphasis(text, _BOLD_OPEN_RE)
+    # Italic spans stay within one line.
+    return "\n".join(_unwrap_emphasis(line, _ITALIC_OPEN_RE) for line in text.split("\n"))
 
 
 def format_for_dialect(text: str, dialect: str) -> Tuple[str, Optional[str]]:

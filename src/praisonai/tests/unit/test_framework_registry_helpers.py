@@ -145,3 +145,20 @@ def test_framework_from_config_uses_registry_default():
     registry = FrameworkAdapterRegistry()
     assert framework_from_config({}, registry=registry) == registry.pick_default().lower()
     assert framework_from_config({"framework": "CrewAI"}, registry=registry) == "crewai"
+
+
+def test_framework_option_help_lists_the_framework_choices():
+    from praisonai.framework_adapters.registry import (
+        framework_option_help,
+        list_framework_choices,
+    )
+
+    names = list_framework_choices(include_unavailable=True)
+    assert framework_option_help() == "Framework: " + ", ".join(names)
+
+
+def test_framework_option_help_without_choices(monkeypatch):
+    from praisonai.framework_adapters import registry
+
+    monkeypatch.setattr(registry, "list_framework_choices", lambda **_: [])
+    assert registry.framework_option_help() == "Framework: praisonai, crewai, autogen"

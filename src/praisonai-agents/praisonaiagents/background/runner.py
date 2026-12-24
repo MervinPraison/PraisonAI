@@ -6,7 +6,7 @@ Manages background task execution.
 
 import asyncio
 import threading
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from praisonaiagents._logging import get_logger
 from typing import Optional, List, Dict, Any, Callable, Iterable, Union
 from datetime import datetime
@@ -95,19 +95,38 @@ class BackgroundRunner:
         # a concurrent insert + iterate/delete can raise
         # ``RuntimeError: dictionary changed size during iteration``.
         self._tasks_lock: threading.Lock = threading.Lock()
-        # Lazily create asyncio.Semaphore() to avoid Python 3.9 event loop issues
-        self._semaphore: Optional[asyncio.Semaphore] = None
-        self._semaphore_lock: threading.Lock = threading.Lock()  # Thread-safe initialization
+        # Loop-neutral cap (shared with ConcurrencyRegistry); avoids asyncio.Semaphore
+        # binding to the first event loop that waits on it (#7976).
+        from ..agent.concurrency import _DynamicLimiter
+
+        self._limiter = _DynamicLimiter(self.config.max_concurrent_tasks)
         self._running = False
         self._cleanup_task: Optional[asyncio.Task] = None
-    
-    def _get_semaphore(self) -> asyncio.Semaphore:
-        """Get or create the semaphore lazily (Python 3.9 compatible)."""
-        if self._semaphore is None:
-            with self._semaphore_lock:  # Thread-safe initialization
-                if self._semaphore is None:  # Double-check after acquiring lock
-                    self._semaphore = asyncio.Semaphore(self.config.max_concurrent_tasks)
-        return self._semaphore
+
+    @asynccontextmanager
+    async def _slot(self):
+        """Hold one runner-wide execution slot (safe across loops and threads)."""
+        while not self._limiter.acquire(blocking=False):
+            await asyncio.sleep(0.02)
+        try:
+            yield
+        finally:
+            self._limiter.release()
+
+    def _evict_expired(self) -> None:
+        """Drop completed tasks older than ``cleanup_delay`` (caller holds lock)."""
+        if not self.config.auto_cleanup:
+            return
+        now = datetime.now()
+        expired = [
+            task_id
+            for task_id, task in self._tasks.items()
+            if task.is_completed
+            and task.completed_at is not None
+            and (now - task.completed_at).total_seconds() >= self.config.cleanup_delay
+        ]
+        for task_id in expired:
+            del self._tasks[task_id]
     
     @property
     def tasks(self) -> List[BackgroundTask]:
@@ -156,6 +175,7 @@ class BackgroundRunner:
         
         func_name = func.__name__
         with self._tasks_lock:
+            self._evict_expired()
             if self._issued_task_ids == _TASK_ID_SPACE:
                 from ..errors import PraisonAIError
 
@@ -194,7 +214,7 @@ class BackgroundRunner:
             # ``CancelledError`` handler and fires ``on_complete`` — matching
             # the terminal-notification contract for every other outcome.
             try:
-                async with self._get_semaphore():
+                async with self._slot():
                     task.start()
                     logger.info(f"Background task started: {task.name} ({task.id})")
 

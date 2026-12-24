@@ -12,6 +12,7 @@ from praisonai_code.llm.env import (
     DEFAULT_FALLBACK_MODEL,
     LLMEndpoint,
     _first_configured_provider,
+    default_model_for_available_provider,  # noqa: F401 - kept for existing imports
     resolve_llm_endpoint,
 )
 

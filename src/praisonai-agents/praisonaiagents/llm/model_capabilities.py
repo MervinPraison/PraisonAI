@@ -589,6 +589,8 @@ def is_reasoning_model(model_name: str) -> bool:
     model = model_name.split('/')[-1].lower()
     if model.startswith(('o1', 'o3', 'o4', 'gpt-5', 'gpt-6')):
         return True
+    if model.startswith(('gpt-4', 'gpt-3.5')):
+        return False  # none reason; importing litellm to confirm it takes seconds
 
     try:
         litellm = _get_litellm()
