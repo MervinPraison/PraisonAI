@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { DEFAULT_OPENAI_SERVICE_MODEL, OpenAIService } from '../llm/openai';
+import { DEFAULT_OPENAI_SERVICE_MODEL, OpenAIService } from '../llm/openai-service';
 import { Logger } from '../utils/logger';
 import { randomUUID } from '../utils/uuid';
 import { notYetHonoured, unhonouredFor } from '../utils/parity-notice';
@@ -138,8 +138,8 @@ export interface TaskConfig {
     context?: (string | Task)[];
     /** Python parity: depends_on (Optional[List[Union[str, List, Task]]], default None). Alias for `context`; takes precedence. */
     dependsOn?: Task[];
-    /** Python parity: tools (Optional[List[Any]], default None). */
-    tools?: any[];
+    /** Python parity: tools (Optional[List[Any]], default None). Also a named set, as for an Agent. */
+    tools?: any[] | Record<string, object>;
     /** Python parity: async_execution (Optional[bool], default False). */
     asyncExecution?: boolean;
     /** Python parity: config (Optional[Dict[str, Any]], default None). */
@@ -423,7 +423,7 @@ export class Task {
         this.dependencies = Array.from(merged);
         this.context = contextItems.length > 0 ? [...contextItems] : [...this.dependencies];
 
-        this.tools = config.tools ?? [];
+        this.tools = Array.isArray(config.tools) ? config.tools : config.tools ? [config.tools] : [];
         this.asyncExecution = config.asyncExecution ?? false;
         this.config = config.config ?? {};
         this.outputFile = config.outputFile;

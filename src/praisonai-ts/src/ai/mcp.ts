@@ -340,7 +340,7 @@ export async function closeAllMCPClients(): Promise<void> {
  * const aiTools = mcpToolsToAITools(mcpTools);
  * 
  * const result = await generateText({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   prompt: 'List files in the current directory',
  *   tools: aiTools
  * });

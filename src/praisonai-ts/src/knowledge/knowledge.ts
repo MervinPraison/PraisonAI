@@ -90,7 +90,7 @@ export interface KnowledgeStoreConfig {
   chunker?: { type?: string; chunk_size?: number; chunk_overlap?: number; [key: string]: any };
   /** TS-only: embedding provider enabling semantic search in the in-process store. */
   embeddingProvider?: EmbeddingProvider;
-  /** TS-only: minimum cosine similarity for embedding search (default 0.7 via KnowledgeBase). */
+  /** TS-only: minimum cosine similarity for embedding search (default: none, the best results are returned). */
   similarityThreshold?: number;
   /** TS-only: reranker used when `search({ rerank: true })` (or `reranker.default_rerank`). */
   rerankerInstance?: BaseReranker;

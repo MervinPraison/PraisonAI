@@ -123,12 +123,16 @@ async function clearHooks(
     outputFormat: string,
     clearAllCallbacks: () => void
 ): Promise<void> {
+    const { getRegisteredDisplayTypes } = await import('../../hooks');
+    const removed = getRegisteredDisplayTypes().length;
     clearAllCallbacks();
 
     if (outputFormat === 'json') {
-        outputJson(formatSuccess({ cleared: true }));
+        outputJson(formatSuccess({ cleared: true, removed }));
     } else {
-        await pretty.success('All callbacks cleared');
+        await pretty.info(removed > 0
+            ? `Callbacks cleared: ${removed}`
+            : 'Nothing to clear: callbacks belong to the program that registers them');
     }
 }
 

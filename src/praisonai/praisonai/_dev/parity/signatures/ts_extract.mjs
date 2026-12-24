@@ -547,6 +547,21 @@ function enclosingClassName(ts, node) {
   return null;
 }
 
+// The members of an interface and of the interfaces it extends in the same file; its own win.
+function membersWithInherited(ts, sf, iface, seen = new Set()) {
+  if (seen.has(iface)) return [];
+  seen.add(iface);
+  const members = [...iface.members];
+  for (const parent of (iface.heritageClauses || []).flatMap((h) => h.types)) {
+    const name = parent.expression.getText(sf);
+    const decl = findAll(ts, sf, (n) => ts.isInterfaceDeclaration(n) && n.name.text === name)[0];
+    if (!decl) continue;
+    const own = new Set(members.map((m) => m.name && m.name.getText(sf)));
+    members.push(...membersWithInherited(ts, sf, decl, seen).filter((m) => m.name && !own.has(m.name.getText(sf))));
+  }
+  return members;
+}
+
 function extractInterface(ts, sf, target, location) {
   const decl = findAll(ts, sf, (n) => ts.isInterfaceDeclaration(n) && n.name.text === target.name)[0];
   if (!decl) return { error: `${target.surface}: interface ${target.name} not found in ${target.file}` };
@@ -659,7 +674,7 @@ function extractMethod(ts, sf, target, location) {
     const optName = p.name.getText(sf);
     const optIsOptional = !!p.questionToken || !!p.initializer;
     const defaults = collectDefaultsFrom(ts, decl, sf, p, findEnclosingClass(ts, decl)).defaults;
-    for (const m of iface.members) {
+    for (const m of membersWithInherited(ts, sf, iface)) {
       if (!ts.isPropertySignature(m) && !ts.isMethodSignature(m)) continue;
       const name = m.name.getText(sf);
       const typeText = ts.isMethodSignature(m)

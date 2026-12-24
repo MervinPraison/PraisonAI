@@ -12,6 +12,7 @@ import { printSuccess, printError, outputJson, formatSuccess, formatError } from
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { ERROR_CODES, normalizeError } from '../output/errors';
+import { loadTools } from '../runtime/tools';
 
 export interface AgentOptions {
   instructions?: string;
@@ -23,6 +24,7 @@ export interface AgentOptions {
   output?: 'json' | 'text' | 'pretty';
   json?: boolean;
   sessionId?: string;
+  tools?: string;
 }
 
 /**
@@ -52,7 +54,9 @@ export async function executeChat(args: string[], options: AgentOptions): Promis
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
 
   try {
+    const tools = await loadTools(options.tools);
     const agent = new Agent({
+      ...(tools.length > 0 ? { tools } : {}),
       instructions: options.instructions || 'You are a helpful AI assistant.',
       llm: config.model,
       stream: config.stream && outputFormat !== 'json',

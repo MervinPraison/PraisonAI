@@ -64,7 +64,7 @@ const answer = async (model: string, content: unknown): Promise<string> => {
 
 const lastContent = (messages: any[]): unknown => messages[messages.length - 1]?.content;
 
-jest.mock('../../../src/llm/openai', () => ({
+jest.mock('../../../src/llm/openai-service', () => ({
   OpenAIService: jest.fn().mockImplementation((model: string) => ({
     model,
     generateText: jest.fn(async (prompt: string) => answer(model, prompt)),

@@ -48,6 +48,11 @@ function forkMemory(source: Memory): Memory {
     return copy;
 }
 
+/** Whether every copy reads and writes the same memory: a memory file or a custom store. */
+export function sharesMemory(agent: any): boolean {
+    return Boolean(agent._memoryFile || (agent.memory && !(agent.memory instanceof Memory)));
+}
+
 /** A copy of an SDK Agent with an empty conversation, bound to `sessionId` when given. */
 export function forkAgent(template: any, sessionId?: string): any {
     const fork = copyInstance(template) as any;

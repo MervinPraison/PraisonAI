@@ -140,7 +140,7 @@ src/
 │
 ├── llm/                # LLM providers
 │   ├── openai.ts       # OpenAI client
-│   ├── default-model.ts # Provider default models (byte-identical to Python)
+│   ├── default-model.ts # Provider default models (same order as Python)
 │   ├── providers/      # Provider implementations
 │   │   ├── ai-sdk/     # Vercel AI SDK integration
 │   │   ├── anthropic.ts
@@ -312,13 +312,12 @@ function createTool(config: any): any;
 
 ### 4.2 AI SDK Integration
 
-PraisonAI TypeScript provides first-class support for Vercel AI SDK:
+OpenAI, Claude and Gemini have built-in clients. Every other provider goes through the Vercel AI SDK, an optional peer dependency:
 
 ```typescript
-// Automatic backend resolution
 const agent = new Agent({
   instructions: "Be helpful",
-  llm: "gpt-4o-mini"  // Resolves to AI SDK or native OpenAI
+  llm: "mistral/mistral-large-latest"  // needs: npm install ai @ai-sdk/mistral
 });
 
 // Get backend info
@@ -331,13 +330,16 @@ const source = agent.getBackendSource(); // 'ai-sdk' | 'native' | 'custom'
 ```typescript
 // ✅ CORRECT: Lazy import for optional dependencies
 async function useFirecrawl() {
-  const { Firecrawl } = await import('@mendable/firecrawl-js');
+  const { Firecrawl } = await optionalImport('@mendable/firecrawl-js',
+    () => import('@mendable/firecrawl-js'), { neededBy: 'Firecrawl' });
   return new Firecrawl();
 }
 
 // ❌ WRONG: Top-level import of optional dependency
 import { Firecrawl } from '@mendable/firecrawl-js';
 ```
+
+`optionalImport` (`src/utils/optional-import.ts`) gives the exact install command when the package is missing, and the build keeps a missing package from breaking a user's bundler. No `require()`: the build stops on one in the ES module output. A synchronous load on Node uses `nodeRequire()` (`src/utils/node-require.ts`).
 
 ### 4.4 Async/Await Pattern
 
@@ -424,16 +426,24 @@ const agent = new Agent({
 | **Google** | `google/gemini-1.5-flash` | Any Gemini model id |
 | **AI SDK** | via peer dependency | All AI SDK providers |
 
-Model precedence: `model` > `llm` > the model from `auth`, then `resolveDefaultModel()` in `src/llm/default-model.ts`. That function checks `OPENAI_MODEL_NAME`, then `PRAISONAI_MODEL`, and only then walks the provider credentials in `PROVIDER_DEFAULT_MODELS` (kept byte-identical to Python), taking the model of the first API key found. Final fallback: `gpt-6-luna`.
+Model precedence: `model` > `llm` > the model from `auth`, then `resolveDefaultModel()` in `src/llm/default-model.ts`. That function checks `OPENAI_MODEL_NAME`, then `PRAISONAI_MODEL`, and only then walks the provider credentials in `PROVIDER_DEFAULT_MODELS` (same order as Python; the Groq and Cohere models are newer here because those providers retired the older ones), taking the model of the first API key found. Final fallback: `gpt-6-luna`.
+
+A model can also be a static import, so that a bundle needs no lookup by name. `praisonai/anthropic`, `/google`, `/openai` and `/openai-compatible` (`src/<name>.ts`) must not import another provider, the registry or the AI SDK:
+
+```typescript
+import { anthropic } from "praisonai/anthropic";
+const agent = new Agent({ llm: anthropic("claude-sonnet-5-5") });
+```
 
 ### 6.2 Backend Resolution
 
 ```typescript
-// Automatic resolution (AI SDK preferred)
-const agent = new Agent({ llm: "gpt-4o-mini" });
+// OpenAI, Claude, Gemini and registerProvider() names: built-in client,
+// with or without the `ai` package installed. Other providers: AI SDK.
+const agent = new Agent({ llm: "anthropic/claude-sonnet-5-5" });
 
-// Force native provider
-const agent = new Agent({ llm: "openai/gpt-4o-mini" });
+// Use the AI SDK for every provider: PRAISONAI_BACKEND=ai-sdk
+// or, below the Agent, resolveBackend(model, { backend: 'ai-sdk' })
 
 // Check backend
 const backend = await agent.getBackend();
@@ -701,6 +711,7 @@ tests/
 ├── cli/               # CLI tests
 ├── tools/             # Tool tests
 ├── live/              # Real provider calls (opt-in)
+├── runtimes/          # Run against the packed tarball, with its size limits
 ├── development/       # Development test scripts
 ├── fixtures/, helpers/, __mocks__/
 └── jest.setup.ts
@@ -717,7 +728,12 @@ npm test -- --coverage
 
 # Specific test file
 npm test -- tests/unit/agent.test.ts
+
+# What a user installs: pack, install, run, and compare its size with tests/runtimes/limits.json
+node scripts/check-package.mjs
 ```
+
+Script a model offline with `praisonai/testing` (`src/testing.ts`), in our own tests too.
 
 ---
 
@@ -730,42 +746,24 @@ npm test -- tests/unit/agent.test.ts
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",
     "fast-xml-parser": "^5.12.2",
-    "openai": "^4.81.0"
+    "openai": "^6.49.0"
   }
 }
 ```
 
-### 16.2 Peer Dependencies (Optional)
+### 16.2 Optional Peer Dependencies
 
-```json
-{
-  "peerDependencies": {
-    "@ai-sdk/anthropic": ">=1.0.0",
-    "@ai-sdk/google": ">=1.0.0",
-    "@ai-sdk/openai": ">=1.0.0",
-    "@ai-sdk/openai-compatible": ">=1.0.0",
-    "ai": ">=4.0.0"
-  }
-}
-```
+Every other package the SDK can use is an optional peer: named in `peerDependencies` and in `peerDependenciesMeta` with `"optional": true`. npm installs none of them. Whoever uses the feature installs the package, and a missing one gives the exact install command.
 
-### 16.3 Optional Dependencies
+- Vendor SDKs whose API the code depends on list the majors that were tried, such as `"ai": "^4.0.0 || ^5.0.0 || ^6.0.0 || ^7.0.0"`.
+- General packages an app may already have at any version (`chalk`, `express`, `pg`, `better-sqlite3`) use `*`: npm refuses to install the SDK when a range does not match the app's own version.
+- A new literal `import('x')` of a package that is not a dependency needs an entry here. `tests/unit/packaging/manifest.test.ts` checks it. Without the entry, Vite cannot build an app that lacks the package.
 
-```json
-{
-  "optionalDependencies": {
-    "@airweave/sdk": ">=0.1.0",
-    "@mendable/firecrawl-js": ">=1.0.0",
-    "bedrock-agentcore": ">=0.1.0",
-    "better-sqlite3": "^12.6.2",
-    "boxen": "^7.1.1",
-    "chalk": "^4.1.2",
-    "cli-table3": "^0.6.3",
-    "figlet": "^1.7.0",
-    "ora": "^5.4.1"
-  }
-}
-```
+Nothing goes in `optionalDependencies`: npm installs those for everyone.
+
+### 16.3 Bundle Size
+
+`"sideEffects": false` lets a bundler drop what an app does not use, so a module must not register anything when it is imported. `praisonai/core` is the small entry (Agent, AgentTeam, Task, tools, handoffs). The Node modules it can reach are listed under `browser` in `package.json`, and `npm run check:webview` fails on any other.
 
 `package.json` is the source of truth; update this section when it changes. Node `>=18`.
 

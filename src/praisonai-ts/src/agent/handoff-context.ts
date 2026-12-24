@@ -24,9 +24,10 @@ import { createAsyncStore, type AsyncStore } from './run-scope';
 // ============================================================================
 
 /**
- * How many non-system messages the `summary` policy keeps. Python hard-codes
- * `other_msgs[-3:]` in `_prepare_context`; `max_context_messages` applies to
- * `last_n` only, so the two are deliberately not the same knob.
+ * How many non-system messages the `summary` policy keeps, as in Python;
+ * `maxContextMessages` applies to `last_n` only. Tool calls and results do not
+ * count, they come along: one turn with a tool would otherwise fill the three
+ * places, and the target would not see what the user said.
  */
 export const SUMMARY_MESSAGE_COUNT = 3;
 
@@ -61,6 +62,16 @@ function isSystemMessage(message: unknown): boolean {
 function lastN<T>(items: readonly T[], n: number): T[] {
   if (!(n > 0)) return [...items];
   return items.slice(Math.max(0, items.length - n));
+}
+
+/** How many messages from the end hold the last `n` that are not a tool call or a tool result. */
+function rowsOfLastSpoken(messages: readonly any[], n: number): number {
+  let from = messages.length;
+  for (let left = n; left > 0 && from > 0; ) {
+    const message = messages[--from];
+    if (message?.role !== 'tool' && !message?.tool_calls?.length) left--;
+  }
+  return messages.length - from;
 }
 
 /** What `estimateMessagesTokens` adds for the list itself. */
@@ -108,7 +119,7 @@ export function fitToTokenBudget<T>(messages: readonly T[], maxTokens: number, p
  *
  * - `none`    -> nothing
  * - `last_n`  -> the last `maxContextMessages`
- * - `summary` -> the last {@link SUMMARY_MESSAGE_COUNT}
+ * - `summary` -> the last {@link SUMMARY_MESSAGE_COUNT}, with the tool rounds between them
  * - `full`    -> everything
  *
  * With `preserveSystem` (the default) the slice is taken over the non-system
@@ -130,14 +141,12 @@ export function selectHandoffMessages(
   if (contextPolicy === 'none') {
     return [];
   } else if (contextPolicy === 'last_n' || contextPolicy === 'summary') {
-    const n = contextPolicy === 'last_n' ? selection.maxContextMessages : SUMMARY_MESSAGE_COUNT;
-    if (preserveSystem) {
-      const system = messages.filter(isSystemMessage);
-      const other = messages.filter(message => !isSystemMessage(message));
-      selected = [...system, ...lastN(other, n)];
-    } else {
-      selected = lastN(messages, n);
-    }
+    const system = preserveSystem ? messages.filter(isSystemMessage) : [];
+    const other = preserveSystem ? messages.filter(message => !isSystemMessage(message)) : messages;
+    const n = contextPolicy === 'last_n'
+      ? selection.maxContextMessages
+      : rowsOfLastSpoken(other, SUMMARY_MESSAGE_COUNT);
+    selected = [...system, ...lastN(other, n)];
   } else {
     // ContextPolicy.FULL (and any unknown value, as in Python's else branch).
     selected = [...messages];

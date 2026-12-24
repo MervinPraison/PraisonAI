@@ -10,6 +10,7 @@
  * The mark lives beside the options object (a WeakMap), not in it, so nothing
  * is added to the public option types and nothing can be sent to a backend.
  */
+import { completeToolRounds } from './features/conversation-window';
 
 /** How one run differs from an ordinary turn. An empty scope means "do not keep this turn". */
 export interface RunScope {
@@ -25,6 +26,8 @@ export interface RunScope {
    * agent's own history stays as it was.
    */
   branch?: boolean;
+  /** Receives the tool calls and results of the turn once it is kept, for the caller that keeps `history`. */
+  toolRounds?: any[];
 }
 
 const scopes = new WeakMap<object, RunScope>();
@@ -66,30 +69,7 @@ export async function startWithoutHistory(agent: { start(...args: any[]): unknow
  * was cut off by a context policy.
  */
 export function replayableHistory(messages: readonly any[]): any[] {
-  const isObject = (m: any) => !!m && typeof m === 'object';
-  const answered = new Set<string>();
-  for (const m of messages) if (isObject(m) && m.role === 'tool' && m.tool_call_id) answered.add(m.tool_call_id);
-
-  const kept: any[] = [];
-  const called = new Set<string>();
-  for (const m of messages) {
-    if (!isObject(m) || !m.role || m.role === 'system') continue;
-    if (m.role === 'tool') {
-      if (called.has(m.tool_call_id)) kept.push(m);
-      continue;
-    }
-    if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
-      if (m.tool_calls.every((call: any) => answered.has(call?.id))) {
-        for (const call of m.tool_calls) called.add(call.id);
-        kept.push(m);
-      } else if (m.content) {
-        kept.push({ role: m.role, content: m.content });
-      }
-      continue;
-    }
-    kept.push(m);
-  }
-  return kept;
+  return completeToolRounds(messages.filter((m) => m && typeof m === 'object' && m.role && m.role !== 'system'));
 }
 
 // ---------------------------------------------------------------------------

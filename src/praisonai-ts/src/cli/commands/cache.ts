@@ -4,7 +4,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import * as os from 'os';
+import { getDataDir } from '../../utils/data-dir';
 import { cacheFileName, plainCacheKey } from '../../cache/file-key';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
@@ -20,7 +20,7 @@ export interface CacheOptions {
 }
 
 // File-based cache for persistence
-const CACHE_DIR = path.join(os.homedir(), '.praisonai', 'cache');
+const CACHE_DIR = path.join(getDataDir(), 'cache');
 
 interface CacheEntry {
   key?: string;
@@ -31,7 +31,7 @@ interface CacheEntry {
 
 function ensureCacheDir(): void {
   if (!fs.existsSync(CACHE_DIR)) {
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    fs.mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
   }
 }
 
@@ -101,7 +101,7 @@ async function setCache(args: string[], options: CacheOptions, outputFormat: str
     expiresAt: options.ttl ? Date.now() + (options.ttl * 1000) : undefined
   };
 
-  fs.writeFileSync(getCachePath(key), JSON.stringify(entry));
+  fs.writeFileSync(getCachePath(key), JSON.stringify(entry), { mode: 0o600 });
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({ key, cached: true, ttl: options.ttl }));

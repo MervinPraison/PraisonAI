@@ -34,7 +34,7 @@ const folders = modules
   .sort();
 
 /** Import paths that worked before folder imports did, and must keep working. */
-const OTHER_PATHS = ['llm/index', 'llm/embeddings', 'agent/simple', 'integrations/slack', 'mobile'];
+const OTHER_PATHS = ['llm/index', 'llm/embeddings', 'agent/simple', 'integrations/slack', 'core', 'mobile'];
 
 const subpaths = [...folders, ...OTHER_PATHS];
 
@@ -52,6 +52,7 @@ describe('folder imports', () => {
         [`${m}.js`, `module.exports = require('url').pathToFileURL(__filename).href;`],
         [`${m}.d.ts`, 'export {};'],
         [`esm/${m}.js`, 'export default import.meta.url;'],
+        [`esm/${m}.d.ts`, 'export {};'],
       ]) {
         fs.mkdirSync(path.dirname(path.join(dist, file)), { recursive: true });
         fs.writeFileSync(path.join(dist, file), code);
@@ -111,17 +112,19 @@ describe('folder imports', () => {
 
   // node10 is what `tsc` uses for a CommonJS project that sets nothing else. It
   // does not read "exports", so it depends on "typesVersions".
+  // Each format gets the types of the file it loads.
   it.each([
-    ['node10', ts.ModuleResolutionKind.Node10, ts.ModuleKind.CommonJS],
-    ['node16', ts.ModuleResolutionKind.Node16, ts.ModuleKind.Node16],
-    ['bundler', ts.ModuleResolutionKind.Bundler, ts.ModuleKind.ESNext],
-  ])('resolve in TypeScript with moduleResolution %s', (_name, moduleResolution, module) => {
+    ['node10', ts.ModuleResolutionKind.Node10, ts.ModuleKind.CommonJS, undefined, ''],
+    ['node16 (require)', ts.ModuleResolutionKind.Node16, ts.ModuleKind.Node16, ts.ModuleKind.CommonJS, ''],
+    ['node16 (import)', ts.ModuleResolutionKind.Node16, ts.ModuleKind.Node16, ts.ModuleKind.ESNext, 'esm'],
+    ['bundler', ts.ModuleResolutionKind.Bundler, ts.ModuleKind.ESNext, undefined, 'esm'],
+  ] as const)('resolve in TypeScript with moduleResolution %s', (_name, moduleResolution, module, mode, folder) => {
     const find = (id: string) =>
-      ts.resolveModuleName(id, path.join(app, 'main.ts'), { moduleResolution, module }, ts.sys).resolvedModule
-        ?.resolvedFileName;
+      ts.resolveModuleName(id, path.join(app, 'main.ts'), { moduleResolution, module }, ts.sys, undefined, undefined, mode)
+        .resolvedModule?.resolvedFileName;
     const got = Object.fromEntries(subpaths.map((s) => [s, find(`praisonai/${s}`)]));
-    expect(got).toEqual(expected(dist, '.d.ts'));
-    expect(find('praisonai')).toBe(path.join(dist, 'index.d.ts'));
+    expect(got).toEqual(expected(path.join(dist, folder), '.d.ts'));
+    expect(find('praisonai')).toBe(path.join(dist, folder, 'index.d.ts'));
   });
 
   it('keep the paths into the package that node10 projects could already import', () => {

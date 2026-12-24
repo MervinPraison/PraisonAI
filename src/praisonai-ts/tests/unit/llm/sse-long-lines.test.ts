@@ -30,7 +30,7 @@ describe('event streams that arrive in pieces', () => {
   const text = 'data: {"a":"é"}\n\n: note\ndata: {"finish_reason":"eos"}\r\n\ndata: last';
 
   it.each([1, 2, 7, 1000])('are the same in pieces of %s bytes', async (size) => {
-    expect(await data(text, size)).toEqual(['{"a":"é"}', '{"finish_reason":"eos"}\r', 'last']);
+    expect(await data(text, size)).toEqual(['{"a":"é"}', '{"finish_reason":"eos"}', 'last']);
     expect(await fixed(text, size)).toBe(text.replace('"eos"', '"stop"'));
   });
 

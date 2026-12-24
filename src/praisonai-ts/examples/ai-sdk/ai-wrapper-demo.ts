@@ -51,7 +51,7 @@ async function main() {
   
   try {
     const result = await aiGenerateText({
-      model: 'gpt-4o-mini',
+      model: 'gpt-6-luna',
       prompt: 'What is 2 + 2? Answer in one word.',
     });
     console.log('Result:', result.text);
@@ -68,7 +68,7 @@ async function main() {
   
   try {
     const stream = await aiStreamText({
-      model: 'gpt-4o-mini',
+      model: 'gpt-6-luna',
       prompt: 'Count from 1 to 5.',
     });
     
@@ -90,7 +90,7 @@ async function main() {
   try {
     // Using a simple JSON schema (Zod would be better in production)
     const result = await aiGenerateObject({
-      model: 'gpt-4o-mini',
+      model: 'gpt-6-luna',
       schema: {
         type: 'object',
         properties: {
@@ -184,7 +184,7 @@ async function main() {
   console.log('------------------------------');
   
   const loop = createAgentLoop({
-    model: 'gpt-4o-mini',
+    model: 'gpt-6-luna',
     system: 'You are a helpful assistant.',
     tools: {
       greet: defineTool({

@@ -60,6 +60,27 @@ export interface ContextManagerConfig {
      * hard limit is enforced (the pre-policy behaviour).
      */
     compactThreshold?: number;
+    /** Tokens kept free for the answer. Python name of `reservedTokens`. */
+    outputReserve?: number;
+    /** `false`: an agent shortens a request only when it reaches the limit, not at `compactThreshold` (default: true). */
+    autoCompact?: boolean;
+    /** Fraction (0-1) of the usable budget an agent shortens a long conversation to (default: 0.6). */
+    historyRatio?: number;
+    /** Latest messages an agent sends in any case while they fit the limit. Default: the policy's `preserveLastNTurns`, or none. */
+    keepRecentTurns?: number;
+}
+
+/** What an agent needs to know to bound a request. */
+export interface RequestLimits {
+    /** Most tokens a request may have. */
+    usable: number;
+    /** Fraction of `usable` at which the conversation is shortened, and to which. */
+    trigger: number;
+    target: number;
+    keepRecent: number;
+    /** Leave out old tool calls and their results before anything else. */
+    toolsFirst: boolean;
+    charsPerToken: number;
 }
 
 /**
@@ -68,6 +89,8 @@ export interface ContextManagerConfig {
 export class ContextManager {
     readonly id: string;
     private items: ContextItem[];
+    /** Tokens of `items` together. Counted along: a chat adds to a list that can hold thousands. */
+    private usedTokens = 0;
     private maxTokens: number;
     private reservedTokens: number;
     private tokenRatio: number;
@@ -75,11 +98,14 @@ export class ContextManager {
     private policy: ContextCompactionPolicyProtocol | null;
     private compactThreshold: number | null;
 
-    constructor(config: ContextManagerConfig = {}) {
+    /** True while an agent still has to look up the context window of its model. */
+    followsModel = false;
+
+    constructor(private readonly config: ContextManagerConfig = {}) {
         this.id = randomUUID();
         this.items = [];
         this.maxTokens = config.maxTokens ?? 8000;
-        this.reservedTokens = config.reservedTokens ?? 1000;
+        this.reservedTokens = config.reservedTokens ?? config.outputReserve ?? 1000;
         this.tokenRatio = config.tokenRatio ?? 4;
         this.evictionThreshold = config.evictionThreshold ?? 0.3;
         this.policy = config.policy ?? null;
@@ -87,6 +113,28 @@ export class ContextManager {
         if (this.compactThreshold !== null && !(this.compactThreshold > 0 && this.compactThreshold <= 1)) {
             throw new Error('compactThreshold must be in (0, 1]');
         }
+    }
+
+    /** @internal Take the context window of the model as the limit. */
+    useModelWindow(maxTokens: number, reservedTokens: number): void {
+        this.followsModel = false;
+        this.maxTokens = maxTokens;
+        this.reservedTokens = this.config.reservedTokens ?? this.config.outputReserve ?? Math.min(reservedTokens, Math.floor(maxTokens / 2));
+    }
+
+    /** @internal The bounds of one request (Python: `ContextConfig` defaults). */
+    requestLimits(): RequestLimits {
+        const usable = this.maxTokens - this.reservedTokens;
+        const strategy = String(this.policy?.strategy ?? '').toLowerCase();
+        return {
+            // A small limit without its own reserve still has room for a conversation.
+            usable: usable > 0 ? usable : Math.floor(this.maxTokens / 2),
+            trigger: this.config.autoCompact === false ? 1 : this.compactThreshold ?? 0.8,
+            target: this.config.historyRatio ?? this.policy?.targetUtilization ?? 0.6,
+            keepRecent: this.config.keepRecentTurns ?? this.policy?.preserveLastNTurns ?? 0,
+            toolsFirst: strategy === CompactionStrategy.DROP_OLDEST_TOOLS,
+            charsPerToken: this.tokenRatio,
+        };
     }
 
     /**
@@ -153,7 +201,7 @@ export class ContextManager {
         if (usable <= 0 || targetFraction === null) return 0;
 
         const target = Math.floor(usable * targetFraction);
-        let total = this.getBudget().usedTokens;
+        let total = this.usedTokens;
         if (total <= target) return 0;
 
         const preserve = Math.max(0, this.policy?.preserveLastNTurns ?? 0);
@@ -180,7 +228,7 @@ export class ContextManager {
         }
 
         if (removed.size > 0) {
-            this.items = this.items.filter(i => !removed.has(i.id));
+            this.setItems(this.items.filter(i => !removed.has(i.id)));
         }
         return before - total;
     }
@@ -201,6 +249,7 @@ export class ContextManager {
         };
 
         this.items.push(item);
+        this.usedTokens += tokens;
         this.enforceLimit();
         if (this.shouldCompact()) {
             this.compact();
@@ -254,7 +303,7 @@ export class ContextManager {
      * Get budget info
      */
     getBudget(): ContextBudget {
-        const usedTokens = this.items.reduce((sum, i) => sum + i.tokens, 0);
+        const { usedTokens } = this;
         return {
             maxTokens: this.maxTokens,
             reservedTokens: this.reservedTokens,
@@ -281,7 +330,12 @@ export class ContextManager {
      * Clear context
      */
     clear(): void {
-        this.items = [];
+        this.setItems([]);
+    }
+
+    private setItems(items: ContextItem[]): void {
+        this.items = items;
+        this.usedTokens = items.reduce((sum, i) => sum + i.tokens, 0);
     }
 
     /**
@@ -290,7 +344,8 @@ export class ContextManager {
     remove(id: string): boolean {
         const index = this.items.findIndex(i => i.id === id);
         if (index >= 0) {
-            this.items.splice(index, 1);
+            const [removed] = this.items.splice(index, 1);
+            this.usedTokens -= removed.tokens;
             return true;
         }
         return false;
@@ -302,9 +357,9 @@ export class ContextManager {
     compress(summarizer?: (items: ContextItem[]) => Promise<string>): void {
         if (!summarizer) {
             // Simple compression: remove low-priority items
-            this.items = this.items
+            this.setItems(this.items
                 .filter(i => i.priority >= this.evictionThreshold)
-                .slice(-Math.ceil(this.items.length * 0.5));
+                .slice(-Math.ceil(this.items.length * 0.5)));
             return;
         }
 
@@ -322,10 +377,9 @@ export class ContextManager {
      * Enforce token limit
      */
     private enforceLimit(): void {
-        let totalTokens = this.items.reduce((sum, i) => sum + i.tokens, 0);
         const limit = this.maxTokens - this.reservedTokens;
 
-        while (totalTokens > limit && this.items.length > 1) {
+        while (this.usedTokens > limit && this.items.length > 1) {
             // Find lowest priority non-system item
             let lowestIndex = -1;
             let lowestPriority = Infinity;
@@ -339,8 +393,8 @@ export class ContextManager {
             }
 
             if (lowestIndex >= 0) {
-                totalTokens -= this.items[lowestIndex].tokens;
-                this.items.splice(lowestIndex, 1);
+                const [removed] = this.items.splice(lowestIndex, 1);
+                this.usedTokens -= removed.tokens;
             } else {
                 break;
             }
@@ -364,7 +418,7 @@ export class ContextManager {
 
         return {
             itemCount: this.items.length,
-            totalTokens: this.items.reduce((sum, i) => sum + i.tokens, 0),
+            totalTokens: this.usedTokens,
             byRole,
             oldestTimestamp: this.items[0]?.timestamp ?? 0,
             newestTimestamp: this.items[this.items.length - 1]?.timestamp ?? 0,

@@ -24,7 +24,7 @@
 |--------|-------|
 | Python Core Features | 433 |
 | Python Wrapper Features | 21 |
-| TypeScript Features | 2135 |
+| TypeScript Features | 2151 |
 | **Gap Count** | **3** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
@@ -757,16 +757,16 @@ from praisonaiagents import AgentFlow, If, Include, Loop, MAX_NESTING_DEPTH, Par
 **Path:** `src/praisonai-ts/src`
 
 <details>
-<summary><strong>agent</strong> (194 exports)</summary>
+<summary><strong>agent</strong> (204 exports)</summary>
 
 ```typescript
-import { AGENT_RUN_STATUSES, Agent, AgentChatCallOptions, AgentChatOptions, AgentEvent, AgentExecuteTask, AgentGuardrailEntry, AgentGuardrailFunction, AgentGuardrailInput, AgentHooksInput... } from 'praisonai';
+import { AGENT_RUN_STATUSES, Agent, AgentChatCallOptions, AgentChatOptions, AgentCostSummary, AgentEvent, AgentExecuteTask, AgentGuardrailEntry, AgentGuardrailFunction, AgentGuardrailInput... } from 'praisonai';
 ```
 
 </details>
 
 <details>
-<summary><strong>ai</strong> (166 exports)</summary>
+<summary><strong>ai</strong> (168 exports)</summary>
 
 ```typescript
 import { AIAgentStep, AIEmbedManyResult, AIEmbedOptions, AIEmbedResult, AIFilePart, AIGenerateImageOptions, AIGenerateImageResult, AIGenerateObjectOptions, AIGenerateObjectResult, AIGenerateTextOptions... } from 'praisonai';
@@ -874,10 +874,10 @@ import { AddResult, BackendNotAvailableError, BaseKnowledgeBase, BaseReranker, C
 </details>
 
 <details>
-<summary><strong>llm</strong> (98 exports)</summary>
+<summary><strong>llm</strong> (99 exports)</summary>
 
 ```typescript
-import { ADAPTERS, AISDK_PROVIDERS, AdapterInfo, AnthropicProvider, BackendResolutionResult, BackendSource, BaseLLM, BaseProvider, CLAUDE_MEMORY_BETA_HEADER, CLAUDE_MEMORY_TOOL_DEFINITION... } from 'praisonai';
+import { ADAPTERS, AISDKModelObject, AISDK_PROVIDERS, AdapterInfo, AnthropicProvider, BackendResolutionResult, BackendSource, BaseLLM, BaseProvider, CLAUDE_MEMORY_BETA_HEADER... } from 'praisonai';
 ```
 
 </details>
@@ -901,7 +901,7 @@ import { AfterDeleteHook, AfterRetrieveHook, AfterSearchHook, AfterStoreHook, As
 </details>
 
 <details>
-<summary><strong>observability</strong> (29 exports)</summary>
+<summary><strong>observability</strong> (30 exports)</summary>
 
 ```typescript
 import { AttributionContext, ConsoleObservabilityAdapter, MemoryObservabilityAdapter, NoopObservabilityAdapter, OBSERVABILITY_TOOLS, ObservabilityAdapter, ObservabilityToolConfig, ObservabilityToolInfo, ObservabilityToolName, ProviderMetadata... } from 'praisonai';
@@ -919,7 +919,7 @@ import { AgentApp, AgentAppConfig, AgentAppOptions, AgentAppProtocol, AgentOS, A
 </details>
 
 <details>
-<summary><strong>other</strong> (546 exports)</summary>
+<summary><strong>other</strong> (548 exports)</summary>
 
 ```typescript
 import { A2UI, A2UIAdapter, A2UINotInstalledError, A2UISystemPromptOptions, A2UIToolResultProtocol, A2UI_MIME_TYPE, AGENT_ERROR_KINDS, ARITY, AUTONOMY_PRESETS, ActionRecord... } from 'praisonai';
