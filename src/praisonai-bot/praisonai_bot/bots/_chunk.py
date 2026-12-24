@@ -19,9 +19,11 @@ from __future__ import annotations
 import re
 from typing import List, Tuple
 
-# A code fence line: indentation and list markers, the backticks, then the
-# language hint (empty on a close).
-_FENCE_LINE = re.compile(r"((?:\s|[-*+]\s|\d{1,9}[.)]\s)*)(`{3,})([^`]*)$")
+# The indentation and list markers that a line starts with.
+_LINE_PREFIX = re.compile(r"(?:\s|[-*+]\s|\d{1,9}[.)]\s)*")
+# A code fence line: that prefix, the backticks, then the language hint (empty
+# on a close).
+_FENCE_LINE = re.compile(rf"({_LINE_PREFIX.pattern})(`{{3,}})([^`]*)$")
 
 
 def _calculate_length(text: str, unit: str = "codepoints") -> int:
@@ -119,8 +121,11 @@ def _split_blocks(text: str, preserve_fences: bool) -> List[Tuple[str, str]]:
     lines: List[str] = []
     separator = ""
     fence = None  # Match of the line that opened the current fence.
+    column = 0  # Where the content of the current list item starts.
 
     for line in text.split("\n"):
+        if line and not fence:
+            column = _list_column(line, column)
         opener = _FENCE_LINE.match(line) if preserve_fences and not fence else None
         if lines and (opener or (not line and not fence)):
             blocks.append((separator, "\n".join(lines)))
@@ -131,7 +136,7 @@ def _split_blocks(text: str, preserve_fences: bool) -> List[Tuple[str, str]]:
         lines.append(line)
         if opener:
             fence = opener
-        elif fence and _closes_fence(line, fence):
+        elif fence and _closes_fence(line, fence, column):
             blocks.append((separator, "\n".join(lines)))
             lines, separator, fence = [], "\n", None
 
@@ -140,17 +145,27 @@ def _split_blocks(text: str, preserve_fences: bool) -> List[Tuple[str, str]]:
     return blocks
 
 
-def _closes_fence(line: str, opener: re.Match) -> bool:
+def _list_column(line: str, column: int = 0) -> int:
+    """Column where the content of the list item that holds *line* starts.
+
+    *column* is the value for the line before. It is 0 outside a list.
+    """
+    prefix = _LINE_PREFIX.match(line).group()
+    width = len(prefix.expandtabs(4))
+    return width if prefix.strip() else min(column, width)
+
+
+def _closes_fence(line: str, opener: re.Match, column: int) -> bool:
     """True if *line* closes the fence that *opener* (a ``_FENCE_LINE`` match) began.
 
-    A line indented more than three spaces past the opening is code, as in
-    CommonMark. Fences in a list are indented, so the opening is the reference.
+    As in CommonMark, a line indented more than three spaces is code. In a list
+    item the spaces count from *column*, where the content of the item starts.
     """
     close = _FENCE_LINE.match(line)
     if not close or close.group(1).strip() or close.group(3).strip():
         return False
     indent, opener_indent = (len(m.group(1).expandtabs(4)) for m in (close, opener))
-    return indent <= opener_indent + 3 and len(close.group(2)) >= len(opener.group(2))
+    return indent <= max(column + 3, opener_indent) and len(close.group(2)) >= len(opener.group(2))
 
 
 def enforce_hard_cap(
@@ -212,19 +227,16 @@ def _split_fence_block(
 
     # Body excludes the opening fence and a trailing closing fence if present.
     body_lines = lines[1:]
-    if body_lines and _closes_fence(body_lines[-1], opener):
+    indent = len(opener.group(1).expandtabs(4))
+    if body_lines and _closes_fence(body_lines[-1], opener, indent):
         body_lines = body_lines[:-1]
     # As in Markdown, code indented along with its fence loses that indentation.
     # The first piece keeps the marker's width, because it stays in the list.
-    indent = len(opener.group(1).expandtabs(4))
     body = "\n".join(_dedent(_expand_indent(line, indent), indent - width) for line in body_lines)
 
-    pieces = [p for p in _split_lines(body, inner_cap, length_unit) if p.strip()]
-    pieces = pieces or [""]  # An all-blank block still gives one piece to send.
-    blocks = [
-        "\n".join([reopen, *(_dedent(line, width) for line in piece.split("\n")), fence])
-        for piece in pieces
-    ]
+    # An all-blank block still gives one piece to send.
+    pieces = _split_lines(body if body.strip() else "", inner_cap, length_unit, width)
+    blocks = [f"{reopen}\n{piece}\n{fence}" for piece in pieces]
     if marker:
         blocks[0] = f"{marker}{reopen}\n{pieces[0]}\n{' ' * width}{fence}"
     if any(_calculate_length(block, length_unit) > max_length for block in blocks):
@@ -247,27 +259,39 @@ def _dedent(line: str, width: int) -> str:
     return line[min(width, len(line) - len(line.lstrip(" "))):]
 
 
-def _split_lines(text: str, max_length: int, length_unit: str = "codepoints") -> List[str]:
-    """Split at line ends, so code keeps its newlines and indentation."""
+def _split_lines(
+    text: str, max_length: int, length_unit: str = "codepoints", list_width: int = 0
+) -> List[str]:
+    """Split at line ends, so code keeps its newlines and indentation.
+
+    Lines after the first piece lose the *list_width* spaces of their list item.
+    """
     chunks: List[str] = []
     current: List[str] = []
     size = 0  # Length of the joined lines in current.
     has_text = False
     for line in text.split("\n"):
+        in_first = not chunks
+        if not in_first:
+            line = _dedent(line, list_width)
         length = _calculate_length(line, length_unit)
         # Blank lines stay with the next line: on their own they are an empty block.
         if has_text and size + 1 + length > max_length:
             chunks.append("\n".join(current))
             current, size, has_text = [], 0, False
+            if in_first and list_width:
+                line = _dedent(line, list_width)
+                length = _calculate_length(line, length_unit)
         size += length + (1 if current else 0)
         current.append(line)
         has_text = has_text or bool(line.strip())
         if size > max_length:
             *full, rest = _hard_split("\n".join(current), max_length, length_unit)
-            chunks.extend(full)
+            # Spaces cut from inside a line are code. Empty lines alone are not sent.
+            chunks.extend(piece for piece in full if piece.strip("\n"))
             current, size = [rest], _calculate_length(rest, length_unit)
             has_text = bool(rest.strip())
-    if current:
+    if has_text or not chunks:
         chunks.append("\n".join(current))
     return chunks
 
@@ -290,7 +314,8 @@ def _is_pure_fence_block(text: str) -> bool:
     opener = _FENCE_LINE.match(lines[0])
     if not opener:
         return False
-    return not any(_closes_fence(line, opener) for line in lines[1:-1])
+    column = _list_column(lines[0])
+    return not any(_closes_fence(line, opener, column) for line in lines[1:-1])
 
 
 def _split_long_paragraph(text: str, max_length: int, length_unit: str = "codepoints") -> List[str]:

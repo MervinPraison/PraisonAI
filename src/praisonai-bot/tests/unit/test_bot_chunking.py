@@ -66,6 +66,35 @@ class TestChunkMessage:
         assert self._chunk(text, max_length=90) == [code, "This is prose after the block."]
 
     @pytest.mark.parametrize(
+        "before, opening, inner, whole",
+        [
+            # Outside a list a close has at most three spaces, also for an indented opening.
+            ("", "  ```text", "    ```", True),
+            ("- item\n\nIntro.\n\n", "  ```text", "    ```", True),
+            ("", "  ```text", "   ```", False),
+            # In a list item the three spaces count from the content of the item.
+            ("- item\n\n", "  ```text", "     ```", False),
+            ("- item\n\n", "  ```text", "      ```", True),
+            ("", "- ```text", "     ```", False),
+            ("", "- ```text", "      ```", True),
+        ],
+    )
+    @pytest.mark.parametrize("cap", [90, 60])
+    def test_close_is_measured_from_the_list_item(self, before, opening, inner, whole, cap):
+        """A backtick line that is too deep is code, so the block goes on."""
+        from praisonai_bot.bots._chunk import _split_blocks, enforce_hard_cap
+
+        code = "\n".join([opening, "  " + "x" * 40, inner])
+        text = f"{before}{code}\n  still code\n  ```\n\n" + "Prose here. " * 6
+        blocks = [block for _, block in _split_blocks(text, True)]
+        assert (f"{code}\n  still code\n  ```" in blocks) is whole
+        assert (code in blocks) is not whole
+        if whole:
+            chunks = enforce_hard_cap(self._chunk(text, max_length=cap), cap)
+            assert "```" not in chunks[-1]
+            assert all(len(piece) <= cap for piece in chunks)
+
+    @pytest.mark.parametrize(
         "opening, indent",
         [("   ```sh", "   "), ("      ```sh", "      "), ("- ```sh", "  "), ("10. ```sh", "    ")],
     )
@@ -282,6 +311,27 @@ class TestEnforceHardCap:
         result = self._cap(["```\n" + "a" * 12 + "\n\n" + "b" * 12 + "\n```"], 20)
         assert all(len(piece) <= 20 for piece in result)
         assert "".join(p[len("```\n"):-len("\n```")] for p in result) == "a" * 12 + "\n" + "b" * 12
+
+    def test_spaces_inside_a_code_line_are_kept(self):
+        """A piece can be all spaces when they come from the middle of a line."""
+        line = "a" * 12 + " " * 12 + "b" * 12
+        result = self._cap([f"```\n{line}\n```"], 20)
+        assert "".join(p[len("```\n"):-len("\n```")] for p in result) == line
+
+    @pytest.mark.parametrize("line", ["x" * 12 + "  y", "x" * 30 + "  y" * 9])
+    def test_list_indentation_is_not_cut_from_the_middle_of_a_line(self, line):
+        """Only the start of a code line has the indentation of the list."""
+        first, *rest = self._cap([f"- ```text\n  {line}\n  next()\n  ```"], 30)
+        assert first.startswith("- ```text\n  x") and first.endswith("\n  ```")
+        shown = first[len("- ```text\n  "):-len("\n  ```")]
+        shown += "".join(p[len("```text\n"):-len("\n```")] for p in rest)
+        assert shown.replace("\n", "") == line + "next()"
+        assert all(len(piece) <= 30 for piece in [first, *rest])
+
+    def test_leading_blank_lines_over_the_cap_keep_the_code_in_the_list(self):
+        """The first piece that is sent has the marker, so its code is indented."""
+        first, *_ = self._cap(["- ```\n" + "\n" * 40 + "  a = 1\n  b = 2\n  ```"], 24)
+        assert first.startswith("- ```\n") and "\n  a = 1" in first
 
     def test_empty_fence_over_the_cap_returns_an_empty_fence(self):
         """Callers use the first chunk, so there is always one."""
