@@ -476,6 +476,8 @@ def test_media_evaluator_transcriber_uses_audio_agent_default(tmp_path):
 
     assert result.passed
     audio_agent.assert_called_once_with()
+    audio_agent.return_value.transcribe.assert_called_once_with(str(audio_file))
+    assert result.metadata["transcription"] == "hello"
 
 
 if __name__ == "__main__":
