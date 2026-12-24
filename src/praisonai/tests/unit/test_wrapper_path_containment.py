@@ -131,6 +131,20 @@ def test_jobs_agent_file_preserves_literal_variable_names(box, monkeypatch):
     assert validate_agent_file_path(str(literal_path)) == str(literal_path)
 
 
+def test_jobs_agent_file_literal_name_outside_root_is_rejected(box, monkeypatch):
+    # The loader opens the literal pathname, so an expansion that lands
+    # inside the root must not authorize a literal file outside it.
+    from praisonai.jobs.path_validation import validate_agent_file_path
+
+    monkeypatch.setenv("JOB_AGENT_DIR", "../ws")
+    literal_dir = box["outside"] / "${JOB_AGENT_DIR}"
+    literal_dir.mkdir()
+    (literal_dir / "agent.yaml").write_text("name: outside\n", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        validate_agent_file_path(str(literal_dir / "agent.yaml"))
+
+
 # --- grep / glob tools: the cwd is the default root ------------------------
 
 

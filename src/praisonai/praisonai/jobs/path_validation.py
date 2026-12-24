@@ -20,10 +20,14 @@ def validate_agent_file_path(agent_file: Optional[str]) -> Optional[str]:
 
     from praisonaiagents.tools.path_safety import resolve_inside
 
+    # The loader opens agent_file literally, relative to the cwd: judge
+    # that exact pathname (expand=False, no normpath folding of "link/.."
+    # before symlink resolution), not a root-relative reinterpretation.
+    candidate = (
+        agent_file if os.path.isabs(agent_file) else os.path.join(os.getcwd(), agent_file)
+    )
     try:
-        # abspath first: the executor opens agent_file relative to the cwd,
-        # so containment must judge that same file, not a root-relative one.
-        resolve_inside(root, os.path.abspath(agent_file))
+        resolve_inside(root, candidate, expand=False)
     except ValueError:
         root_resolved = os.path.realpath(os.path.abspath(root))
         raise ValueError(
