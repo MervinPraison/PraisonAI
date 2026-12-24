@@ -10,6 +10,7 @@ Provides fixtures and markers for testing, including:
 import asyncio
 import inspect
 import os
+import socketserver
 import sys
 import pytest
 
@@ -27,6 +28,11 @@ import pytest
 # A test that genuinely needs live data opts back in with monkeypatch.
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+# ``shutdown()`` returns only after ``serve_forever`` finishes its current poll,
+# 0.5 seconds by default. Hundreds of tests stop a local stub server each, so
+# that wait alone was most of the suite's run time.
+socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
 
 # Add the local package to the path for development testing
 _package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
