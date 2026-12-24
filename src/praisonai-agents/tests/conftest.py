@@ -180,8 +180,8 @@ def _no_unmarked_network(request, monkeypatch):
 def _keep_registered_secrets_per_test():
     """Forget the secrets a test registered, or they mask later tests' output.
 
-    The registry is process-wide: a placeholder key such as ``test`` would turn
-    ``pytest`` into ``py[REDACTED]`` in every log and artifact that follows.
+    The registry is process-wide: a key such as ``test`` would mask that
+    word in every log and artifact that follows.
     """
     def registry():
         return getattr(sys.modules.get("praisonaiagents.secrets"), "redaction_values", set())

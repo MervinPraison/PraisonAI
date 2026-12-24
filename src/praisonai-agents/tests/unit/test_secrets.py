@@ -157,6 +157,37 @@ def test_redaction_longest_first():
     assert redact_secrets("value=abcdefgh") == "value=[REDACTED]"
 
 
+@pytest.mark.parametrize("value", ["ollama", "lm-studio", "not-needed", "local", "EMPTY", "none"])
+def test_placeholder_keys_are_not_masked(value):
+    resolve_secret(value)
+    text = f"model {value}/llama3 at {value}, key={value}"
+    assert redact_outbound(text) == text
+
+
+def test_short_word_value_is_masked_as_a_whole_word():
+    register_secret_for_redaction("test")
+    text = "pytest tests the latest contest"
+    assert redact_secrets(text) == text
+    assert redact_secrets("key=test, 'test' test_1 1test") == (
+        "key=[REDACTED], '[REDACTED]' [REDACTED]_1 1[REDACTED]")
+
+
+@pytest.mark.parametrize("text", [
+    "https://u:{}@host/{}?k={}", '{{"k":"{}"}}', r'"a\n{}\n"', r"\x3d{}", r"\u003d{}",
+    "k%3D{}%26", "\x1b[31m{}\x1b[0m", "{}", "a_{}_b", "Bearer {}.", "1{}2",
+])
+@pytest.mark.parametrize("secret", ["swordfish", "hunter2", "pa-ss", "correcthorsebattery"])
+def test_real_values_are_masked_next_to_any_separator(text, secret):
+    register_secret_for_redaction(secret)
+    assert secret not in redact_secrets(text.format(secret, secret, secret))
+
+
+@pytest.mark.parametrize("secret", ["hunter2", "sk-test", "correcthorsebattery"])
+def test_values_that_are_no_plain_word_are_masked_inside_words(secret):
+    register_secret_for_redaction(secret)
+    assert redact_secrets(f"abc{secret}def") == "abc[REDACTED]def"
+
+
 def test_custom_resolver_registration():
     class _Fixed(SecretResolver):
         def resolve(self, ref):
