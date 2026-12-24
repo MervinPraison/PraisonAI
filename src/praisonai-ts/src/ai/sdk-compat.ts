@@ -241,11 +241,15 @@ export function fromSDKStream(raw: any): any {
     raw.steps ? (await steps()).flatMap((step: any) => step[key]) : ((await raw[key]) ?? []).map(convert);
   // `toDataStreamResponse` was replaced by the UI message stream in ai 5.
   const members: Record<string, () => unknown> = {
-    fullStream: () => typeof raw.fullStream?.pipeThrough === 'function'
-      ? raw.fullStream.pipeThrough(new TransformStream({
-          transform: (part, controller) => controller.enqueue(fromSDKStreamPart(part)),
-        }))
-      : raw.fullStream && mapParts(raw.fullStream),
+    fullStream: () => {
+      // Read once: in ai 5+ every read opens another branch, and an unread one buffers the whole stream.
+      const stream = raw.fullStream;
+      return typeof stream?.pipeThrough === 'function'
+        ? stream.pipeThrough(new TransformStream({
+            transform: (part, controller) => controller.enqueue(fromSDKStreamPart(part)),
+          }))
+        : stream && mapParts(stream);
+    },
     toolCalls: () => list('toolCalls', fromSDKToolCall),
     toolResults: () => list('toolResults', fromSDKToolResult),
     usage: () => Promise.resolve(raw.totalUsage ?? raw.usage).then(fromSDKUsage),

@@ -2,7 +2,7 @@
  * What the wrapper sends to, and reads from, each major version of `ai`. The
  * version in node_modules is 6; the shapes below are those of ai 4 and 5.
  */
-import { fromSDKToolResult, toSDKPrompt } from '../../../src/ai/sdk-compat';
+import { fromSDKStream, fromSDKToolResult, toSDKPrompt } from '../../../src/ai/sdk-compat';
 
 const ai5 = { convertToCoreMessages: () => [] }; // ai 4 has it too
 const ai6 = {};
@@ -32,5 +32,21 @@ describe('fromSDKToolResult', () => {
     expect(fromSDKToolResult({ toolCallId: 'a', result: null }).result).toBeNull(); // ai 4
     expect(fromSDKToolResult({ toolCallId: 'a', output: null }).result).toBeNull(); // ai 5+
     expect(fromSDKToolResult({ toolCallId: 'a', output: 3 }).result).toBe(3);
+  });
+});
+
+describe('fromSDKStream', () => {
+  it('opens one branch of the stream, because an unread one buffers every event', async () => {
+    let opened = 0;
+    const stream = fromSDKStream({
+      get fullStream() {
+        opened++;
+        return new ReadableStream({ start(c) { c.enqueue({ type: 'text-delta', text: 'hi' }); c.close(); } });
+      },
+    });
+    const parts: any[] = [];
+    for await (const part of stream.fullStream) parts.push(part);
+    expect(parts).toHaveLength(1);
+    expect(opened).toBe(1);
   });
 });

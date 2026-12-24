@@ -572,12 +572,14 @@ const failedAnswerError = (partialText = ''): AISDKError =>
 async function* readTextAndErrors(
   result: any
 ): AsyncGenerator<{ text?: string; finish?: { finishReason?: string } }, void, undefined> {
-  if (!result.fullStream) {
+  // Read once: in ai 5+ every read opens another branch, and an unread one buffers the whole stream.
+  const stream = result.fullStream;
+  if (!stream) {
     for await (const text of result.textStream) yield { text };
     yield { finish: { finishReason: await result.finishReason } };
     return;
   }
-  for await (const part of result.fullStream) {
+  for await (const part of stream) {
     if (part.type === 'text-delta') yield { text: part.text ?? part.textDelta };
     else if (part.type === 'error') throw part.error;
     else if (part.type === 'finish') yield { finish: part };
