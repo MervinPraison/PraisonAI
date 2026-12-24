@@ -17,6 +17,9 @@
 import { randomUUID } from '../utils/uuid';
 import { requireBindToken, tokenMatches } from '../utils/bind-guard';
 
+/** Default limit for one HTTP request body, the same 10 MB as Python's recipe server. */
+const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024;
+
 /**
  * MCP Tool definition
  */
@@ -76,6 +79,8 @@ export interface MCPServerConfig {
     logging?: boolean;
     /** Optional bearer token for HTTP transport (or set PRAISONAI_MCP_AUTH_TOKEN) */
     authToken?: string;
+    /** Largest accepted HTTP request body in bytes (default: 10 MB); larger ones get a 413 */
+    maxBodyBytes?: number;
 }
 
 /**
@@ -112,6 +117,7 @@ export class MCPServer {
     private running: boolean = false;
     private httpServer: any = null;
     private authToken?: string;
+    private maxBodyBytes: number;
 
     constructor(config: MCPServerConfig = {}) {
         this.id = randomUUID();
@@ -122,6 +128,7 @@ export class MCPServer {
         this.prompts = new Map();
         this.logging = config.logging ?? false;
         this.authToken = config.authToken ?? process.env.PRAISONAI_MCP_AUTH_TOKEN ?? undefined;
+        this.maxBodyBytes = config.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
 
         // Register initial tools
         if (config.tools) {
@@ -445,11 +452,28 @@ export class MCPServer {
                     return;
                 }
 
-                let body = '';
-                req.on('data', chunk => body += chunk);
+                const chunks: Buffer[] = [];
+                let size = 0;
+                const refuse = () => {
+                    chunks.length = 0;
+                    // The rest of the body is not read, so the connection cannot be reused.
+                    res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
+                    res.end(JSON.stringify({ error: `Request body exceeds ${this.maxBodyBytes} bytes` }));
+                };
+                if (Number(req.headers['content-length']) > this.maxBodyBytes) {
+                    refuse();
+                    return;
+                }
+                req.on('data', (chunk: Buffer) => {
+                    if (res.writableEnded) return;
+                    size += chunk.length;
+                    if (size > this.maxBodyBytes) refuse();
+                    else chunks.push(chunk);
+                });
                 req.on('end', async () => {
+                    if (res.writableEnded) return;
                     try {
-                        const request = JSON.parse(body) as MCPRequest;
+                        const request = JSON.parse(Buffer.concat(chunks).toString('utf8')) as MCPRequest;
                         const response = await this.handleRequest(request);
                         res.writeHead(200, { 'Content-Type': 'application/json' });
                         res.end(JSON.stringify(response));

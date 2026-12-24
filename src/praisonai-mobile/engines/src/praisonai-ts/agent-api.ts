@@ -49,8 +49,9 @@ export type PraisonAgentEvent =
   | { readonly type: "finish"; readonly text: string }
   | { readonly type: "error"; readonly error: Error };
 
-/** Upstream: `praisonai`'s `StopReason`. */
-export type PraisonStopReason = "completed" | "max_steps" | "cancelled" | "error";
+/** Upstream: `praisonai`'s `StopReason`. The last two still end with an answer. */
+export type PraisonStopReason =
+  | "completed" | "max_steps" | "cancelled" | "error" | "length_truncated" | "content_filtered";
 
 export interface PraisonStreamOptions {
   readonly previousResult?: string;

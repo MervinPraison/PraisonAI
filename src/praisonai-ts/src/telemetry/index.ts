@@ -2,6 +2,12 @@
  * Telemetry - Usage tracking and analytics
  */
 
+import { flushBeforeExit, type ExitFlush } from '../utils/exit-flush';
+import { timerDelay } from '../utils/timers';
+
+/** A server that does not answer must not hold up the end of the program. */
+const SEND_TIMEOUT_MS = 10_000;
+
 export interface TelemetryEvent {
   name: string;
   timestamp: number;
@@ -27,6 +33,7 @@ export class TelemetryCollector {
   private batchSize: number;
   private flushInterval: number;
   private flushTimer?: NodeJS.Timeout;
+  private exitFlush?: ExitFlush;
   private userId?: string;
   private sessionId: string;
 
@@ -64,6 +71,7 @@ export class TelemetryCollector {
     };
 
     this.events.push(event);
+    this.exitFlush?.arm();
 
     if (this.events.length >= this.batchSize) {
       this.flush();
@@ -126,7 +134,8 @@ export class TelemetryCollector {
         await fetch(this.endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ events: eventsToSend })
+          body: JSON.stringify({ events: eventsToSend }),
+          signal: AbortSignal.timeout(SEND_TIMEOUT_MS)
         });
       } catch (error) {
         // Silently fail - never break user applications
@@ -175,13 +184,17 @@ export class TelemetryCollector {
 
   private startFlushTimer(): void {
     if (this.flushTimer) return;
-    this.flushTimer = setInterval(() => this.flush(), this.flushInterval);
+    this.flushTimer = setInterval(() => this.flush(), timerDelay(this.flushInterval));
+    // Telemetry must not keep a finished program running
+    this.flushTimer.unref?.();
+    this.exitFlush = flushBeforeExit(() => this.flush());
   }
 
   private stopFlushTimer(): void {
     if (this.flushTimer) {
       clearInterval(this.flushTimer);
       this.flushTimer = undefined;
+      this.exitFlush?.cancel();
     }
   }
 

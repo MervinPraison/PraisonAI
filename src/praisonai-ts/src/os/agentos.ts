@@ -21,6 +21,20 @@
  * await app.serve({ port: 8000 });
  * ```
  * 
+ * Conversations: `POST /api/chat` takes an optional `session_id`. Requests with
+ * the same `session_id` continue one conversation, and different sessions never
+ * see each other's messages. A request without a `session_id` stands alone:
+ * nothing is remembered for the next one. AgentOS has one API key, so every
+ * client that holds it can continue any session it can name: use ids that
+ * cannot be guessed, or set them in your own server. Each agent has its own
+ * conversation for a `session_id`, also in a shared `db`, where it is saved
+ * under `<agent name>:<session_id>` (`:` and `%` in the name are saved as `%3A`
+ * and `%25`). Name your agents and keep the names: a
+ * renamed agent starts afresh, and agents without a name share theirs.
+ * An Agent of your own on that `db` joins the conversation when its `sessionId`
+ * is that id. For a separate one, choose a `sessionId` that does not start with
+ * the name of a served agent and a colon.
+ * 
  * @example With Teams and Flows
  * ```typescript
  * const app = new AgentOS({
@@ -37,6 +51,10 @@ import type { AgentOSProtocol } from './protocols';
 import type { AgentOSConfig } from './config';
 import { AGENTOS_BIND, DEFAULT_AGENTOS_CONFIG, mergeConfig } from './config';
 import { requireBindToken, tokenMatches } from '../utils/bind-guard';
+import { AgentSessions } from './agent-sessions';
+
+/** Longest accepted `session_id`. */
+const MAX_SESSION_ID_LENGTH = 512;
 
 // Type imports for Agent, AgentTeam, AgentFlow (avoid circular deps)
 type Agent = {
@@ -62,7 +80,8 @@ type AgentFlow = {
 interface ChatRequest {
     message: string;
     agent_name?: string;
-    session_id?: string;
+    /** Continues that conversation; without it the request stands alone. */
+    session_id?: string | number | null;
 }
 
 /**
@@ -71,7 +90,7 @@ interface ChatRequest {
 interface ChatResponse {
     response: string;
     agent_name: string;
-    session_id?: string;
+    session_id?: string | number | null;
 }
 
 /**
@@ -129,6 +148,9 @@ export class AgentOS implements AgentOSProtocol {
     /** Express app instance (lazy initialized) */
     private _app: any = null;
 
+    /** One conversation per agent and session_id. */
+    private readonly _sessions: AgentSessions;
+
     /**
      * Create a new AgentOS instance.
      * 
@@ -147,6 +169,7 @@ export class AgentOS implements AgentOSProtocol {
             name: this.name,
             ...options.config,
         });
+        this._sessions = new AgentSessions(this.config.maxSessions);
     }
 
     /**
@@ -279,6 +302,15 @@ export class AgentOS implements AgentOSProtocol {
                     return res.status(400).json({ error: 'Message is required' });
                 }
 
+                const validSessionId = session_id === undefined || session_id === null
+                    || typeof session_id === 'string' || typeof session_id === 'number';
+                const sessionId = validSessionId ? String(session_id ?? '') : '';
+                if (!validSessionId || sessionId.length > MAX_SESSION_ID_LENGTH) {
+                    return res.status(400).json({
+                        error: `session_id must be a string of at most ${MAX_SESSION_ID_LENGTH} characters`,
+                    });
+                }
+
                 // Find the agent
                 let agent: Agent | undefined;
 
@@ -294,7 +326,7 @@ export class AgentOS implements AgentOSProtocol {
                 }
 
                 // Call the agent
-                const response = await agent.chat(message);
+                const response = await this._sessions.chat(agent, message, sessionId || undefined);
 
                 const result: ChatResponse = {
                     response: String(response),

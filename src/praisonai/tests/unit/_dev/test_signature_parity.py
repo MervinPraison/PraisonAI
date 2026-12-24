@@ -1408,6 +1408,8 @@ export interface Cfg {
   passedThrough?: string;
   chained?: string;
   recognised?: number;
+  resolved?: string;
+  checked?: string;
 }
 export class Nested { model = 'unset'; }
 export class Widget {
@@ -1450,6 +1452,10 @@ export class Widget {
     } else {
       this.chained = 'fallback';
     }
+    const given = resolveInput('resolved', config.resolved);
+    this.resolved = given.name || pickDefault();
+    const checked = resolveInput('checked', config.checked);
+    this.checked = checked.name;
   }
 }
 """
@@ -1535,6 +1541,16 @@ export class Widget {
         params = self._params(tmp_path)
         assert params['guarded']['default_kind'] is None
         assert params['passedThrough']['default_kind'] is None
+
+    @pytest.mark.skipif(shutil.which('node') is None, reason='node is not on PATH')
+    @pytest.mark.skipif(not _typescript_resolvable(),
+                        reason='typescript module not resolvable (set PARITY_TS_NODE_MODULES)')
+    def test_a_fallback_after_a_call_on_the_member_is_unknown(self, tmp_path):
+        """`const m = resolve(config.x); m.name || fallback()` decides a default;
+        a call without a fallback (the control) decides none."""
+        params = self._params(tmp_path)
+        assert params['resolved']['default_kind'] == 'unknown'
+        assert params['checked']['default_kind'] is None
 
     @pytest.mark.skipif(shutil.which('node') is None, reason='node is not on PATH')
     @pytest.mark.skipif(not _typescript_resolvable(),

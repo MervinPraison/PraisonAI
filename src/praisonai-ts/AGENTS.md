@@ -134,7 +134,7 @@ src/
 │   └── rules-manager.ts # Rules management
 │
 ├── hooks/              # Hooks & middleware
-│   ├── manager.ts      # HookManager
+│   ├── manager.ts      # HooksManager
 │   ├── callbacks.ts    # Callbacks system
 │   └── workflow-hooks.ts # Workflow-specific hooks
 │
@@ -170,7 +170,7 @@ src/
 │   ├── base.ts         # Evaluator base
 │   └── results.ts      # Results handling
 │
-├── guardrails/         # Input/output guardrails
+├── guardrails/         # Guardrails for answers and tool calls
 ├── session/            # Session management
 ├── context/            # Context optimization
 ├── telemetry/          # Telemetry collection
@@ -214,8 +214,8 @@ import { Agent } from 'praisonai';
 
 interface SimpleAgentConfig {
   name?: string;           // Agent identifier
-  instructions: string;    // System prompt/instructions
-  llm?: string;            // Model: 'gpt-4o-mini', 'claude-3-opus', etc.
+  instructions?: string;   // System prompt/instructions
+  llm?: string | object;   // 'gpt-6-luna', { model, temperature, ... } or a model object
   verbose?: boolean;       // Enable logging
   stream?: boolean;        // Enable streaming
   tools?: any[];           // Tool functions or FunctionTool instances
@@ -229,6 +229,8 @@ interface SimpleAgentConfig {
   backstory?: string;      // Agent backstory
 }
 ```
+
+An Agent remembers its conversation in `start()`, `chat()` and `stream()`. Code that serves several people needs one Agent for each conversation.
 
 ### 3.2 AgentTeam (Agents)
 
@@ -258,7 +260,7 @@ Task definition for workflows:
 import { Task, Agent } from 'praisonai';
 
 interface TaskConfig {
-  name: string;
+  name?: string;
   description: string;
   expected_output?: string;
   agent?: Agent;
@@ -422,7 +424,7 @@ const agent = new Agent({
 | **Google** | `google/gemini-1.5-flash` | Any Gemini model id |
 | **AI SDK** | via peer dependency | All AI SDK providers |
 
-Model precedence: `model` > `llm` > the model from `auth`, then `resolveDefaultModel()` in `src/llm/default-model.ts`. That function checks `OPENAI_MODEL_NAME`, then `PRAISONAI_MODEL`, and only then walks the provider credentials in `PROVIDER_DEFAULT_MODELS` (kept byte-identical to Python), taking the model of the first API key found. Final fallback: `gpt-4o-mini`.
+Model precedence: `model` > `llm` > the model from `auth`, then `resolveDefaultModel()` in `src/llm/default-model.ts`. That function checks `OPENAI_MODEL_NAME`, then `PRAISONAI_MODEL`, and only then walks the provider credentials in `PROVIDER_DEFAULT_MODELS` (kept byte-identical to Python), taking the model of the first API key found. Final fallback: `gpt-6-luna`.
 
 ### 6.2 Backend Resolution
 
@@ -445,23 +447,18 @@ console.log(agent.getBackendSource()); // 'ai-sdk' | 'native'
 ### 7.1 Memory Types
 
 ```typescript
-import { Memory, FileMemory, AutoMemory } from 'praisonai';
+import { Agent, Memory, FileMemory, AutoMemory, createLLMSummarizer } from 'praisonai';
 
 // Basic memory
-const memory = new Memory({ sessionId: "user-123" });
+const memory = new Memory({ maxEntries: 500 });
 
-// File-based persistence
-const fileMemory = new FileMemory({
-  path: './data/memory.json',
-  sessionId: "user-123"
-});
+// Kept in a file, one JSON object per line
+const fileMemory = new FileMemory({ filePath: './memory.jsonl' });
 
-// Auto-detecting memory (short-term + long-term)
-const autoMemory = new AutoMemory({
-  enableShortTerm: true,
-  enableLongTerm: true,
-  provider: 'file'  // or 'sqlite', 'chroma'
-});
+// Stores what its policies select; with a summarizer it also shortens long
+// messages, and the older half of its entries once there are 50
+const writer = new Agent({ instructions: 'You summarise conversations.' });
+const autoMemory = new AutoMemory({ summaryThreshold: 50, summarizer: createLLMSummarizer(writer) });
 ```
 
 ### 7.2 Memory with Agent
@@ -481,92 +478,71 @@ const agent = new Agent({
 
 ## 8. Hooks & Callbacks
 
-### 8.1 Agent Callbacks
+### 8.1 Agent Hooks
 
 ```typescript
-import { Agent, AgentCallbacks } from 'praisonai';
-
-const callbacks: AgentCallbacks = {
-  onStart: (agent, input) => console.log('Starting:', input),
-  onEnd: (agent, output) => console.log('Result:', output),
-  onToolCall: (agent, tool, args) => console.log('Calling:', tool),
-  onError: (agent, error) => console.error('Error:', error)
-};
+import { Agent } from 'praisonai';
 
 const agent = new Agent({
-  instructions: "Be helpful",
-  callbacks
+  instructions: 'Be helpful',
+  hooks: {
+    agent_start: () => console.log('Starting'),
+    pre_tool_call: (context) => { console.log('Calling a tool'); return context; } // null blocks the call
+  }
 });
 ```
 
 ### 8.2 Workflow Hooks
 
 ```typescript
-import { WorkflowHooks, createLoggingWorkflowHooks } from 'praisonai';
+import { createWorkflowHooks } from 'praisonai';
 
-const hooks: WorkflowHooks = {
-  onStepStart: (step, context) => { /* ... */ },
-  onStepEnd: (step, result, context) => { /* ... */ },
-  onWorkflowStart: (workflow, context) => { /* ... */ },
-  onWorkflowEnd: (workflow, results, context) => { /* ... */ }
-};
+const hooks = createWorkflowHooks({
+  onStepStart: (step) => console.log('Step', step),
+  onWorkflowComplete: (workflow) => console.log('Done', workflow)
+});
 ```
 
 ---
 
 ## 9. Workflows
 
-### 9.1 Task-Based Workflows
+### 9.1 Steps
+
+`AgentFlow` is the class; `Workflow` is an alias. A step can be a function, an Agent, `parallel()`, `route()`, `loop()` or `repeatPattern()`.
 
 ```typescript
-import { Task, Workflow, createContext } from 'praisonai';
+import { Agent, AgentFlow } from 'praisonai';
 
-const researchTask = new Task({
-  name: 'research',
-  async execute(input, context) {
-    return await performResearch(input);
-  }
-});
+const writer = new Agent({ instructions: 'You write short articles.' });
 
-const summaryTask = new Task({
-  name: 'summarize',
-  async execute(input, context) {
-    const research = context.get('research');
-    return summarize(research);
-  }
-});
+const flow = new AgentFlow('article')
+  .step('facts', async (topic) => `Three facts about ${topic}`)
+  .step('write', async (facts) => writer.chat(`Write an article from: ${facts}`));
 
-const workflow = new Workflow([researchTask, summaryTask]);
-const results = await workflow.run(createContext('workflow-1'));
+const { output } = await flow.run('tea');
 ```
 
 ### 9.2 Loop Pattern
 
 ```typescript
-import { Loop, loop } from 'praisonai';
+import { Agent, loop } from 'praisonai';
 
-const iterativeLoop = new Loop({
-  maxIterations: 5,
-  async condition(context) {
-    return context.iteration < 5;
-  },
-  async body(context) {
-    return await processIteration(context);
-  }
-});
+const greeter = new Agent({ instructions: 'You greet people.' });
+const { results } = await loop(greeter, { over: 'people', parallel: true }).run({ people: ['Ada', 'Bob'] });
 ```
 
 ### 9.3 Repeat Pattern
 
 ```typescript
-import { Repeat, repeat } from 'praisonai';
+import { Agent, repeatPattern } from 'praisonai';
 
-const repeater = new Repeat({
-  times: 3,
-  async action(context) {
-    return await performAction(context);
-  }
+const editor = new Agent({ instructions: 'You improve the text. Say DONE when it is good.' });
+const polish = repeatPattern(editor, {
+  until: ({ lastResult }) => String(lastResult).includes('DONE'),
+  maxIterations: 3
 });
+const result = await polish.run('Teh text to improve');
 ```
 
 ---
@@ -576,14 +552,15 @@ const repeater = new Repeat({
 ### 10.1 MCP Client
 
 ```typescript
-import { MCPClient, createMCPClient } from 'praisonai';
+import { createMCPClient } from 'praisonai';
 
-const client = await createMCPClient({
+const client = createMCPClient({
   transport: 'stdio',
   command: 'npx',
   args: ['-y', '@modelcontextprotocol/server-filesystem', '/path']
 });
 
+await client.connect();
 const tools = await client.listTools();
 const result = await client.callTool('read_file', { path: '/file.txt' });
 ```
@@ -591,7 +568,7 @@ const result = await client.callTool('read_file', { path: '/file.txt' });
 ### 10.2 MCP Server
 
 ```typescript
-import { MCPServer, createMCPServer } from 'praisonai';
+import { createMCPServer } from 'praisonai';
 
 const server = createMCPServer({
   name: 'my-server',
@@ -599,7 +576,7 @@ const server = createMCPServer({
   tools: [myTool1, myTool2]
 });
 
-await server.start({ transport: 'stdio' });
+await server.start({ stdio: true });
 ```
 
 ---
@@ -609,18 +586,10 @@ await server.start({ transport: 'stdio' });
 ### 11.1 External Adapters
 
 ```typescript
-import { createLangfuseAdapter, createLangSmithAdapter } from 'praisonai';
+import { createObservabilityAdapter, setObservabilityAdapter } from 'praisonai';
 
-// Langfuse
-const langfuseAdapter = createLangfuseAdapter({
-  publicKey: process.env.LANGFUSE_PUBLIC_KEY,
-  secretKey: process.env.LANGFUSE_SECRET_KEY
-});
-
-// LangSmith
-const langsmithAdapter = createLangSmithAdapter({
-  apiKey: process.env.LANGSMITH_API_KEY
-});
+// Reads LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY
+setObservabilityAdapter(await createObservabilityAdapter('langfuse'));
 ```
 
 ### 11.2 Supported Platforms
@@ -635,22 +604,22 @@ const langsmithAdapter = createLangSmithAdapter({
 
 ## 12. Guardrails
 
-```typescript
-import { createGuardrail, GuardrailAction } from 'praisonai';
+A guardrail checks the answer of an Agent before you get it. It may be a function, a rule in words that a model judges, or a `guardrail()`.
 
-const contentGuardrail = createGuardrail({
-  name: 'content-filter',
-  async check(input) {
-    if (containsHarmfulContent(input)) {
-      return { action: GuardrailAction.BLOCK, reason: 'Harmful content' };
-    }
-    return { action: GuardrailAction.ALLOW };
-  }
+```typescript
+import { Agent, guardrail } from 'praisonai';
+
+const noPrices = guardrail({
+  name: 'no-prices',
+  check: (answer) => /[$€£]\d/.test(answer)
+    ? { status: 'failed', message: 'Do not name a price.' }
+    : { status: 'passed' }
 });
 
 const agent = new Agent({
-  instructions: "Be helpful",
-  guardrails: [contentGuardrail]
+  instructions: 'Be helpful',
+  guardrails: [noPrices, 'The answer is polite'],
+  maxGuardrailRetries: 2
 });
 ```
 
@@ -674,18 +643,15 @@ const agent = new Agent({
 ### 13.2 Example: AudioAgent
 
 ```typescript
-import { AudioAgent, createAudioAgent } from 'praisonai';
+import { createAudioAgent } from 'praisonai';
 
-const audioAgent = createAudioAgent({
-  voiceModel: 'alloy',
-  transcriptionModel: 'whisper-1'
-});
+const audioAgent = createAudioAgent({ provider: 'openai', voice: 'alloy' });
 
 // Text to speech
-const audio = await audioAgent.speak("Hello, world!");
+const { audio } = await audioAgent.speak("Hello, world!");
 
 // Speech to text
-const text = await audioAgent.transcribe(audioBuffer);
+const { text } = await audioAgent.transcribe('./question.mp3');
 ```
 
 ---
@@ -763,8 +729,7 @@ npm test -- tests/unit/agent.test.ts
 {
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",
-    "axios": "1.8.4",
-    "fast-xml-parser": "^4.5.1",
+    "fast-xml-parser": "^5.12.2",
     "openai": "^4.81.0"
   }
 }
@@ -818,19 +783,19 @@ import { Agent, AgentTeam, Task, tool, tools } from 'praisonai';
 import { Memory, FileMemory, AutoMemory, db } from 'praisonai';
 
 // Hooks
-import { HookManager, AgentCallbacks, WorkflowHooks } from 'praisonai';
+import { HooksManager, createWorkflowHooks } from 'praisonai';
 
 // MCP
 import { MCPClient, MCPServer, createMCPClient } from 'praisonai';
 
 // Observability
-import { createLangfuseAdapter, createLangSmithAdapter } from 'praisonai';
+import { createObservabilityAdapter, setObservabilityAdapter } from 'praisonai';
 
 // Specialized agents
 import { AudioAgent, VideoAgent, VisionAgent, CodeAgent } from 'praisonai';
 
 // Workflows
-import { Workflow, Loop, Repeat, createContext } from 'praisonai';
+import { AgentFlow, parallel, route, loop, repeatPattern } from 'praisonai';
 
 // RAG
 import { RAG, createRAG, Knowledge } from 'praisonai';
@@ -1024,7 +989,7 @@ This TypeScript SDK maintains feature parity with the Python SDK:
 | `Task` | `Task` | Same API |
 | `@tool` | `tool()` | Function vs decorator |
 | `Memory` | `Memory`, `FileMemory` | Same concepts |
-| `Hooks` | `HookManager` | Same events |
+| `Hooks` | `HooksManager` | Same events |
 | `Knowledge` | `Knowledge`, `RAG` | Same features |
 
 ### 25.1 Parity gates (CI: `.github/workflows/parity-gate.yml`)

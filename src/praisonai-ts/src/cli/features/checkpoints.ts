@@ -2,6 +2,8 @@
  * Checkpoints - Snapshot session/run state for recovery
  */
 
+import { timerDelay } from '../../utils/timers';
+
 export interface CheckpointData {
   id: string;
   name: string;
@@ -245,7 +247,7 @@ export class CheckpointManager {
 
     this.autoSaveTimer = setInterval(async () => {
       await this.create('auto-save', { metadata: { auto: true } });
-    }, this.config.autoSaveInterval);
+    }, timerDelay(this.config.autoSaveInterval!));
   }
 
   /**

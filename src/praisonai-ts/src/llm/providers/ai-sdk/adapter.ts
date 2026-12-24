@@ -14,6 +14,7 @@ import type {
   FinishReason,
   PraisonStreamChunk
 } from './types';
+import { isSchemaObject } from '../../../schema/to-json-schema';
 
 /**
  * AI SDK prompt message types (simplified for compatibility)
@@ -25,7 +26,10 @@ export interface AISDKSystemMessage {
 
 export interface AISDKUserMessage {
   role: 'user';
-  content: Array<{ type: 'text'; text: string }>;
+  content: Array<
+    | { type: 'text'; text: string }
+    | { type: 'image'; image: string; providerOptions?: Record<string, Record<string, unknown>> }
+  >;
 }
 
 export interface AISDKAssistantMessage {
@@ -53,6 +57,18 @@ export type AISDKMessage =
   | AISDKAssistantMessage 
   | AISDKToolMessage;
 
+/** Text, or the text and pictures of a turn with attachments (OpenAI's part format). */
+function toAISDKUserContent(content: unknown): AISDKUserMessage['content'] {
+  if (!Array.isArray(content)) return [{ type: 'text', text: (content as string) || '' }];
+  return content.map(part => part?.type === 'image_url'
+    ? {
+        type: 'image',
+        image: part.image_url.url,
+        ...(part.image_url.detail ? { providerOptions: { openai: { imageDetail: part.image_url.detail } } } : {}),
+      }
+    : part);
+}
+
 /**
  * Convert praisonai-ts messages to AI SDK prompt format
  */
@@ -68,7 +84,7 @@ export function toAISDKPrompt(messages: Message[]): AISDKMessage[] {
       case 'user':
         return {
           role: 'user' as const,
-          content: [{ type: 'text' as const, text: msg.content || '' }]
+          content: toAISDKUserContent(msg.content)
         };
         
       case 'assistant':
@@ -121,6 +137,16 @@ export function toAISDKPrompt(messages: Message[]): AISDKMessage[] {
 }
 
 /**
+ * The AI SDK takes zod and other schema objects as they are, but fails on a
+ * plain JSON Schema unless its own `jsonSchema()` wraps it.
+ */
+export function toAISDKSchema(schema: any, ai: { jsonSchema?: (schema: any) => unknown }): unknown {
+  const isPlain = !!schema && typeof schema === 'object' && !isSchemaObject(schema)
+    && !('jsonSchema' in schema) && typeof schema.parse !== 'function' && typeof schema.validate !== 'function';
+  return isPlain && ai.jsonSchema ? ai.jsonSchema(schema) : schema;
+}
+
+/**
  * Convert praisonai-ts tool definitions to AI SDK format
  * AI SDK expects tools created with the tool() helper from @ai-sdk/provider-utils
  */
@@ -153,26 +179,31 @@ export async function toAISDKTools(tools: ToolDefinition[]): Promise<Record<stri
   for (const toolDef of tools) {
     // Build a proper JSON Schema for the tool parameters
     const params = toolDef.parameters || {};
+    const isZod = typeof params.parse === 'function';
     const schema = {
+      // Keep every keyword the tool declared ($defs, descriptions, ...).
+      ...(isZod ? {} : params),
       type: 'object' as const,
       properties: params.properties || {},
       required: params.required || [],
-      ...(params.additionalProperties !== undefined 
-        ? { additionalProperties: params.additionalProperties } 
-        : {}),
     };
     
+    // `parameters` is the ai@4 field name, `inputSchema` the ai@5+ one; each
+    // major ignores the other, and without its own the model sees no inputs.
     if (toolHelper && jsonSchemaHelper) {
       // Use AI SDK's tool() helper for proper tool creation
+      const inputSchema = jsonSchemaHelper(schema);
       result[toolDef.name] = toolHelper({
         description: toolDef.description || '',
-        parameters: jsonSchemaHelper(schema),
+        parameters: inputSchema,
+        inputSchema,
       });
     } else {
       // Fallback format - create tool-like object manually
       result[toolDef.name] = {
         description: toolDef.description || '',
         parameters: schema,
+        inputSchema: schema,
       };
     }
   }
@@ -184,14 +215,14 @@ export async function toAISDKTools(tools: ToolDefinition[]): Promise<Record<stri
  * Convert AI SDK tool call to praisonai-ts format
  */
 export function fromAISDKToolCall(toolCall: AISDKToolCall): ToolCall {
+  // ai@4 calls it `args`, ai@5+ `input`.
+  const args = toolCall.args ?? toolCall.input ?? {};
   return {
     id: toolCall.toolCallId,
     type: 'function',
     function: {
       name: toolCall.toolName,
-      arguments: typeof toolCall.args === 'string' 
-        ? toolCall.args 
-        : JSON.stringify(toolCall.args)
+      arguments: typeof args === 'string' ? args : JSON.stringify(args)
     }
   };
 }
@@ -379,6 +410,7 @@ export function fromAISDKStreamChunk(chunk: {
   toolName?: string;
   argsTextDelta?: string;
   args?: unknown;
+  input?: unknown;
   finishReason?: string;
   usage?: { promptTokens: number; completionTokens: number };
 }): PraisonStreamChunk | null {
@@ -394,7 +426,7 @@ export function fromAISDKStreamChunk(chunk: {
         return {
           type: 'tool-call-end',
           toolCallId: chunk.toolCallId,
-          args: chunk.args
+          args: chunk.args ?? chunk.input
         };
       }
       return null;
