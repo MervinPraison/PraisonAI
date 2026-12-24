@@ -1019,6 +1019,8 @@ export class Agent {
   private _dbRestore?: Promise<void>;
   /** Set once the saved session could not be read, so the next turn tries again: ids of the rows saved since that are in `messages`. */
   private _savedUnrestored?: Set<string>;
+  /** Time of the last saved answer. */
+  private _lastSavedAt = 0;
   private historyLimit: number;
   private autoRestore: boolean;
   private autoPersist: boolean;
@@ -2278,7 +2280,8 @@ export class Agent {
       }
     } catch (error) {
       Logger.warn('Failed to initialize DB session, the next turn tries again:', error);
-      this._savedUnrestored ??= new Set();
+      // dbInitialized: setHistory() was called meanwhile, so there is nothing left to restore.
+      if (!this.dbInitialized) this._savedUnrestored ??= new Set();
       return;
     }
     
@@ -2783,8 +2786,12 @@ export class Agent {
     // come back with the next restore as if it still had to be answered.
     if (persist) {
       const saved = scope ? undefined : this._savedUnrestored;
-      await this.persistMessage('user', prompt, askedAt, saved);
-      await this.persistMessage('assistant', response, Date.now(), saved);
+      // Rows are read back by time. Of turns that overlap, the later answer's question
+      // is dated after the earlier answer, so that each pair stays together.
+      const questionAt = askedAt < this._lastSavedAt ? this._lastSavedAt + 1 : askedAt;
+      const answerAt = (this._lastSavedAt = Math.max(Date.now(), questionAt));
+      await this.persistMessage('user', prompt, questionAt, saved);
+      await this.persistMessage('assistant', response, answerAt, saved);
     }
     return response;
   }
@@ -4167,6 +4174,11 @@ export class Agent {
    */
   async clearHistory(clearDb: boolean = true): Promise<void> {
     this.messages = [];
+    if (this._savedUnrestored) {
+      // The next turn would try the failed read again and bring the old chat back.
+      this._savedUnrestored = undefined;
+      this.dbInitialized = true;
+    }
     if (clearDb && this.dbAdapter) {
       try {
         await this.dbAdapter.deleteMessages(this.sessionId);

@@ -56,6 +56,23 @@ describe('a saved chat that cannot be read at first', () => {
     expect((agent as any)._savedUnrestored).toBeUndefined();
   });
 
+  it.each([true, false])('does not come back after clearHistory(%s)', async (clearDb) => {
+    const { agent, state, texts } = setUp(Infinity); // deleteMessages() fails too
+    await agent.chat('one');
+    await agent.clearHistory(clearDb);
+    state.failures = 0;
+    await agent.chat('two');
+    expect(texts()).toEqual(['two', 're: two']);
+  });
+
+  it('stops trying when setHistory() came while the read was failing', async () => {
+    const { agent } = setUp(1);
+    const turn = agent.chat('one');
+    agent.setHistory([]);
+    await turn;
+    expect((agent as any)._savedUnrestored).toBeUndefined();
+  });
+
   it('is loaded in the same turn after one short failure', async () => {
     const { agent, texts } = setUp(1);
     await agent.chat('one');
