@@ -14,6 +14,7 @@ from typing import Optional, Any, Callable, Dict, List, Union, TYPE_CHECKING, Li
 import dataclasses
 from dataclasses import dataclass, field
 from enum import Enum
+import functools
 import inspect
 import re
 from contextlib import ExitStack, contextmanager, asynccontextmanager
@@ -63,7 +64,11 @@ class HandoffToolPolicy:
     
     Attributes:
         mode: Tool filtering mode
-            - "intersect": Target gets intersection of source and target tools (DEFAULT - secure)
+            - "intersect": Target gets intersection of source and target tools (DEFAULT - secure).
+              A tool the source is configured not to use (permissions rule, named
+              preset, plan / dont_ask mode) is not shared. Rules are matched by tool
+              name: argument rules such as ``bash:rm *`` stay on the source, so give
+              the target its own rule where it needs one.
             - "passthrough": Target keeps its full tool set (legacy behavior - opt-in)
         blocked_tools: List of tool names to always strip, regardless of intersection
     """
@@ -320,46 +325,86 @@ def _get_handoff_seed_lock(agent: 'Agent') -> 'DualLock':
     return lock
 
 
-def _agent_may_use_tool_name(agent: "Agent", tool_name: str) -> bool:
-    """Whether ``tool_name`` is callable under the agent's permission tier.
+def _handoff_tool_name(tool: Any) -> str:
+    """Name a tool is matched by, for callables, tool objects and schema dicts."""
+    if isinstance(tool, dict):
+        function = tool.get('function')
+        name = (function if isinstance(function, dict) else tool).get('name')
+        return name if isinstance(name, str) and name else str(tool)
+    return getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
 
-    Handoff intersect mode compares configured tool lists only; without this
-    gate a tool denied on the source agent (``approval.permissions`` or tier
-    deny sets) could still be handed to the target (#7944).
+
+def _handoff_mcp_member(tool: Any) -> Any:
+    """An MCP tool under the name its handle advertises (server prefix included)."""
+    advertised = getattr(tool, '__name__', None)
+    if not advertised or getattr(tool, 'name', advertised) == advertised:
+        return tool
+
+    @functools.wraps(tool)
+    def member(**kwargs):
+        return tool(**kwargs)
+
+    member.name = advertised
+    return member
+
+
+def _handoff_tool_members(tool: Any) -> List[Any]:
+    """The individual tools behind ``tool``: MCP handles and nested lists expand."""
+    from .tool_execution import _loaded_mcp_class
+    mcp_class = _loaded_mcp_class()
+    if mcp_class is not None and isinstance(tool, mcp_class):
+        return [_handoff_mcp_member(member) for member in tool]
+    return list(tool) if isinstance(tool, list) else [tool]
+
+
+def _handoff_tool_list(agent: Any) -> List[Any]:
+    """``agent.tools`` as a list; a lone MCP handle counts as one entry."""
+    tools = getattr(agent, 'tools', None) or []
+    return list(tools) if isinstance(tools, (list, tuple, set)) else [tools]
+
+
+def _filter_handoff_tools(tools: List[Any], allowed: Callable[[str], bool]) -> List[Any]:
+    """Keep the tools whose name is ``allowed``.
+
+    An MCP handle or nested list stays whole when all its members are allowed;
+    otherwise only the allowed members are kept.
     """
-    if not tool_name:
-        return True
-    try:
-        from .agent import Agent as AgentCls
-    except ImportError:
-        return True
-    if not isinstance(agent, AgentCls):
-        return True
-    checker = getattr(agent, "_tool_name_allowed", None)
-    if callable(checker):
-        return bool(checker(tool_name))
-    return True
+    kept: List[Any] = []
+    for tool in tools:
+        members = _handoff_tool_members(tool)
+        allowed_members = [m for m in members if allowed(_handoff_tool_name(m))]
+        if len(allowed_members) == len(members):
+            kept.append(tool)
+        else:
+            kept.extend(allowed_members)
+    return kept
 
 
-def _source_restricts_tool_surface(agent: "Agent") -> bool:
-    """True when the source agent shapes which tools may be advertised/called."""
-    # unittest.mock.Mock satisfies every ``getattr(name, default)`` with a child
-    # mock, so permission checks must only run on real Agent instances.
-    try:
-        from .agent import Agent as AgentCls
-    except ImportError:
-        return False
+def _source_permits_tool(agent: 'Agent', tool_name: str) -> bool:
+    """Whether the source agent's own rules let it use ``tool_name`` (#7944).
+
+    Counts what was configured on the source: ``permissions`` rules, a named
+    preset (``approval="read_only"``) and ``PermissionMode`` PLAN / DONT_ASK.
+    The process-wide default deny set (``PRAISONAI_TOOL_SAFETY``) does not
+    count: every agent, the target included, already applies it for itself, so
+    a target that was approved for such a tool keeps it.
+    """
+    # Duck-typed sources (and mocks) carry no permission rules to read.
+    from .agent import Agent as AgentCls
     if not isinstance(agent, AgentCls):
+        return True
+    if tool_name in agent._perm_deny and (
+        isinstance(agent._approval_config, str)
+        or tool_name not in agent._resolve_default_deny_set()
+    ):
         return False
-    perm_deny = getattr(agent, "_perm_deny", None)
-    if isinstance(perm_deny, frozenset) and perm_deny:
-        return True
-    perm_allow = getattr(agent, "_perm_allow", None)
-    if isinstance(perm_allow, frozenset):
-        return True
-    if getattr(agent, "_permission_manager", None) is not None:
-        return True
-    return False
+    if agent._perm_allow is not None and tool_name not in agent._perm_allow:
+        return False
+    if (not agent._is_bypass_mode()
+            and agent._check_permission_manager_deny(tool_name) is not None):
+        return False
+    decision = agent._resolve_permission_mode_decision(tool_name)
+    return decision is None or bool(decision.approved)
 
 
 @dataclass
@@ -598,49 +643,26 @@ class Handoff:
         """
         policy = self.config.tool_policy
         
+        target_tools = _handoff_tool_list(self.agent)
         if policy.mode == "passthrough":
             # Legacy behavior - target keeps its full tool set, minus blocked tools
-            target_tools = getattr(self.agent, 'tools', None) or []
             if not policy.blocked_tools:
-                if not _source_restricts_tool_surface(source_agent):
-                    # No restrictions - return None so chat() uses configured tools
-                    return None
-                effective_tools = []
-                for tool in target_tools:
-                    tool_name = getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
-                    if _agent_may_use_tool_name(source_agent, tool_name):
-                        effective_tools.append(tool)
-                return effective_tools
-            else:
-                # Filter out blocked tools and source permission denies
-                effective_tools = []
-                for tool in target_tools:
-                    tool_name = getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
-                    if (
-                        tool_name not in policy.blocked_tools
-                        and _agent_may_use_tool_name(source_agent, tool_name)
-                    ):
-                        effective_tools.append(tool)
-                return effective_tools
+                # No restrictions - return None so chat() uses the agent's configured tools
+                return None
+            # Filter out blocked tools
+            return _filter_handoff_tools(target_tools, lambda name: name not in policy.blocked_tools)
         else:  # intersect mode (default)
             # Security by default - intersection of source and target tools
-            source_tools = getattr(source_agent, 'tools', None) or []
             source_tool_names = {
-                getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
-                for tool in source_tools
-                if _agent_may_use_tool_name(
-                    source_agent,
-                    getattr(tool, 'name', getattr(tool, '__name__', str(tool))),
-                )
+                name
+                for tool in _handoff_tool_list(source_agent)
+                for name in map(_handoff_tool_name, _handoff_tool_members(tool))
+                if _source_permits_tool(source_agent, name)
             }
-            
-            target_tools = getattr(self.agent, 'tools', None) or []
-            effective_tools = []
-            for tool in target_tools:
-                tool_name = getattr(tool, 'name', getattr(tool, '__name__', str(tool)))
-                if (tool_name in source_tool_names and 
-                    tool_name not in policy.blocked_tools):
-                    effective_tools.append(tool)
+            effective_tools = _filter_handoff_tools(
+                target_tools,
+                lambda name: name in source_tool_names and name not in policy.blocked_tools,
+            )
             
             # In intersect mode, empty list means no tools allowed - this is the security boundary
             return effective_tools
