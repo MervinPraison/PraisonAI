@@ -175,3 +175,11 @@ describe('schemas that are not zod', () => {
     expect(() => tool({ name: 'demo', parameters: schema, execute: async () => 'ok' })).toThrow(/Tool 'demo'/);
   });
 });
+
+it('zod 3 whole numbers between two limits keep every number that fits', () => {
+  const limits = (field: z3.ZodTypeAny) => convert(z3.object({ n: field })).properties.n;
+  const int = z3.number().int();
+  expect(limits(int.gt(1.5).lt(3.5))).toEqual({ type: 'integer', minimum: 2, maximum: 3 });
+  expect(limits(int.gt(-1.5).lt(-0.5))).toEqual({ type: 'integer', minimum: -1, maximum: -1 });
+  expect(limits(int.gt(1).lt(3))).toEqual({ type: 'integer', minimum: 2, maximum: 2 });
+});

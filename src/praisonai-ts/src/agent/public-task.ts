@@ -15,10 +15,11 @@ import { Task as FlowTask, type TaskConfig as FlowTaskConfig } from '../workflow
 export interface TaskConstructor {
   /** A step for an `AgentFlow`. */
   new <TInput = any, TOutput = any>(config: FlowTaskConfig<TInput, TOutput>): FlowTask<TInput, TOutput>;
-  // The unused type parameter keeps `class MyStep extends Task` compiling: without
-  // type arguments TypeScript then looks only at the signature above.
+  // `class MyStep extends Task`, `Task<In>` and `Task<In, Out>` compile only when a
+  // single signature takes that many type arguments. The unused three keep this
+  // one out of the way.
   /** A task for an `AgentTeam`. */
-  new <_TeamTask>(config: TeamTaskConfig): TeamTask;
+  new <_A, _B, _C>(config: TeamTaskConfig): TeamTask;
   readonly prototype: FlowTask;
 }
 

@@ -90,11 +90,24 @@ export function parseEmbeddingModel(model: string): { provider: string; model: s
   return { provider: 'openai', model };
 }
 
-/** The model to use. A name without a prefix belongs to `options.provider`, when we know it. */
+/**
+ * The model to use. A name without a prefix belongs to `options.provider`, when
+ * we know it. Throws when an apiKey for that provider would go to another one.
+ */
 function resolveEmbeddingModel(options: EmbeddingOptions): string {
-  const provider = AI_SDK_EMBEDDING_PROVIDERS[options.provider?.toLowerCase() ?? ''];
-  const model = options.model || getDefaultEmbeddingModel(provider ?? options.provider);
-  return provider && !model.includes('/') ? `${provider}/${model}` : model;
+  const named = options.provider?.toLowerCase() ?? '';
+  const known = AI_SDK_EMBEDDING_PROVIDERS[named];
+  let model = options.model || getDefaultEmbeddingModel(known ?? options.provider);
+  if (known && !model.includes('/')) model = `${known}/${model}`;
+
+  const { provider } = parseEmbeddingModel(model);
+  if (named && options.apiKey && !options.baseUrl && (known ?? named) !== (AI_SDK_EMBEDDING_PROVIDERS[provider] ?? provider)) {
+    throw new Error(
+      `The apiKey for provider '${options.provider}' was not sent: embedding model '${model}' goes to '${provider}'. ` +
+      `If '${options.provider}' is OpenAI-compatible, pass its baseUrl.`
+    );
+  }
+  return model;
 }
 
 /**
@@ -113,6 +126,16 @@ function nativeRefusal(model: string, backend: string, { apiKey, baseUrl }: Embe
       ? `Use the AI SDK: npm install ai @ai-sdk/${known}`
       : `If the service is OpenAI-compatible, pass its baseUrl.`)
   );
+}
+
+/**
+ * The key for a client that would otherwise read OPENAI_API_KEY. That key is
+ * not for the server of another provider the call names, and a local one may
+ * need none.
+ */
+function openAIClientKey({ apiKey, baseUrl, provider }: EmbeddingOptions): string | undefined {
+  const other = provider && AI_SDK_EMBEDDING_PROVIDERS[provider.toLowerCase()] !== 'openai';
+  return !apiKey && baseUrl && other ? 'not-needed' : apiKey;
 }
 
 /**
@@ -311,7 +334,7 @@ function providerDimensionsOption(
 async function getAISDKEmbeddingModel(
   provider: string,
   modelId: string,
-  { apiKey, baseUrl }: EmbeddingOptions
+  options: EmbeddingOptions
 ): Promise<any> {
   const resolved = AI_SDK_EMBEDDING_PROVIDERS[provider.toLowerCase()];
   if (!resolved) {
@@ -322,6 +345,8 @@ async function getAISDKEmbeddingModel(
   }
 
   const { createAISDKProvider } = await import('./providers/ai-sdk/provider-map');
+  const { baseUrl } = options;
+  const apiKey = resolved === 'openai' ? openAIClientKey(options) : options.apiKey;
   let sdkProvider: any;
   try {
     sdkProvider = await createAISDKProvider(resolved, {
@@ -351,12 +376,12 @@ async function getAISDKEmbeddingModel(
   return factory.call(sdkProvider, modelId);
 }
 
-async function createNativeClient({ apiKey, baseUrl }: EmbeddingOptions) {
+async function createNativeClient(options: EmbeddingOptions) {
   const OpenAI = (await import('openai')).default;
   const { buildOpenAIClientOptions, resolveOpenAIApiKey } = await import('./openaiClientOptions');
   return new OpenAI(buildOpenAIClientOptions({
-    apiKey: resolveOpenAIApiKey(apiKey, baseUrl),
-    baseURL: baseUrl,
+    apiKey: resolveOpenAIApiKey(openAIClientKey(options), options.baseUrl),
+    baseURL: options.baseUrl,
   }));
 }
 

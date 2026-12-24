@@ -27,21 +27,35 @@ async function* readWithReader(body: any): AsyncGenerator<Uint8Array, void, unde
   }
 }
 
+/**
+ * Cuts text that arrives in pieces into lines. Only the new piece is searched:
+ * a picture can be one line of megabytes, in thousands of pieces.
+ */
+class LineReader {
+  /** The line that has no end yet. */
+  rest = '';
+
+  /** The lines that `text` completes, without their `\n`. */
+  add(text: string): string[] {
+    const lines = text.split('\n');
+    lines[0] = this.rest + lines[0];
+    this.rest = lines.pop()!;
+    return lines;
+  }
+}
+
 /** The value of each `data:` line of a response. */
 export async function* readEventData(response: Response): AsyncGenerator<string, void, undefined> {
   if (!response.body) throw new Error('No response body');
   const decoder = new TextDecoder();
-  let buffer = '';
+  const reader = new LineReader();
   const data = (line: string) => line.replace(/^data: ?/, '');
   for await (const bytes of readBytes(response.body)) {
-    buffer += decoder.decode(bytes, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop() ?? '';
-    for (const line of lines) if (line.startsWith('data:')) yield data(line);
+    for (const line of reader.add(decoder.decode(bytes, { stream: true }))) if (line.startsWith('data:')) yield data(line);
   }
   // The last line may come without a line end.
-  buffer += decoder.decode();
-  if (buffer.startsWith('data:')) yield data(buffer);
+  const last = reader.rest + decoder.decode();
+  if (last.startsWith('data:')) yield data(last);
 }
 
 /** Enough bytes to hold the closing `data: [DONE]` and a comment after it. */
@@ -96,7 +110,7 @@ export function withFinishReasons(fetchImpl?: typeof fetch): typeof fetch {
     }
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
-    let buffer = '';
+    const reader = new LineReader();
     let finished = false;
     let calledTools = false;
     const fix = (line: string): string => {
@@ -111,15 +125,11 @@ export function withFinishReasons(fetchImpl?: typeof fetch): typeof fetch {
     };
     const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
       transform(bytes, controller) {
-        buffer += decoder.decode(bytes, { stream: true });
-        const end = buffer.lastIndexOf('\n') + 1;
-        if (end === 0) return;
-        const lines = buffer.slice(0, end - 1).split('\n').map(fix).join('\n');
-        buffer = buffer.slice(end);
-        controller.enqueue(encoder.encode(`${lines}\n`));
+        const lines = reader.add(decoder.decode(bytes, { stream: true }));
+        if (lines.length > 0) controller.enqueue(encoder.encode(`${lines.map(fix).join('\n')}\n`));
       },
       flush(controller) {
-        const rest = buffer + decoder.decode();
+        const rest = reader.rest + decoder.decode();
         if (rest) controller.enqueue(encoder.encode(fix(rest)));
       },
     }));

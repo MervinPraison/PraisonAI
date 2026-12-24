@@ -31,6 +31,7 @@ import { timerDelay } from '../../../utils/timers';
 import { parseModelString, createAISDKProvider, validateProviderApiKey, getMissingApiKeyMessage } from './provider-map';
 import { toAISDKPrompt, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage } from './adapter';
 import { getAISDKVersion } from './version';
+import { isOpenAIHost } from '../../openaiClientOptions';
 import { checkModelRequest } from '../../../model-harness/guard';
 import {
   cutObjectError,
@@ -210,7 +211,8 @@ export class AISDKBackend implements LLMProvider {
     this.provider = await createAISDKProvider(this.providerId, providerOptions);
     
     // Get the language model from the provider
-    if (this.providerId === 'openai' && providerOptions.baseURL && typeof (this.provider as any)?.chat === 'function') {
+    if (this.providerId === 'openai' && providerOptions.baseURL && !isOpenAIHost(providerOptions.baseURL)
+      && typeof (this.provider as any)?.chat === 'function') {
       // A server of the caller's own speaks chat completions; the callable
       // provider asks for OpenAI's Responses API.
       this.model = (this.provider as any).chat(this.modelId);

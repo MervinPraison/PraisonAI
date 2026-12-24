@@ -496,7 +496,7 @@ function readNumber(def: any, v4: boolean, type: string): Json {
       const bound = lower ? 'minimum' : 'maximum';
       if (check.inclusive) json[bound] = value;
       else if (v4) json[lower ? 'exclusiveMinimum' : 'exclusiveMaximum'] = value;
-      else if (json.type === 'integer') json[bound] = value + (lower ? 1 : -1);
+      else if (json.type === 'integer') json[bound] = lower ? Math.floor(value) + 1 : Math.ceil(value) - 1;
     }
     if (check.check === 'multiple_of') json.multipleOf = value;
   }

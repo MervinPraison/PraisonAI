@@ -105,6 +105,51 @@ describe('embedding apiKey and baseUrl', () => {
     expect(fromEnv.requests).toHaveLength(0);
   });
 
+  describe.each(['auto', 'native', 'ai-sdk'] as const)('a key for a provider we do not know (%s)', (backend) => {
+    it.each([
+      { provider: 'mistral', model: 'mistral-embed' },
+      { provider: 'voyage' },
+      { provider: 'openrouter', model: 'openai/text-embedding-3-small' },
+    ])('is not sent to OpenAI: %j', async (which) => {
+      const refusal = new RegExp(`apiKey for provider '${which.provider}'.*baseUrl`);
+      await expect(embed('a', { ...which, apiKey: 'their-key', backend })).rejects.toThrow(refusal);
+      await expect(embedMany(['a'], { ...which, apiKey: 'their-key', backend })).rejects.toThrow(refusal);
+      expect(fromEnv.requests).toHaveLength(0);
+    });
+
+    it('is sent to the baseUrl given with it', async () => {
+      const call = embed('a', { provider: 'mistral', model: 'mistral-embed', ...given(), backend });
+      expect((await call).embedding).toEqual([1, 2]);
+      expect(named.requests.map((r) => r.headers.authorization)).toEqual(['Bearer my-key']);
+      expect(fromEnv.requests).toHaveLength(0);
+    });
+  });
+
+  it.each([
+    { provider: 'mistral', model: 'mistral-embed', backend: 'ai-sdk' as const },
+    { provider: 'mistral', model: 'mistral-embed', backend: 'native' as const },
+    { provider: 'google', backend: 'native' as const },
+  ])('the OpenAI key of the environment stays home when the baseUrl is for %j', async (which) => {
+    expect((await embed('a', { ...which, baseUrl: named.url })).embedding).toEqual([1, 2]);
+    expect(named.requests.map((r) => r.headers.authorization)).toEqual(['Bearer not-needed']);
+  });
+
+  it('a baseUrl without another provider still gets the OpenAI key of the environment', async () => {
+    await embed('a', { model: 'BAAI/bge-m3', baseUrl: named.url });
+    await embed('a', { provider: 'openai', baseUrl: named.url });
+    expect(named.requests.map((r) => r.headers.authorization)).toEqual(['Bearer env-key', 'Bearer env-key']);
+  });
+
+  it('a key for one known provider is not sent to another', async () => {
+    await expect(embed('a', { provider: 'google', model: 'openai/text-embedding-3-small', apiKey: 'their-key' })).rejects.toThrow(/apiKey for provider 'google'/);
+    expect(fromEnv.requests).toHaveLength(0);
+  });
+
+  it('an unknown provider without a key still uses the OpenAI settings, as in 1.10.0', async () => {
+    await embed('a', { provider: 'mistral', model: 'mistral-embed' });
+    expect(fromEnv.requests.map((r) => r.headers.authorization)).toEqual(['Bearer env-key']);
+  });
+
   it('an unknown prefix with a baseUrl is an OpenAI-compatible server', async () => {
     expect((await embed('a', { model: 'my-server/bge-m3', ...given() })).embedding).toEqual([1, 2]);
     expect(named.requests[0].headers.authorization).toBe('Bearer my-key');
