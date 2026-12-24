@@ -40,7 +40,9 @@ class _Turn:
 
 
 _turn = contextvars.ContextVar("praisonai_agent_turn", default=None)
-_owners = {}  # lock -> the _Turn running under it (none while a stream is paused)
+# lock -> the _Turn running under it (none while a stream is paused). Weak, so that a task
+# nobody holds can still be collected, which frees its lock.
+_owners = weakref.WeakValueDictionary()
 _graph_guard = threading.RLock()
 _create_guard = threading.Lock()
 _held = contextvars.ContextVar("praisonai_agent_turn_held", default=frozenset())
@@ -82,12 +84,12 @@ def _futures(call, args=()):
 
 
 def _has_time_limit(task, timers):
-    """Whether a pending timer acts on ``task`` or on anything that waits for it."""
+    """Whether a pending timer, or one that just ended a wait, acts on ``task`` or its waiters."""
     timed = {f for t in timers for f in _futures(getattr(t, "_callback", None), getattr(t, "_args", None) or ())}
     todo, seen = [task], set()
     while todo:
         future = todo.pop()
-        if future in timed:
+        if future in timed or future.done():
             return True
         if future not in seen:
             seen.add(future)
@@ -102,7 +104,7 @@ def _stops_a_task(handle):
     while isinstance(call, functools.partial):
         call = call.func
     name = str(_attribute(call, "__name__")).lower()
-    return "cancel" in name or "timeout" in name
+    return any(word in name for word in ("cancel", "timeout", "release_waiter"))  # the last: asyncio.wait
 
 
 def _blocked_turn():

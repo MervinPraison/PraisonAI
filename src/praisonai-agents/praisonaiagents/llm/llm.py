@@ -220,9 +220,11 @@ def _has_reply(chunk: Any) -> bool:
 def _check_was_stream(stream: Any, replied: bool) -> None:
     """Raise when a finished LiteLLM stream was never one, e.g. an error body with status 200.
 
-    LiteLLM then makes up an empty "stop" chunk but records no finish_reason.
+    LiteLLM then makes up an empty "stop" chunk but records no finish_reason and no chunks.
+    An empty Gemini reply has no finish_reason there either, but does have chunks.
     """
-    if not replied and getattr(stream, "received_finish_reason", "") is None:
+    if (not replied and getattr(stream, "received_finish_reason", "") is None
+            and not getattr(stream, "chunks", None)):
         raise LLMResponseError("The model server sent no stream events.")
 
 

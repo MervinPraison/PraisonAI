@@ -113,9 +113,12 @@ def _nothing_left_behind(monkeypatch, tmp_path):
     """An own, empty wait graph per test, which must be empty again at the end."""
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))  # no settings of the developer
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(turn_lock, "_owners", {}, raising=False)
+    monkeypatch.setattr(turn_lock, "_owners", type(turn_lock._owners)(), raising=False)
     yield
     gc.collect()
+    deadline = time.monotonic() + LIMIT
+    while turn_lock._owners and time.monotonic() < deadline:
+        time.sleep(0.01)  # a call that was given up may still be ending on its thread
     assert not turn_lock._owners
 
 
@@ -867,6 +870,50 @@ def test_a_cancel_that_is_on_its_way_never_closes_a_cycle(how):
         a_turn, b_turn = asyncio.create_task(a.achat(a_calls_b)), asyncio.create_task(b.achat(b_calls_a))
         results = await asyncio.gather(a_turn, b_turn, return_exceptions=True)
         assert isinstance(results[0], asyncio.CancelledError) and results[1] == "a"
+
+    _run_async(main)
+
+
+@pytest.mark.parametrize("yields", range(4))
+def test_a_limit_that_is_running_out_never_closes_a_cycle(yields):
+    """astart(timeout=) uses asyncio.wait: its timer fires before the turn is cancelled."""
+    async def main():
+        a, b, a_busy, a_calls = Bot("a"), Bot("b"), asyncio.Event(), asyncio.Event()
+
+        async def a_calls_b():
+            a_busy.set()
+            await _settle()
+            time.sleep(0.25)  # sync work that crosses the limit of 0.2 s
+            for _ in range(yields):
+                await asyncio.sleep(0)
+            a_calls.set()
+            return await b.achat()
+
+        async def b_calls_a():
+            await a_busy.wait()
+            await a_calls.wait()
+            return await a.achat()
+
+        b_turn = asyncio.create_task(b.achat(b_calls_a))
+        with pytest.raises(asyncio.TimeoutError):
+            await _limit_wait_then_cancel(lambda: a.achat(a_calls_b))
+        a_calls.set()  # a may have been cancelled before it called b
+        assert await b_turn == "a"
+
+    _run_async(main)
+
+
+def test_an_agent_is_free_again_once_its_abandoned_turn_is_collected():
+    async def main():
+        a = Bot("a")
+
+        async def never_ends():
+            await asyncio.get_running_loop().create_future()
+
+        asyncio.create_task(a.achat(never_ends))  # nobody holds the task or the future
+        await _settle()
+        gc.collect()
+        assert await a.achat() == "a"
 
     _run_async(main)
 
