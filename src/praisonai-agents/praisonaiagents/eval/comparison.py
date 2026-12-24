@@ -22,17 +22,50 @@ Example:
     print(f"Winner: {result.winner}")  # "agent_a", "agent_b", or "tie"
 """
 
+import re
 from typing import List, Dict, Any, Optional, Union, TYPE_CHECKING
 from dataclasses import dataclass
 import time
 from praisonaiagents._logging import get_logger
 from .base import BaseEvaluator
-from .grader import BaseLLMGrader, parse_score_reasoning
+from .grader import BaseLLMGrader, _parse_score_value
 
 if TYPE_CHECKING:
     from ..agent.agent import Agent
 
 logger = get_logger(__name__)
+
+# Field labels, tolerating the markdown bolding, headings and bullets that most
+# models add. Mirrors _FIELD_RE in grader.py.
+_FIELD_RE = re.compile(
+    r"^[\s>*_#`-]*(criterion|output a score|output b score|reasoning|"
+    r"overall winner|confidence|summary)\s*\**\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+_TIE_RE = re.compile(r"\b(?:tie|tied|both)\b", re.IGNORECASE)
+# "A", "Output A", "agent_a", "A (name)", "Agent A is better". A bare letter must
+# stand alone so that prose such as "a close call" is not read as Output A.
+_WINNER_RE = re.compile(
+    r"(?:(?:output|agent|model)[\s_-]*([ab])(?![a-z0-9])|([ab])(?=\s*(?:$|[(,.:;–—-])))",
+    re.IGNORECASE,
+)
+
+
+def _parse_winner(value: str, agent_a_name: str, agent_b_name: str) -> str:
+    """Map the judge's winner text to "agent_a", "agent_b" or "tie"."""
+    text = re.sub(r"[*`\[\]\"]", "", value).strip()
+    if _TIE_RE.search(text):
+        return "tie"
+    label = _WINNER_RE.match(text)
+    if label:
+        return f"agent_{(label.group(1) or label.group(2)).lower()}"
+    if agent_a_name != agent_b_name:
+        if text.lower() == agent_a_name.lower():
+            return "agent_a"
+        if text.lower() == agent_b_name.lower():
+            return "agent_b"
+    return "tie"
+
 
 @dataclass
 class ComparisonResult:
@@ -166,63 +199,45 @@ Please evaluate these outputs across the specified criteria."""
         confidence = 5.0
         summary = ""
         
-        lines = response.strip().split('\n')
+        known_criteria = {c.lower() for c in criteria}
+        score_owner = {"output a score": agent_a_name, "output b score": agent_b_name}
         current_criterion = None
         
-        for line in lines:
-            line = line.strip()
-            if not line:
+        for line in response.splitlines():
+            match = _FIELD_RE.match(line)
+            if not match:
                 continue
-                
-            # Parse criterion sections
-            if line.startswith("Criterion:"):
-                current_criterion = line.split(":", 1)[1].strip().lower()
-                if current_criterion in [c.lower() for c in criteria]:
+            label = match.group(1).lower()
+            value = match.group(2).strip().strip("*_`").strip()
+            
+            if label == "criterion":
+                name = value.strip("[]\"' ").lower()
+                # Skip sections for criteria nobody asked about.
+                current_criterion = name if name in known_criteria else None
+                if current_criterion:
                     scores[current_criterion] = {}
             
-            elif line.startswith("Output A Score:") and current_criterion:
-                try:
-                    score = float(line.split(":", 1)[1].strip())
-                    scores[current_criterion][agent_a_name] = score
-                except ValueError:
-                    scores[current_criterion][agent_a_name] = 5.0
+            elif label in score_owner:
+                if current_criterion:
+                    score = _parse_score_value(value)
+                    if score is None:
+                        logger.warning("Could not parse comparison score %r; using 5.0", value)
+                        score = 5.0
+                    scores[current_criterion][score_owner[label]] = score
             
-            elif line.startswith("Output B Score:") and current_criterion:
-                try:
-                    score = float(line.split(":", 1)[1].strip())
-                    scores[current_criterion][agent_b_name] = score
-                except ValueError:
-                    scores[current_criterion][agent_b_name] = 5.0
+            elif label == "reasoning":
+                if current_criterion:
+                    reasoning[current_criterion] = value
             
-            elif line.startswith("Reasoning:") and current_criterion:
-                reasoning[current_criterion] = line.split(":", 1)[1].strip()
+            elif label == "overall winner":
+                winner = _parse_winner(value, agent_a_name, agent_b_name)
             
-            # Parse final assessment
-            elif line.startswith("Overall Winner:"):
-                winner_text = line.split(":", 1)[1].strip().lower()
-                normalized = winner_text.replace(" ", "_").replace("-", "_")
-                
-                # Check for tie first
-                if "tie" in normalized or "both" in normalized:
-                    winner = "tie"
-                # Check explicit agent A patterns
-                elif normalized in {"a", "agent_a", "output_a", "model_a"} or normalized.startswith("agent_a"):
-                    winner = "agent_a"
-                # Check explicit agent B patterns  
-                elif normalized in {"b", "agent_b", "output_b", "model_b"} or normalized.startswith("agent_b"):
-                    winner = "agent_b"
-                else:
-                    # Fallback to tie if we can't confidently parse
-                    winner = "tie"
+            elif label == "confidence":
+                parsed = _parse_score_value(value)
+                confidence = 5.0 if parsed is None else parsed
             
-            elif line.startswith("Confidence:"):
-                try:
-                    confidence = float(line.split(":", 1)[1].strip())
-                except ValueError:
-                    confidence = 5.0
-            
-            elif line.startswith("Summary:"):
-                summary = line.split(":", 1)[1].strip()
+            elif label == "summary":
+                summary = value
         
         # Ensure all criteria have scores
         for criterion in criteria:

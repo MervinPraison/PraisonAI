@@ -77,6 +77,73 @@ Summary: A wins on accuracy
         assert result["confidence"] == 1.0
         assert "accuracy" in result["scores"]
 
+def _judge(text, criteria=("accuracy",), names=("concise", "detailed")):
+    grader = ComparisonGrader()
+    with patch.object(ComparisonGrader, "_make_llm_call", return_value=text):
+        return grader.compare_outputs("in", "out a", "out b", *names, list(criteria))
+
+
+class TestComparisonParsing:
+    """Judges rarely return the requested format verbatim."""
+
+    @pytest.mark.parametrize("a, b, confidence", [
+        ("9", "2", "8"),
+        ("9/10", "2/10", "8/10"),
+        ("[9]", "[2]", "[8]"),
+        ("**9**", "**2**", "**8**"),
+        ("9 (strong)", "2 (weak)", "8 (high)"),
+    ])
+    @pytest.mark.parametrize("label", ["{}:", "**{}:**", "- **{}**:", "### {}:"])
+    def test_decorated_fields(self, label, a, b, confidence):
+        fields = [
+            ("Criterion", "Accuracy"), ("Output A Score", a), ("Output B Score", b),
+            ("Reasoning", "A is right"), ("Overall Winner", "A"),
+            ("Confidence", confidence), ("Summary", "A wins"),
+        ]
+        result = _judge("\n".join(f"{label.format(k)} {v}" for k, v in fields))
+
+        assert result["scores"] == {"accuracy": {"concise": 9.0, "detailed": 2.0}}
+        assert result["reasoning"] == {"accuracy": "A is right"}
+        assert result["winner"] == "agent_a"
+        assert result["confidence"] == 8.0
+        assert result["summary"] == "A wins"
+
+    def test_unrequested_criterion_keeps_the_other_scores(self):
+        result = _judge(
+            "Criterion: accuracy\nOutput A Score: 9\nOutput B Score: 2\nReasoning: ok\n"
+            "Criterion: tone\nOutput A Score: 1\nOutput B Score: 10\nReasoning: extra\n"
+            "Overall Winner: A\nConfidence: 8"
+        )
+
+        assert result["scores"] == {"accuracy": {"concise": 9.0, "detailed": 2.0}}
+        assert result["reasoning"] == {"accuracy": "ok"}
+        assert result["winner"] == "agent_a"
+
+    @pytest.mark.parametrize("text, expected", [
+        ("A", "agent_a"),
+        ("[B]", "agent_b"),
+        ("Output A", "agent_a"),
+        ("agent_b", "agent_b"),
+        ("A (concise)", "agent_a"),
+        ("Output B (detailed)", "agent_b"),
+        ("Agent A is better", "agent_a"),
+        ("detailed", "agent_b"),
+        ("Tie", "tie"),
+        ("A tie", "tie"),
+        ("Both", "tie"),
+        ("A/B", "tie"),
+        ("a close call", "tie"),
+        ("unclear", "tie"),
+    ])
+    def test_winner(self, text, expected):
+        assert _judge(f"Overall Winner: {text}")["winner"] == expected
+
+    def test_winner_name_is_not_read_as_a_label_or_tie(self):
+        names = ("agent_beta", "Katie")
+        assert _judge("Overall Winner: agent_beta", names=names)["winner"] == "agent_a"
+        assert _judge("Overall Winner: Katie", names=names)["winner"] == "agent_b"
+
+
 class TestComparisonEval:
     """Test the ComparisonEval class."""
     
