@@ -85,7 +85,8 @@ def _futures(call, args=()):
 
 def _has_time_limit(task, timers):
     """Whether a pending timer, or one that just ended a wait, acts on ``task`` or its waiters."""
-    timed = {f for t in timers for f in _futures(getattr(t, "_callback", None), getattr(t, "_args", None) or ())}
+    timed = {f for t in timers if (call := getattr(t, "_callback", None)) is not None  # None: cancelled
+             for f in _futures(call, getattr(t, "_args", None) or ())}
     todo, seen = [task], set()
     while todo:
         future = todo.pop()

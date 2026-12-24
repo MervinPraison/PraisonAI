@@ -49,8 +49,12 @@ export type {
   AgentChatOptions, AgentChatCallOptions, AgentExecuteTask, AgentTaskLike,
   AgentRetryConfig, AgentMemoryStore, AgentGuardrailFunction, AgentGuardrailEntry,
   AgentGuardrailInput, AgentHooksInput, AgentWebConfig, AgentTeamProcess, AgentTeamStartOptions,
-  AgentTeamStartDictOptions, AgentTeamStartOptionsInput, TaskCallback, TaskGuardrail, TaskOnError,
+  AgentTeamStartDictOptions, AgentTeamStartResultOptions, AgentTeamStartOptionsInput, AgentTeamRunOptions, AgentTeamStreamOptions,
+  TeamEvent, TeamEventSource, TeamResult, TeamTaskResult, TeamRunError, TaskCallback, TaskGuardrail, TaskOnError,
 } from './agent';
+export type { AgentPromptParts } from './agent/features/chat-options';
+export type { AgentCostSummary } from './agent/features/budget';
+export type { AISDKModelObject } from './llm/providers/ai-sdk/model-object-types';
 export { TASK_STATUS } from './agent';
 
 // Workflow - Step-based workflow execution
@@ -585,6 +589,7 @@ export {
   setObservabilityAdapter,
   getObservabilityAdapter,
   resetObservabilityAdapter,
+  type TraceOptions,
   trace,
 } from './observability';
 
@@ -753,6 +758,7 @@ export {
   createRouteHandler,
   createPagesHandler,
   type RouteHandlerConfig,
+  type RouteAgentSource,
   type UseChatConfig,
   // Agent loop
   createAgentLoop,
@@ -775,6 +781,7 @@ export {
   getToolsNeedingApproval,
   createApprovalResponse,
   toUIMessageStreamResponse,
+  type UIMessageStreamSource,
   pipeUIMessageStreamToResponse,
   type UIMessage,
   type UIMessagePart,
@@ -1145,7 +1152,9 @@ export {
   ScriptedModel, ScriptExhausted, allowModelRequests, noModelRequests,
   modelRequestsAllowed, ModelRequestBlocked,
 } from './model-harness';
-export type { HarnessProfileConfig, HarnessResolverProtocol, HarnessRegistryEntry } from './model-harness';
+export type {
+  HarnessProfileConfig, HarnessResolverProtocol, HarnessRegistryEntry, ScriptedReply, ScriptedToolCall,
+} from './model-harness';
 
 // ---- runtime ----
 export {

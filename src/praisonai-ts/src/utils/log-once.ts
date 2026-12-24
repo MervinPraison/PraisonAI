@@ -7,12 +7,16 @@ export function expectAbort(reason: object): void {
   logged.add(reason);
 }
 
-/** Log an error that passes through several layers only at the first one that reports it. */
-export async function logErrorOnce(message: string, error: unknown): Promise<void> {
+/**
+ * Log an error that passes through several layers only at the first one that reports it.
+ * A run that `signal` stopped did not fail: that is one line, without the partial answer.
+ */
+export async function logErrorOnce(message: string, error: unknown, signal?: AbortSignal): Promise<void> {
   if (typeof error === 'object' && error !== null) {
     const { cause } = error as { cause?: unknown };
     if (logged.has(error) || (typeof cause === 'object' && cause !== null && logged.has(cause))) return;
     logged.add(error);
   }
+  if (signal?.aborted) return Logger.info('The request was cancelled.');
   await Logger.error(`${message}: ${error instanceof Error ? error.message : String(error)}`, error);
 }

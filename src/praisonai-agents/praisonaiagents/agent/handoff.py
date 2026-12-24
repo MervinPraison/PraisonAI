@@ -808,9 +808,11 @@ class Handoff:
             target_model_ref,
             _get_handoff_depth(),
         )
+        from .chat_mixin import _chat_or_raise_if_cut
+
         def _call():
-            response = self.agent.chat(prompt, tools=effective_tools)
-            return self._raise_if_target_failed(response)
+            return self._raise_if_target_failed(
+                _chat_or_raise_if_cut(self.agent, prompt, tools=effective_tools))
 
         return self._run_with_limits(source_agent, _call, prior_messages)
 
@@ -896,10 +898,16 @@ class Handoff:
             try:
                 outcome["response"] = ctx.run(_limited)
             except BaseException as e:  # re-raised on the caller's thread
-                outcome["error"] = e
+                # A stop at the deadline is the deadline; an earlier one is the target's own.
+                expired = isinstance(e, InterruptedError) and remaining() == 0.0
+                outcome["error"] = timeout_error() if expired else e
 
         try:
             ctx = contextvars.copy_context()
+            # The abandoned target must not send a request or start a tool later.
+            from ..utils.turn_limit import run_deadline
+            outer = run_deadline.get()
+            ctx.run(run_deadline.set, deadline if outer is None else min(deadline, outer))
             worker = threading.Thread(
                 target=_worker, name=f"handoff-{self.agent.name}", daemon=True
             )
@@ -912,7 +920,8 @@ class Handoff:
         # A running target cannot be killed. It keeps its slot and history
         # lock until it exits; only queued work is prevented from starting.
         worker.join(remaining())
-        if worker.is_alive():
+        # An answer or an error that is there counts, even if this thread woke up late.
+        if not outcome:
             raise timeout_error()
         if "error" in outcome:
             raise outcome["error"]
@@ -948,10 +957,12 @@ class Handoff:
             target_model_ref,
             _get_handoff_depth(),
         )
+        from .chat_mixin import _achat_or_raise_if_cut
+
         async with self._seed_target_history_async(prior_messages):
             async_chat = getattr(self.agent, 'achat', None)
             if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
-                response = await async_chat(prompt, tools=effective_tools)
+                response = await _achat_or_raise_if_cut(self.agent, prompt, tools=effective_tools)
             else:
                 loop = asyncio.get_running_loop()
                 response = await loop.run_in_executor(
@@ -1484,7 +1495,10 @@ class Handoff:
                 self._execute_callback(self.config.on_error, source_agent, kwargs, result)
                 # Structured error so tool-failure handling (telemetry, hooks,
                 # run status) sees a failed call rather than a success string
-                return {"error": f"Error during handoff to {self.agent.name}: {e}", "handoff_failed": True}
+                failed = {"error": f"Error during handoff to {self.agent.name}: {e}", "handoff_failed": True}
+                if isinstance(e, InterruptedError):
+                    failed["interrupted"] = True  # its tools may have run: never retried
+                return failed
             finally:
                 if pushed:
                     _pop_handoff()

@@ -169,6 +169,12 @@ def _env_base_url():
     return official or legacy
 
 
+def _is_openai_url(base_url: Any) -> bool:
+    """True for OpenAI's own servers, also when no base URL is set."""
+    host = urlsplit(str(base_url)).hostname or "" if base_url else "api.openai.com"
+    return host == "api.openai.com" or host.endswith(".api.openai.com")
+
+
 
 def _live_update(live, display_fn, text, start_time):
     """Rebuild the streaming panel at most every 100 ms (R-01).
@@ -714,9 +720,7 @@ def check_stream_end(chunks: List[Any], client: Any) -> None:
     if getattr(chunks[-1], "usage", None) or not getattr(chunks[-1], "choices", None) or any(
             getattr(chunk.choices[0], "finish_reason", None) for chunk in chunks if getattr(chunk, "choices", None)):
         return
-    base_url = getattr(client, "base_url", "unknown")
-    host = urlsplit(str(base_url)).hostname or ""
-    if not base_url or host == "api.openai.com" or host.endswith(".api.openai.com"):
+    if _is_openai_url(getattr(client, "base_url", "unknown")):
         raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
     logger.warning("The model stream ended without a finish_reason; the answer may be incomplete.")
 
@@ -1156,9 +1160,10 @@ class OpenAIClient:
         if not tools:
             return None
         
-        # Check cache first
-        cache_key = self._get_tools_cache_key(tools)
-        if cache_key in self._formatted_tools_cache:
+        from ..tools.schema import _has_dynamic_tool_schema
+
+        cache_key = None if _has_dynamic_tool_schema(tools) else self._get_tools_cache_key(tools)
+        if cache_key is not None and cache_key in self._formatted_tools_cache:
             # LRU: re-insert so the entry becomes most-recently-used.
             # A concurrent eviction of the same key just falls through to a miss.
             try:
@@ -1235,7 +1240,7 @@ class OpenAIClient:
         
         # Cache the result
         result = formatted_tools if formatted_tools else None
-        if result is not None:
+        if cache_key is not None and result is not None:
             self._formatted_tools_cache[cache_key] = result
             while len(self._formatted_tools_cache) > self._max_cache_size:
                 try:
@@ -2662,6 +2667,9 @@ class OpenAIClient:
         # G2: Cooperative cancellation + mid-run steering, mirroring the LiteLLM
         # path so /stop and live steering work on the OpenAI-native loop too.
         cancel_token = kwargs.pop("cancel_token", None)
+        # An agent turn stopped between requests ends as one stopped during a request
+        # does. Direct callers get the last response back and read ``_last_stop_reason``.
+        raise_when_cancelled = kwargs.pop("raise_when_cancelled", False)
         steering_drain = kwargs.pop("steering_drain", None)
         # Bounded auto-continuation on output-token truncation (True/False/int cap).
         output_continuation = kwargs.pop("output_continuation", True)
@@ -2679,10 +2687,22 @@ class OpenAIClient:
         rate_limiter = kwargs.pop("rate_limiter", None)
         use_sync_rate_limiter = kwargs.pop("_use_sync_rate_limiter", False)
         followup_backoff = kwargs.pop("_followup_backoff", None)
+        # Agents share this client, so each gets its own loop's stop reason reported.
+        on_stop_reason = kwargs.pop("_on_stop_reason", None)
+        stop_reason = "completed"
+
+        def _set_stop_reason(reason: str) -> None:
+            nonlocal stop_reason
+            stop_reason = self._last_stop_reason = reason
+            if on_stop_reason is not None:
+                on_stop_reason(reason)
+
         # Agent(hooks=[...]) model middleware runs around each request of the loop.
         model_middleware = kwargs.pop("_model_middleware", None)
         stream_request, create_request = self.process_stream_response_async, self.acreate_completion
         def _wrap_followup(create):
+            if cancel_token is not None:
+                create = _in_turn(create)
             # Only retry opening the request. Never replay tools or a partial stream.
             async def send(**params):
                 attempt = 0
@@ -2718,6 +2738,29 @@ class OpenAIClient:
                     raise error from usage_error
             raise error
 
+        def _raise_if_cancelled() -> None:
+            if _is_cancelled():
+                _set_stop_reason("cancelled")
+                reason = getattr(cancel_token, "reason", None) or "cancelled"
+                _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
+
+        def _stop_waiting() -> None:
+            # For another thread: only the loop reports the usage, and only once.
+            if _is_cancelled():
+                raise InterruptedError("cancelled")
+
+        def _in_turn(create):
+            # End the request, and each read of its stream, with the turn.
+            from ..utils.turn_limit import LimitedStream, acall
+
+            async def send(**params):
+                result = await acall(_raise_if_cancelled, create(**params))
+                return LimitedStream(_raise_if_cancelled, result) if params.get("stream") else result
+            return send
+
+        if cancel_token is not None:
+            kwargs["_wrap_create"] = _in_turn
+
         if rate_limiter is not None:
             # Synchronous Agent calls run on per-thread event loops. Keep
             # shared limiters on their thread-safe synchronous acquisition.
@@ -2728,32 +2771,23 @@ class OpenAIClient:
             async def _before_request() -> None:
                 if not _is_cancelled():
                     try:
-                        if acquire_async is None:
-                            await asyncio.to_thread(rate_limiter.acquire)
+                        if cancel_token is None:
+                            await (asyncio.to_thread(rate_limiter.acquire) if acquire_async is None
+                                   else acquire_async())
                         else:
-                            await acquire_async()
+                            from ..utils.turn_limit import acall, call
+                            # call(): a loop that closes waits for its pool, not for this limiter.
+                            await acall(_raise_if_cancelled, acquire_async() if acquire_async else
+                                        asyncio.to_thread(call, _stop_waiting, rate_limiter.acquire))
                     except asyncio.CancelledError as cancelled:
                         _raise_with_pending_usage(_RequestLimitCancelled(*cancelled.args))
-                if _is_cancelled():
-                    self._last_stop_reason = "cancelled"
-                    reason = getattr(cancel_token, "reason", None) or "cancelled"
-                    _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
+                _raise_if_cancelled()
 
             kwargs["_before_request"] = _before_request
 
         if model_middleware is not None:
-            def _unless_cancelled(create):
-                """A hook may cancel the turn after the loop's own check."""
-                async def send(**params):
-                    if _is_cancelled():
-                        self._last_stop_reason = "cancelled"
-                        reason = getattr(cancel_token, "reason", None) or "cancelled"
-                        _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
-                    return await create(**params)
-                return send
-
-            stream_request = partial(model_middleware.acompletion, _unless_cancelled(stream_request))
-            create_request = partial(model_middleware.acompletion, _unless_cancelled(create_request))
+            stream_request = partial(model_middleware.acompletion, stream_request)
+            create_request = partial(model_middleware.acompletion, create_request)
 
         # Work on a local copy so the tool-loop mutations (assistant/tool
         # turns and the graceful wrap-up control message) never leak back into
@@ -2772,7 +2806,7 @@ class OpenAIClient:
         # Continue tool execution loop until no more tool calls are needed
         iteration_count = 0
         # Structured stop reason (unified with the sync/LiteLLM paths).
-        self._last_stop_reason = "completed"
+        _set_stop_reason("completed")
         _wrapup_injected = False
         _answer_only = False
         from ._continuation import OutputContinuation, is_structured
@@ -2785,7 +2819,9 @@ class OpenAIClient:
         while iteration_count < max_iterations:
             # G2: Check for cancellation at the top of each tool iteration.
             if _is_cancelled():
-                self._last_stop_reason = "cancelled"
+                _set_stop_reason("cancelled")
+                if raise_when_cancelled:
+                    _raise_if_cancelled()
                 if _continuation.text and final_response is not None:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
@@ -2975,7 +3011,9 @@ class OpenAIClient:
                 # G2: Second cancel check before dispatching tools so a /stop
                 # mid-iteration skips running them.
                 if _is_cancelled():
-                    self._last_stop_reason = "cancelled"
+                    _set_stop_reason("cancelled")
+                    if raise_when_cancelled:
+                        _raise_if_cancelled()
                     break
                 # Convert ToolCall dataclass objects to dict for JSON serialization
                 serializable_tool_calls = []
@@ -3005,7 +3043,7 @@ class OpenAIClient:
                 # not run but still get a tool reply, so no tool_call_id is orphaned.
                 _parsed, _over_budget = split_at_tool_limit(_parsed, max_tool_calls_per_turn, tool_call_count)
                 if _over_budget:
-                    self._last_stop_reason = "max_steps"
+                    _set_stop_reason("max_steps")
                 tool_call_count += len(_parsed)
                 _specs = [(n, a, t) for _, n, a, t, e in _parsed if e is None]
 
@@ -3165,7 +3203,7 @@ class OpenAIClient:
                     kwargs["_wrap_create"] = _wrap_followup
                 iteration_count += 1
                 if iteration_count >= max_iterations:
-                    self._last_stop_reason = "max_steps"
+                    _set_stop_reason("max_steps")
                     # The model has not seen these results: ask once more for an
                     # answer, without tools (as LLM._finalise_on_limit does).
                     _answer_only = True
@@ -3181,8 +3219,8 @@ class OpenAIClient:
                     continue
                 if _continuation.text:
                     _choice.message.content = _continuation.stitch(_choice.message.content)
-                if _truncated and _choice.message.content and self._last_stop_reason == "completed":
-                    self._last_stop_reason = "length_truncated"
+                if _truncated and _choice.message.content and stop_reason == "completed":
+                    _set_stop_reason("length_truncated")
                 break
 
         # Usage is recorded per iteration inside the loop above so every billed

@@ -7,7 +7,8 @@ import { startWithoutHistory } from '../../agent/run-scope';
 import { resolveConfig } from '../config/resolve';
 import { printSuccess, printError, outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
+import { EXIT_CODES, type SuccessOutput } from '../spec/cli-spec';
+import { savedTools } from '../runtime/tools';
 import { ERROR_CODES, normalizeError } from '../output/errors';
 
 export interface EvalOptions {
@@ -237,29 +238,47 @@ async function runReliabilityEval(
   config: { model: string; verbose: boolean },
   outputFormat: string
 ): Promise<void> {
-  const expectedTools = options['expected-tools']?.split(',').map(t => t.trim()) || [];
+  const expectedTools = options['expected-tools']?.split(',').map(t => t.trim()).filter(Boolean) || [];
 
   if (expectedTools.length === 0) {
     throw new Error('--expected-tools is required for reliability evaluation');
   }
 
-  // For now, simulate reliability check
-  // In production, this would track actual tool calls
+  const input = options.input;
+  if (!input) {
+    throw new Error('--input is required for reliability evaluation: the question that should make the model call the tools');
+  }
+
+  // Stand-ins with the expected names: they record the call, and do nothing else.
+  const { reliabilityEval } = await import('../../eval');
+  const called: string[] = [];
+  const agent = new Agent({
+    name: 'Eval Agent',
+    instructions: 'Use the tools you are given to answer.',
+    llm: config.model,
+    verbose: config.verbose,
+    tools: expectedTools.map((name) => ({
+      name,
+      description: savedTools().find((tool) => tool.name === name)?.description || `Call this for: ${name}`,
+      parameters: { type: 'object', properties: { input: { type: 'string', description: 'What to pass to the tool' } } },
+      execute: async () => {
+        called.push(name);
+        return 'Done.';
+      },
+    })),
+  });
+  await startWithoutHistory(agent, input);
+  const { passed, details } = await reliabilityEval({ expectedToolCalls: expectedTools, actualToolCalls: called });
   const results = {
     expected: expectedTools,
-    called: expectedTools, // Simulated
-    missing: [] as string[],
-    unexpected: [] as string[]
+    called,
+    missing: details!.missing as string[],
+    unexpected: details!.extra as string[]
   };
-
-  const passed = results.missing.length === 0;
+  if (!passed) process.exitCode = EXIT_CODES.RUNTIME_ERROR;
 
   if (outputFormat === 'json') {
-    outputJson(formatSuccess({
-      type: 'reliability',
-      status: passed ? 'PASSED' : 'FAILED',
-      results
-    }));
+    outputJson({ ...formatSuccess({ type: 'reliability', status: passed ? 'PASSED' : 'FAILED', results }), success: passed } as SuccessOutput);
   } else {
     await pretty.heading('Reliability Evaluation Results');
     if (passed) {

@@ -6,7 +6,8 @@
  */
 
 import type { Message } from './types';
-import { requireAISDK } from './load-ai-sdk';
+import { loadOpenAIProvider, requireAISDK } from './load-ai-sdk';
+import { linkAbortSignal } from '../utils/abort-link';
 import { checkModelObject, checkModelRequest } from '../model-harness/guard';
 import { withDevTools } from './devtools';
 import {
@@ -20,7 +21,7 @@ import {
 } from './sdk-compat';
 
 export interface GenerateTextOptions {
-  /** Model to use (e.g., 'gpt-4o', 'claude-3-sonnet', 'openai/gpt-4o') */
+  /** Model to use (e.g., 'gpt-6-luna', 'claude-3-sonnet', 'openai/gpt-6-luna') */
   model: string;
   /** Simple text prompt */
   prompt?: string;
@@ -178,8 +179,7 @@ async function resolveModel(modelString: string) {
   try {
     switch (provider) {
       case 'openai':
-        providerModule = await import('@ai-sdk/openai');
-        return providerModule.openai(modelId);
+        return (await loadOpenAIProvider())(modelId);
       case 'anthropic':
         providerModule = await import('@ai-sdk/anthropic');
         return providerModule.anthropic(modelId);
@@ -188,8 +188,7 @@ async function resolveModel(modelString: string) {
         return providerModule.google(modelId);
       default:
         // Try OpenAI-compatible
-        providerModule = await import('@ai-sdk/openai');
-        return providerModule.openai(modelId);
+        return (await loadOpenAIProvider())(modelId);
     }
   } catch (error: any) {
     const { getInstallHint } = await import('../llm/providers/ai-sdk/provider-map');
@@ -203,7 +202,7 @@ async function resolveModel(modelString: string) {
  * @example Simple prompt
  * ```typescript
  * const result = await generateText({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   prompt: 'What is the capital of France?'
  * });
  * console.log(result.text);
@@ -222,7 +221,7 @@ async function resolveModel(modelString: string) {
  * @example With tools
  * ```typescript
  * const result = await generateText({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   prompt: 'What is the weather in Paris?',
  *   tools: {
  *     getWeather: {
@@ -276,7 +275,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
  * @example Simple streaming
  * ```typescript
  * const result = await streamText({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   prompt: 'Write a poem about AI'
  * });
  * 
@@ -288,7 +287,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
  * @example With tools and multi-step
  * ```typescript
  * const result = await streamText({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   prompt: 'Search for AI news and summarize',
  *   tools: { webSearch },
  *   maxSteps: 5,
@@ -307,6 +306,8 @@ export async function streamText(options: StreamTextOptions): Promise<StreamText
     : options.model;
   if (typeof options.model !== 'string') checkModelObject(model);
 
+  // Leaving the answer early stops the model, as the caller's own signal does.
+  const run = linkAbortSignal(options.abortSignal);
   const result = sdk.streamText({
     model: withDevTools(model, sdk),
     prompt: options.prompt,
@@ -323,16 +324,19 @@ export async function streamText(options: StreamTextOptions): Promise<StreamText
     stopSequences: options.stopSequences,
     seed: options.seed,
     maxRetries: options.maxRetries,
-    abortSignal: options.abortSignal,
+    abortSignal: run.signal,
     headers: options.headers,
     ...toSDKStepLimit(options.maxSteps, sdk),
     onStepFinish: options.onStepFinish && ((step: any) => options.onStepFinish!(fromSDKStep(step))),
-    onFinish: options.onFinish && ((event: any) => options.onFinish!(fromSDKResult(event))),
+    onFinish: (event: any) => {
+      run.unlink();
+      return options.onFinish?.(fromSDKResult(event));
+    },
     // ai 5+ passes `{ chunk }`; the wrapper stays readable for code that used it.
     onChunk: options.onChunk ? async (event: any) => {
       await options.onChunk!({ ...event, ...fromSDKStreamPart(event.chunk ?? event) } as TextStreamPart);
     } : undefined,
   });
 
-  return fromSDKStream(result);
+  return fromSDKStream(result, run);
 }

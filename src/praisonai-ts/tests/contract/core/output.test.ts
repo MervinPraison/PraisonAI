@@ -1,6 +1,5 @@
 /** Typed answers, checked answers, and what a run costs. */
 import { z } from 'zod';
-import { inspect } from 'node:util';
 import { contractCase, outcome, PATHS, readScreen, sdk, type CaseContext } from './support';
 import type { ScriptedReply } from '../../helpers/http-model-server';
 
@@ -104,11 +103,9 @@ contractCase('A stream improved by reflection ends with the final text', async (
 
 contractCase('A run reports the tokens it used', async ({ serve, agent }) => {
   const server = await serve(() => ({ text: 'ok', usage: { prompt: 1234, completion: 567 } }));
-  const a: any = agent(server);
-  const reply = await a.chat('go');
-  // Any public place will do until the name is settled; then assert that name.
-  const places = [reply?.usage, a.usage, a.lastUsage, a.getUsage?.(), a.getResult()?.usage, a.lastRun?.usage];
-  expect(inspect(places, { depth: 4 })).toMatch(/1234[\s\S]*567/);
+  const a = agent(server);
+  await a.chat('go');
+  expect(a.costSummary).toMatchObject({ tokensIn: 1234, tokensOut: 567, llmCalls: 1 });
 });
 
 contractCase('maxBudget stops further calls', async ({ serve, agent }) => {

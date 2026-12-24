@@ -36,12 +36,16 @@ The model is `gpt-6-luna` unless set with `.model("...")`.
 ## Features
 
 - **Agents**: tool loop, conversation memory, streaming, typed errors
-- **OpenAI and compatible models**: OpenAI (Responses API), Ollama or any gateway (Chat Completions), through `.base_url(..)` or `OPENAI_BASE_URL`. Only OpenAI itself needs a key. Other APIs: implement `LlmProvider`
+- **Models**: OpenAI (Responses API), and Claude and Gemini through their own APIs, chosen by the model name. Ollama or any gateway (Chat Completions) through `.base_url(..)` or `OPENAI_BASE_URL`, without a key if the server needs none. Other APIs: implement `LlmProvider`
+- **JSON answers**: checked against a schema
 - **Tools**: the `#[tool]` macro, the `Tool` trait, and tools of MCP servers
 - **Reliability**: timeouts and retries for model calls, failover between models, tool timeouts, panics of tools contained
 - **Controls**: hooks, policies, guardrails, approval of tool calls. They deny when they cannot decide
 - **Workflows**: `AgentTeam` and `AgentFlow`, handoffs
 - **Sessions**: conversations saved to disk, in the format of the Python SDK
+
+Upgrading from 0.4? The [changelog](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-rust/CHANGELOG.md)
+lists what changes for you.
 
 Some modules hold only types that mirror the Python SDK. Functions there return
 `Error::Unsupported` instead of an invented result. [PARITY.md](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-rust/PARITY.md)
@@ -88,7 +92,8 @@ transaction to prevent that.
 ## Answers as JSON
 
 `execute_structured` returns the answer as a Rust value. The answer is checked
-against the schema, whether or not the model's API enforces it:
+against the schema, whether or not the model's API enforces it. This example
+also needs the `serde_json` crate:
 
 ```rust,no_run
 use praisonai::{Agent, OutputSchema};
@@ -172,7 +177,7 @@ only HTTP/2 need this too.
 ## Other models, failover and tests
 
 The model name picks the API. `.model("anthropic/claude-opus-5-6")` uses
-Anthropic's with `ANTHROPIC_API_KEY`, `.model("gemini/gemini-3.5-flash")` uses
+Anthropic's with `ANTHROPIC_API_KEY`, `.model("gemini/gemini-3.8-flash")` uses
 Google's with `GOOGLE_API_KEY` or `GEMINI_API_KEY`, and any other name uses
 OpenAI's. With a base URL set, also by `OPENAI_BASE_URL`, every model is asked
 for at that OpenAI-compatible server.

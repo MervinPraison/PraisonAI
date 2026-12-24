@@ -10,15 +10,17 @@
  *   test     - Test a tool (dry-run or live)
  */
 
-import { getRegistry, FunctionTool } from '../../tools/decorator';
+import { getRegistry } from '../../tools/decorator';
 import { getToolsRegistry } from '../../tools/registry/registry';
 import { registerBuiltinTools } from '../../tools/tools';
 import { getAllBuiltinMetadata } from '../../tools/builtins';
 import type { ToolMetadata } from '../../tools/registry/types';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
+import { nodeRequire } from '../../utils/node-require';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { ERROR_CODES } from '../output/errors';
+import { addTool, isPath, loadTools, registryId, savedTools } from '../runtime/tools';
 
 export interface ToolsOptions {
   verbose?: boolean;
@@ -79,7 +81,10 @@ async function listTools(options: ToolsOptions, outputFormat: string): Promise<v
   
   // Get registered tools from decorator registry (legacy)
   const decoratorRegistry = getRegistry();
-  const registeredTools = decoratorRegistry.list();
+  const registeredTools: Array<{ name: string; description?: string; source?: string }> = [
+    ...decoratorRegistry.list(),
+    ...savedTools()
+  ];
   
   // Filter by tag if specified
   let filteredMetadata = builtinMetadata;
@@ -98,9 +103,10 @@ async function listTools(options: ToolsOptions, outputFormat: string): Promise<v
         requiredEnv: m.requiredEnv,
         capabilities: m.capabilities,
       })),
-      registeredTools: registeredTools.map((t: FunctionTool) => ({
+      registeredTools: registeredTools.map((t) => ({
         name: t.name,
         description: t.description,
+        ...(t.source ? { source: t.source } : {}),
       })),
       count: filteredMetadata.length + registeredTools.length
     }));
@@ -152,7 +158,8 @@ async function toolInfo(args: string[], options: ToolsOptions, outputFormat: str
   
   // Also check decorator registry
   const decoratorRegistry = getRegistry();
-  const registeredTool = decoratorRegistry.get(toolId);
+  const saved = savedTools().find((tool) => tool.name === toolId);
+  const registeredTool = decoratorRegistry.get(toolId) ?? saved;
 
   if (!metadata && !registeredTool) {
     if (outputFormat === 'json') {
@@ -180,7 +187,8 @@ async function toolInfo(args: string[], options: ToolsOptions, outputFormat: str
       } : {
         name: registeredTool!.name,
         description: registeredTool!.description,
-        type: 'registered'
+        type: 'registered',
+        ...(saved ? { source: saved.source } : {})
       }
     }));
   } else {
@@ -220,7 +228,8 @@ async function toolInfo(args: string[], options: ToolsOptions, outputFormat: str
       await pretty.keyValue({
         'Name': registeredTool!.name,
         'Type': 'Custom Registered',
-        'Description': registeredTool!.description || 'No description'
+        'Description': registeredTool!.description || 'No description',
+        ...(saved ? { 'Source': saved.source } : {})
       });
     }
   }
@@ -246,7 +255,7 @@ async function toolDoctor(options: ToolsOptions, outputFormat: string): Promise<
     let installed = false;
     try {
       // First try require.resolve for CJS packages
-      require.resolve(meta.packageName);
+      nodeRequire().resolve(meta.packageName);
       installed = true;
     } catch {
       // For ESM packages, check if the package directory exists
@@ -431,12 +440,7 @@ async function toolAdd(args: string[], options: ToolsOptions, outputFormat: stri
   }
 
   try {
-    const { registerNpmTool, registerLocalTool } = await import('../../tools/builtins/custom');
-    
-    const isLocalPath = packageOrPath.startsWith('./') || packageOrPath.startsWith('/');
-    const tool = isLocalPath 
-      ? await registerLocalTool(packageOrPath)
-      : await registerNpmTool(packageOrPath);
+    const tool = await addTool(packageOrPath);
 
     if (outputFormat === 'json') {
       outputJson(formatSuccess({
@@ -444,12 +448,13 @@ async function toolAdd(args: string[], options: ToolsOptions, outputFormat: stri
         tool: {
           name: tool.name,
           description: tool.description,
-          source: isLocalPath ? 'local' : 'npm',
+          source: isPath(tool.source) ? 'local' : 'npm',
         }
       }));
     } else {
-      await pretty.info(`Successfully registered tool: ${tool.name}`);
+      await pretty.success(`Tool saved: ${tool.name}`);
       await pretty.dim(`Description: ${tool.description}`);
+      await pretty.dim(`Use it with: praisonai-ts run --tools ${tool.name} "<task>"`);
     }
   } catch (error) {
     if (outputFormat === 'json') {
@@ -462,7 +467,7 @@ async function toolAdd(args: string[], options: ToolsOptions, outputFormat: stri
 }
 
 async function toolTest(args: string[], options: ToolsOptions, outputFormat: string): Promise<void> {
-  const toolId = args[0];
+  let toolId = args[0];
   
   if (!toolId) {
     if (outputFormat === 'json') {
@@ -475,6 +480,11 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
 
   ensureBuiltinsRegistered();
   const registry = getToolsRegistry();
+  const saved = savedTools().find((tool) => tool.name === toolId);
+  if (saved) {
+    await loadTools(saved.name);
+    toolId = registryId(saved);
+  }
   const metadata = registry.getMetadata(toolId);
 
   if (!metadata) {

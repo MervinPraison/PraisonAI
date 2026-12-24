@@ -5,7 +5,7 @@
  */
 
 import type { Message } from './types';
-import { requireAISDK } from './load-ai-sdk';
+import { loadOpenAIProvider, requireAISDK } from './load-ai-sdk';
 import { checkModelRequest } from '../model-harness/guard';
 
 export interface GenerateObjectOptions<T = unknown> {
@@ -99,8 +99,7 @@ async function resolveModel(modelString: string) {
   try {
     switch (provider) {
       case 'openai':
-        providerModule = await import('@ai-sdk/openai');
-        return providerModule.openai(modelId);
+        return (await loadOpenAIProvider())(modelId);
       case 'anthropic':
         providerModule = await import('@ai-sdk/anthropic');
         return providerModule.anthropic(modelId);
@@ -108,8 +107,7 @@ async function resolveModel(modelString: string) {
         providerModule = await import('@ai-sdk/google');
         return providerModule.google(modelId);
       default:
-        providerModule = await import('@ai-sdk/openai');
-        return providerModule.openai(modelId);
+        return (await loadOpenAIProvider())(modelId);
     }
   } catch (error: any) {
     throw new Error(`Failed to load provider '${provider}': ${error.message}`);
@@ -124,7 +122,7 @@ async function resolveModel(modelString: string) {
  * import { z } from 'zod';
  * 
  * const result = await generateObject({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   schema: z.object({
  *     name: z.string(),
  *     age: z.number()
@@ -137,7 +135,7 @@ async function resolveModel(modelString: string) {
  * @example With JSON schema
  * ```typescript
  * const result = await generateObject({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   schema: {
  *     type: 'object',
  *     properties: {
@@ -192,7 +190,7 @@ export async function generateObject<T = unknown>(
  * import { z } from 'zod';
  * 
  * const result = await streamObject({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   schema: z.object({
  *     story: z.string(),
  *     characters: z.array(z.string())

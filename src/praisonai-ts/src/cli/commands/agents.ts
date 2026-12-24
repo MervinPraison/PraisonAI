@@ -99,7 +99,10 @@ export async function executeRun(args: string[], options: AgentsOptions): Promis
       agents: agentList,
       // Pass the CLI prompt as a task, rather than interpolating it into
       // trusted agent instructions (CWE-1427 prompt injection).
-      tasks: [prompt, 'Summarize and write a clear report based on the research provided.'],
+      // Each agent gets a task of its own; in a sequence it also sees the answers so far.
+      tasks: options.agents || options.process === 'parallel'
+        ? agentList.map(() => prompt)
+        : [prompt, 'Summarize and write a clear report based on the research provided.'],
       process: options.process || 'sequential',
       verbose: config.verbose
     });

@@ -84,9 +84,14 @@ export interface ConversationHistory {
   messages(): readonly HistoryMessage[];
 }
 
-/** Stop reasons of a turn that ended before its answer was complete. */
+/**
+ * Stop reasons of a turn that ended before its answer was complete.
+ *
+ * Not `max_steps`: at its step limit the agent asks the model once more,
+ * without tools, and that reply is the answer. With no reply at all upstream
+ * sends an `error` event.
+ */
 const UNFINISHED: Readonly<Record<string, string>> = {
-  max_steps: "the agent stopped after reaching its step limit",
   length_truncated: "the answer was cut off at the model's token limit",
   content_filtered: "the provider's content filter stopped the answer",
 };
@@ -211,6 +216,10 @@ export function createPraisonTsEngine(options: PraisonEngineOptions): AgentEngin
           // `finish` carries the FULL text. Trust it over the accumulation:
           // upstream may normalise, and a turn that never streamed still
           // finishes with content.
+          answer = event.text;
+        } else if (event.type === "retry") {
+          // The answer so far is withdrawn; `text` is what stays. The protocol
+          // cannot take a delta back, but the turn that is saved is right.
           answer = event.text;
         } else {
           // A mid-stream error is terminal and must be the last event.

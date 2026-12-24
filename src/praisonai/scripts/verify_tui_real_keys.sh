@@ -162,7 +162,7 @@ async def test():
     
     agent = Agent(
         instructions='Reply with exactly one word.',
-        model='gpt-4o-mini',
+        model='gpt-6-luna',
         verbose=False,
     )
     

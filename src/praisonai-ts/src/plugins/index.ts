@@ -10,6 +10,11 @@
  * - Single-file plugin support
  */
 
+import * as fs from 'fs';
+import * as os from 'os';
+import * as nodePath from 'path';
+import { nodeRequire } from '../utils/node-require';
+
 // ============================================================================
 // Plugin Hooks Enum
 // ============================================================================
@@ -465,11 +470,6 @@ export class PluginManager {
       return 0;
     }
 
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const fs = require('fs') as typeof import('fs');
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const nodePath = require('path') as typeof import('path');
-
     if (!fs.existsSync(path) || !fs.statSync(path).isDirectory()) {
       return 0;
     }
@@ -485,10 +485,9 @@ export class PluginManager {
         continue;
       }
 
-      const filePath = nodePath.join(path, entry);
+      const filePath = nodePath.resolve(path, entry);
       try {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        const mod = require(filePath);
+        const mod = nodeRequire()(filePath);
         const plugin = instantiatePluginModule(mod);
         if (plugin) {
           // Registered as a first-class Plugin, not as single-file metadata:
@@ -510,19 +509,11 @@ export class PluginManager {
 
 /** True when running under Node (where plugin files can be read from disk). */
 function isNodeRuntime(): boolean {
-  return (
-    typeof process !== 'undefined' &&
-    !!process.versions?.node &&
-    typeof require === 'function'
-  );
+  return typeof process !== 'undefined' && !!process.versions?.node;
 }
 
 /** Default directories scanned by {@link PluginManager.autoDiscoverPlugins}. */
 function defaultPluginDirectories(): string[] {
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const nodePath = require('path') as typeof import('path');
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const os = require('os') as typeof import('os');
   return [
     nodePath.join(process.cwd(), '.praisonai', 'plugins'),
     nodePath.join(os.homedir(), '.praisonai', 'plugins'),

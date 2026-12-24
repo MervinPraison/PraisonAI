@@ -1,0 +1,388 @@
+/**
+ * Runs an AI SDK model object, such as `openai('gpt-6-luna')` from `@ai-sdk/openai`,
+ * without the `ai` package: it calls the object's own `doGenerate` / `doStream`.
+ *
+ * | Specification | AI SDK |
+ * |---------------|--------|
+ * | v1            | 4      |
+ * | v2            | 5      |
+ * | v3            | 6      |
+ * | v4            | 7      |
+ */
+import { BaseProvider } from '../base';
+import { readImage } from '../image-parts';
+import type {
+  GenerateObjectOptions,
+  GenerateObjectResult,
+  GenerateTextOptions,
+  GenerateTextResult,
+  Message,
+  StreamChunk,
+  StreamTextOptions,
+  ToolCall,
+  ToolDefinition,
+} from '../types';
+import { incompleteAnswerError, readObject, readStreamChunk, untilFinished } from '../../answer-outcome';
+import { checkModelObject } from '../../../model-harness/guard';
+import { toJsonSchema, toToolParameters } from '../../../schema/to-json-schema';
+import { base64Bytes } from '../../../utils/base64';
+import { mapFinishReasonToProvider, toAISDKPrompt, toPraisonUsage } from './adapter';
+import type { AISDKModelObject } from './model-object-types';
+
+type Part = Record<string, any>;
+
+export class AISDKModelProvider extends BaseProvider {
+  readonly providerId: string;
+  private readonly v1: boolean;
+  /** What the model said up to each tool call, with the provider's own marks (signatures, item ids). */
+  private readonly said = new WeakMap<object, Part[]>();
+
+  /** @param maxTokens - The token limit of calls that name none, if any. */
+  constructor(private readonly model: AISDKModelObject, private readonly maxTokens: () => number | undefined = () => undefined) {
+    super(model.modelId, { maxRetries: 2 });
+    this.providerId = model.provider;
+    this.v1 = model.specificationVersion === 'v1';
+  }
+
+  async generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
+    const result = await this.call('doGenerate', this.callOptions(options), options.signal);
+    const finishReason = finishReasonOf(result.finishReason);
+    const parts = this.v1 ? contentOfV1(result) : (result.content ?? []).map(toPromptPart);
+    const text = textOf(parts);
+    if (finishReason === 'error') throw new Error('The model stopped with an error before completing its answer');
+    return {
+      text,
+      toolCalls: this.toolCallsOf(parts),
+      usage: toPraisonUsage(result.usage) ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      finishReason: mapFinishReasonToProvider(finishReason),
+      raw: result,
+    };
+  }
+
+  async streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>> {
+    return untilFinished(this.readStream(options), readStreamChunk, options.signal);
+  }
+
+  private async *readStream(options: StreamTextOptions): AsyncGenerator<StreamChunk> {
+    const { stream } = await this.call('doStream', this.callOptions(options), options.signal);
+    const reply = new StreamedReply();
+    for await (const part of readAll(stream)) {
+      const text = reply.add(part);
+      if (text) {
+        options.onToken?.(text);
+        yield { text };
+      }
+      if (part.type === 'error') {
+        const error = asError(part.error);
+        // What recent OpenAI-compatible packages say of a stream that just stops.
+        throw /ended without a finish reason/i.test(error.message) ? incompleteAnswerError(textOf(reply.parts), error) : error;
+      }
+      if (part.type !== 'finish') continue;
+      const reason = finishReasonOf(part.finishReason);
+      if (reason === 'error') throw new Error('The model stopped with an error before completing its answer');
+      const toolCalls = this.toolCallsOf(reply.parts);
+      toolCalls?.forEach((call) => options.onToolCall?.(call));
+      // Without a finish reason the stream counts as cut short.
+      yield {
+        toolCalls,
+        usage: toPraisonUsage(part.usage),
+        finishReason: neverFinished(part.finishReason) ? undefined : mapFinishReasonToProvider(reason),
+      };
+    }
+  }
+
+  async generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
+    const schema = toJsonSchema(options.schema);
+    const { model, v1 } = this;
+    const asTool = v1 && model.defaultObjectGenerationMode === 'tool';
+    // A model that does not take a schema has to read it in the prompt.
+    const inPrompt = !asTool && (v1 ? !model.supportsStructuredOutputs : model.supportsStructuredOutputs === false);
+    const messages = inPrompt
+      ? [{ role: 'system' as const, content: schemaInstruction(options.messages, schema) }, ...options.messages.filter((m) => m.role !== 'system')]
+      : options.messages;
+    const call = this.callOptions({ ...options, messages });
+    if (v1) {
+      call.mode = asTool
+        ? { type: 'object-tool', tool: { type: 'function', name: 'json', description: 'Respond with a JSON object.', parameters: schema } }
+        : { type: 'object-json', schema: inPrompt ? undefined : schema, name: 'response' };
+    } else {
+      call.responseFormat = { type: 'json', schema, name: 'response' };
+      // Strict mode refuses optional fields and open objects. Azure models may read either name.
+      const lax = { strictJsonSchema: false };
+      if (/^(openai|azure)\b/.test(this.providerId)) call.providerOptions = { openai: lax, azure: lax };
+      else if (/^groq\b/.test(this.providerId)) call.providerOptions = { groq: lax };
+    }
+    const result = await this.call('doGenerate', call, options.signal);
+    const parts = v1 ? contentOfV1(result) : (result.content ?? []).map(toPromptPart);
+    const text = asTool ? result.toolCalls?.[0]?.args ?? '' : textOf(parts);
+    return {
+      object: readObject<T>(text, finishReasonOf(result.finishReason) === 'length'),
+      usage: toPraisonUsage(result.usage) ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      raw: result,
+    };
+  }
+
+  /** Mock models may answer while real requests are blocked. */
+  protected checkRequest(): void {
+    checkModelObject(this.model);
+  }
+
+  private call(method: 'doGenerate' | 'doStream', options: Part, signal?: AbortSignal): Promise<any> {
+    return this.withRetry(async () => {
+      try {
+        return await this.model[method](options);
+      } catch (error: any) {
+        // The AI SDK names the HTTP status differently.
+        if (error?.statusCode && error.status === undefined && Object.isExtensible(error)) error.status = error.statusCode;
+        throw error;
+      }
+    }, undefined, signal);
+  }
+
+  private callOptions(options: GenerateTextOptions): Part {
+    const limit = options.maxTokens ?? this.maxTokens();
+    const call: Part = {
+      prompt: this.formatMessages(options.messages),
+      temperature: options.temperature,
+      topP: options.topP,
+      frequencyPenalty: options.frequencyPenalty,
+      presencePenalty: options.presencePenalty,
+      stopSequences: options.stop,
+      abortSignal: options.signal,
+    };
+    const toolChoice = toToolChoice(options.toolChoice);
+    const tools = options.tools?.length && !(this.v1 && toolChoice?.type === 'none') ? this.formatTools(options.tools) : undefined;
+    const choice = tools ? { tools, toolChoice } : {};
+    if (this.v1) {
+      Object.assign(call, { inputFormat: 'messages', mode: { type: 'regular', ...choice }, maxTokens: limit });
+    } else {
+      Object.assign(call, { ...choice, maxOutputTokens: limit });
+    }
+    return call;
+  }
+
+  protected formatTools(tools: ToolDefinition[]): Part[] {
+    return tools.map((tool) => ({
+      type: 'function',
+      name: tool.name,
+      description: tool.description,
+      [this.v1 ? 'parameters' : 'inputSchema']: toToolParameters(tool.parameters, `Tool '${tool.name}'`),
+    }));
+  }
+
+  protected formatMessages(messages: Message[]): Part[] {
+    const prompt: Part[] = [];
+    toAISDKPrompt(messages).forEach((message, index) => {
+      const last = prompt[prompt.length - 1];
+      if (message.role === 'tool' && last?.role === 'tool') {
+        // The results of parallel calls go together.
+        last.content.push(...message.content.map((part) => this.toSpecPart(part)));
+      } else if (message.role === 'system') {
+        prompt.push(message);
+      } else {
+        const said = this.saidBefore(messages[index]);
+        prompt.push({ role: message.role, content: (said ?? message.content).map((part) => this.toSpecPart(part)) });
+      }
+    });
+    return prompt;
+  }
+
+  private toSpecPart({ providerOptions, ...part }: Part): Part {
+    const { v1 } = this;
+    const marks = providerOptions ? { [v1 ? 'providerMetadata' : 'providerOptions']: providerOptions } : {};
+    switch (part.type) {
+      case 'image': {
+        const image = readImage(part.image);
+        const source = 'url' in image ? new URL(image.url) : image.data;
+        if (v1) {
+          return { type: 'image', image: typeof source === 'string' ? base64Bytes(source) : source, mimeType: image.mediaType, ...marks };
+        }
+        const data = this.model.specificationVersion !== 'v4' ? source
+          : 'url' in image ? { type: 'url', url: source } : { type: 'data', data: source };
+        return { type: 'file', mediaType: image.mediaType, data, ...marks };
+      }
+      case 'tool-call': {
+        const { toolCallId, toolName, input } = part;
+        const args = input && typeof input === 'object' ? input : {};
+        return { type: 'tool-call', toolCallId, toolName, [v1 ? 'args' : 'input']: args, ...marks };
+      }
+      case 'tool-result': {
+        const { toolCallId, toolName, result, output } = part;
+        return { type: 'tool-result', toolCallId, toolName, ...(v1 ? { result } : { output }), ...marks };
+      }
+      default:
+        return { ...part, ...marks };
+    }
+  }
+
+  /** The tool calls among `parts`; each keeps what the model said up to it, for the next request of this turn. */
+  private toolCallsOf(parts: Part[]): ToolCall[] | undefined {
+    const calls: ToolCall[] = [];
+    let since: Part[] = [];
+    for (const part of parts) {
+      since.push(part);
+      if (part.type !== 'tool-call') continue;
+      const call: ToolCall = {
+        id: part.toolCallId,
+        type: 'function',
+        function: { name: part.toolName, arguments: part.arguments },
+      };
+      this.said.set(call, since);
+      calls.push(call);
+      since = [];
+    }
+    return calls.length ? calls : undefined;
+  }
+
+  /**
+   * The reply as the model gave it. OpenAI, Claude and Gemini ask for their
+   * reasoning back next to a tool call. Undefined when the message was changed
+   * or comes from another model; then its text and calls are sent plainly.
+   */
+  private saidBefore(message: Message): Part[] | undefined {
+    if (!message.tool_calls?.length) return undefined;
+    const said: Part[] = [];
+    for (const call of message.tool_calls) {
+      const parts = this.said.get(call);
+      if (!parts) return undefined;
+      said.push(...parts);
+    }
+    return textOf(said) === (message.content || '') ? said : undefined;
+  }
+}
+
+const textOf = (parts: Part[]): string => parts.map((part) => (part.type === 'text' ? part.text : '')).join('');
+
+const parseJson = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+};
+
+/** A tool call of any version. ai 4 names its arguments `args`. */
+function toolCallPart({ toolCallId, toolName, args, input, providerMetadata }: Part): Part {
+  const given = input ?? args;
+  // A tool without parameters may come with no text at all.
+  const json = typeof given === 'string' ? given || '{}' : JSON.stringify(given ?? {});
+  return { type: 'tool-call', toolCallId, toolName, arguments: json, input: parseJson(json), providerOptions: providerMetadata };
+}
+
+/** A part of a reply as it goes back in the next prompt. */
+function toPromptPart(part: Part): Part {
+  if (part.type === 'tool-call') return toolCallPart(part);
+  const { providerMetadata, ...rest } = part;
+  return { ...rest, providerOptions: providerMetadata };
+}
+
+/** An ai 4 reply as a list of parts. */
+function contentOfV1({ reasoning, text, toolCalls }: Part): Part[] {
+  const thoughts: Part[] = typeof reasoning === 'string' ? [{ type: 'text', text: reasoning }] : reasoning ?? [];
+  return [
+    ...thoughts.map((part) => ({ ...part, type: part.type === 'redacted' ? 'redacted-reasoning' : 'reasoning' })),
+    ...(text ? [{ type: 'text', text }] : []),
+    ...(toolCalls ?? []).map(toolCallPart),
+  ];
+}
+
+/** Puts the parts of a streamed reply together, in the order in which they began. */
+class StreamedReply {
+  readonly parts: Part[] = [];
+  private readonly open = new Map<string, Part>();
+
+  /** Add one stream part. Returns the answer text it brought, if any. */
+  add(part: Part): string | undefined {
+    switch (part.type) {
+      case 'text-delta': {
+        const text = part.delta ?? part.textDelta;
+        this.grow('text', part, text);
+        return text;
+      }
+      case 'reasoning-delta':
+      case 'reasoning':
+        this.grow('reasoning', part, part.delta ?? part.textDelta);
+        return undefined;
+      case 'text-start':
+      case 'text-end':
+        this.grow('text', part);
+        return undefined;
+      case 'reasoning-start':
+      case 'reasoning-end':
+        this.grow('reasoning', part);
+        return undefined;
+      case 'reasoning-signature':
+        this.grow('reasoning', part).signature = part.signature;
+        this.open.clear();
+        return undefined;
+      case 'redacted-reasoning':
+        this.parts.push({ type: part.type, data: part.data });
+        return undefined;
+      case 'tool-call':
+        // ai 4 parts have no id, so whatever follows a call is a new part.
+        this.open.clear();
+        this.parts.push(toolCallPart(part));
+        return undefined;
+      default:
+        return undefined;
+    }
+  }
+
+  private grow(type: 'text' | 'reasoning', { id = '', providerMetadata }: Part, delta = ''): Part {
+    const key = `${type}:${id}`;
+    let part = this.open.get(key);
+    if (!part) {
+      part = { type, text: '' };
+      this.open.set(key, part);
+      this.parts.push(part);
+    }
+    part.text += delta;
+    if (providerMetadata) part.providerOptions = providerMetadata;
+    return part;
+  }
+}
+
+/** ai 6 and 7 give a finish reason as `{ unified, raw }`. */
+const finishReasonOf = (reason: any): string | undefined => (typeof reason === 'object' ? reason?.unified : reason);
+
+/** The provider gave no reason, as when the connection closed early. */
+function neverFinished(reason: any): boolean {
+  const unified = finishReasonOf(reason);
+  return !unified || unified === 'unknown' || unified === 'interrupted'
+    || (unified === 'other' && typeof reason === 'object' && reason.raw === undefined);
+}
+
+/** Read a stream, and cancel it when the reader leaves early. */
+async function* readAll(stream: any): AsyncGenerator<Part> {
+  if (typeof stream?.getReader !== 'function') {
+    yield* stream;
+    return;
+  }
+  const reader = stream.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      yield value;
+    }
+  } finally {
+    reader.cancel().catch(() => undefined);
+  }
+}
+
+/** Providers may send a plain object as the error of a stream. */
+function asError(error: any): Error {
+  if (error instanceof Error) return error;
+  const message = error?.message ?? error?.error?.message;
+  return Object.assign(new Error(typeof message === 'string' ? message : typeof error === 'string' ? error : JSON.stringify(error)), { cause: error });
+}
+
+function toToolChoice(choice: any): { type: string; toolName?: string } | undefined {
+  if (!choice || typeof choice === 'string') return choice && { type: choice };
+  return { type: 'tool', toolName: choice.toolName ?? choice.function?.name };
+}
+
+function schemaInstruction(messages: Message[], schema: object): string {
+  const system = messages.filter((m) => m.role === 'system').map((m) => m.content);
+  return [...system, `Respond only with JSON that matches this schema:\n${JSON.stringify(schema)}`].join('\n\n');
+}

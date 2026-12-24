@@ -1,5 +1,5 @@
 /** A failed model call is reported once, however many layers it passes through. */
-import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
+import { startModelServer, type ModelServer, type ScriptedReply } from '../../helpers/http-model-server';
 import { Agent } from '../../../src/agent/simple';
 import { Logger } from '../../../src/utils/logger';
 
@@ -50,13 +50,34 @@ describe('a failed model call', () => {
     expect(logged).not.toHaveBeenCalled();
   });
 
-  it('is logged once when cancelled', async () => {
-    server.setScript(() => ({ hang: true }));
-    const controller = new AbortController();
-    const chat = agent({ stream: true }).chat('hi', undefined, controller.signal);
-    await server.waitForRequests(1);
-    controller.abort();
-    await expect(chat).rejects.toThrow();
-    expect(logged).toHaveBeenCalledTimes(1);
+  describe('that its signal stopped is not a failure', () => {
+    const cancelled = async (extra: object, script: ScriptedReply) => {
+      jest.restoreAllMocks();
+      const lines: string[] = [];
+      for (const stream of ['log', 'warn', 'error'] as const) {
+        jest.spyOn(console, stream).mockImplementation((...args: unknown[]) => { lines.push(String(args[0])); });
+      }
+      jest.spyOn(process.stdout, 'write').mockReturnValue(true); // the answer of a verbose agent
+      const controller = new AbortController();
+      server.setScript(() => script);
+      const asked = server.requests.length;
+      const chat = agent(extra).chat('hi', undefined, controller.signal);
+      await server.waitForRequests(asked + 1);
+      if (script.gapMs) await new Promise((resolve) => setTimeout(resolve, 60));
+      controller.abort();
+      await expect(chat).rejects.toThrow('cancelled');
+      return lines.filter((line) => !line.startsWith('⟳')); // progress of the request
+    };
+    const midway = { text: 'SECRET words of an answer that never ends', gapMs: 20 };
+
+    it.each([
+      ['plain', { stream: false }, { hang: true }],
+      ['streaming', { stream: true }, midway],
+      ['with tools', { stream: false, tools }, { hang: true }],
+      ['streaming with tools', { stream: true, tools }, midway],
+    ])('one short line when verbose, none otherwise (%s)', async (_name, extra, script) => {
+      expect(await cancelled({ ...extra, verbose: true }, script)).toEqual(['[INFO] The request was cancelled.']);
+      expect(await cancelled(extra, script)).toEqual([]);
+    });
   });
 });

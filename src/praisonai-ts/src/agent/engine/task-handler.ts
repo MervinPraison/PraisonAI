@@ -23,6 +23,8 @@ export interface HandlerContext {
     variables: Record<string, unknown>;
     /** The task itself, for handlers that want it. */
     task?: Task;
+    /** Aborts when the run is cancelled. Pass it on to `fetch` and the like. */
+    signal?: AbortSignal;
 }
 
 /** Python `StepResult`. */

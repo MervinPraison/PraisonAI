@@ -80,9 +80,9 @@ export function resolveTeamPlanning(value: unknown): TeamPlanningSettings {
  * produced no steps, which Python treats as "planning failed, fall back to
  * normal execution".
  */
-export async function createTeamPlan(settings: TeamPlanningSettings, request: string, verbose: boolean): Promise<Plan | null> {
+export async function createTeamPlan(settings: TeamPlanningSettings, request: string, verbose: boolean, signal?: AbortSignal): Promise<Plan | null> {
   const planner = new PlanningAgent({ llm: settings.llm, verbose });
-  const plan = await planner.createPlan(request);
+  const plan = await planner.createPlan(request, signal);
   return plan.steps.length > 0 ? plan : null;
 }
 

@@ -3,6 +3,7 @@
  */
 
 import { BaseVectorStore, CreateIndexParams, UpsertParams, QueryParams, DeleteParams, QueryResult, IndexStats } from './base';
+import { setHidden } from '../../utils/hidden';
 
 export interface WeaviateConfig {
   host: string;
@@ -12,13 +13,13 @@ export interface WeaviateConfig {
 
 export class WeaviateVectorStore extends BaseVectorStore {
   private host: string;
-  private apiKey?: string;
+  private apiKey!: string | undefined;
   private scheme: string;
 
   constructor(config: WeaviateConfig & { id?: string }) {
     super({ id: config.id || 'weaviate', name: 'WeaviateVectorStore' });
     this.host = config.host;
-    this.apiKey = config.apiKey;
+    setHidden(this, { apiKey: config.apiKey });
     this.scheme = config.scheme || 'https';
   }
 

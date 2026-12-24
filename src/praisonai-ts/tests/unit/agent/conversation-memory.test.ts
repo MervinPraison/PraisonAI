@@ -298,6 +298,24 @@ describe('conversation memory', () => {
     expect((await db.getMessages('s')).map((r) => r.content)).toEqual(['one', 're one', 'two', 're two']);
   });
 
+  it('gives every saved message its own time, also when turns start and end in the same millisecond', async () => {
+    const db = new SqliteDbAdapter({ filename: ':memory:' });
+    const save = db.saveMessage.bind(db);
+    db.saveMessage = async (row) => { await new Promise((done) => setTimeout(done, 5)); return save(row); };
+    const a = agent({ db, sessionId: 's' });
+    (a as any).runTurn = async (prompt: string) => `re ${prompt}`;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    try {
+      await Promise.all([a.chat('one'), a.chat('two')]);
+      await a.chat('three');
+    } finally {
+      clock.mockRestore();
+    }
+    const rows = await db.getMessages('s');
+    expect(rows.map((r) => r.content)).toEqual(['one', 're one', 'two', 're two', 'three', 're three']);
+    expect(new Set(rows.map((r) => r.createdAt)).size).toBe(6);
+  });
+
   it.each(['start', 'chat'] as const)('%s() continues the history given to setHistory, not the saved one', async (method) => {
     const db = new SqliteDbAdapter({ filename: ':memory:' });
     await db.saveMessage({ id: '1', sessionId: 's', role: 'user', content: 'old', createdAt: 1 });

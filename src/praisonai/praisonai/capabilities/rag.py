@@ -7,6 +7,8 @@ Provides RAG functionality for document retrieval and generation.
 from dataclasses import dataclass, field
 from typing import Optional, Any, Dict, List
 
+from ._openai_params import prepare_chat_options
+
 
 @dataclass
 class RAGResult:
@@ -22,7 +24,7 @@ def rag_query(
     query: str,
     documents: Optional[List[str]] = None,
     vector_store_id: Optional[str] = None,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     max_results: int = 5,
     timeout: float = 600.0,
     api_key: Optional[str] = None,
@@ -92,14 +94,14 @@ def rag_query(
         {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {query}"}
     ]
     
-    response = litellm.completion(
+    response = litellm.completion(**prepare_chat_options(dict(
         model=model,
         messages=messages,
         timeout=timeout,
         api_key=api_key,
         api_base=api_base,
         **kwargs
-    )
+    )))
     
     answer = response.choices[0].message.content if response.choices and response.choices[0].message is not None else ""
     
@@ -124,7 +126,7 @@ async def arag_query(
     query: str,
     documents: Optional[List[str]] = None,
     vector_store_id: Optional[str] = None,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     max_results: int = 5,
     timeout: float = 600.0,
     api_key: Optional[str] = None,
@@ -174,14 +176,14 @@ async def arag_query(
         {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {query}"}
     ]
     
-    response = await litellm.acompletion(
+    response = await litellm.acompletion(**prepare_chat_options(dict(
         model=model,
         messages=messages,
         timeout=timeout,
         api_key=api_key,
         api_base=api_base,
         **kwargs
-    )
+    )))
     
     answer = response.choices[0].message.content if response.choices and response.choices[0].message is not None else ""
     

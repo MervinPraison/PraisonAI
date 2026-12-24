@@ -313,6 +313,15 @@ class _TimeoutBoundTool:
     old in-place behaviour for every consumer while still isolating executors.
     """
 
+    def __getattribute__(self, name):
+        # The proxy subclasses the tool's class, so class-level defaults such as
+        # ``BaseTool.parameters = None`` would hide what the tool set on itself.
+        if name not in ("run", "_run"):
+            inner = object.__getattribute__(self, "__dict__").get("_inner")
+            if name in getattr(inner, "__dict__", ()):
+                return getattr(inner, name)
+        return super().__getattribute__(name)
+
     def __getattr__(self, name):
         return getattr(object.__getattribute__(self, "_inner"), name)
 

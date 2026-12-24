@@ -26,6 +26,7 @@ from praisonaiagents._logging import get_logger
 import os
 from typing import Callable, Dict, List, Optional, Set
 
+from ..utils.turn_limit import tool_limit
 from .protocols import ApprovalDecision, ApprovalProtocol, ApprovalRequest
 
 logger = get_logger(__name__)
@@ -165,13 +166,19 @@ def _accepts_timeout(backend) -> bool:
 
 
 async def _ask_with_timeout(backend: ApprovalProtocol, request: ApprovalRequest, timeout):
-    """Bound the console worker too. Cancelling its future cannot stop a blocking read."""
-    from .backends import ConsoleBackend
-    if type(backend) is ConsoleBackend and timeout is not None:
-        pending = asyncio.to_thread(backend.request_approval_sync, request, timeout=timeout)
+    """Bound the console worker too. Cancelling its future cannot stop a blocking read.
+
+    A positive *timeout* is the configured one; the time left in the turn bounds every wait.
+    """
+    from .backends import _OFF_TERMINAL_WAIT_SECONDS, ConsoleBackend
+    limit = tool_limit(timeout)
+    if type(backend) is ConsoleBackend and limit is not None:
+        # Without a configured timeout the console keeps its own, unless the turn ends sooner.
+        wait = limit if timeout is not None else min(limit, _OFF_TERMINAL_WAIT_SECONDS)
+        pending = asyncio.to_thread(backend.request_approval_sync, request, timeout=wait)
     else:
         pending = backend.request_approval(request)
-    return await asyncio.wait_for(pending, timeout=timeout)
+    return await asyncio.wait_for(pending, timeout=limit)
 
 
 def _answered_all_uses(backend, decision, tool_name, agent_name) -> bool:
@@ -302,6 +309,15 @@ class ApprovalRegistry:
         if agent_name and agent_name in self._agent_backends:
             return self._agent_backends[agent_name]
         return self._global_backend
+
+    def _reuses_answers(self, backend: Optional[object], agent_name: Optional[str]) -> bool:
+        """Whether an earlier answer covers an identical call.
+
+        A backend with ``reuse_answers = False`` is asked about every call.
+        """
+        if backend is None:
+            backend = self._configured_backend(agent_name)
+        return getattr(backend, "reuse_answers", True)
 
     def _unattended_denial(
         self, interactive: bool, agent_name: Optional[str], tool_name: str
@@ -489,6 +505,12 @@ class ApprovalRegistry:
             for old in list(fresh)[:overflow]:
                 del fresh[old]
         self._approved_context.set(fresh)
+
+    def adopt_approvals(self, context: contextvars.Context) -> None:
+        """Keep the calls approved so far in *context*, a copy of the current one."""
+        approved = context.get(self._approved_context)
+        if approved:
+            self._approved_context.set(approved)
 
     def _drain_dead_scopes(self) -> Dict[str, None]:
         """Move finalizer-reported dead scopes into the bounded lookup map.
@@ -816,6 +838,8 @@ class ApprovalRegistry:
         if not force and not self.is_required(tool_name, agent_name):
             return ApprovalDecision(approved=True, reason="No approval required")
 
+        sticky = sticky and self._reuses_answers(backend, agent_name)
+
         # Already approved in this context
         if sticky and self.is_already_approved(tool_name, arguments, agent_name, scope_id):
             return ApprovalDecision(approved=True, reason="Already approved in context")
@@ -861,7 +885,7 @@ class ApprovalRegistry:
         _trace = _approval_begin(request)
         try:
             sync = hasattr(backend, "request_approval_sync")
-            wait = self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout
+            wait = tool_limit(self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout)
             # Sync methods keep their own default. The bridge enforces the registry wait.
             deadline = _approval_deadline(backend_timeout if sync else wait)
             with _human_wait_scope():
@@ -924,7 +948,8 @@ class ApprovalRegistry:
         if not force and not self.is_required(tool_name, agent_name):
             return ApprovalDecision(approved=True, reason="No approval required")
 
-        if self.is_already_approved(tool_name, arguments, agent_name, scope_id):
+        sticky = self._reuses_answers(backend, agent_name)
+        if sticky and self.is_already_approved(tool_name, arguments, agent_name, scope_id):
             return ApprovalDecision(approved=True, reason="Already approved in context")
 
         # "This session" scoped grant covers matching calls for the run
@@ -981,7 +1006,7 @@ class ApprovalRegistry:
                 return stale
 
             decision = self._validate_backend_decision(decision)
-            if decision.approved is True:
+            if decision.approved is True and sticky:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
             self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id, backend)
             return decision
