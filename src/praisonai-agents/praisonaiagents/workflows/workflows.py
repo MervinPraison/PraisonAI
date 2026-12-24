@@ -39,7 +39,6 @@ from .workflow_configs import (
     WorkflowPlanningConfig, WorkflowMemoryConfig,
     TaskContextConfig, TaskOutputConfig, TaskExecutionConfig, TaskRoutingConfig,
 )
-from ..approval.utils import explicit_flag
 from ..task.task import Task
 from ..llm.model_providers import default_auxiliary_model
 
@@ -2985,6 +2984,8 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                             ),
                         }
                     
+                    from ..approval.utils import explicit_flag
+
                     approved = explicit_flag(decision_data.get("approved", True), False)
                     reason = decision_data.get("reason", "No reason provided")
                     
