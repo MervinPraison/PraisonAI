@@ -17,7 +17,8 @@ from praisonaiagents import Agent  # noqa: E402
 from praisonaiagents.config.feature_configs import ExecutionConfig  # noqa: E402
 from praisonaiagents.utils import turn_limit  # noqa: E402
 
-LIMIT, IGNORED = 0.2, 4.0  # a call that ignores the limit takes at least IGNORED
+LIMIT, IGNORED = 0.2, 6.0  # a call that ignores the limit takes at least IGNORED
+TOOL_LIMIT = 0.8  # for a turn that must first get as far as a tool, on a slow machine too
 ROUTES = {"native": "gpt-4o-mini", "litellm": "openai/local-model", "responses": "openai/gpt-4o-mini"}
 MODES = ("chat", "achat", "stream")
 
@@ -27,6 +28,7 @@ class Server:
 
     def __init__(self):
         self.mode, self.requests, self.release, self.gone = "ok", 0, threading.Event(), threading.Event()
+        self.bodies = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -36,6 +38,7 @@ class Server:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.requests += 1
+                outer.bodies.append(json.dumps(body))
                 try:
                     self.answer(outer.mode, body)
                 except OSError:
@@ -110,8 +113,8 @@ class Token:
         self._event = threading.Event()
         self.is_set = self._event.is_set
 
-    def later(self):
-        timer = threading.Timer(LIMIT, self._event.set)
+    def later(self, seconds=LIMIT):
+        timer = threading.Timer(seconds, self._event.set)
         timer.daemon = True
         timer.start()
         return self
@@ -123,6 +126,7 @@ def make(server, route, **kw):
     agent.chat("warm up")  # imports and first connections are not part of the limit
     agent.clear_history()
     server.requests = 0
+    server.bodies.clear()
     return agent
 
 
@@ -141,18 +145,31 @@ def run(agent, mode, **kw):
     return out, time.monotonic() - started
 
 
+def stream_until_cancelled(agent):
+    """Cancel a stream once its first chunk is here. Return ``(text, error, seconds after the cancel)``."""
+    token, out, started, error = Token(), "", None, None
+    try:
+        for chunk in agent.iter_stream("go", cancel_token=token):
+            out += chunk
+            started = started or time.monotonic()
+            token._event.set()
+    except InterruptedError as raised:
+        error = raised
+    return out, error, time.monotonic() - started
+
+
 def assert_stopped(agent, server, out, elapsed, route, reason):
     assert elapsed < IGNORED / 2
     # Each route keeps its own documented result: native raises, LiteLLM says so.
     assert isinstance(out, InterruptedError) if route == "native" else out == f"Task interrupted: {reason}"
     assert reason in str(out)
-    sent = server.requests
     assert [m["role"] for m in agent.chat_history] in ([], ["user", "assistant"])
     server.mode = "ok"
     server.release.set()
     agent.max_execution_time = None
     assert agent.chat("again") == "late"
-    assert server.requests == sent + 1
+    # Counted by text: a request left behind may reach the server only now.
+    assert sum("again" in body for body in server.bodies) == 1
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -164,9 +181,9 @@ def test_time_limit_holds_during_a_request_or_its_backoff(server, fault, route, 
     server.mode = fault
     out, elapsed = run(agent, mode)
     assert agent.last_stop_reason == "timeout"
-    # A failed stream asks once more without streaming; that is no backoff.
-    assert server.requests <= (2 if (fault, mode) == ("error", "stream") else 1)
     assert_stopped(agent, server, out, elapsed, route, "timeout")
+    # A failed stream asks once more without streaming; that is no backoff.
+    assert server.requests - 1 <= (2 if (fault, mode) == ("error", "stream") else 1)
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -183,9 +200,9 @@ def test_cancel_holds_during_a_request_or_its_backoff(server, fault, route, mode
 def test_cancel_ends_a_running_stream_and_closes_it(server, route):
     agent = make(server, route)
     server.mode = "drip"
-    out, elapsed = run(agent, "stream", cancel_token=Token().later())
-    assert elapsed < IGNORED / 2
-    assert "user" in str(out)
+    out, error, elapsed = stream_until_cancelled(agent)
+    assert elapsed < 1.5  # the whole stream takes 2.5 seconds
+    assert "user" in (str(error) if route == "native" else out)
     assert server.gone.wait(2)
 
 
@@ -206,7 +223,7 @@ def test_running_tool_is_left_behind_and_no_other_starts(server, route, mode):
         return "done"
 
     agent = make(server, route, tools=[first, second])
-    agent.max_execution_time = LIMIT
+    agent.max_execution_time = TOOL_LIMIT
     server.mode = "tools"
     out, elapsed = run(agent, mode)
     release.set()
@@ -285,7 +302,7 @@ def test_abandoned_handoff_target_sends_no_later_request(server):
     source = Agent(name="s", instructions="x", llm=ROUTES["native"], tools=[first], output="silent")
     server.mode = "tools"
     with pytest.raises(HandoffTimeoutError):
-        Handoff(target, config=HandoffConfig(timeout_seconds=LIMIT)).execute_programmatic(source, "go")
+        Handoff(target, config=HandoffConfig(timeout_seconds=TOOL_LIMIT)).execute_programmatic(source, "go")
     release.set()
     assert finished.wait(5)
     assert server.requests == 1

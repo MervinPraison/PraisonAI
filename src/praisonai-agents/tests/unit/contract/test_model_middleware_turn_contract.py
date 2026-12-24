@@ -170,8 +170,9 @@ def test_model_object_that_hooks_cannot_reach_is_reported(mode, caplog):
 @pytest.mark.parametrize("kind", ["before", "wrap"])
 @pytest.mark.parametrize("route", ROUTES)
 def test_time_limit_still_ends_a_turn_with_hooks(stub, route, kind):
-    STATE["delay"] = 2.0
     agent = _agent(route, stub, hooks=[_hook(kind, lambda _: None)])
+    agent.chat("warm up")  # imports are not part of the limit
+    STATE["delay"] = 2.0
     agent.max_execution_time = 0.3
     started = time.monotonic()
     try:

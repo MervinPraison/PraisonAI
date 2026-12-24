@@ -9,7 +9,7 @@ import pytest
 pytest.importorskip("litellm")
 
 from praisonaiagents.utils import turn_limit  # noqa: E402
-from tests.unit.agent.test_turn_time_limit import LIMIT, Token, make, server  # noqa: E402,F401  (fixture)
+from tests.unit.agent.test_turn_time_limit import LIMIT, TOOL_LIMIT, Token, make, server  # noqa: E402,F401  (fixture)
 
 routes = pytest.mark.parametrize("route", ["native", "litellm"])
 
@@ -43,14 +43,14 @@ def _charging_agent(server, route):
         return "charged"
 
     agent = make(server, route, tools=[charge])
-    agent.max_execution_time = LIMIT
+    agent.max_execution_time = TOOL_LIMIT
     return agent, charged, charge
 
 
 def _slow_after_charge(server, tools, results):
     if not results:
         return None, "charge"
-    server.release.wait(LIMIT * 3)
+    server.release.wait(TOOL_LIMIT * 3)
     return "late", None
 
 
