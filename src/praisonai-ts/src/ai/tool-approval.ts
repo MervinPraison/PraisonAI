@@ -153,6 +153,8 @@ export type ApprovalHandler = (
 function decideUnlessAborted(decision: Promise<boolean>, signal: AbortSignal): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const onAbort = () => resolve(false);
+    // An 'abort' listener added after the abort is never called.
+    if (signal.aborted) onAbort();
     signal.addEventListener('abort', onAbort, { once: true });
     decision.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
   });
@@ -201,12 +203,6 @@ export class ApprovalManager extends SimpleEventEmitter {
   constructor(options?: { defaultTimeout?: number }) {
     super();
     this.defaultTimeout = options?.defaultTimeout ?? 5 * 60 * 1000; // 5 minutes
-  }
-
-  /** @internal False when nothing is set up to answer, so a request would only wait for its timeout. */
-  get canAnswer(): boolean {
-    return this.handlers.length + this.autoApprovePatterns.length + this.autoDenyPatterns.length > 0
-      || this.listeners.has('approval-request');
   }
 
   /**
@@ -287,8 +283,10 @@ export class ApprovalManager extends SimpleEventEmitter {
     timeout?: number;
     /** Stops waiting, and denies, when the run is cancelled. */
     signal?: AbortSignal;
+    /** @internal Asked when no rule, handler or listener can answer, instead of waiting for the timeout. */
+    fallback?: ApprovalHandler;
   }): Promise<boolean> {
-    const { signal } = options;
+    const { signal, fallback } = options;
     if (signal?.aborted) return false;
     const requestId = randomUUID();
     const toolInvocationId = options.toolInvocationId || randomUUID();
@@ -314,9 +312,15 @@ export class ApprovalManager extends SimpleEventEmitter {
       reason: options.reason,
     };
 
+    // A rule's own check may have cancelled the run.
+    if (signal?.aborted) return false;
+
     // If we have handlers, use them
-    if (this.handlers.length > 0) {
-      for (const handler of this.handlers) {
+    const handlers = this.handlers.length === 0 && fallback && !this.listeners.has('approval-request')
+      ? [fallback]
+      : this.handlers;
+    if (handlers.length > 0) {
+      for (const handler of handlers) {
         try {
           const approved = signal
             ? await decideUnlessAborted(Promise.resolve(handler(request, { signal })), signal)

@@ -161,6 +161,24 @@ describe('Agent approval option', () => {
   });
 });
 
+describe('a run cancelled while its approval is being decided', () => {
+  it.each(['a rule', 'a handler'])('is denied at once when %s cancels it', async (which) => {
+    const manager = new ApprovalManager({ defaultTimeout: 200 });
+    const controller = new AbortController();
+    const asked = jest.fn();
+    manager.on('approval-request', asked);
+    if (which === 'a rule') {
+      manager.addAutoApprove('wipe', () => { controller.abort(); return false; });
+    } else {
+      manager.onApprovalRequest(() => { controller.abort(); return new Promise<boolean>(() => undefined); });
+    }
+    const request = manager.requestApproval({ toolName: 'wipe', input: {}, signal: controller.signal });
+    const waited = new Promise((resolve) => { setTimeout(resolve, 100, 'still waiting').unref(); });
+    await expect(Promise.race([request, waited])).resolves.toBe(false);
+    expect(asked).not.toHaveBeenCalled();
+  });
+});
+
 describe('createCLIApprovalPrompt', () => {
   const request = { requestId: 'r', toolInvocationId: 't', toolName: 'wipe', input: {}, timestamp: 0 };
   let log: jest.SpyInstance;

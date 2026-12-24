@@ -68,14 +68,19 @@ export class TeamTaskList {
     const known = this.converted.get(value);
     if (known) return known;
 
-    const { dependencies, context, dependsOn, agent, status: _status, result: _result, ...config } = value as AgentTeamTaskConfig;
+    const { dependencies, context, dependsOn, agent, status, ...config } = value as AgentTeamTaskConfig;
     if (config.description === undefined && config.action === undefined && config.handler === undefined) {
       throw new TypeError(typeof (value as { execute?: unknown }).execute === 'function'
         ? `${where} is a workflow step (it has \`execute\`). Run it with AgentFlow, or give the team a task with a \`description\`.`
         : `${where} needs a \`description\`, an \`action\` or a \`handler\`.`);
     }
     taskClass ??= this.loadTaskClass();
-    const task = new taskClass({ ...config, agent: typeof agent === 'string' ? this.memberNamed(agent, where) : agent });
+    const task = new taskClass({
+      ...config,
+      // A BaseTask that has not run is 'pending', which is no status of a team's task.
+      status: status === 'pending' ? undefined : status,
+      agent: typeof agent === 'string' ? this.memberNamed(agent, where) : agent,
+    });
     this.converted.set(value, task);
 
     // The same precedence as the Task constructor: `dependsOn` wins over

@@ -142,6 +142,14 @@ describe('plain task objects', () => {
     expect(results).toEqual(['answer 1 from A']);
   });
 
+  it('keeps a result that is already there, for the first run only', async () => {
+    const team = new AgentTeam({
+      tasks: [{ handler: () => 'new', status: 'completed', result: 'saved' }], ...quiet,
+    });
+    expect(await team.start()).toEqual(['saved']);
+    expect(await team.start()).toEqual(['new']);
+  });
+
   it('runs a team of handlers without any agent', async () => {
     expect(await new AgentTeam({ tasks: [{ handler: () => 'ok' }], ...quiet }).start()).toEqual(['ok']);
   });

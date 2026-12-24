@@ -9,6 +9,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { Agent, AgentTeam, Task, type TeamTask } from '../../../src/index';
+import { runOrder } from '../../../src/agent/team-runner';
 import { ApprovalManager, getApprovalManager, setApprovalManager } from '../../../src/ai/tool-approval';
 import { Logger } from '../../../src/utils/logger';
 
@@ -147,6 +148,46 @@ describe('guardrails', () => {
     expect(prompts().pop()).not.toContain('input');
   });
 
+  it('a list that does not start with true or false is a rejection, not a pass', async () => {
+    const task: TeamTask = new Task({
+      name: 't', description: 'Write.', agent: agent('W'), maxRetries: 1,
+      guardrails: () => ['failed', 'too short'],
+    });
+    expect(await new AgentTeam({ tasks: [task], ...quiet }).start()).toEqual(['']);
+    expect(task.status).toBe('failed');
+    expect(String(errors.mock.calls[0][0])).toContain('must return [passed, valueOrReason]');
+  });
+
+  it('an answer that no try got accepted is not a result, whichever check said no last', async () => {
+    const task: TeamTask = new Task({
+      name: 'a', description: 'A.', agent: agent('A'), maxRetries: 2, guardrails: () => [false, 'no'],
+    });
+    const team = new AgentTeam({
+      tasks: [task, { name: 'b', description: 'B.', agent: agent('B') }],
+      hooks: { completionChecker: (_task: unknown, text: string) => text === 'answer1' },
+      ...quiet,
+    });
+    expect(await team.start()).toEqual(['', '']);
+    expect(task.status).toBe('failed');
+    expect(task.result).toBeNull();
+    expect(prompts().every((prompt) => prompt.startsWith('A.'))).toBe(true);
+    expect(String(errors.mock.calls[0][0])).toContain('completion check');
+  });
+
+  it.each([
+    ['balanced', 5],
+    [['thorough', { maxIter: 3 }], 5],
+    ['fast', 3],
+    [{ maxIter: 3 }, 3],
+    [undefined, 3],
+  ] as const)('execution %j gives a checked task %i tries', async (execution, tries) => {
+    await new AgentTeam({
+      tasks: [{ description: 'A.', agent: agent('A'), guardrails: () => [false, 'no'] }],
+      execution: execution as any, ...quiet,
+    }).start();
+    expect(server.seen).toHaveLength(tries);
+  });
+
   it('a second run starts again', async () => {
     let allow = false;
     const team = new AgentTeam({ tasks: [{ description: 'A.', agent: agent('A'), guardrails: () => (allow ? true : [false, 'no']) }], ...quiet });
@@ -223,6 +264,24 @@ describe('humanInput', () => {
     expect(String(errors.mock.calls[0][0])).toContain('nobody can review it');
   });
 
+  it('does not wait on rules that are about other tools', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const rules = new ApprovalManager({ defaultTimeout: 50 });
+    rules.addAutoApprove('read_file');
+    rules.addAutoDeny('delete_file');
+    setApprovalManager(rules);
+    expect(await team().start()).toEqual(['', '']);
+    expect(prompts()).toHaveLength(1);
+    expect(String(errors.mock.calls[0][0])).toContain('nobody can review it');
+  });
+
+  it('a rule about the task itself still answers', async () => {
+    const rules = new ApprovalManager({ defaultTimeout: 50 });
+    rules.addAutoApprove('task_output:reply');
+    setApprovalManager(rules);
+    expect(await team().start()).toEqual(['answer1', 'answer2']);
+  });
+
   it('a person sees only answers the guardrail accepted', async () => {
     const asked = review(() => true);
     await team({ guardrails: (o: { raw: string }) => (o.raw === 'answer1' ? [false, 'no'] : [true, 'checked']) }).start();
@@ -267,6 +326,19 @@ describe('chosen context', () => {
     expect(await new AgentTeam({ tasks: [last, first], ...quiet }).start()).toEqual(['answer2', 'answer1']);
     expect(prompts()[0]).toMatch(/^Do one\./);
     expect(prompts()[1]).toContain('answer1');
+  });
+
+  it('looks at a long dependency list once, not again after each task in it', () => {
+    let reads = 0;
+    const others = Array.from({ length: 50 }, (_, i) => new Task({ name: `t${i}`, description: 'x' }) as TeamTask);
+    const last: TeamTask = new Task({ name: 'last', description: 'x' });
+    const order = runOrder([
+      { task: last, get dependencies() { reads += 1; return others; } },
+      ...others.map((task) => ({ task })),
+    ]);
+    expect(order).toEqual([...others.map((_, i) => i + 1), 0]);
+    expect(reads).toBe(1);
+    expect(runOrder([{ task: last, dependencies: [others[0]] }, { task: others[0], dependencies: [last] }])).toEqual([0, 1]);
   });
 
   it('without a choice a task still gets the previous answer', async () => {
