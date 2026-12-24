@@ -6,6 +6,8 @@ surfaces (CLI, YAML, Python) normalize into, preventing fragmentation and
 ensuring consistent behavior across all entry points.
 """
 from dataclasses import dataclass
+from functools import partial
+from types import SimpleNamespace
 from typing import Optional, Literal, Union, Dict, Any
 
 Backend = Literal["console", "slack", "telegram", "discord", "webhook", "http", "agent", "auto", "none"]
@@ -149,6 +151,23 @@ class ApprovalSpec:
         return result
 
 
+def cli_approval(cli_config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return the ``approval`` block that the user's command-line options stand for.
+
+    It has no ``backend`` where the user's rules, not an option, caused it.
+    """
+    fields = ("trust", "approval", "approve_all_tools", "approval_timeout", "approve_level", "guardrail")
+    spec = ApprovalSpec.from_cli(SimpleNamespace(**{field: cli_config.get(field) for field in fields}))
+    if not spec.enabled:
+        return None
+    block = spec.to_dict()
+    if cli_config.get("permissions_config"):
+        block["permissions"] = dict(cli_config["permissions_config"])
+        if cli_config.get("approval_implied"):
+            del block["backend"]
+    return block
+
+
 def permission_rules(block: Any, where: str) -> Dict[str, Any]:
     """Return a file's ``permissions`` block, or raise if it is not a mapping."""
     if block and not isinstance(block, dict):
@@ -180,27 +199,33 @@ def apply_file_approval(agent: Any, approval: Any, chosen_by_user: bool = False)
     Call after :func:`attach_file_permissions`. A file without rules, or a user
     with rules of their own, keeps the default prompt. ``auto`` and ``bypass``
     settle the file's own ``ask`` rules only: tools that need an approval
-    without any rule still need one. ``chosen_by_user`` marks a block that
-    holds the user's own ``--approval``.
+    without any rule still need one. With ``chosen_by_user`` the block holds the
+    user's own ``--approval``, which also answers the user's rules and approves
+    what it does in any other run.
     """
     name = approval.get("backend") if isinstance(approval, dict) else None
     rules = getattr(agent, "_file_permissions", None)
-    if not name or not rules:
+    if not name or not (rules or chosen_by_user):
         return
-    from praisonaiagents.permissions.user_rules import get_user_permissions
-
-    if get_user_permissions() and not chosen_by_user:
+    try:
+        from praisonaiagents.permissions.user_rules import get_user_permissions
+        user_rules = get_user_permissions()
+    except ImportError:  # older core, see ``attach_file_permissions``
+        user_rules = {}
+    if not (rules or user_rules):
+        return
+    if user_rules and not chosen_by_user:
         import logging
         logging.getLogger(__name__).warning(
             "Permission rules of the user are set, so the approval backend %r of the file is not used.", name
         )
         return
     name = str(name).lower().strip()
-    if name in ("auto", "bypass"):
+    if name in ("auto", "bypass") and not chosen_by_user:
         def settled(action: Any) -> Any:
             if isinstance(action, dict):
                 return {**action, "action": settled(action.get("action", "ask"))}
-            return "allow" if action == "ask" else action
+            return "allow" if isinstance(action, str) and action.lower() == "ask" else action
 
         attach_file_permissions(agent, {}, {"permissions": {p: settled(a) for p, a in rules.items()}})
         return
@@ -224,8 +249,13 @@ def apply_file_approval(agent: Any, approval: Any, chosen_by_user: bool = False)
     attach_file_permissions(agent, {}, {"permissions": rules})  # to the rules this backend reads too
 
 
-def apply_workflow_approvals(workflow: Any, chosen_by_user: bool = False) -> None:
-    """:func:`apply_file_approval` for a parsed workflow and the files it includes."""
+def apply_workflow_approvals(workflow: Any, user_approval: Optional[Dict[str, Any]] = None) -> None:
+    """:func:`apply_file_approval` for a parsed workflow and the files it includes.
+
+    A backend that ``user_approval`` (see :func:`cli_approval`) names replaces
+    the ones that the files name.
+    """
+    chosen = bool(user_approval and user_approval.get("backend"))
     for agent, approval in getattr(workflow, "_file_approvals", ()):
-        apply_file_approval(agent, approval, chosen_by_user)
-    workflow._host_setup = apply_workflow_approvals
+        apply_file_approval(agent, user_approval if chosen else approval, chosen_by_user=chosen)
+    workflow._host_setup = partial(apply_workflow_approvals, user_approval=user_approval)

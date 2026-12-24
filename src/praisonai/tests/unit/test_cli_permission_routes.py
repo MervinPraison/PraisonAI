@@ -254,6 +254,32 @@ def test_permissions_must_be_a_mapping(where):
     assert not result.valid and "permissions: Input should be a valid dictionary" in result.errors[0]
 
 
+@pytest.mark.parametrize("block", [
+    "permissions: {%s}", "approval: {permissions: {%s}}",
+], ids=["permissions", "approval"])
+@pytest.mark.parametrize("rule, valid", [
+    ('"read:*.txt": maybe', False), ('"read:*.txt": {action: maybe}', False), ('"read:*.txt": 1', False),
+    ('"read:*.txt": DENY', True), ('"read:*.txt": {action: Ask}', True), ('"read:*.txt": {priority: 5}', True),
+])
+def test_strict_validation_checks_the_actions_of_rules(block, rule, valid):
+    import yaml
+
+    from praisonai.config.validator import ConfigValidator
+
+    text = AGENTS.replace("    role: A", "    " + block % rule + "\n    role: A")
+    result = ConfigValidator().validate_config(yaml.safe_load(text), strict=True)
+    assert result.valid is valid, result.errors
+    assert valid or "'read:*.txt' must be allow, deny or ask, got" in result.errors[0]
+    assert ConfigValidator().validate_config(yaml.safe_load(text)).valid
+
+
+def test_a_strict_run_stops_at_an_invalid_action(built, tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_VALIDATE_STRICT", "true")
+    (tmp_path / "work/f.yaml").write_text(AGENTS + 'permissions: {"read:*.txt": maybe}\n')
+    result = _invoke(monkeypatch, ["run", "f.yaml"])
+    assert result.exit_code != 0 and not built
+
+
 def test_a_framework_without_rule_support_says_so_for_file_rules(monkeypatch, caplog):
     import yaml
 
@@ -580,13 +606,78 @@ def test_backend_auto_in_a_file_keeps_the_users_rules(built, tmp_path, monkeypat
     assert not _allows(agent, "read_file", filepath="notes.txt")
 
 
+OUTER = "process: workflow\nname: o\nroles:\n  z: {role: Z, goal: g, backstory: b}\nsteps:\n  - include: ./r\n"
+PLAIN = {"agents": AGENTS, "flow": "process: workflow\n" + WORKFLOW, "include": OUTER}
+
+
+@pytest.fixture
+def run_with_approval(built, tmp_path, monkeypatch):
+    """Run a kind of file with ``--approval`` and return the agent it built."""
+    monkeypatch.setenv("PRAISONAI_ALLOW_LOCAL_TOOLS", "true")
+    monkeypatch.setattr("builtins.input", lambda *a: "")
+    (tmp_path / "work/r").mkdir()
+
+    def run(kind, approval, rules="", child=WORKFLOW):
+        (tmp_path / "work/r/agents.yaml").write_text(child + rules)
+        (tmp_path / "work/f.yaml").write_text(PLAIN[kind] + (rules if kind != "include" else ""))
+        result = _invoke(monkeypatch, ["run", "--approval", approval, "f.yaml"])
+        assert len(built) == 1, result.output
+        return built[0]
+
+    return run
+
+
+@pytest.mark.parametrize("kind", PLAIN)
+@pytest.mark.parametrize("source", ["user", "file"])
+@pytest.mark.parametrize("approval", ["auto", "bypass"])
+def test_the_users_approval_answers_ask_rules(run_with_approval, tmp_path, kind, source, approval):
+    if source == "user":
+        (tmp_path / "home/.praisonai/config.yaml").write_text(ASK)
+    agent = run_with_approval(kind, approval, ASK if source == "file" else "")
+    assert _allows(agent, "read_file", filepath="notes.txt")
+
+
+@pytest.mark.parametrize("kind", PLAIN)
+@pytest.mark.parametrize("approval", ["auto", "bypass"])
+def test_the_users_approval_keeps_the_denials_of_a_file(run_with_approval, kind, approval):
+    agent = run_with_approval(kind, approval, RULE)
+    assert not _allows(agent, "read_file", filepath="notes.txt")
+
+
+def test_the_users_approval_goes_before_the_one_of_an_included_file(run_with_approval):
+    assert _allows(run_with_approval("include", "auto", child=FLOW % "plan"), "read_file", filepath="notes.txt")
+
+
+def test_an_included_file_keeps_its_backend_when_the_user_names_none(built, tmp_path, monkeypatch):
+    reviewer = _Reviewer()
+    monkeypatch.setattr("praisonai_bot.cli.approval_backends.resolve_channel_approval_backend", lambda name: reviewer)
+    monkeypatch.setenv("PRAISONAI_ALLOW_LOCAL_TOOLS", "true")
+    (tmp_path / "work/r").mkdir()
+    (tmp_path / "work/r/agents.yaml").write_text(FLOW % "webhook")
+    (tmp_path / "work/f.yaml").write_text(OUTER)
+    result = _invoke(monkeypatch, ["run", "f.yaml"])
+    assert len(built) == 1, result.output
+    assert _allows(built[0], "read_file", filepath="notes.txt") and reviewer.asked == ["read_file"]
+
+
+def test_a_channel_clone_keeps_the_backend_a_file_names(built, tmp_path, monkeypatch):
+    reviewer = _Reviewer()
+    monkeypatch.setattr("praisonai_bot.cli.approval_backends.resolve_channel_approval_backend", lambda name: reviewer)
+    agent = _run_block(built, tmp_path, monkeypatch, "workflow", "webhook")
+    clone = agent.clone_for_channel()
+    assert _allows(clone, "read_file", filepath="notes.txt") and reviewer.asked == ["read_file"]
+    assert clone._perm_deny == agent._perm_deny
+
+
 @pytest.mark.parametrize("argv", [
     ["run", "go"], ["run", "--profile", "go"], ["run", "agents.yaml"], ["run", "--agent", "r", "go"],
     ["run", *DENY, "go"], ["workflow", "run", "w.yaml"],
+    ["run", "--approval", "bypass", "agents.yaml"], ["run", "--approval", "auto", "f.yaml"],
 ], ids=" ".join)
 def test_routes_run_on_a_core_without_process_rules(built, tmp_path, monkeypatch, argv):
     (tmp_path / "work/agents.yaml").write_text(AGENTS)
     (tmp_path / "work/w.yaml").write_text(WORKFLOW)
+    (tmp_path / "work/f.yaml").write_text("process: workflow\n" + WORKFLOW)
     (tmp_path / "work/.praisonai/agents/r.md").write_text(NAMED)
     from praisonaiagents.permissions import manager, user_rules
 

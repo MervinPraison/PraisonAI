@@ -605,7 +605,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
     ):
         """Build agents and tasks from configuration."""
         from praisonaiagents import Agent as PraisonAgent, Task as PraisonTask
-        from .._approval_spec import attach_file_permissions
+        from .._approval_spec import apply_file_approval, attach_file_permissions, cli_approval
         from ._config_builder import build_agent_specs
 
         agents = {}
@@ -775,6 +775,8 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
 
             agent = PraisonAgent(**agent_kwargs)
             attach_file_permissions(agent, details, config)
+            if getattr(agent, "_approval_backend", True) is None:  # e.g. ``--approval bypass``
+                apply_file_approval(agent, cli_approval(cli_config or {}), chosen_by_user=True)
             
             if agent_callback:
                 agent.step_callback = agent_callback

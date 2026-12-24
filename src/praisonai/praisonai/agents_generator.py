@@ -1029,25 +1029,11 @@ class AgentsGenerator:
                 agent_overrides['handoff'] = handoff_config
         
         # Handle approval configuration using unified spec
-        approval_fields = ['trust', 'approval', 'approve_all_tools', 'approval_timeout', 'approve_level']
-        if any(field in cli_config for field in approval_fields):
-            from ._approval_spec import ApprovalSpec, permission_rules
-            
-            # Create a mock args object for CLI parsing
-            class MockArgs:
-                def __init__(self, cli_config):
-                    for field in approval_fields:
-                        setattr(self, field, cli_config.get(field))
-                    self.guardrail = cli_config.get('guardrail')
-            
-            spec = ApprovalSpec.from_cli(MockArgs(cli_config))
-            if spec.enabled:
-                agent_overrides['approval'] = spec.to_dict()
-                if cli_config.get('permissions_config'):
-                    agent_overrides['approval']['permissions'] = dict(cli_config['permissions_config'])
-                    if cli_config.get('approval_implied'):
-                        del agent_overrides['approval']['backend']  # not named by the user
-            
+        from ._approval_spec import cli_approval, permission_rules
+        approval = cli_approval(cli_config)
+        if approval:
+            agent_overrides['approval'] = approval
+
         # Handle guardrail separately
         if 'guardrail' in cli_config:
             agent_overrides['guardrails'] = cli_config['guardrail']
@@ -2073,9 +2059,8 @@ class AgentsGenerator:
 
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)
-        from ._approval_spec import apply_workflow_approvals
-        apply_workflow_approvals(
-            workflow, chosen_by_user=bool(self.cli_config.get('approval') or self.cli_config.get('trust')))
+        from ._approval_spec import apply_workflow_approvals, cli_approval
+        apply_workflow_approvals(workflow, cli_approval(self.cli_config or {}))
 
         # ``praisonai replay rerun``: reuse recorded step outputs (no-op otherwise).
         from .replay._hook import apply_rerun_seed

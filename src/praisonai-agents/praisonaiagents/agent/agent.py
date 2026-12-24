@@ -2716,7 +2716,12 @@ Your Role: {self.role}
         # leave the clone with an executable stale capability.
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
         from ..permissions.manager import attach_file_permissions
-        attach_file_permissions(clone, {}, {"permissions": getattr(self, "_file_permissions", None)})
+        if getattr(self, "_file_permissions", None):
+            attach_file_permissions(clone, {}, {"permissions": self._file_permissions})
+            # The host sets the backend that the file names after construction.
+            clone._approval_backend = self._approval_backend
+            clone._approve_all_tools = self._approve_all_tools
+            clone._approval_timeout = self._approval_timeout
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
         # Memory and knowledge are scoped to the user.

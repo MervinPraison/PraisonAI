@@ -155,6 +155,9 @@ class ConfigValidator:
         unknown_warnings = self._check_unknown_fields(config, file_prefix)
         warnings.extend(unknown_warnings)
         
+        if strict:  # otherwise the rule is reported when it is loaded
+            errors.extend(self._check_permission_actions(config, file_prefix))
+
         # In strict mode, treat warnings as errors
         if strict and warnings:
             errors.extend([f"[strict mode] {w}" for w in warnings])
@@ -258,6 +261,23 @@ class ConfigValidator:
 
         return False
     
+    @staticmethod
+    def _check_permission_actions(config: Dict[str, Any], file_prefix: str = "") -> List[str]:
+        """Return an error for each permission rule whose action is not allow, deny or ask."""
+        blocks = {"permissions": config.get("permissions")}
+        for section in ("agents", "roles"):
+            for name, agent in (config.get(section) or {}).items():
+                blocks[f"{section}.{name}.permissions"] = agent.get("permissions")
+                if isinstance(agent.get("approval"), dict):
+                    blocks[f"{section}.{name}.approval.permissions"] = agent["approval"].get("permissions")
+        errors = []
+        for where, rules in blocks.items():
+            for pattern, rule in (rules.items() if isinstance(rules, dict) else ()):
+                action = rule.get("action", "ask") if isinstance(rule, dict) else rule
+                if not (isinstance(action, str) and action.lower() in ("allow", "deny", "ask")):
+                    errors.append(f"{file_prefix}{where}: '{pattern}' must be allow, deny or ask, got {action!r}")
+        return errors
+
     def _check_unknown_fields(self, config: Dict[str, Any], file_prefix: str = "") -> List[str]:
         """Check for unknown fields in configuration.
         
