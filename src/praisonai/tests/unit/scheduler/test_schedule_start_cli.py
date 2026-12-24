@@ -1,0 +1,129 @@
+"""``praisonai schedule start <name> "task"`` / ``--recipe`` start a working daemon."""
+
+import http.server
+import json
+import os
+import subprocess
+import sys
+import threading
+
+import pytest
+from typer.testing import CliRunner
+
+from praisonai.cli.commands.schedule import app
+
+
+@pytest.fixture
+def commands(tmp_path, monkeypatch):
+    """Record daemon command lines instead of launching them (HOME is temporary)."""
+    from praisonai.scheduler.daemon_manager import DaemonManager
+
+    recorded = []
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(
+        DaemonManager,
+        "start_daemon",
+        lambda self, name, task, interval, command: recorded.append(command) or os.getpid(),
+    )
+    return recorded
+
+
+def _invoke(*args):
+    return CliRunner().invoke(app, list(args))
+
+
+def test_start_with_task_is_visible_to_other_commands(commands, monkeypatch):
+    from praisonai.scheduler.daemon_manager import DaemonManager
+
+    result = _invoke("start", "news", "Check AI news", "--interval", "daily",
+                     "--timeout", "30", "--max-cost", "1.5", "--max-retries", "5")
+    assert result.exit_code == 0, result.output
+    assert commands[0][3:] == ["schedule", "Check AI news", "--interval", "daily",
+                               "--schedule-max-retries", "5", "--timeout", "30",
+                               "--max-cost", "1.5"]
+
+    assert "Check AI news" in _invoke("list").output
+    assert "Check AI news" in _invoke("describe", "news").output
+
+    stopped = []
+    monkeypatch.setattr(DaemonManager, "stop_daemon",
+                        lambda self, pid, **kw: stopped.append(pid) or True)
+    assert _invoke("stop", "news").exit_code == 0
+    assert stopped == [os.getpid()]
+
+
+def test_start_with_recipe_is_visible_to_other_commands(commands, monkeypatch):
+    from praisonai.recipe import bridge
+
+    monkeypatch.setattr(bridge, "resolve", lambda name: object())
+    result = _invoke("start", "news", "--recipe", "news-monitor", "--interval", "hourly")
+    assert result.exit_code == 0, result.output
+    assert commands[0][3:5] == ["schedule", "news-monitor"]
+
+    listed = _invoke("list")
+    assert listed.exit_code == 0, listed.output
+    assert "news-monitor" in listed.output
+    assert json.loads(_invoke("list", "--json").output)["daemon"][0]["task"] == "news-monitor"
+    assert "news-monitor" in _invoke("describe", "news").output
+
+
+@pytest.mark.parametrize("args", [
+    ["agents.yaml"],
+    [],
+    ["news", "--recipe", "no-such-recipe-here"],
+    ["--recipe", "news-monitor"],
+    ["news", "a task", "--recipe", "news-monitor"],
+    ["news", "a task", "--no-daemon"],
+])
+def test_start_that_cannot_run_exits_1_without_a_daemon(commands, args):
+    result = _invoke("start", *args)
+    assert result.exit_code == 1, result.output
+    assert commands == []
+
+
+def test_daemon_command_line_really_runs_the_task(commands, tmp_path):
+    """Run the recorded command for real against a local stand-in for the model."""
+    asked = []
+    called = threading.Event()
+
+    class Model(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            asked.append(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            called.set()
+            chunk = {"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                     "choices": [{"index": 0, "finish_reason": "stop",
+                                  "delta": {"role": "assistant", "content": "hello"}}]}
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+
+        def log_message(self, *args):
+            pass
+
+    assert _invoke("start", "greeter", "Say hi to the team", "--max-retries", "5").exit_code == 0
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}/v1"
+    env = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+    env.update(OPENAI_API_KEY="test", OPENAI_BASE_URL=url, OPENAI_API_BASE=url,
+               OPENAI_MODEL_NAME="gpt-4o-mini", NO_PROXY="127.0.0.1", no_proxy="127.0.0.1",
+               PYTHONUNBUFFERED="1", PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+    log = tmp_path / "daemon.log"
+    with open(log, "w") as out:
+        proc = subprocess.Popen(commands[0], stdin=subprocess.DEVNULL, stdout=out,
+                                stderr=subprocess.STDOUT, env=env, cwd=tmp_path)
+    try:
+        for _ in range(120):
+            if called.wait(0.5) or proc.poll() is not None:
+                break
+        output = log.read_text()
+        assert proc.poll() is None, output
+        assert asked and "Say hi to the team" in asked[0], output
+        assert "Max Retries: 5" in output
+    finally:
+        proc.kill()
+        proc.wait()
+        server.shutdown()
+        server.server_close()

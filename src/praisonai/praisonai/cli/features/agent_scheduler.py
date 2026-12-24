@@ -99,6 +99,15 @@ class AgentSchedulerHandler:
         if not task and not recipe_name:
             print("❌ Error: Please provide a task or --recipe <name>")
             return 1
+
+        # The daemon treats a name it cannot resolve as a prompt, so check first.
+        if recipe_name:
+            from praisonai.recipe.bridge import resolve
+            try:
+                resolve(recipe_name)
+            except Exception as e:
+                print(f"❌ Error: {e}")
+                return 1
         
         # Get options
         interval = getattr(args, 'schedule_interval', None) or 'hourly'
@@ -194,7 +203,7 @@ class AgentSchedulerHandler:
             pid = state.get('pid', 0)
             status = "running" if state_manager.is_process_alive(pid, state.get('start_time')) else "stopped"
             interval = state.get('interval', 'unknown')[:12]
-            task = state.get('task', '')[:40]
+            task = (state.get('task') or state.get('recipe_name') or '')[:40]
             
             status_icon = "🟢" if status == "running" else "🔴"
             print(f"{name:<20} {status_icon} {status:<8} {pid:<8} {interval:<12} {task:<40}")
@@ -466,7 +475,7 @@ class AgentSchedulerHandler:
         print(f"Status:       {status}")
         print(f"PID:          {pid}")
         print(f"Uptime:       {uptime}")
-        print(f"Task:         {state.get('task', 'N/A')}")
+        print(f"Task:         {state.get('task') or state.get('recipe_name') or 'N/A'}")
         print(f"Interval:     {state.get('interval', 'N/A')}")
         print(f"Max Retries:  {state.get('max_retries', 'N/A')}")
         
@@ -645,7 +654,7 @@ class AgentSchedulerHandler:
                     role="Task Executor",
                     goal=task,
                     instructions=task,
-                    verbose=True  # Enable verbose to see output in logs
+                    output="verbose"  # See output in logs
                 )
                 
                 # Create scheduler

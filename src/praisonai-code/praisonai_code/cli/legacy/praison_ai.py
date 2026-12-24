@@ -472,7 +472,10 @@ class PraisonAI:
             
             # Handle schedule command
             if args.command == "schedule":
-                from ..features.agent_scheduler import AgentSchedulerHandler
+                from praisonai_code._wrapper_bridge import import_wrapper_module
+                AgentSchedulerHandler = import_wrapper_module(
+                    'praisonai.cli.features.agent_scheduler'
+                ).AgentSchedulerHandler
                 # Check for subcommands (start, list, stop, logs, restart)
                 subcommand = unknown_args[0] if unknown_args and not unknown_args[0].startswith('-') else None
                 

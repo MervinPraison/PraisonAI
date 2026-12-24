@@ -15,8 +15,8 @@ from ..output.console import get_output_controller
 app = typer.Typer(help="Scheduler management")
 
 
-def _run_schedule(args: list) -> int:
-    """Run schedule command with args."""
+def _run_schedule(args: list, **options) -> int:
+    """Run schedule command with args; ``options`` become the handler's parsed flags."""
     try:
         from praisonai.cli.features.agent_scheduler import AgentSchedulerHandler
         
@@ -30,6 +30,7 @@ def _run_schedule(args: list) -> int:
                 pass
             
             fake_args = Args()
+            vars(fake_args).update(options)
             return AgentSchedulerHandler.handle_daemon_command(subcommand, fake_args, remaining)
         
         return 0
@@ -239,21 +240,41 @@ def schedule_add_cmd(
 
 @app.command("start")
 def schedule_start(
-    agents_file: str = typer.Argument("agents.yaml", help="Agents YAML file"),
+    agents_file: Optional[str] = typer.Argument(None, help="Scheduler name (with a task or --recipe), or agents YAML file", show_default="agents.yaml"),
+    task: Optional[str] = typer.Argument(None, help="Task to run on the schedule"),
+    recipe: Optional[str] = typer.Option(None, "--recipe", help="Recipe to run instead of a task"),
     interval: Optional[str] = typer.Option(None, "--interval", "-i", help="Schedule interval (e.g., 'hourly', '*/30m')"),
     daemon: bool = typer.Option(True, "--daemon/--no-daemon", help="Run as daemon"),
     name: Optional[str] = typer.Option(None, "--name", "-n", help="Job name"),
+    timeout: Optional[int] = typer.Option(None, "--timeout", help="Max seconds per run"),
+    max_cost: Optional[float] = typer.Option(None, "--max-cost", help="Total budget in USD"),
+    max_retries: Optional[int] = typer.Option(None, "--max-retries", help="Retry attempts per run (default 3)"),
 ):
-    """Start scheduled agent execution."""
-    args = ["start", agents_file]
-    if interval:
-        args.extend(["--interval", interval])
-    if not daemon:
-        args.append("--no-daemon")
-    if name:
-        args.extend(["--name", name])
-    
-    raise typer.Exit(_run_schedule(args))
+    """Start scheduled agent execution.
+
+    Examples:
+        praisonai schedule start news-checker "Check AI news" --interval hourly
+        praisonai schedule start news-checker --recipe news-monitor --interval hourly
+    """
+    if (task or recipe) and (name or not daemon or not agents_file or (task and recipe)):
+        get_output_controller().print_error(
+            "Use: schedule start <name> \"task\", or schedule start <name> --recipe <recipe>. "
+            "Both run in the background, so --name and --no-daemon do not apply."
+        )
+        raise typer.Exit(1)
+
+    args = ["start", agents_file or "agents.yaml"]
+    if recipe:
+        args.extend(["--recipe", recipe])
+    elif task:
+        args.append(task)
+    raise typer.Exit(_run_schedule(
+        args,
+        schedule_interval=interval,
+        schedule_max_retries=max_retries,
+        timeout=timeout,
+        max_cost=max_cost,
+    ))
 
 
 @app.command("run")
@@ -382,7 +403,7 @@ def _daemon_states_payload() -> list:
                 "pid": pid,
                 "status": "running" if state_manager.is_process_alive(pid, s.get("start_time")) else "stopped",
                 "interval": s.get("interval", "unknown"),
-                "task": s.get("task", ""),
+                "task": s.get("task") or s.get("recipe_name") or "",
             })
         return out
     except Exception:
