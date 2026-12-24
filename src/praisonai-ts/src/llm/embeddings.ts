@@ -223,7 +223,7 @@ async function embedWithAISDK(
   const { provider, model: modelId } = parseEmbeddingModel(model);
   
   // Dynamic import AI SDK
-  const ai = await import('ai');
+  const ai = await import(/* turbopackOptional: true */ 'ai');
   
   // Get the embedding model from the appropriate provider
   const embeddingModel = await getAISDKEmbeddingModel(provider, modelId, options);
@@ -254,7 +254,7 @@ async function embedManyWithAISDK(
   const { provider, model: modelId } = parseEmbeddingModel(model);
   
   // Dynamic import AI SDK
-  const ai = await import('ai');
+  const ai = await import(/* turbopackOptional: true */ 'ai');
   
   // Get the embedding model from the appropriate provider
   const embeddingModel = await getAISDKEmbeddingModel(provider, modelId, options);

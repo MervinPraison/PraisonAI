@@ -2,7 +2,7 @@
 
 What changed in each release of the `praisonai` npm package.
 
-## 1.10.1 (2026-12-24, not released yet)
+## 1.11.0 (2026-12-24, not released yet)
 
 This release makes the README and the main docs pages work as written, and
 stops options from failing silently. Some of the corrections change what
@@ -18,7 +18,12 @@ upgrade.
   error that says so.
 - `start()` and `stream()` remember the conversation, as `chat()` does.
 - An answer that was cut short, blocked, cancelled or failed is reported as
-  such, never as a complete or empty answer. `lastStopReason` says which.
+  such, never as a complete or empty answer. `lastStopReason` says which, also
+  when a guardrail, rule or hook ends the run.
+- An empty answer no longer makes later turns fail with Anthropic.
+- `outputSchema` and `outputJson` work with every provider, and `outputSchema`
+  can be a zod schema.
+- `learn` works from ES modules.
 - With a `db`, a question and its answer are saved after the turn, one after the
   other. A failed or cancelled turn leaves nothing behind.
 - A reflection model from OpenAI uses `OPENAI_API_KEY` when the agent's own
@@ -32,12 +37,18 @@ upgrade.
 - The approval backend you set is the one that is asked. `approval: true` in a
   program without a terminal refuses quickly instead of waiting.
 - An `LLMGuardrail` object can be given to an Agent directly.
+- Several programs can write to one SQLite file with Node's built-in driver.
+  Saved messages used to be lost.
 
 ### Teams, workflows and handoffs
 
 - `AgentTeam` accepts the exported `Task` and plain task objects.
 - Task options that were accepted but ignored now work: guardrails, `context`,
   `outputFile`, `humanInput` and `shouldRun`.
+- Overlapping runs of one team each get their own answers. Your `Task` objects
+  show the first of them.
+- A task with `onError: 'continue'` or `skipOnFailure` fails alone when its model
+  call fails, and the run goes on.
 - Every step of a parallel loop sees its own item, and `loop()` runs as the docs
   show.
 - Each handoff has its own conversation, and its callbacks, timeout, depth
@@ -54,6 +65,8 @@ upgrade.
 - Tools keep their parameters when the `ai` package (4, 5, 6 or 7) is installed.
 - `new MCP(url)` connects to streamable HTTP servers instead of hanging, and
   sends the `headers` you give it.
+- Tools from `createMCP()` and the arXiv search tool tell the model their
+  parameters.
 - `createComputerUseAgent()` gives the model its tools under their own names, and
   the Pinecone store keeps the `content` of a document. Both used to be lost.
 - arXiv search finds papers for several words, quoted titles and field prefixes
@@ -63,6 +76,10 @@ upgrade.
 
 - Your `apiKey` and `baseURL` are used for every provider, and names such as
   `ollama/llama3.2` work with a local server.
+- Claude models that refuse `temperature`, `top_p` and `top_k` no longer get them.
+- Gemini gets back the id of each function call, and the results of parallel tool
+  calls go to Gemini and Claude in one message. `stop` also works when streaming
+  from them, and `topP` when streaming from Gemini.
 - Google models accept `GOOGLE_API_KEY` or `GEMINI_API_KEY` with the AI SDK too.
 - `allowModelRequests(false)` blocks every model call, including embeddings,
   images and audio. Mock model objects still answer.
@@ -76,12 +93,14 @@ upgrade.
   word (with OpenAI, from `whisper-1`), or fails if the provider sends none.
 - A streaming route made with `createRouteHandler({ agent })` or
   `createPagesHandler({ agent })` stops the model request when the visitor leaves.
+  Pages routes reach browsers piece by piece under `next start`.
 
 ### Package
 
 - Every folder imports by name in ESM, CommonJS and TypeScript, for example
   `praisonai/observability` and `praisonai/llm`. Subpath types also resolve with
   TypeScript's older `node` module resolution.
+- Next.js 16 apps build with Turbopack without extra settings.
 - `axios` is no longer a dependency and importing the package is faster.
 - `fast-xml-parser` is updated to version 5. It loads only on an arXiv search.
 
@@ -100,8 +119,9 @@ Each entry says what is different and what to do if you relied on the old way.
 
 **Agents**
 
-- `start()` and `stream()` remember earlier turns, so requests grow. Do not
-  share one Agent between visitors: create one per conversation. For unrelated
+- `start()` and `stream()` remember earlier turns, so requests grow, without a
+  limit. With a `db` and a fixed `sessionId` they also continue after a restart. Do
+  not share one Agent between visitors: create one per conversation. For unrelated
   prompts, use a new Agent or call `clearHistory()`.
 - `llm`, `model`, `knowledge` or `approval` values that an Agent cannot use throw
   when it is created or first used. They used to be ignored.
@@ -110,9 +130,17 @@ Each entry says what is different and what to do if you relied on the old way.
 - An answer without any text because it hit the token limit is an error, and so
   is a stream that breaks off. Catch `ModelAnswerError`, or raise `maxTokens`.
 - `approval: true` refuses when there is no terminal, also when input is piped in
-  (`echo y | node app.js`). Answer in code with `setApprovalBackend(...)`, or use
-  `createCLIApprovalPrompt({ input: process.stdin })` from `praisonai/ai`.
+  (`echo y | node app.js`). Answer in code with
+  `setApprovalBackend(new CallbackBackend((tool, args) => true))`. For piped
+  answers, use `const m = new ApprovalManager()`, then
+  `m.onApprovalRequest(createCLIApprovalPrompt({ input: process.stdin }))` and
+  `new Agent({ approval: m })`, with both names from `praisonai/ai`.
+- `setApprovalBackend()` throws when it is given something that is not a backend.
+  It used to refuse every tool.
 - `verbose: false` no longer prints streamed text. Use `stream()` to show it.
+- A cancelled run throws an `AbortError` with `code: 'CANCELLED'` for every
+  provider. The message used to come from the provider's package.
+- `LLMGuardrail` without `criteria` throws an error that says so.
 - A guardrail written as a rule blocks the answer when its judge fails or gives
   no clear verdict. To let such answers through, use
   `new LLMGuardrail({ ..., onError: 'warn' })`.
@@ -134,8 +162,11 @@ Each entry says what is different and what to do if you relied on the old way.
 - `outputFile` must be inside the working folder. To write elsewhere, set
   `PRAISONAI_PROJECT_ROOT`.
 - Parallel branches and loops work on their own copy of the context, and an Agent
-  they share has one conversation per branch or item. Return what later steps
-  need.
+  they share has one conversation per branch or item. A counter that several
+  branches add to in the context ends at one branch's value. Return what later
+  steps need and add it up afterwards.
+- A `Task` that has run keeps its result, and a new team skips it. Create new
+  Tasks for each request, or start the same team again.
 - A handoff's target sees a recent part of the caller's conversation and not its
   own earlier turns. By default it has 300 seconds, a depth limit of 10 and no
   cycles. Set `contextPolicy`, `timeoutSeconds`, `maxDepth` or `detectCycles` on
@@ -157,14 +188,15 @@ Each entry says what is different and what to do if you relied on the old way.
   used and with `:` and `%` in the name as `%3A` and `%25`.
 - If a saved chat cannot be read, the next turn tries again. Before, the agent
   went on without it until a restart.
-- `createRouteHandler({ agent })` treats every request as its own conversation and
-  answers in JSON. Send `messages` to continue a conversation, and set
+- `createRouteHandler({ agent })`, which did not work before, treats every request
+  as its own conversation and answers in JSON. Send `messages` to continue a conversation, and set
   `streaming: true` for a stream.
 - A tool whose parameters are not an object, or have a required field that JSON
   cannot carry, throws when it is defined. Wrap the value in `z.object({ ... })`.
 - Sandbox: `$` and line breaks in a command are refused, and programs get only a
   small part of your environment. Pass what they need in `env`.
-- Loading knowledge from a URL works for public addresses. For a server on your
+- `new Knowledge().add(url)` works for public addresses. An Agent's `knowledge`
+  list does not load URLs, and says so. For a server on your
   own network, set `ALLOW_LOCAL_CRAWL=true`. This load does not use a proxy.
 - MCP server: request bodies over 10 MB are refused. Raise `maxBodyBytes` if yours
   are larger.
@@ -185,6 +217,10 @@ Each entry says what is different and what to do if you relied on the old way.
 - `aembed()` and `aembeddings()` now also use `dimensions`, `provider`,
   `backend`, `apiKey`, `baseUrl`, `maxRetries`, `headers` and `abortSignal`. Only
   `model` was used before.
+- `dimensions` now reaches Google embedding models, which used to return their full
+  size. Check the size of an existing vector table.
+- `usage` from `generateText` in `praisonai/ai` is the total of all steps, not the
+  last one, and has no `raw` field.
 - An `apiKey` for an embedding provider that is not supported throws. If the
   service is OpenAI-compatible, pass its `baseUrl` too. With `backend: 'ai-sdk'`,
   also leave the prefix off the model name.

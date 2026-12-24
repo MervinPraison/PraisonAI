@@ -1356,8 +1356,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:1135",
-        "location": "src/praisonai-ts/src/agent/simple.ts:190",
+        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:1160",
+        "location": "src/praisonai-ts/src/agent/simple.ts:213",
         "options_parameters": [
           "config"
         ]
@@ -1848,7 +1848,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:3865",
+        "location": "src/praisonai-ts/src/agent/simple.ts:3897",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2107,7 +2107,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2705",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2736",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2795,7 +2795,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/team.ts:393",
+        "ctor_location": "src/praisonai-ts/src/agent/team.ts:402",
         "location": "src/praisonai-ts/src/agent/team.ts:98",
         "options_parameters": [
           "configOrAgents"
@@ -2913,7 +2913,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/team.ts:1265",
+        "location": "src/praisonai-ts/src/agent/team.ts:1317",
         "options_interfaces": [
           "options: AgentTeamStartOptions"
         ],
@@ -3947,7 +3947,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/handoff.ts:741",
+        "ctor_location": "src/praisonai-ts/src/agent/handoff.ts:743",
         "location": "src/praisonai-ts/src/agent/handoff.ts:523",
         "options_parameters": [
           "config"

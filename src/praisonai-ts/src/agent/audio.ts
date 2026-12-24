@@ -236,7 +236,7 @@ export class AudioAgent {
 
         try {
             // Lazy import AI SDK
-            const sdk: any = await import('ai');
+            const sdk: any = await import(/* turbopackOptional: true */ 'ai');
             // ai 7 dropped the prefix
             const generateSpeech = sdk.generateSpeech ?? sdk.experimental_generateSpeech;
 
@@ -274,17 +274,17 @@ export class AudioAgent {
     private async getSpeechModel(model: string, voice: string): Promise<any> {
         switch (this.config.provider) {
             case 'openai': {
-                const { openai } = await import('@ai-sdk/openai');
+                const { openai } = await import(/* turbopackOptional: true */ '@ai-sdk/openai');
                 return openai.speech(model);
             }
             case 'elevenlabs': {
                 // @ts-ignore - optional dependency
-                const elevenlabsModule = await import('@ai-sdk/elevenlabs').catch(() => null);
+                const elevenlabsModule = await import(/* turbopackOptional: true */ '@ai-sdk/elevenlabs').catch(() => null);
                 if (!elevenlabsModule) throw new Error('Install @ai-sdk/elevenlabs for ElevenLabs support');
                 return elevenlabsModule.elevenlabs.speech(model);
             }
             case 'google': {
-                const { google } = await import('@ai-sdk/google');
+                const { google } = await import(/* turbopackOptional: true */ '@ai-sdk/google');
                 return (google as any).speech?.(model) ?? google(model);
             }
             default:
@@ -324,7 +324,7 @@ export class AudioAgent {
 
         try {
             // Lazy import AI SDK
-            const sdk: any = await import('ai');
+            const sdk: any = await import(/* turbopackOptional: true */ 'ai');
             // ai 7 dropped the prefix
             const transcribe = sdk.transcribe ?? sdk.experimental_transcribe;
 
@@ -392,19 +392,19 @@ export class AudioAgent {
     private async getTranscriptionModel(wordTimes = false): Promise<any> {
         switch (this.config.provider) {
             case 'openai': {
-                const { openai } = await import('@ai-sdk/openai');
+                const { openai } = await import(/* turbopackOptional: true */ '@ai-sdk/openai');
                 // whisper-1 is OpenAI's only model with word times.
                 return openai.transcription(wordTimes ? 'whisper-1' : 'gpt-transcribe');
             }
             case 'groq': {
                 // @ts-ignore - optional dependency
-                const groqModule = await import('@ai-sdk/groq').catch(() => null);
+                const groqModule = await import(/* turbopackOptional: true */ '@ai-sdk/groq').catch(() => null);
                 if (!groqModule) throw new Error('Install @ai-sdk/groq for Groq support');
                 return (groqModule.groq as any).transcription?.('whisper-large-v3') ?? groqModule.groq('whisper-large-v3');
             }
             case 'deepgram': {
                 // @ts-ignore - optional dependency
-                const deepgramModule = await import('@ai-sdk/deepgram').catch(() => null);
+                const deepgramModule = await import(/* turbopackOptional: true */ '@ai-sdk/deepgram').catch(() => null);
                 if (!deepgramModule) throw new Error('Install @ai-sdk/deepgram for Deepgram support');
                 return (deepgramModule.deepgram as any).transcription?.('nova-2') ?? deepgramModule.deepgram('nova-2');
             }

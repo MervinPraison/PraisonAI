@@ -22,8 +22,6 @@ export const knownFailures: readonly string[] = [
   'A conversation that is too long is shortened and sent again',
   // output
   'A reply that does not fit the schema is not accepted',
-  'JSON Schema output works on other providers',
-  'A zod schema on the agent works',
   'A stream retried by a guardrail ends with the final text',
   'A stream improved by reflection ends with the final text',
   'A run reports the tokens it used',
