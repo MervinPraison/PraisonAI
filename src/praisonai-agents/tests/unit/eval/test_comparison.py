@@ -108,6 +108,16 @@ class TestComparisonParsing:
         assert result["confidence"] == 8.0
         assert result["summary"] == "A wins"
 
+    @pytest.mark.parametrize("requested, line", [
+        ("accuracy", "**Criterion:** **Accuracy**"),
+        ("accuracy", "Criterion: [Accuracy]"),
+        ("[Accuracy]", "Criterion: [accuracy]"),
+    ])
+    def test_decorated_criterion_name(self, requested, line):
+        result = _judge(f"{line}\nOutput A Score: 9\nOutput B Score: 2", criteria=(requested,))
+
+        assert result["scores"] == {requested.lower(): {"concise": 9.0, "detailed": 2.0}}
+
     def test_unrequested_criterion_keeps_the_other_scores(self):
         result = _judge(
             "Criterion: accuracy\nOutput A Score: 9\nOutput B Score: 2\nReasoning: ok\n"
@@ -142,6 +152,13 @@ class TestComparisonParsing:
         names = ("agent_beta", "Katie")
         assert _judge("Overall Winner: agent_beta", names=names)["winner"] == "agent_a"
         assert _judge("Overall Winner: Katie", names=names)["winner"] == "agent_b"
+
+        names = ("Both Labs", "Output A Research")
+        assert _judge("Overall Winner: A (Both Labs)", names=names)["winner"] == "agent_a"
+        assert _judge("Overall Winner: Both Labs", names=names)["winner"] == "agent_a"
+        assert _judge("Overall Winner: Output A Research", names=names)["winner"] == "agent_b"
+        assert _judge("Overall Winner: Output A", names=names)["winner"] == "agent_a"
+        assert _judge("Overall Winner: Both", names=names)["winner"] == "tie"
 
 
 class TestComparisonEval:

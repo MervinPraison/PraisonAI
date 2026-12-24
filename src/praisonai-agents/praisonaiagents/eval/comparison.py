@@ -53,17 +53,21 @@ _WINNER_RE = re.compile(
 
 def _parse_winner(value: str, agent_a_name: str, agent_b_name: str) -> str:
     """Map the judge's winner text to "agent_a", "agent_b" or "tie"."""
-    text = re.sub(r"[*`\[\]\"]", "", value).strip()
+    def plain(s: str) -> str:
+        return re.sub(r"[*`\[\]\"]", "", s).strip().lower()
+
+    text = plain(value)
+    names = [plain(agent_a_name), plain(agent_b_name)]
+    # An agent's own name may contain "both" or "Output A"; settle it first.
+    if not _WINNER_RE.fullmatch(text) and names[0] != names[1] and text in names:
+        return "agent_a" if text == names[0] else "agent_b"
+    for name in names:
+        text = text.replace(f"({name})", "")
     if _TIE_RE.search(text):
         return "tie"
     label = _WINNER_RE.match(text)
     if label:
         return f"agent_{(label.group(1) or label.group(2)).lower()}"
-    if agent_a_name != agent_b_name:
-        if text.lower() == agent_a_name.lower():
-            return "agent_a"
-        if text.lower() == agent_b_name.lower():
-            return "agent_b"
     return "tie"
 
 
@@ -199,7 +203,10 @@ Please evaluate these outputs across the specified criteria."""
         confidence = 5.0
         summary = ""
         
-        known_criteria = {c.lower() for c in criteria}
+        def criterion_key(name: str) -> str:
+            return name.strip("*_`[]\"' ").lower()
+
+        known_criteria = {criterion_key(c): c.lower() for c in criteria}
         score_owner = {"output a score": agent_a_name, "output b score": agent_b_name}
         current_criterion = None
         
@@ -208,12 +215,11 @@ Please evaluate these outputs across the specified criteria."""
             if not match:
                 continue
             label = match.group(1).lower()
-            value = match.group(2).strip().strip("*_`").strip()
+            value = match.group(2).strip("*_` \t\r")
             
             if label == "criterion":
-                name = value.strip("[]\"' ").lower()
-                # Skip sections for criteria nobody asked about.
-                current_criterion = name if name in known_criteria else None
+                # None for a criterion nobody asked about, whose section is skipped.
+                current_criterion = known_criteria.get(criterion_key(value))
                 if current_criterion:
                     scores[current_criterion] = {}
             
