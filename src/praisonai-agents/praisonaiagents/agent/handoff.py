@@ -837,11 +837,14 @@ class Handoff:
                 return None
             return min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
 
+        started = threading.Event()  # the target's turn has begun
+
         def timeout_error():
             source_name = getattr(source_agent, "name", "unknown")
             return HandoffTimeoutError(
                 f"Handoff to {self.agent.name} timed out after {timeout}s",
                 timeout_seconds=timeout,
+                target_started=started.is_set(),
                 source_agent=source_name,
                 target_agent=self.agent.name,
                 agent_id=source_name,
@@ -881,6 +884,7 @@ class Handoff:
                     except _LockAcquireTimeout as exc:
                         raise timeout_error() from exc
                     # The worker can have started or acquired the lock late.
+                    started.set()
                     if remaining() == 0.0:
                         raise timeout_error()
                     return call()
@@ -948,8 +952,12 @@ class Handoff:
         effective_tools: Optional[List[Any]], 
         context: Dict[str, Any],
         prior_messages: Optional[List[Any]] = None,
+        on_start: Callable[[], None] = lambda: None,
     ) -> str:
-        """Execute handoff through the target agent's full async chat pipeline."""
+        """Execute handoff through the target agent's full async chat pipeline.
+
+        ``on_start`` is called when the target's turn begins, after the wait for its history.
+        """
         target_model_ref = self._extract_model_ref(self.agent)
         logger.debug(
             "Async handoff to %s via agent chat (model=%s, depth=%s)",
@@ -960,6 +968,7 @@ class Handoff:
         from .chat_mixin import _achat_or_raise_if_cut
 
         async with self._seed_target_history_async(prior_messages):
+            on_start()
             async_chat = getattr(self.agent, 'achat', None)
             if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
                 response = await _achat_or_raise_if_cut(self.agent, prompt, tools=effective_tools)
@@ -1239,6 +1248,7 @@ class Handoff:
         """
         # Per-instance semaphore, bound to the current event loop
         semaphore = self._get_semaphore()
+        started = threading.Event()  # the target's turn has begun
         
         start_time = time.time()
         kwargs = context or {}
@@ -1273,7 +1283,7 @@ class Handoff:
                 # Resolve runtime at turn-time for async execution
                 response = await self._execute_with_runtime_resolution_async(
                     source_agent, full_prompt, effective_tools, kwargs,
-                    prior_messages=handoff_data.messages,
+                    prior_messages=handoff_data.messages, on_start=started.set,
                 )
                 
                 result = HandoffResult(
@@ -1339,6 +1349,7 @@ class Handoff:
             raise HandoffTimeoutError(
                 f"Handoff to {self.agent.name} timed out after {self.config.timeout_seconds}s",
                 timeout_seconds=self.config.timeout_seconds,
+                target_started=started.is_set(),
                 source_agent=source_agent.name if hasattr(source_agent, "name") else "unknown",
                 target_agent=self.agent.name,
                 agent_id=source_agent.name if hasattr(source_agent, "name") else "unknown"
@@ -1484,6 +1495,8 @@ class Handoff:
                 logger.error(f"Handoff depth exceeded: {e}")
                 return {"error": f"Maximum handoff depth exceeded - {e}", "handoff_failed": True}
             except Exception as e:
+                from .tool_execution import _stopped_inside
+
                 logger.error(f"Error during handoff to {self.agent.name}: {str(e)}")
                 result = HandoffResult(
                     success=False,
@@ -1496,7 +1509,7 @@ class Handoff:
                 # Structured error so tool-failure handling (telemetry, hooks,
                 # run status) sees a failed call rather than a success string
                 failed = {"error": f"Error during handoff to {self.agent.name}: {e}", "handoff_failed": True}
-                if isinstance(e, InterruptedError):
+                if _stopped_inside(e):
                     failed["interrupted"] = True  # its tools may have run: never retried
                 return failed
             finally:
@@ -2107,6 +2120,7 @@ class TypedHandoff(Handoff, Generic[T]):
         
         # Per-instance semaphore, bound to the current event loop
         semaphore = self._get_semaphore()
+        started = threading.Event()  # the target's turn has begun
         
         start_time = time.time()
         kwargs = context or {}
@@ -2152,7 +2166,7 @@ class TypedHandoff(Handoff, Generic[T]):
                 
                 response = await self._execute_with_runtime_resolution_async(
                     source_agent, full_prompt, self._compute_effective_tools(source_agent),
-                    kwargs, prior_messages=handoff_data.messages,
+                    kwargs, prior_messages=handoff_data.messages, on_start=started.set,
                 )
                 
                 return HandoffResult(
@@ -2202,6 +2216,7 @@ class TypedHandoff(Handoff, Generic[T]):
             raise HandoffTimeoutError(
                 f"Typed handoff to {self.agent.name} timed out after {self.config.timeout_seconds}s",
                 timeout_seconds=self.config.timeout_seconds,
+                target_started=started.is_set(),
                 source_agent=source_agent.name,
                 target_agent=self.agent.name,
                 agent_id=source_agent.name
