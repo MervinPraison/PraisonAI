@@ -119,13 +119,14 @@ def test_ci_collects_every_test_directory():
     """tests/unit/data/ -- 96 tests -- was collected by no workflow at all."""
     # Comments stripped first. The comment explaining this very fix sits
     # inside the shard block and contains "tests/unit/data/", so an assertion
-    # over the raw text matches the explanation rather than the `paths:` value
+    # over the raw text matches the explanation rather than the test paths
     # and passes however the workflow is configured. Third time this exact
     # shape has come up, so it is spelled out.
     body = "\n".join(l for l in WORKFLOW.read_text().splitlines()
                      if not l.lstrip().startswith("#"))
-    shard = body[body.index("- shard: train"):]
-    shard = shard[:shard.index("- shard:", 10)]
+    assert "\n        suite train " in body, "CI no longer runs the train suite"
+    shard = body[body.index("\n        train() {"):]
+    shard = shard[:shard.index("\n        }")]
     for directory in sorted(p.name for p in (ROOT / "tests" / "unit").iterdir()
                             if p.is_dir() and not p.name.startswith("_")):
         assert f"tests/unit/{directory}/" in shard, (

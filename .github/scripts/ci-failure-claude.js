@@ -168,7 +168,9 @@ function buildCiFixComment({ headSha, failedChecks, failureSummaries }) {
     parts.push('_(Could not extract pytest details — see job logs above.)_');
   }
 
-  const exampleTest = failureSummaries.find((s) => s.failures.length)?.failures[0]?.testId;
+  // A suite-level ##[error] line is listed too, but is not a test id pytest can run.
+  const exampleTest = failureSummaries.flatMap((s) => s.failures)
+    .find((f) => f.testId.startsWith('tests/'))?.testId;
   parts.push(
     '',
     '## Critical review first',

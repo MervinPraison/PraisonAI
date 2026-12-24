@@ -52,6 +52,24 @@ assert('comment forbids weakening tests', comment.includes('do not weaken, skip,
 assert('comment mentions SDK guardrails', comment.includes('SDK guardrails'));
 assert('comment asks for legitimacy verdict', comment.includes('legitimate fix'));
 
+// The packages shard runs several suites in one job and names each failing one.
+const packagesFailures = ciFix.parsePytestFailures(`
+2026-07-07T17:21:49.80Z FAILED tests/test_docker.py::test_build - AssertionError: no image
+2026-07-07T17:21:49.81Z ##[error]deploy: src/praisonai-deploy/tests/ failed
+2026-07-07T17:21:49.82Z === integration passed ===
+2026-07-07T17:21:49.83Z ##[error]Process completed with exit code 1.
+`);
+const packagesComment = ciFix.buildCiFixComment({
+  headSha: 'dfb81bb0ae7f36bf8d66d8f45053464c18c005a3',
+  failedChecks: [{ name: 'test-core (packages)' }],
+  failureSummaries: [{ jobName: 'test-core (packages)', failures: packagesFailures }],
+});
+assert('packages shard comment names the package', packagesComment.includes('src/praisonai-deploy/tests/'));
+assert(
+  'suggested command uses the test id',
+  packagesComment.includes('pytest tests/test_docker.py::test_build -q')
+);
+
 const headSha = 'dfb81bb0ae7f36bf8d66d8f45053464c18c005a3';
 const commentsWithFix = [
   {
