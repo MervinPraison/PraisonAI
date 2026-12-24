@@ -2107,7 +2107,7 @@ class OpenAIClient:
                         messages, model, temperature, tools, **kwargs
                     )
                     raw = await self._astream_or_fallback(
-                        wrap_create(self.async_client.responses.create),
+                        self.async_client.responses.create,
                         resp_params,
                         model,
                         wrap=False,
@@ -2505,7 +2505,7 @@ class OpenAIClient:
                 )
                 if before_request is not None:
                     await before_request()
-                raw = await wrap_create(self.async_client.responses.create)(**resp_params)
+                raw = await self.async_client.responses.create(**resp_params)
                 return self._responses_to_chat_completion(raw)
             except (FileNotFoundError, InterruptedError, ValueError):
                 raise
@@ -2655,16 +2655,24 @@ class OpenAIClient:
         stream_request, create_request = self.process_stream_response_async, self.acreate_completion
         def _wrap_followup(create):
             # Only retry opening the request. Never replay tools or a partial stream.
+            # Chat Completions only: a failed Responses request goes there first.
             async def send(**params):
-                attempt = 0
+                attempt, request = 0, create
                 while True:
                     try:
-                        return await create(**params)
+                        return await request(**params)
                     except Exception as exc:
                         if not await followup_backoff(exc, attempt, cancel_token):
                             raise
                         if rate_limiter is not None:
                             await _before_request()
+                        if attempt == 0 and self.max_retries != 0 and self._async_client_owned:
+                            # The SDK made its quick retries on the first try. Each
+                            # later try is one request, so the two budgets add up
+                            # instead of multiplying.
+                            from ._fast_views import to_sdk
+                            request = self.async_client.with_options(max_retries=0).chat.completions.create
+                            params = to_sdk(params)
                         attempt += 1
             return send
 
@@ -3130,9 +3138,8 @@ class OpenAIClient:
                     # Budget spent: ask the model to answer from the results so far.
                     kwargs["tool_choice"] = "none"
 
-                # Either the SDK or the agent owns retrying the next request.
-                # Stacking both budgets retries the same follow-up too many times.
-                if followup_backoff and self.max_retries == 0:
+                # The SDK gives up after about 1.5 s, so the agent waits on after it.
+                if followup_backoff:
                     kwargs["_wrap_create"] = _wrap_followup
                 iteration_count += 1
                 if iteration_count >= max_iterations:
