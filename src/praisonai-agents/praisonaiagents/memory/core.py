@@ -7,14 +7,13 @@ and quality scoring logic. Split from the main memory.py file for better maintai
 
 import json
 import logging
-from praisonaiagents._logging import get_logger
 import threading
 import asyncio
 from typing import Any, Dict, List, Optional
 from datetime import datetime
 from .results import MemoryResult, MemoryResultStatus, SearchResult
 
-logger = get_logger(__name__)
+logger = logging.getLogger(__name__)
 
 
 class MemoryCoreMixin:

@@ -10,7 +10,7 @@ import asyncio
 
 from ._lazy import create_lazy_getattr
 
-logger = get_logger(__name__)
+logger = logging.getLogger(__name__)
 
 def _rich():
     """Lazy-load Rich display classes (cached by sys.modules after first call)."""

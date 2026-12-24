@@ -10,9 +10,10 @@ from ._image_result import ImageResult
 from pydantic import BaseModel, Field
 import logging
 from praisonaiagents._logging import get_logger
+from praisonaiagents.secrets import redact_outbound
 import warnings
 
-logger = get_logger(__name__)
+logger = logging.getLogger(__name__)
 # Filter out Pydantic warning about fields
 warnings.filterwarnings("ignore", "Valid config keys have changed in V2", UserWarning)
 # dall-e-2/dall-e-3 were retired by OpenAI on 2026-05-12; gpt-image-1 on 2026-10-23.
@@ -213,7 +214,7 @@ class ImageAgent(Agent):
                 progress.update(task, completed=True)
                 return ImageResult(response)
             except Exception as e:
-                error_msg = f"Error generating image: {str(e)}"
+                error_msg = f"Error generating image: {redact_outbound(str(e))}"
                 if self.verbose:
                     self.console.print(f"[red]{error_msg}[/red]")
                 logger.error(error_msg)
@@ -239,7 +240,7 @@ class ImageAgent(Agent):
                 self.console.print(f"[green]Successfully generated image from prompt[/green]")
             return result
         except Exception as e:
-            error_msg = f"Failed to generate image: {str(e)}"
+            error_msg = f"Failed to generate image: {redact_outbound(str(e))}"
             if self.verbose:
                 self.console.print(f"[red]{error_msg}[/red]")
             return {"error": str(e)}
@@ -260,7 +261,7 @@ class ImageAgent(Agent):
                 self.console.print(f"[green]Successfully generated image from prompt[/green]")
             return image_result
         except Exception as e:
-            error_msg = f"Failed to generate image: {str(e)}"
+            error_msg = f"Failed to generate image: {redact_outbound(str(e))}"
             if self.verbose:
                 self.console.print(f"[red]{error_msg}[/red]")
             return {"error": str(e)}
@@ -328,7 +329,7 @@ class ImageAgent(Agent):
             
             return response
         except Exception as e:
-            error_msg = f"Error editing image: {str(e)}"
+            error_msg = f"Error editing image: {redact_outbound(str(e))}"
             if self.verbose:
                 self.console.print(f"[red]{error_msg}[/red]")
             raise
@@ -400,7 +401,7 @@ class ImageAgent(Agent):
             
             return response
         except Exception as e:
-            error_msg = f"Error generating variations: {str(e)}"
+            error_msg = f"Error generating variations: {redact_outbound(str(e))}"
             if self.verbose:
                 self.console.print(f"[red]{error_msg}[/red]")
             raise

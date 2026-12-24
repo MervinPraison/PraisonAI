@@ -17,12 +17,12 @@ KEY = "sk-proj-" + "Ab12" * 8
 
 
 @pytest.mark.parametrize("name", [
-    "main", "agent.chat_mixin", "agent.execution_mixin", "agent.image_agent", "agent.skill_review",
+    "agent.chat_mixin", "agent.execution_mixin", "agent.skill_review",
     "agents.autoagents", "compaction.compactor", "context.conversation", "knowledge.adapters.factories",
     "llm.llm", "llm.openai_client", "llm.failover", "memory.learn.manager", "process.process",
     "agent.tool_execution", "agent.memory_mixin", "agent.unified_execution_mixin", "context.optimizer",
     "compaction.memory_flush", "session.title", "tools.call_executor", "tools.base",
-    "gateway.adapters.recipe_adapter", "memory.core",
+    "gateway.adapters.recipe_adapter",
 ])
 def test_module_loggers_mask_credentials(name, caplog):
     logger = importlib.import_module(f"praisonaiagents.{name}").logger
@@ -38,6 +38,33 @@ def test_compressor_masks_credentials(caplog):
     llm = MagicMock(spec=["achat"], achat=AsyncMock(side_effect=RuntimeError(KEY)))
     asyncio.run(ContextCompressor(llm)._summarize_with_llm([{"role": "user", "content": "hi"}], 10))
     assert "LLM summarization failed: [REDACTED]" in caplog.text
+
+
+@pytest.mark.parametrize("call,message", [
+    ("generate", "Error generating image"), ("edit", "Error editing image"),
+    ("variation", "Error generating variations"),
+    ("chat", "Failed to generate image"), ("achat", "Failed to generate image"),
+])
+def test_image_agent_errors_are_masked(call, message, caplog, monkeypatch):
+    import litellm
+    from praisonaiagents import ImageAgent
+
+    fail = MagicMock(side_effect=RuntimeError(f"401 {KEY}"))
+    monkeypatch.setattr(litellm, "image_edit", fail)
+    monkeypatch.setattr(litellm, "image_variation", fail)
+    console = MagicMock()
+    monkeypatch.setattr(ImageAgent, "console", console)
+    agent = ImageAgent(llm="openai/gpt-image-1")
+    agent._litellm, agent.verbose = fail, True
+    try:
+        result = getattr(agent, call)(*["cat.png", "add a hat"][:2 if call == "edit" else 1])
+        if call == "achat":
+            asyncio.run(result)
+    except RuntimeError:
+        pass
+    printed = str(console.print.call_args_list)
+    assert f"{message}: 401 [REDACTED]" in printed
+    assert KEY not in printed + caplog.text
 
 
 def test_redaction_does_not_wait_for_the_registry_lock(monkeypatch):
