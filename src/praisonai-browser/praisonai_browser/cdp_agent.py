@@ -1030,6 +1030,7 @@ class CDPBrowserAgent:
         
         try:
             # Use LiteLLM for verification
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             from litellm import completion
             
             action_type = action.get("action", "unknown")
