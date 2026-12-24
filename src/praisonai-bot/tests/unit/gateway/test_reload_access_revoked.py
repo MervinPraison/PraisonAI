@@ -18,13 +18,24 @@ class _Controller:
         self.reasons.append(reason)
 
 
-def _gateway_with_runs(*user_ids):
+class _Pairings:
+    def __init__(self, *paired):
+        self._paired = set(paired)
+
+    def is_paired(self, user_id, platform):
+        return (user_id, platform) in self._paired
+
+
+def _gateway_with_runs(*user_ids, paired=()):
     gw = WebSocketGateway()
     session = BotSessionManager()
     controllers = {}
     for uid in user_ids:
         controllers[uid] = session._active_runs[session._storage_key(uid)] = _Controller()
-    gw._channel_bots["tg"] = SimpleNamespace(_session=session)
+        session._run_origins[id(controllers[uid])] = (controllers[uid], uid, uid)
+    gw._channel_bots["tg"] = SimpleNamespace(
+        _session=session, _pairing_store=_Pairings(*paired)
+    )
     return gw, controllers
 
 
@@ -92,11 +103,97 @@ def test_removed_or_disabled_channel_stops_all_its_runs(new_channels):
     assert runs["alice"].reasons == runs["bob"].reasons == ["access_revoked"]
 
 
-def test_run_in_a_shared_group_session_is_found_by_its_sender():
-    """Runs are tracked by sender, also when the transcript is shared per chat."""
+@pytest.mark.parametrize("new_policy", ["deny", "pair", None])
+def test_closing_an_open_channel_stops_unlisted_unpaired_users(new_policy):
+    gw, runs = _gateway_with_runs(
+        "stranger", "listed", "paired", "owner", paired=[("paired", "telegram")]
+    )
+    same = {"allowed_users": ["listed"], "owner_user_id": "owner"}
+    old = _cfg(unknown_user_policy="allow", **same)
+    new = _cfg(unknown_user_policy=new_policy, **same)
+    assert gw._stop_revoked_runs(old, new) == 1
+    assert runs["stranger"].reasons == ["access_revoked"]
+
+
+def test_paired_user_who_leaves_the_allow_list_keeps_their_run():
+    gw, runs = _gateway_with_runs(
+        "alice", "bob", paired=[("alice", "telegram"), ("bob", "slack")]
+    )
+    old = _cfg(allowed_users=["alice", "bob"])
+    assert gw._stop_revoked_runs(old, _cfg()) == 1
+    assert runs["alice"].reasons == []
+    assert runs["bob"].reasons == ["access_revoked"]
+
+
+def test_unreadable_pairings_count_as_unpaired():
+    gw, runs = _gateway_with_runs("alice", "bob")
+
+    def _fail(*args):
+        raise OSError("store unavailable")
+
+    gw._channel_bots["tg"]._pairing_store.is_paired = _fail
+    assert gw._stop_revoked_runs(_cfg(allowed_users=["alice"]), _cfg()) == 1
+    assert runs["alice"].reasons == ["access_revoked"]
+
+
+def _signal(*allowed):
+    return _cfg(platform="signal", allowed_users=list(allowed))
+
+
+def test_signal_with_an_empty_allow_list_is_open():
+    gw, runs = _gateway_with_runs("+1555", "+1666")
+    assert gw._stop_revoked_runs(_signal("+1555"), _signal()) == 0
+    assert gw._stop_revoked_runs(_signal(), _signal("+1 555")) == 1
+    assert runs["+1555"].reasons == []
+    assert runs["+1666"].reasons == ["access_revoked"]
+
+
+def test_signal_ids_are_compared_by_their_digits():
+    gw, runs = _gateway_with_runs("+1555", "+1666")
+    old, new = _signal("+1 555", "+1 666"), _signal("1555")
+    assert gw._stop_revoked_runs(old, new) == 1
+    assert runs["+1666"].reasons == ["access_revoked"]
+
+
+def test_signal_ignores_the_unknown_user_policy():
+    gw, _ = _gateway_with_runs("+1555")
+    old = _cfg(platform="signal", unknown_user_policy="allow")
+    new = _cfg(platform="signal", unknown_user_policy="deny")
+    assert gw._stop_revoked_runs(old, new) == 0
+
+
+class _LinkedIdentity:
+    def resolve(self, platform, user_id):
+        return "person-1"
+
+
+@pytest.mark.parametrize(
+    "session_kwargs, sender, chat_id, old, new, expected",
+    [
+        # Runs are tracked by sender, also when the transcript is per chat.
+        ({"session_scope": "per_chat", "platform": "telegram"}, "alice", "-100200",
+         _cfg(allowed_users=["alice"]), _cfg(allowed_users=["bob"]), 1),
+        # A linked identity is judged by the id the channel sees.
+        ({"identity_resolver": _LinkedIdentity(), "platform": "telegram"},
+         "alice", "alice",
+         _cfg(allowed_users=["alice"], unknown_user_policy="allow"),
+         _cfg(allowed_users=["alice"], unknown_user_policy="deny"), 0),
+        ({"identity_resolver": _LinkedIdentity(), "platform": "telegram"},
+         "alice", "alice",
+         _cfg(allowed_users=["alice"]), _cfg(allowed_users=["bob"]), 1),
+        # Signal's list gates direct messages, not groups.
+        ({"platform": "signal"}, "+1555", "group-1", _signal(), _signal("+1666"), 0),
+        ({"platform": "signal"}, "+1555", "+1555", _signal(), _signal("+1666"), 1),
+    ],
+)
+def test_live_run_is_judged_by_its_sender_and_chat(
+    session_kwargs, sender, chat_id, old, new, expected
+):
     gw = WebSocketGateway()
-    session = BotSessionManager(session_scope="per_chat", platform="telegram")
-    gw._channel_bots["tg"] = SimpleNamespace(_session=session)
+    session = BotSessionManager(**session_kwargs)
+    gw._channel_bots["tg"] = SimpleNamespace(
+        _session=session, _pairing_store=_Pairings()
+    )
     started, release = threading.Event(), threading.Event()
 
     class _Agent:
@@ -110,18 +207,56 @@ def test_run_in_a_shared_group_session_is_found_by_its_sender():
 
     async def _run():
         turn = asyncio.create_task(
-            session.chat(_Agent(), "alice", "hi", chat_id="-100200")
+            session.chat(_Agent(), sender, "hi", chat_id=chat_id)
         )
         try:
             assert await asyncio.to_thread(started.wait, 10)
+            return gw._stop_revoked_runs(old, new)
+        finally:
+            release.set()
+            await turn
+
+    assert asyncio.run(_run()) == expected
+    assert session._run_origins == {}
+
+
+def test_every_concurrent_run_of_a_removed_user_is_stopped():
+    """A DM and a group turn share one key in ``_active_runs``; both must stop."""
+    gw = WebSocketGateway()
+    session = BotSessionManager(session_scope="per_chat", platform="discord")
+    gw._channel_bots["tg"] = SimpleNamespace(
+        _session=session, _pairing_store=_Pairings()
+    )
+    release = threading.Event()
+    both_started = threading.Barrier(3)
+
+    class _Agent:
+        name = "a"
+
+        def __init__(self):
+            self.chat_history = []
+
+        def chat(self, prompt, **kwargs):
+            both_started.wait(10)
+            release.wait(10)
+            return "done"
+
+    async def _run():
+        turns = [
+            asyncio.create_task(session.chat(_Agent(), "alice", "hi", chat_id=chat))
+            for chat in ("alice", "group-1")
+        ]
+        try:
+            await asyncio.to_thread(both_started.wait, 10)
             return gw._stop_revoked_runs(
                 _cfg(allowed_users=["alice"]), _cfg(allowed_users=["bob"])
             )
         finally:
             release.set()
-            await turn
+            await asyncio.gather(*turns)
 
-    assert asyncio.run(_run()) == 1
+    assert asyncio.run(_run()) == 2
+    assert session._run_origins == {}
 
 
 @pytest.mark.parametrize("full_restart", [False, True])

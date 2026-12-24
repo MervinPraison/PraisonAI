@@ -28,7 +28,7 @@ import weakref
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 from .._lockmap import LockMap
 from ._model_override import (
     MODEL_OVERRIDE_METADATA_KEY,
@@ -395,6 +395,9 @@ class BotSessionManager:
         # Run timeout and active run tracking for cancellation support
         self._run_timeout = run_timeout
         self._active_runs: Dict[str, Any] = {}  # user_id -> InterruptController
+        # id(controller) -> (controller, raw platform sender id, chat id). One entry
+        # per run: two runs of one sender can share a key in ``_active_runs``.
+        self._run_origins: Dict[int, Tuple[Any, str, str]] = {}
         # In-run progress liveness (Issue #2393): wall-clock timestamp of the
         # most recent real run progress (run start, streamed token/draft edit,
         # tool event). Channel health reads this via ``last_run_progress`` so a
@@ -2214,6 +2217,9 @@ class BotSessionManager:
                             controller = InterruptController() if InterruptController else None
                             if controller:
                                 self._active_runs[storage_key] = controller
+                                self._run_origins[id(controller)] = (
+                                    controller, str(user_id), str(chat_id)
+                                )
                             # Prompt-cache-stability contract (Issue #3352): now
                             # that the per-turn tool/model swaps are applied, meter
                             # whether this turn's cached prompt prefix drifted from
@@ -2461,6 +2467,7 @@ class BotSessionManager:
                                             d_restore_tools()
                                         if d_restore_model is not None:
                                             d_restore_model()
+                                        self._run_origins.pop(id(d_controller), None)
                                         if (
                                             d_controller
                                             and self._active_runs.get(d_storage_key)
@@ -2504,6 +2511,7 @@ class BotSessionManager:
                                     _restore_model()
                                 # Clean up active run tracking only if this
                                 # turn's controller is still the registered one.
+                                self._run_origins.pop(id(controller), None)
                                 if (
                                     controller
                                     and self._active_runs.get(storage_key)
@@ -3182,12 +3190,20 @@ class BotSessionManager:
             return True
         return False
 
-    def cancel_all_runs(self, reason: str = "user_cancel") -> int:
-        """Cancel every active run. Returns how many were cancelled."""
-        controllers = list(self._active_runs.values())
-        for controller in controllers:
-            controller.request(reason)
-        return len(controllers)
+    def cancel_runs_where(
+        self, should_cancel: Callable[[str, str], bool], reason: str = "user_cancel"
+    ) -> int:
+        """Cancel active runs for which ``should_cancel(sender_id, chat_id)`` holds.
+
+        The sender is the raw platform id, also when the run is keyed by a
+        linked identity or a profile. Returns how many were cancelled.
+        """
+        cancelled = 0
+        for controller, sender_id, chat_id in list(self._run_origins.values()):
+            if should_cancel(sender_id, chat_id):
+                controller.request(reason)
+                cancelled += 1
+        return cancelled
 
     def get_active_runs(self) -> List[str]:
         """Get list of user IDs with active runs."""

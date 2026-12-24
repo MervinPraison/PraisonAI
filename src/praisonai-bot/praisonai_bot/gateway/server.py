@@ -23,6 +23,7 @@ import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import chain
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set, Tuple, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
@@ -12894,31 +12895,84 @@ class WebSocketGateway:
         return plan
 
     @staticmethod
-    def _access_revoked_users(
-        old_ch: Dict[str, Any], new_ch: Dict[str, Any]
-    ) -> Set[str]:
-        """Users whose access to one channel a reload really reduces (#7957).
+    def _channel_ids(ch_cfg: Dict[str, Any], key: str) -> Set[str]:
+        """The user ids in one channel list, given as YAML or comma-separated."""
+        raw = ch_cfg.get(key) or []
+        if isinstance(raw, str):
+            raw = raw.split(",")
+        if not isinstance(raw, (list, tuple, set)):
+            return set()
+        return {str(v).strip() for v in raw if str(v).strip()}
 
-        Counts ids that leave ``allowed_users``, the list channels admit
-        senders from, and ids newly added to ``blocklist``. Re-ordering ids is
-        not a reduction, and neither is leaving the list when unknown users are
-        allowed anyway. A missing ``unknown_user_policy`` means ``deny``, as in
-        ``BotConfig``.
+    @classmethod
+    def _channel_admits(
+        cls,
+        platform: str,
+        ch_cfg: Dict[str, Any],
+        sender: str,
+        chat_id: str,
+        paired: bool,
+    ) -> bool:
+        """Whether a channel configured with ``ch_cfg`` admits ``sender`` (#7957).
+
+        ``allowed_channels`` is not considered: this is about the user.
         """
+        allowed = cls._channel_ids(ch_cfg, "allowed_users")
+        if platform == "signal":
+            # SignalBot gates direct messages only, on digits, and an empty
+            # list is open. In a direct message the chat id is the sender's.
+            def digits(value: str) -> str:
+                return "".join(c for c in value if c.isdigit())
 
-        def _ids(cfg: Dict[str, Any], key: str) -> Set[str]:
-            raw = cfg.get(key) or []
-            if isinstance(raw, str):
-                raw = raw.split(",")
-            if not isinstance(raw, (list, tuple, set)):
-                return set()
-            return {str(v).strip() for v in raw if str(v).strip()}
+            numbers = {digits(u) for u in allowed} - {""}
+            is_group = bool(chat_id) and chat_id != sender
+            return is_group or not numbers or digits(sender) in numbers
 
-        revoked = _ids(new_ch, "blocklist") - _ids(old_ch, "blocklist")
-        policy = str(new_ch.get("unknown_user_policy") or "deny").strip().lower()
-        if policy != "allow":
-            revoked |= _ids(old_ch, "allowed_users") - _ids(new_ch, "allowed_users")
-        return revoked
+        from praisonaiagents.bots import BotConfig
+        from praisonai_bot.bots._unknown_user import is_sender_allowed
+
+        policy = str(ch_cfg.get("unknown_user_policy") or "").strip().lower()
+        channel = SimpleNamespace(
+            config=BotConfig(
+                allowed_users=sorted(allowed),
+                unknown_user_policy=policy or "deny",
+                owner_user_id=str(ch_cfg.get("owner_user_id") or "").strip() or None,
+            ),
+            platform=platform,
+            _pairing_store=SimpleNamespace(is_paired=lambda *_: paired),
+        )
+        return is_sender_allowed(channel, sender)
+
+    def _access_revoked(
+        self,
+        name: str,
+        old_ch: Dict[str, Any],
+        new_ch: Dict[str, Any],
+        sender: str,
+        chat_id: str,
+    ) -> bool:
+        """Whether a reload takes away ``sender``'s access to a channel (#7957).
+
+        True when the sender is newly on ``blocklist``, or was admitted under
+        the old config and is not under the new one.
+        """
+        blocked = self._channel_ids(new_ch, "blocklist") - self._channel_ids(
+            old_ch, "blocklist"
+        )
+        if sender in blocked:
+            return True
+        platform = str(old_ch.get("platform") or name).lower()
+        store = getattr(self._channel_bots.get(name), "_pairing_store", None)
+        try:
+            paired = (store or self.pairing_store).is_paired(sender, platform)
+        except Exception as e:
+            logger.warning("Pairing lookup failed on channel '%s': %s", name, e)
+            paired = False
+        old_admits, new_admits = (
+            self._channel_admits(platform, ch, sender, chat_id, paired)
+            for ch in (old_ch, new_ch)
+        )
+        return old_admits and not new_admits
 
     def _stop_revoked_runs(
         self, old_cfg: Dict[str, Any], new_cfg: Dict[str, Any]
@@ -12942,20 +12996,17 @@ class WebSocketGateway:
                 continue
             new_ch = new_channels.get(name)
             if not isinstance(new_ch, dict) or new_ch.get("enabled") is False:
-                stops = [session.cancel_all_runs]
+                def revoked(sender: str, chat_id: str) -> bool:
+                    return True
             else:
-                stops = [
-                    functools.partial(session.cancel_run, user_id)
-                    for user_id in sorted(self._access_revoked_users(old_ch, new_ch))
-                ]
-            stopped = 0
-            for stop in stops:
-                try:
-                    stopped += stop(reason="access_revoked")
-                except Exception as e:
-                    logger.warning(
-                        "Failed to stop revoked run on channel '%s': %s", name, e
-                    )
+                revoked = functools.partial(self._access_revoked, name, old_ch, new_ch)
+            try:
+                stopped = session.cancel_runs_where(revoked, reason="access_revoked")
+            except Exception as e:
+                logger.warning(
+                    "Failed to stop revoked runs on channel '%s': %s", name, e
+                )
+                continue
             if stopped:
                 cancelled += stopped
                 logger.info(
