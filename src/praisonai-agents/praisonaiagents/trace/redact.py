@@ -140,6 +140,8 @@ def _redact_key_value(key: str, value: Any) -> Any:
 # C7 — PII redaction for LLM egress (opt-in BEFORE_LLM middleware)
 # ────────────────────────────────────────────────────────────────────────────
 
+_EMAIL = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+
 # Additional value-pattern rules for strings that look like secrets
 # even when no key=value pair surrounds them.
 _VALUE_PATTERNS = (
@@ -154,8 +156,10 @@ _VALUE_PATTERNS = (
     # Unformatted 16-digit strings are indistinguishable from non-card IDs at regex level.
     # The 4-group pattern covers real-world formatted card numbers with near-zero FP rate.
     (re.compile(r"\b(?:\d{4}[ -]){3}\d{4}\b"), "[REDACTED-CC]"),
-    # Email (optional — often safe, but default-scrub for compliance)
-    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED-EMAIL]"),
+    # Email (optional — often safe, but default-scrub for compliance). A run of
+    # characters that is not an address is taken whole, so it is read only once.
+    (re.compile(rf"(?={_EMAIL})([A-Za-z0-9._%+-]*?)\b{_EMAIL}|[A-Za-z0-9._%+-]+"),
+     lambda m: m.group() if m.group(1) is None else m.group(1) + "[REDACTED-EMAIL]"),
 )
 
 

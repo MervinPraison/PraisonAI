@@ -21,7 +21,7 @@ Design (deliberately lightweight — stdlib only, no new dependencies):
   includes any ``key: value`` / ``key = value`` pair whose key *contains* a
   secret word (``api_key``, ``secret``, ``token``, ``password``, ``access_key``),
   so shapes like ``AWS_SECRET_ACCESS_KEY=…`` and ``STRIPE_SECRET_KEY=…`` are
-  caught, not only keys that end in one.
+  caught, not only keys that end in one. The key may be quoted, as in JSON text.
   ``level="strict"`` additionally masks values that look like credentials in a
   broader set of shapes (bearer tokens, PEM private-key blocks) — trading a
   little readability for a stronger guarantee when sharing widely.
@@ -38,6 +38,13 @@ __all__ = ["redact_transcript", "REDACT_LEVELS"]
 
 REDACT_LEVELS: Tuple[str, ...] = ("standard", "strict")
 
+# A name that contains a secret word. It is taken whole from its first character,
+# so a long token that is not a name is read once.
+_SECRET_KEY = (
+    r"(?<![A-Za-z0-9_.\-])(?=[A-Za-z0-9_.\-]*(?:api[_-]?key|secret|token|password|access[_-]?key))"
+    r"[A-Za-z0-9_.\-]+"
+)
+
 # Token/secret shapes worth masking even when never registered as a resolved
 # secret. Kept intentionally small and high-signal to avoid over-redaction.
 _SECRET_PATTERNS: Tuple[re.Pattern, ...] = (
@@ -53,14 +60,17 @@ _SECRET_PATTERNS: Tuple[re.Pattern, ...] = (
     # key=value / key: value where the key *contains* a secret word anywhere
     # (e.g. AWS_SECRET_ACCESS_KEY, STRIPE_SECRET_KEY), not only ends in one.
     re.compile(
-        # The key is taken whole from its first character, so a long token that
-        # is not a key is read once.
-        r"(?i)(?<![A-Za-z0-9_.\-])(?=[A-Za-z0-9_.\-]*(?:api[_-]?key|secret|token|password|access[_-]?key))"
-        r"[A-Za-z0-9_.\-]+\s*[:=]\s*"
+        # The key may be quoted, as in JSON text, also with escaped quotes.
+        rf"(?i)(?:(?P<k>\\{{0,3}}['\"]){_SECRET_KEY}(?P=k)|{_SECRET_KEY}(?:\\{{0,3}}['\"])?)\s*[:=]\s*"
+        # A quoted value that is a placeholder already keeps it.
+        r"(?!(?P<p>\\{0,3}['\"])\[redacted:\w+:\d+\](?P=p))"
         # A quoted value is taken up to its closing quote, spaces included. A quote
-        # right after "=" or ":" opens the next value, so it closes nothing.
-        r"(?:(?P<q>['\"])(?:\\.|[:=](?!\s*(?P=q))|(?!(?P=q))[^\r\n\\:=]){8,}\\?(?P=q)"
-        r"|['\"]?[^\s'\"]{8,})"
+        # after "=" or ":" closes it only if a separator or the end of the text
+        # follows; otherwise that quote opens the next value.
+        r"(?:(?P<q>\\{0,3}['\"])(?:(?!(?P=q))\\."
+        r"|[:=](?!\s*(?P=q)(?:(?P=q)|(?![\s,;:)\]}>|&`'\"\\]|\.(?:\s|\Z)|\Z)))"
+        r"|(?!(?P=q))[^\r\n\\:=]){8,}\\?(?P=q)"
+        r"|(?:\\{0,3}['\"])?[^\s'\"]{8,})"
     ),
 )
 

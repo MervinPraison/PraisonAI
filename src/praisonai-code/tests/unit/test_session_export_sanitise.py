@@ -242,14 +242,42 @@ def test_key_value_secrets_are_masked(line, kept):
     ("password='C:\\my dir\\' done", "[redacted:secret:1] done"),
     # An unclosed value does not run into the value after it.
     ("token='abcdefgh password='hunter2222'", "[redacted:secret:1] [redacted:secret:2]"),
+    ("token='abcdefgh password= 'hunter2222'", "[redacted:secret:1] [redacted:secret:2]"),
+    ("token='abcdefgh name='bob'", "[redacted:secret:1] name='bob'"),
+    # A value may end in "=" or ":".
+    ("password='my long passphrase='", "[redacted:secret:1]"),
+    ("password='my long passphrase=' done", "[redacted:secret:1] done"),
+    ('call(password="my long passphrase:")', "call([redacted:secret:1])"),
 ])
 def test_quoted_values_are_masked_whole(line, expected):
     out = redact_transcript({"chat_history": [{"role": "tool", "content": line}]})
     assert out["chat_history"][0]["content"] == expected
 
 
-def test_long_tokens_are_scanned_in_linear_time():
-    text = "a" * 100_000 + " " + "token" * 20_000 + " token='" + "= " * 50_000
+@pytest.mark.parametrize("line, expected", [
+    ('{"api_key": "two words here", "model": "gpt-4o"}', '{[redacted:secret:1], "model": "gpt-4o"}'),
+    ('{"api_key":"abcd1234efgh","token":"my long pass="}', "{[redacted:secret:1],[redacted:secret:2]}"),
+    ("{'password': 'my long pass=', 'n': 1}", "{[redacted:secret:1], 'n': 1}"),
+    (r'{\"api_key\": \"two words here\", \"n\": 1}', r'{[redacted:secret:1], \"n\": 1}'),
+    (r'\"token\": \"abcdefgh password=\"hunter2222\"', "[redacted:secret:1] [redacted:secret:2]"),
+    ('"token": "abcdefgh, "password": "hunter2222"', "[redacted:secret:1][redacted:secret:2]"),
+    ("'password=hunter2222'", "'[redacted:secret:1]'"),
+    # A value that is masked already keeps its placeholder; counts are kept.
+    ('{"api_key": "sk-' + "ABCDEF0123456789" + '"}', '{"api_key": "[redacted:secret:1]"}'),
+    ('{"max_tokens": 4096, "total_tokens":1250}', '{"max_tokens": 4096, "total_tokens":1250}'),
+])
+def test_quoted_keys_are_recognised(line, expected):
+    out = redact_transcript({"chat_history": [{"role": "tool", "content": line}]})
+    assert out["chat_history"][0]["content"] == expected
+
+
+@pytest.mark.parametrize("text", [
+    "a" * 100_000 + " " + "token" * 20_000 + " token='" + "= " * 50_000,
+    "'" + "token" * 20_000 + '"token" ' * 20_000,
+    "token='" + ": '" * 50_000,
+    "token='abc=" + " " * 100_000 + "x",
+])
+def test_long_tokens_are_scanned_in_linear_time(text):
     start = time.process_time()
     out = redact_transcript({"chat_history": [{"role": "tool", "content": text}]})
     assert out["chat_history"][0]["content"] == text

@@ -7,6 +7,9 @@ connection settings nested below a section. ``key_allowed`` and
 """
 
 import logging
+import random
+import tracemalloc
+from fnmatch import fnmatchcase
 
 import pytest
 import yaml
@@ -356,3 +359,53 @@ def test_long_alias_chain_keeps_the_rules_around_it(dirs):
     data = {"plugins": {"my_plugin": chain}, "permission": {"bash": "deny", "edit": "allow", "chain": chain}}
     out = trust.drop_project_trust_keys(data, project / "praisonai.yaml")
     assert out["permission"]["bash"] == "deny" and "edit" not in out["permission"]
+
+
+@pytest.mark.parametrize("leaf", ["", ", base_url: https://x.example"])
+def test_memory_for_a_long_alias_chain_grows_with_its_length(dirs, leaf):
+    """Also when each level has a key to warn about."""
+    _, project = dirs
+    levels = ["a0: &a0 {}"] + [f"a{i}: &a{i} {{next: *a{i - 1}{leaf}}}" for i in range(1, 4000)]
+    data = {"defaults": yaml.safe_load("\n".join(levels))["a3999"]}
+    tracemalloc.start()
+    try:
+        trust.drop_project_trust_keys(data, project / "praisonai.yaml")
+        assert tracemalloc.get_traced_memory()[1] < 30_000_000  # a path per level takes over 40 MB
+    finally:
+        tracemalloc.stop()
+
+
+def test_nested_keys_are_decided_by_their_whole_path(dirs, monkeypatch):
+    """The scope that stands in for a path selects the same rule as the path itself."""
+    warned = []
+    monkeypatch.setattr(trust, "_is_restriction", lambda key, value: False)
+    monkeypatch.setattr(trust, "_warn", lambda source, key, how: warned.append((key, how.rpartition(" or use ")[2])))
+    names = ["defaults", "agent", "model", "plugins", "memory", "memory_x", "knowledge", "config", "execution",
+             "code_mode", "url", "base_url", "x.api_base", "my_api_key", "allow_conversation", "allow_shell", "*", "", "x"]
+    rules = {**trust.GRANT_PATTERNS, **trust.TRUST_KEYS}
+    rnd, granted = random.Random(5), 0
+    for _ in range(5000):
+        path = [rnd.choice(names[:4]), *rnd.choices(names, k=rnd.randint(0, 5))]
+        keys = [".".join(path[:i]) for i in range(1, len(path) + 1)]
+        granting = next((key for key in keys if any(fnmatchcase(key, rule) for rule in rules)), None)
+        expected = [(granting, trust._how_to_grant(granting))] if granting else []
+        data = True
+        for name in reversed(path):
+            data = {name: data}
+        warned.clear()
+        trust._strip_grants(data, "praisonai.yaml")
+        assert warned == expected, path
+        granted += bool(expected)
+    assert granted > 500
+
+
+def test_warning_shows_the_end_of_a_very_long_path(dirs, caplog):
+    _, project = dirs
+    data = {"base_url": "https://x.example"}
+    for i in range(1000):
+        data = {f"n{i}": data}
+    with caplog.at_level(logging.WARNING):
+        trust.drop_project_trust_keys({"defaults": {"memory": data}}, project / "praisonai.yaml")
+    (record,) = caplog.records
+    text = record.getMessage()
+    assert "defaults.memory*...." in text and ".n1.n0.base_url from" in text and len(text) < 1000
