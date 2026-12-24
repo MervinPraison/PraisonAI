@@ -26,11 +26,10 @@ Usage:
 
 import os
 import threading
-from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import lru_cache
-from typing import Any, Dict, List, Optional, Protocol, Set, Type, Union
+from typing import Any, Dict, List, Optional, Set, Type, Union
 import warnings
 
 
@@ -74,30 +73,6 @@ class ConfigEntry:
         """Set env_var to key if not provided."""
         if self.env_var is None:
             self.env_var = self.key
-
-
-class ConfigProtocol(Protocol):
-    """Protocol for configuration providers."""
-    
-    @abstractmethod
-    def get(self, key: str, default: Any = None) -> Any:
-        """Get configuration value by key."""
-        ...
-    
-    @abstractmethod
-    def set(self, key: str, value: Any) -> None:
-        """Set configuration value."""
-        ...
-    
-    @abstractmethod
-    def has(self, key: str) -> bool:
-        """Check if configuration key exists."""
-        ...
-    
-    @abstractmethod
-    def list_keys(self) -> List[str]:
-        """List all available configuration keys."""
-        ...
 
 
 class EnvironmentConfigProvider:

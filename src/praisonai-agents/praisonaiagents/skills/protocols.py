@@ -270,19 +270,3 @@ class DefaultSkillReviewPolicy:
         )
 
 
-def list_skills_for_api() -> List[Dict[str, Any]]:
-    """Default catalog adapter using SkillManager when available."""
-    try:
-        from .manager import SkillManager
-
-        manager = SkillManager()
-        return [
-            {
-                "name": s.name,
-                "description": s.description,
-                "location": getattr(s, "location", ""),
-            }
-            for s in manager.get_available_skills()
-        ]
-    except Exception:
-        return []

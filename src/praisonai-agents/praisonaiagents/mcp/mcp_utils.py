@@ -278,18 +278,6 @@ def function_to_mcp_schema(func: Callable) -> Dict[str, Any]:
     return schema
 
 
-def functions_to_mcp_tools(functions: List[Callable]) -> List[Dict[str, Any]]:
-    """Convert multiple functions to MCP tool schemas.
-    
-    Args:
-        functions: List of functions to convert
-    
-    Returns:
-        List of MCP tool schemas
-    """
-    return [function_to_mcp_schema(func) for func in functions]
-
-
 def filter_disabled_tools(
     tools: List[Dict[str, Any]], 
     disabled_tools: List[str]
