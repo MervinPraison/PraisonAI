@@ -2727,10 +2727,10 @@ class OpenAIClient:
         # the caller's conversation history and pollute subsequent turns.
         messages = list(messages)
         initial_len = len(messages)
-        # Notes stay in the captured transcript with the tool turns. Those of an
-        # attempt that failed are no longer queued, so its replay sends them.
-        captured = _captured_tool_turns.get() if steering_drain is not None else None
-        _steering_notes = captured.steering if captured is not None else []
+        # Notes stay in the captured transcript with the tool turns. They have left
+        # the queue, so when the agent sends a failed turn again, they come from there.
+        captured = _captured_tool_turns.get()
+        _steering_notes = [] if captured is None else captured.steering.setdefault(steering_drain, [])
         messages.extend(_steering_notes)
         
         # Format tools for OpenAI API
@@ -3154,8 +3154,6 @@ class OpenAIClient:
                 if message.get("tool_calls") or message.get("role") == "tool"
                 or any(message is note for note in _steering_notes)
             ]))
-            if captured.steering is _steering_notes:  # not a nested call inside a tool
-                captured.steering = []
         return final_response
         
     def chat_completion_with_tools_stream(

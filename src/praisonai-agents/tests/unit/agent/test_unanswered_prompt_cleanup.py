@@ -40,3 +40,11 @@ def test_an_earlier_rollback_does_not_leave_the_prompt_behind():
     del agent.chat_history[0]
     agent._remove_unanswered_prompt(own)
     assert agent.chat_history == []
+
+
+def test_an_earlier_prompt_with_the_same_text_stays():
+    agent = Agent(instructions="x", llm="openai/gpt-4o-mini")
+    agent.chat_history += [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "earlier reply"}]
+    before = list(agent.chat_history)
+    agent._remove_unanswered_prompt(agent._add_to_chat_history_if_not_duplicate("user", "hi"))
+    assert agent.chat_history == before

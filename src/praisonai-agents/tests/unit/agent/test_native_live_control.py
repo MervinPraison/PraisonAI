@@ -160,6 +160,33 @@ def test_a_note_sent_with_a_failed_request_is_sent_again(stub, monkeypatch, mode
     assert sent[-1].count("focus on cost") == 1
 
 
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_a_note_stays_with_its_own_agent(stub, monkeypatch, mode):
+    """An agent called by a tool sends more requests of its own, here to improve its answer."""
+    from tests.unit.contract import test_chat_path_contract as server
+    reply = server._chat_reply
+
+    def never_satisfied(req):
+        if "Reflect on your previous response" in str(req["messages"][-1]["content"]):
+            return {"role": "assistant", "content": '{"reflection": "x", "satisfactory": "no"}'}, "stop"
+        return reply(req)
+
+    monkeypatch.setattr(server, "_chat_reply", never_satisfied)
+    helper = _agent(ROUTE, stub, message_steering=True, reflection=True)
+
+    def ask(query: str) -> str:
+        """Ask the helper."""
+        return str(helper.chat("helper question"))
+
+    agent = _agent(ROUTE, stub, tools=[ask], message_steering=True)
+    agent.steer("first")  # chat() folds this one into the prompt
+    agent.steer("focus on cost")
+    assert _turn(agent, mode) == "hello"
+    helped = [str(r["messages"]) for _, r in REQUESTS if "helper question" in str(r["messages"])]
+    assert any("regenerate your response" in sent for sent in helped)
+    assert not any("focus on cost" in sent for sent in helped)
+
+
 def test_streamed_image_prompt_keeps_a_note_in_the_fallback(stub):
     STATE["reject_stream"] = True
     agent = _agent(ROUTE, stub, message_steering=True)

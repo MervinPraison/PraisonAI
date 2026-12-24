@@ -25,7 +25,7 @@ class _CapturedToolTurns(list):
 
     def __init__(self):
         super().__init__()
-        self.steering = []  # notes taken from the queue by a tool loop that has not answered yet
+        self.steering = {}  # an agent's drain -> the notes its tool loop took from the queue
 
 
 @contextmanager
