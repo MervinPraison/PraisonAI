@@ -145,7 +145,8 @@ class AsyncMySQLConversationStore(ConversationStore):
                         created_at DOUBLE,
                         updated_at DOUBLE,
                         INDEX idx_user_id (user_id),
-                        INDEX idx_agent_id (agent_id)
+                        INDEX idx_agent_id (agent_id),
+                        INDEX idx_updated (updated_at DESC)
                     )
                 """)
                 
@@ -160,6 +161,7 @@ class AsyncMySQLConversationStore(ConversationStore):
                         metadata JSON,
                         created_at DOUBLE,
                         INDEX idx_session_id (session_id),
+                        INDEX idx_created (session_id, created_at),
                         FOREIGN KEY (session_id) REFERENCES {sessions_table}(session_id) ON DELETE CASCADE
                     )
                 """)

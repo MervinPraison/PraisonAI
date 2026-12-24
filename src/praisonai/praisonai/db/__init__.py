@@ -13,7 +13,7 @@ RECOMMENDED (simplified import):
     )
     agent.chat("Hello!")  # auto-persists + can resume
 
-DEPRECATED (will be removed in v3.0):
+DEPRECATED (will be removed in a future major release):
     from praisonai.db import PraisonDB  # Use db(...) instead
 
 Supported backends:
@@ -39,58 +39,20 @@ __all__ = [
 
 # Deprecation warning message
 _DEPRECATION_MSG = (
-    "Importing from 'praisonai.db' is deprecated and will be removed in v3.0. "
+    "Importing from 'praisonai.db' is deprecated and will be removed in a "
+    "future major release. "
     "Use the simplified import instead:\n"
     "  from praisonaiagents import Agent, db\n"
     "Then use: db=db(database_url='...')"
 )
 
-# Lazy imports to avoid loading heavy dependencies
+# Lazy imports to avoid loading heavy dependencies. Every public name on this
+# deprecated path warns the same way; the classes themselves are unchanged and
+# remain importable silently via ``praisonaiagents.db``.
 def __getattr__(name: str):
-    if name == "DB":
+    if name in __all__:
         warnings.warn(_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
-        from .adapter import DB
-        return DB
-    
-    if name == "PraisonAIDB":
-        warnings.warn(_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
-        from .adapter import PraisonAIDB
-        return PraisonAIDB
-    
-    if name == "PraisonDB":
-        warnings.warn(_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
-        from .adapter import PraisonDB
-        return PraisonDB
-    
-    if name == "PostgresDB":
-        warnings.warn(_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
-        from .adapter import PostgresDB
-        return PostgresDB
-    
-    if name == "SQLiteDB":
-        warnings.warn(_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
-        from .adapter import SQLiteDB
-        return SQLiteDB
-    
-    if name == "RedisDB":
-        warnings.warn(_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
-        from .adapter import RedisDB
-        return RedisDB
-    
-    if name == "NeonDB":
-        from .adapter import NeonDB
-        return NeonDB
-    
-    if name == "CockroachDB":
-        from .adapter import CockroachDB
-        return CockroachDB
-    
-    if name == "XataDB":
-        from .adapter import XataDB
-        return XataDB
-    
-    if name == "TursoDB":
-        from .adapter import TursoDB
-        return TursoDB
-    
+        from . import adapter
+        return getattr(adapter, name)
+
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
