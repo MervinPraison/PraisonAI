@@ -159,6 +159,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
     SUPPORTS_WORKFLOW = True
     SUPPORTS_RUNTIME_FEATURES = True
     SUPPORTS_SESSION_CONTINUITY = True
+    SUPPORTS_DECLARED_SESSION = True
     SUPPORTS_STREAM_BRIDGE = True
     SUPPORTS_CORE_TOOL_TIMEOUT = True
 
@@ -938,32 +939,75 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         """Inject previously captured chat history back into team agents.
 
         Runs after ``restore_session_state`` has merged the saved team state.
-        Only appends messages the agent does not already have so a fork/resume
-        never duplicates history.
+        Messages are compared by position, not by content: a repeated run asks
+        the same question again, and each turn has to stay. Only a start that
+        the agent already has is skipped, so nothing is injected twice.
         """
         history_map = team.get_state(cls._SESSION_CHAT_HISTORY_KEY)
         if not isinstance(history_map, dict) or not history_map:
             return
+        fields = ("role", "content", "tool_calls", "tool_call_id")
         for agent in getattr(team, "agents", []) or []:
             key = getattr(agent, "display_name", None) or getattr(agent, "name", None)
-            saved = history_map.get(key)
-            if not saved:
-                continue
+            saved = [m for m in history_map.get(key) or [] if isinstance(m, dict)]
             current = getattr(agent, "chat_history", None)
-            if current is None:
+            if not saved or current is None:
                 continue
-            existing = {
-                (m.get("role"), m.get("content"))
-                for m in current
-                if isinstance(m, dict)
-            }
-            for msg in saved:
-                if not isinstance(msg, dict):
-                    continue
-                marker = (msg.get("role"), msg.get("content"))
-                if marker not in existing:
-                    current.append(msg)
-                    existing.add(marker)
+            present = 0
+            for have, want in zip(current, saved):
+                if not isinstance(have, dict) or any(
+                    have.get(field) != want.get(field) for field in fields
+                ):
+                    break
+                present += 1
+            current.extend(dict(message) for message in saved[present:])
+
+    @staticmethod
+    def _restore_declared_session(team, session_id) -> bool:
+        """Restore a session named by the YAML file, leaving its due tasks to run.
+
+        Each run of the file reuses the session. After a finished run all tasks
+        are due again; after a stopped run, the first unfinished one and those
+        behind it. The saved run is only changed in memory: the save at the end
+        of this run replaces it, so a run that never gets there loses nothing.
+        """
+        from praisonaiagents.session.store import get_default_session_store
+
+        saved = None
+        try:
+            store = get_default_session_store()
+            if store.session_exists(session_id):
+                metadata = store.get_session(session_id).metadata or {}
+                saved = metadata.get("team_session_state")
+        except Exception as exc:
+            # The team restore reads the same record, so it skips nothing either.
+            logger.debug("Reading session %s failed", session_id, exc_info=exc)
+        saved = saved if isinstance(saved, dict) else {}
+        progress = saved.get("tasks")
+        if not isinstance(progress, dict) or not isinstance(saved.get("state"), dict):
+            return team.restore_session_state(session_id)
+
+        done = set()
+        for task_id, task in progress.items():
+            if not isinstance(task, dict) or task.get("status") != "completed":
+                break
+            done.add(str(task_id))
+        if len(done) in (0, len(progress)):
+            # No task is restored, so an edited task list is not a mismatch.
+            team.update_state(saved["state"])
+            return True
+
+        fields = ("status", "result", "retry_count", "variables")
+        due = [
+            (task, {name: getattr(task, name) for name in fields if hasattr(task, name)})
+            for task_id, task in team.tasks.items()
+            if str(task_id) not in done
+        ]
+        restored = team.restore_session_state(session_id)
+        for task, fresh in due:
+            for name, value in fresh.items():
+                setattr(task, name, value)
+        return restored
 
     def _build_team(self, config, agents, tasks, model_name, *, session_active=False):
         """Build AgentTeam from agents and tasks.
@@ -1116,7 +1160,11 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             # Rehydrate prior team state before kickoff so a resumed/forked YAML
             # run continues where it left off, using the existing core API.
             if resume_session:
-                if team.restore_session_state(resume_session):
+                if (cli_config or {}).get('declared_session'):
+                    restored = self._restore_declared_session(team, resume_session)
+                else:
+                    restored = team.restore_session_state(resume_session)
+                if restored:
                     # Core restore only merges team._state; re-inject the
                     # per-agent chat history we stashed there so the LLM
                     # actually continues the prior exchange (parity with the

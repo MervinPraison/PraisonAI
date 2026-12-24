@@ -278,7 +278,7 @@ def test_restore_legacy_hierarchical_checkpoint(
     assert len(resumed.tasks) == 2
     assert resumed.restore_session_state("legacy-hierarchy")
     assert resumed.get_state("progress") == "saved"
-    assert resumed.tasks[1].result is None
+    assert resumed.tasks[1].result.raw != "old manager output"
     expected = "saved result" if restore_result else "current result"
     assert resumed.tasks[0].result.raw == expected
     assert resumed.start() == expected
@@ -294,3 +294,56 @@ def test_manager_decision_llm_is_attributed_to_manager_agent():
     llm = process._create_llm_instance()
     assert llm.current_agent_name == manager.display_name
     assert llm.current_agent_id == manager._approval_scope_id
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_repeated_runs_settle_every_manager_placeholder(monkeypatch, tmp_path, async_mode):
+    from praisonaiagents.process.process import Process
+
+    team = _build_team()
+    team.tasks[0].output_file = str(tmp_path / "out.txt")
+    chat_agents, finished = [], []
+    team.on_task_complete = lambda task, output: finished.append(task.name)
+    monkeypatch.setattr(Agent, "chat", lambda self, *a, **k: chat_agents.append(self.name) or "ok")
+    monkeypatch.setattr(Process, "_get_manager_instructions_with_fallback", _fake_instructions)
+
+    for run_number in range(1, 4):
+        if async_mode:
+            results = asyncio.run(team.astart(return_dict=True))
+        else:
+            results = team.start(return_dict=True)
+        assert len(results["task_status"]) == run_number + 1
+        assert set(results["task_status"].values()) == {"completed"}
+        raws = [output.raw for output in results["task_results"].values()]
+        assert raws[0] == "ok"
+        assert raws[-1] == "Manager finished: 1 of 1 tasks completed."
+
+    assert chat_agents == ["Worker"] * 3
+    assert finished == ["task_a"] * 3
+    assert [path.name for path in tmp_path.glob("*.txt")] == ["out.txt"]
+
+
+def test_failed_manager_of_an_earlier_run_does_not_fail_a_later_one(monkeypatch):
+    from praisonaiagents.process.process import Process
+
+    team = _build_team()
+    stop = ManagerInstructions(task_id=0, agent_name="Worker", action="stop")
+    monkeypatch.setattr(Agent, "chat", lambda *a, **k: "ok")
+    monkeypatch.setattr(Process, "_get_manager_instructions_with_fallback", lambda *a: stop)
+    results = team.start(return_dict=True)
+    assert results["task_status"] == {0: "not started", 1: "failed"}
+    assert results["task_results"][1].raw == "Manager finished: 0 of 1 tasks completed."
+
+    monkeypatch.setattr(Process, "_get_manager_instructions_with_fallback", _fake_instructions)
+    assert set(team.start(return_dict=True)["task_status"].values()) == {"completed"}
+
+
+def test_batch_run_settles_its_own_manager_placeholders(monkeypatch):
+    from praisonaiagents.process.process import Process
+
+    team = _build_team()
+    monkeypatch.setattr(Agent, "chat", lambda *a, **k: "ok")
+    monkeypatch.setattr(Process, "_get_manager_instructions_with_fallback", _fake_instructions)
+    batch = team.start_for_each([{"x": 1}, {"x": 2}], return_dict=True)
+    assert set(batch["outputs"][1]["task_status"].values()) == {"completed"}
+    assert all(output.raw for output in batch["outputs"][1]["task_results"].values())
