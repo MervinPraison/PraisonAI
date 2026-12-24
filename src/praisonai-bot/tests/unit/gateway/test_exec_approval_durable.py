@@ -544,6 +544,47 @@ def test_cancellation_settles_durable_row(tmp_path):
     assert store.get(rid)["status"] == "denied"
 
 
+def test_cancellation_while_saving_settles_durable_row(tmp_path):
+    """A turn cancelled before its approval is saved leaves nothing pending."""
+    from praisonaiagents.approval.protocols import ApprovalRequest
+    from praisonai_bot.gateway.gateway_approval import GatewayApprovalBackend
+
+    saving = asyncio.Event()
+
+    class SlowStore(ApprovalStore):
+        async def persist(self, *args, **kwargs):
+            saving.set()
+            await asyncio.sleep(0.05)
+            await super().persist(*args, **kwargs)
+
+    store = SlowStore(path=tmp_path / "approvals.sqlite")
+    mgr = ExecApprovalManager(
+        ttl=300, store=store, allowlist_path=tmp_path / "allow.sqlite"
+    )
+    backend = GatewayApprovalBackend(manager=mgr, timeout=5)
+
+    async def go():
+        task = asyncio.create_task(
+            backend.request_approval(
+                ApprovalRequest(tool_name="rm", arguments={}, risk_level="high")
+            )
+        )
+        await saving.wait()
+        rid = mgr.list_pending()[0]["request_id"]
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        for _ in range(100):
+            if (store.get(rid) or {}).get("status") == "denied":
+                break
+            await asyncio.sleep(0.01)
+        return rid
+
+    rid = asyncio.run(go())
+    assert mgr.list_pending() == []
+    assert store.get(rid)["status"] == "denied"
+
+
 def test_allowlist_hot_path_enforces_grant_ttl(tmp_path, monkeypatch):
     """An allow-always grant expires in memory without a process restart."""
     import time as _time

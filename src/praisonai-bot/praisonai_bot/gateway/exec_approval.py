@@ -807,7 +807,7 @@ class ExecApprovalManager:
             try:
                 from praisonaiagents.approval import ApprovalRequest
 
-                await self._store.persist(
+                save = loop.create_task(self._store.persist(
                     request_id,
                     ApprovalRequest(
                         tool_name=tool_name,
@@ -820,7 +820,20 @@ class ExecApprovalManager:
                         ),
                     ),
                     expires_at=time.time() + self._ttl,
-                )
+                ))
+                await asyncio.shield(save)
+            except asyncio.CancelledError:
+                # The caller never got the request id, so nobody else can settle
+                # this request. Let the write land first, then deny it.
+                self._bg_tasks.add(save)
+                save.add_done_callback(self._on_bg_task_done)
+                save.add_done_callback(lambda _: self.resolve(
+                    request_id,
+                    Resolution(approved=False, reason="cancelled",
+                               resolver="gateway:cancel"),
+                    system=True,
+                ))
+                raise
             except Exception:
                 logger.exception(
                     "Failed to persist approval %s to durable store", request_id
