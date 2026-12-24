@@ -259,7 +259,8 @@ def test_llm_start_callback_fires_for_every_request(stub, mode, route, display_e
 def test_tool_call_callback_fires_once_per_tool(stub, mode, route, display_events):
     STATE["tool_rounds"] = 3
     assert _turn(_agent(route, stub, tools=[_counting_lookup([])]), mode) == "hello"
-    assert [kw.get("tool_name") for k, kw in display_events if k == "tool_call"] == ["lookup"] * 3
+    calls = [(kw.get("agent_name"), kw.get("tool_name")) for k, kw in display_events if k == "tool_call"]
+    assert calls == [("c", "lookup")] * 3
 
 
 @pytest.mark.parametrize("mode,route", _on_litellm("chat", "achat"))
@@ -350,6 +351,14 @@ def test_knowledge_store_without_user_scope(stub, mode, route, user, searched):
     assert _ask(agent, mode, "where is the office?") == "hello"
     assert bool(knowledge.queries) == searched
     assert ("the office is in Leeds" in str(REQUESTS[0][1])) == searched
+
+
+def test_a_team_takes_an_agent_that_is_not_the_chat_agent():
+    from praisonaiagents import AgentTeam, DeepResearchAgent, Task
+
+    agent = DeepResearchAgent()
+    AgentTeam(agents=[agent], tasks=[Task(description="answer", agent=agent)])
+    assert agent.user_id == "praison"
 
 
 @pytest.mark.parametrize("team_user", [None, "bob"])

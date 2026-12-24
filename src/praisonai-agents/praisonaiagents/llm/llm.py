@@ -4209,7 +4209,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                     _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
 
                                 notify_tool_call(
-                                    tool_call_obj.function_name, tool_call_obj.arguments, tool_result)
+                                    tool_call_obj.function_name, tool_call_obj.arguments, tool_result, agent_name=agent_name)
 
                                 # Append tool result as standard tool message
                                 messages.append(self._create_tool_message(
@@ -4993,7 +4993,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
                             
                             # Always trigger callback for status output (even when verbose=False)
-                            notify_tool_call(function_name, arguments, tool_result)
+                            notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
                                 
                             # Check for multimodal tool results FIRST (including Ollama VLMs)
                             if self._try_append_multimodal_tool_result(
@@ -5808,7 +5808,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # the non-streaming loop does, so streaming UIs
                             # see tool activity (Issue #4716).
                             notify_tool_call(
-                                tool_result.function_name, tool_result.arguments, tool_result.result,
+                                tool_result.function_name, tool_result.arguments, tool_result.result, agent_name=agent_name,
                                 success=tool_result.error is None,
                                 # Only the batch is timed; per-tool timing
                                 # is not available from the executor.
@@ -6052,7 +6052,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 _batch_elapsed = _perf_counter() - _batch_started
                                 for tool_result in follow_results:
                                     notify_tool_call(
-                                        tool_result.function_name, tool_result.arguments, tool_result.result,
+                                        tool_result.function_name, tool_result.arguments, tool_result.result, agent_name=agent_name,
                                         success=tool_result.error is None,
                                         elapsed_time=_batch_elapsed if len(follow_results) == 1 else None,
                                     )
@@ -6271,7 +6271,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     function_name,
                                     tool_result,
                                 )
-                            notify_tool_call(function_name, arguments, tool_result)
+                            notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
                             tool_results.append(tool_result)
                             if self._try_append_multimodal_tool_result(
                                 messages,
@@ -6683,7 +6683,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
                                 display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
                                 _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
-                            notify_tool_call(function_name, arguments, tool_result)
+                            notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
 
                             # Append tool result
                             messages.append(self._create_tool_message(
@@ -7050,7 +7050,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             else:
                                 display_message += "Function returned no output"
                             _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
-                        notify_tool_call(function_name, arguments, tool_result)
+                        notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
                         # Check for multimodal tool results FIRST (including Ollama VLMs)
                         if self._try_append_multimodal_tool_result(
                             messages, tool_result, tool_call_id,

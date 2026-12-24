@@ -4363,6 +4363,10 @@ class ChatMixin:
             return {}
         return {'reasoning_effort': native['reasoning_effort']}
 
+    def _tool_call_is_stored(self, call_id):
+        """Whether the history holds this call. A turn that was cut short stores neither its calls nor their results."""
+        return any(call.get("id") == call_id for m in list(self.chat_history) for call in m.get("tool_calls") or ())
+
     def _append_deferred_tool_message(self, message):
         """Append the result to the history that owns the tool call."""
         self._append_to_chat_history(message)
@@ -5550,7 +5554,8 @@ class ChatMixin:
             # messages and corrupted the shared transcript.
             _turn_token = self._begin_turn_tracking()
             # The turn's tool calls are stored with its reply; their deferred results come after them.
-            _deferred = _DeferredResults(self._append_deferred_tool_message)
+            _deferred = _DeferredResults(
+                lambda m: self._tool_call_is_stored(m["tool_call_id"]) and self._append_deferred_tool_message(m))
             _deferred.hold()
             _deferred_token = _turn_deferred.set((self, _deferred))
 
@@ -6925,6 +6930,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             None,
                             elapsed_time=0.0,
                             success=False,
+                            agent_name=self.name,
                         )
                         results.append(
                             tool_parse_error_message(
@@ -7495,6 +7501,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Persist the user turn so a recovered partial assistant turn
                     # is paired with its prompt on resume (Issue #5407).
                     _prompt_stored = self._persist_message("user", normalized_content)
+                else:
+                    _prompt_stored = True  # the unanswered turn before this one stored it
                 self._record_steering(_steering_notes)
                 # The history entries of this stream alone: another turn may add its own meanwhile.
                 _own_messages = [m for m in (_own_prompt, *_steering_notes) if m is not None]
@@ -7504,9 +7512,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     _own_messages.append(message)
 
                 def _add_deferred(message):
-                    # The call of a round that was cut short is not stored, so neither is its result.
-                    if any(call.get("id") == message["tool_call_id"]
-                           for m in list(self.chat_history) for call in m.get("tool_calls") or ()):
+                    if self._tool_call_is_stored(message["tool_call_id"]):
                         _record_own(message, append=self._append_deferred_tool_message)
 
                 _deferred = _DeferredResults(_add_deferred)
@@ -7823,6 +7829,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                                 None,
                                                 elapsed_time=0.0,
                                                 success=False,
+                                                agent_name=self.name,
                                             )
                                             _err_msg = tool_parse_error_message(
                                                 tool_call['function']['name'],
@@ -7867,6 +7874,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                                 {"error": str(_exec_error)},
                                                 elapsed_time=time_module.perf_counter() - _tool_started,
                                                 success=False,
+                                                agent_name=self.name,
                                             )
                                             raise
                                         # A deferred result is registered and the
@@ -7886,6 +7894,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             tool_result,
                                             elapsed_time=time_module.perf_counter() - _tool_started,
                                             success=True,
+                                            agent_name=self.name,
                                         )
                                         # Add tool result to chat history (multimodal-aware)
                                         from .tool_execution import build_tool_result_message_pair

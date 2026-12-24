@@ -199,6 +199,16 @@ def test_a_fallback_stores_the_prompt_that_the_stream_could_not_store(stub, writ
     assert db.rows == [("user", "go"), ("assistant", "hello")]
 
 
+def test_a_repeated_unanswered_prompt_stores_its_steering_once(stub):  # noqa: F811
+    STATE["reject_stream"] = True
+    db = _Recorder()
+    agent = _agent("openai_client", stub, memory=MemoryConfig(db=db, user_id="u"), message_steering=True)
+    agent.chat_history = [{"role": "user", "content": "go"}]  # its own turn stored it, but got no answer
+    agent.steer("focus on cost")
+    assert _turn(agent, "stream") == "hello"
+    assert [role for role, _ in db.rows] == ["user", "assistant"] and "focus on cost" in db.rows[0][1]
+
+
 def test_a_custom_llm_stream_that_falls_back_stores_its_steering_once(stub, monkeypatch):  # noqa: F811
     def broken(**kwargs):
         kwargs["steering_drain"]()
@@ -284,6 +294,20 @@ def test_a_deferred_result_that_comes_after_the_turn_is_still_stored(stub, mode)
     assert _turn(agent, mode) == "hello"
     get_deferred_resolver().resolve(f"late-{mode}", "ready")
     assert agent.chat_history[-1]["content"] == "[deferred:lookup] ready"
+
+
+def test_a_rejected_chat_reply_leaves_no_deferred_result_that_comes_later(stub):  # noqa: F811
+    from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver
+
+    def lookup(query: str) -> DeferredToolResult:
+        """Look something up."""
+        return DeferredToolResult(handle_id="late-rejected", note="started")
+
+    agent = _agent("openai_client", stub, tools=[lookup])
+    agent._apply_guardrail_with_retry = lambda *a, **k: 1 / 0
+    agent.chat("go")
+    get_deferred_resolver().resolve("late-rejected", "ready")
+    assert agent.chat_history == []
 
 
 def test_a_rejected_chat_reply_leaves_no_deferred_result(stub):  # noqa: F811

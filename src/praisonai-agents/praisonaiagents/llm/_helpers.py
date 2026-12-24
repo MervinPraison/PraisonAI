@@ -153,7 +153,7 @@ def tool_limit_message(name: str, tool_call_id: Optional[str], limit: int) -> Di
     }
 
 
-def notify_tool_call(tool_name, tool_input, tool_result, elapsed_time=None, success=True):
+def notify_tool_call(tool_name, tool_input, tool_result, elapsed_time=None, success=True, agent_name=None):
     """Fire the ``tool_call`` display callback once a tool has returned.
 
     An ``{"error": ...}`` result is a failure too: a durable run returns a raising tool that way.
@@ -176,6 +176,7 @@ def notify_tool_call(tool_name, tool_input, tool_result, elapsed_time=None, succ
         tool_output=result_str[:200],
         elapsed_time=elapsed_time,
         success=success,
+        agent_name=agent_name,
     )
 
 

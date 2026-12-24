@@ -3086,6 +3086,7 @@ class OpenAIClient:
                         tool_output=_output_preview,
                         elapsed_time=_tool_elapsed,
                         success=_tool_success,
+                        agent_name=agent_name,
                     )
                     
                     _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
