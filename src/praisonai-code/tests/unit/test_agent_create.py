@@ -191,3 +191,63 @@ def test_cli_create_refuses_overwrite(tmp_path, monkeypatch):
     second = CliRunner().invoke(app, args)
     assert second.exit_code == 1
     assert "already exists" in second.output.lower()
+
+
+def _record_drafts(monkeypatch, during=None):
+    """Stub the model call; return the list of drafts it was asked for."""
+    drafts = []
+
+    def draft(description, role, model):
+        drafts.append(role)
+        if during is not None:
+            during()
+        return "new body"
+
+    monkeypatch.setattr(agent_scaffold, "draft_system_prompt", draft)
+    return drafts
+
+
+@pytest.mark.parametrize("global_", [False, True])
+def test_cli_create_checks_the_name_before_asking_the_model(tmp_path, monkeypatch, global_):
+    """A taken name must be refused before the paid, slow drafting call."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    base = tmp_path / "home" if global_ else tmp_path
+    existing = base / ".praisonai" / "agents" / "dup.md"
+    existing.parent.mkdir(parents=True)
+    existing.write_text("mine")
+    drafts = _record_drafts(monkeypatch)
+
+    # No --yes: the interactive questions must not be asked either.
+    args = ["create", "dup"] + (["--global"] if global_ else [])
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == 1, result.output
+    assert "already exists" in result.output.lower()
+    assert "Describe what this agent does" not in result.output
+    assert drafts == []
+    assert existing.read_text() == "mine"
+
+    forced = CliRunner().invoke(app, args + ["--describe", "d", "--force", "--yes"])
+
+    assert forced.exit_code == 0, forced.output
+    assert drafts == ["Dup"]
+    assert "new body" in existing.read_text()
+
+
+def test_cli_create_still_refuses_a_name_taken_while_drafting(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    existing = tmp_path / ".praisonai" / "agents" / "dup.md"
+
+    def someone_else_writes():
+        existing.parent.mkdir(parents=True)
+        existing.write_text("theirs")
+
+    drafts = _record_drafts(monkeypatch, during=someone_else_writes)
+
+    result = CliRunner().invoke(app, ["create", "dup", "--describe", "d", "--yes"])
+
+    assert result.exit_code == 1, result.output
+    assert "already exists" in result.output.lower()
+    assert drafts == ["Dup"]
+    assert existing.read_text() == "theirs"

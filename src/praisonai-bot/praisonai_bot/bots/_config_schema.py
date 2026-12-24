@@ -653,6 +653,16 @@ class ChannelConfigSchema(BaseModel):
             )
         return v
     
+    @model_validator(mode="before")
+    @classmethod
+    def deny_when_user_list_names_nobody(cls, data):
+        """A user list that is written but empty keeps unknown users out."""
+        from ._channel_access import written_policy
+
+        if isinstance(data, dict) and (policy := written_policy(data)):
+            data = {**data, "unknown_user_policy": policy}
+        return data
+
     @field_validator("allowlist", "blocklist", "allowed_users", mode="before")
     @classmethod
     def split_comma_separated(cls, v):
@@ -671,6 +681,14 @@ class ChannelConfigSchema(BaseModel):
         if isinstance(v, str):
             return [item.strip() for item in v.split(",") if item.strip()]
         return v
+
+    @field_validator("admin_users", "user_allowed_commands", mode="before")
+    @classmethod
+    def join_list(cls, v):
+        """Accept a YAML list or an unquoted number, not just a comma string."""
+        from ._channel_access import split_ids
+
+        return ",".join(split_ids(v)) if isinstance(v, (list, int)) else v
 
     @field_validator("token", "app_token", "verify_token", mode="before")
     @classmethod
@@ -1150,6 +1168,10 @@ class OutboundHookSchema(BaseModel):
 GatewayServerSchema.model_rebuild()
 
 
+# Ids as a list, a comma-separated string or one number.
+_IdList = str | int | list[str | int] | None
+
+
 class GatewayConfigSchema(BaseModel):
     """Unified schema for gateway.yaml/bot.yaml configuration.
     
@@ -1166,12 +1188,18 @@ class GatewayConfigSchema(BaseModel):
     # the migrated Slack channel below so ``app_token`` is not silently dropped
     # (a plaintext top-level ``app_token`` used to never reach the adapter).
     app_token: Optional[Union[str, Dict[str, Any]]] = None
-    # Single-bot admission policy (Issue #5093): a ``bot.yaml`` may declare
-    # ``unknown_user_policy``/``owner_user_id`` at the top level alongside
-    # ``platform:``/``token:``. These are migrated onto the synthesised channel
-    # below so the ``praisonai bot start`` path wires them into BotConfig.
+    # Single-bot access settings (Issue #5093): a ``bot.yaml`` may declare
+    # them at the top level alongside ``platform:``/``token:``. They are
+    # migrated onto the synthesised channel below so the ``praisonai bot start``
+    # path wires them into BotConfig.
     unknown_user_policy: Optional[str] = None
     owner_user_id: Optional[str] = None
+    allowed_users: _IdList = None
+    allowlist: _IdList = None
+    blocklist: _IdList = None
+    allowed_channels: _IdList = None
+    admin_users: _IdList = None
+    user_allowed_commands: _IdList = None
 
     # Set by the single-bot migration when a top-level ``platform:`` was
     # declared. Credential-presence autofill uses it to refuse to bring up any
@@ -1350,14 +1378,13 @@ class GatewayConfigSchema(BaseModel):
             # channel from starting.
             if declared_platform == "slack" and self.app_token is not None:
                 channel_kwargs["app_token"] = self.app_token
-            # Carry the top-level single-bot admission policy (Issue #5093) onto
-            # the synthesised channel so ``praisonai bot start`` wires it into
+            # Carry the top-level single-bot access settings (Issue #5093) onto
+            # the synthesised channel so ``praisonai bot start`` wires them into
             # BotConfig. Only forward when set so channel defaults/validation are
             # unaffected when the operator omits them.
-            if self.unknown_user_policy is not None:
-                channel_kwargs["unknown_user_policy"] = self.unknown_user_policy
-            if self.owner_user_id is not None:
-                channel_kwargs["owner_user_id"] = self.owner_user_id
+            from ._channel_access import top_level_access
+
+            channel_kwargs.update(top_level_access(vars(self)))
             self.channels = {
                 declared_platform: ChannelConfigSchema(**channel_kwargs)
             }
@@ -1435,6 +1462,22 @@ class GatewayConfigSchema(BaseModel):
                     f"Supported platforms: {', '.join(sorted(valid_platforms))}"
                 )
                 
+        # Expand ``group:<name>`` for loaders that did not (``bot start``). Core
+        # is only touched when groups are used, so older releases keep loading.
+        from ._channel_access import split_ids, written_policy
+
+        for name, channel in self.channels.items():
+            for key in ("allowed_users", "allowlist", "blocklist"):
+                ids = getattr(channel, key)
+                if any(i.startswith("group:") for i in split_ids(ids)):
+                    from praisonaiagents.bots.admission import expand_access_groups
+
+                    ids = expand_access_groups(ids, self.access_groups)
+                    setattr(channel, key, ids)
+                    channel.unknown_user_policy = (
+                        written_policy({**vars(channel), key: ids or [""]}) or None
+                    )
+
         # Set platform if not explicitly set
         for name, channel in self.channels.items():
             if not channel.platform:
@@ -2080,11 +2123,9 @@ def migrate_legacy_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     if "channels" in migrated:
         for channel_name, channel in migrated["channels"].items():
             if isinstance(channel.get("allowed_users"), str):
-                old_value = channel["allowed_users"]
-                if old_value:
-                    channel["allowed_users"] = [u.strip() for u in old_value.split(",") if u.strip()]
-                else:
-                    channel["allowed_users"] = []
+                ids = [u.strip() for u in channel["allowed_users"].split(",") if u.strip()]
+                # "" stays "" so the schema can tell it from an unset list.
+                channel["allowed_users"] = ids or ""
                 migrations.append(f"Migrated {channel_name}.allowed_users from string to list")
                 
             # Set secure defaults if not specified

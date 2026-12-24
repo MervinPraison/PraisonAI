@@ -53,6 +53,8 @@ from ._session import BotSessionManager
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
+from ._channel_access import user_key, warn_if_nobody_matches
+from ._unknown_user import is_open_channel_sender_allowed, is_web_sender_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -199,12 +201,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._respond_to_all = respond_to_all
         self._allowed_numbers: set[str] = set()
         self._allowed_groups: set[str] = set()
-        if allowed_numbers:
-            for n in allowed_numbers:
-                # Normalise: strip +, keep digits only
-                digits = "".join(c for c in n if c.isdigit())
-                if digits:
-                    self._allowed_numbers.add(digits)
+        listed = [*(allowed_numbers or []), *self.config.allowed_users]
+        self._allowed_numbers.update(key for n in listed if (key := user_key(n, "whatsapp")))
+        warn_if_nobody_matches(listed if self._mode == "web" else self.config.allowed_users, "whatsapp")
         if allowed_groups:
             for g in allowed_groups:
                 self._allowed_groups.add(g.strip())
@@ -479,39 +478,29 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     and _jid_user(sender_jid) == _jid_user(canonical_chat_jid)
                 )
 
-                if not self._respond_to_all:
-                    if is_self_chat:
-                        pass  # true self-chat — always allow
-                    elif is_from_me:
-                        # Outgoing message to someone else's chat — NEVER process.
-                        # This prevents the bot from responding when the user
-                        # sends messages to friends/groups.  Only self-chat
-                        # (user → own number) should trigger the bot.
-                        logger.debug(
-                            "Filtered: outgoing msg %s to chat %s (not self-chat)",
-                            msg_id, chat_jid,
-                        )
-                        return
-                    elif is_group and self._allowed_groups:
-                        # Inbound group message — check if group is in allowlist
-                        chat_jid_str = chat_jid.split("@")[0] if "@" in chat_jid else chat_jid
-                        if not (chat_jid in self._allowed_groups
-                                or chat_jid_str in self._allowed_groups):
-                            logger.debug("Filtered: group %s not in allowlist", chat_jid)
-                            return
-                    elif not is_group and self._allowed_numbers:
-                        # Inbound DM — check if sender is in allowlist
-                        sender_num = _jid_user(sender_jid)
-                        if sender_num not in self._allowed_numbers:
-                            logger.debug("Filtered: sender %s not in allowlist", sender_num)
-                            return
-                    else:
-                        # Not self-chat, not in any allowlist → ignore
-                        logger.debug(
-                            "Filtered: msg %s (from_me=%s, self_chat=%s, group=%s)",
-                            msg_id, is_from_me, is_self_chat, is_group,
-                        )
-                        return
+                sender_num = _jid_user(sender_jid)
+                if is_self_chat:
+                    pass  # always allow
+                elif is_from_me and not self._respond_to_all:
+                    # Outgoing message to someone else's chat — NEVER process.
+                    # This prevents the bot from responding when the user
+                    # sends messages to friends/groups.  Only self-chat
+                    # (user → own number) should trigger the bot.
+                    logger.debug(
+                        "Filtered: outgoing msg %s to chat %s (not self-chat)",
+                        msg_id, chat_jid,
+                    )
+                    return
+                # An inbound DM is the sender's own chat, whichever form its JID has.
+                elif not is_web_sender_allowed(
+                    self, sender_num,
+                    canonical_chat_jid if is_group or is_from_me else sender_num,
+                ):
+                    logger.debug(
+                        "Filtered: msg %s (from_me=%s, group=%s, chat=%s)",
+                        msg_id, is_from_me, is_group, chat_jid,
+                    )
+                    return
 
                 # Extract text content
                 content = ""
@@ -572,7 +561,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     cmd_handler = self._command_handlers.get(cmd_name)
                     if cmd_handler:
                         try:
-                            response = await cmd_handler(bot_message)
+                            response = self.command_denial(sender_jid, cmd_name) or await cmd_handler(bot_message)
                             if response:
                                 await self._web_send(chat_jid_obj or chat_jid, response)
                         except Exception as e:
@@ -781,6 +770,11 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         msg_id = msg.get("id", "")
         timestamp = msg.get("timestamp", "")
 
+        # Before any media download.
+        if not is_open_channel_sender_allowed(self, sender_id, sender_id):
+            logger.warning("Dropped WhatsApp message from %s: sender not allowed", sender_id)
+            return
+
         # Build sender
         sender = BotUser(
             user_id=sender_id,
@@ -897,7 +891,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             handler = self._command_handlers.get(cmd_name)
             if handler:
                 try:
-                    response = await handler(bot_message)
+                    response = self.command_denial(sender_id, cmd_name) or await handler(bot_message)
                     if response:
                         await self.send_message(sender_id, response)
                 except Exception as e:

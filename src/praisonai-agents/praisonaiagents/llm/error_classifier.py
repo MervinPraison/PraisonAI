@@ -134,6 +134,28 @@ def is_shutdown_error(error: object) -> bool:
     return "cannot schedule new futures after" in str(error)
 
 
+def mark_hook_failure(error: BaseException) -> None:
+    """Record that a user's model hook raised ``error``, not the provider.
+
+    Sending the paid request again cannot help, whatever the error's type or text.
+    """
+    try:
+        error._praisonai_hook_failed = True
+    except (AttributeError, TypeError):  # a type that refuses new attributes
+        pass
+
+
+def is_hook_failure(error: Optional[BaseException]) -> bool:
+    """True if ``error``, or an error it replaced, was raised by a model hook."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if getattr(error, "_praisonai_hook_failed", False):
+            return True
+        seen.add(id(error))
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    return False
+
+
 def is_unverified_stream_error(exc: BaseException) -> bool:
     """True when OpenAI rejects ``stream=True`` for an unverified organization."""
     seen, cur = set(), exc
@@ -249,7 +271,7 @@ def classify_llm_error(
     # A refused connection means no server is listening: retrying the same
     # endpoint only delays the error (P-2/G-12), so it is not retryable. A
     # fallback to another model is still allowed.
-    if _is_connection_refused(exc):
+    if _is_connection_refused(exc) and not is_hook_failure(exc):
         return LLMErrorClassification(
             error_category="overloaded",
             is_retryable=False,
@@ -507,6 +529,20 @@ def _is_billing_error(error: BaseException) -> bool:
     )
 
 
+def _is_missing_scope_error(error: BaseException) -> bool:
+    """True when OpenAI accepted the key but its permissions leave out this endpoint.
+
+    The answer is a 401 whose code is ``missing_scope`` or, just as often, null,
+    so its fixed wording counts too: "You have insufficient permissions for this
+    operation. Missing scopes: api.responses.write."
+    """
+    code, message = getattr(error, "code", None), str(error).lower()
+    if code == "invalid_api_key" or "invalid_api_key" in message:
+        return False
+    return (code == "missing_scope" or "missing scopes:" in message
+            or "insufficient permissions for this operation" in message)
+
+
 def _refine_ambiguous_category(error: Exception) -> Optional[ErrorCategory]:
     """Refine a broad status code using message signals (context/auth only)."""
     error_text = f"{type(error).__name__} {error}".lower()
@@ -571,6 +607,8 @@ def classify_error(error: Exception) -> ErrorCategory:
         >>> classify_error(Exception("Invalid API key"))
         ErrorCategory.AUTH
     """
+    if is_hook_failure(error):
+        return ErrorCategory.PERMANENT
     # 1. Classify by exception type / status code first (stable across providers).
     typed = _classify_by_type_and_code(error)
     if typed is not None:

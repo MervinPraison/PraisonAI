@@ -535,9 +535,12 @@ def serve_rag(
     output = get_output_controller()
     
     try:
-        from .rag import rag_serve
-        # Call the existing rag serve function
-        rag_serve(host=host, port=port, collection=collection)
+        from praisonai_code._wrapper_bridge import import_wrapper_module
+
+        _mod = import_wrapper_module("praisonai.cli.commands.rag")
+        _mod._run_rag_server(host=host, port=port, collection=collection)
+    except typer.Exit:
+        raise
     except ImportError as e:
         output.print_error(f"RAG module not available: {e}")
         raise typer.Exit(4)
@@ -582,23 +585,12 @@ def serve_docs(
     port: int = typer.Option(3000, "--port", "-p", help="Port to bind to"),
     path: str = typer.Option(".", "--path", help="Documentation path"),
 ):
-    """Start documentation preview server.
-    
-    Examples:
-        praisonai serve docs
-        praisonai serve docs --port 3000 --path ./docs
-    """
-    output = get_output_controller()
-    
-    try:
-        from .docs import docs_serve
-        docs_serve(host=host, port=port, path=path)
-    except ImportError as e:
-        output.print_error(f"Docs module not available: {e}")
-        raise typer.Exit(4)
-    except Exception as e:
-        output.print_error(f"Failed to start docs server: {e}")
-        raise typer.Exit(1)
+    """Start documentation preview server (not available)."""
+    get_output_controller().print_error(
+        "PraisonAI has no documentation server.",
+        remediation="Use your docs tool instead, for example 'mkdocs serve' or 'mint dev'.",
+    )
+    raise typer.Exit(1)
 
 
 @app.command("scheduler")
@@ -606,23 +598,12 @@ def serve_scheduler(
     config: Optional[str] = typer.Option(None, "--config", "-c", help="Scheduler config file"),
     daemon: bool = typer.Option(False, "--daemon", "-d", help="Run as daemon"),
 ):
-    """Start background job scheduler.
-    
-    Examples:
-        praisonai serve scheduler
-        praisonai serve scheduler --config schedule.yaml --daemon
-    """
-    output = get_output_controller()
-    
-    try:
-        from .schedule import schedule_start
-        schedule_start(config=config, daemon=daemon)
-    except ImportError as e:
-        output.print_error(f"Scheduler module not available: {e}")
-        raise typer.Exit(4)
-    except Exception as e:
-        output.print_error(f"Failed to start scheduler: {e}")
-        raise typer.Exit(1)
+    """Start background job scheduler (not available; use ``praisonai schedule run``)."""
+    get_output_controller().print_error(
+        "'praisonai serve scheduler' is not available.",
+        remediation="Add jobs with 'praisonai schedule add', then run them with 'praisonai schedule run'.",
+    )
+    raise typer.Exit(1)
 
 
 @app.command("recipe")

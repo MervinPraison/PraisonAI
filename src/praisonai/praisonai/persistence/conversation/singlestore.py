@@ -1,36 +1,39 @@
 """
-SingleStore implementation of ConversationStore.
+SingleStore implementation using the shared SQL conversation store base template.
 
 Requires: singlestoredb
 Install: pip install singlestoredb
 """
 
-import json
 import logging
-from typing import Any, List, Optional
+from typing import Any
 
-from .base import ConversationStore, ConversationSession, ConversationMessage, validate_identifier
+from ._sql_base import _SQLConversationStoreBase
 
 logger = logging.getLogger(__name__)
 
 
-class SingleStoreConversationStore(ConversationStore):
+class SingleStoreConversationStore(_SQLConversationStoreBase):
     """
-    SingleStore-based conversation store.
-    
+    SingleStore-based conversation store using the unified SQL template.
+
     SingleStore is MySQL-compatible with additional vector capabilities.
-    
+
     Example:
         store = SingleStoreConversationStore(
             url="singlestoredb://user:password@host:3306/database"
         )
     """
-    
-    SCHEMA_VERSION = "1.0.0"
-    
+
+    # Dialect-specific settings
+    _json_type = "JSON"
+    _float_type = "DOUBLE"
+    _param = "%s"
+    _auto_touch_updated_at = False
+
     def __init__(
         self,
-        url: Optional[str] = None,
+        url: str | None = None,
         host: str = "localhost",
         port: int = 3306,
         database: str = "praisonai",
@@ -46,196 +49,167 @@ class SingleStoreConversationStore(ConversationStore):
                 "singlestoredb is required for SingleStore support. "
                 "Install with: pip install singlestoredb"
             )
-        
+
         self._s2 = s2
-        validate_identifier(table_prefix, "table_prefix")
-        self.table_prefix = table_prefix
-        self.sessions_table = f"{table_prefix}sessions"
-        self.messages_table = f"{table_prefix}messages"
-        
-        if url:
-            self._conn = s2.connect(url)
-        else:
-            self._conn = s2.connect(
-                host=host,
-                port=port,
-                database=database,
-                user=user,
-                password=password,
-            )
-        
-        if auto_create_tables:
-            self._create_tables()
-    
-    def _create_tables(self) -> None:
-        """Create tables if they don't exist."""
-        cur = self._conn.cursor()
-        
-        cur.execute(f"""
+        self.url = url
+        self.host = host
+        self.port = port
+        self.database = database
+        self.user = user
+        self.password = password
+        self._conn: Any = None
+
+        super().__init__(
+            table_prefix=table_prefix,
+            auto_create_tables=auto_create_tables,
+            url=url,
+        )
+
+    @property
+    def _transient_errors(self) -> tuple:
+        """SingleStore connection errors that should trigger retry."""
+        errors = []
+        for attr in ("OperationalError", "InterfaceError"):
+            err = getattr(self._s2, attr, None)
+            if isinstance(err, type) and issubclass(err, Exception):
+                errors.append(err)
+        return tuple(errors)
+
+    @property
+    def _sessions_ddl(self) -> str:
+        """SingleStore sessions table DDL with inline KEY indexes."""
+        return f"""
             CREATE TABLE IF NOT EXISTS {self.sessions_table} (
-                session_id VARCHAR(255) PRIMARY KEY,
-                user_id VARCHAR(255),
-                agent_id VARCHAR(255),
-                name VARCHAR(255),
-                state JSON,
-                metadata JSON,
-                created_at DOUBLE,
-                updated_at DOUBLE,
+                session_id {self._id_type} PRIMARY KEY,
+                user_id {self._id_type},
+                agent_id {self._id_type},
+                name {self._id_type},
+                state {self._json_type},
+                metadata {self._json_type},
+                created_at {self._float_type},
+                updated_at {self._float_type},
                 KEY idx_user (user_id),
                 KEY idx_agent (agent_id)
             )
-        """)
-        
-        cur.execute(f"""
+        """
+
+    @property
+    def _messages_ddl(self) -> str:
+        """SingleStore messages table DDL (inline KEY indexes, no FK cascade)."""
+        return f"""
             CREATE TABLE IF NOT EXISTS {self.messages_table} (
-                id VARCHAR(255) PRIMARY KEY,
-                session_id VARCHAR(255) NOT NULL,
+                id {self._id_type} PRIMARY KEY,
+                session_id {self._id_type} NOT NULL,
                 role VARCHAR(50) NOT NULL,
                 content TEXT,
-                tool_calls JSON,
-                tool_call_id VARCHAR(255),
-                metadata JSON,
-                created_at DOUBLE,
+                tool_calls {self._json_type},
+                tool_call_id {self._id_type},
+                metadata {self._json_type},
+                created_at {self._float_type},
                 KEY idx_session (session_id),
                 KEY idx_created (session_id, created_at)
             )
-        """)
-        
-        self._conn.commit()
-        logger.info(f"SingleStore tables created")
-    
-    def create_session(self, session: ConversationSession) -> ConversationSession:
-        cur = self._conn.cursor()
-        cur.execute(f"""
-            INSERT INTO {self.sessions_table} 
-            (session_id, user_id, agent_id, name, state, metadata, created_at, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-        """, (
-            session.session_id, session.user_id, session.agent_id, session.name,
-            json.dumps(session.state) if session.state else None,
-            json.dumps(session.metadata) if session.metadata else None,
-            session.created_at, session.updated_at,
-        ))
-        self._conn.commit()
-        return session
-    
-    def get_session(self, session_id: str) -> Optional[ConversationSession]:
-        cur = self._conn.cursor()
-        cur.execute(f"SELECT * FROM {self.sessions_table} WHERE session_id = %s", (session_id,))
-        row = cur.fetchone()
-        if not row:
-            return None
-        cols = [d[0] for d in cur.description]
-        data = dict(zip(cols, row))
-        return ConversationSession(
-            session_id=data["session_id"], user_id=data["user_id"],
-            agent_id=data["agent_id"], name=data["name"],
-            state=json.loads(data["state"]) if data["state"] else None,
-            metadata=json.loads(data["metadata"]) if data["metadata"] else None,
-            created_at=data["created_at"], updated_at=data["updated_at"],
-        )
-    
-    def update_session(self, session: ConversationSession) -> ConversationSession:
-        cur = self._conn.cursor()
-        cur.execute(f"""
-            UPDATE {self.sessions_table}
-            SET user_id=%s, agent_id=%s, name=%s, state=%s, metadata=%s, updated_at=%s
-            WHERE session_id=%s
-        """, (
-            session.user_id, session.agent_id, session.name,
-            json.dumps(session.state) if session.state else None,
-            json.dumps(session.metadata) if session.metadata else None,
-            session.updated_at, session.session_id,
-        ))
-        self._conn.commit()
-        return session
-    
-    def delete_session(self, session_id: str) -> bool:
-        cur = self._conn.cursor()
-        cur.execute(f"DELETE FROM {self.messages_table} WHERE session_id = %s", (session_id,))
-        cur.execute(f"DELETE FROM {self.sessions_table} WHERE session_id = %s", (session_id,))
-        self._conn.commit()
-        return cur.rowcount > 0
-    
-    def list_sessions(self, user_id: Optional[str] = None, agent_id: Optional[str] = None,
-                      limit: int = 100, offset: int = 0) -> List[ConversationSession]:
-        cur = self._conn.cursor()
-        conditions, params = [], []
-        if user_id:
-            conditions.append("user_id = %s")
-            params.append(user_id)
-        if agent_id:
-            conditions.append("agent_id = %s")
-            params.append(agent_id)
-        where = "WHERE " + " AND ".join(conditions) if conditions else ""
-        params.extend([limit, offset])
-        cur.execute(f"SELECT * FROM {self.sessions_table} {where} ORDER BY updated_at DESC LIMIT %s OFFSET %s", params)
-        cols = [d[0] for d in cur.description]
-        return [ConversationSession(
-            session_id=dict(zip(cols, r))["session_id"],
-            user_id=dict(zip(cols, r))["user_id"],
-            agent_id=dict(zip(cols, r))["agent_id"],
-            name=dict(zip(cols, r))["name"],
-            state=json.loads(dict(zip(cols, r))["state"]) if dict(zip(cols, r))["state"] else None,
-            metadata=json.loads(dict(zip(cols, r))["metadata"]) if dict(zip(cols, r))["metadata"] else None,
-            created_at=dict(zip(cols, r))["created_at"],
-            updated_at=dict(zip(cols, r))["updated_at"],
-        ) for r in cur.fetchall()]
-    
-    def add_message(self, session_id: str, message: ConversationMessage) -> ConversationMessage:
-        message.session_id = session_id
-        cur = self._conn.cursor()
-        cur.execute(f"""
-            INSERT INTO {self.messages_table}
-            (id, session_id, role, content, tool_calls, tool_call_id, metadata, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-        """, (
-            message.id, session_id, message.role, message.content,
-            json.dumps(message.tool_calls) if message.tool_calls else None,
-            message.tool_call_id,
-            json.dumps(message.metadata) if message.metadata else None,
-            message.created_at,
-        ))
-        self._conn.commit()
-        return message
-    
-    def get_messages(self, session_id: str, limit: Optional[int] = None,
-                     before: Optional[float] = None, after: Optional[float] = None) -> List[ConversationMessage]:
-        cur = self._conn.cursor()
-        conditions, params = ["session_id = %s"], [session_id]
-        if before:
-            conditions.append("created_at < %s")
-            params.append(before)
-        if after:
-            conditions.append("created_at > %s")
-            params.append(after)
-        where = "WHERE " + " AND ".join(conditions)
-        limit_clause = f"LIMIT {limit}" if limit else ""
-        cur.execute(f"SELECT * FROM {self.messages_table} {where} ORDER BY created_at ASC {limit_clause}", params)
-        cols = [d[0] for d in cur.description]
-        return [ConversationMessage(
-            id=dict(zip(cols, r))["id"],
-            session_id=dict(zip(cols, r))["session_id"],
-            role=dict(zip(cols, r))["role"],
-            content=dict(zip(cols, r))["content"],
-            tool_calls=json.loads(dict(zip(cols, r))["tool_calls"]) if dict(zip(cols, r))["tool_calls"] else None,
-            tool_call_id=dict(zip(cols, r))["tool_call_id"],
-            metadata=json.loads(dict(zip(cols, r))["metadata"]) if dict(zip(cols, r))["metadata"] else None,
-            created_at=dict(zip(cols, r))["created_at"],
-        ) for r in cur.fetchall()]
-    
-    def delete_messages(self, session_id: str, message_ids: Optional[List[str]] = None) -> int:
-        cur = self._conn.cursor()
-        if message_ids:
-            placeholders = ",".join(["%s"] * len(message_ids))
-            cur.execute(f"DELETE FROM {self.messages_table} WHERE session_id = %s AND id IN ({placeholders})",
-                       [session_id] + message_ids)
+        """
+
+    @property
+    def _session_indexes(self) -> list[str]:
+        """Indexes are declared inline in SingleStore CREATE TABLE DDL."""
+        return []
+
+    @property
+    def _message_indexes(self) -> list[str]:
+        """Indexes are declared inline in SingleStore CREATE TABLE DDL."""
+        return []
+
+    def _connect(self) -> Any:
+        """Establish SingleStore connection."""
+        if self.url:
+            self._conn = self._s2.connect(self.url)
         else:
-            cur.execute(f"DELETE FROM {self.messages_table} WHERE session_id = %s", (session_id,))
-        self._conn.commit()
-        return cur.rowcount
-    
+            self._conn = self._s2.connect(
+                host=self.host,
+                port=self.port,
+                database=self.database,
+                user=self.user,
+                password=self.password,
+            )
+        return self._conn
+
+    def _get_conn(self) -> Any:
+        """Return the persistent connection, reconnecting if closed."""
+        if self._conn is None:
+            self._connect()
+        return self._conn
+
+    def _put_conn(self, conn: Any, close: bool = False) -> None:
+        """Close the persistent connection only when marked broken."""
+        if close and conn is not None:
+            try:
+                conn.close()
+            finally:
+                if conn is self._conn:
+                    self._conn = None
+
+    def _execute(self, conn: Any, sql: str, params: tuple = ()) -> Any:
+        """Execute SQL statement."""
+        cur = conn.cursor()
+        try:
+            cur.execute(sql, params)
+            if sql.strip().upper().startswith(("INSERT", "UPDATE", "DELETE")):
+                return cur.rowcount
+            return None
+        finally:
+            cur.close()
+
+    def _fetchone(self, conn: Any, sql: str, params: tuple = ()) -> dict[str, Any] | None:
+        """Execute SELECT and return one row as dict."""
+        cur = conn.cursor()
+        try:
+            cur.execute(sql, params)
+            row = cur.fetchone()
+            if not row:
+                return None
+            if isinstance(row, dict):
+                return dict(row)
+            cols = [d[0] for d in cur.description]
+            return dict(zip(cols, row))
+        finally:
+            cur.close()
+
+    def _fetchall(self, conn: Any, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+        """Execute SELECT and return all rows as list of dicts."""
+        cur = conn.cursor()
+        try:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+            if not rows:
+                return []
+            if isinstance(rows[0], dict):
+                return [dict(r) for r in rows]
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r)) for r in rows]
+        finally:
+            cur.close()
+
+    def delete_session(self, session_id: str) -> bool:
+        """Delete a session and its child messages explicitly (no FK CASCADE in SingleStore)."""
+        def delete_session_and_messages(conn):
+            self._execute(
+                conn,
+                f"DELETE FROM {self.messages_table} WHERE session_id = {self._param}",
+                (session_id,),
+            )
+            return self._execute(
+                conn,
+                f"DELETE FROM {self.sessions_table} WHERE session_id = {self._param}",
+                (session_id,),
+            )
+
+        result = self._execute_with_retry(self._run_with_conn, delete_session_and_messages)
+        return bool(result and (result > 0 if isinstance(result, int) else True))
+
     def close(self) -> None:
+        """Close the SingleStore connection."""
         if self._conn:
             self._conn.close()
             self._conn = None
