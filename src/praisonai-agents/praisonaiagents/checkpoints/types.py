@@ -168,6 +168,8 @@ class CheckpointResult:
     success: bool
     checkpoint: Optional[Checkpoint] = None
     error: Optional[str] = None
+    # Set by restore(): the checkpoint that undoes it, if there is one.
+    undo_id: Optional[str] = None
     
     @classmethod
     def ok(cls, checkpoint: Checkpoint) -> "CheckpointResult":
