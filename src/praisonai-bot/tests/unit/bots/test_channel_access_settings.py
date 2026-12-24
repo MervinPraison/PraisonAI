@@ -447,6 +447,20 @@ def test_whatsapp_web_from_a_bot_file(channel, everyone, tmp_path, monkeypatch):
     assert bot._respond_to_all is everyone
 
 
+@pytest.mark.parametrize("platform", ["telegram", "slack", "discord", "email", "whatsapp", "signal"])
+def test_single_bot_file_applies_top_level_settings(platform, tmp_path, monkeypatch):
+    access = {**ACCESS, "allowed_users": 1, "allowlist": [2], "admin_users": 7}
+    _assert_applied(_started_by_cli(platform, {"token": "t", **access}, tmp_path, monkeypatch, single=True))
+
+
+@pytest.mark.parametrize("channel, admitted", [
+    ({}, True), ({"allowed_users": 15550001}, False), ({"allowed_users": "${UNSET_USERS}"}, False),
+])
+def test_single_bot_file_restricts_an_open_channel(channel, admitted, tmp_path, monkeypatch):
+    bot = _started_by_cli("whatsapp", {"token": "t", **channel}, tmp_path, monkeypatch, single=True)
+    assert _reaches_agent(bot, "15550009") is admitted
+
+
 def test_botos_expands_variables_inside_lists(tmp_path, monkeypatch):
     monkeypatch.setenv("MY_NUMBER", "15550001")
     bot = _started_by_botos(

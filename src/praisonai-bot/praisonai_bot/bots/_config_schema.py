@@ -1168,6 +1168,10 @@ class OutboundHookSchema(BaseModel):
 GatewayServerSchema.model_rebuild()
 
 
+# Ids as a list, a comma-separated string or one number.
+_IdList = str | int | list[str | int] | None
+
+
 class GatewayConfigSchema(BaseModel):
     """Unified schema for gateway.yaml/bot.yaml configuration.
     
@@ -1184,12 +1188,18 @@ class GatewayConfigSchema(BaseModel):
     # the migrated Slack channel below so ``app_token`` is not silently dropped
     # (a plaintext top-level ``app_token`` used to never reach the adapter).
     app_token: Optional[Union[str, Dict[str, Any]]] = None
-    # Single-bot admission policy (Issue #5093): a ``bot.yaml`` may declare
-    # ``unknown_user_policy``/``owner_user_id`` at the top level alongside
-    # ``platform:``/``token:``. These are migrated onto the synthesised channel
-    # below so the ``praisonai bot start`` path wires them into BotConfig.
+    # Single-bot access settings (Issue #5093): a ``bot.yaml`` may declare
+    # them at the top level alongside ``platform:``/``token:``. They are
+    # migrated onto the synthesised channel below so the ``praisonai bot start``
+    # path wires them into BotConfig.
     unknown_user_policy: Optional[str] = None
     owner_user_id: Optional[str] = None
+    allowed_users: _IdList = None
+    allowlist: _IdList = None
+    blocklist: _IdList = None
+    allowed_channels: _IdList = None
+    admin_users: _IdList = None
+    user_allowed_commands: _IdList = None
 
     # Set by the single-bot migration when a top-level ``platform:`` was
     # declared. Credential-presence autofill uses it to refuse to bring up any
@@ -1368,14 +1378,17 @@ class GatewayConfigSchema(BaseModel):
             # channel from starting.
             if declared_platform == "slack" and self.app_token is not None:
                 channel_kwargs["app_token"] = self.app_token
-            # Carry the top-level single-bot admission policy (Issue #5093) onto
-            # the synthesised channel so ``praisonai bot start`` wires it into
+            # Carry the top-level single-bot access settings (Issue #5093) onto
+            # the synthesised channel so ``praisonai bot start`` wires them into
             # BotConfig. Only forward when set so channel defaults/validation are
             # unaffected when the operator omits them.
-            if self.unknown_user_policy is not None:
-                channel_kwargs["unknown_user_policy"] = self.unknown_user_policy
-            if self.owner_user_id is not None:
-                channel_kwargs["owner_user_id"] = self.owner_user_id
+            from ._channel_access import ACCESS_KEYS
+
+            for key in ACCESS_KEYS:
+                if (value := getattr(self, key)) is not None:
+                    channel_kwargs[key] = (
+                        [str(v) for v in value] if isinstance(value, list) else str(value)
+                    )
             self.channels = {
                 declared_platform: ChannelConfigSchema(**channel_kwargs)
             }
