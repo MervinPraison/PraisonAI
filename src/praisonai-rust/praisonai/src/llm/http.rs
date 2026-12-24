@@ -28,6 +28,11 @@ pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// example between `#[tokio::test]` cases, or `block_on` in a fresh runtime).
 /// Cloning a client is cheap (it is an `Arc`).
 ///
+/// Only HTTP/1.1 is used, so every call in flight has a connection of its own.
+/// Over HTTP/2 all of them share one, and servers usually allow about 100 at a
+/// time there. The others would wait for a free place, with their time limit
+/// running. So a program needs one open file for each call at the same time.
+///
 /// It sets a connect timeout only, which belongs to the client and so to the
 /// cache key: callers bound the request itself.
 pub(crate) fn http_client(connect_timeout: Duration) -> reqwest::Result<reqwest::Client> {
@@ -44,6 +49,7 @@ pub(crate) fn http_client(connect_timeout: Duration) -> reqwest::Result<reqwest:
     // failed build is returned, not cached, so a later call can retry.
     let built = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
+        .http1_only()
         .redirect(same_server_only())
         .build()?;
     let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -420,6 +426,30 @@ mod tests {
             client_for(&mut map, k, reqwest::Client::new());
         }
         assert!(map.len() <= MAX_CACHED_CLIENTS);
+    }
+
+    // HTTP/2 would put all calls on one connection, where most of a crowd waits.
+    #[tokio::test]
+    async fn https_servers_are_not_offered_http2() {
+        use tokio::io::AsyncReadExt;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let client = http_client(DEFAULT_CONNECT_TIMEOUT).unwrap();
+        let hello = async {
+            let (mut connection, _) = server.accept().await.unwrap();
+            let mut header = [0; 5];
+            connection.read_exact(&mut header).await.unwrap();
+            let mut hello = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+            connection.read_exact(&mut hello).await.unwrap();
+            hello
+        };
+        // Protocols are offered in clear text, each after its length.
+        let both = async { tokio::join!(client.get(url).send(), hello).1 };
+        let hello = tokio::time::timeout(Duration::from_secs(10), both).await;
+        let hello = hello.unwrap();
+        let offers = |name: &[u8]| hello.windows(name.len()).any(|part| part == name);
+        assert!(offers(b"\x08http/1.1"));
+        assert!(!offers(b"\x02h2"));
     }
 
     #[tokio::test]

@@ -163,6 +163,9 @@ and can react. Containing a panic needs a binary that unwinds. That is Cargo's
 default; a profile of yours with `panic = "abort"` ends the process instead.
 Cargo ignores the profiles of dependencies, so this is your binary's choice.
 
+Every model call in flight has a connection of its own. For about 1,000 or more
+at the same time, raise the limit on open files (`ulimit -n`), which is often 1,024.
+
 ## Other models, failover and tests
 
 The model name picks the API. `.model("anthropic/claude-opus-5-6")` uses
