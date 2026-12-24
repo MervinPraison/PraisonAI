@@ -287,7 +287,8 @@ def test_retrieval_without_a_chosen_policy_always_searches(stub, mode, route, gi
 
 
 @pytest.mark.parametrize("mode,route", _cells())
-@pytest.mark.parametrize("user,searched", [(None, True), ("alice", False)], ids=["default-user", "chosen-user"])
+@pytest.mark.parametrize("user,searched", [(None, True), ("alice", False), ("praison", False)],
+                         ids=["default-user", "chosen-user", "chosen-default-name"])
 def test_knowledge_store_without_user_scope(stub, mode, route, user, searched):
     """Only a user id somebody chose must be honoured by the store."""
     class AgentScoped(_Knowledge):

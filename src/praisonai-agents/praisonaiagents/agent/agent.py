@@ -1957,6 +1957,7 @@ Your Role: {self.role}
 
         # Store user_id
         self.user_id = user_id or _DEFAULT_USER_ID
+        self._user_named = bool(user_id)
         self.reasoning_steps = reasoning_steps
         self.plan_mode = plan_mode  # Read-only mode for planning
         self.planning = planning  # Enable planning mode
@@ -2712,7 +2713,8 @@ Your Role: {self.role}
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
-        clone.user_id = self.user_id  # memory and knowledge are scoped to it
+        # Memory and knowledge are scoped to the user.
+        clone.user_id, clone._user_named = self.user_id, self._user_named
         # Team autonomy and runtime registration can change the live hook list.
         clone._verification_hooks = list(self._verification_hooks or [])
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
@@ -5735,7 +5737,7 @@ Summary:"""
                 unsupported = [k for k in scope if f"unexpected keyword argument '{k}'" in str(e)]
                 if not unsupported:
                     raise
-            if unsupported == ["user_id"] and self.user_id == _DEFAULT_USER_ID:
+            if unsupported == ["user_id"] and not self._user_named and self.user_id == _DEFAULT_USER_ID:
                 del scope["user_id"]  # nobody chose a user, so there is none to scope by
                 continue
             # Never retry with a wider scope than the caller's.
