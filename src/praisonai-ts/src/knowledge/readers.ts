@@ -93,10 +93,12 @@ export class TextReader implements Reader {
  * and blockquotes. A block ends at a fence at least as long as its opening one, or
  * with its blockquote. Without either it runs to the end of the document, unless it
  * is indented: that may be literal backticks in an indented code block.
+ * `codeText` holds the code lines without the fences and the quote markers.
  */
-function findFencedCode(lines: string[]): boolean[] {
+function findFencedCode(lines: string[]): { isCode: boolean[]; codeText: Map<number, string> } {
     const quoteDepth = (prefix: string) => prefix.split('>').length - 1;
     const isCode = lines.map(() => false);
+    const codeText = new Map<number, string>();
     const unclosed = new Set<string>(); // Do not search the whole document again for these
 
     for (let start = 0; start < lines.length; start++) {
@@ -125,9 +127,13 @@ function findFencedCode(lines: string[]): boolean[] {
             continue;
         }
         isCode.fill(true, start, end);
+        const quote = new RegExp(`^(?:[ \\t]*> ?){${depth}}`);
+        for (let index = start + 1; index < (closed ? end - 1 : end); index++) {
+            codeText.set(index, lines[index].replace(quote, ''));
+        }
         start = end - 1;
     }
-    return isCode;
+    return { isCode, codeText };
 }
 
 /**
@@ -147,13 +153,13 @@ export class MarkdownReader implements Reader {
     parse(content: string, source?: string): ParsedDocument {
         content = content.replace(/^\uFEFF/, ''); // A byte order mark would hide a first-line fence or title
         const lines = content.split('\n');
-        const isCode = findFencedCode(lines);
+        const { isCode, codeText } = findFencedCode(lines);
         const prose = lines.filter((_, index) => !isCode[index]).join('\n');
         const title = this.extractTitle(prose) ?? source?.split('/').pop() ?? 'Untitled';
         const headers = this.extractHeaders(prose);
         const links = this.extractLinks(prose);
         const sections = this.extractSections(lines, isCode);
-        const plainText = this.stripMarkdown(prose);
+        const plainText = this.extractPlainText(lines, isCode, codeText);
 
         return {
             id: randomUUID(),
@@ -214,6 +220,20 @@ export class MarkdownReader implements Reader {
         return sections;
     }
 
+    /** Strip Markdown from the prose and keep the text of code blocks as written. */
+    private extractPlainText(lines: string[], isCode: boolean[], codeText: Map<number, string>): string {
+        const text: string[] = [];
+        let from = 0;
+        for (let index = 0; index <= lines.length; index++) {
+            if (index < lines.length && !isCode[index]) continue;
+            if (index > from) text.push(this.stripMarkdown(lines.slice(from, index).join('\n')));
+            const code = codeText.get(index);
+            if (code !== undefined) text.push(code);
+            from = index + 1;
+        }
+        return text.join('\n').trim();
+    }
+
     private stripMarkdown(content: string): string {
         return content
             .replace(/^#{1,6}\s+/gm, '') // Headers
@@ -224,7 +244,7 @@ export class MarkdownReader implements Reader {
             .replace(/^\s*[-*+]\s+/gm, '') // Lists
             .replace(/^\s*\d+\.\s+/gm, '') // Numbered lists
             .replace(/^>\s+/gm, '') // Blockquotes
-            .trim();
+        ;
     }
 }
 
