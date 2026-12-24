@@ -264,6 +264,7 @@ impl<W: Wire> Driver<W> {
             let before = changes.len();
             for repair in W::REPAIRS {
                 if named(repair) && change(repair, &mut body) {
+                    tracing::warn!("the request is sent again, changed: {}", failure.message);
                     changes.push(repair);
                 }
             }
@@ -379,7 +380,10 @@ impl<S: StreamReader> EventReader<S> {
         if !matches!(event, LlmEvent::Completed(_)) {
             return Some(self);
         }
-        tokio::spawn(read_to_end(self.response));
+        // Whoever reads a stream outside of Tokio cannot use the connection again.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(read_to_end(self.response));
+        }
         None
     }
 

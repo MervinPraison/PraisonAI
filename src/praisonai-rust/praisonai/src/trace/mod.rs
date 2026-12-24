@@ -766,10 +766,16 @@ fn redactor() -> Option<&'static Redactor> {
             Some(Redactor {
                 name: regex(SECRET_NAMES)?,
                 // `name=value` and `"name": "value"`, with the scheme of an
-                // `Authorization: Bearer value` header.
-                pair: regex(&format!(
-                    r#"((?:{SECRET_NAMES})\w*["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic|Token|Digest)\s+)?[^"'\s,}}\]&]+"#
-                ))?,
+                // `Authorization: Bearer value` header. What follows can be the
+                // next name, as in `auth: api_key = value`. That goes too, since
+                // a secret can look like a name (`password=token1=`).
+                pair: {
+                    let name = format!(r#"(?:{SECRET_NAMES})\w*["']?\s*[:=]\s*["']?"#);
+                    let scheme = r"(?:(?:Bearer|Basic|Token|Digest)\s+)?";
+                    regex(&format!(
+                        r#"({name})(?:{scheme}{name})*{scheme}[^"'\s,}}\]&]+"#
+                    ))?
+                },
                 userinfo: regex(r"\b([a-z][a-z0-9+.\-]*://)[^/?#\s@]+@")?,
             })
         })
@@ -1271,7 +1277,18 @@ mod tests {
 
     #[test]
     fn auth_is_found_as_a_word_beside_any_script() {
-        for text in ["“auth: x9”", "é auth=x9", "éauth=x9", "Auth: Bearer x9", "auth: x9 é"] {
+        for text in [
+            "“auth: x9”",
+            "é auth=x9",
+            "éauth=x9",
+            "Auth: Bearer x9",
+            "auth: x9 é",
+            "auth: api_key = x9",
+            "使用auth: api_key = x9",
+            "请求auth: token: x9",
+            "password=tokenx9=",
+            "password=token: x9",
+        ] {
             assert!(!redact_text(text).contains("x9"), "{text}");
         }
         for text in ["author=x9", "é author: x9", "oauth=x9"] {

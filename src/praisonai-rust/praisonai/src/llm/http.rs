@@ -33,6 +33,9 @@ pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// time there. The others would wait for a free place, with their time limit
 /// running. So a program needs one open file for each call at the same time.
 ///
+/// A connection that nobody uses is closed after 4 seconds: many servers close
+/// theirs after 5, and a request that meets the close halfway fails.
+///
 /// It sets a connect timeout only, which belongs to the client and so to the
 /// cache key: callers bound the request itself.
 pub(crate) fn http_client(connect_timeout: Duration) -> reqwest::Result<reqwest::Client> {
@@ -50,6 +53,7 @@ pub(crate) fn http_client(connect_timeout: Duration) -> reqwest::Result<reqwest:
     let built = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         .http1_only()
+        .pool_idle_timeout(Duration::from_secs(4))
         .redirect(same_server_only())
         .build()?;
     let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());

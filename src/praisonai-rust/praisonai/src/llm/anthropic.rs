@@ -93,16 +93,7 @@ impl Wire for Messages {
             "Invalid `signature` in `thinking` block",
             "blocks in the latest assistant message cannot be modified",
         ],
-        change: |_, body| {
-            let removed = remove_thinking(body);
-            if removed {
-                tracing::warn!(
-                    "the conversation changed before earlier thinking of the model, so the \
-                     request is sent without that thinking"
-                );
-            }
-            removed
-        },
+        change: |_, body| remove_thinking(body),
     }];
 
     const SENT_ONCE_MORE: &'static [&'static str] = &[SCHEMA_FAILED];
