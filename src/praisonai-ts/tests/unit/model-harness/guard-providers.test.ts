@@ -13,6 +13,13 @@ import { GoogleProvider } from '../../../src/llm/providers/google';
 import { AISDKBackend } from '../../../src/llm/providers/ai-sdk/backend';
 import { embed, embedMany } from '../../../src/llm/embeddings';
 import { BaseLLM } from '../../../src/llm';
+import { MockLanguageModelV3 } from 'ai/test';
+import { generateText, streamText } from '../../../src/ai/generate-text';
+import { generateObject, streamObject } from '../../../src/ai/generate-object';
+import * as aiEmbed from '../../../src/ai/embed';
+import { generateImage } from '../../../src/ai/generate-image';
+import { generateSpeech, transcribe } from '../../../src/ai/speech';
+import { ImageAgent } from '../../../src/agent/image';
 import { Agent } from '../../../src/agent/simple';
 import type { LLMProvider } from '../../../src/llm/providers/types';
 
@@ -56,6 +63,14 @@ const CALLS: Array<[string, () => Promise<unknown>]> = [
     [`embed (${backend})`, () => embed('hi', { backend })],
     [`embedMany (${backend})`, () => embedMany(['hi'], { backend })],
   ]),
+  ['ai generateText', () => generateText({ model: 'gpt-4o-mini', prompt: 'hi', maxRetries: 0 })],
+  ['ai streamText', async () => drain((await streamText({ model: 'gpt-4o-mini', prompt: 'hi', maxRetries: 0 })).textStream)],
+  ['ai generateObject', () => generateObject({ model: 'gpt-4o-mini', prompt: 'hi', schema, maxRetries: 0 })],
+  ['ai streamObject', async () => drain((await streamObject({ model: 'gpt-4o-mini', prompt: 'hi', schema, maxRetries: 0 })).partialObjectStream)],
+  ['ai embed', () => aiEmbed.embed({ model: 'text-embedding-3-small', value: 'hi', maxRetries: 0 })],
+  ['ai embedMany', () => aiEmbed.embedMany({ model: 'text-embedding-3-small', values: ['hi'], maxRetries: 0 })],
+  ['ai generateImage', () => generateImage({ model: 'dall-e-3', prompt: 'hi', maxRetries: 0 })],
+  ['ImageAgent.generate', () => new ImageAgent().generate({ prompt: 'hi' })],
   ['Agent.chat', () => new Agent({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: `${origin}/v1`, verbose: false }).chat('hi')],
 ];
 
@@ -87,6 +102,30 @@ describe('allowModelRequests(false)', () => {
     allowModelRequests(false);
     await expect(call()).rejects.toBeInstanceOf(ModelRequestBlocked);
     expect(connect).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, () => Promise<unknown>]>([
+    ['generateSpeech', () => generateSpeech({ model: 'tts-1', text: 'hi' })],
+    ['transcribe', () => transcribe({ model: 'openai/whisper-1', audio: new Uint8Array(4) })],
+  ])('blocks %s before the request', async (_name, call) => {
+    // These two always call api.openai.com, so the request itself is replaced.
+    const request = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    allowModelRequests(false);
+    await expect(call()).rejects.toBeInstanceOf(ModelRequestBlocked);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('leaves a model object alone, since tests pass scripted ones', async () => {
+    const model: any = new MockLanguageModelV3({
+      doGenerate: async () => ({
+        content: [{ type: 'text', text: 'scripted' }],
+        finishReason: { unified: 'stop', raw: 'stop' },
+        usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } },
+        warnings: [],
+      }) as any,
+    });
+    allowModelRequests(false);
+    expect((await generateText({ model, prompt: 'hi' })).text).toBe('scripted');
   });
 
   it('the trap does see a request once the guard is off', async () => {

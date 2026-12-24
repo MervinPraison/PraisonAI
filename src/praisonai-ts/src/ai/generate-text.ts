@@ -7,6 +7,7 @@
 
 import type { Message } from './types';
 import { requireAISDK } from './load-ai-sdk';
+import { checkModelRequest } from '../model-harness/guard';
 import { withDevTools } from './devtools';
 import {
   fromSDKResult,
@@ -150,6 +151,7 @@ export interface StreamTextResult {
  * Resolve model string to AI SDK model instance
  */
 async function resolveModel(modelString: string) {
+  checkModelRequest(modelString);
   const sdk = await requireAISDK('aiGenerateText');
 
   // Parse provider/model format

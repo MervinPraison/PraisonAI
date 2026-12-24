@@ -5,6 +5,7 @@
  */
 
 import { requireAISDK } from './load-ai-sdk';
+import { checkModelRequest } from '../model-harness/guard';
 
 export interface GenerateImageOptions {
   /** Model to use (e.g., 'dall-e-3', 'google/imagen-3') */
@@ -49,6 +50,7 @@ export interface GenerateImageResult {
  * Resolve model string to AI SDK image model instance
  */
 async function resolveImageModel(modelString: string) {
+  checkModelRequest(modelString);
   let provider = 'openai';
   let modelId = modelString;
   

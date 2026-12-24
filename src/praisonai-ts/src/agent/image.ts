@@ -5,6 +5,7 @@
 import { type LLMProvider, type Message } from '../llm/providers';
 import { parseModelString, resolveBackend } from '../llm/backend-resolver';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import { checkModelRequest } from '../model-harness/guard';
 import { toImageUrl } from './features/media-input';
 
 export interface ImageGenerationConfig {
@@ -132,6 +133,7 @@ export class ImageAgent {
    * Generate an image (supports OpenAI GPT-image and DALL-E models)
    */
   async generate(config: ImageGenerationConfig): Promise<string[]> {
+    checkModelRequest(this.imageModel);
     if (this.verbose) {
       console.log(`[ImageAgent] Generating image: ${config.prompt}`);
     }
