@@ -59,10 +59,14 @@ def test_callback_backend_awaits_async_denial():
 
 
 @pytest.mark.parametrize("is_async", [False, True])
-def test_registry_needs_explicit_approval_from_custom_decision_object(is_async):
+def test_registry_needs_explicit_approval_from_custom_decision_object(is_async, monkeypatch):
     """A backend may return its own decision object, which is never coerced."""
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    asked = []
+
     class Backend:
         async def request_approval(self, request):
+            asked.append(request.tool_name)
             return SimpleNamespace(approved="false", scope="session", reason="")
 
     registry = ApprovalRegistry()
@@ -71,5 +75,6 @@ def test_registry_needs_explicit_approval_from_custom_decision_object(is_async):
         asyncio.run(registry.approve_async("ops", "deploy", {}, force=True))
     else:
         registry.approve_sync("ops", "deploy", {}, force=True)
+    assert asked == ["deploy"]
     assert not registry.is_already_approved("deploy", {}, "ops")
     assert not registry._is_session_scoped("ops", "deploy", {})

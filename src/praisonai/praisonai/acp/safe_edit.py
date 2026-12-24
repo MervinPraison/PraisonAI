@@ -394,6 +394,10 @@ class SafeEditPipeline:
         
         Only applies if auto_approve is True or approval_callback returns True.
         
+        An async approval_callback runs on a separate event loop while this call
+        blocks. From async code, use apropose_and_apply instead: a callback that
+        waits for the caller's own loop would never finish here.
+        
         Args:
             file_path: Path to file
             new_content: New content
@@ -409,36 +413,72 @@ class SafeEditPipeline:
             self.apply_edit(proposal.proposal_id)
         elif self.approval_callback:
             try:
-                from praisonaiagents.approval.utils import run_coroutine_safely
-                try:
-                    from praisonaiagents.approval.utils import explicit_approval
-                except ImportError:
-                    # Core 1.9.12, which the dependency floor admits, lacks
-                    # this helper. Accept only a real True there.
-                    def explicit_approval(value):
-                        return value is True
-
                 result = self.approval_callback(proposal)
                 # The constructor documents async callbacks. An un-awaited
                 # coroutine is truthy, so a denial would otherwise apply.
                 if inspect.isawaitable(result):
-                    result = run_coroutine_safely(result)
-                if isinstance(result, dict):
-                    approved = explicit_approval(result.get("approved"))
+                    from praisonaiagents.approval.utils import run_coroutine_safely
+
+                    async def wait():  # the bridge takes coroutines only
+                        return await result
+
+                    answer = run_coroutine_safely(wait())
                 else:
-                    approved = explicit_approval(result)
-                if approved:
-                    self.approve(proposal.proposal_id)
-                    self.apply_edit(proposal.proposal_id)
-                else:
-                    self.reject(proposal.proposal_id, "Rejected by callback")
+                    answer = result
+                self._apply_callback_answer(proposal, answer)
             except Exception as e:
-                logger.error(f"Approval callback failed: {e}")
-                proposal.error = str(e)
-                if proposal.status == EditStatus.PENDING:
-                    self.reject(proposal.proposal_id, f"Approval callback failed: {e}")
+                self._reject_failed_callback(proposal, e)
         
         return proposal
+
+    async def apropose_and_apply(
+        self,
+        file_path: Path,
+        new_content: str,
+        description: str,
+    ) -> EditProposal:
+        """
+        Async version of propose_and_apply.
+
+        Awaits an async approval_callback on the running event loop, so the
+        callback may wait for events delivered on that loop.
+        """
+        if self.auto_approve or not self.approval_callback:
+            return self.propose_and_apply(file_path, new_content, description)
+
+        proposal = self.propose_edit(file_path, new_content, description)
+        try:
+            answer = self.approval_callback(proposal)
+            if inspect.isawaitable(answer):
+                answer = await answer
+            self._apply_callback_answer(proposal, answer)
+        except Exception as e:
+            self._reject_failed_callback(proposal, e)
+        return proposal
+
+    def _apply_callback_answer(self, proposal: EditProposal, answer: Any) -> None:
+        """Apply the edit on an explicit approval; reject it otherwise."""
+        try:
+            from praisonaiagents.approval.utils import explicit_approval
+        except ImportError:
+            # Core 1.9.12, which the dependency floor admits, lacks this
+            # helper. Accept only a real True there.
+            def explicit_approval(value):
+                return value is True
+
+        if isinstance(answer, dict):
+            answer = answer.get("approved")
+        if explicit_approval(answer):
+            self.approve(proposal.proposal_id)
+            self.apply_edit(proposal.proposal_id)
+        else:
+            self.reject(proposal.proposal_id, "Rejected by callback")
+
+    def _reject_failed_callback(self, proposal: EditProposal, error: Exception) -> None:
+        logger.error(f"Approval callback failed: {error}")
+        proposal.error = str(error)
+        if proposal.status == EditStatus.PENDING:
+            self.reject(proposal.proposal_id, f"Approval callback failed: {error}")
     
     def format_diff_for_display(self, proposal: EditProposal) -> str:
         """

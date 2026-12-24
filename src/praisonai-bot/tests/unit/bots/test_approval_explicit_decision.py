@@ -40,6 +40,7 @@ def test_classifier_string_false_is_a_denial(monkeypatch):
         classify_with_llm("no, don't do that", "execute_command", {"command": "ls"})
     )
     assert result["approved"] is False
+    assert result["reason"] == "user declined"  # parsed, not the error fallback
 
 
 def _load_copy(module, name):
@@ -138,3 +139,8 @@ def test_gateway_resolve_requires_explicit_approval(monkeypatch, tmp_path, reque
         monkeypatch, tmp_path, {"approved": True, "allow_always": True})
     assert status == 200
     assert granted.approved is True and granted.allow_always is True
+    assert granted.scope_to_args is False
+
+    _, unclear = _resolve_over_http(
+        monkeypatch, tmp_path, {"approved": True, "allow_always": True, "scope_to_args": "maybe"})
+    assert unclear.scope_to_args is True  # never widened by a value we cannot read

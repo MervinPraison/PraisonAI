@@ -2,6 +2,7 @@
 Unit tests for ACP Safe Edit Pipeline.
 """
 
+import asyncio
 import tempfile
 import pytest
 from pathlib import Path
@@ -357,6 +358,48 @@ class TestSafeEditPipeline:
         assert asked == [proposal.proposal_id]
         assert proposal.status == EditStatus.REJECTED
         assert test_file.read_text() == "Original"
+
+    def test_sync_call_accepts_any_awaitable(self, temp_workspace):
+        """A callback may return an awaitable that is not a coroutine."""
+        class Answer:
+            def __await__(self):
+                yield from ()
+                return True
+
+        pipeline = SafeEditPipeline(
+            workspace=temp_workspace, approval_callback=lambda proposal: Answer())
+        proposal = pipeline.propose_and_apply(temp_workspace / "test.txt", "New", "Awaitable")
+        assert proposal.status == EditStatus.APPLIED
+
+    @pytest.mark.parametrize("answer, status", [
+        (True, EditStatus.APPLIED),
+        (False, EditStatus.REJECTED),
+    ])
+    def test_async_call_waits_on_the_callers_loop(self, temp_workspace, answer, status):
+        """The answer may arrive through an event on the caller's own loop."""
+        async def scenario():
+            future = asyncio.get_running_loop().create_future()
+
+            async def review(proposal):
+                asyncio.get_running_loop().call_soon(future.set_result, answer)
+                return await future
+
+            pipeline = SafeEditPipeline(workspace=temp_workspace, approval_callback=review)
+            return await asyncio.wait_for(
+                pipeline.apropose_and_apply(temp_workspace / "test.txt", "New", "Async"), 5)
+
+        assert asyncio.run(scenario()).status == status
+
+    def test_async_call_rejects_when_the_callback_fails(self, temp_workspace):
+        async def review(proposal):
+            raise RuntimeError("review service down")
+
+        pipeline = SafeEditPipeline(workspace=temp_workspace, approval_callback=review)
+        proposal = asyncio.run(
+            pipeline.apropose_and_apply(temp_workspace / "test.txt", "New", "Failing"))
+        assert proposal.status == EditStatus.REJECTED
+        assert "review service down" in proposal.error
+        assert not (temp_workspace / "test.txt").exists()
 
     @pytest.mark.parametrize("answer, status", [
         (True, EditStatus.APPLIED),

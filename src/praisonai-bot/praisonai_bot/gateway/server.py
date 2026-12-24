@@ -2663,7 +2663,8 @@ class WebSocketGateway:
                 # A standing grant is only valid together with an approval.
                 allow_always=approved and explicit_approval(body.get("allow_always", False)),
                 scope_to_agent=explicit_flag(body.get("scope_to_agent", True), True),
-                scope_to_args=explicit_flag(body.get("scope_to_args", False), False),
+                # An unrecognised value keeps the grant narrow.
+                scope_to_args=explicit_flag(body.get("scope_to_args") or False, True),
                 resolver=_resolve_operator_identity(request),
             )
 
