@@ -90,10 +90,11 @@ export class TextReader implements Reader {
 
 /**
  * Fenced code blocks (``` or ~~~), also inside lists and blockquotes. The closing
- * fence is at least as long as the opening one. An unclosed block runs to the end,
- * unless it is indented: that may be literal backticks in an indented code block.
+ * fence is at least as long as the opening one. An unclosed block runs to the end of
+ * its blockquote or of the document, unless it is indented: that may be literal
+ * backticks in an indented code block. The rules in order: quoted, closed, unclosed.
  */
-const FENCED_CODE = /^(?:[ \t>]|[-*+][ \t]|\d+[.)][ \t])*(([`~])\2{2,})(?!\2)[^`\n]*\n[\s\S]*?^[ \t>]*\1\2*[ \t]*$|^ {0,3}(?:`{3,}|~{3,})[^`\n]*\n[\s\S]*/gm;
+const FENCED_CODE = /^ {0,3}(?:> {0,4})+(([`~])\2{2,})(?!\2)[^`\n]*(?:\n(?![ >]*\1\2*[ \t\r]*$) {0,3}>[^\n]*)*(?:\n {0,3}>[ >]*\1\2*[ \t\r]*$)?|^(?:[ \t>]|[-*+][ \t]|\d+[.)][ \t])*(([`~])\4{2,})(?!\4)[^`\n]*\n[\s\S]*?^[ \t>]*\3\4*[ \t]*$|^ {0,3}(?:`{3,}|~{3,})[^`\n]*\n[\s\S]*/gm;
 
 /**
  * MarkdownReader - Markdown files

@@ -63,6 +63,24 @@ describe('MarkdownReader fenced code', () => {
     expect(doc.content).toMatch(/Title\nText\.$/);
   });
 
+  it.each([
+    ['at the end', []],
+    ['before more text', ['', '# After', '```sh', '# code', '```']],
+  ])('ends an unclosed quoted fence with its blockquote: %s', (_, rest) => {
+    const doc = parse('# Title', '> ```sh', '> echo "[code](http://in-code)"', ...rest);
+
+    expect(doc.metadata.headers).toEqual(rest.length ? ['Title', 'After'] : ['Title']);
+    expect(doc.metadata.links).toEqual([]);
+    expect(doc.content).not.toContain('code');
+  });
+
+  it('ends a quoted fence at its closing fence', () => {
+    const doc = parse('> ```sh', '> # code', '> ```', '> See [docs](http://docs).');
+
+    expect(doc.metadata.links).toEqual(['http://docs']);
+    expect(doc.content).not.toContain('code');
+  });
+
   it('does not close a fence on a shorter one', () => {
     expect(parse('~~~~', '~~~', '# code').metadata.headers).toEqual([]);
   });
