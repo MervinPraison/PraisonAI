@@ -987,6 +987,8 @@ export class Agent {
   private _lastResult: string | null = null;
   private dbAdapter?: DbAdapter;
   private sessionId: string;
+  /** Set when no name was given. It differs in every process, so nothing saved may depend on it. */
+  private _generatedName?: string;
   private runId: string;
   private messages: Array<{ role: string; content: string | null; tool_calls?: any[]; tool_call_id?: string; name?: string }> = [];
   private dbInitialized: boolean = false;
@@ -1154,7 +1156,7 @@ export class Agent {
       this.backstory = config.backstory || 'I am an AI assistant';
     }
 
-    this.name = config.name || `Agent_${Math.random().toString(36).substr(2, 9)}`;
+    this.name = config.name || (this._generatedName = `Agent_${Math.random().toString(36).substr(2, 9)}`);
     this.verbose = config.verbose ?? getEnv('PRAISON_VERBOSE') !== 'false';
     this.pretty = config.pretty ?? getEnv('PRAISON_PRETTY') === 'true';
     // `model` is the canonical name (Python parity); `llm` may be a string or an

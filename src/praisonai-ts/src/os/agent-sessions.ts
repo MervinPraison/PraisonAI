@@ -9,6 +9,11 @@
  *   to that session, so follow-up requests continue the same conversation;
  * - without one, every request gets a fresh copy and nothing is remembered.
  *
+ * With a `db`, a conversation is saved under `<agent name>:<session_id>`, so
+ * agents that share a database do not load each other's messages when a client
+ * sends them the same `session_id`. Python's MCP agent server does the same;
+ * Python's AgentOS uses the `session_id` alone.
+ *
  * Tools, hooks, knowledge, learnings, budget, approval and the model client
  * stay shared with the template. So does a memory file or a custom memory
  * store, because sharing it between conversations is what it is for.
@@ -29,6 +34,16 @@ interface SessionEntry {
     /** Settles when the last queued turn of this session is over. */
     tail: Promise<unknown>;
     pending: number;
+}
+
+/**
+ * The id a conversation is saved under. It is the same after a restart, so an
+ * agent that was given no name counts as '' and not as its generated name.
+ * `:` and `%` in a name are escaped, so two names never produce the same id.
+ */
+function savedSessionId(template: any, sessionId: string): string {
+    const name = template.name === template._generatedName ? '' : String(template.name);
+    return `${name.replace(/[%:]/g, encodeURIComponent)}:${sessionId}`;
 }
 
 export class AgentSessions {
@@ -54,7 +69,7 @@ export class AgentSessions {
 
         const key = `${this.agentId(template)}:${sessionId}`;
         const entry = this.sessions.get(key)
-            ?? { agent: forkAgent(template, sessionId), tail: Promise.resolve(), pending: 0 };
+            ?? { agent: forkAgent(template, savedSessionId(template, sessionId)), tail: Promise.resolve(), pending: 0 };
         this.sessions.delete(key);
         this.sessions.set(key, entry);
         entry.pending++;
