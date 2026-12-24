@@ -51,3 +51,24 @@ def test_a_later_section_does_not_override_a_description():
     props = build_tool_definition(search)["function"]["parameters"]["properties"]
     assert props["query"]["description"] == "What to look for."
     assert props["limit"]["description"] == "How many results to return."
+
+
+def test_an_example_nested_in_a_description_does_not_end_the_arguments():
+    def convert(date: str, zone: str = "UTC") -> str:
+        """Convert a date.
+
+        Args:
+            date (str): The date to convert.
+                Example:
+                    2024-01-31
+            zone (str): Name of the time zone.
+
+        Returns:
+            str: The converted date.
+        """
+        return ""
+
+    props = build_tool_definition(convert)["function"]["parameters"]["properties"]
+    assert props["date"]["description"] == "The date to convert."
+    assert props["zone"]["description"] == "Name of the time zone."
+    assert "str" not in _parse_docstring_args(convert.__doc__)

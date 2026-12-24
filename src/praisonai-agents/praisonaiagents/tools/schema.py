@@ -441,17 +441,24 @@ def _parse_docstring_args(docstring: Optional[str]) -> Dict[str, str]:
     if not docstring:
         return param_descriptions
 
-    param_section = re.split(r'\s*Args:\s*', docstring)
+    param_section = re.split(r'\s*Args:[^\S\n]*', docstring)
     if len(param_section) > 1:
         # The Args block ends where the next Google-style section starts, so
         # "Returns:\n    dict: ..." is not read as a parameter named "dict".
+        # A header nested in an argument's description is indented deeper.
         next_section = re.compile(
             r'(Returns?|Yields?|Raises|Examples?|Notes?|Warnings?|See Also|Attributes)\s*:\s*$')
-        for line in param_section[1].split('\n'):
-            line = line.strip()
-            if next_section.match(line):
+        args_indent = None
+        for raw_line in param_section[1].split('\n'):
+            line = raw_line.strip()
+            if not line:
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip())
+            if args_indent is None:
+                args_indent = indent
+            if indent < args_indent and next_section.match(line):
                 break
-            if line and ':' in line:
+            if ':' in line:
                 param_name, param_desc = line.split(':', 1)
                 # Google style may name the type: "city (str): Name of the city."
                 param_name = param_name.split('(', 1)[0].strip()
