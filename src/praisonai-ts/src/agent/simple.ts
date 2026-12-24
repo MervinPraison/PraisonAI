@@ -1162,7 +1162,7 @@ export class Agent {
     // Either may also be a model object, which then answers every turn itself.
     const fromModel = resolveModelInput('model', config.model);
     const fromLlm = resolveModelInput('llm', config.llm);
-    const llmConfig: LLMConfig | undefined = fromLlm.config ?? fromModel.config;
+    const llmConfig: LLMConfig | undefined = fromModel.config ?? fromLlm.config;
     const llmName = fromLlm.name;
     this._modelObject = fromModel.name ? fromModel.provider : fromLlm.provider;
     // Python parity (`Agent._resolve_default_model`): an unnamed model is

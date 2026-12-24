@@ -63,6 +63,18 @@ describe('a model object passed to Agent', () => {
     expect(named.getBackendSource()).toBe('legacy');
   });
 
+  it('gives its settings with `model`, which win over those in `llm`', () => {
+    const settings = (config: object) => {
+      const agent = new Agent({ instructions: 'x', ...config, ...quiet } as any) as any;
+      return [agent.getModel(), agent.defaultTemperature, agent.defaultMaxTokens, agent._apiKey, agent._baseURL];
+    };
+    const model = { model: 'gpt-4o', temperature: 0, maxTokens: 7, apiKey: 'a', baseURL: 'http://127.0.0.1:1/a' };
+    const llm = { model: 'gpt-4o-mini', temperature: 1, maxTokens: 9, apiKey: 'b', baseURL: 'http://127.0.0.1:1/b' };
+    expect(settings({ model, llm })).toEqual(['gpt-4o', 0, 7, 'a', 'http://127.0.0.1:1/a']);
+    expect(settings({ model: 'gpt-4o', llm })).toEqual(['gpt-4o', 1, 9, 'b', 'http://127.0.0.1:1/b']);
+    expect(settings({ model, llm: 'gpt-4o-mini' })).toEqual(['gpt-4o', 0, 7, 'a', 'http://127.0.0.1:1/a']);
+  });
+
   it('is kept when a team offers its default model', async () => {
     const agent = new Agent({ instructions: 'x', llm: new ScriptedModel(['mine']), ...quiet });
     expect(agent.applyDefaultModel('gpt-4o')).toBe(false);
