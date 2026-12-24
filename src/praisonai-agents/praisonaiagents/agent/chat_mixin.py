@@ -33,7 +33,7 @@ from .turn_lock import serial_aturn, serial_stream_turn, serial_turn
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Sentinel returned by the bounded recovery helper when its policy does not
 # apply, so callers can keep their existing error path unchanged.

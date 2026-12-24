@@ -14,7 +14,7 @@ import functools
 import typing
 import time
 import json
-import logging
+from praisonaiagents._logging import get_logger
 import asyncio
 import inspect
 import contextvars
@@ -28,7 +28,7 @@ from ..errors import PraisonAIError, ToolExecutionError
 from ..config.feature_configs import DEFAULT_TOOL_OUTPUT_LIMIT
 from ..llm._helpers import tool_parse_error_message  # noqa: F401 - re-exported for chat_mixin
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 _PLUGIN_MANAGER_MODULE = "praisonaiagents.plugins.manager"
