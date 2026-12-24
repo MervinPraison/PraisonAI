@@ -231,8 +231,8 @@ function evaluateCondition(condition: string, context: any): boolean {
     // Create a safe evaluation context
     const evalContext = {
       context,
-      result: completed[completed.length - 1]?.output,
       ...context?.metadata,
+      result: completed[completed.length - 1]?.output,
       input: context?.input
     };
 
