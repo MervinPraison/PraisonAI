@@ -43,7 +43,7 @@ class AutoRagConfig:
     
     top_k: int = 5
     hybrid: bool = False
-    rerank: bool = False
+    rerank: Optional[bool] = None  # None: the agent's own retrieval settings decide
     
     include_citations: bool = True
     citations_mode: str = "append"  # append, hidden, none
@@ -88,7 +88,7 @@ class AutoRagConfig:
             "retrieval_policy": policy,
             "top_k": data.get("top_k", 5),
             "hybrid": data.get("hybrid", False),
-            "rerank": data.get("rerank", False),
+            "rerank": data.get("rerank"),
             "include_citations": data.get("include_citations", True),
             "max_context_tokens": data.get("max_context_tokens", 4000),
             "auto_min_length": data.get("auto_min_length", 10),
@@ -338,9 +338,7 @@ class AutoRagAgent:
                 query=message,
                 top_k=top_k or self.config.top_k,
                 hybrid=hybrid if hybrid is not None else self.config.hybrid,
-                # Off is only this config's default: leave the choice to the
-                # agent's own retrieval settings unless rerank was asked for.
-                rerank=rerank if rerank is not None else (self.config.rerank or None),
+                rerank=rerank if rerank is not None else self.config.rerank,
                 user_id=effective_user_id,
             )
             

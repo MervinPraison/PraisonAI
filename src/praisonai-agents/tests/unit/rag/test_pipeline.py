@@ -289,7 +289,7 @@ class TestRAGPipeline:
         assert result.metadata["reranked"] is rerank
 
     @pytest.mark.parametrize("config, call, sent", [
-        ({}, {}, None), ({"rerank": True}, {}, True), ({}, {"rerank": False}, False),
+        ({}, {}, None), ({"rerank": True}, {}, True), ({}, {"rerank": False}, False), ({"rerank": False}, {}, False),
     ])
     def test_auto_rag_agent_keeps_the_backend_rerank_default(self, config, call, sent):
         from praisonaiagents.agents.auto_rag_agent import AutoRagAgent
@@ -298,6 +298,20 @@ class TestRAGPipeline:
         agent = MagicMock(rag=rag)
         AutoRagAgent(agent=agent, retrieval_policy="always", **config).chat("q", **call)
         assert knowledge.search.call_args.kwargs.get("rerank") is sent
+
+    @pytest.mark.parametrize("config, reranked", [({}, True), ({"rerank": False}, False)])
+    @pytest.mark.parametrize("load", [False, True])
+    def test_auto_rag_agent_can_turn_the_local_reranker_off(self, config, reranked, load):
+        from praisonaiagents.agents.auto_rag_agent import AutoRagAgent, AutoRagConfig
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        knowledge, reranker = MagicMock(), MagicMock()
+        knowledge.search.return_value = [{"text": "r", "score": 0.9, "metadata": {}}]
+        rag = RAG(knowledge=knowledge, config=RAGConfig(rerank=True), reranker=reranker)
+        settings = AutoRagConfig.from_dict(config) if load else AutoRagConfig(**config)
+        AutoRagAgent(agent=MagicMock(rag=rag), config=settings).chat("q", force_retrieval=True)
+        assert reranker.rerank.called is reranked
 
     def test_backend_rerank_requests_a_wider_pool(self):
         from praisonaiagents.rag.pipeline import RAG
