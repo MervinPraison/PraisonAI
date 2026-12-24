@@ -14,6 +14,7 @@ import {
 } from './types';
 import { getEnv } from '../../openaiClientOptions';
 import { isLocalServerProvider, resolveLocalServer } from '../../local-server';
+import { withFinishReasons } from '../../sse';
 import { getAISDKVersion } from './version';
 import { createNvidiaNimProvider, toNvidiaNimModelId } from './nvidia-nim';
 
@@ -236,6 +237,11 @@ export async function createAISDKProvider(
     );
   }
   
+  // Other packages may not take a fetch option.
+  if (/^@(?:ai-sdk|openrouter)\//.test(providerInfo.package)) {
+    options = { ...options, fetch: withFinishReasons(options?.fetch) };
+  }
+
   // Dynamically import the provider package
   try {
     if (resolved === 'nvidia-nim') {

@@ -16,6 +16,8 @@ import { isSchemaObject, toJsonSchema } from '../../schema/to-json-schema';
 import { BaseProvider } from './base';
 import { checkModelRequest } from '../../model-harness/guard';
 import { cutObjectError, readStreamChunk, untilFinished } from '../answer-outcome';
+import { createChat } from '../chat-request';
+import { ToolCallCollector } from '../tool-call-collector';
 import type {
   ProviderConfig,
   GenerateTextOptions,
@@ -26,7 +28,6 @@ import type {
   GenerateObjectResult,
   Message,
   ToolDefinition,
-  ToolCall,
 } from './types';
 
 export class OpenAIProvider extends BaseProvider {
@@ -59,13 +60,14 @@ export class OpenAIProvider extends BaseProvider {
         this.modelId,
         options.temperature ?? 0.7,
         Boolean(tools?.length),
-        hasCustomSampling
+        hasCustomSampling,
+        this.client.baseURL
       );
       const tokenLimit = openaiTokenLimitParam(this.modelId, options.maxTokens);
       const reasoningActive =
         'max_completion_tokens' in openaiTokenLimitParam(this.modelId, 1) &&
         (sampling.reasoning_effort as string | undefined) !== 'none';
-      const response = await this.client.chat.completions.create({
+      const response = await createChat(this.client, {
         model: this.modelId,
         messages: this.formatMessages(options.messages),
         ...sampling,
@@ -116,10 +118,10 @@ export class OpenAIProvider extends BaseProvider {
         if (tools?.length) assertChatToolsSupported(self.modelId, self.client.baseURL);
         let stream: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
         try {
-          stream = await self.client.chat.completions.create({
+          stream = await createChat(self.client, {
             model: self.modelId,
             messages: self.formatMessages(options.messages),
-            ...openaiSamplingParams(self.modelId, options.temperature ?? 0.7, Boolean(tools?.length)),
+            ...openaiSamplingParams(self.modelId, options.temperature ?? 0.7, Boolean(tools?.length), false, self.client.baseURL),
             ...openaiTokenLimitParam(self.modelId, options.maxTokens),
             tools,
             tool_choice: options.toolChoice as any,
@@ -146,11 +148,7 @@ export class OpenAIProvider extends BaseProvider {
           return;
         }
 
-        const toolCalls: ToolCall[] = [];
-        const indexedCalls = new Map<number, ToolCall>();
-        const identifiedCalls = new Map<string, ToolCall>();
-        let activeCall: ToolCall | undefined;
-        let activeIndex: number | undefined;
+        const toolCalls = new ToolCallCollector();
         let usageSent = false;
         let latestUsage: StreamChunk['usage'];
         
@@ -164,33 +162,7 @@ export class OpenAIProvider extends BaseProvider {
             yield { text: delta.content };
           }
           
-          if (delta?.tool_calls) {
-            for (const tc of delta.tool_calls) {
-              const index = tc.index ?? undefined;
-              const indexed = index === undefined ? undefined : indexedCalls.get(index);
-              const fallback = indexed ?? (index === undefined || activeIndex === undefined ? activeCall : undefined);
-              let call = tc.id ? identifiedCalls.get(tc.id) : undefined;
-              if (!call && fallback && (!tc.id || !fallback.id || tc.id === fallback.id)) {
-                call = fallback;
-              }
-              if (!call) {
-                call = { id: '', type: 'function', function: { name: '', arguments: '' } };
-                toolCalls.push(call);
-              }
-              if (call !== activeCall) activeIndex = undefined;
-              if (index !== undefined) {
-                indexedCalls.set(index, call);
-                activeIndex = index;
-              }
-              activeCall = call;
-              if (tc.id) {
-                call.id = tc.id;
-                identifiedCalls.set(tc.id, call);
-              }
-              if (tc.function?.name) call.function.name = tc.function.name;
-              if (tc.function?.arguments) call.function.arguments += tc.function.arguments;
-            }
-          }
+          for (const piece of delta?.tool_calls ?? []) toolCalls.add(piece);
           
           const finishReason = chunk.choices[0]?.finish_reason;
           if (!usageSent && chunk.usage) {
@@ -204,10 +176,7 @@ export class OpenAIProvider extends BaseProvider {
           const usage = !usageSent && hasTerminalUsage ? latestUsage : undefined;
           if (usage) usageSent = true;
           if (finishReason) {
-            // Keep protocol index order when every call has a distinct index.
-            const ordered = indexedCalls.size === toolCalls.length && new Set(indexedCalls.values()).size === toolCalls.length
-              ? [...indexedCalls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call)
-              : toolCalls;
+            const ordered = toolCalls.list();
             yield {
               finishReason,
               toolCalls: ordered.length > 0 ? ordered : undefined,
@@ -226,7 +195,7 @@ export class OpenAIProvider extends BaseProvider {
 
   async generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
     return this.withRetry(async () => {
-      const response = await this.client.chat.completions.create({
+      const response = await createChat(this.client, {
         model: this.modelId,
         messages: this.formatMessages(options.messages),
         ...openaiSamplingParams(this.modelId, options.temperature ?? 0.7),
@@ -244,13 +213,13 @@ export class OpenAIProvider extends BaseProvider {
       }, { signal: options.signal });
 
       const choice = response.choices[0];
-      const content = choice.message.content || '{}';
-      if (choice.finish_reason === 'length') throw cutObjectError(choice.message.content || '');
+      const content = choice.message.content || (choice.finish_reason === 'length' ? '' : '{}');
       
       let parsed: T;
       try {
         parsed = JSON.parse(content);
       } catch (e) {
+        if (choice.finish_reason === 'length') throw cutObjectError(content);
         throw new Error(`Failed to parse JSON response: ${content}`);
       }
 

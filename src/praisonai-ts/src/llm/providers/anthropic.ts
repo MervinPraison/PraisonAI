@@ -17,6 +17,7 @@ import type {
 } from './types';
 import { getEnv } from '../openaiClientOptions';
 import { cutObjectError, readStreamChunk, untilFinished } from '../answer-outcome';
+import { readEventData } from '../sse';
 
 const CLAUDE_NO_SAMPLING_RE = /^claude-(?:(?:sonnet|opus)-)?5(?:$|[.-])/i;
 
@@ -165,91 +166,78 @@ export class AnthropicProvider extends BaseProvider {
           return response;
         }, undefined, options.signal);
 
-        const reader = response.body?.getReader();
-        if (!reader) throw new Error('No response body');
-
-        const decoder = new TextDecoder();
-        let buffer = '';
         const toolCalls: ToolCall[] = [];
         let currentToolCall: Partial<ToolCall> | null = null;
         let inputTokens = 0;
         let outputTokens: number | undefined;
         let stopReason: string | null = null;
+        let finished = false;
+        const finalChunk = (): StreamChunk => ({
+          finishReason: self.mapStopReason(stopReason),
+          toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+          usage: outputTokens !== undefined ? {
+            promptTokens: inputTokens,
+            completionTokens: outputTokens,
+            totalTokens: inputTokens + outputTokens,
+          } : undefined,
+        });
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-
-          for (const line of lines) {
-            if (!line.startsWith('data: ')) continue;
-            const data = line.slice(6);
-            if (data === '[DONE]') continue;
-
-            try {
-              const event = JSON.parse(data);
-              
-              if (event.type === 'error') {
-                throw Object.assign(new Error(event.error?.message || 'Anthropic API error'), {
-                  status: STREAM_ERROR_STATUS[event.error?.type],
-                  type: event.error?.type,
-                });
-              } else if (event.type === 'message_start') {
-                inputTokens = event.message?.usage?.input_tokens ?? 0;
-                outputTokens = event.message?.usage?.output_tokens;
-              } else if (event.type === 'content_block_delta') {
-                if (event.delta?.type === 'text_delta') {
-                  const text = event.delta.text;
-                  if (options.onToken) options.onToken(text);
-                  yield { text };
-                } else if (event.delta?.type === 'input_json_delta') {
-                  if (currentToolCall) {
-                    currentToolCall.function!.arguments += event.delta.partial_json;
-                  }
-                }
-              } else if (event.type === 'content_block_start') {
-                if (event.content_block?.type === 'tool_use') {
-                  currentToolCall = {
-                    id: event.content_block.id,
-                    type: 'function',
-                    function: {
-                      name: event.content_block.name,
-                      arguments: '',
-                    },
-                  };
-                }
-              } else if (event.type === 'content_block_stop') {
+        for await (const data of readEventData(response)) {
+          try {
+            const event = JSON.parse(data);
+            
+            if (event.type === 'error') {
+              throw Object.assign(new Error(event.error?.message || 'Anthropic API error'), {
+                status: STREAM_ERROR_STATUS[event.error?.type],
+                type: event.error?.type,
+              });
+            } else if (event.type === 'message_start') {
+              inputTokens = event.message?.usage?.input_tokens ?? 0;
+              outputTokens = event.message?.usage?.output_tokens;
+            } else if (event.type === 'content_block_delta') {
+              if (event.delta?.type === 'text_delta') {
+                const text = event.delta.text;
+                if (options.onToken) options.onToken(text);
+                yield { text };
+              } else if (event.delta?.type === 'input_json_delta') {
                 if (currentToolCall) {
-                  // A tool without parameters streams no JSON at all.
-                  currentToolCall.function!.arguments ||= '{}';
-                  toolCalls.push(currentToolCall as ToolCall);
-                  currentToolCall = null;
+                  currentToolCall.function!.arguments += event.delta.partial_json;
                 }
-              } else if (event.type === 'message_delta') {
-                // These counts are cumulative across message_delta events.
-                inputTokens = event.usage?.input_tokens ?? inputTokens;
-                outputTokens = event.usage?.output_tokens ?? outputTokens;
-                stopReason = event.delta?.stop_reason ?? stopReason;
-              } else if (event.type === 'message_stop') {
-                yield {
-                  finishReason: self.mapStopReason(stopReason),
-                  toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-                  usage: outputTokens !== undefined ? {
-                    promptTokens: inputTokens,
-                    completionTokens: outputTokens,
-                    totalTokens: inputTokens + outputTokens,
-                  } : undefined,
+              }
+            } else if (event.type === 'content_block_start') {
+              if (event.content_block?.type === 'tool_use') {
+                currentToolCall = {
+                  id: event.content_block.id,
+                  type: 'function',
+                  function: {
+                    name: event.content_block.name,
+                    arguments: '',
+                  },
                 };
               }
-            } catch (e) {
-              // Skip malformed JSON
-              if (!(e instanceof SyntaxError)) throw e;
+            } else if (event.type === 'content_block_stop') {
+              if (currentToolCall) {
+                // A tool without parameters streams no JSON at all.
+                currentToolCall.function!.arguments ||= '{}';
+                toolCalls.push(currentToolCall as ToolCall);
+                currentToolCall = null;
+              }
+            } else if (event.type === 'message_delta') {
+              // These counts are cumulative across message_delta events.
+              inputTokens = event.usage?.input_tokens ?? inputTokens;
+              outputTokens = event.usage?.output_tokens ?? outputTokens;
+              stopReason = event.delta?.stop_reason ?? stopReason;
+            } else if (event.type === 'message_stop') {
+              finished = true;
+              yield finalChunk();
             }
+          } catch (e) {
+            // Skip malformed JSON
+            if (!(e instanceof SyntaxError)) throw e;
           }
         }
+        // Some gateways leave out message_stop. Without a stop reason the answer was cut.
+        if (stopReason && !finished) yield finalChunk();
       },
     }, readStreamChunk, options.signal);
   }
@@ -291,11 +279,12 @@ export class AnthropicProvider extends BaseProvider {
         }
       }
 
-      if (this.mapStopReason(data.stop_reason) === 'length') throw cutObjectError(text);
+      const cut = this.mapStopReason(data.stop_reason) === 'length';
 
       // Extract JSON from response
       const jsonMatch = text.match(/\{[\s\S]*\}/);
       if (!jsonMatch) {
+        if (cut) throw cutObjectError(text);
         throw new Error(`No JSON found in response: ${text}`);
       }
 
@@ -303,6 +292,7 @@ export class AnthropicProvider extends BaseProvider {
       try {
         parsed = JSON.parse(jsonMatch[0]);
       } catch (e) {
+        if (cut) throw cutObjectError(text);
         throw new Error(`Failed to parse JSON: ${jsonMatch[0]}`);
       }
 

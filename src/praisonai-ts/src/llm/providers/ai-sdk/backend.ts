@@ -600,7 +600,10 @@ function streamFailure(
     return withPartialText(new AISDKError('Request timed out', 'TIMEOUT', true, error), partialText);
   }
   if (error instanceof ModelAnswerError) return error;
-  if (partialText && isDroppedConnection(error)) return incompleteAnswerError(partialText, error);
+  // The second is what recent OpenAI-compatible packages say of a stream that just stops.
+  if ((partialText && isDroppedConnection(error)) || /ended without a finish reason/i.test(errorMessage(error))) {
+    return incompleteAnswerError(partialText, error);
+  }
   return withPartialText(classifyError(error), partialText);
 }
 

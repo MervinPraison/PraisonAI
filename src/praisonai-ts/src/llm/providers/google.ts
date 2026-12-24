@@ -18,6 +18,7 @@ import type {
 } from './types';
 import { getEnv } from '../openaiClientOptions';
 import { cutObjectError, readStreamChunk, untilFinished } from '../answer-outcome';
+import { readEventData } from '../sse';
 
 /** Finish reasons that mean Gemini withheld the answer. */
 const BLOCKED_REASONS = new Set(['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY']);
@@ -141,70 +142,52 @@ export class GoogleProvider extends BaseProvider {
           return response;
         }, undefined, options.signal);
 
-        const reader = response.body?.getReader();
-        if (!reader) throw new Error('No response body');
-
-        const decoder = new TextDecoder();
-        let buffer = '';
         const toolCalls: ToolCall[] = [];
         let usage: TokenUsage | undefined;
         let usageSent = false;
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-
-          for (const line of lines) {
-            if (!line.startsWith('data: ')) continue;
-            const data = line.slice(6);
-            if (data === '[DONE]') continue;
-
-            try {
-              const event = JSON.parse(data);
-              if (event.error) {
-                throw Object.assign(new Error(event.error.message || 'Google API error'), { status: event.error.code });
-              }
-              const candidate = event.candidates?.[0];
-              const usageMetadata: GeminiUsageMetadata | undefined = event.usageMetadata;
-              if (!usageSent && usageMetadata) {
-                usage = self.mapUsage(usageMetadata);
-              }
-              
-              for (const part of candidate?.content?.parts || []) {
-                if (part.text && !part.thought) {
-                  if (options.onToken) options.onToken(part.text);
-                  yield { text: part.text };
-                } else if (part.functionCall) {
-                  toolCalls.push({
-                    id: `call_${Math.random().toString(36).substr(2, 9)}`,
-                    type: 'function',
-                    function: {
-                      name: part.functionCall.name,
-                      arguments: JSON.stringify(part.functionCall.args || {}),
-                    },
-                    thoughtSignature: part.thoughtSignature,
-                  });
-                }
-              }
-              
-              const blockReason = event.promptFeedback?.blockReason;
-              if (candidate?.finishReason || blockReason) {
-                const terminalUsage = !usageSent && usageMetadata ? usage : undefined;
-                if (terminalUsage) usageSent = true;
-                yield {
-                  finishReason: self.mapFinishReason(candidate?.finishReason, blockReason),
-                  toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-                  usage: terminalUsage,
-                };
-              }
-            } catch (e) {
-              // Skip malformed JSON
-              if (!(e instanceof SyntaxError)) throw e;
+        for await (const data of readEventData(response)) {
+          try {
+            const event = JSON.parse(data);
+            if (event.error) {
+              throw Object.assign(new Error(event.error.message || 'Google API error'), { status: event.error.code });
             }
+            const candidate = event.candidates?.[0];
+            const usageMetadata: GeminiUsageMetadata | undefined = event.usageMetadata;
+            if (!usageSent && usageMetadata) {
+              usage = self.mapUsage(usageMetadata);
+            }
+            
+            for (const part of candidate?.content?.parts || []) {
+              if (part.text && !part.thought) {
+                if (options.onToken) options.onToken(part.text);
+                yield { text: part.text };
+              } else if (part.functionCall) {
+                toolCalls.push({
+                  id: `call_${Math.random().toString(36).substr(2, 9)}`,
+                  type: 'function',
+                  function: {
+                    name: part.functionCall.name,
+                    arguments: JSON.stringify(part.functionCall.args || {}),
+                  },
+                  thoughtSignature: part.thoughtSignature,
+                });
+              }
+            }
+            
+            const blockReason = event.promptFeedback?.blockReason;
+            if (candidate?.finishReason || blockReason) {
+              const terminalUsage = !usageSent && usageMetadata ? usage : undefined;
+              if (terminalUsage) usageSent = true;
+              yield {
+                finishReason: self.mapFinishReason(candidate?.finishReason, blockReason),
+                toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+                usage: terminalUsage,
+              };
+            }
+          } catch (e) {
+            // Skip malformed JSON
+            if (!(e instanceof SyntaxError)) throw e;
           }
         }
         if (!usageSent && usage) yield { usage };
@@ -248,12 +231,11 @@ export class GoogleProvider extends BaseProvider {
         if (part.text && !part.thought) text += part.text;
       }
 
-      if (candidate?.finishReason === 'MAX_TOKENS') throw cutObjectError(text);
-
       let parsed: T;
       try {
         parsed = JSON.parse(text);
       } catch (e) {
+        if (candidate?.finishReason === 'MAX_TOKENS') throw cutObjectError(text);
         // Try to extract JSON from text
         const jsonMatch = text.match(/\{[\s\S]*\}/);
         if (!jsonMatch) throw new Error(`No JSON found: ${text}`);

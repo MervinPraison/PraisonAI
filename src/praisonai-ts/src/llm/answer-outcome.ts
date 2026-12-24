@@ -9,6 +9,9 @@
  * | The caller aborted the request      | An error with code `CANCELLED`                         |
  * | The provider reported an error      | That error, with the provider's own message            |
  *
+ * A stream that an OpenAI-compatible server closes with `[DONE]` is finished, also
+ * without a finish reason: it is reported as `stop` or `tool_calls`.
+ *
  * Every error raised after text had arrived carries it as `partialText`.
  */
 
