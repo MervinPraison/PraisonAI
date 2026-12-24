@@ -53,13 +53,13 @@ _WINNER_RE = re.compile(
 
 def _parse_winner(value: str, agent_a_name: str, agent_b_name: str) -> str:
     """Map the judge's winner text to "agent_a", "agent_b" or "tie"."""
-    def plain(s: str) -> str:
-        return re.sub(r"[*`\[\]\"]", "", s).strip().lower()
+    def plain(s: Optional[str]) -> str:
+        return re.sub(r"[*`\[\]\"]", "", s or "").strip().lower()
 
     text = plain(value)
     names = [plain(agent_a_name), plain(agent_b_name)]
     # An agent's own name may contain "both" or "Output A"; settle it first.
-    if not _WINNER_RE.fullmatch(text) and names[0] != names[1] and text in names:
+    if text and not _WINNER_RE.fullmatch(text) and names[0] != names[1] and text in names:
         return "agent_a" if text == names[0] else "agent_b"
     for name in names:
         text = text.replace(f"({name})", "")

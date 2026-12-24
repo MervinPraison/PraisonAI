@@ -148,6 +148,11 @@ class TestComparisonParsing:
     def test_winner(self, text, expected):
         assert _judge(f"Overall Winner: {text}")["winner"] == expected
 
+    @pytest.mark.parametrize("names", [(None, None), (None, "detailed")])
+    def test_unnamed_agents(self, names):
+        assert _judge("Overall Winner: A\nConfidence: 8", names=names)["winner"] == "agent_a"
+        assert _judge("Overall Winner:", names=names)["winner"] == "tie"
+
     def test_winner_name_is_not_read_as_a_label_or_tie(self):
         names = ("agent_beta", "Katie")
         assert _judge("Overall Winner: agent_beta", names=names)["winner"] == "agent_a"
