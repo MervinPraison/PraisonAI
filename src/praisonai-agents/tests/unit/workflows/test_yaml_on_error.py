@@ -258,3 +258,11 @@ def test_on_error_on_a_container_step_is_not_dropped_silently(monkeypatch, steps
     messages = _warnings(monkeypatch)
     _parse(steps)
     assert len(messages) == 1 and f"'{form}'" in messages[0] and advice in messages[0]
+
+
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+def test_repeat_starts_from_the_input_again_after_a_failed_iteration(monkeypatch, async_mode):
+    calls = _second_call_fails(monkeypatch)
+    _run(_parse("  - agent: worker\n    repeat: {until: never, max_iterations: 4}\n"
+                "    on_error: continue\n"), async_mode)
+    assert calls == ["go", "answer 1", "go", "answer 3"]
