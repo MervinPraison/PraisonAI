@@ -455,7 +455,7 @@ def _mask_url_password(match) -> str:
     opened = re.search(r"(?:\A|\W)[A-Za-z]{0,2}'([^'\n]*)\Z", text[max(0, match.start() - 200):match.start()])
     end = opened and re.search(r"'(?!\w)" if re.fullmatch(r"[\w+.:-]*", opened[1]) else r"'(?=[^\w@])",
                                user + ":" + password)
-    if password == _REDACTED:
+    if (password + "@").startswith(_REDACTED + "@"):  # masked already
         return match[0]
     if end:  # The text around the URL is in single quotes: the URL ends at the closing one.
         password, at, _ = password[:max(0, end.start() - len(user) - 1)].rpartition("@")

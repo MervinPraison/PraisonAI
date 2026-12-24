@@ -394,7 +394,7 @@ def test_redact_outbound_masks_jwts_and_url_passwords(text, expected):
     "http://localhost:8080 and me@example.com", "[a](http://h:8080)(mailto:me@example.com)",
     "'http://h:8080',me@example.com", f"'postgres://bob:{FAKE}',me@example.com", "'http://h',b:c@example.com",
     "postgres://" + "u:***@h", "postgres://" + "u:...@h", "postgres://" + "u:$PW@h", "https://" + "x:$1@h", "https://" + "x:$TOKEN_V2@h", "postgres://" + "u:$db_pw@h",
-    "[f'http://h:{port}','me@example.com']", "postgres://" + "u:@h",
+    "[f'http://h:{port}','me@example.com']", "postgres://" + "u:[REDACTED]@db,me@example.com", "postgres://" + "u:@h",
     "postgresql://" + "%(user)s:%(password)s@%(host)s/%(db)s", "postgres://" + "u:\u2026@h", "postgres://" + "u:---@h",
     "{'site':'see http://example.com','mail':'me@example.com'}", "'DB=postgres://'+user+':'+password+'@'+host",
     r"See http://example.com:\nme@example.com", "ssh://git@example.com:22,me@example.com",
