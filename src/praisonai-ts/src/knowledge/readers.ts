@@ -97,6 +97,7 @@ export class TextReader implements Reader {
 function findFencedCode(lines: string[]): boolean[] {
     const quoteDepth = (prefix: string) => prefix.split('>').length - 1;
     const isCode = lines.map(() => false);
+    const unclosed = new Set<string>(); // Do not search the whole document again for these
 
     for (let start = 0; start < lines.length; start++) {
         const open = lines[start].match(/^((?:[ \t>]|[-*+][ \t]|\d+[.)][ \t])*)(`{3,}(?=[^`]*$)|~{3,})/);
@@ -104,6 +105,8 @@ function findFencedCode(lines: string[]): boolean[] {
         const [, prefix, fence] = open;
         const depth = quoteDepth(prefix);
         const literal = !/^(?: {0,3}>)* {0,4}$/.test(prefix) || (depth === 0 && prefix.length > 3);
+
+        if (literal && unclosed.has(depth + fence)) continue;
 
         let end = start + 1;
         let closed = false;
@@ -113,7 +116,10 @@ function findFencedCode(lines: string[]): boolean[] {
             const run = text.trimEnd();
             closed = quoteDepth(inner) === depth && run.length >= fence.length && run === fence[0].repeat(run.length);
         }
-        if (!closed && literal) continue;
+        if (!closed && literal) {
+            if (end === lines.length) unclosed.add(depth + fence);
+            continue;
+        }
         isCode.fill(true, start, end);
         start = end - 1;
     }
