@@ -209,20 +209,20 @@ def _auto_start_services(console, host: str) -> bool:
 
 
 def _load_bundled_dashboard_app():
-    """Load the ``app`` from the bundled ``ui_dashboard/default_app.py`` preset.
+    """Build the ``app`` from the ``dashboard`` row of the UI preset registry.
 
     Makes the bundled 9-page unified dashboard preset the single source of
     truth for ``praisonai unified`` (aiui mode) rather than a divergent
-    hardcoded page list. Returns ``None`` if the preset cannot be loaded so the
+    hardcoded page list. Returns ``None`` if the preset cannot be built so the
     caller can fall back to the in-process host defaults.
     """
-    import importlib
-
     try:
-        module = importlib.import_module("praisonai.ui_dashboard.default_app")
+        from praisonai.integration.host_app import build_ui_app
+        from praisonai.ui.presets import get_preset
+
+        return build_ui_app(get_preset("dashboard"))
     except Exception:
         return None
-    return getattr(module, "app", None)
 
 
 def _run_aiui_dashboard(port: int, host: str, console) -> bool:

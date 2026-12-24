@@ -292,16 +292,11 @@ def test_view_without_aiui_gives_install_hint(traces_dir, monkeypatch):
 
 
 def test_replay_preset_targets_the_replay_page():
-    import ast
-
     from praisonai.cli.commands.replay import _replay_app_path
+    from praisonai.ui.presets import PRESETS
 
-    tree = ast.parse(_replay_app_path().read_text())
-    pages = [
-        kw.value for node in ast.walk(tree) if isinstance(node, ast.Call)
-        for kw in node.keywords if kw.arg == "pages"
-    ]
-    assert pages and ast.literal_eval(pages[0]) == ["replay"]
+    assert _replay_app_path().exists()
+    assert PRESETS["replay"].pages == ["replay"]
 
 
 def test_view_stops_the_server_when_the_cli_exits():
