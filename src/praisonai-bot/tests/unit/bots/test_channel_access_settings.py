@@ -273,3 +273,37 @@ def test_schema_accepts_admin_users_forms(value):
     channel = ChannelConfigSchema(admin_users=value, user_allowed_commands=[])
     assert "7" in build_command_access_policy(channel).admin_users
     assert channel.user_allowed_commands == ""
+
+
+def test_reloading_a_changed_file_applies_the_new_settings(tmp_path):
+    import yaml
+    from praisonaiagents import Agent
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    path = tmp_path / "gateway.yaml"
+
+    def write(away, **channel):
+        path.write_text(yaml.safe_dump({
+            "access_groups": {"away": away},
+            "agents": {"default": {"instructions": "x"}},
+            "channels": {"telegram": {"token": "t", "routes": {"default": "default"},
+                                      "blocklist": ["group:away"], **channel}},
+        }))
+
+    gateway = WebSocketGateway(host="127.0.0.1", port=8899)
+    gateway._agents["default"] = Agent(name="a", instructions="x")
+
+    async def run():
+        with patch.object(gateway, "_run_bot_safe", new=AsyncMock()):
+            write(["2"])
+            gateway._loaded_config = gateway.load_gateway_config(str(path))
+            await gateway.start_channels(gateway._loaded_config["channels"])
+            write(["2", "9"], admin_users=[7])
+            await gateway.reload_config(str(path))
+        for task in gateway._channel_tasks.values():
+            task.cancel()
+
+    asyncio.run(run())
+    bot = gateway._channel_bots["telegram"]
+    assert bot.fire_message_received(_message("9"))["drop"]
+    assert bot.command_denial("7", "learn") is None and bot.command_denial("1", "learn")
