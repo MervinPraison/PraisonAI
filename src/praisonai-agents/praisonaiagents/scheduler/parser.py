@@ -57,7 +57,7 @@ _EVERY_INTERVAL_RE = re.compile(
     r"^every\s+(?:(\d+)\s*)?("
     + "|".join(sorted(_EVERY_UNITS, key=len, reverse=True))
     + r")$",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 # Relative one-shot: "in 20 minutes", "in 5 mins", "in 2 days" -- same units
 # as the "every ..." form.
@@ -65,7 +65,7 @@ _RELATIVE_RE = re.compile(
     r"^in\s+(\d+)\s*("
     + "|".join(sorted(_EVERY_UNITS, key=len, reverse=True))
     + r")$",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 
 

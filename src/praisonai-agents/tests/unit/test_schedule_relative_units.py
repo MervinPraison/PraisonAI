@@ -33,6 +33,16 @@ def test_relative_one_shot_units(expr, seconds):
     assert before + timedelta(seconds=seconds) <= at <= after + timedelta(seconds=seconds)
 
 
-def test_relative_unknown_unit_still_rejected():
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "in 5 fortnights",
+        # Non-ASCII letters that case-fold onto an ASCII unit are not units.
+        "in 5 \u017fecs",
+        "in 5 m\u0130ns",
+        "every 5 \u017fecs",
+    ],
+)
+def test_relative_unknown_unit_still_rejected(expr):
     with pytest.raises(ValueError):
-        parse_schedule("in 5 fortnights")
+        parse_schedule(expr)
