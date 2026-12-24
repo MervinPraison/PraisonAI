@@ -2766,14 +2766,13 @@ export class Agent {
     // drift away from the turn machinery as entry points are added. A turn
     // that throws leaves the previous result in place rather than clearing it.
     const link = linkAbortSignal(signal ?? this.signal);
-    const unmute = this.verbose ? undefined : Logger.mute();
     try {
-      const result = await this.runTurnUnrecorded(prompt, previousResult, onToken, link.signal, onEvent, options);
+      const result = await Logger.duringRun(this.verbose, () =>
+        this.runTurnUnrecorded(prompt, previousResult, onToken, link.signal, onEvent, options));
       this._lastResult = result;
       return result;
     } finally {
       link.unlink();
-      unmute?.();
     }
   }
 
