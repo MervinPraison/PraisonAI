@@ -1,0 +1,78 @@
+/**
+ * `guardrails`: checking a task's answer before it counts.
+ *
+ * Port of `praisonaiagents/task/task.py::_process_guardrail` and
+ * `agents.py::_apply_task_guardrail`. A check function answers
+ * `[true, replacement?]` or `[false, reason]`; a string is a rule judged by a
+ * model. Anything that is not a clear yes is a no: a check that throws, or
+ * returns something else, rejects the answer.
+ */
+
+import type { Task, TaskOutput } from '../types';
+import { buildTaskOutput } from './task-output';
+
+const REJECTED = 'Guardrail validation failed';
+
+function readVerdict(value: unknown): [boolean, unknown] {
+    if (Array.isArray(value)) {
+        const [ok, payload] = value;
+        return ok ? [true, payload] : [false, payload || REJECTED];
+    }
+    if (typeof value === 'boolean') return value ? [true, undefined] : [false, REJECTED];
+    // Python's GuardrailResult, and the result this SDK's own Guardrail returns.
+    if (typeof value === 'object' && value !== null) {
+        const v = value as Record<string, unknown>;
+        if (typeof v.success === 'boolean') return v.success ? [true, v.result] : [false, v.error || REJECTED];
+        if (typeof v.status === 'string') return v.status === 'passed' ? [true, v.modifiedContent] : [false, v.message || REJECTED];
+    }
+    return [false, 'Guardrail validation error: a guardrail must return [passed, valueOrReason]'];
+}
+
+/**
+ * Judge `output` with the task's guardrail.
+ *
+ * @param judge - the model for a string guardrail. Without it a string cannot
+ *   be judged and passes, which only happens when a caller runs it by hand.
+ */
+export async function runTaskGuardrail(task: Task, output: TaskOutput, judge?: { model?: string }): Promise<[boolean, unknown]> {
+    const { guardrail } = task;
+    if (typeof guardrail === 'function') {
+        try {
+            return readVerdict(await guardrail(output));
+        } catch (err) {
+            // GuardrailRetry is a rejection with a message for the model, not a fault.
+            const feedback = (err as { feedback?: unknown } | null)?.feedback;
+            if (typeof feedback === 'string') return [false, feedback || REJECTED];
+            return [false, `Guardrail validation error: ${err instanceof Error ? err.message : String(err)}`];
+        }
+    }
+    if (typeof guardrail !== 'string' || !judge) return [true, output];
+    const { LLMGuardrail } = await import('../../guardrails/llm-guardrail');
+    const result = await new LLMGuardrail({ name: task.name ?? 'task', criteria: guardrail, llm: judge.model }).check(output.raw);
+    return result.status === 'passed' ? [true, output] : [false, result.reasoning || result.message || REJECTED];
+}
+
+/** What a checked answer became: the output to use, or why it was rejected. */
+export interface CheckedOutput {
+    output: TaskOutput;
+    rejection?: string;
+}
+
+/**
+ * Run the task's guardrail and apply a replacement it returned. A replacement
+ * for a task that asked for structured output has to parse too.
+ */
+export async function checkTaskOutput(task: Task, output: TaskOutput, model?: string): Promise<CheckedOutput> {
+    const original = output.raw;
+    const [ok, payload] = await task.runGuardrail(output, { model });
+    if (!ok) return { output, rejection: String(payload) };
+
+    if (typeof payload === 'string') output.raw = payload;
+    const accepted = typeof (payload as TaskOutput | undefined)?.raw === 'string' ? payload as TaskOutput : output;
+    if (accepted === output && output.raw === original) return { output };
+    if (task.outputJson === undefined && task.outputPydantic === undefined) return { output: accepted };
+    const rebuilt = buildTaskOutput(task, accepted.raw, output.agent);
+    return rebuilt.outputFormat === 'RAW'
+        ? { output: accepted, rejection: 'The guardrail changed the answer, and the new answer is not the JSON object the task asked for' }
+        : { output: rebuilt };
+}

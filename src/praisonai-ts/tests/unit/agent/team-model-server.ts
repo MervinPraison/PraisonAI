@@ -1,4 +1,4 @@
-/** A tiny chat-completions server on a free local port, for the team tests. */
+/** A tiny model server (chat completions, and plain responses) on a free local port, for the team tests. */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
@@ -32,12 +32,23 @@ export async function startTeamModelServer(
     req.on('data', (part) => { raw += part; });
     req.on('end', async () => {
       const body = JSON.parse(raw);
-      const textOf = (role: string) => String(body.messages.filter((m: any) => m.role === role).pop()?.content ?? '');
-      const request = { model: body.model, system: textOf('system'), prompt: textOf('user'), all: JSON.stringify(body.messages) };
+      const messages = body.messages ?? body.input;
+      const textOf = (role: string) => String(messages.filter((m: any) => m.role === role).pop()?.content ?? '');
+      const request = { model: body.model, system: textOf('system'), prompt: textOf('user'), all: JSON.stringify(messages) };
       const index = seen.push(request) - 1;
       result.peak = Math.max(result.peak, ++open);
       const text = await answer(request, index);
       open -= 1;
+      if (!body.messages) {
+        const content = [{ type: 'output_text', text, annotations: [] }];
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          id: 'x', object: 'response', created_at: 1, model: body.model, status: 'completed',
+          output: [{ type: 'message', id: 'm', role: 'assistant', status: 'completed', content }],
+          usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+        }));
+        return;
+      }
       const base = { id: 'x', created: 1, model: body.model };
       if (body.stream) {
         const chunk = (delta: object, finish_reason: string | null) =>
