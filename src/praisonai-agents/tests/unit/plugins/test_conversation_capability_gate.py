@@ -320,6 +320,7 @@ def test_plugin_registry_lists_granted_surfaces(monkeypatch):
     monkeypatch.setattr(manager_module, "get_plugin_manager", lambda: manager)
     monkeypatch.setattr(metadata, "entry_points", lambda **_: [SimpleNamespace(name="installed")])
     monkeypatch.setattr(discovery, "discover_plugins", lambda: [{"name": "on_disk"}])
+    monkeypatch.setattr("praisonaiagents.config.loader.get_enabled_plugins", lambda: None)
 
     entries = {e["name"]: e for e in plugins.get_plugin_registry()}
 
