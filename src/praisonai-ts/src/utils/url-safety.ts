@@ -130,6 +130,8 @@ async function readText(response: http.IncomingMessage): Promise<string> {
   const decode = (data: Buffer) => new TextDecoder().decode(data);
   const encoding = String(response.headers['content-encoding'] ?? '').trim().toLowerCase();
   if (body.length === 0) return '';
+  // Some servers send `deflate` without its zlib header.
+  if (encoding === 'deflate' && (body[0] & 15) !== 8) return decode(zlib.inflateRawSync(body));
   if (encoding === 'gzip' || encoding === 'x-gzip' || encoding === 'deflate') return decode(zlib.unzipSync(body));
   if (encoding === 'br') return decode(zlib.brotliDecompressSync(body));
   return decode(body);
