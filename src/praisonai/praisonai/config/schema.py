@@ -428,7 +428,8 @@ class YAMLConfig(BaseModel):
         default=None,
         description="If true, error when session id is not already on disk (strict resume)",
     )
-    run: Optional[Dict[str, Any]] = Field(
+    # Any: older files keep unrelated metadata here, which is not used.
+    run: Optional[Any] = Field(
         default=None,
         description="Optional nested session settings for praisonai run",
     )

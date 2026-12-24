@@ -214,9 +214,9 @@ def _chunk(text: str, max_length: int) -> list:
     if len(text) <= max_length:
         return [text]
     try:
-        from ..bots._chunk import chunk_message
+        from ..bots._chunk import chunk_message, enforce_hard_cap
 
-        return chunk_message(text, max_length=max_length)
+        return enforce_hard_cap(chunk_message(text, max_length=max_length), max_length)
     except Exception:  # pragma: no cover - defensive
         return [text[i:i + max_length] for i in range(0, len(text), max_length)]
 

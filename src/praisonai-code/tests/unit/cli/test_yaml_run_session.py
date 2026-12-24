@@ -106,6 +106,14 @@ def test_unrelated_legacy_yaml_is_ignored():
     assert yrs.parse_yaml_run_session(raw) == yrs.YamlRunSession()
 
 
-def test_malformed_run_block_rejected_with_declared_session():
-    with pytest.raises(ValueError, match="run must be a mapping"):
-        yrs.parse_yaml_run_session({"session_id": "job", "run": "plain text"})
+@pytest.mark.parametrize("run", ["plain text", ["a"], {"max": 3}, {}, {"session": {"reset": "daily"}}])
+def test_unrelated_run_metadata_next_to_a_root_session_is_not_used(run):
+    spec = yrs.parse_yaml_run_session({"session_id": "job", "run": run})
+    assert spec == yrs.YamlRunSession(session_id="job")
+
+
+@pytest.mark.parametrize("root", [{}, {"session_id": "root"}])
+def test_typo_in_a_nested_session_block_is_reported(root):
+    raw = {**root, "run": {"session_id": "job", "create_sesion": True}}
+    with pytest.raises(ValueError, match="settings: create_sesion"):
+        yrs.parse_yaml_run_session(raw)
