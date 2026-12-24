@@ -94,6 +94,18 @@ class ModelRouter:
         ),
         
         # Mid-tier models for moderate complexity
+        # gpt-4o and gpt-4o-mini stay listed until OpenAI retires them on 2027-01-14.
+        # Selection never prefers them: gpt-6.2-sol and gpt-6-luna come first, cost
+        # less and cover the same tiers.
+        ModelProfile(
+            name="gpt-6.2-sol",
+            provider="openai",
+            complexity_range=(TaskComplexity.MODERATE, TaskComplexity.COMPLEX),
+            cost_per_1k_tokens=0.006,  # Average of $0.002 input, $0.01 output ($2/$10 per 1M)
+            strengths=["reasoning", "code-generation", "general-purpose"],
+            capabilities=["text", "vision", "function-calling"],
+            context_window=1050000
+        ),
         ModelProfile(
             name="gpt-4o",
             provider="openai",
@@ -143,10 +155,6 @@ class ModelRouter:
         ),
     ]
     
-    # OpenAI switches these off on 2027-01-14. When the built-in catalogue picks one
-    # by itself, its successor is returned. A model the caller named is never swapped.
-    _SUCCESSORS = {"gpt-4o": "gpt-6-luna", "gpt-4o-mini": "gpt-6-luna"}
-    
     def __init__(
         self,
         models: Optional[List[ModelProfile]] = None,
@@ -183,12 +191,6 @@ class ModelRouter:
                     index[level].append(model)
         
         return index
-    
-    def _automatic_choice(self, model_name: str) -> str:
-        """Swap a retiring built-in profile that nobody named for its successor."""
-        if self.models is not ModelRouter.DEFAULT_MODELS:
-            return model_name
-        return self._SUCCESSORS.get(model_name, model_name)
     
     def analyze_task_complexity(
         self,
@@ -374,12 +376,12 @@ class ModelRouter:
                 for model in candidates:
                     if model.provider == provider:
                         logger.info(f"Selected model: {model.name} (complexity: {complexity}, cost: ${model.cost_per_1k_tokens}/1k tokens)")
-                        return self._automatic_choice(model.name) if allowed_models is None else model.name
+                        return model.name
 
         # Return the best candidate
         selected = candidates[0]
         logger.info(f"Selected model: {selected.name} (complexity: {complexity}, cost: ${selected.cost_per_1k_tokens}/1k tokens)")
-        return self._automatic_choice(selected.name) if allowed_models is None else selected.name
+        return selected.name
     
     def get_model_info(self, model_name: str) -> Optional[ModelProfile]:
         """Get a model's profile, including a matching provider-qualified name."""

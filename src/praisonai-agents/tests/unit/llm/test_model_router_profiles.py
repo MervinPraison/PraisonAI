@@ -67,9 +67,22 @@ def test_automatic_choice_is_never_a_retiring_model(task, budget_conscious, pref
     assert chosen not in {"gpt-4o", "gpt-4o-mini"}
 
 
-def test_preferred_openai_keeps_an_openai_model_for_complex_work():
+@pytest.mark.parametrize("budget_conscious", [True, False])
+def test_preferred_openai_keeps_a_model_rated_for_complex_work(budget_conscious):
     router = ModelRouter(preferred_providers=["openai"])
-    assert router.select_model(TASKS[TaskComplexity.COMPLEX]) == "gpt-6-luna"
+    chosen = router.select_model(TASKS[TaskComplexity.COMPLEX], budget_conscious=budget_conscious)
+    assert chosen == "gpt-6.2-sol"
+
+
+def test_each_retiring_model_is_dominated_by_a_current_one():
+    names = [m.name for m in ModelRouter.DEFAULT_MODELS]
+    for old, new in (("gpt-4o", "gpt-6.2-sol"), ("gpt-4o-mini", "gpt-6-luna")):
+        a, b = ModelRouter().get_model_info(old), ModelRouter().get_model_info(new)
+        assert names.index(new) < names.index(old)
+        assert b.cost_per_1k_tokens < a.cost_per_1k_tokens
+        assert b.complexity_range == a.complexity_range
+        assert set(b.capabilities) >= set(a.capabilities)
+        assert b.context_window >= a.context_window
 
 
 def test_named_retiring_models_are_still_used():
@@ -84,9 +97,8 @@ def test_named_retiring_models_are_still_used():
     listed = RouterAgent(models=["gpt-4o-mini", "gpt-4o"], model_router=router, instructions="x", api_key="k", rules=False)
     assert listed._select_model_for_task(task) == "gpt-4o"
     unlisted = RouterAgent(model_router=router, instructions="x", api_key="k", rules=False)
-    assert unlisted._select_model_for_task(task) == "gpt-6-luna"
-    for name in ("gpt-4o", "openai/gpt-4o"):
-        named_primary = RouterAgent(
-            primary_model=name, model_router=router, instructions="x", api_key="k", rules=False
-        )
-        assert named_primary._select_model_for_task(task) == "gpt-4o"
+    assert unlisted._select_model_for_task(task) == "gpt-6.2-sol"
+    manual = RouterAgent(
+        primary_model="gpt-4o", routing_strategy="manual", instructions="x", api_key="k", rules=False
+    )
+    assert manual._route("Implement and debug a parser") == "gpt-4o"
