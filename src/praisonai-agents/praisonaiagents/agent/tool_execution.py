@@ -8,6 +8,7 @@ for maintainability.
 
 import sys
 import os
+import copy
 import dataclasses
 import functools
 import typing
@@ -582,11 +583,10 @@ def _with_additional_context(result: Any, context: str) -> Any:
     if isinstance(result, DeferredToolResult):
         return dataclasses.replace(result, note=f"{result.note}\n\n{context}")
     if multimodal:
-        from copy import copy
         from ..tools.base import ToolResult
 
         if isinstance(result, ToolResult):
-            with_context = copy(result)
+            with_context = copy.copy(result)
             with_context.content = [*result.content, {"type": "text", "text": context}]
             if result.output is not None and all(p["type"] in ("text", "file") for p in _coerce_parts(result.content)):
                 with_context.output = f"{result.output}\n\n{context}"  # sent as text, not as parts
@@ -594,6 +594,17 @@ def _with_additional_context(result: Any, context: str) -> Any:
         logger.debug("AFTER_TOOL additional_context cannot be added to a %s", type(result).__name__)
         return result
     return {"value": result, "_additional_context": context}
+
+
+def _with_text(result: Any, text: str) -> Any:
+    """``text`` in place of a result that was too long.
+
+    An error dict stays one: retry, loop-guard and breaker checks key off ``error`` and the flags.
+    """
+    if isinstance(result, dict) and result.get("error"):
+        flags = {k: v for k, v in result.items() if v is None or isinstance(v, (bool, int, float))}
+        return {**flags, "error": text}
+    return text
 
 
 def _coerce_parts(raw_parts: List[Any]) -> List[Dict[str, Any]]:
@@ -1718,20 +1729,12 @@ class ToolExecutionMixin:
                     # back to the already-computed head/tail string (which
                     # carries the artifact reference for full retrieval).
                     if len(str(result)) > limit:
-                        if result.get("error"):
-                            # Keep an error dict a dict: retry, loop-guard and
-                            # breaker checks key off ``error`` and the flags.
-                            result = {
-                                **{k: v for k, v in result.items() if v is None or isinstance(v, (bool, int, float))},
-                                "error": truncated,
-                            }
-                        else:
-                            result = truncated
+                        result = _with_text(result, truncated)
                     elif artifact_ref:
                         # Add artifact reference to dict result if available
                         result["_artifact_ref"] = artifact_ref.to_dict()
                 else:
-                    result = truncated
+                    result = _with_text(result, truncated)
         except Exception as e:
             logger.debug(f"Tool truncation skipped: {e}")
         return result
