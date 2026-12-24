@@ -149,6 +149,13 @@ class RAG:
                 self._llm_initialized = True
         
         return self._llm
+
+    def _candidate_k(self, top_k: int, rerank: Optional[bool]) -> int:
+        """How many rows to fetch from the store (wider pool when reranking)."""
+        use_rerank = self.config.rerank if rerank is None else rerank
+        if use_rerank and self.reranker:
+            return top_k * 4
+        return top_k
     
     def _retrieve(
         self,
@@ -157,6 +164,7 @@ class RAG:
         agent_id: Optional[str] = None,
         run_id: Optional[str] = None,
         top_k: Optional[int] = None,
+        rerank: Optional[bool] = None,
         **kwargs,
     ) -> List[Dict[str, Any]]:
         """
@@ -171,6 +179,11 @@ class RAG:
         Returns:
             List of search results
         """
+        want = self.config.top_k if top_k is None else top_k
+        candidates = self._candidate_k(want, rerank)
+        if kwargs.get("limit") is None:
+            kwargs = {**kwargs, "limit": candidates}
+
         # Use Knowledge's search method
         results = self.knowledge.search(
             query=query,
@@ -196,10 +209,8 @@ class RAG:
                     filtered.append(r)
             results = filtered
         
-        # Limit to top_k (per-call value, never written back to shared config)
-        results = results[:self.config.top_k if top_k is None else top_k]
-        
-        return results
+        # Cap at the candidate pool (final top_k is applied after reranking)
+        return results[:candidates]
     
     def _reranked(self, rerank: bool) -> bool:
         """Whether a reranker actually ran: the local one, or a backend
@@ -217,6 +228,7 @@ class RAG:
         query: str,
         results: List[Dict[str, Any]],
         rerank: Optional[bool] = None,
+        top_k: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
         Rerank results if reranker is configured.
@@ -230,19 +242,21 @@ class RAG:
         """
         if rerank is None:
             rerank = self.config.rerank
+        want = self.config.top_k if top_k is None else top_k
         if not rerank or not self.reranker:
-            return results
-        
+            return results[:want]
+
+        rerank_cap = self.config.rerank_top_k or want
         try:
             reranked = self.reranker.rerank(
                 query=query,
                 results=results,
-                top_k=self.config.rerank_top_k,
+                top_k=rerank_cap,
             )
-            return reranked
+            return reranked[:want]
         except Exception as e:
             logger.warning(f"Reranking failed: {e}, using original order")
-            return results
+            return results[:want]
     
     def _build_context(
         self,
@@ -385,11 +399,12 @@ class RAG:
             run_id=run_id,
             filters=filters,
             top_k=eff_top_k,
+            rerank=eff_rerank,
             **kwargs,
         )
         
         # 2. Rerank (optional)
-        results = self._rerank(query, results, rerank=eff_rerank)
+        results = self._rerank(query, results, rerank=eff_rerank, top_k=eff_top_k)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -467,6 +482,12 @@ class RAG:
             RAGResult with answer and citations
         """
         start_time = time.time()
+        eff_top_k = kwargs.get("top_k")
+        if eff_top_k is None:
+            eff_top_k = self.config.top_k
+        eff_rerank = kwargs.get("rerank")
+        if eff_rerank is None:
+            eff_rerank = self.config.rerank
         
         # 1. Retrieve
         results = self._retrieve(
@@ -474,11 +495,13 @@ class RAG:
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
+            top_k=eff_top_k,
+            rerank=eff_rerank,
             **kwargs,
         )
         
         # 2. Rerank (optional)
-        results = self._rerank(question, results)
+        results = self._rerank(question, results, rerank=eff_rerank, top_k=eff_top_k)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -557,17 +580,26 @@ class RAG:
         Yields:
             Response tokens
         """
+        eff_top_k = kwargs.get("top_k")
+        if eff_top_k is None:
+            eff_top_k = self.config.top_k
+        eff_rerank = kwargs.get("rerank")
+        if eff_rerank is None:
+            eff_rerank = self.config.rerank
+
         # 1. Retrieve
         results = self._retrieve(
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
+            top_k=eff_top_k,
+            rerank=eff_rerank,
             **kwargs,
         )
         
         # 2. Rerank
-        results = self._rerank(question, results)
+        results = self._rerank(question, results, rerank=eff_rerank, top_k=eff_top_k)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -682,12 +714,21 @@ class RAG:
         
         Useful for retrieval-only workflows.
         """
+        eff_top_k = kwargs.get("top_k")
+        if eff_top_k is None:
+            eff_top_k = self.config.top_k
+        eff_rerank = kwargs.get("rerank")
+        if eff_rerank is None:
+            eff_rerank = self.config.rerank
+
         results = self._retrieve(
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
+            top_k=eff_top_k,
+            rerank=eff_rerank,
             **kwargs,
         )
-        results = self._rerank(question, results)
+        results = self._rerank(question, results, rerank=eff_rerank, top_k=eff_top_k)
         return self._format_citations(results)

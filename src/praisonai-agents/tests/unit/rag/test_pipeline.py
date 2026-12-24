@@ -148,6 +148,48 @@ class TestRAGPipeline:
         results = rag._retrieve("test")
         
         assert len(results) == 3
+        mock_knowledge.search.assert_called_once()
+        _, search_kwargs = mock_knowledge.search.call_args
+        assert search_kwargs.get("limit") == 3
+
+    def test_rag_retrieve_passes_limit_above_store_default(self):
+        """top_k above the vector-store default must reach the store as limit (#7976)."""
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        mock_knowledge = MagicMock()
+        mock_knowledge.search.return_value = [
+            {"text": f"Result {i}", "score": 0.9, "metadata": {}}
+            for i in range(40)
+        ]
+
+        config = RAGConfig(top_k=40)
+        rag = RAG(knowledge=mock_knowledge, config=config)
+        pack = rag.retrieve("alpha")
+
+        assert pack.metadata["num_results"] == 40
+        assert pack.metadata["top_k"] == 40
+        assert mock_knowledge.search.call_args.kwargs.get("limit") == 40
+
+    def test_rag_rerank_requests_wider_candidate_pool(self):
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        mock_knowledge = MagicMock()
+        mock_knowledge.search.return_value = [
+            {"text": f"chunk-{i}", "score": 0.5 + i * 0.01, "metadata": {}}
+            for i in range(12)
+        ]
+        mock_reranker = MagicMock()
+        mock_reranker.rerank.side_effect = lambda **kw: kw["results"]
+
+        config = RAGConfig(top_k=3, rerank=True)
+        rag = RAG(knowledge=mock_knowledge, config=config, reranker=mock_reranker)
+        rag.retrieve("q")
+
+        assert mock_knowledge.search.call_args.kwargs.get("limit") == 12
+        rerank_kw = mock_reranker.rerank.call_args.kwargs
+        assert len(rerank_kw["results"]) == 12
     
     def test_rag_build_prompt(self):
         """Test RAG prompt building."""
