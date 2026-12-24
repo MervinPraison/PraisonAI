@@ -507,8 +507,9 @@ def _mask_assignment(match) -> str:
         return match[0]
     if group == "bare":
         after = match.string[match.end():match.end() + 200]
-        if re.match(r"[(\[].*[)\]]", after) and re.fullmatch(r"[A-Za-z_][\w.]*", value):
-            return match[0]  # a call or a lookup: ``password = getpass()``
+        # A call or a lookup: ``password = getpass()``. The brackets of a mask do not make one.
+        if re.match(r"[(\[].*[)\]]", after.replace(_REDACTED, "")) and re.fullmatch(r"[A-Za-z_][\w.]*", value):
+            return match[0]
         if sep[-1] in " \t":
             # ``password= user=x`` has no value; ``token: must be set`` is a sentence.
             if re.fullmatch(r"[A-Za-z_]\w*(?:=[^=].*|:)", value) or (

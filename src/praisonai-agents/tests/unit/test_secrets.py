@@ -455,6 +455,8 @@ def test_redact_outbound_keeps_examples_in_replies(text):
     (f'password: Optional[str] = "{FAKE}"', 'password: Optional[str] = "[REDACTED]"'),
     ("api_key=https://" + f"bob:{FAKE}@host/hook/{FAKE} n=1", "api_key=[REDACTED] n=1"),
     ("api_key=https://" + f"bob@example.com:a,{FAKE}@host/x", "api_key=[REDACTED]"),
+    ("api_key=Abc9(https://" + f"bob:{FAKE}@host", "api_key=[REDACTED](https://bob:[REDACTED]@host"),
+    (f"api_key=Abc9.ghp_{'a1B2' * 9}", "api_key=[REDACTED][REDACTED]"),
     ('{"password": 12345, "n": 1}', '{"password": "[REDACTED]", "n": 1}'),
     ('{\\"password\\": 12345}', '{\\"password\\": \\"[REDACTED]\\"}'),
     ('{"password": " two words", "n": 1}', '{"password": "[REDACTED]", "n": 1}'),
