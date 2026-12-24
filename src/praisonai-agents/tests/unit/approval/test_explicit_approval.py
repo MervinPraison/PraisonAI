@@ -45,14 +45,14 @@ def test_callback_backend_denies_string_false():
     assert decision.approved is False
 
 
-def test_callback_backend_awaits_async_denial():
-    async def deny(*args):
-        return False
+@pytest.mark.parametrize("answer", [True, False])
+def test_callback_backend_awaits_async_answer(answer):
+    async def review(*args):
+        return answer
 
-    backend = CallbackBackend(deny)
+    backend = CallbackBackend(review)
     request = ApprovalRequest(tool_name="deploy", arguments={}, risk_level="high")
-    decision = backend.request_approval_sync(request)
-    assert decision.approved is False
+    assert backend.request_approval_sync(request).approved is answer
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -107,3 +107,61 @@ def test_workflow_manager_answer_is_read_explicitly(verdict, status, monkeypatch
     workflow = Workflow(
         steps=[lambda context: "draft"], process="hierarchical", manager_llm="gpt-4o-mini")
     assert workflow.run("go")["status"] == status
+
+
+class _UnclearBackend:
+    """Returns its own decision object, whose answer is text."""
+
+    def __init__(self):
+        self.asked = 0
+
+    def request_approval_sync(self, request):
+        self.asked += 1
+        return SimpleNamespace(approved="false", scope="once", reason="not today")
+
+    async def request_approval(self, request):
+        return self.request_approval_sync(request)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_agent_asks_again_after_an_unclear_decision(is_async, monkeypatch):
+    from praisonaiagents import Agent
+
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    runs = []
+
+    def execute_command(command: str) -> str:
+        """Run a command."""
+        runs.append(command)
+        return "ran"
+
+    backend = _UnclearBackend()
+    agent = Agent(name="ops", instructions="x", tools=[execute_command], approval=backend)
+    for _ in range(2):
+        if is_async:
+            asyncio.run(agent.execute_tool_async("execute_command", {"command": "ls"}))
+        else:
+            agent.execute_tool("execute_command", {"command": "ls"})
+    assert backend.asked == 2
+    assert runs == []
+
+
+def test_human_review_and_trace_need_an_explicit_approval(monkeypatch):
+    from praisonaiagents import Agent, AgentTeam, Task
+    from praisonaiagents.approval import get_approval_registry
+    from praisonaiagents.main import TaskOutput
+    from praisonaiagents.trace import context_events
+
+    recorded = []
+    emitter = SimpleNamespace(approval_decided=lambda _id, approved, **kw: recorded.append(approved))
+    context_events._approval_end(
+        (emitter, SimpleNamespace(), None), SimpleNamespace(approved="false"))
+    assert recorded == [False]
+
+    monkeypatch.setattr(get_approval_registry(), "_global_backend", _UnclearBackend())
+    writer = Agent(name="Writer", instructions="write")
+    task = Task(name="draft", description="Draft", agent=writer, human_input=True)
+    team = AgentTeam(agents=[writer], tasks=[task])
+    output = TaskOutput(description="Draft", raw="text", agent="Writer")
+    _, retry = team._apply_human_review(task, 0, output)
+    assert retry is True
