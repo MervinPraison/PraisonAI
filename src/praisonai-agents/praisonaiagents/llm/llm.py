@@ -9367,7 +9367,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                 logger.debug(f"Generated tool definition from get_schema(): {tool_def}")
                 return tool_def
-            function_name = func.__name__
+            from ..tools.base import tool_name
+            function_name = tool_name(func) or getattr(func, "__name__", None)
             logger.debug(f"Generating tool definition for callable: {function_name}")
         else:
             # Function name string passed

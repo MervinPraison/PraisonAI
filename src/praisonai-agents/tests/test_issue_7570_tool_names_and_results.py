@@ -398,3 +398,42 @@ class TestSerialiserWiring:
 
         assert _serialize_tool_result(None) == EMPTY_TOOL_RESULT
         assert _serialize_tool_result(Point(1, 2)) == '{"x": 1, "y": 2}'
+
+
+class TestPreformattedDictDispatch:
+    """A preformatted OpenAI function dict is a spec, not a local impl."""
+
+    def test_registered_tool_runs_when_local_entry_is_preformatted_dict(self):
+        # Greptile: index_tools includes a preformatted dict by its function
+        # name, so dispatch saw a non-None func and skipped the global registry
+        # despite ToolConfig(allow_global_tools=True).
+        from praisonaiagents import Agent, BaseTool, register_tool, get_registry
+        from praisonaiagents.config.feature_configs import ToolConfig
+
+        get_registry().clear()
+
+        class RegistryTool(BaseTool):
+            name = "registry_lookup"
+            description = "Look up from the registry"
+
+            def run(self, key: str) -> str:
+                return "registry:" + key
+
+        register_tool(RegistryTool())
+        try:
+            preformatted = {
+                "type": "function",
+                "function": {
+                    "name": "registry_lookup",
+                    "description": "Registry tool",
+                    "parameters": {"type": "object", "properties": {"key": {"type": "string"}},
+                                    "required": ["key"]},
+                },
+            }
+            agent = Agent(
+                name="t", instructions="x", output="silent",
+                tools=[preformatted], tool_config=ToolConfig(allow_global_tools=True),
+            )
+            assert agent.execute_tool("registry_lookup", {"key": "a"}) == "registry:a"
+        finally:
+            get_registry().clear()

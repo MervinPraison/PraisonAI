@@ -7002,6 +7002,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         tools_override=tools,
                     )
 
+                    if result is None:
+                        # Legacy async completion drops ``None`` results. Keep the
+                        # shared empty receipt so a successful tool that returns
+                        # ``None`` still gets a follow-up request and a reply.
+                        from ..tools.result_encoding import serialize_tool_result
+                        result = serialize_tool_result(None)
                     results.append(result)
                 except Exception as e:
                     _get_display_functions()['display_error'](f"Error executing tool {function_name}: {e}")

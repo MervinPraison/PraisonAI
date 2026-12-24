@@ -4168,6 +4168,12 @@ class ToolExecutionMixin:
         # about instead of silently the first same-named one. Per-turn tools
         # shadow agent tools of the same name; validation stays per scope.
         func = self._dispatch_tool_index().get(function_name)
+
+        # A preformatted OpenAI function dict is a model-facing spec, not a
+        # local implementation: skip it so a registered callable can still be
+        # resolved from the global registry (or the corrective not-found path).
+        if func is not None and not callable(func) and not hasattr(func, "run"):
+            func = None
         
         if func is None and getattr(self, '_allow_global_tools', False):
             # Check the process-global tool registry for plugins. Gated behind

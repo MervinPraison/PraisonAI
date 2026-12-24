@@ -190,3 +190,66 @@ async def test_astart_serializes_a_dataclass_tool_result_once(isolated_home):
     assert len(tool_messages) == 1
     payload = json.loads(tool_messages[0])
     assert payload == {"value": 7}, "dataclass result must be encoded once as a JSON object"
+
+
+@pytest.mark.asyncio
+async def test_legacy_achat_completion_replies_after_a_none_tool_result(isolated_home):
+    # Greptile: the legacy async completion drops ``None`` results. A
+    # successful tool that returns only ``None`` must still get the shared
+    # empty receipt and a follow-up request, not a silent skip.
+    from openai.types.chat import ChatCompletion
+
+    class _Delta:
+        content = "done"
+
+    class _Choice:
+        delta = _Delta()
+
+    class _Chunk:
+        choices = [_Choice()]
+
+    class _Stream:
+        async def __aiter__(self):
+            yield _Chunk()
+
+    async def fake_create(**kwargs):
+        return _Stream()
+
+    @tool
+    async def empty_tool() -> None:
+        """Return nothing."""
+        return None
+
+    response = ChatCompletion.model_validate({
+        "id": "completion-1", "object": "chat.completion",
+        "created": 1, "model": "gpt-4o-mini",
+        "choices": [{
+            "index": 0, "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "empty-1", "type": "function",
+                    "function": {"name": "empty_tool", "arguments": "{}"},
+                }],
+            },
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    })
+
+    client = OpenAIClient(api_key="fixture-key", base_url="https://fixture.invalid/v1")
+    client._async_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)),
+    )
+    with Agent(
+        instructions="Return nothing", llm="gpt-4o-mini", tools=[empty_tool],
+        reflection=False, rules=False, output="silent",
+    ) as agent:
+        agent._Agent__openai_client = client
+        result = await agent._achat_completion(
+            response,
+            agent.tools,
+            messages=[{"role": "user", "content": "run empty_tool"}],
+        )
+
+    assert result == "done"

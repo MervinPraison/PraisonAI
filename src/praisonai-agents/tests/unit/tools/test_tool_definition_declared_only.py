@@ -81,6 +81,22 @@ def test_registry_tool_still_resolves_by_name_in_llm():
         registry.unregister("registry_probe_tool")
 
 
+def test_llm_defines_partial_by_wrapped_function_name():
+    # Greptile: the custom-LLM path passes a partial through and
+    # ``_generate_tool_definition`` read ``func.__name__``. Use the shared
+    # name table so partials get their wrapped function's name.
+    import functools
+
+    from praisonaiagents.llm.llm import LLM
+
+    def lookup(city: str) -> str:
+        """Look up a city."""
+        return city
+
+    tool_def = LLM.__new__(LLM)._generate_tool_definition(functools.partial(lookup))
+    assert tool_def and tool_def["function"]["name"] == "lookup"
+
+
 def test_no_module_looks_up_names_in_main():
     """Guard: no SDK module resolves a name through ``__main__``."""
     offenders = []
