@@ -83,7 +83,7 @@ class Bot:
         token: Explicit token. Falls back to env var ``{PLATFORM}_BOT_TOKEN``.
         config: Optional BotConfig override. Access settings passed next to it
             (``allowed_users``, ``blocklist``, ``admin_users``, ...) are applied
-            on top of it; blocklists add up.
+            on top of it; user lists and blocklists add up.
         transport: Optional out-of-process relay transport (Issue #2485). When
             provided, the platform connection is owned by a separate connector
             process and relayed in, so the gateway needs no public inbound port

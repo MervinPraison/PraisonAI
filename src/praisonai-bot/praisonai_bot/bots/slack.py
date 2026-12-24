@@ -566,7 +566,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             if inbound_was_voice and not (bot_message.content or "").strip():
                 # Only for senders the checks below admit.
                 transcript = is_sender_allowed(
-                    self, event.get("user"), event.get("channel")
+                    self, event.get("user") or bot_author, event.get("channel")
                 ) and await self._transcribe_audio(event)
                 if transcript:
                     bot_message.content = transcript

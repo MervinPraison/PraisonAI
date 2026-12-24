@@ -43,6 +43,15 @@ def test_bot_applies_access_settings_next_to_a_config():
     assert given.unknown_user_policy == "deny"
 
 
+@pytest.mark.parametrize("platform", ["signal", "telegram", "whatsapp"])
+def test_user_lists_next_to_a_config_add_up(platform):
+    from praisonai_bot.bots import Bot
+
+    given = BotConfig(token="t", allowed_users=["1"])
+    bot = Bot(platform, token="t", config=given, allowed_users=["2", "1"])._build_adapter()
+    assert bot.config.allowed_users == ["1", "2"] and given.allowed_users == ["1"]
+
+
 def test_bot_passes_the_given_config_through_without_access_settings():
     from praisonai_bot.bots import Bot
 
@@ -93,6 +102,17 @@ def test_slack_transcribes_admitted_senders_only(monkeypatch, user, runs, subtyp
     asyncio.run(events["message"]({
         "user": user, "channel": "D1", "channel_type": "im", "ts": "1.0", "text": "",
         "files": [{"mimetype": "audio/mp4"}], **subtype}, AsyncMock()))
+    assert bot._transcribe_audio.await_count == runs
+    assert bot._session.chat.await_count == runs
+
+
+@pytest.mark.parametrize("policy, runs", [("allow", True), ("deny", False)])
+def test_slack_transcribes_an_opted_in_bot_without_a_user_id(monkeypatch, policy, runs):
+    bot, events = _slack(monkeypatch, unknown_user_policy=policy, allow_bots=True)
+    bot._transcribe_audio = AsyncMock(return_value="hello")
+    asyncio.run(events["message"]({
+        "bot_id": "B1", "subtype": "bot_message", "channel": "D1", "channel_type": "im", "ts": "1.0",
+        "text": "", "files": [{"mimetype": "audio/mp4"}]}, AsyncMock()))
     assert bot._transcribe_audio.await_count == runs
     assert bot._session.chat.await_count == runs
 

@@ -105,7 +105,7 @@ def channel_access_kwargs(cfg: Mapping[str, Any]) -> Dict[str, Any]:
 def with_access(config: Any, access: Mapping[str, Any]) -> Any:
     """A copy of *config* with *access* (``channel_access_kwargs``) applied.
 
-    A setting in *access* replaces the one in *config*; the two blocklists add up.
+    A setting in *access* replaces the one in *config*; user lists and blocklists add up.
     """
     if not access:
         return config
@@ -117,6 +117,9 @@ def with_access(config: Any, access: Mapping[str, Any]) -> Any:
     if "blocklist" in added:
         added["blocklist"] = split_ids(
             [*split_ids(access_setting(config, "blocklist")), *added["blocklist"]])
+    if "allowed_users" in access:
+        access = {**access, "allowed_users": split_ids(
+            [*split_ids(getattr(config, "allowed_users", None)), *access["allowed_users"]])}
     metadata = {**(getattr(config, "metadata", None) or {}), **added}
     if access.get("unknown_user_policy") not in (None, "deny"):
         metadata.pop("deny_unknown_users", None)
