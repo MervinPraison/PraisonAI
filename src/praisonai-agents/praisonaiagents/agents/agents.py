@@ -1780,7 +1780,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             raise
         _approval_end(_approval, decision)
 
-        if getattr(decision, "approved", False):
+        if getattr(decision, "approved", False) is True:
             return task_output, False
         reason = getattr(decision, "reason", None) or "a reviewer rejected this output"
         # Reuse the slot the guardrail retry already fills, so the reviewer's

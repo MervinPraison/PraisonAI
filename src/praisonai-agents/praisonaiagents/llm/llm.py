@@ -30,11 +30,12 @@ from ..errors import AgentErrorKind, BudgetExceededError, FailoverDecision, Idle
 from ..model_harness.guard import check_model_request
 # Gap 2: Tool call execution imports
 from ..tools.call_executor import (
-    ToolCall, ToolCapacityError, ToolTimeoutError, _run_with_timeout,
-    create_tool_call_executor, run_single_tool_call,
+    ToolCall, ToolCapacityError, ToolTimeoutError, _durable_iteration_kwargs,
+    _run_with_timeout, create_tool_call_executor, run_single_tool_call,
 )
 from ..tools.schema import build_tool_definition
 from ._helpers import inject_steering, tool_parse_error_message, usage_detail, usage_value
+from .openai_client import _field, parse_tool_arguments, response_failed
 
 logger = get_logger(__name__)
 
@@ -210,6 +211,23 @@ class _ReplayStream:
         return getattr(self._stream, name)
 
 
+def _has_reply(chunk: Any) -> bool:
+    choices = getattr(chunk, "choices", None)
+    delta = getattr(choices[0], "delta", None) if choices else None
+    return bool(getattr(delta, "content", None) or getattr(delta, "tool_calls", None))
+
+
+def _check_was_stream(stream: Any, replied: bool) -> None:
+    """Raise when a finished LiteLLM stream was never one, e.g. an error body with status 200.
+
+    LiteLLM then makes up an empty "stop" chunk but records no finish_reason and no chunks.
+    An empty Gemini reply has no finish_reason there either, but does have chunks.
+    """
+    if (not replied and getattr(stream, "received_finish_reason", "") is None
+            and not getattr(stream, "chunks", None)):
+        raise LLMResponseError("The model server sent no stream events.")
+
+
 class _AsyncUsageStream:
     """Keep the provider stream closable while observing its usage chunks."""
 
@@ -218,7 +236,7 @@ class _AsyncUsageStream:
         self._llm = llm
         self._iter = None
         self._usage_chunk = None
-        self._closed = False
+        self._closed = self._replied = False
 
     def __aiter__(self):
         return self
@@ -235,6 +253,7 @@ class _AsyncUsageStream:
             usage_chunk, self._usage_chunk = self._usage_chunk, None
             if usage_chunk is not None:
                 self._llm._track_token_usage(usage_chunk, self._llm._response_model_for_tracking(usage_chunk))
+            _check_was_stream(self._stream, self._replied)
             raise
         except BaseException:
             self._closed = True
@@ -244,6 +263,7 @@ class _AsyncUsageStream:
             raise StopAsyncIteration
         if getattr(chunk, "usage", None):
             self._usage_chunk = chunk
+        self._replied = self._replied or _has_reply(chunk)
         return chunk
 
     async def aclose(self):
@@ -311,12 +331,6 @@ def _ollama_tool_result_is_successful(tool_result: Any) -> bool:
     ):
         return "error" not in tool_result[0]
     return True
-
-
-def _durable_iteration_kwargs(execute_tool_fn: Callable, index: int) -> Dict[str, int]:
-    if getattr(execute_tool_fn, "_accepts_durable_iteration", False):
-        return {"_durable_iteration_index": index}
-    return {}
 
 
 async def _dispatch_async_tool(
@@ -2320,11 +2334,14 @@ Respond with ONLY a valid JSON tool call in this format:
     def _track_stream_usage(self, stream):
         """Yield the stream's chunks, then track the last usage seen (F-08)."""
         usage_chunk = None
+        replied = False
         try:
             for chunk in stream:
                 if getattr(chunk, "usage", None):
                     usage_chunk = chunk
+                replied = replied or _has_reply(chunk)
                 yield chunk
+            _check_was_stream(stream, replied)
         except BaseException:
             # A read failure or GeneratorExit leaves the provider unconsumed.
             self._close_sync_stream(stream)
@@ -2949,18 +2966,18 @@ Respond with ONLY a valid JSON tool call in this format:
                 # Special handling for Ollama provider which may have different structure
                 if "function" in tool_call and isinstance(tool_call["function"], dict):
                     function_name = tool_call["function"]["name"]
-                    arguments = json.loads(tool_call["function"]["arguments"])
+                    arguments = parse_tool_arguments(tool_call["function"]["arguments"])
                 else:
                     # Try alternative format that Ollama might return
                     function_name = tool_call.get("name", "unknown_function")
                     arguments_str = tool_call.get("arguments", "{}")
-                    arguments = json.loads(arguments_str) if arguments_str else {}
+                    arguments = parse_tool_arguments(arguments_str) if arguments_str else {}
                 tool_call_id = tool_call.get("id", f"tool_{id(tool_call)}")
             else:
                 # Standard format for other providers with error handling
                 function_name = tool_call["function"]["name"]
                 arguments_str = tool_call["function"]["arguments"]
-                arguments = json.loads(arguments_str) if arguments_str else {}
+                arguments = parse_tool_arguments(arguments_str) if arguments_str else {}
                 tool_call_id = tool_call["id"]
                 
         except (KeyError, json.JSONDecodeError, TypeError) as e:
@@ -5901,7 +5918,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 )
 
                                 if not (follow_up_response and follow_up_response.choices):
-                                    break
+                                    raise LLMResponseError("The model server returned no choices.")
                                 follow_message = follow_up_response.choices[0].message
                                 follow_content = getattr(follow_message, "content", None)
                                 follow_tool_calls = getattr(follow_message, "tool_calls", None)
@@ -6055,16 +6072,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         except BudgetExceededError:
                             raise
                         except Exception as e:
-                            import time
-                            error_ref = f"followup-{int(time.time() * 1000)}"
+                            # Raise, as documented and as the native stream does:
+                            # error text would pass for the model's answer.
+                            _commit_stream()  # a tool turn is never replayed
                             logger.error(
-                                "Follow-up response failed after retries (ref=%s, model=%s): %s",
-                                error_ref, getattr(self, 'model', 'unknown'), e
+                                "Follow-up response failed after retries (model=%s): %s",
+                                getattr(self, 'model', 'unknown'), e
                             )
-                            yield (
-                                f"\n\n[Error: Failed to generate final response after tool execution "
-                                f"(ref: {error_ref}). Please retry. If it continues, try reducing prompt size.]"
-                            )
+                            raise
                             
                 except BudgetExceededError:
                     raise
@@ -6146,7 +6161,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
 
                         if not (response and response.choices):
-                            break
+                            raise LLMResponseError("The model server returned no choices.")
 
                         message = response.choices[0].message
                         content = getattr(message, "content", None)
@@ -8595,6 +8610,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         label = f"Responses API failed ({code})" if code else "Responses API failed"
         raise LLMResponseError(f"{label}: {message or 'Provider returned a failed response.'}")
 
+    def _check_streamed_response(self, response, streamed) -> None:
+        """Raise for a failed final response; one still marked in progress is fine if output was streamed."""
+        status = _field(response, "status")
+        if status in ("failed", "cancelled") or (not streamed and response_failed(response)):
+            self._raise_responses_failure(_field(response, "error"))
+
     def _extract_from_responses_output(self, response) -> tuple:
         """
         Parse a ``ResponsesAPIResponse`` into the same (text, tool_calls,
@@ -8606,8 +8627,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         Unlike Chat Completions, text and tool calls are *always* separate
         items, so ``content`` is never null when text is present.
         """
-        status = response.get("status") if isinstance(response, dict) else getattr(response, "status", None)
-        if status == "failed":
+        if response_failed(response):
             error = response.get("error") if isinstance(response, dict) else getattr(response, "error", None)
             self._raise_responses_failure(error)
         self._record_finish_reason(response)
@@ -8768,7 +8788,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         """Apply one Responses stream event to ``state`` for the sync and async paths.
 
         ``state`` holds a ``text`` buffer, ``tools`` (``{output_index: {id, name, arguments}}``)
-        and ``final``. Returns the output-text delta the caller should surface, or "".
+        ``final`` and ``ended``. Returns the output-text delta the caller should surface, or "".
         """
         def field(obj, name, default=None):
             return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
@@ -8792,10 +8812,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         # ── Completed — capture the final response for usage accounting ──
         if evt_type in ("response.completed", "response.incomplete"):
-            state["final"] = field(event, "response")
+            state["ended"], state["final"] = True, field(event, "response")
+            self._check_streamed_response(state["final"], state["text"].tell() or state["tools"])
             self._record_finish_reason(state["final"])
 
         if evt_type == "response.refusal.delta":
+            state["ended"] = True  # a refusal is the whole answer
             refusal = field(event, "delta", "")
             self._record_finish_reason({"choices": [{"message": {"refusal": refusal}}]})
 
@@ -8882,7 +8904,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         params["stream"] = True
         # tools accumulator: {output_index: {"id":..., "name":..., "arguments":...}}
-        state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None}
+        state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None, "ended": False}
         _emit = emit_events and stream_callback is not None
 
         def submit(**provider_params):
@@ -8915,6 +8937,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if response_stream is not None:
                 self._close_sync_stream(response_stream)
 
+        if not state["ended"]:
+            self._last_stop_reason = "error"
+            raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
         tool_calls = self._responses_pending_to_tool_calls(state["tools"])
         response_text = state["text"].getvalue()
         self._remember_responses_continuation(request, state["final"], response_text, tool_calls)
@@ -8951,7 +8976,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         import litellm
 
         params["stream"] = True
-        state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None}
+        state: Dict[str, Any] = {"text": StringIO(), "tools": {}, "final": None, "ended": False}
         _emit = emit_events and stream_callback is not None
 
         async def submit(**provider_params):
@@ -8979,6 +9004,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if response_stream is not None:
                 await self._aclose_responses_stream(response_stream)
 
+        if not state["ended"]:
+            self._last_stop_reason = "error"
+            raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
         tool_calls = self._responses_pending_to_tool_calls(state["tools"])
         response_text = state["text"].getvalue()
         self._remember_responses_continuation(request, state["final"], response_text, tool_calls)
@@ -9137,9 +9165,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # Handle object-style tool calls
             try:
                 function_name = tool_call.function.name
-                arguments = json.loads(tool_call.function.arguments) if tool_call.function.arguments else {}
+                arguments = parse_tool_arguments(tool_call.function.arguments) if tool_call.function.arguments else {}
                 tool_call_id = tool_call.id
-            except (json.JSONDecodeError, AttributeError) as e:
+            except (json.JSONDecodeError, AttributeError, TypeError) as e:
                 logger.error(f"Error parsing object-style tool call: {e}")
                 function_name = getattr(getattr(tool_call, 'function', None), 'name', None) or "unknown_function"
                 # See _parse_tool_call_arguments: a parse failure is not {}.

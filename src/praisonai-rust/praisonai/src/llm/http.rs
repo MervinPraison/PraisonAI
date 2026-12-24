@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use reqwest::header::LOCATION;
 use reqwest::{Response, Url};
 
 use crate::error::{LlmErrorKind, LlmFailure};
@@ -21,31 +22,85 @@ pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// Shared HTTP client for the current Tokio runtime and connect timeout.
 ///
 /// `reqwest::Client` holds a connection pool and TLS configuration; building
-/// one per provider costs tens of milliseconds and about 1 MB each, and the
-/// pools are never shared. One client is kept per runtime, because a pooled
+/// one per provider reads the system's root certificates each time (1.3 ms and
+/// 100 KB on Linux), and the pools are never shared. One client is kept per runtime, because a pooled
 /// connection is driven by the runtime that opened it and dies with it (for
 /// example between `#[tokio::test]` cases, or `block_on` in a fresh runtime).
 /// Cloning a client is cheap (it is an `Arc`).
 ///
+/// Without `http2` every call in flight has a connection of its own, see
+/// [`LlmConfig::http2`](super::LlmConfig::http2).
+///
+/// A connection that nobody uses is closed after 4 seconds: many servers close
+/// theirs after 5, and a request that meets the close halfway fails.
+///
 /// It sets a connect timeout only, which belongs to the client and so to the
-/// cache key: callers bound the request itself.
-pub(crate) fn http_client(connect_timeout: Duration) -> reqwest::Result<reqwest::Client> {
-    type Key = (Option<tokio::runtime::Id>, Duration);
+/// cache key, like `http2`: callers bound the request itself.
+pub(crate) fn http_client(
+    connect_timeout: Duration,
+    http2: bool,
+) -> reqwest::Result<reqwest::Client> {
+    type Key = (Option<tokio::runtime::Id>, Duration, bool);
     static CLIENTS: once_cell::sync::Lazy<Mutex<HashMap<Key, reqwest::Client>>> =
         once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 
     let runtime = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
-    let key = (runtime, connect_timeout);
+    let key = (runtime, connect_timeout, http2);
     if let Some(c) = CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(c.clone());
     }
     // Build outside the lock: loading the root store can take a while. A
     // failed build is returned, not cached, so a later call can retry.
-    let built = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder();
+    if !http2 {
+        builder = builder.http1_only();
+    }
+    let built = builder
         .connect_timeout(connect_timeout)
+        .pool_idle_timeout(Duration::from_secs(4))
+        .redirect(same_server_only())
         .build()?;
     let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
     Ok(client_for(&mut clients, key, built))
+}
+
+/// Follow redirects within one server only. On the way to another one, reqwest
+/// drops `Authorization` but not other headers that hold a key, and an API has
+/// no reason to send prompts elsewhere: the redirect itself is the answer.
+fn same_server_only() -> reqwest::redirect::Policy {
+    let server = |url: &Url| {
+        let host = url.host_str().map(str::to_string);
+        (url.scheme().to_string(), host, url.port_or_known_default())
+    };
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let from = attempt.previous().first().map(server);
+        if from != Some(server(attempt.url())) {
+            attempt.stop()
+        } else if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+/// The failure for a redirect that [`same_server_only`] did not follow. Only the
+/// origin of the target is shown, as the rest can hold credentials.
+pub(super) fn unfollowed_redirect(response: &Response) -> Option<LlmFailure> {
+    if !response.status().is_redirection() {
+        return None;
+    }
+    let target = response.headers().get(LOCATION)?.to_str().ok()?;
+    let origin = response.url().join(target).ok()?.origin();
+    if origin == response.url().origin() {
+        return None;
+    }
+    let origin = origin.ascii_serialization();
+    let message = format!(
+        "the server redirects to another one, {origin}, and this was not followed, to keep the \
+         API key and the prompt from it. If that server is right, set base_url to an address there"
+    );
+    Some(LlmFailure::new(LlmErrorKind::InvalidResponse, message))
 }
 
 /// At most this many clients are cached. Runtimes that have ended
@@ -69,24 +124,89 @@ fn client_for<K: std::hash::Hash + Eq>(
 /// Python SDK (TypeScript reads `OPENAI_BASE_URL` only). A trailing `/` is
 /// removed so paths can be appended.
 pub(crate) fn resolve_base_url(explicit: Option<&str>) -> String {
-    resolve_base_url_with(explicit, |name| std::env::var(name).ok())
+    OPENAI.base_url(explicit)
 }
 
-fn resolve_base_url_with(explicit: Option<&str>, env: impl Fn(&str) -> Option<String>) -> String {
-    let non_empty = |name: &str| env(name).filter(|s| !s.trim().is_empty());
-    base_url_from(
-        explicit,
-        non_empty("OPENAI_BASE_URL").or_else(|| non_empty("OPENAI_API_BASE")),
-    )
+/// Where a model API is, and how to sign in to it.
+pub(crate) struct Service {
+    pub default_base_url: &'static str,
+    /// Environment variables for another base URL, the first one set wins.
+    pub base_url_env: &'static [&'static str],
+    /// The same for the API key.
+    pub key_env: &'static [&'static str],
+    /// The header that carries the key, and what precedes the key in it.
+    pub key_header: &'static str,
+    pub key_prefix: &'static str,
+    /// Sent with every request.
+    pub headers: &'static [(&'static str, &'static str)],
+    /// The service's own hosts, subdomains included. They need a key.
+    pub host: &'static str,
 }
 
-fn base_url_from(explicit: Option<&str>, from_env: Option<String>) -> String {
-    let url = explicit
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .or_else(|| from_env.filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-    url.trim().trim_end_matches('/').to_string()
+pub(crate) static OPENAI: Service = Service {
+    default_base_url: DEFAULT_BASE_URL,
+    base_url_env: &["OPENAI_BASE_URL", "OPENAI_API_BASE"],
+    key_env: &["OPENAI_API_KEY"],
+    key_header: "authorization",
+    key_prefix: "Bearer ",
+    headers: &[],
+    host: "api.openai.com",
+};
+
+impl Service {
+    /// The explicit base URL, else the one from the environment, else the
+    /// service's own, without a trailing `/`.
+    pub fn base_url(&self, explicit: Option<&str>) -> String {
+        self.base_url_with(explicit, |name| std::env::var(name).ok())
+    }
+
+    fn base_url_with(
+        &self,
+        explicit: Option<&str>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> String {
+        let url = self.configured_url_with(explicit, env);
+        let url = url.unwrap_or_else(|| self.default_base_url.to_string());
+        url.trim().trim_end_matches('/').to_string()
+    }
+
+    /// Whether a base URL is set, in code or in the environment, even if it is
+    /// the default one.
+    pub fn has_base_url(&self, explicit: Option<&str>) -> bool {
+        let env = |name: &str| std::env::var(name).ok();
+        self.configured_url_with(explicit, env).is_some()
+    }
+
+    fn configured_url_with(
+        &self,
+        explicit: Option<&str>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        let explicit = explicit.map(str::to_string).into_iter();
+        explicit
+            .chain(self.base_url_env.iter().filter_map(|name| env(name)))
+            .find(|url| !url.trim().is_empty())
+    }
+
+    /// The API key: the explicit one, also if it is blank (no key), else the one
+    /// from the environment.
+    pub fn key(&self, explicit: Option<&str>) -> Option<String> {
+        let key = match explicit {
+            Some(key) => key.to_string(),
+            None => (self.key_env.iter())
+                .filter_map(|name| std::env::var(name).ok())
+                .find(|key| !key.trim().is_empty())?,
+        };
+        Some(key.trim().to_string()).filter(|key| !key.is_empty())
+    }
+
+    /// Whether `url` is the service itself and not a gateway or another server.
+    pub fn is_at(&self, url: &Url) -> bool {
+        url.host_str().is_some_and(|host| {
+            host.strip_suffix(self.host)
+                .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+        })
+    }
 }
 
 /// The URL of `path` under `base_url`. A query string on the base URL is kept,
@@ -111,8 +231,7 @@ pub(super) fn api_url(base_url: &str, path: &[&str]) -> Result<Url, LlmFailure> 
 
 /// Whether requests go to OpenAI itself, including its regional hosts.
 pub(crate) fn is_openai_host(url: &Url) -> bool {
-    url.host_str()
-        .is_some_and(|host| host == "api.openai.com" || host.ends_with(".api.openai.com"))
+    OPENAI.is_at(url)
 }
 
 /// A URL without the parts that can hold credentials.
@@ -255,17 +374,24 @@ mod tests {
 
     #[test]
     fn base_url_prefers_explicit_then_env_then_default() {
-        let env = Some("http://env.local/v1".to_string());
+        let from = |explicit, env: Option<&'static str>| {
+            OPENAI.base_url_with(explicit, |_| env.map(str::to_string))
+        };
+        let env = Some("http://env.local/v1");
         assert_eq!(
-            base_url_from(Some("http://cfg.local/v1/"), env.clone()),
+            from(Some("http://cfg.local/v1/"), env),
             "http://cfg.local/v1"
         );
-        assert_eq!(base_url_from(None, env), "http://env.local/v1");
-        assert_eq!(
-            base_url_from(Some("  "), Some(String::new())),
-            DEFAULT_BASE_URL
-        );
-        assert_eq!(base_url_from(None, None), DEFAULT_BASE_URL);
+        assert_eq!(from(None, env), "http://env.local/v1");
+        assert_eq!(from(Some("  "), Some("")), DEFAULT_BASE_URL);
+        assert_eq!(from(None, None), DEFAULT_BASE_URL);
+
+        let is_set = |env: Option<&'static str>| {
+            let url = OPENAI.configured_url_with(None, |_| env.map(str::to_string));
+            url.is_some()
+        };
+        assert!(is_set(Some(DEFAULT_BASE_URL)));
+        assert!(!is_set(Some(" ")) && !is_set(None));
     }
 
     #[test]
@@ -281,17 +407,17 @@ mod tests {
             ("OPENAI_BASE_URL", "http://new/v1"),
             ("OPENAI_API_BASE", "http://old/v1"),
         ]);
-        assert_eq!(resolve_base_url_with(None, both), "http://new/v1");
+        assert_eq!(OPENAI.base_url_with(None, both), "http://new/v1");
         let legacy = env(&[
             ("OPENAI_BASE_URL", " "),
             ("OPENAI_API_BASE", "http://old/v1/"),
         ]);
-        assert_eq!(resolve_base_url_with(None, legacy), "http://old/v1");
+        assert_eq!(OPENAI.base_url_with(None, legacy), "http://old/v1");
         let none = env(&[]);
-        assert_eq!(resolve_base_url_with(None, none), DEFAULT_BASE_URL);
+        assert_eq!(OPENAI.base_url_with(None, none), DEFAULT_BASE_URL);
         let set = env(&[("OPENAI_BASE_URL", "http://new/v1")]);
         assert_eq!(
-            resolve_base_url_with(Some("http://cfg/v1"), set),
+            OPENAI.base_url_with(Some("http://cfg/v1"), set),
             "http://cfg/v1"
         );
     }
@@ -308,5 +434,84 @@ mod tests {
             client_for(&mut map, k, reqwest::Client::new());
         }
         assert!(map.len() <= MAX_CACHED_CLIENTS);
+    }
+
+    #[tokio::test]
+    async fn https_servers_are_offered_http2_only_on_request() {
+        use crate::llm::{LlmConfig, LlmProvider, Message, OpenAiProvider};
+        use tokio::io::AsyncReadExt;
+        for http2 in [false, true] {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("https://{}/v1", server.local_addr().unwrap());
+            let mut config = LlmConfig::new("m")
+                .api_key("k")
+                .base_url(url)
+                .max_retries(0);
+            if http2 {
+                config = config.http2(true);
+            }
+            let hello = async {
+                let (mut connection, _) = server.accept().await.unwrap();
+                let mut header = [0; 5];
+                connection.read_exact(&mut header).await.unwrap();
+                let mut hello = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+                connection.read_exact(&mut hello).await.unwrap();
+                hello
+            };
+            // Protocols are offered in clear text, each after its length.
+            let provider = OpenAiProvider::new(config);
+            let messages = [Message::user("Hi")];
+            let both = async { tokio::join!(provider.chat(&messages, None), hello).1 };
+            let hello = tokio::time::timeout(Duration::from_secs(10), both).await;
+            let hello = hello.unwrap();
+            let offers = |name: &[u8]| hello.windows(name.len()).any(|part| part == name);
+            assert!(offers(b"\x08http/1.1"));
+            assert_eq!(offers(b"\x02h2"), http2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_does_not_follow_a_redirect_to_another_server() {
+        use crate::llm::test_server::{Reply, TestServer};
+        let ok = || Reply::json(serde_json::json!({}));
+        let away = TestServer::start([ok()]).await;
+        let location = format!("Location: {}/x\r\n", away.base_url);
+        let moved = Reply::new("307 Temporary Redirect", &location, "");
+        let within = Reply::new("307 Temporary Redirect", "Location: /v1/y\r\n", "");
+        let server = TestServer::start([moved, within, ok()]).await;
+        let client = http_client(DEFAULT_CONNECT_TIMEOUT, false).unwrap();
+        let ask = || {
+            let request = client.post(format!("{}/x", server.base_url));
+            request.header("x-goog-api-key", "secret").body("{}").send()
+        };
+        assert_eq!(ask().await.unwrap().status(), 307);
+        assert_eq!(away.requests().len(), 0);
+        assert_eq!(ask().await.unwrap().status(), 200);
+        assert!(server.requests()[2].head.contains("x-goog-api-key: secret"));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_server_says_where_to() {
+        use crate::llm::test_server::{Reply, TestServer};
+        use crate::llm::{LlmConfig, LlmProvider, Message, OpenAiProvider};
+        let location = "Location: https://user:hunter2@gateway.test:8443/v1/x?key=q-secret\r\n";
+        let moved = Reply::new("308 Permanent Redirect", location, "");
+        let server = TestServer::start([moved]).await;
+        let config = LlmConfig::new("m").api_key("k").base_url(&server.base_url);
+        let asked = OpenAiProvider::new(config);
+        let error = asked.chat(&[Message::user("Hi")], None).await.unwrap_err();
+        let failure = error.llm_failure().unwrap();
+        assert_eq!(failure.status, Some(308));
+        assert!(!failure.kind.is_retryable());
+        let text = &failure.message;
+        assert!(
+            text.contains("https://gateway.test:8443,") && text.contains("base_url"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("hunter2") && !text.contains("q-secret"),
+            "{text}"
+        );
+        assert_eq!(server.requests().len(), 1);
     }
 }

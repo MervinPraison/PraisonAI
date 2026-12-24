@@ -189,6 +189,8 @@ Tool Execution Flow:
 ##### 1. Implement the Middleware Protocol
 
 ```python
+from typing import Any
+
 from praisonaiagents.runtime import RuntimeToolResultMiddleware, NormalizedToolResult, MiddlewareContext
 
 class MyHarnessMiddleware:

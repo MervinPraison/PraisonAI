@@ -10,8 +10,8 @@ use futures::StreamExt;
 use super::{AuthProfile, FailoverConfig, FailoverManager, FailoverStatus, ProviderStatus};
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
 use crate::llm::{
-    jittered, text_of, LlmConfig, LlmEvent, LlmEventStream, LlmProvider, LlmResponse, Message,
-    OpenAiProvider, MAX_RETRY_AFTER,
+    has_base_url, jittered, native_provider, text_of, LlmConfig, LlmEvent, LlmEventStream,
+    LlmProvider, LlmRequest, LlmResponse, Message, OpenAiProvider, MAX_RETRY_AFTER,
 };
 use crate::sync::catch_panic;
 use crate::tools::ToolDefinition;
@@ -131,7 +131,7 @@ impl FailoverProvider {
         Self::build(manager, named)
     }
 
-    /// One OpenAI-compatible provider per profile of `manager`, for several
+    /// One provider per profile of `manager`, for several
     /// keys, models or gateways. The manager's configuration, callbacks and
     /// cooldowns stay in use.
     ///
@@ -140,8 +140,10 @@ impl FailoverProvider {
     /// `base.max_retries` is ignored, since the manager's configuration takes
     /// care of retries.
     ///
-    /// A profile of another provider than `openai` needs a base URL, so that
-    /// its key is not sent to OpenAI.
+    /// With a base URL, a profile is for an OpenAI-compatible server. Without
+    /// one, `openai`, `anthropic` and `gemini` (or `google`) use their own APIs.
+    /// Any other provider needs a base URL, so that its key is not sent to OpenAI.
+    /// `OPENAI_BASE_URL` is for `openai` profiles only, for the same reason.
     pub fn from_profiles(manager: FailoverManager, base: LlmConfig) -> Result<Self> {
         let mut named: Vec<(String, Arc<dyn LlmProvider>)> = Vec::new();
         for profile in manager.list_profiles() {
@@ -152,18 +154,20 @@ impl FailoverProvider {
             if let Some(url) = &profile.base_url {
                 config.base_url = Some(url.clone());
             }
-            let has_url = config
-                .base_url
-                .as_ref()
-                .is_some_and(|url| !url.trim().is_empty());
-            if !has_url && !profile.provider.eq_ignore_ascii_case("openai") {
-                return Err(Error::config(format!(
-                    "failover profile {:?} is for provider {:?}: set the base_url of its \
-                     OpenAI-compatible API",
-                    profile.name, profile.provider
-                )));
-            }
-            named.push((profile.name.clone(), Arc::new(OpenAiProvider::new(config))));
+            let vendor = profile.provider.as_str();
+            let provider: Arc<dyn LlmProvider> =
+                if has_base_url(&config) || vendor.eq_ignore_ascii_case("openai") {
+                    Arc::new(OpenAiProvider::new(config))
+                } else if let Some(native) = native_provider(vendor, &config) {
+                    native
+                } else {
+                    return Err(Error::config(format!(
+                        "failover profile {:?} is for provider {vendor:?}: set the base_url of \
+                         its OpenAI-compatible API",
+                        profile.name
+                    )));
+                };
+            named.push((profile.name.clone(), provider));
         }
         Self::build(manager, named)
     }
@@ -276,6 +280,14 @@ impl FailoverProvider {
         }
     }
 
+    /// Refuse a schema that only some providers take, before one is asked.
+    fn check(&self, request: &LlmRequest<'_>) -> Result<()> {
+        if self.supports_output_schema(request) {
+            return Ok(());
+        }
+        request.refuse_output(&self.model)
+    }
+
     /// Log the switch and tell the callbacks, which may use this provider and
     /// so must not run under the lock.
     fn announce(&self, from: &str, to: &str) {
@@ -335,7 +347,7 @@ fn record(failed: &mut Vec<Attempts>, name: &str, error: Error) {
     let failure = error.llm_failure();
     // A timeout is not repeated: it may have cost minutes already.
     let may_recover = failure.is_some_and(|failure| {
-        failure.kind.is_retryable() && failure.kind != LlmErrorKind::Timeout
+        failure.is_retryable() && failure.kind != LlmErrorKind::Timeout
     });
     let asked_to_wait = failure
         .and_then(|failure| failure.retry_after)
@@ -375,11 +387,7 @@ impl LlmProvider for FailoverProvider {
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
     ) -> Result<LlmResponse> {
-        let (reply, name, started) = self
-            .first_success(|provider| async move { provider.chat(messages, tools).await })
-            .await?;
-        note_success(&self.manager, &name, started);
-        Ok(reply)
+        self.respond(LlmRequest::new(messages, tools)).await
     }
 
     /// The text of [`chat_events`](LlmProvider::chat_events), piece by piece.
@@ -397,9 +405,24 @@ impl LlmProvider for FailoverProvider {
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
     ) -> Result<LlmEventStream> {
+        self.respond_events(LlmRequest::new(messages, tools)).await
+    }
+
+    async fn respond(&self, request: LlmRequest<'_>) -> Result<LlmResponse> {
+        self.check(&request)?;
+        let (reply, name, started) = self
+            .first_success(|provider| async move { provider.respond(request).await })
+            .await?;
+        note_success(&self.manager, &name, started);
+        Ok(reply)
+    }
+
+    /// Returns once the first event has arrived.
+    async fn respond_events(&self, request: LlmRequest<'_>) -> Result<LlmEventStream> {
+        self.check(&request)?;
         let ((first, rest), name, started) = self
             .first_success(|provider| async move {
-                let mut events = provider.chat_events(messages, tools).await?;
+                let mut events = provider.respond_events(request).await?;
                 match events.next().await {
                     Some(first) => Ok((first?, events)),
                     None => Err(LlmFailure::new(
@@ -419,6 +442,20 @@ impl LlmProvider for FailoverProvider {
         })))
     }
 
+    /// Whether all providers do that are not disabled: any of them may have to
+    /// answer.
+    fn supports_output_schema(&self, request: &LlmRequest<'_>) -> bool {
+        let is_disabled = |name: &str| {
+            let manager = lock(&self.manager);
+            let profile = manager.get_profile(name);
+            profile.is_some_and(|profile| profile.status == ProviderStatus::Disabled)
+        };
+        let mut providers = self.providers.iter();
+        providers.all(|(name, provider)| {
+            is_disabled(name) || provider.supports_output_schema(request)
+        })
+    }
+
     /// The model of the first provider, whichever one answers.
     fn model(&self) -> &str {
         &self.model
@@ -429,7 +466,7 @@ impl LlmProvider for FailoverProvider {
 mod tests {
     use super::*;
     use crate::llm::test_server::{Reply, TestServer};
-    use crate::llm::MockLlmProvider;
+    use crate::llm::{MockLlmProvider, OutputSchema};
     use serde_json::json;
     use std::sync::atomic::{AtomicU32, Ordering};
     use LlmErrorKind::*;
@@ -768,12 +805,28 @@ mod tests {
             FailoverProvider::from_profiles(manager, LlmConfig::new("m")).map(|_| ())
         };
         // Its key would be sent to OpenAI.
-        let error = build(AuthProfile::new("a", "anthropic", "k")).unwrap_err();
+        let error = build(AuthProfile::new("a", "mistral", "k")).unwrap_err();
         assert!(error.to_string().contains("base_url"), "{error}");
         let mut off = AuthProfile::new("a", "openai", "k");
         off.status = ProviderStatus::Disabled;
         assert!(build(off).is_err());
         assert!(build(AuthProfile::new("a", "OpenAI", "k")).is_ok());
+    }
+
+    /// Told by the key that each asks for, so nothing is sent.
+    #[tokio::test]
+    async fn profiles_of_other_vendors_use_their_own_api() {
+        for (vendor, key) in [
+            ("Anthropic", "ANTHROPIC_API_KEY"),
+            ("gemini", "GEMINI_API_KEY"),
+        ] {
+            let mut manager = FailoverManager::default();
+            manager.add_profile(AuthProfile::new("a", vendor, ""));
+            let base = LlmConfig::new("some-model");
+            let pool = FailoverProvider::from_profiles(manager, base).unwrap();
+            let error = ask(&pool).await.unwrap_err();
+            assert!(error.to_string().contains(key), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -793,5 +846,57 @@ mod tests {
         lock(&pool.manager).on_failover(Box::new(|_, _| panic!("callback bug")));
         mocks[0].add_error(failure(Server));
         assert_eq!(ask(&pool).await.unwrap(), "1");
+    }
+
+    #[tokio::test]
+    async fn a_schema_goes_to_every_provider_or_to_none() {
+        let limited = || Reply::new("429 Too Many Requests", "", "");
+        let server = TestServer::start([limited(), answer("{}"), limited(), answer("{}")]).await;
+        let openai = |model: &str| {
+            let config = LlmConfig::new(model).api_key("k").max_retries(0);
+            Arc::new(OpenAiProvider::new(config.base_url(&server.base_url))) as Arc<dyn LlmProvider>
+        };
+        let config = || one_pass().cooldown_on_rate_limit(0.0);
+        let schema = OutputSchema::new("any", json!({"type": "object"}));
+        let messages = [Message::user("Hi")];
+        let request = LlmRequest::new(&messages, None).with_output(&schema);
+
+        let pool = FailoverProvider::with_config(vec![openai("a"), openai("b")], config()).unwrap();
+        assert!(pool.supports_output_schema(&request));
+        assert_eq!(pool.respond(request).await.unwrap().content, "{}");
+        let events: Vec<_> = pool.respond_events(request).await.unwrap().collect().await;
+        assert!(matches!(events.last(), Some(Ok(LlmEvent::Completed(_)))));
+        let sent: Vec<_> = (server.requests().iter())
+            .map(|r| {
+                (
+                    r.body["model"].clone(),
+                    r.body.get("response_format").is_some(),
+                )
+            })
+            .collect();
+        let both = [(json!("a"), true), (json!("b"), true)];
+        assert_eq!(sent, [both.clone(), both].concat());
+
+        let mock = Arc::new(MockLlmProvider::new());
+        let mixed = FailoverProvider::new(vec![openai("a"), mock.clone()]).unwrap();
+        assert!(!mixed.supports_output_schema(&request));
+        assert!(matches!(
+            mixed.respond(request).await,
+            Err(Error::Unsupported(_))
+        ));
+        assert!(mixed.respond_events(request).await.is_err());
+        assert_eq!((server.requests().len(), mock.requests().len()), (4, 0));
+
+        // A disabled provider never answers, so it does not matter.
+        let mut manager = FailoverManager::new(config());
+        let mut unused = AuthProfile::new("claude", "anthropic", "k").model("claude-opus-5-6");
+        unused.status = ProviderStatus::Disabled;
+        manager.add_profile(unused);
+        let used = AuthProfile::new("gpt", "openai", "k");
+        manager.add_profile(used.base_url(&server.base_url));
+        let pool = FailoverProvider::from_profiles(manager, LlmConfig::new("m")).unwrap();
+        let schema = json!({"type": "object", "properties": {"n": {"minimum": 1}}});
+        let schema = OutputSchema::new("any", schema);
+        assert!(pool.supports_output_schema(&request.with_output(&schema)));
     }
 }

@@ -1,32 +1,23 @@
 //! Provider for OpenAI and every server that speaks its Chat Completions API.
 
-use std::collections::VecDeque;
-use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
-
 use async_trait::async_trait;
-use futures::StreamExt;
-use reqwest::header::CONTENT_TYPE;
-use reqwest::Response;
 use serde_json::{Map, Value};
 
-use super::endpoint::{read_whole, timed_out, Deadline, Endpoint};
-use super::failure::{failure_from_error, find_error, redact, sanitize, ResponseMeta};
-use super::http::{reply_too_large, transport_failure, MAX_REPLY_BYTES};
+use super::driver::{Driver, Fallback, Wire};
+use super::endpoint::Endpoint;
+use super::http::{Service, OPENAI};
+use super::output::instruction;
 use super::reply::{read_reply, StreamedReply};
-use super::retry::with_retries;
+use super::strict::is_strict;
 use super::{
-    default_temperature, events_from_response, text_of, LlmConfig, LlmEvent, LlmEventStream,
-    LlmProvider, LlmResponse, Message, Role,
+    text_of, LlmConfig, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, Message, OutputSchema,
 };
-use crate::error::{self, Error, LlmErrorKind, LlmFailure};
-use crate::sse::{SseDecoder, SseEvent};
+use crate::error::{self, LlmErrorKind, LlmFailure};
 use crate::tools::ToolDefinition;
 
 /// OpenAI-compatible LLM provider
 ///
-/// Failed calls return [`Error::LlmFailure`]. Kinds that can pass are retried
+/// Failed calls return [`Error::LlmFailure`](crate::error::Error::LlmFailure). Kinds that can pass are retried
 /// first, see [`LlmConfig::max_retries`]. A reply with neither text nor tool
 /// calls is a failure too, unless its `finish_reason` is `"length"` or it
 /// answers tool results and the model says that it is done.
@@ -34,23 +25,10 @@ use crate::tools::ToolDefinition;
 /// OpenAI itself needs an API key and a plain model name (an `openai/` prefix
 /// is removed). For any other base URL the key is optional and the model name
 /// is sent as given, since gateways route on its prefix.
-pub struct OpenAiProvider {
-    config: LlmConfig,
-    /// Which of [`FALLBACKS`] the server has turned out to need.
-    needed: [AtomicBool; FALLBACKS.len()],
-}
+pub struct OpenAiProvider(Driver<ChatCompletions>);
 
-/// A parameter that some servers or models refuse although the caller did not
-/// ask for it, and what to send instead. Names cannot tell which ones do: an
-/// Azure deployment may have any name, and new models drop old parameters.
-struct Fallback {
-    /// Any of these in the message of an `InvalidRequest` failure means this.
-    signs: &'static [&'static str],
-    /// Changes the request. Returns false if there was nothing to change.
-    change: fn(&LlmConfig, &mut Map<String, Value>) -> bool,
-}
-
-const FALLBACKS: [Fallback; 3] = [
+/// See [`Wire::FALLBACKS`].
+const FALLBACKS: &[Fallback] = &[
     Fallback {
         signs: &["stream_options", "include_usage"],
         change: |_, body| body.remove("stream_options").is_some(),
@@ -60,7 +38,7 @@ const FALLBACKS: [Fallback; 3] = [
     Fallback {
         signs: &["temperature"],
         change: |config, body| {
-            !has_custom_temperature(config) && body.remove("temperature").is_some()
+            !config.has_custom_temperature() && body.remove("temperature").is_some()
         },
     },
     // The same limit under its newer name.
@@ -71,21 +49,97 @@ const FALLBACKS: [Fallback; 3] = [
             None => false,
         },
     },
+    // Models and servers without structured outputs, or without them beside
+    // tools, such as DeepSeek ("This response_format type is unavailable now").
+    Fallback {
+        signs: &[
+            "response_format",
+            "response format",
+            "json_schema",
+            "json mode",
+            "response mime type",
+        ],
+        change: |_, body| schema_in_words(body),
+    },
 ];
 
-fn has_custom_temperature(config: &LlmConfig) -> bool {
-    config.temperature_explicit || (config.temperature - default_temperature()).abs() > f32::EPSILON
+/// See [`Wire::REPAIRS`]. The server takes schemas, but not this one.
+const REPAIRS: &[Fallback] = &[Fallback {
+    signs: &[
+        "Invalid schema for response_format",
+        "invalid JSON schema for response_format",
+    ],
+    change: |_, body| schema_in_words(body),
+}];
+
+/// Ask in words for what `response_format` demands.
+fn schema_in_words(body: &mut Map<String, Value>) -> bool {
+    let format = body.remove("response_format");
+    let schema = format
+        .as_ref()
+        .and_then(|f| f.pointer("/json_schema/schema"));
+    let Some(schema) = schema else {
+        return false;
+    };
+    add_instruction(body, &instruction(schema));
+    true
+}
+
+/// Ask for the answer of a request in the way that its schema allows.
+///
+/// OpenAI demands an object at the top, also without `strict`, so another
+/// schema is asked for in words. No schema is ever changed to fit.
+fn set_output(
+    body: &mut Map<String, Value>,
+    output: &OutputSchema,
+    at_openai: bool,
+) -> Result<(), LlmFailure> {
+    if !output.has_valid_name() {
+        return Err(LlmFailure::new(
+            LlmErrorKind::InvalidRequest,
+            format!(
+                "the output schema name {:?} must be 1 to 64 ASCII letters, digits, `_` or `-`",
+                output.name
+            ),
+        ));
+    }
+    let schema = &output.schema;
+    if schema.get("type").is_none_or(|kind| kind != "object") {
+        add_instruction(body, &output.instruction());
+        return Ok(());
+    }
+    let format = serde_json::json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": output.name,
+            "schema": schema,
+            "strict": is_strict(schema, at_openai),
+        }
+    });
+    body.insert("response_format".into(), format);
+    Ok(())
+}
+
+/// Add to the system message, or start with one.
+fn add_instruction(body: &mut Map<String, Value>, text: &str) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if let Some(first) = messages
+        .first_mut()
+        .filter(|first| first["role"] == "system")
+    {
+        let before = first["content"].as_str().unwrap_or_default();
+        first["content"] = format!("{before}\n\n{text}").into();
+        return;
+    }
+    messages.insert(0, serde_json::json!({"role": "system", "content": text}));
 }
 
 impl OpenAiProvider {
     /// Create a new OpenAI provider
     pub fn new(config: LlmConfig) -> Self {
-        // The HTTP client is picked per request, from the runtime that runs
-        // it, so a provider built in sync code works under any runtime.
-        Self {
-            config,
-            needed: Default::default(),
-        }
+        Self(Driver::new(config))
     }
 
     /// Create with default config
@@ -103,72 +157,74 @@ impl OpenAiProvider {
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
     ) -> serde_json::Value {
-        let bare = self
-            .config
-            .model
-            .rsplit('/')
-            .next()
-            .unwrap_or(&self.config.model)
-            .to_ascii_lowercase();
-        // Fine-tuned models are named `ft:<base model>:<organization>:...`.
-        let bare = bare.strip_prefix("ft:").unwrap_or(&bare);
-        let is_luna = in_family(bare, "gpt-6-luna");
-        let is_reasoning = ["gpt-5", "gpt-6", "o1", "o3", "o4"]
-            .iter()
-            .any(|family| in_family(bare, family))
-            && !in_family(bare, "gpt-5-chat");
-
-        let mut body = serde_json::json!({
-            "model": self.config.model,
-            "messages": messages,
-        });
-
-        let has_tools = tools.is_some_and(|t| !t.is_empty());
-        let custom_temp = has_custom_temperature(&self.config);
-
-        if let Some(ref eff) = self.config.reasoning_effort {
-            body["reasoning_effort"] = serde_json::json!(eff);
-            if !is_reasoning || (is_luna && eff == "none" && custom_temp) {
-                body["temperature"] = serde_json::json!(self.config.temperature);
-            }
-        } else if is_luna && (has_tools || custom_temp) {
-            body["reasoning_effort"] = serde_json::json!("none");
-            if custom_temp {
-                body["temperature"] = serde_json::json!(self.config.temperature);
-            }
-        } else if !is_reasoning {
-            body["temperature"] = serde_json::json!(self.config.temperature);
-        }
-
-        if let Some(max_tokens) = self.config.max_tokens {
-            if is_reasoning {
-                body["max_completion_tokens"] = serde_json::json!(max_tokens);
-            } else {
-                body["max_tokens"] = serde_json::json!(max_tokens);
-            }
-        }
-
-        if let Some(tools) = tools {
-            if !tools.is_empty() {
-                let tool_defs: Vec<_> = tools
-                    .iter()
-                    .map(|t| {
-                        serde_json::json!({
-                            "type": "function",
-                            "function": {
-                                "name": t.name,
-                                "description": t.description,
-                                "parameters": wire_schema(&t.parameters),
-                            }
-                        })
-                    })
-                    .collect();
-                body["tools"] = serde_json::json!(tool_defs);
-            }
-        }
-
-        body
+        request_body(&self.0.config, messages, tools)
     }
+}
+
+fn request_body(
+    config: &LlmConfig,
+    messages: &[Message],
+    tools: Option<&[ToolDefinition]>,
+) -> Value {
+    let bare = (config.model.rsplit('/').next())
+        .unwrap_or(&config.model)
+        .to_ascii_lowercase();
+    // Fine-tuned models are named `ft:<base model>:<organization>:...`.
+    let bare = bare.strip_prefix("ft:").unwrap_or(&bare);
+    let is_luna = in_family(bare, "gpt-6-luna");
+    let is_reasoning = ["gpt-5", "gpt-6", "o1", "o3", "o4"]
+        .iter()
+        .any(|family| in_family(bare, family))
+        && !in_family(bare, "gpt-5-chat");
+
+    let mut body = serde_json::json!({
+        "model": config.model,
+        "messages": messages,
+    });
+
+    let has_tools = tools.is_some_and(|t| !t.is_empty());
+    let custom_temp = config.has_custom_temperature();
+
+    if let Some(ref eff) = config.reasoning_effort {
+        body["reasoning_effort"] = serde_json::json!(eff);
+        if !is_reasoning || (is_luna && eff == "none" && custom_temp) {
+            body["temperature"] = serde_json::json!(config.temperature);
+        }
+    } else if is_luna && (has_tools || custom_temp) {
+        body["reasoning_effort"] = serde_json::json!("none");
+        if custom_temp {
+            body["temperature"] = serde_json::json!(config.temperature);
+        }
+    } else if !is_reasoning {
+        body["temperature"] = serde_json::json!(config.temperature);
+    }
+
+    if let Some(max_tokens) = config.max_tokens {
+        if is_reasoning {
+            body["max_completion_tokens"] = serde_json::json!(max_tokens);
+        } else {
+            body["max_tokens"] = serde_json::json!(max_tokens);
+        }
+    }
+
+    if let Some(tools) = tools {
+        if !tools.is_empty() {
+            body["tools"] = tools
+                .iter()
+                .map(|t| {
+                    let mut tool = serde_json::json!({
+                        "type": "function",
+                        "function": {"name": t.name, "description": t.description},
+                    });
+                    // Moved in: `json!` would copy the schema.
+                    tool["function"]["parameters"] = wire_schema(&t.parameters);
+                    tool
+                })
+                .collect();
+        }
+    }
+
+    body
 }
 
 /// The parameter schema as OpenAI demands it: an object schema that lists its
@@ -197,30 +253,35 @@ fn in_family(model: &str, family: &str) -> bool {
         .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
 }
 
-/// Everything about a call that is the same for each attempt.
-struct Call {
-    endpoint: Endpoint,
-    body: Value,
-    /// Whether the model is answering tool results and may have nothing to add.
-    may_be_empty: bool,
-}
+/// The Chat Completions API.
+struct ChatCompletions;
 
-impl OpenAiProvider {
-    /// Check the settings and build the request. Fails before any network use.
-    fn prepare(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> Result<Call, LlmFailure> {
-        let endpoint = Endpoint::new(
-            self.config.base_url.as_deref(),
-            &["chat", "completions"],
-            self.config.api_key.as_deref(),
-            self.config.connect_timeout,
-        )?;
-        let mut body = self.build_request_body(messages, tools);
-        if endpoint.is_openai() {
-            let model = self.config.model.as_str();
+impl Wire for ChatCompletions {
+    const SERVICE: &'static Service = &OPENAI;
+    const FALLBACKS: &'static [Fallback] = FALLBACKS;
+    const REPAIRS: &'static [Fallback] = REPAIRS;
+    type Stream = StreamedReply;
+
+    fn path(_: &LlmConfig, _: bool) -> Vec<String> {
+        vec!["chat".into(), "completions".into()]
+    }
+
+    fn body(
+        config: &LlmConfig,
+        request: LlmRequest<'_>,
+        endpoint: &Endpoint,
+        stream: bool,
+    ) -> Result<Value, LlmFailure> {
+        let mut body = request_body(config, request.messages, request.tools);
+        if stream {
+            body["stream"] = true.into();
+            body["stream_options"] = serde_json::json!({"include_usage": true});
+        }
+        if let (Some(output), Some(body)) = (request.output, body.as_object_mut()) {
+            set_output(body, output, endpoint.is_official())?;
+        }
+        if endpoint.is_official() {
+            let model = config.model.as_str();
             let model = model.strip_prefix("openai/").unwrap_or(model);
             if let Some((provider, _)) = model.split_once('/') {
                 return Err(LlmFailure::new(
@@ -244,225 +305,27 @@ impl OpenAiProvider {
                     call.remove("extra_content");
                 }
             }
-        }
-        Ok(Call {
-            endpoint,
-            body,
-            may_be_empty: messages.last().is_some_and(|m| m.role == Role::Tool),
-        })
-    }
-
-    /// Send `body` with `send`, and again with each of [`FALLBACKS`] that the
-    /// answer calls for. What was learned is used from the start next time. All
-    /// of it shares the `deadline`; once that is over, the answer stands.
-    async fn negotiate<T, Fut>(
-        &self,
-        body: &Value,
-        deadline: Deadline,
-        send: impl Fn(Value) -> Fut,
-    ) -> Result<T, LlmFailure>
-    where
-        Fut: Future<Output = Result<T, LlmFailure>>,
-    {
-        let mut body = body.clone();
-        let change = |fallback: &Fallback, body: &mut Value| {
-            let body = body.as_object_mut();
-            body.is_some_and(|body| (fallback.change)(&self.config, body))
-        };
-        for (fallback, needed) in FALLBACKS.iter().zip(&self.needed) {
-            if needed.load(Ordering::Relaxed) {
-                change(fallback, &mut body);
-            }
-        }
-        // Ends, because each change can be made only once.
-        loop {
-            let failure = match send(body.clone()).await {
-                Err(failure) if failure.kind == LlmErrorKind::InvalidRequest => failure,
-                result => return result,
-            };
-            let mut changed = false;
-            for (fallback, needed) in FALLBACKS.iter().zip(&self.needed) {
-                let named = |sign: &&str| failure.message.contains(*sign);
-                if fallback.signs.iter().any(named) && change(fallback, &mut body) {
-                    needed.store(true, Ordering::Relaxed);
-                    changed = true;
-                }
-            }
-            if !changed || deadline.left().is_zero() {
-                return Err(failure);
-            }
-        }
-    }
-
-    /// One attempt at a stream, up to and including its first event: until
-    /// then nothing was handed out, so the attempt can still be repeated.
-    ///
-    /// The `deadline` is for the headers. The first event may take longer, as long as
-    /// the server shows that it is alive (`stream_idle_timeout`).
-    async fn open_stream(
-        &self,
-        call: &Call,
-        body: &Value,
-        deadline: Deadline,
-    ) -> Result<LlmEventStream, LlmFailure> {
-        let sent = call.endpoint.send(body, deadline, "response headers");
-        let response = sent.await?;
-
-        // Some servers ignore `stream` and send the whole reply.
-        let is_json = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.to_ascii_lowercase().contains("json"));
-        if is_json {
-            let parse = |bytes: &[u8]| read_reply(bytes, call.may_be_empty);
-            let reply = deadline.enforce("complete reply", read_whole(response, parse));
-            let reply = reply.await.map_err(|f| redact(f, call.endpoint.key()))?;
-            return Ok(events_from_response(reply));
-        }
-
-        let mut events = EventReader {
-            meta: ResponseMeta::new(&response),
-            response,
-            idle_timeout: self.config.stream_idle_timeout,
-            key: call.endpoint.key().map(str::to_string),
-            // The size of the whole stream is limited too, see `read`.
-            decoder: SseDecoder::new(MAX_REPLY_BYTES),
-            received: 0,
-            finished_at: None,
-            reply: StreamedReply::new(call.may_be_empty),
-            pending: VecDeque::new(),
-            ended: false,
-        };
-        let first = events.advance().await;
-        let first = first.map_err(|failure| redact(failure, call.endpoint.key()))?;
-        events.ended = matches!(first, LlmEvent::Completed(_));
-        let rest = futures::stream::unfold(events, |mut events| async move {
-            let event = events.next().await?;
-            Some((event.map_err(Error::from), events))
-        });
-        Ok(Box::pin(
-            futures::stream::once(futures::future::ready(Ok(first))).chain(rest),
-        ))
-    }
-}
-
-/// Reads a response body as model events.
-struct EventReader {
-    meta: ResponseMeta,
-    response: Response,
-    idle_timeout: Duration,
-    key: Option<String>,
-    decoder: SseDecoder,
-    /// Bytes so far.
-    received: usize,
-    /// When the finish reason was seen.
-    finished_at: Option<Instant>,
-    reply: StreamedReply,
-    pending: VecDeque<LlmEvent>,
-    ended: bool,
-}
-
-/// How long to wait for the usage chunk once the reply itself is complete.
-const USAGE_GRACE: Duration = Duration::from_secs(5);
-
-impl EventReader {
-    /// The next event, or `None` after `Completed` or an error.
-    async fn next(&mut self) -> Option<Result<LlmEvent, LlmFailure>> {
-        if self.ended {
-            return None;
-        }
-        let event = self.advance().await;
-        self.ended = matches!(event, Err(_) | Ok(LlmEvent::Completed(_)));
-        Some(event.map_err(|failure| sanitize(failure, self.key.as_deref())))
-    }
-
-    async fn advance(&mut self) -> Result<LlmEvent, LlmFailure> {
-        let event = self.read().await;
-        event.map_err(|failure| self.meta.stamp(failure))
-    }
-
-    async fn read(&mut self) -> Result<LlmEvent, LlmFailure> {
-        loop {
-            if let Some(event) = self.pending.pop_front() {
-                return Ok(event);
-            }
-            if let Some(event) = self.decoder.next_event() {
-                if event.data.trim() == "[DONE]" {
-                    return self.reply.complete().map(LlmEvent::Completed);
-                }
-                self.apply(&event)?;
-                continue;
-            }
-
-            // With a finish reason the reply is whole. Not every server sends
-            // `[DONE]` or closes the connection after it, and some go on with
-            // keep-alive comments, so this wait does not start over.
-            let done = self.reply.has_finish_reason();
-            let limit = if done {
-                let since = self.finished_at.get_or_insert_with(Instant::now).elapsed();
-                self.idle_timeout.min(USAGE_GRACE).saturating_sub(since)
-            } else {
-                self.idle_timeout
-            };
-            match tokio::time::timeout(limit, self.response.chunk()).await {
-                Ok(Ok(Some(chunk))) => {
-                    self.received = self.received.saturating_add(chunk.len());
-                    if self.received > MAX_REPLY_BYTES || self.decoder.push(&chunk).is_err() {
-                        return Err(reply_too_large());
+        } else {
+            // A gateway may have sent it, but not what our Claude provider noted.
+            for message in body["messages"].as_array_mut().into_iter().flatten() {
+                let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
+                for call in calls.into_iter().flatten().filter_map(Value::as_object_mut) {
+                    let extra = call.get_mut("extra_content").and_then(Value::as_object_mut);
+                    let noted = extra.is_some_and(|extra| {
+                        extra.remove(super::anthropic::EXTRA).is_some() && extra.is_empty()
+                    });
+                    if noted {
+                        call.remove("extra_content");
                     }
                 }
-                Ok(Ok(None)) => match self.decoder.finish() {
-                    Some(event) if event.data.trim() == "[DONE]" => {
-                        return self.reply.complete().map(LlmEvent::Completed)
-                    }
-                    // Anything else unreadable is an event cut in half.
-                    Some(event) if event.name == "error" || is_json(&event.data) => {
-                        self.apply(&event)?
-                    }
-                    _ if done => return self.reply.complete().map(LlmEvent::Completed),
-                    _ => {
-                        return Err(LlmFailure::new(
-                            LlmErrorKind::Connection,
-                            "the stream ended before the reply was complete",
-                        ))
-                    }
-                },
-                _ if done => return self.reply.complete().map(LlmEvent::Completed),
-                Ok(Err(error)) => return Err(transport_failure(error)),
-                Err(_) => return Err(timed_out(limit, "stream data")),
             }
         }
+        Ok(body)
     }
 
-    fn apply(&mut self, event: &SseEvent) -> Result<(), LlmFailure> {
-        if event.data.trim().is_empty() {
-            return Ok(());
-        }
-        let is_error = event.name == "error";
-        let chunk: Value = match serde_json::from_str(&event.data) {
-            Ok(chunk) => chunk,
-            Err(_) if is_error => event.data.as_str().into(),
-            Err(e) => {
-                return Err(LlmFailure::new(
-                    LlmErrorKind::InvalidResponse,
-                    format!("a stream event is not valid JSON: {e}"),
-                ))
-            }
-        };
-        if is_error {
-            return Err(failure_from_error(
-                find_error(&chunk).unwrap_or(&chunk),
-                None,
-            ));
-        }
-        self.pending.extend(self.reply.apply(&chunk)?);
-        Ok(())
+    fn read(body: &[u8], may_be_empty: bool) -> Result<LlmResponse, LlmFailure> {
+        read_reply(body, may_be_empty)
     }
-}
-
-fn is_json(text: &str) -> bool {
-    serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
 }
 
 #[async_trait]
@@ -472,16 +335,7 @@ impl LlmProvider for OpenAiProvider {
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
     ) -> error::Result<LlmResponse> {
-        let call = self.prepare(messages, tools)?;
-        let reply = with_retries(self.config.max_retries, self.config.timeout, |limit| {
-            let (call, deadline) = (&call, Deadline::after(limit));
-            self.negotiate(&call.body, deadline, move |body| async move {
-                let parse = |bytes: &[u8]| read_reply(bytes, call.may_be_empty);
-                call.endpoint.call(&body, deadline, parse).await
-            })
-        })
-        .await;
-        reply.map_err(|failure| call.endpoint.sanitize(failure).into())
+        self.respond(LlmRequest::new(messages, tools)).await
     }
 
     /// The text of [`chat_events`](LlmProvider::chat_events), piece by piece.
@@ -503,31 +357,39 @@ impl LlmProvider for OpenAiProvider {
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
     ) -> error::Result<LlmEventStream> {
-        let mut call = self.prepare(messages, tools)?;
-        call.body["stream"] = true.into();
-        call.body["stream_options"] = serde_json::json!({"include_usage": true});
+        self.respond_events(LlmRequest::new(messages, tools)).await
+    }
 
-        let call = &call;
-        let events = with_retries(self.config.max_retries, self.config.timeout, |limit| {
-            let deadline = Deadline::after(limit);
-            self.negotiate(&call.body, deadline, move |body| async move {
-                self.open_stream(call, &body, deadline).await
-            })
-        })
-        .await;
-        events.map_err(|failure| call.endpoint.sanitize(failure).into())
+    async fn respond(&self, request: LlmRequest<'_>) -> error::Result<LlmResponse> {
+        self.0.respond(request).await
+    }
+
+    async fn respond_events(&self, request: LlmRequest<'_>) -> error::Result<LlmEventStream> {
+        self.0.respond_events(request).await
+    }
+
+    /// True for every server: where one refuses `response_format`, the schema
+    /// is put into the system message instead.
+    fn supports_output_schema(&self, _request: &LlmRequest<'_>) -> bool {
+        true
     }
 
     fn model(&self) -> &str {
-        &self.config.model
+        &self.0.config.model
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::endpoint::Deadline;
     use super::super::test_server::{Reply, TestServer};
+    use super::super::LlmEvent;
     use super::*;
+    use crate::error::Error;
+    use futures::StreamExt;
     use serde_json::json;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
     use LlmErrorKind::*;
 
     fn config(server: &TestServer) -> LlmConfig {
@@ -536,6 +398,14 @@ mod tests {
             .base_url(&server.base_url)
             .timeout(Duration::from_secs(5))
             .stream_idle_timeout(Duration::from_secs(5))
+    }
+
+    fn prepare(config: LlmConfig, messages: &[Message]) -> (Endpoint, Value) {
+        let provider = OpenAiProvider::new(config);
+        let request = LlmRequest::new(messages, None);
+        let call = provider.0.prepare(request, false).unwrap();
+        let body = call.body().unwrap();
+        (call.endpoint, body)
     }
 
     fn answer(text: &str) -> Reply {
@@ -662,9 +532,10 @@ mod tests {
         let provider = OpenAiProvider::new(LlmConfig::new("m"));
         let sent = std::sync::atomic::AtomicU32::new(0);
         let deadline = Deadline::after(Duration::from_millis(20));
-        let body = json!({"stream_options": {}});
+        let body = || Ok(json!({"stream_options": {}}));
         let result: Result<(), _> = provider
-            .negotiate(&body, deadline, |_| async {
+            .0
+            .negotiate(body, deadline, |_| async {
                 sent.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 Err(LlmFailure::new(InvalidRequest, "no stream_options"))
@@ -786,9 +657,9 @@ mod tests {
             let config = LlmConfig::new("openai/gpt-6-luna")
                 .api_key("k\n")
                 .base_url(base_url);
-            let call = OpenAiProvider::new(config).prepare(&[], None).unwrap();
-            assert_eq!(call.endpoint.authorization().unwrap(), "Bearer k");
-            call.body["model"].clone()
+            let (endpoint, body) = prepare(config, &[]);
+            assert_eq!(endpoint.authorization().unwrap(), "Bearer k");
+            body["model"].clone()
         };
         assert_eq!(wire_model("https://api.openai.com/v1"), "gpt-6-luna");
         assert_eq!(
@@ -997,6 +868,56 @@ mod tests {
             [true, false, false],
             "remembered for the second call"
         );
+    }
+
+    /// The request is built anew each time, so nothing that a server refused
+    /// earlier may come back.
+    #[tokio::test]
+    async fn refusals_one_after_the_other_add_up() {
+        let refuse = |what: &str| {
+            let message = format!("{what} is not supported");
+            failing("400 Bad Request", json!({"error": {"message": message}}))
+        };
+        let format = "Invalid schema for response_format";
+        let refusals = [
+            refuse(format),
+            refuse("temperature"),
+            refuse("max_completion_tokens"),
+        ];
+        let busy = failing("503 Service Unavailable", json!({}));
+        let replies = refusals
+            .into_iter()
+            .chain([busy, answer("ok"), answer("ok")]);
+        let server = TestServer::start(replies).await;
+        let provider = OpenAiProvider::new(config(&server).max_tokens(9));
+        let (messages, output) = (
+            [Message::user("Hi")],
+            OutputSchema::new("n", strict_schema()),
+        );
+        for _ in 0..2 {
+            let request = LlmRequest::new(&messages, None).with_output(&output);
+            assert_eq!(provider.respond(request).await.unwrap().content, "ok");
+        }
+        let sent: Vec<_> = (server.requests().iter())
+            .map(|request| {
+                let has = |name: &str| request.body.get(name).is_some();
+                [
+                    has("response_format"),
+                    has("temperature"),
+                    has("max_tokens"),
+                ]
+            })
+            .collect();
+        let expected = [
+            [true, true, true],
+            [false, true, true],
+            [false, false, true],
+            [false, false, false],
+            // A new attempt, which does not know that the schema was refused.
+            [true, false, false],
+            [true, false, false],
+        ];
+        assert_eq!(sent, expected);
     }
 
     #[tokio::test]
@@ -1240,8 +1161,7 @@ mod tests {
         asked.reasoning_content = Some("because".into());
         let sent = |base_url: &str| {
             let config = LlmConfig::new("m").api_key("k").base_url(base_url);
-            let call = OpenAiProvider::new(config).prepare(&[asked.clone()], None);
-            let body = call.unwrap().body;
+            let (_, body) = prepare(config, &[asked.clone()]);
             let message = &body["messages"][0];
             let reasoning = message.get("reasoning_content").is_some();
             let extra = message["tool_calls"][0].get("extra_content").is_some();
@@ -1252,5 +1172,135 @@ mod tests {
             "https://generativelanguage.googleapis.com/v1beta/openai"
         ));
         assert!(!sent("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn thinking_of_claude_does_not_go_to_gateways() {
+        let google = json!({"google": {"thought_signature": "sig"}});
+        let ours = super::super::anthropic::EXTRA;
+        let claude = json!({ours: {"content": [{"type": "thinking"}]}});
+        let mut both = google.clone();
+        both[ours] = claude[ours].clone();
+        for (extra, expected) in [(claude, None), (both, Some(&google))] {
+            let mut call = super::super::ToolCall::new("a", "f", "{}");
+            call.extra_content = Some(extra);
+            let mut asked = Message::assistant("");
+            asked.tool_calls = Some(vec![call]);
+            let config = LlmConfig::new("m").base_url("http://gateway.local/v1");
+            let (_, body) = prepare(config, &[asked]);
+            let call = &body["messages"][0]["tool_calls"][0];
+            assert_eq!(call.get("extra_content"), expected);
+        }
+    }
+
+    fn strict_schema() -> Value {
+        json!({"type": "object", "properties": {"n": {"type": "integer"}},
+               "required": ["n"], "additionalProperties": false})
+    }
+
+    fn body_with(base_url: &str, messages: &[Message], output: &OutputSchema) -> Value {
+        let config = LlmConfig::new("m").api_key("k").base_url(base_url);
+        let request = LlmRequest::new(messages, None).with_output(output);
+        let provider = OpenAiProvider::new(config);
+        let call = provider.0.prepare(request, false);
+        call.unwrap().body().unwrap()
+    }
+
+    #[test]
+    fn a_schema_is_sent_as_it_is_and_strict_where_that_is_allowed() {
+        let mut limited = strict_schema();
+        limited["properties"]["n"]["minimum"] = json!(1);
+        let mut optional = strict_schema();
+        optional["required"] = json!([]);
+        let (openai, other) = ("https://api.openai.com/v1", "https://example.org/v1");
+        for (url, schema, strict) in [
+            (openai, strict_schema(), true),
+            (openai, limited.clone(), true),
+            (openai, optional, false),
+            (other, strict_schema(), true),
+            (other, limited, false),
+        ] {
+            let output = OutputSchema::new("count", schema.clone());
+            let body = body_with(url, &[Message::user("Hi")], &output);
+            let expected = json!({"type": "json_schema", "json_schema": {
+                "name": "count", "schema": schema, "strict": strict}});
+            assert_eq!(body["response_format"], expected);
+            assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_schema_that_openai_never_takes_is_asked_for_in_words() {
+        let list = OutputSchema::new("list", json!({"type": "array"}));
+        let messages = [Message::system("Be brief"), Message::user("Hi")];
+        for (messages, start) in [(&messages[..], "Be brief\n\n"), (&messages[1..], "Your")] {
+            let body = body_with("https://api.openai.com/v1", messages, &list);
+            assert!(body.get("response_format").is_none());
+            let sent = body["messages"].as_array().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0]["role"], "system");
+            let text = sent[0]["content"].as_str().unwrap();
+            assert!(text.starts_with(start) && text.contains(r#"{"type":"array"}"#));
+        }
+
+        let bad = OutputSchema::new("a b", strict_schema());
+        let request = LlmRequest::new(&messages, None).with_output(&bad);
+        let failure = OpenAiProvider::new(LlmConfig::new("m").api_key("k"));
+        let failure = (failure.0.prepare(request, false))
+            .and_then(|call| call.body())
+            .unwrap_err();
+        assert_eq!(failure.kind, InvalidRequest);
+    }
+
+    #[tokio::test]
+    async fn a_refused_response_format_becomes_an_instruction_and_stays_one() {
+        for refusal in [
+            "This response_format type is unavailable now",
+            "Invalid parameter: 'response_format' of type 'json_schema' is not supported",
+            "Function calling with a response mime type: 'application/json' is unsupported",
+        ] {
+            let refused = failing("400 Bad Request", json!({"error": {"message": refusal}}));
+            let server = TestServer::start([refused, answer("{}"), answer("{}")]).await;
+            let provider = OpenAiProvider::new(config(&server));
+            let output = OutputSchema::new("count", strict_schema());
+            let messages = [Message::user("Hi")];
+            for _ in 0..2 {
+                let request = LlmRequest::new(&messages, None).with_output(&output);
+                assert_eq!(provider.respond(request).await.unwrap().content, "{}");
+            }
+            let requests = server.requests();
+            assert_eq!(requests.len(), 3, "{refusal}");
+            assert!(requests[0].body.get("response_format").is_some());
+            for request in &requests[1..] {
+                assert!(request.body.get("response_format").is_none());
+                let system = request.body["messages"][0]["content"].as_str().unwrap();
+                assert!(system.contains(&strict_schema().to_string()), "{system}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_schema_does_not_turn_schemas_off() {
+        // The property must not be taken for the parameter `temperature`.
+        let refusal = "Invalid schema for response_format 'a': In context=('properties', \
+                       'temperature'), 'oneOf' is not permitted.";
+        let refused = failing("400 Bad Request", json!({"error": {"message": refusal}}));
+        let server = TestServer::start([refused, answer("{}"), answer("{}")]).await;
+        let provider = OpenAiProvider::new(config(&server));
+        let output = OutputSchema::new("count", strict_schema());
+        let messages = [Message::user("Hi")];
+        for _ in 0..2 {
+            let request = LlmRequest::new(&messages, None).with_output(&output);
+            assert_eq!(provider.respond(request).await.unwrap().content, "{}");
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].body.get("response_format").is_none());
+        let system = requests[1].body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains(&strict_schema().to_string()), "{system}");
+        assert!(requests[2].body.get("response_format").is_some());
+        for request in requests.iter() {
+            assert!(request.body.get("temperature").is_some());
+        }
     }
 }

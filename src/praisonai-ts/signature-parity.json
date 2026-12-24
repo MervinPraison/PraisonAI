@@ -1916,7 +1916,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1203",
+        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1224",
         "resolved_class": "ExecutionMixin"
       },
       "ts_only": [
@@ -4741,7 +4741,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:826",
+        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:840",
         "resolved_class": "LLM"
       },
       "ts_only": [

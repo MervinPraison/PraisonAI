@@ -1,29 +1,28 @@
-//! One URL of an OpenAI-compatible API, with the credentials to call it. Used
-//! for chat completions and for embeddings.
+//! One URL of a model API, with the credentials to call it. Used for model calls
+//! and for embeddings.
 
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{HeaderValue, AUTHORIZATION};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::{Response, Url};
-use serde_json::Value;
 
 use super::failure::{failure_from_response, redact, sanitize, ResponseMeta};
 use super::http::{
-    api_url, http_client, is_openai_host, read_reply, resolve_base_url, transport_failure,
-    warn_if_unencrypted,
+    api_url, http_client, read_reply, transport_failure, warn_if_unencrypted, Service, OPENAI,
 };
 use crate::error::{LlmErrorKind, LlmFailure};
 
 pub(crate) struct Endpoint {
     client: reqwest::Client,
+    service: &'static Service,
     url: Url,
-    authorization: Option<HeaderValue>,
+    headers: HeaderMap,
     key: Option<String>,
 }
 
 impl Endpoint {
-    /// Check the settings. Fails before any network use.
+    /// An endpoint of OpenAI or a compatible server.
     ///
     /// `path` is appended to the base URL. Without an `api_key` the one in
     /// `OPENAI_API_KEY` is used, for any base URL (see [`LlmConfig::api_key`]).
@@ -38,46 +37,66 @@ impl Endpoint {
         api_key: Option<&str>,
         connect_timeout: Duration,
     ) -> Result<Self, LlmFailure> {
-        let url = api_url(&resolve_base_url(base_url), path)?;
-        let key = api_key
-            .map(str::to_string)
-            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-            .map(|key| key.trim().to_string())
-            .filter(|key| !key.is_empty());
-        if is_openai_host(&url) && key.is_none() {
+        // Few calls at a time, so the server may choose HTTP/2.
+        Self::of(&OPENAI, base_url, path, api_key, connect_timeout, true)
+    }
+
+    /// Check the settings. Fails before any network use.
+    pub fn of(
+        service: &'static Service,
+        base_url: Option<&str>,
+        path: &[&str],
+        api_key: Option<&str>,
+        connect_timeout: Duration,
+        http2: bool,
+    ) -> Result<Self, LlmFailure> {
+        let url = api_url(&service.base_url(base_url), path)?;
+        let key = service.key(api_key);
+        if service.is_at(&url) && key.is_none() {
             return Err(LlmFailure::new(
                 LlmErrorKind::Authentication,
-                "OPENAI_API_KEY not set",
+                format!("{} not set", service.key_env.join(" or ")),
             ));
         }
-        let authorization = match &key {
-            None => None,
-            Some(key) => {
-                let mut value = HeaderValue::try_from(format!("Bearer {key}")).map_err(|_| {
-                    LlmFailure::new(
-                        LlmErrorKind::Authentication,
-                        "the API key contains characters that are not allowed in an HTTP \
-                         header, such as a line break",
-                    )
-                })?;
-                value.set_sensitive(true);
-                Some(value)
-            }
-        };
-        if key.is_some() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in service.headers {
+            headers.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
+        }
+        if let Some(key) = &key {
+            let value = HeaderValue::try_from(format!("{}{key}", service.key_prefix));
+            let mut value = value.map_err(|_| {
+                LlmFailure::new(
+                    LlmErrorKind::Authentication,
+                    "the API key contains characters that are not allowed in an HTTP \
+                     header, such as a line break",
+                )
+            })?;
+            value.set_sensitive(true);
+            headers.insert(HeaderName::from_static(service.key_header), value);
             warn_if_unencrypted(&url);
         }
         Ok(Self {
-            client: http_client(connect_timeout).map_err(transport_failure)?,
+            client: http_client(connect_timeout, http2).map_err(transport_failure)?,
+            service,
             url,
-            authorization,
+            headers,
             key,
         })
     }
 
-    /// Whether requests go to OpenAI itself.
-    pub fn is_openai(&self) -> bool {
-        is_openai_host(&self.url)
+    /// Whether requests go to the service itself, not to a gateway.
+    pub fn is_official(&self) -> bool {
+        self.service.is_at(&self.url)
+    }
+
+    /// Add to the query of the URL, unless the base URL sets this already.
+    pub fn add_query(&mut self, name: &str, value: &str) {
+        if !self.url.query_pairs().any(|(known, _)| known == name) {
+            self.url.query_pairs_mut().append_pair(name, value);
+        }
     }
 
     pub fn host(&self) -> &str {
@@ -86,7 +105,7 @@ impl Endpoint {
 
     #[cfg(test)]
     pub fn authorization(&self) -> Option<&HeaderValue> {
-        self.authorization.as_ref()
+        self.headers.get(self.service.key_header)
     }
 
     /// The API key in use, to keep it out of messages.
@@ -99,18 +118,18 @@ impl Endpoint {
         sanitize(failure, self.key())
     }
 
-    /// Send the request and return the response once its headers are in.
-    /// Failures do not contain the API key.
+    /// Send `body`, which is JSON, and return the response once its headers are
+    /// in. Failures do not contain the API key.
     pub async fn send(
         &self,
-        body: &Value,
+        body: Vec<u8>,
         deadline: Deadline,
         waiting_for: &str,
     ) -> Result<Response, LlmFailure> {
-        let mut request = self.client.post(self.url.clone()).json(body);
-        if let Some(value) = &self.authorization {
-            request = request.header(AUTHORIZATION, value.clone());
-        }
+        let request = (self.client.post(self.url.clone()))
+            .headers(self.headers.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .body(body);
         let sent = async { request.send().await.map_err(transport_failure) };
         let response = deadline.enforce(waiting_for, sent).await?;
         if !response.status().is_success() {
@@ -124,7 +143,7 @@ impl Endpoint {
     /// contain the API key.
     pub async fn call<T>(
         &self,
-        body: &Value,
+        body: Vec<u8>,
         deadline: Deadline,
         parse: impl Fn(&[u8]) -> Result<T, LlmFailure>,
     ) -> Result<T, LlmFailure> {

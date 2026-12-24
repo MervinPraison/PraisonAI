@@ -208,6 +208,19 @@ class MemoryMixin:
                 owned.append(msg)
             return True
 
+    def _remove_unanswered_prompt(self, start, content):
+        """Remove a stream's own user message, added at ``start`` or later.
+
+        Everything else stays: another turn, or a deferred tool result, may have
+        added messages since.
+        """
+        with self._history_lock:
+            for i in range(start, len(self.chat_history)):
+                message = self.chat_history[i]
+                if message.get("role") == "user" and message.get("content") == content:
+                    del self.chat_history[i]
+                    return
+
     def _get_chat_history_length(self):
         """Thread-safe method to get chat history length."""
         with self._history_lock:
@@ -1112,7 +1125,8 @@ class MemoryMixin:
                     self._auto_memory_instance = AutoMemory(
                         self._memory_instance,
                         enabled=True,
-                        verbose=1 if getattr(self, 'verbose', False) else 0
+                        verbose=1 if getattr(self, 'verbose', False) else 0,
+                        metadata=self._turn_memory_metadata(),
                     )
             self._auto_memory_instance.process_interaction(
                 user_message=str(user_message),
@@ -1120,6 +1134,13 @@ class MemoryMixin:
             )
         except Exception as e:
             logger.warning("Auto-memory extraction failed for agent %s: %s", getattr(self, "name", None), e)
+
+    def _turn_memory_metadata(self) -> dict:
+        """Agent, user and session of records written after a turn, as recall filters them."""
+        return _memory_write_metadata(
+            getattr(self, "_memory_config", None),
+            {"agent_id": getattr(self, "agent_id", getattr(self, "name", None))},
+        )
 
     def _persist_memory_turn(self, user_message: str, assistant_response: str):
         """Persist a raw conversation turn to the memory store.
@@ -1150,10 +1171,7 @@ class MemoryMixin:
         if long_store is None and short_store is None:
             return
         text = f"User: {user_message}\nAssistant: {assistant_response}"
-        metadata = _memory_write_metadata(
-            getattr(self, "_memory_config", None),
-            {"agent_id": getattr(self, "agent_id", getattr(self, "name", None))},
-        )
+        metadata = self._turn_memory_metadata()
 
         def _do_store():
             # Write each tier under its own guard. The two tiers are independent

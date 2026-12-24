@@ -5,6 +5,7 @@
 
 use serde_json::Value;
 
+use super::driver::StreamReader;
 use super::failure::{failure_from_error, find_error};
 use super::{LlmEvent, LlmResponse, ToolCall, Usage};
 use crate::error::{LlmErrorKind, LlmFailure};
@@ -52,16 +53,16 @@ pub(super) struct StreamedReply {
     choice: Option<u64>,
 }
 
-impl StreamedReply {
+impl StreamReader for StreamedReply {
     /// `may_be_empty`: see [`Reply::finish`].
-    pub fn new(may_be_empty: bool) -> Self {
+    fn new(may_be_empty: bool) -> Self {
         let mut new = Self::default();
         new.reply.may_be_empty = may_be_empty;
         new
     }
 
     /// Add one chunk and report what is new in it.
-    pub fn apply(&mut self, chunk: &Value) -> Result<Vec<LlmEvent>, LlmFailure> {
+    fn apply(&mut self, chunk: &Value) -> Result<Vec<LlmEvent>, LlmFailure> {
         if let Some(error) = find_error(chunk) {
             return Err(failure_from_error(error, None));
         }
@@ -100,35 +101,38 @@ impl StreamedReply {
     }
 
     /// Whether the model said it is done. Only usage can still follow.
-    pub fn has_finish_reason(&self) -> bool {
+    fn is_done(&self) -> bool {
         self.reply.finish_reason.is_some()
     }
 
     /// The whole reply, once the stream has ended properly.
-    pub fn complete(&mut self) -> Result<LlmResponse, LlmFailure> {
+    fn complete(&mut self) -> Result<LlmResponse, LlmFailure> {
         std::mem::take(&mut self.reply).finish()
     }
 }
 
+/// What is known of a reply. Every model API fills one, so that all agree on
+/// what counts as an answer, see [`finish`](Self::finish).
 #[derive(Default)]
-struct Reply {
-    content: String,
-    refusal: String,
-    reasoning: String,
-    calls: Vec<PartialCall>,
-    finish_reason: Option<String>,
-    usage: Option<Usage>,
-    may_be_empty: bool,
+pub(super) struct Reply {
+    pub content: String,
+    pub refusal: String,
+    pub reasoning: String,
+    pub calls: Vec<PartialCall>,
+    pub finish_reason: Option<String>,
+    pub usage: Option<Usage>,
+    pub may_be_empty: bool,
 }
 
 /// A tool call, possibly still missing parts.
-struct PartialCall {
+#[derive(Default)]
+pub(super) struct PartialCall {
     /// The server's own `index`, which is not always present or distinct.
-    wire_index: Option<u64>,
-    id: Option<String>,
-    name: Option<String>,
-    arguments: String,
-    extra_content: Option<Value>,
+    pub wire_index: Option<u64>,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub arguments: String,
+    pub extra_content: Option<Value>,
 }
 
 impl PartialCall {
@@ -237,7 +241,7 @@ impl Reply {
     /// With `may_be_empty`, a model that says it is done need not say more.
     /// That is for replies to tool results, where Claude and others often have
     /// nothing to add: failing then would throw away the work of the tools.
-    fn finish(self) -> Result<LlmResponse, LlmFailure> {
+    pub fn finish(self) -> Result<LlmResponse, LlmFailure> {
         let finish_reason = self.finish_reason.as_deref();
         // OpenRouter's mark for an upstream failure, sometimes without details.
         if finish_reason == Some("error") {
@@ -282,10 +286,13 @@ impl Reply {
 }
 
 fn is_object(text: &str) -> bool {
-    serde_json::from_str::<serde_json::Map<String, Value>>(text).is_ok()
+    // Checked first: arguments that are still growing are asked about with every
+    // fragment, and parsing all of them each time adds up.
+    text.trim_end().ends_with('}')
+        && serde_json::from_str::<serde_json::Map<String, Value>>(text).is_ok()
 }
 
-fn invalid(message: impl Into<String>) -> LlmFailure {
+pub(super) fn invalid(message: impl Into<String>) -> LlmFailure {
     LlmFailure::new(LlmErrorKind::InvalidResponse, message)
 }
 
@@ -574,6 +581,20 @@ mod tests {
         let (_, reply) = stream(&[call(json!({"function": f("f")})), call(late_id)]);
         let calls = reply.unwrap().tool_calls;
         assert_eq!((calls.len(), calls[0].id.as_str()), (1, "a"));
+    }
+
+    #[test]
+    fn a_name_in_every_fragment_does_not_split_a_call() {
+        let call = |arguments: &str| {
+            let function = json!({"name": "f", "arguments": arguments});
+            json!({"delta": {"tool_calls": [{"index": 0, "function": function}]}})
+        };
+        // A `}` that does not end the arguments, and a space after the one that does.
+        let fragments = ["{\"a\":", "{\"b\":1}", ",\"c\":\"}\"", "} ", "{\"a\":2}"];
+        let (_, reply) = stream(&fragments.map(call));
+        let calls = reply.unwrap().tool_calls;
+        let arguments: Vec<_> = calls.iter().map(|c| c.arguments()).collect();
+        assert_eq!(arguments, ["{\"a\":{\"b\":1},\"c\":\"}\"} ", "{\"a\":2}"]);
     }
 
     #[test]

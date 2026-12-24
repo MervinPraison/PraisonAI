@@ -16,8 +16,11 @@ serialized value, not an error string.
 import json
 import types
 
+import pytest
+
 from praisonaiagents.llm.openai_client import OpenAIClient
 import praisonaiagents.llm.openai_client as oc
+from praisonaiagents.llm.llm import LLMResponseError
 
 
 class _Fn:
@@ -47,7 +50,7 @@ class _FinalResp:
 
 class _Stream:
     def __iter__(self):
-        return iter(())
+        return iter((types.SimpleNamespace(choices=[]),))
 
 
 class _Completions:
@@ -136,3 +139,40 @@ def test_streaming_tool_execution_failure_still_reported_as_error(monkeypatch):
     payload = json.loads(content)
     assert "error" in payload
     assert "kaboom" in payload["error"]
+
+
+def _run_stream(monkeypatch, arguments, stream_error=None):
+    client, ran = OpenAIClient(api_key="sk-not-a-real-key"), []
+    call = _ToolCall("c1", "read_payload", {})
+    call.function.arguments = arguments
+    replies = iter([_FinalResp(_Msg(tool_calls=[call])), _FinalResp(_Msg(content="done"))])
+    monkeypatch.setattr(type(client), "sync_client", property(lambda self: types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=_Completions()))))
+
+    def process(chunks):
+        if stream_error:
+            raise stream_error
+        return next(replies)
+
+    monkeypatch.setattr(oc, "process_stream_chunks", process)
+    messages = [{"role": "user", "content": "read the payload"}]
+    out = list(client.chat_completion_with_tools_stream(
+        messages=messages, model="gpt-4o-mini", tools=[lambda: None], verbose=False,
+        execute_tool_fn=lambda *args, **kwargs: ran.append(args), max_iterations=2,
+    ))
+    return out, ran, messages
+
+
+@pytest.mark.parametrize("arguments", ["null", "[1]", "{broken"])
+def test_streaming_bad_arguments_go_back_to_the_model(monkeypatch, arguments):
+    out, ran, messages = _run_stream(monkeypatch, arguments)
+    replies = [m for m in messages if m.get("role") == "tool"]
+    assert ran == [] and not any("Error" in text for text in out)
+    assert [r["tool_call_id"] for r in replies] == ["c1"]
+    assert "Invalid arguments JSON" in replies[0]["content"]
+
+
+@pytest.mark.parametrize("error", [LLMResponseError("cut"), ConnectionError("connection lost")])
+def test_streaming_a_failed_model_reply_raises_instead_of_becoming_answer_text(monkeypatch, error):
+    with pytest.raises(type(error)):
+        _run_stream(monkeypatch, "{}", stream_error=error)

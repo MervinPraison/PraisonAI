@@ -26,11 +26,14 @@ use tracing::Instrument;
 use super::controls::{self, Controls};
 use super::events::{AgentEvent, Emitter, Progress, RunOutput, ToolCallRecord};
 use super::{as_tool, AgentConfig};
-use crate::context::drop_incomplete_tool_turns;
+use crate::context::complete_tool_turns;
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
 use crate::guardrails::GuardrailVerdict;
 use crate::hooks::{HookEvent, HookInput, IS_REASONING};
-use crate::llm::{LlmEvent, LlmProvider, LlmResponse, Message, ToolCall, Usage};
+use crate::llm::{
+    forget_context, without_fence, LlmEvent, LlmProvider, LlmRequest, LlmResponse, Message,
+    OutputSchema, ToolCall, Usage,
+};
 use crate::memory::Memory;
 use crate::tools::{validate_tool_name, Tool, ToolDefinition, ToolRegistry, ToolResult};
 
@@ -68,6 +71,8 @@ pub(super) struct Engine {
     pub(super) limits: ToolLimits,
     pub(super) controls: Controls,
     pub(super) session_id: String,
+    /// For runs that bring none of their own.
+    pub(super) output_schema: Option<Arc<OutputSchema>>,
 }
 
 /// Seams. Everything that inspects, changes or blocks a run belongs in
@@ -117,9 +122,11 @@ impl Engine {
         &self,
         messages: &'a [Message],
         tools: &[ToolDefinition],
+        schema: Option<&OutputSchema>,
     ) -> Result<Cow<'a, [Message]>> {
         let about = || self.about(HookEvent::BeforeLlm);
-        self.controls.check_request(about, messages, tools).await
+        let controls = &self.controls;
+        controls.check_request(about, messages, tools, schema).await
     }
 
     /// After each model reply, before it is used. May change its text and its
@@ -131,7 +138,14 @@ impl Engine {
         reply.content = self.controls.check_text(event, about, text).await?;
         if let Some(reasoning) = reply.reasoning_content.take().filter(|r| !r.is_empty()) {
             let about = || about().with_extra(IS_REASONING, true.into());
-            let checked = self.controls.check_text(event, about, reasoning).await?;
+            let checked = self
+                .controls
+                .check_text(event, about, reasoning.clone())
+                .await?;
+            if checked != reasoning {
+                // The calls can hold the original too.
+                forget_context(&mut reply.tool_calls);
+            }
             reply.reasoning_content = Some(checked);
         }
         Ok(())
@@ -139,12 +153,41 @@ impl Engine {
 
     /// Before a final answer is used: accept it, replace it, or have the model
     /// try again. An error ends the run.
+    ///
+    /// The schema comes first, so that guardrails and hooks are only bothered
+    /// with answers that match, and again if one of them changed the answer.
     async fn before_answer(
         &self,
         answer: &str,
+        schema: Option<&OutputSchema>,
         retries: usize,
         output: &Progress,
     ) -> Result<Answer> {
+        if let Some(schema) = schema {
+            let finish_reason = output.lock().finish_reason.clone();
+            if is_cut(finish_reason.as_deref()) {
+                // Asking again would most likely end in the same way.
+                let problem = match finish_reason.as_deref() {
+                    Some("content_filter") => {
+                        "the provider's content filter stopped the JSON answer before its end"
+                    }
+                    _ => "the JSON answer was cut off at the token limit; raise max_tokens",
+                };
+                return Err(self.invalid_output(problem, answer, output));
+            }
+            if let Err(problem) = schema.validate(answer, false) {
+                let shown = self.shown_problem(schema, answer, &problem);
+                let is_last = output.lock().iterations >= self.config.max_iterations;
+                if is_last || retries >= self.controls.output_guardrails.max_retries() {
+                    return Err(self.invalid_output(shown, answer, output));
+                }
+                output.lock().guardrail_failures.push(shown);
+                // Some servers ignore a schema instead of refusing it. Then the
+                // model hears of it only here.
+                let instruction = schema.instruction();
+                return Ok(Answer::Retry(format!("{problem}\n{instruction}")));
+            }
+        }
         let chain = &self.controls.output_guardrails;
         let content = match controls::guard(chain, "answer", answer.to_string(), retries).await? {
             GuardrailVerdict::Accept { content, ignored } => {
@@ -164,10 +207,52 @@ impl Engine {
         let event = HookEvent::AfterAgent;
         let about = || self.about(event);
         let content = self.controls.check_text(event, about, content).await?;
-        self.controls
+        let content = self
+            .controls
             .check_replaced(event, about, answer, content)
-            .await
-            .map(Answer::Use)
+            .await?;
+        if content != answer {
+            self.check_replacement(schema, &content, output)?;
+        }
+        Ok(Answer::Use(content))
+    }
+
+    /// Check an answer that a guardrail or hook has made. The model cannot
+    /// correct that, so there is no retry.
+    fn check_replacement(
+        &self,
+        schema: Option<&OutputSchema>,
+        answer: &str,
+        output: &Progress,
+    ) -> Result<()> {
+        let hide_names = self.controls.checks_answers();
+        let checked = schema.map_or(Ok(()), |schema| schema.validate(answer, hide_names));
+        checked.map_err(|problem| {
+            let problem = format!("a guardrail or hook replaced the answer: {problem}");
+            self.invalid_output(problem, answer, output)
+        })
+    }
+
+    /// `problem` as the caller may see it. Property names are part of the answer,
+    /// so where answers are checked first, only the model is told all of them.
+    fn shown_problem(&self, schema: &OutputSchema, answer: &str, problem: &str) -> String {
+        let hidden = (self.controls.checks_answers())
+            .then(|| schema.validate(answer, true).err())
+            .flatten();
+        hidden.unwrap_or_else(|| problem.to_string())
+    }
+
+    fn invalid_output(&self, problem: impl Into<String>, answer: &str, output: &Progress) -> Error {
+        let mut run = output.lock().clone();
+        run.content.clear();
+        // What the checks of answers have not accepted is not shown.
+        if !self.controls.checks_answers() {
+            run.content = answer.to_string();
+        }
+        Error::InvalidOutput {
+            problem: problem.into(),
+            run: Box::new(run),
+        }
     }
 
     /// Before a known tool runs with valid arguments. May change them, also when
@@ -216,10 +301,12 @@ enum Answer {
 
 impl Engine {
     /// Run one turn. Dropping the returned future cancels it, including tools
-    /// that are running, and leaves the history as it was.
+    /// that are running, and leaves the history as it was. `schema`, if any, has
+    /// passed its own check.
     pub(super) async fn run(
         self: Arc<Self>,
         prompt: String,
+        schema: Option<Arc<OutputSchema>>,
         events: Emitter,
         output: Progress,
     ) -> Result<RunOutput> {
@@ -230,7 +317,8 @@ impl Engine {
 
         let engine = Arc::clone(&self);
         as_tool::within(&engine.id, async move {
-            match Arc::clone(&self).drive(prompt, events, &output).await {
+            let run = Arc::clone(&self).drive(prompt, schema, events, &output);
+            match run.await {
                 Ok(()) => Ok(output.take()),
                 Err(error) => {
                     let error = output.interrupted(error);
@@ -245,38 +333,58 @@ impl Engine {
     async fn drive(
         self: Arc<Self>,
         prompt: String,
+        schema: Option<Arc<OutputSchema>>,
         events: Emitter,
         output: &Progress,
     ) -> Result<()> {
+        let schema = schema.as_deref();
         let Some(prompt) = self.before_run(prompt, output).await? else {
             let content = output.lock().content.clone();
+            self.check_replacement(schema, &content, output)?;
             emit_text(&events, &content).await;
             return Ok(());
         };
 
         // Everything that is sent. The part from `turn` on is stored at the end,
         // except `drafts`: rejected answers and what was said about them.
-        let mut messages = vec![Message::system(&self.instructions)];
         let history = self.memory.read().await.history().await?;
-        messages.extend(drop_incomplete_tool_turns(&history));
+        // With room for the prompt and the answer.
+        let mut messages = Vec::with_capacity(history.len() + 3);
+        messages.push(Message::system(self.instructions.clone()));
+        messages.extend(complete_tool_turns(history));
         let turn = messages.len();
         messages.push(Message::user(prompt));
         let mut drafts = Vec::new();
         let mut retries = 0;
 
         // Text that a check may still change or refuse is not shown before.
-        let held = self.controls.holds_text();
-        let checks_answers = self.controls.checks_answers();
+        let held = self.controls.holds_text() || schema.is_some();
+        let checks_answers = self.controls.checks_answers() || schema.is_some();
 
         while output.lock().iterations < self.config.max_iterations {
             // Read each time: a tool may have added another one.
             let definitions = self.tools.read().await.definitions();
-            let request = self.before_model(&messages, &definitions).await?;
-            let mut reply = if held {
-                self.call_model(&request, &definitions, &Emitter::silent())
-                    .await?
-            } else {
-                self.call_model(&request, &definitions, &events).await?
+            let native = schema.filter(|schema| {
+                let tools = (!definitions.is_empty()).then_some(&definitions[..]);
+                let request = LlmRequest::new(&messages, tools).with_output(schema);
+                self.llm.supports_output_schema(&request)
+            });
+            if let Some(schema) = schema {
+                messages[0].content = self.instructions.clone();
+                if native.is_none() {
+                    let instruction = schema.instruction();
+                    messages[0].content = format!("{}\n\n{instruction}", self.instructions);
+                }
+            }
+            let request = self.before_model(&messages, &definitions, native);
+            let request = request.await?;
+            let mut reply = {
+                let tools = (!definitions.is_empty()).then_some(&definitions[..]);
+                let mut request = LlmRequest::new(&request, tools);
+                request.output = native;
+                let silent = Emitter::silent();
+                let watcher = if held { &silent } else { &events };
+                self.call_model(request, watcher).await?
             };
             drop(request);
             let was_cut = is_cut(reply.finish_reason.as_deref());
@@ -289,8 +397,11 @@ impl Engine {
             self.after_model(&mut reply).await?;
 
             if reply.tool_calls.is_empty() {
-                let answer = self.before_answer(&reply.content, retries, output).await?;
-                match answer {
+                if schema.is_some() {
+                    reply.content = without_fence(reply.content);
+                }
+                let answer = self.before_answer(&reply.content, schema, retries, output);
+                match answer.await? {
                     Answer::Use(content) => {
                         if held {
                             emit_text(&events, &content).await;
@@ -307,9 +418,15 @@ impl Engine {
                                 reply.reasoning_content.filter(|_| unchanged);
                             messages.push(answer);
                         }
+                        let first_draft = drafts.first().copied().unwrap_or(usize::MAX);
                         let stored = (messages.into_iter().enumerate().skip(turn))
                             .filter(|(index, _)| !drafts.contains(index))
-                            .map(|(_, message)| message)
+                            .map(|(index, mut message)| {
+                                if index > first_draft {
+                                    forget_context(message.tool_calls.iter_mut().flatten());
+                                }
+                                message
+                            })
                             .collect();
                         self.commit(stored).await?;
                         return Ok(());
@@ -377,21 +494,14 @@ impl Engine {
     }
 
     /// Get one model reply, passing its text on as it arrives if someone watches.
-    async fn call_model(
-        &self,
-        request: &[Message],
-        definitions: &[ToolDefinition],
-        events: &Emitter,
-    ) -> Result<LlmResponse> {
-        let tools = (!definitions.is_empty()).then_some(definitions);
-
+    async fn call_model(&self, request: LlmRequest<'_>, events: &Emitter) -> Result<LlmResponse> {
         if !(events.is_watched() && self.config.stream) {
-            let reply = self.llm.chat(request, tools).await?;
+            let reply = self.llm.respond(request).await?;
             emit_text(events, &reply.content).await;
             return Ok(reply);
         }
 
-        let mut stream = self.llm.chat_events(request, tools).await?;
+        let mut stream = self.llm.respond_events(request).await?;
         while let Some(event) = stream.next().await {
             match event? {
                 LlmEvent::TextDelta(text) => events.emit(|| AgentEvent::TextDelta(text)).await,
@@ -550,7 +660,7 @@ impl Engine {
     /// A run cancelled while it waits for its turn to write stores nothing, so
     /// what is cleared afterwards stays cleared. Once writing has begun, all of
     /// it is stored. Only a memory backend that fails halfway can leave part of a
-    /// turn; [`drop_incomplete_tool_turns`] keeps that from breaking later runs.
+    /// turn; [`complete_tool_turns`] keeps that from breaking later runs.
     pub(super) async fn commit(&self, turn: Vec<Message>) -> Result<()> {
         let mut memory = Arc::clone(&self.memory).write_owned().await;
         let mut storing = Box::pin(async move { memory.store_turn(turn).await });

@@ -6931,6 +6931,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if not hasattr(message, 'tool_calls') or not message.tool_calls:
                 return message.content
 
+            from ..llm.openai_client import parse_tool_arguments
             results = []
             for tool_call in message.tool_calls:
                 try:
@@ -6946,7 +6947,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         tool_parse_error_message,
                     )
                     try:
-                        arguments = json.loads(tool_call.function.arguments) if tool_call.function.arguments else {}
+                        arguments = parse_tool_arguments(tool_call.function.arguments) if tool_call.function.arguments else {}
                     except (json.JSONDecodeError, TypeError) as json_error:
                         # TypeError: a custom client can hand back a non-text
                         # argument value, which json.loads rejects. Treat it the
@@ -7464,6 +7465,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Add complete response to chat history
                     if response_content:
                         self._append_to_chat_history({"role": "assistant", "content": response_content})
+                    else:  # no reply: leave no unanswered user message, as chat()
+                        self._remove_unanswered_prompt(chat_history_length, normalized_content)
                     # Finalize the streamed turn (promotes the partial record or
                     # falls back to a single terminal write).
                     self._finalize_assistant_turn(response_content)
@@ -7476,11 +7479,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     raise
                 except (ToolExecutionError, InterruptedError):
                     # A cancel is not a streaming failure: no error log.
-                    self._rollback_chat_history_to(chat_history_length)
+                    self._remove_unanswered_prompt(chat_history_length, normalized_content)
                     raise
                 except Exception as e:
-                    if not _tools_ran:
-                        self._rollback_chat_history_to(chat_history_length)
+                    # LLM keeps its tool messages to itself, so even after a tool
+                    # ran only the unanswered user message is left here.
+                    self._remove_unanswered_prompt(chat_history_length, normalized_content)
                     logger.error(f"Custom LLM streaming error: {e}")
                     raise
                     
@@ -7606,7 +7610,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if formatted_tools:
                         completion_args["tools"] = formatted_tools
 
-                    from ..llm.openai_client import _normalize_chat_params
+                    from ..llm.openai_client import _normalize_chat_params, check_stream_end, parse_tool_arguments
                     completion_args = _normalize_chat_params(completion_args)
                     
                     # Import StreamEvent types for event emission
@@ -7655,7 +7659,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     active_stream = {"text": "", "after_tools": False}
                     
                     _stream_usage = None
+                    _chunks = []
                     for chunk in provider_stream:
+                        _chunks.append(chunk)
                         if getattr(chunk, "usage", None):
                             _stream_usage = chunk
                         # Azure opens with a content-filter chunk and usage
@@ -7710,6 +7716,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             for tool_call_delta in delta.tool_calls:
                                 stream_tool_calls.add(tool_call_delta)
                     
+                    check_stream_end(_chunks, self._openai_client)
                     _stream_prompt_tokens = _stream_completion_tokens = 0
                     _stream_budget_error = None
                     if _stream_usage is not None:  # one billed call (F-08)
@@ -7810,7 +7817,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             tool_parse_error_message,
                                         )
                                         try:
-                                            parsed_args = json.loads(tool_call['function']['arguments']) if tool_call['function']['arguments'] else {}
+                                            parsed_args = parse_tool_arguments(tool_call['function']['arguments']) if tool_call['function']['arguments'] else {}
                                         except (json.JSONDecodeError, TypeError) as json_error:
                                             # TypeError: a non-text argument value also
                                             # cannot be parsed; treat it as malformed.
@@ -8016,7 +8023,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     if getattr(self, "_rate_limiter", None) is not None:
                                         self._rate_limiter.acquire()
                                     attempt += 1
+                            _chunks = []
                             for followup_chunk in provider_stream:
+                                _chunks.append(followup_chunk)
                                 if getattr(followup_chunk, "usage", None):
                                     _followup_usage = followup_chunk
                                 if not followup_chunk.choices:
@@ -8055,6 +8064,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     self._persist_assistant_delta(followup_text)
                                     _yielded_text = True
                                     yield piece
+                            check_stream_end(_chunks, self._openai_client)
                             _followup_prompt_tokens = _followup_completion_tokens = 0
                             _followup_budget_error = None
                             if _followup_usage is not None:  # the follow-up is billed too (F-08)
@@ -8124,6 +8134,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Add complete response to chat history (text-only response)
                         if response_text:
                             self._append_to_chat_history({"role": "assistant", "content": response_text})
+                        else:
+                            self._remove_unanswered_prompt(chat_history_length, normalized_content)
                         # Finalize the streamed turn in the store (Issue #5407).
                         self._finalize_assistant_turn(response_text)
                         _finished_text = response_text
@@ -8172,10 +8184,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         except Exception:
                             logger.debug("Failed to close native provider stream", exc_info=True)
             
-        except (ToolExecutionError, InterruptedError, BudgetExceededError):
+        except (ToolExecutionError, InterruptedError, BudgetExceededError) as e:
+            # Callers must not replay the turn.
+            e._praisonai_tools_ran = _tools_ran or getattr(e, "_praisonai_tools_ran", False)
             raise
         except Exception as e:
             self.verbose = original_verbose
+            e._praisonai_tools_ran = _tools_ran or getattr(e, "_praisonai_tools_ran", False)
             if _tools_ran or _yielded_text:
                 # Preserve the provider exception after a committed stream.
                 hint = self._endpoint_not_found_hint(e)
@@ -8292,6 +8307,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             )
             try:
                 fallback_error._praisonai_stream_fallback_exhausted = True
+                fallback_error._praisonai_tools_ran = True  # chat() may have run some
             except Exception:
                 logger.debug("Could not mark the stream fallback error as exhausted", exc_info=True)
             raise fallback_error from streaming_error
