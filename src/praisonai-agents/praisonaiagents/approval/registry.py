@@ -495,6 +495,12 @@ class ApprovalRegistry:
                 del fresh[old]
         self._approved_context.set(fresh)
 
+    def adopt_approvals(self, context: contextvars.Context) -> None:
+        """Keep the calls approved in *context*, a copy of the current one that has run to its end."""
+        approved = context.get(self._approved_context)
+        if approved:
+            self._approved_context.set(approved)
+
     def _drain_dead_scopes(self) -> Dict[str, None]:
         """Move finalizer-reported dead scopes into the bounded lookup map.
 

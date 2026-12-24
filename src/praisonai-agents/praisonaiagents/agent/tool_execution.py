@@ -2089,6 +2089,9 @@ class ToolExecutionMixin:
                                     # The turn's limit went on during that wait.
                                     result = future.result(
                                         timeout=tool_limit(getattr(self, '_tool_timeout', None)))
+                                    # As without a limit, the same call is not asked about again.
+                                    from ..approval import get_approval_registry
+                                    get_approval_registry().adopt_approvals(ctx)
                                 except concurrent.futures.TimeoutError:
                                     if _progress_active is not None:
                                         _progress_active.clear()

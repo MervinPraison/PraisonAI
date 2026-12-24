@@ -372,3 +372,29 @@ def test_limit_holds_while_an_approval_is_open(server, monkeypatch, mode, backen
     assert approver.asked == ["first"] and started == []
     assert agent.last_stop_reason == "timeout"
     assert not registry._is_session_scoped("t", "first", {}, agent._approval_scope_id)
+
+
+@pytest.mark.parametrize("limit", [None, 30])
+def test_the_same_call_is_approved_once_with_and_without_a_limit(server, limit):
+    from praisonaiagents.approval import ApprovalDecision
+
+    def write_file(path):
+        """Write."""
+        return "done"
+
+    agent, approver = make(server, "native", tools=[write_file]), Approver()
+
+    async def approve_once(request):
+        approver.asked.append(request.tool_name)
+        return ApprovalDecision(approved=True)
+
+    approver.request_approval = approve_once
+    agent._approval_backend = approver
+    bound = turn_limit.run_deadline.set(limit and time.monotonic() + limit)
+    try:
+        assert [agent.execute_tool("write_file", {"path": "a"}) for _ in range(2)] == ["done", "done"]
+        assert approver.asked == ["write_file"]
+        agent.execute_tool("write_file", {"path": "b"})
+        assert approver.asked == ["write_file"] * 2
+    finally:
+        turn_limit.run_deadline.reset(bound)
