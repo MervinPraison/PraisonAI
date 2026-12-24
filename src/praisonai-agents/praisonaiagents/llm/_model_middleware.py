@@ -10,7 +10,7 @@ receive it as an argument.
 import concurrent.futures
 import copy
 import inspect
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from functools import partial, wraps
 from types import SimpleNamespace
@@ -24,6 +24,7 @@ from .openai_client import _completion_to_stream_chunk, _field as _get, process_
 logger = get_logger(__name__)
 
 _bound: "ContextVar[Any]" = ContextVar("praisonai_model_middleware", default=None)  # (llm, middleware)
+_depth: "ContextVar[int]" = ContextVar("praisonai_model_hook_depth", default=0)
 _REQUEST = "_middleware_request"
 
 
@@ -72,12 +73,25 @@ def _ends_turn(error):
 
 @contextmanager
 def _hooks():
-    """Mark what a hook raises, so that no layer pays for the request again."""
+    """Run hooks: mark what they raise, so that no layer pays for the request again.
+
+    Requests a hook makes itself, even with the agent's own model, do not pass through hooks.
+    """
     try:
-        yield
+        with bind(None, None):
+            yield
     except Exception as error:
         mark_hook_failure(error)
         raise
+
+
+def _copied(part):
+    """A copy of a part of a request, which hooks may edit at any depth."""
+    if isinstance(part, dict):
+        return {name: _copied(value) for name, value in part.items()}
+    if isinstance(part, list):
+        return [_copied(value) for value in part]
+    return copy.deepcopy(part) if hasattr(part, "model_dump") else part  # an SDK's tool call
 
 
 def _put(obj, name, value):
@@ -159,6 +173,7 @@ class ModelMiddleware:
 
     helper = False
     caller = None
+    unused = None  # reports a paid reply that the request loop will not see
 
     def __init__(self, agent, manager, *, live=False):
         self.agent, self.manager, self.live = agent, manager, live
@@ -181,24 +196,25 @@ class ModelMiddleware:
     def _request(self, params):
         from ..hooks import InvocationContext, ModelRequest
 
-        def copy(part):
-            if isinstance(part, dict):
-                content = part.get("content")
-                return {**part, "content": [copy(p) for p in content]} if isinstance(content, list) else dict(part)
-            return part
-
+        messages = _copied(list(params["messages"]))
+        for message in messages:
+            if isinstance(message, dict) and message.get("content", "") is None:
+                message["content"] = ""  # a tool call without text; restored by ``_sent``
         return ModelRequest(
-            messages=[copy(m) for m in params["messages"]], model=self.model,
-            temperature=params.get("temperature"), tools=params.get("tools"),
+            messages=messages, model=self.model,
+            temperature=params.get("temperature"), tools=_copied(params.get("tools")),
             context=InvocationContext(
                 agent_id=self.agent.name, run_id=getattr(self.agent, "_current_run_id", "unknown"),
-                session_id=getattr(self.agent, "_session_id", None) or "default", model_name=self.model))
+                session_id=getattr(self.agent, "_session_id", None) or "default", model_name=self.model,
+                metadata={"internal": True} if self.helper else {}))
 
     @staticmethod
     def _sent(params, request):
         changed = {name: value for name in ("temperature", "tools")
                    if (value := getattr(request, name)) is not None}
-        return {**params, "messages": request.messages, **changed}
+        messages = [{**m, "content": None} if isinstance(m, dict) and m.get("tool_calls") and m.get("content") == ""
+                    else m for m in request.messages]
+        return {**params, "messages": messages, **changed}
 
     def _reply(self, raw, shape):
         from ..hooks import ModelResponse
@@ -233,15 +249,27 @@ class ModelMiddleware:
             self.agent._extract_llm_response_content(raw)
         return shape.write(raw, response.content or "")
 
-    def run(self, params, send, shape=_Chat):
-        """Send ``params`` through every hook; ``send`` returns the provider's reply."""
+    def run(self, params, send, shape=_Chat, unused=None):
+        """Send ``params`` through every hook; ``send`` returns the provider's reply.
+
+        ``unused`` is told of each paid reply that is not returned, and may raise when that
+        spends the budget.
+        """
         last = failed = None
+        unused = unused or self.unused
+
+        def drop_last():
+            nonlocal last
+            reply, last = last, None
+            if reply is not None and unused is not None:
+                unused(reply.extra["raw"])
 
         def call(request):
             nonlocal last, failed
             if failed is not None and _ends_turn(failed):
                 raise failed
             try:
+                drop_last()  # a wrapper asks again
                 raw = send(self._sent(params, request))
             except BaseException as error:
                 failed = error
@@ -249,10 +277,13 @@ class ModelMiddleware:
             last, failed = self._reply(raw, shape), None
             return last
         try:
-            response = self.manager.execute_model_call(self._request(params), call)
+            with bind(None, None):  # a hook's own requests do not pass through hooks
+                response = self.manager.execute_model_call(self._request(params), call)
         except Exception as error:
             if failed is None:  # not the provider's error, nor a hook's report of it
                 mark_hook_failure(error)
+                with suppress(BudgetExceededError):  # the hook's error ends the turn already
+                    drop_last()
             raise
         finally:
             if failed is not None and _ends_turn(failed):
@@ -262,10 +293,22 @@ class ModelMiddleware:
     async def _on_worker(self, chain):
         from ..agent.tool_execution import _loop_tool_pool
         from ..hooks.middleware import run_sync_chain
-        return await run_sync_chain(chain, self.caller or _loop_tool_pool("model"), keep_context=True)
 
-    async def arun(self, params, send, shape=_Chat):
-        return await self._on_worker(lambda submit: self.run(params, lambda sent: submit(send(sent)), shape))
+        # A chain holds its thread, and its hook may await another agent's turn on this
+        # loop: each nesting level has its own pool, as tool middleware does.
+        depth = _depth.get()
+
+        def nested(submit):
+            token = _depth.set(depth + 1)
+            try:
+                return chain(submit)
+            finally:
+                _depth.reset(token)
+        return await run_sync_chain(
+            nested, self.caller or _loop_tool_pool(f"model{depth or ''}"), keep_context=True)
+
+    async def arun(self, params, send, shape=_Chat, unused=None):
+        return await self._on_worker(lambda submit: self.run(params, lambda sent: submit(send(sent)), shape, unused))
 
     def observe(self, raw, shape=_Chat):
         """Show ``after_model`` a reply the caller already has."""
@@ -362,7 +405,8 @@ def around_responses(method):
     """Decorate a Responses API call taking ``**params``, or ``params, *args`` to stream."""
     streams = inspect.getfullargspec(method).varkw != "params"
     shape = _ResponsesStream if streams else _Responses
-    run = ModelMiddleware.arun if inspect.iscoroutinefunction(method) else ModelMiddleware.run
+    is_async = inspect.iscoroutinefunction(method)
+    run = ModelMiddleware.arun if is_async else ModelMiddleware.run
 
     @wraps(method)
     def call(self, *args, **params):
@@ -375,12 +419,16 @@ def around_responses(method):
         def send(sent):
             self._last_stop_reason = stop_reason  # drop that of an attempt a wrapper discarded
             built = self._build_responses_params(**sent)
-            del built[_REQUEST]
+            built.pop(_REQUEST, None)
             return method(self, built, *args[1:], **params) if streams else method(self, **built)
+
+        def unused(raw):
+            if streams or not is_async:  # the other async calls count their own replies
+                self._track_token_usage(raw[2] if streams else raw, self.model)
 
         def live():
             result = yield from send(middleware.prepare(request))
             middleware.observe(result, shape)
             return result
-        return live() if inspect.isgeneratorfunction(method) else run(middleware, request, send, shape)
+        return live() if inspect.isgeneratorfunction(method) else run(middleware, request, send, shape, unused)
     return call

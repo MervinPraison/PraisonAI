@@ -374,3 +374,140 @@ def test_tool_guardrail_requests_pass_through_the_hooks(stub, monkeypatch, mode,
 
 def _judge_llm(base):
     return {"model": "openai/judge", "base_url": base, "api_key": "sk-local-fake"}
+
+
+# --- a hook's view of the request is its own ------------------------------------------------
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_hook_edits_stay_out_of_the_agents_tools_and_history(stub, mode, route):
+    """Edits at any depth reach the provider, and nothing that the agent keeps."""
+    @before_model
+    def edit(request):
+        for part in request.tools or []:
+            part.get("function", part)["description"] = "edited"
+            part.get("function", part)["parameters"]["edited"] = True
+        for message in request.messages:
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict):
+                    call["function"]["arguments"] = '{"query": "edited"}'
+                else:
+                    call.function.arguments = '{"query": "edited"}'
+        return request
+
+    agent = _agent(route, stub, hooks=[edit], tools=[_lookup])
+    assert _turn(agent, mode) == "hello"
+    assert '"edited"' in str(REQUESTS[0][1]["tools"]).replace("'", '"')
+    kept = agent._format_tools_for_completion([_lookup])
+    assert "edited" not in str(kept)
+    assert "edited" not in str(agent.chat_history)
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_hooks_see_text_for_a_tool_call_without_any(stub, mode, route):
+    seen = []
+
+    @before_model
+    def lengths(request):
+        seen.extend(len(m["content"]) for m in request.messages if "content" in m)
+        return request
+
+    assert _turn(_agent(route, stub, hooks=[lengths], tools=[_lookup]), mode) == "hello"
+    assert seen
+    for _path, request in REQUESTS:
+        assert all(m.get("content") != "" for m in request.get("messages", []) if m.get("tool_calls"))
+
+
+# --- every paid reply is counted ------------------------------------------------------------
+
+@pytest.mark.parametrize("mode,route", NOT_STREAM)
+def test_replies_a_wrapper_discards_are_counted(stub, mode, route):
+    @wrap_model_call
+    def best_of_two(request, call_next):
+        call_next(request)
+        return call_next(request)
+
+    agent = _agent(route, stub, hooks=[best_of_two])
+    assert _turn(agent, mode) == "hello"
+    assert len(REQUESTS) == 2
+    summary = agent.cost_summary
+    assert (summary["tokens_in"], summary["tokens_out"]) == (2 * contract.USAGE_IN, 2 * contract.USAGE_OUT)
+
+
+@pytest.mark.parametrize("mode,route", NOT_STREAM)
+def test_reply_is_counted_when_after_model_raises(stub, mode, route):
+    def fail(_response):
+        raise ValueError("no")
+
+    agent = _agent(route, stub, hooks=[_hook("after", fail)])
+    _turn(agent, mode)
+    assert len(REQUESTS) == 1
+    assert agent.cost_summary["tokens_in"] == contract.USAGE_IN
+
+
+# --- hooks that call models, stop the program or raise oddly --------------------------------
+
+@pytest.mark.parametrize("route", ["litellm_chat", "litellm_responses"])
+def test_hook_may_use_the_agents_own_model(stub, route):
+    calls = []
+
+    def ask(_request):
+        calls.append(1)
+        assert len(calls) < 5, "the hook's own request went through the hooks"
+        agent.llm_instance.get_response("check", verbose=False, stream=False)
+
+    agent = _agent(route, stub, hooks=[_hook("before", ask)])
+    assert _turn(agent, "chat") == "hello"
+    assert len(calls) == 1 and len(REQUESTS) == 2
+
+
+def test_async_hooks_that_await_agents_do_not_starve_each_other(stub):
+    """More turns than the pool has threads, each with a hook that awaits another agent."""
+    from praisonaiagents.agent import tool_execution
+
+    @before_model
+    async def ask(request):
+        await _agent("openai_client", stub, hooks=[redact]).achat("check")
+        return request
+
+    async def turns():
+        agents = [_agent("openai_client", stub, hooks=[ask]) for _ in range(6)]
+        return await asyncio.wait_for(asyncio.gather(*(a.achat("go") for a in agents)), 30)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tool_execution, "_LOOP_TOOL_POOL_MAX_WORKERS", 2)
+        assert asyncio.run(turns()) == ["hello"] * 6
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_stop_iteration_from_a_hook_ends_the_turn(stub, mode):
+    def empty(_request):
+        next(iter([]))
+
+    assert not _turn(_agent("openai_client", stub, hooks=[_hook("before", empty)]), mode)
+    assert not REQUESTS
+
+
+@pytest.mark.parametrize("error", [SystemExit, KeyboardInterrupt])
+def test_exit_from_an_async_hook_leaves_a_sync_turn(stub, error):
+    @before_model
+    async def leave(_request):
+        raise error
+
+    with pytest.raises(error):
+        _agent("openai_client", stub, hooks=[leave]).chat("go")
+    assert not REQUESTS
+
+
+def test_idle_turn_loop_threads_end(monkeypatch):
+    from praisonaiagents.utils import async_bridge
+
+    monkeypatch.setattr(async_bridge, "_IDLE_LOOP_SECONDS", 0.05)
+    monkeypatch.setattr(async_bridge, "_idle_loop_threads", [])
+    before = set(threading.enumerate())
+    assert async_bridge.CallerThread().run_turn(asyncio.sleep(0, "ran")) == "ran"
+    started = [t for t in threading.enumerate() if t not in before]
+    for thread in started:
+        thread.join(5)
+    assert started and not any(t.is_alive() for t in started)
+    assert async_bridge._idle_loop_threads == []
+    assert async_bridge.CallerThread().run_turn(asyncio.sleep(0, "again")) == "again"

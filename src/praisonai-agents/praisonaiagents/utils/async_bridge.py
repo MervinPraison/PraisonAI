@@ -152,12 +152,20 @@ def run_coroutine_on_thread_loop(coro: Awaitable[T], timeout: Optional[float] = 
 
 
 _idle_loop_threads: list = []  # inboxes of daemon threads waiting for a turn, last used last
+_IDLE_LOOP_SECONDS = 30
 
 
 def _serve_turns(inbox) -> None:
     """Run one turn after another on this thread's loop, so its connections are reused."""
     while True:
-        context, coro, done = inbox.get()
+        try:
+            context, coro, done = inbox.get(timeout=_IDLE_LOOP_SECONDS)
+        except queue.Empty:
+            try:
+                _idle_loop_threads.remove(inbox)
+            except ValueError:  # a caller has just taken this thread: its turn is on the way
+                continue
+            return _close_thread_runner()
         outcome: concurrent.futures.Future = concurrent.futures.Future()
         try:
             outcome.set_result(context.run(run_coroutine_on_thread_loop, coro, None))

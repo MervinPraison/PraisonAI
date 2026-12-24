@@ -3222,6 +3222,7 @@ class ChatMixin:
         ), "_followup_backoff": self._wait_for_followup}
         model_middleware = self._model_middleware()
         if model_middleware is not None:
+            model_middleware.unused = kwargs["usage_callback"]
             kwargs["_model_middleware"] = model_middleware
         # The native loop accounts for each OpenAI request, including fallbacks.
         rate_limiter = getattr(self, "_rate_limiter", None)

@@ -40,7 +40,13 @@ wrapper cannot retry past a spent budget or a cancelled turn.
 
 They also run around the requests a turn makes for itself: self-reflection, a separate
 planner model, an LLM guardrail, learning, the goal judge, panel references. The engine reads those
-replies, so there a hook may change or answer the request, but not edit the reply.
+replies, so there a hook may change or answer the request, but not edit the reply. A hook
+that answers for the model, such as a cache, should let these through: they have
+``request.context.metadata["internal"]`` set.
+
+A reply that stops at the output limit and is continued is made of several requests, so
+``after_model`` runs for each part. After a tool call, a streamed turn on the LiteLLM route
+sends its next request without streaming, so there all hooks apply.
 """
 
 import asyncio
@@ -262,6 +268,8 @@ async def run_sync_chain(chain: Callable, pool: Any, timeout: Optional[float] = 
         clock = {} if clock is None else clock
         clock["run"] = (0.0, time.monotonic())
 
+        stopped = []
+
         async def invoke():
             work_clock.set(clock)
             # The caller may cancel after scheduling but before this
@@ -270,6 +278,8 @@ async def run_sync_chain(chain: Callable, pool: Any, timeout: Optional[float] = 
             token = _hook_awaitable_resolver.set(None)
             try:
                 return await awaitable
+            except (SystemExit, KeyboardInterrupt) as error:
+                stopped.append(error)  # raised here, it would stop the loop before this result is set
             finally:
                 _hook_awaitable_resolver.reset(token)
 
@@ -288,7 +298,10 @@ async def run_sync_chain(chain: Callable, pool: Any, timeout: Optional[float] = 
                     clock["abandoned"] = True
                     raise concurrent.futures.TimeoutError()
                 concurrent.futures.wait((future,), timeout=left)
-            return future.result()
+            result = future.result()
+            if stopped:
+                raise stopped[0]
+            return result
         except BaseException:
             future.cancel()
             raise
@@ -304,7 +317,10 @@ async def run_sync_chain(chain: Callable, pool: Any, timeout: Optional[float] = 
             _hook_awaitable_resolver.reset(token)
 
     def work():
-        result = context.run(run)
+        try:
+            result = context.run(run)
+        except StopIteration as error:  # an asyncio future cannot carry it: the caller would wait for ever
+            raise RuntimeError("a hook raised StopIteration") from error
         if keep_context and isinstance(pool, CallerThread):  # the user's own thread
             _keep_changes(context, before)
         return result
