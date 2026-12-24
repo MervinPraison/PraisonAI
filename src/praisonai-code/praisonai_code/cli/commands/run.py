@@ -2584,7 +2584,9 @@ def _run_from_file(
         # Run
         result = praison.run()
         
-        _record_session_usage(session_id or auto_save_name, model, output)
+        _record_session_usage(
+            session_id or auto_save_name, model, output, agent_saves_totals=False
+        )
         if not _run_succeeded(result):
             _report_run_failure(output)
         output.emit_result(
@@ -3187,7 +3189,9 @@ def _end_manifest_run(handle) -> None:
         pass
 
 
-def _record_session_usage(session_id, model, output, *, suppress_info: bool = False) -> None:
+def _record_session_usage(
+    session_id, model, output, *, suppress_info: bool = False, agent_saves_totals: bool = True
+) -> None:
     """Accumulate this run's token/cost usage into the active session and show
     a compact running total footer (Issue #2421).
 
@@ -3195,7 +3199,8 @@ def _record_session_usage(session_id, model, output, *, suppress_info: bool = Fa
     in JSON mode so machine-readable output is unaffected. ``suppress_info``
     extends that to ``run --output json``, where the per-command selector is the
     scripting contract but the controller is a human-facing one, so its
-    ``is_json_mode`` alone would not catch the footer.
+    ``is_json_mode`` alone would not catch the footer. ``agent_saves_totals``
+    is described on ``accumulate_session_usage``.
     """
     if not session_id:
         return
@@ -3206,14 +3211,16 @@ def _record_session_usage(session_id, model, output, *, suppress_info: bool = Fa
             maybe_auto_title_session,
         )
 
-        usage = accumulate_session_usage(session_id, model=model)
+        usage = accumulate_session_usage(
+            session_id, model=model, agent_saves_totals=agent_saves_totals
+        )
     except Exception:
         return
 
     # Auto-title the session from its first exchange when unnamed so
     # `session list`/resume show meaningful names (Issue #5141). Best-effort.
     try:
-        maybe_auto_title_session(session_id)
+        maybe_auto_title_session(session_id, background=True)
     except Exception:
         pass
 
@@ -3367,7 +3374,9 @@ def _run_from_file_profiled(
         else:
             _os_guard.environ[_IN_MODERN_RUN_ENV] = _prev_in_run
     
-    _record_session_usage(session_id or auto_save_name, model, None)
+    _record_session_usage(
+        session_id or auto_save_name, model, None, agent_saves_totals=False
+    )
     
     profiler.stop()
     
@@ -3786,7 +3795,10 @@ def _run_custom_agent(
             bridge.emit_run_result(
                 result, ok=succeeded and not truncated and not block_reason
             )
-        _record_session_usage(session_id or auto_save_name, model, output)
+        # With --no-save the agent keeps nothing in the session, totals included.
+        _record_session_usage(
+            session_id or auto_save_name, model, output, agent_saves_totals=not no_save
+        )
         # A provider block/refusal/truncation wins over a generic empty-result
         # failure so the specific, actionable reason is not masked.
         if block_reason:
