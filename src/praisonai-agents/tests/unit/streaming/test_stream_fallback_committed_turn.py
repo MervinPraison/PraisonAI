@@ -57,7 +57,7 @@ def _agent(monkeypatch, streams, tools=None):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     agent = Agent(name="A", instructions="x", llm="gpt-4o-mini", tools=tools or [])
     transport = _Transport(streams)
-    client = OpenAIClient(api_key="sk-not-a-real-key")
+    client = OpenAIClient(api_key="sk-not-a-real-key", base_url="http://stub")  # its chunks carry no end marker
     client._sync_client = types.SimpleNamespace(
         chat=types.SimpleNamespace(completions=transport),
         beta=types.SimpleNamespace(chat=types.SimpleNamespace(completions=transport)),

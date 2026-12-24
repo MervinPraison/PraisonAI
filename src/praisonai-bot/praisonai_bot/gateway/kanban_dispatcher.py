@@ -86,6 +86,7 @@ class KanbanDispatcher:
         )
         self.running_tasks: Dict[str, subprocess.Popen] = {}
         self._task_runs: Dict[str, int] = {}  # task_id -> open run_id
+        self._pending_run_closes: Dict[int, Dict[str, Any]] = {}
         self.worker_id = f"gateway_{os.getpid()}"
 
     # Serialises blocking git/SQLite work handed to worker threads, so two
@@ -108,12 +109,17 @@ class KanbanDispatcher:
         """
         try:
             store.close_run(run_id, outcome, summary=summary, metadata=metadata, error=error)
+            self._pending_run_closes.pop(run_id, None)
             return True
         except Exception as e:
+            self._pending_run_closes[run_id] = {
+                'outcome': outcome, 'summary': summary,
+                'metadata': metadata, 'error': error,
+            }
             logger.warning(f"Failed to close run {run_id} ({outcome}): {e}")
             return False
 
-    def _record_failure_safe(self, store, task_id, *, error=None):
+    def _record_failure_safe(self, store, task_id, *, error=None, run_id=None):
         """Record a failure / circuit-breaker check, swallowing errors.
 
         Returns a tri-state:
@@ -122,7 +128,7 @@ class KanbanDispatcher:
             None  -> failure accounting did NOT persist; do not blindly retry
         """
         try:
-            return store.record_failure(task_id, error=error)
+            return store.record_failure(task_id, error=error, run_id=run_id)
         except Exception as e:
             logger.warning(f"Failed to record failure for task {task_id}: {e}")
             return None
@@ -130,27 +136,15 @@ class KanbanDispatcher:
     def _retry_pending_run_closes(self, store):
         """Retry closing runs whose close failed transiently on a prior cycle.
 
-        A run id stays in ``_task_runs`` after its task leaves ``running_tasks``
-        only when ``_close_run_safe`` returned False (transient store error).
-        Those entries would otherwise never be revisited until shutdown, leaving
-        the run open and ``tasks.current_run_id`` stale. Close them as failed
-        (the worker already exited) and forget the id once the close persists.
+        Replay the original outcome and fields, even after process/log cleanup
+        or a later attempt replaces the task's active run. A failed database
+        write must not turn a completed worker into a failed run.
         """
-        if not self._task_runs:
-            return
-        for task_id in list(self._task_runs.keys()):
-            if task_id in self.running_tasks:
-                # Still active; its close is handled by the per-process loop.
-                continue
-            run_id = self._task_runs.get(task_id)
-            if run_id is None:
-                self._task_runs.pop(task_id, None)
-                continue
-            if self._close_run_safe(
-                store, run_id, 'failed',
-                error='Run close retried after a prior transient store error',
-            ):
-                self._task_runs.pop(task_id, None)
+        for run_id, fields in list(self._pending_run_closes.items()):
+            if self._close_run_safe(store, run_id, **fields):
+                for task_id, tracked_run in list(self._task_runs.items()):
+                    if tracked_run == run_id:
+                        self._task_runs.pop(task_id)
 
     def _get_kanban_store(self):
         """Get kanban store instance."""
@@ -298,10 +292,10 @@ class KanbanDispatcher:
                         error='Failed to spawn worker process'
                     )
                     circuit_broken = self._record_failure_safe(
-                        store, task.id, error='Failed to spawn worker process'
+                        store, task.id, error='Failed to spawn worker process', run_id=run_id
                     )
                     if circuit_broken is False:
-                        store.release_claim(task.id, self.worker_id)
+                        store.release_claim(task.id, self.worker_id, run_id=run_id)
                     continue
 
                 # Worker is now running. From here on we MUST NOT release the
@@ -501,23 +495,20 @@ class KanbanDispatcher:
 
     def _reclaim_stale_claims(self, store: Any):
         """Sweep running tasks and reclaim those stranded by dead/stale workers."""
-        reclaim = getattr(store, 'reclaim_stale_claims', None)
-        if reclaim is None:
-            return
         try:
-            reclaimed = reclaim(stale_timeout_seconds=self.stale_timeout_seconds)
-        except TypeError:
-            reclaimed = reclaim()
+            reclaimed = store.reclaim_stale_claims_with_runs(
+                stale_timeout_seconds=self.stale_timeout_seconds
+            )
         except Exception as e:
             logger.error(f"Error during stale-claim reclamation: {e}")
             return
 
-        for task_id in reclaimed or []:
+        for task_id, run_id in reclaimed.items():
             logger.warning(f"Reclaimed stale kanban task {task_id} back to 'ready'")
             # The store closed the abandoned run as 'crashed' atomically with
             # the reclaim; count the attempt so the circuit breaker sees it.
             self._record_failure_safe(
-                store, task_id, error='Worker died or went stale; claim reclaimed'
+                store, task_id, error='Worker died or went stale; claim reclaimed', run_id=run_id
             )
             # The running -> ready transition is announced as
             # KANBAN_TASK_MOVED (reclaimed=True) by the store itself;
@@ -960,7 +951,8 @@ class KanbanDispatcher:
             if poll_result is not None:
                 # Process completed
                 completed.append(task_id)
-                
+                run_id = self._task_runs.get(task_id)
+
                 try:
                     # Get return code
                     return_code = process.returncode
@@ -976,11 +968,6 @@ class KanbanDispatcher:
                             stdout_data = f"<log read error: {e}>"
                     else:
                         stdout_data = "<no log available>"
-                    
-                    # Peek (do not pop) the open run id. We only forget it once
-                    # the run is durably closed so a transient close failure does
-                    # not leave a stale current_run_id we can no longer retry.
-                    run_id = self._task_runs.get(task_id)
                     
                     # Update task based on exit code
                     if return_code == 0:
@@ -1034,7 +1021,7 @@ class KanbanDispatcher:
                         else:
                             self._task_runs.pop(task_id, None)
                         circuit_broken = self._record_failure_safe(
-                            store, task_id, error=error_text
+                            store, task_id, error=error_text, run_id=run_id
                         )
                         if circuit_broken is True:
                             # Task already auto-blocked by record_failure
@@ -1045,19 +1032,20 @@ class KanbanDispatcher:
                                 f"{return_code})\n\nLast output:\n{stdout_data[:500]}"
                             )
                         elif circuit_broken is False:
-                            # Below the retry limit: release so it can be retried
-                            store.add_comment(
-                                task_id,
-                                self.worker_id,
-                                f"Task attempt failed with exit code {return_code} "
-                                f"(will retry)\n\nOutput:\n{stdout_data[:500]}"
-                            )
                             try:
-                                store.release_claim(task_id, self.worker_id)
+                                released = store.release_claim(task_id, self.worker_id, run_id=run_id)
                             except Exception as release_err:
                                 logger.warning(
                                     f"Failed to release claim for retry of {task_id}: {release_err}"
                                 )
+                            else:
+                                if released:
+                                    store.add_comment(
+                                        task_id,
+                                        self.worker_id,
+                                        f"Task attempt failed with exit code {return_code} "
+                                        f"(will retry)\n\nOutput:\n{stdout_data[:500]}"
+                                    )
                         else:
                             # Failure accounting did not persist: do NOT blindly
                             # release for retry, which could bypass the circuit
@@ -1081,9 +1069,19 @@ class KanbanDispatcher:
                 
                 except Exception as e:
                     logger.error(f"Error processing completed task {task_id}: {e}")
-                    # Release claim as fallback
+                    if (
+                        run_id is not None
+                        and self._task_runs.get(task_id) == run_id
+                        and run_id not in self._pending_run_closes
+                    ):
+                        if self._close_run_safe(
+                            store, run_id, 'failed',
+                            error=f"Cleanup failed before closing run: {e}",
+                        ):
+                            self._task_runs.pop(task_id, None)
+                    # Release only the claim associated with this attempt.
                     try:
-                        store.release_claim(task_id, self.worker_id)
+                        store.release_claim(task_id, self.worker_id, run_id=run_id)
                     except Exception as release_err:
                         logger.error(
                             "Failed to release claim during cleanup for task %s: %s",

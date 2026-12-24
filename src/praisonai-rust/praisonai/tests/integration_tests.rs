@@ -152,12 +152,12 @@ async fn test_mock_provider_multiple_responses() {
 
     let messages = vec![Message::user("Hi")];
 
-    // Responses are LIFO (stack)
+    // Responses come in the order they were added
     let r1 = provider.chat(&messages, None).await.unwrap();
-    assert_eq!(r1.content, "Second response");
+    assert_eq!(r1.content, "First response");
 
     let r2 = provider.chat(&messages, None).await.unwrap();
-    assert_eq!(r2.content, "First response");
+    assert_eq!(r2.content, "Second response");
 
     // Default response when empty
     let r3 = provider.chat(&messages, None).await.unwrap();

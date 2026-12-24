@@ -61,6 +61,10 @@ class MentionsParser:
     # Sentence punctuation that commonly trails an inline reference and must not
     # be treated as part of the filename (``@app.py,`` / ``@app.py.`` / ``@a)``).
     _TRAILING_PUNCT = ".,;:!?)]}\"'"
+
+    # Prefixed mentions whose value is a name (path, doc or rule), not free
+    # text or a URL, get the same trailing-punctuation trim.
+    _NAME_MENTIONS = ("file", "doc", "rule")
     
     # Default max file chars: 500K (~125K tokens) - fits GPT-4o (128K), Claude 3.5 (200K)
     DEFAULT_MAX_FILE_CHARS = 500000
@@ -135,17 +139,33 @@ class MentionsParser:
             Tuple of (context_string, cleaned_prompt)
         """
         context_parts = []
-        cleaned_prompt = prompt
+        # Spans of the original prompt to remove. They are collected from the
+        # original text and removed together, so one removal cannot change
+        # what another pattern matches (``@web:`` spans following words, and
+        # a ``@file:`` can sit inside a ``@url:``).
+        spans = []
         
         # Process each mention type
         for mention_type, pattern in self.PATTERNS.items():
-            matches = pattern.findall(prompt)
-            for match in matches:
-                context = self._process_mention(mention_type, match)
+            for found in pattern.finditer(prompt):
+                value = found.group(1)
+                if mention_type in self._NAME_MENTIONS:
+                    # ``@file:app.py,`` names ``app.py``: trailing sentence
+                    # punctuation is not part of the name (same as bare @path)
+                    # and stays in the prompt.
+                    name = self._mention_name(mention_type, value)
+                    # ``@file:.`` names nothing; do not resolve it as the
+                    # workspace itself.
+                    context = (
+                        self._process_mention(mention_type, name) if name else None
+                    )
+                    spans.append((found.start(), found.start(1) + len(name)))
+                else:
+                    context = self._process_mention(mention_type, value)
+                    spans.append(found.span())
                 if context:
                     context_parts.append(context)
-                # Remove the mention from the prompt
-                cleaned_prompt = pattern.sub('', cleaned_prompt, count=1)
+        cleaned_prompt = self._remove_spans(prompt, spans)
         
         # Bare ``@path`` form, applied after the prefixed patterns so their
         # already-consumed tokens are gone. Only tokens that resolve to a real
@@ -176,6 +196,43 @@ class MentionsParser:
         
         return context_string, cleaned_prompt
     
+    def _mention_name(self, mention_type: str, value: str) -> str:
+        """The name a ``@file:``/``@doc:``/``@rule:`` mention refers to.
+
+        Trailing sentence punctuation is dropped, except when a file, doc, or
+        rule is named exactly as written (``@file:report)`` for a file
+        ``report)``).
+        """
+        trimmed = value.rstrip(self._TRAILING_PUNCT)
+        if trimmed != value:
+            if mention_type == "file" and self._is_workspace_file(value):
+                return value
+            if mention_type == "doc" and self._doc_exists(value):
+                return value
+            if mention_type == "rule":
+                rules = self._get_rules_manager()
+                if rules and rules.get_rule_by_name(value):
+                    return value
+        return trimmed
+
+    def _doc_exists(self, name: str) -> bool:
+        """True if a doc is stored under exactly ``name``."""
+        docs = self._get_docs_manager()
+        return bool(docs and docs.get_doc(name))
+
+    @staticmethod
+    def _remove_spans(text: str, spans: List[Tuple[int, int]]) -> str:
+        """Remove the given ``(start, end)`` spans; overlapping spans merge."""
+        pieces = []
+        position = 0
+        for start, end in sorted(spans):
+            if end <= position:
+                continue
+            pieces.append(text[position:max(start, position)])
+            position = max(position, end)
+        pieces.append(text[position:])
+        return "".join(pieces)
+
     def _tidy_whitespace(self, text: str) -> str:
         """Collapse whitespace left behind by removed mentions while keeping the
         prompt's line structure intact.
@@ -234,11 +291,12 @@ class MentionsParser:
         try:
             full_path = (self.workspace_path / file_path).resolve()
             workspace_root = self.workspace_path.resolve()
-        except (OSError, ValueError):
+            if not str(full_path).startswith(str(workspace_root) + os.sep):
+                return False
+            return full_path.is_file()
+        except (OSError, ValueError, RuntimeError):
+            # RuntimeError: symlink loop on Python < 3.13.
             return False
-        if not str(full_path).startswith(str(workspace_root) + os.sep):
-            return False
-        return full_path.is_file()
 
     def _process_file_mention(self, file_path: str) -> Optional[str]:
         """Process @file:path mention."""
@@ -342,7 +400,7 @@ class MentionsParser:
         if not rules:
             return f"# Rule: {rule_name}\n[RulesManager not available]"
         
-        rule = rules.get_rule(rule_name)
+        rule = rules.get_rule_by_name(rule_name)
         if rule:
             return f"# Rule: {rule.name}\n{rule.content}"
         else:

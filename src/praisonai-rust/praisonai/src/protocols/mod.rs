@@ -5,26 +5,47 @@
 //! - `RunnableAgentProtocol` - Extended protocol with run/start methods
 //! - `AgentOSProtocol` - Agent OS integration protocol
 //!
+//! The agent loop uses the traits [`Tool`], [`LlmProvider`] and
+//! [`MemoryAdapter`](crate::memory::MemoryAdapter): implement those to extend
+//! it. The traits here are the names of the Python SDK. They are implemented
+//! for the real types ([`Agent`], [`Memory`], `Arc<dyn Tool>` and
+//! `Arc<dyn LlmProvider>`), so that code written against them works with these.
+//! [`AgentOSProtocol`] and [`BotProtocol`] have no implementation in this crate.
+//!
 //! # Example
 //!
-//! ```ignore
+//! ```
 //! use praisonai::protocols::AgentProtocol;
+//! use praisonai::{async_trait, Result};
 //!
-//! struct MockAgent {
-//!     name: String,
-//! }
+//! struct MockAgent;
 //!
+//! #[async_trait]
 //! impl AgentProtocol for MockAgent {
-//!     fn name(&self) -> &str { &self.name }
-//!     fn chat(&self, prompt: &str) -> String { "Response".to_string() }
+//!     fn name(&self) -> &str {
+//!         "mock"
+//!     }
+//!     fn chat(&self, prompt: &str) -> Result<String> {
+//!         Ok(format!("You said: {prompt}"))
+//!     }
+//!     async fn achat(&self, prompt: &str) -> Result<String> {
+//!         self.chat(prompt)
+//!     }
 //! }
+//!
+//! assert_eq!(MockAgent.chat("Hi").unwrap(), "You said: Hi");
 //! ```
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use crate::error::Result;
+use crate::agent::Agent;
+use crate::error::{Error, Result};
+use crate::llm::{LlmProvider, Message, Role};
+use crate::memory::Memory;
+use crate::tools::{Tool, ToolDefinition};
 
 // =============================================================================
 // AGENT PROTOCOL
@@ -70,6 +91,25 @@ pub trait RunnableAgentProtocol: AgentProtocol {
     }
 }
 
+#[async_trait]
+impl AgentProtocol for Agent {
+    fn name(&self) -> &str {
+        Agent::name(self)
+    }
+
+    /// Waits for the answer. Inside an async runtime this is an error: await
+    /// `achat` there.
+    fn chat(&self, prompt: &str) -> Result<String> {
+        crate::blocking::block_on("achat", Agent::chat(self, prompt))
+    }
+
+    async fn achat(&self, prompt: &str) -> Result<String> {
+        Agent::chat(self, prompt).await
+    }
+}
+
+impl RunnableAgentProtocol for Agent {}
+
 // =============================================================================
 // TOOL PROTOCOL
 // =============================================================================
@@ -88,6 +128,25 @@ pub trait ToolProtocol: Send + Sync {
 
     /// Execute the tool with arguments
     async fn execute(&self, args: serde_json::Value) -> Result<serde_json::Value>;
+}
+
+#[async_trait]
+impl ToolProtocol for Arc<dyn Tool> {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn description(&self) -> &str {
+        (**self).description()
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        (**self).parameters_schema()
+    }
+
+    async fn execute(&self, args: serde_json::Value) -> Result<serde_json::Value> {
+        (**self).execute(args).await
+    }
 }
 
 // =============================================================================
@@ -117,10 +176,56 @@ pub struct MemoryMessage {
     pub role: String,
     /// Message content
     pub content: String,
-    /// Timestamp
+    /// Timestamp. 0 if it is not known, as for the messages of [`Memory`].
     pub timestamp: u64,
     /// Metadata
     pub metadata: HashMap<String, String>,
+}
+
+impl From<Message> for MemoryMessage {
+    fn from(message: Message) -> Self {
+        Self {
+            role: message.role.to_string(),
+            content: message.content,
+            timestamp: 0,
+            metadata: HashMap::new(),
+        }
+    }
+}
+
+/// Make a message for a model. A tool result cannot be made, because it needs
+/// the ID of its call.
+fn message(role: &str, content: &str) -> Result<Message> {
+    let role = Role::deserialize(serde_json::Value::from(role))
+        .map_err(|e| Error::config(format!("message role: {e}")))?;
+    match role {
+        Role::System => Ok(Message::system(content)),
+        Role::User => Ok(Message::user(content)),
+        Role::Assistant => Ok(Message::assistant(content)),
+        Role::Tool => Err(Error::unsupported(
+            "a tool message without a tool call ID; use praisonai::Message::tool",
+        )),
+    }
+}
+
+/// Tool calls are not visible through this trait; use the methods of [`Memory`].
+#[async_trait]
+impl MemoryProtocol for Memory {
+    async fn store(&mut self, role: &str, content: &str) -> Result<()> {
+        Memory::store(self, message(role, content)?).await
+    }
+
+    async fn history(&self) -> Result<Vec<MemoryMessage>> {
+        Ok(Memory::history(self).await?.into_iter().map(Into::into).collect())
+    }
+
+    async fn clear(&mut self) -> Result<()> {
+        Memory::clear(self).await
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<MemoryMessage>> {
+        Ok(Memory::search(self, query, limit).await?.into_iter().map(Into::into).collect())
+    }
 }
 
 impl MemoryMessage {
@@ -238,12 +343,75 @@ pub struct ToolSchema {
     pub parameters: serde_json::Value,
 }
 
+async fn chat_with(
+    provider: &dyn LlmProvider,
+    messages: &[LlmMessage],
+    tools: Option<&[ToolDefinition]>,
+) -> Result<LlmResponse> {
+    let messages: Vec<Message> =
+        messages.iter().map(|m| message(&m.role, &m.content)).collect::<Result<_>>()?;
+    let reply = provider.chat(&messages, tools).await?;
+    let tool_calls = reply.tool_calls.into_iter().map(|call| {
+        let arguments = match call.arguments().trim() {
+            "" => serde_json::json!({}),
+            text => serde_json::from_str(text).map_err(|e| {
+                Error::llm(format!("arguments of the tool call {:?}: {e}", call.name()))
+            })?,
+        };
+        Ok(ToolCall {
+            id: call.id.clone(),
+            name: call.name().to_string(),
+            arguments,
+        })
+    });
+    Ok(LlmResponse {
+        content: reply.content,
+        tool_calls: tool_calls.collect::<Result<_>>()?,
+        usage: reply.usage.map(|usage| TokenUsage {
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            total_tokens: usage.total_tokens,
+        }),
+    })
+}
+
+/// Why a reply ended is not visible through this trait, so one that was cut off
+/// looks complete. Use [`LlmProvider`] where that matters.
+#[async_trait]
+impl LlmProtocol for Arc<dyn LlmProvider> {
+    fn model(&self) -> &str {
+        (**self).model()
+    }
+
+    async fn chat(&self, messages: &[LlmMessage]) -> Result<LlmResponse> {
+        chat_with(&**self, messages, None).await
+    }
+
+    async fn chat_with_tools(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[ToolSchema],
+    ) -> Result<LlmResponse> {
+        let tools: Vec<_> = tools
+            .iter()
+            .map(|tool| ToolDefinition {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                parameters: tool.parameters.clone(),
+            })
+            .collect();
+        chat_with(&**self, messages, Some(&tools)).await
+    }
+}
+
 // =============================================================================
 // AGENT OS PROTOCOL
 // =============================================================================
 
 /// Agent OS configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` output hides the API key. Serialized output contains it.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AgentOSConfig {
     /// Agent OS URL
     pub url: String,
@@ -255,6 +423,20 @@ pub struct AgentOSConfig {
     pub telemetry: bool,
     /// Connection timeout
     pub timeout: u32,
+}
+
+impl std::fmt::Debug for AgentOSConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured so that a new field cannot be forgotten here.
+        let Self { url, api_key, agent_id, telemetry, timeout } = self;
+        f.debug_struct("AgentOSConfig")
+            .field("url", url)
+            .field("api_key", &api_key.as_ref().map(|_| "[redacted]"))
+            .field("agent_id", agent_id)
+            .field("telemetry", telemetry)
+            .field("timeout", timeout)
+            .finish()
+    }
 }
 
 impl Default for AgentOSConfig {
@@ -297,7 +479,8 @@ impl AgentOSConfig {
     }
 }
 
-/// Protocol for Agent OS integration.
+/// Protocol for Agent OS integration. This crate has no implementation of it, so
+/// nothing is registered or reported anywhere.
 #[async_trait]
 pub trait AgentOSProtocol: Send + Sync {
     /// Get configuration
@@ -360,7 +543,8 @@ impl AgentMetrics {
 // BOT PROTOCOL
 // =============================================================================
 
-/// Bot protocol for chat integrations.
+/// Bot protocol for chat integrations. This crate has no implementation of it; for
+/// messaging platforms see [`crate::bots::BotProtocol`].
 #[async_trait]
 pub trait BotProtocol: Send + Sync {
     /// Get bot name
@@ -529,6 +713,54 @@ mod tests {
 
         let response = agent.achat("Hello").await.unwrap();
         assert!(response.contains("Async"));
+    }
+
+    #[test]
+    fn an_agent_works_through_the_protocols() {
+        let mock = Arc::new(crate::MockLlmProvider::new());
+        let agent = Agent::new().name("ann").llm_provider(mock.clone()).build().unwrap();
+        let agent: &dyn RunnableAgentProtocol = &agent;
+        mock.add_response("one");
+        mock.add_response("two");
+        assert_eq!(agent.name(), "ann");
+        assert_eq!(agent.run("Hi").unwrap(), "one");
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            // Blocking here could deadlock, so it is refused.
+            assert!(agent.chat("Hi").unwrap_err().to_string().contains("achat"));
+            assert_eq!(agent.achat("Hi").await.unwrap(), "two");
+        });
+    }
+
+    #[tokio::test]
+    async fn memory_works_through_the_protocol() {
+        let mut memory = Memory::default_memory();
+        let memory: &mut dyn MemoryProtocol = &mut memory;
+        memory.store("user", "tea").await.unwrap();
+        assert!(memory.store("tool", "x").await.is_err());
+        assert!(memory.store("robot", "x").await.is_err());
+        let history = memory.history().await.unwrap();
+        assert_eq!((history.len(), history[0].role.as_str()), (1, "user"));
+        assert_eq!(memory.search("tea", 5).await.unwrap()[0].content, "tea");
+        memory.clear().await.unwrap();
+        assert!(memory.history().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_provider_works_through_the_protocol() {
+        let mock = Arc::new(crate::MockLlmProvider::new());
+        let call = |arguments: &str| vec![crate::ToolCall::new("1", "search", arguments)];
+        mock.add_tool_calls(call("{\"q\": 1}"));
+        mock.add_tool_calls(call("{\"q\":"));
+        let provider: Arc<dyn LlmProvider> = mock.clone();
+        let provider: &dyn LlmProtocol = &provider;
+        let ask = [LlmMessage::user("Hi")];
+        let reply = provider.chat(&ask).await.unwrap();
+        assert_eq!(reply.tool_calls[0].arguments, serde_json::json!({"q": 1}));
+        // Broken arguments are not turned into a call without any.
+        assert!(provider.chat_with_tools(&ask, &[]).await.is_err());
+        assert_eq!(mock.requests()[0][0].content, "Hi");
     }
 
     #[test]

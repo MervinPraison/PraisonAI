@@ -8,6 +8,7 @@ events to bot channel message edits, enabling progressive response delivery.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import time
@@ -252,6 +253,7 @@ class StreamingConfig:
     stream_min_initial_chars: int = 0
     # Keep a posted preview visible at least this long before the final edit.
     stream_min_preview_dwell_ms: int = 0
+    show_tool_progress: bool = True  # Render tool activity in progress mode.
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "StreamingConfig":
@@ -294,6 +296,7 @@ class StreamingConfig:
             show_todos=data.get("show_todos") is True,
             stream_min_initial_chars=max(0, int(data.get("stream_min_initial_chars") or 0)),
             stream_min_preview_dwell_ms=max(0, int(data.get("stream_min_preview_dwell_ms") or 0)),
+            show_tool_progress=data.get("show_tool_progress", True) is True,
         )
 
 
@@ -314,6 +317,47 @@ def build_streaming_config(config: Any) -> Optional["StreamingConfig"]:
         min_interval=interval_ms / 1000.0,
         min_delta=50,
     )
+
+
+def channel_streaming_defaults(
+    platform: str,
+    streaming: Any,
+    *,
+    display: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve the streaming defaults for a declared display tier."""
+    options = {} if streaming is None else streaming
+    if not isinstance(options, dict) or (display is None and "mode" in options):
+        return None
+
+    from ._registry import get_platform_descriptor
+
+    tier = getattr(get_platform_descriptor(platform), "display_tier", None)
+    if not isinstance(tier, str) or not tier:
+        return None
+
+    from praisonaiagents.bots.config import resolve_display_policy
+
+    # Older supported core versions only accept platform and config.
+    if "registered_tier" not in inspect.signature(resolve_display_policy).parameters:
+        return None
+
+    policy = resolve_display_policy(platform, display, registered_tier=tier)
+    return {"mode": policy.streaming, **options, "show_tool_progress": policy.tool_progress == "inline"}
+
+
+def configure_channel_streaming(
+    adapter: Any, platform: str, streaming: Any, bot_config: Any,
+) -> None:
+    """Apply explicit streaming options or the registered channel's default."""
+    if streaming is None and getattr(bot_config, "streaming", False):
+        return  # The adapter already received the legacy BotConfig streaming flag.
+
+    streaming = channel_streaming_defaults(platform, streaming) or streaming
+    if isinstance(streaming, dict):
+        streaming = StreamingConfig.from_dict(streaming)
+    if streaming is not None:
+        adapter.configure_streaming(streaming)
 
 
 class BotAdapter(Protocol):
@@ -587,6 +631,7 @@ class DraftStreamer:
         return (
             not self._status_text_only
             and self._config.mode == StreamingMode.PROGRESS
+            and self._config.show_tool_progress
             and self._config.progress_style == "feed"
         )
 
@@ -652,19 +697,9 @@ class DraftStreamer:
             self._content_buffer += event.content
             await self._schedule_update()
             
-        elif event.type == StreamEventType.DELTA_TOOL_CALL and event.tool_call:
-            tool_name = event.tool_call.get('name', 'unknown_tool')
-            if self._config.mode == StreamingMode.PROGRESS:
-                # Update current tool for progress display
-                self._current_tool = tool_name
-                if self._feed_style:
-                    self._fold_progress_event(event)
-                await self._schedule_update()
-            
-        elif event.type == StreamEventType.TOOL_CALL_START and event.tool_call:
-            tool_name = event.tool_call.get('name', 'unknown_tool')
-            if self._config.mode == StreamingMode.PROGRESS:
-                self._current_tool = tool_name
+        elif event.type in (StreamEventType.DELTA_TOOL_CALL, StreamEventType.TOOL_CALL_START) and event.tool_call:
+            if self._config.mode == StreamingMode.PROGRESS and self._config.show_tool_progress:
+                self._current_tool = event.tool_call.get("name", "unknown_tool")
                 if self._feed_style:
                     self._fold_progress_event(event)
                 await self._schedule_update()

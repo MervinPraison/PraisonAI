@@ -18,7 +18,8 @@ def validate_agent_file_path(agent_file: Optional[str]) -> Optional[str]:
 
     root = os.environ.get("PRAISONAI_JOBS_AGENT_ROOT") or os.getcwd()
 
-    resolved = os.path.realpath(os.path.abspath(agent_file))
+    # Follow the same path components the Jobs executor passes to open().
+    resolved = os.path.realpath(agent_file)
     root_resolved = os.path.realpath(os.path.abspath(root))
     if resolved != root_resolved and not resolved.startswith(root_resolved.rstrip(os.sep) + os.sep):
         raise ValueError(

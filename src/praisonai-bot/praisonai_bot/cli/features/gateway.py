@@ -190,6 +190,8 @@ def resolve_effective_config(
     """
     import yaml
 
+    from ...bots._config_compose import load_composed_yaml
+
     overrides = load_start_flags(host, port)
 
     resolved_config_file = config_file or overrides.get("config_file")
@@ -197,8 +199,7 @@ def resolve_effective_config(
     declared_path: Optional[str] = None
     if resolved_config_file and os.path.exists(resolved_config_file):
         try:
-            with open(resolved_config_file) as fh:
-                loaded = yaml.safe_load(fh) or {}
+            loaded = load_composed_yaml(resolved_config_file) or {}
             if isinstance(loaded, dict):
                 declared = loaded
                 declared_path = resolved_config_file

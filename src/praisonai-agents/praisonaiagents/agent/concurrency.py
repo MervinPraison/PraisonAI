@@ -124,13 +124,13 @@ class ConcurrencyRegistry:
         """
         with self._lock:
             self._limits.pop(agent_name, None)
-            # Retune the surviving limiter to unlimited so it stops blocking
-            # while remaining the single accounting object for its holders.
+            # Existing holders and waiters must observe the same default cap
+            # as new callers, even when the default is not unlimited.
             limiter = self._limiters.get(agent_name)
             if limiter is None:
                 return
-            limiter.set_limit(0)
-            if not limiter.has_holders():
+            limiter.set_limit(self._default_limit)
+            if self._default_limit <= 0 and not limiter.has_holders():
                 self._limiters.pop(agent_name, None)
 
     def _get_limiter(self, agent_name: str) -> Optional[_DynamicLimiter]:

@@ -3,6 +3,7 @@ name = "praisonai-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "CLI for PraisonAI - chat, run, prompt commands"
@@ -15,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Core library
-praisonai = { path = "../praisonai", version = "0.4.0" }
+praisonai = { path = "../praisonai", version = "0.5.0" }
 
 # Async runtime
 tokio = { workspace = true }

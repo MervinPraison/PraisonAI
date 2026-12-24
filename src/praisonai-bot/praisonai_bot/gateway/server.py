@@ -16,16 +16,20 @@ import math
 import os
 import re
 import secrets
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
+from itertools import chain
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set, Tuple, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
     from praisonaiagents.scheduler.models import DeliveryTarget
     from praisonaiagents.scheduler.protocols import SessionActivityProtocol
+
+    from ._config_watch import ConfigWatch
 
 from praisonaiagents.agent.launch_security import token_matches
 from praisonaiagents.gateway import (
@@ -167,6 +171,18 @@ class _UnknownSessionAgent(ValueError):
 
 class _SessionNotOwned(_UnknownSessionAgent):
     """The session was created under another operator credential."""
+
+
+class _HookRouteChanged(RuntimeError):
+    pass
+
+
+class _HookTurnInterrupted(RuntimeError):
+    pass
+
+
+class _HookSessionBindingError(ValueError):
+    """The configured hook session could not be established."""
 
 
 def _token_principal(token: Optional[str]) -> Optional[str]:
@@ -318,6 +334,39 @@ _RETRYABLE_TURN_ERRORS = frozenset({"rate_limit", "overloaded", "transient", "id
 # before any credential is proven, so it must be bounded (GitHub caps webhook
 # payloads at 25 MB).
 _HOOK_MAX_BODY_BYTES = 25 * 1024 * 1024
+
+
+async def _reserve_sqlite_hook(store, key: str, current=None):
+    """Check route or session ownership, telling the caller whether this claim is new."""
+    claim = asyncio.create_task(asyncio.to_thread(store._reserve_with_stamp, key))
+    keep = False
+    try:
+        stamp, receipt = await asyncio.shield(claim)
+        keep = current is None or current(stamp is not None)
+        return (stamp, receipt) if keep else None
+    finally:
+        if not keep:
+            # Cancellation cannot stop a thread waiting for a SQLite writer.
+            # Release only a new claim, never a duplicate or replacement lease.
+            try:
+                stamp, _ = await claim
+                if stamp is not None:
+                    await asyncio.to_thread(store.release, key, reserved_at=stamp)
+            except (sqlite3.Error, OSError):
+                logger.warning("Could not settle interrupted hook reservation")
+
+
+async def _hook_store_call(store, operation: str, key: str, current=None):
+    """SQLite can wait for another writer; memory reservations stay on the loop."""
+    from ..bots._idempotency import SqliteIdempotencyStore
+
+    method = getattr(store, operation)
+    if isinstance(store, SqliteIdempotencyStore):
+        if operation == "reserve":
+            claim = await _reserve_sqlite_hook(store, key, current)
+            return None if claim is None else claim[0] is not None
+        return await asyncio.to_thread(method, key)
+    return method(key)
 
 
 def _turn_error_payload(exc: BaseException) -> Dict[str, Any]:
@@ -681,6 +730,16 @@ class _QueuedTurn(str):
     receipt: Optional["_RequestReceipt"] = None
 
 
+@dataclass
+class _QueuedHookTurn:
+    invoke: Callable[[Any], Awaitable[tuple[Any, bool]]]
+    completion: asyncio.Future
+    context: contextvars.Context
+    controller: Any = None
+    task: Optional[asyncio.Task] = None
+
+
+_MAX_HOOK_SESSION_PENDING = 32
 _MAX_REQUEST_ID_LENGTH = 256
 _MAX_REQUEST_RECEIPTS = 128
 
@@ -690,6 +749,7 @@ class _RequestReceipt:
     fingerprint: str
     principal: Optional[str] = None
     cursor: Optional[int] = None
+    recording: asyncio.Event | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -715,6 +775,7 @@ class GatewaySession:
     
     # Stepper & Concurrency logic
     _inbox: asyncio.Queue = field(default_factory=asyncio.Queue)
+    _hook_placement_id: Optional[str] = None
     _is_executing: bool = False
     _queue_running: bool = False
     _close_when_idle: bool = False
@@ -984,11 +1045,11 @@ class GatewaySession:
         
         return session
 
-    async def queue_message(self, message: str) -> None:
+    async def queue_message(self, message: Union[str, _QueuedHookTurn]) -> None:
         """Queue a user message for execution after the current operation."""
         await self._inbox.put(message)
         
-    def get_next_message(self) -> Optional[str]:
+    def get_next_message(self) -> Optional[Union[str, _QueuedHookTurn]]:
         """Fetch the next queued message if available without blocking."""
         if self._inbox.empty():
             return None
@@ -1152,14 +1213,13 @@ class WebSocketGateway:
               max_connections: 1000
               heartbeat_interval: 30
         """
-        import yaml
-        
+        from praisonai_bot.bots._config_compose import load_composed_yaml
+
         if not os.path.exists(config_path):
             logger.warning(f"Config file not found: {config_path}, using defaults")
             return cls()
-        
-        with open(config_path, "r", encoding="utf-8") as f:
-            raw = yaml.safe_load(f) or {}
+
+        raw = load_composed_yaml(config_path) or {}
         
         gateway_config = raw.get(section, {})
         if not gateway_config:
@@ -1172,14 +1232,10 @@ class WebSocketGateway:
                 return cls._substitute_env_vars(value)
             return value
         
-        # Build GatewayConfig with session configuration
-        from praisonaiagents.gateway.config import SessionConfig
-        
-        # Parse session configuration if present
-        session_config = SessionConfig()
+        session_values = {}
         if "session" in gateway_config:
             session_data = gateway_config["session"]
-            session_config = SessionConfig(
+            session_values = dict(
                 timeout=int(session_data.get("timeout", 3600)),
                 max_messages=int(session_data.get("max_messages", 1000)),
                 persist=bool(session_data.get("persist", True)),
@@ -1188,7 +1244,7 @@ class WebSocketGateway:
                 resume_window=int(session_data.get("resume_window", 86400)),
             )
         
-        config = GatewayConfig(
+        config_values = dict(
             host=_substitute(gateway_config.get("host", "127.0.0.1")),
             port=int(gateway_config.get("port", 8765)),
             auth_token=_substitute(gateway_config.get("auth_token")),
@@ -1220,8 +1276,29 @@ class WebSocketGateway:
             max_unauthorized_frames=int(
                 gateway_config.get("max_unauthorized_frames", 10)
             ),
-            session_config=session_config,
         )
+        # Forward the fields supported by this entry point so upgrading Core
+        # does not activate unrelated settings in existing Bot files.
+        from_dict = getattr(GatewayConfig, "from_dict", None)
+        if from_dict is not None:
+            config = from_dict({**config_values, "session_config": session_values})
+        else:
+            # Standalone Bot also supports Core releases predating from_dict.
+            origins = config_values["allowed_origins"]
+            if origins is None:
+                origins = []
+            elif isinstance(origins, str):
+                origins = [origins]
+            if not isinstance(origins, (list, tuple)) or any(
+                not isinstance(origin, str) or not origin.strip() for origin in origins
+            ):
+                raise ValueError("gateway.allowed_origins must contain non-empty origin strings")
+            if config_values["auth_token"] == "***":
+                raise ValueError("auth_token was redacted; supply its configured value")
+            config_values["allowed_origins"] = list(origins)
+            config = GatewayConfig(
+                **config_values, session_config=SessionConfig(**session_values)
+            )
 
         # Close-the-loop opt-in (#3297): the core ``GatewayConfig`` dataclass
         # deliberately does not carry these knobs (kept lightweight), and the
@@ -1399,6 +1476,7 @@ class WebSocketGateway:
         
         # Set bind_host for bind-aware authentication
         self.config.bind_host = self.config.host
+        self._temporary_auth_generation = None
         
         if hasattr(self.config, 'auth_token') and not self.config.auth_token:
             # Prefer a user-configured token (persisted by `praisonai onboard`
@@ -1416,6 +1494,7 @@ class WebSocketGateway:
 
                 if is_loopback(self.config.bind_host):
                     self.config.auth_token = secrets.token_hex(16)
+                    self._temporary_auth_generation = self._auth_generation()
                     fingerprint = get_auth_token_fingerprint(self.config.auth_token)
                     logger.warning(
                         f"No auth_token provided for Gateway server. Generated temporary token: {fingerprint}. "
@@ -1445,6 +1524,7 @@ class WebSocketGateway:
         
         self._is_running = False
         self._draining = False
+        self._managed_shutdown = False
         self._started_at: Optional[float] = None
         self._server = None
         # Issue #3410: opt-in event-loop liveness watchdog. Armed around the
@@ -1492,6 +1572,7 @@ class WebSocketGateway:
         # a per-turn timeout can cancel a runaway turn. Maps session_id ->
         # (driving asyncio.Task, InterruptController).
         self._active_turns: Dict[str, Tuple[Any, Any]] = {}
+        self._hook_turn_sessions: Dict[str, GatewaySession] = {}
         # Issue #5351: server→client interactive request channel. Tracks the
         # still-open (unanswered) requests per session and the asyncio.Futures
         # awaiting each correlated reply, so a blocked HITL turn can reach a
@@ -1636,18 +1717,20 @@ class WebSocketGateway:
         self._hooks: Dict[str, Any] = {}  # path -> HookConfig
         # Inbound webhook/trigger dedup store (#4208). Built lazily via
         # ``_hook_idem`` from the ``hooks.idempotency.store_backend`` config
-        # knob: ``"memory"`` (default, per-process) or ``"sqlite"`` (durable,
+        # knob: ``"memory"`` (per-process) or ``"sqlite"`` (default, durable,
         # survives a restart within a provider's retry window). The store
         # implements the core ``IdempotencyStoreProtocol`` reserve/record/release
         # contract; the durable backend makes the atomic "already seen or in
         # flight" claim a crash-safe ``UNIQUE`` insert.
         self._hook_idem: Any = None
-        # Lazily-built burst coalescer for hooks with ``coalesce`` (#5867).
+        self._hook_idem_generation = object()
+        self._hook_fallback = None
+        # Burst coalescer for hooks with ``coalesce`` (#5867).
         self._hook_coalescer: Any = None
         self._hook_idempotency_max = 10_000
         self._hook_idempotency_ttl = 86_400.0  # 24h
         # Backend selected by ``hooks.idempotency.store_backend`` in the parsed
-        # YAML (``"memory"`` default, ``"sqlite"`` for restart durability). It is
+        # YAML (``"sqlite"`` by default for restart durability). It is
         # captured in ``_apply_hooks_from_config`` — the only path that sees the
         # raw ``hooks`` dict — because ``GatewayConfig`` carries no idempotency
         # field. ``None`` until a config with a ``hooks:`` block is applied.
@@ -2571,12 +2654,15 @@ class WebSocketGateway:
                     {"error": "request_id is required"}, status_code=400,
                 )
 
+            from ..bots._approval_base import explicit_approval
+
+            approved = explicit_approval(body.get("approved", False))
             resolution = Resolution(
-                approved=bool(body.get("approved", False)),
+                approved=approved,
                 reason=str(body.get("reason", "")),
-                allow_always=bool(body.get("allow_always", False)),
-                scope_to_agent=bool(body.get("scope_to_agent", True)),
-                scope_to_args=bool(body.get("scope_to_args", False)),
+                allow_always=explicit_approval(body.get("allow_always", False)),
+                scope_to_agent=body.get("scope_to_agent", True),
+                scope_to_args=body.get("scope_to_args", False),
                 resolver=_resolve_operator_identity(request),
             )
 
@@ -2864,6 +2950,9 @@ class WebSocketGateway:
             if hook is None or not getattr(hook, "enabled", True):
                 return JSONResponse({"error": "hook not found"}, status_code=404)
 
+            from .hook_coalescer import _policy
+
+            policy = _policy(self, hook)
             # Token auth (gateway ``auth_token`` or hook ``auth``) is required
             # unless the hook explicitly opted into ``signature_only`` (#6034);
             # ``HookConfig`` only allows that with a secret and a replay-bounded
@@ -2872,6 +2961,9 @@ class WebSocketGateway:
             verify = getattr(hook, "verify_signature", None)
             signed = callable(verify) and bool(getattr(hook, "secret", None))
             signature_only = signed and getattr(hook, "signature_only", False) is True
+            generation = None
+            if hook.coalesce and not hook.auth and not signature_only:
+                generation = self._auth_generation()
             if not signature_only or getattr(hook, "auth", None):
                 auth_err = await _check_hook_auth(request, hook)
                 if auth_err:
@@ -2929,47 +3021,128 @@ class WebSocketGateway:
             ):
                 return JSONResponse({"ok": True, "skipped": "event"})
 
-            # Atomically reserve the idempotency key. ``_hook_reserve`` rejects
-            # keys already recorded *or* currently in flight, so concurrent
-            # identical deliveries are deduplicated even though recording is
-            # deferred until after a successful run (which lets webhook senders
-            # retry transient failures).
-            idem = hook.resolve_idempotency_key(payload)
-            if not self._hook_reserve(idem):
-                return JSONResponse({"ok": True, "deduplicated": True})
+            from ..bots._idempotency import SqliteIdempotencyStore
 
-            # Burst coalescing (#5867): buffer the delivery under its group key
-            # and acknowledge it now; one run fires for the whole burst. The
-            # delivery is recorded as accepted so a sender retry stays deduped.
-            group = hook.resolve_coalesce_key(payload)
+            def unavailable(error="coalesced hook storage unavailable or full"):
+                return JSONResponse(
+                    {"ok": False, "error": error}, status_code=503, headers={"Retry-After": "30"},
+                )
+
+            duplicate = {"ok": True, "deduplicated": True}
+            try:
+                idem = hook.resolve_idempotency_key(payload)
+                group = hook.resolve_coalesce_key(payload)
+                durable = self._sqlite_hooks()
+                if (group is not None and durable and generation is not None
+                        and self._temporary_auth_generation == generation):
+                    return unavailable("Set GATEWAY_AUTH_TOKEN or hook auth for durable coalescing")
+
+                store = await self._sqlite_hook_store() if durable else self._get_hook_idem_store()
+
+                def route_current():
+                    return (
+                        self._hook_idem is store and self.get_hook(path) is hook and hook.enabled
+                        and _policy(self, hook) == policy
+                    )
+
+                if not route_current():
+                    return unavailable("Hook configuration changed; retry")
+                if self._hook_fallback_hit(idem):
+                    return JSONResponse(duplicate)
+
+                receipt = None
+                if durable and group is not None:
+                    # SQLite admits both the event and the pending group or neither.
+                    if not isinstance(store, SqliteIdempotencyStore):
+                        return unavailable()
+                    receipt = await self._get_hook_coalescer().submit_durable(
+                        self, store, idem, group, hook, payload, policy,
+                    )
+                    if receipt is None:
+                        return unavailable()
+                    if receipt[0] == "immediate":
+                        return JSONResponse(duplicate)
+                    if receipt[0] == "inflight":
+                        return JSONResponse({**duplicate, "state": "executing"}, status_code=202)
+                elif not durable and self._hook_coalescer is not None:
+                    receipt = await self._hook_coalescer.retained_receipt(idem)
+                    if not route_current():
+                        return unavailable("Hook configuration changed; retry")
+
+                if receipt is None:
+                    if isinstance(store, SqliteIdempotencyStore):
+                        # A retry can omit the grouping field. Read its receipt
+                        # atomically with the reservation decision.
+                        claim = await _reserve_sqlite_hook(store, idem, lambda _: route_current())
+                        if claim is None:
+                            return unavailable("Hook configuration changed; retry")
+                        stamp, receipt = claim
+                        if stamp is None and receipt is None:
+                            return JSONResponse(duplicate)
+                    elif durable and await asyncio.to_thread(self._has_hook_history):
+                        # The route may no longer coalesce; its prior receipts still count.
+                        return unavailable()
+                    elif not route_current():
+                        return unavailable("Hook configuration changed; retry")
+                    elif not store.reserve(idem):
+                        return JSONResponse(duplicate)
+            except UnicodeEncodeError:
+                return JSONResponse({"error": "hook text must be valid UTF-8"}, status_code=400)
+            except (sqlite3.Error, OSError):
+                logger.error("Could not persist hook admission")
+                return unavailable()
+
+            if receipt is not None:
+                state, count, duplicate = receipt
+                status = {"accepted": 202, "executing": 202, "completed": 200}.get(state, 409)
+                body = {"ok": status < 400, "state": state, "coalesced": True}
+                if duplicate:
+                    body["deduplicated"] = True
+                if count is not None:
+                    body["pending"] = count
+                return JSONResponse(body, status_code=status)
+
+            async def release():
+                if isinstance(store, SqliteIdempotencyStore):
+                    await asyncio.to_thread(store.release, idem, reserved_at=stamp)
+                else:
+                    store.release(idem)
+
+            # Memory and Redis retain the process-local burst buffer (#5867).
             if group is not None:
                 pending = self._get_hook_coalescer().submit(group, hook, payload)
                 if pending is None:
-                    self._hook_release(idem)
+                    await release()
                     return JSONResponse(
                         {"ok": False, "error": "too many pending coalesced groups"},
                         status_code=503, headers={"Retry-After": "30"},
                     )
-                self._hook_record(idem)
+                await _hook_store_call(store, "record", idem)
                 return JSONResponse(
                     {"ok": True, "coalesced": True, "pending": pending},
                     status_code=202,
                 )
 
             try:
-                result = await self._run_hook(hook, payload)
+                result = await self._run_hook(hook, payload, route_current=route_current)
             except Exception as e:  # noqa: BLE001
-                self._hook_release(idem)
+                await release()
                 logger.error("Hook '%s' execution error: %s", path, e)
                 return JSONResponse(
                     {"ok": False, "error": str(e)}, status_code=500,
                 )
 
             ok = result.get("ok", False)
-            if ok:
-                self._hook_record(idem)
+            # An interrupted in-flight turn may already have changed external state.
+            retain = ok or result.get("state") == "uncertain"
+            if isinstance(store, SqliteIdempotencyStore) and retain:
+                await asyncio.to_thread(store.record, idem, immediate=True)
+            elif retain:
+                store.record(idem)
             else:
-                self._hook_release(idem)
+                await release()
+                if result.get("configuration_changed"):
+                    return unavailable("Hook configuration changed; retry")
             status = 200 if ok else 500
             return JSONResponse(result, status_code=status)
 
@@ -3123,6 +3296,8 @@ class WebSocketGateway:
         # Clear shutdown state so a stopped-then-restarted instance reports
         # ready again instead of being stuck reporting "draining".
         self._draining = False
+        # Stop and reload must share the same close state even before the first hook.
+        self._get_hook_coalescer().reopen()
         self._is_running = True
         self._started_at = time.time()
         
@@ -3204,9 +3379,23 @@ class WebSocketGateway:
             )
         try:
             # Lock cleanup on failure is handled by ``start()``.
+            if self._sqlite_hooks() and await asyncio.to_thread(self._has_hook_history):
+                self._get_hook_coalescer().start_recovery(self, self._hook_db_path())
             await self._server.serve()
         finally:
             self._disarm_watchdog()
+            if self._hook_coalescer is not None:
+                # SIGTERM can unwind serve() without ever calling stop().
+                own_deadline = self._watchdog is not None and not self._watchdog.deadline_armed
+                if own_deadline:
+                    self._arm_shutdown_deadline(
+                        (self._lifecycle_drain_timeout or 0) + self._resolve_shutdown_grace(None)
+                    )
+                try:
+                    await self._hook_coalescer.aclose()
+                finally:
+                    if own_deadline and not self._managed_shutdown:
+                        self._cancel_shutdown_deadline()
             await self._cancel_liveness_task()
             await self._cancel_sd_notify_task()
             # #6140: SIGINT/SIGTERM unwinds here without ``stop()``; idempotent.
@@ -3476,15 +3665,19 @@ class WebSocketGateway:
         and no-op when the watchdog is unconfigured; fail-open on any error.
         """
         watchdog = self._watchdog
-        if watchdog is None:
+        if watchdog is None or watchdog.deadline_armed:
             return
         try:
+            deadline_at = time.monotonic() + deadline_s
             watchdog.arm_deadline(deadline_s)
+            if watchdog.deadline_armed:
+                self._shutdown_deadline_at = deadline_at
         except Exception:  # pragma: no cover - fail open, never block stop
             logger.debug("Could not arm shutdown deadline", exc_info=True)
 
     def _cancel_shutdown_deadline(self) -> None:
         """Cancel the shutdown deadline so a clean stop never self-exits."""
+        self._shutdown_deadline_at = None
         watchdog = self._watchdog
         if watchdog is None:
             return
@@ -3815,7 +4008,7 @@ class WebSocketGateway:
         running = 0
         last_ts = self._last_inbound_ts
         has_pending = False
-        for session in self._sessions.values():
+        for session in chain(self._sessions.values(), getattr(self, "_hook_turn_sessions", {}).values()):
             if getattr(session, "_is_executing", False):
                 running += 1
             inbox = getattr(session, "_inbox", None)
@@ -4258,7 +4451,9 @@ class WebSocketGateway:
             timeout: Maximum time to wait for sessions to complete
         """
         active_sessions = [
-            session for session in self._sessions.values()
+            session
+            for sessions in (self._sessions, getattr(self, "_hook_turn_sessions", {}))
+            for session in sessions.values()
             if session._is_executing or not session._inbox.empty()
         ]
         
@@ -4276,8 +4471,8 @@ class WebSocketGateway:
                 if session._is_executing or not session._inbox.empty():
                     still_active.append(session)
                 else:
-                    # Session completed, persist it
-                    if self._session_store:
+                    # Webhook recovery is independent of WebSocket snapshots.
+                    if getattr(session, "_hook_placement_id", None) is None and self._session_store:
                         try:
                             self._session_store.add_message(
                                 session_id=session.session_id,
@@ -4294,6 +4489,12 @@ class WebSocketGateway:
         
         # For any remaining active sessions, persist them as-is with pending work
         for session in active_sessions:
+            if getattr(session, "_hook_placement_id", None) is not None:
+                # Retire queued work even if the active turn outlives a restart.
+                while (item := session.get_next_message()) is not None:
+                    if not item.completion.done():
+                        item.completion.set_exception(_HookRouteChanged())
+                continue
             logger.warning(f"Session {session.session_id} still active after drain timeout, persisting with pending work")
             if self._session_store:
                 try:
@@ -4338,11 +4539,6 @@ class WebSocketGateway:
         # healthy shutdown never self-exits. No-op unless a watchdog is set.
         shutdown_grace = self._resolve_shutdown_grace(grace)
         self._arm_shutdown_deadline(drain_timeout + shutdown_grace)
-        # #6140: outbound gateway_stop hooks must finish inside this budget.
-        self._shutdown_deadline_at = (
-            time.monotonic() + drain_timeout + shutdown_grace
-            if self._watchdog is not None else None
-        )
         try:
             await self._stop_inner(drain_timeout)
         finally:
@@ -4354,6 +4550,8 @@ class WebSocketGateway:
         # routing new traffic while in-flight sessions finish. Keep _is_running
         # True so liveness (/live) still reports the process as alive during drain.
         self._draining = True
+        if self._hook_coalescer is not None:
+            self._hook_coalescer.begin_close()
         # Issue #6123: tell systemd this is a clean drain, not a hang/crash.
         # The notifier keeps feeding WATCHDOG=1 until serve() unwinds.
         if self._sd_notify_task is not None:
@@ -4962,10 +5160,43 @@ class WebSocketGateway:
                         fingerprint = hashlib.sha256(
                             str(content).encode("utf-8", "replace")
                         ).hexdigest()
+                        # Enqueue can suspend while HTTP intake recovers SQLite.
+                        # Resolve this claim on the store that granted it.
+                        principal = self._client_principals.get(client_id)
+                        request_store = await self._websocket_request_store()
+
+                        def session_current():
+                            return (
+                                self._sessions.get(session_id) is session and session.is_active
+                                and self._client_sessions.get(client_id) == session_id
+                                and self._client_principals.get(client_id) == principal
+                                and self._client_has_scope(client_id, OperatorScope.WRITE)
+                            )
+
+                        if not session_current():
+                            return True
                         try:
-                            fresh = self._get_hook_idem_store().reserve(rid_key)
+                            fresh = not self._hook_fallback_hit(rid_key) and await _hook_store_call(
+                                request_store, "reserve", rid_key,
+                                # A duplicate still belongs to the same session, but
+                                # a fresh claim cannot cross a backend change.
+                                lambda new: session_current() and (not new or self._hook_idem is request_store),
+                            )
                         except Exception:  # pragma: no cover - defensive
-                            fresh = True
+                            fresh = True if self._hook_idem is request_store and session_current() else None
+                        if fresh is None:
+                            if not session_current():
+                                return True
+                            error = {
+                                "code": "transient", "retryable": True,
+                                "retry_after_seconds": None, "message": _TURN_ERROR_MESSAGES["transient"],
+                            }
+                            await self._send_to_client(client_id, {
+                                "type": "response", "status": "final", "content": error["message"],
+                                "session_id": session_id, "request_id": request_id,
+                                "outcome": {"status": "error", "error": error},
+                            })
+                            return True
                         if not fresh:
                             await self._send_to_client(
                                 client_id,
@@ -4976,9 +5207,8 @@ class WebSocketGateway:
                             return True
                         receipts = session._request_receipts
                         receipts.pop(request_id, None)
-                        receipts[request_id] = _RequestReceipt(
-                            fingerprint, principal=self._client_principals.get(client_id)
-                        )
+                        request_receipt = _RequestReceipt(fingerprint, principal=principal)
+                        receipts[request_id] = request_receipt
                         if len(receipts) > _MAX_REQUEST_RECEIPTS:
                             receipts.pop(next(iter(receipts)))
                     # Issue #3467: portable stop command. A chat/operator client
@@ -5009,7 +5239,7 @@ class WebSocketGateway:
                         if request_id is not None:
                             try:
                                 session._request_receipts.pop(request_id, None)
-                                self._get_hook_idem_store().release(rid_key)
+                                await _hook_store_call(request_store, "release", rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
                         await self._send_to_client(client_id, payload)
@@ -5034,7 +5264,7 @@ class WebSocketGateway:
                         if request_id is not None:
                             try:
                                 session._request_receipts.pop(request_id, None)
-                                self._get_hook_idem_store().release(rid_key)
+                                await _hook_store_call(request_store, "release", rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
                         await self._send_to_client(client_id, {
@@ -5056,7 +5286,7 @@ class WebSocketGateway:
                         if request_id is not None:
                             try:
                                 session._request_receipts.pop(request_id, None)
-                                self._get_hook_idem_store().release(rid_key)
+                                await _hook_store_call(request_store, "release", rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
                         raise
@@ -5064,10 +5294,16 @@ class WebSocketGateway:
                     # The turn was accepted/enqueued: commit the reservation so a
                     # resend of the same request_id dedups instead of re-running.
                     if request_id is not None:
+                        request_receipt.recording = asyncio.Event()
                         try:
-                            self._get_hook_idem_store().record(rid_key)
+                            await _hook_store_call(request_store, "record", rid_key)
                         except Exception:  # pragma: no cover - defensive
                             pass
+                        finally:
+                            request_receipt.recording.set()
+                            request_receipt.recording = None
+                        if not session_current():
+                            return True  # never send this ack to a replacement session
 
                     # Provisional acknowledgement: the turn was accepted/enqueued
                     # but is not yet resolved. A distinct status lets clients tell
@@ -5248,7 +5484,13 @@ class WebSocketGateway:
 
     @staticmethod
     async def _dispatch_agent_turn(
-        agent: Any, content: str, interrupt: Any = None, on_complete: Any = None
+        agent: Any,
+        content: str,
+        interrupt: Any = None,
+        on_complete: Any = None,
+        *,
+        session_id: Optional[str] = None,
+        settle_sync: bool = False,
     ) -> Any:
         """Execute a single agent turn.
 
@@ -5293,22 +5535,28 @@ class WebSocketGateway:
             # Issue #5884: decide the calling convention *before* invoking, so
             # an application ``TypeError`` raised inside the entry point is
             # never mistaken for a missing ``cancel_token`` and replayed.
-            if not _kw:
+            if not _kw and session_id is None:
                 return _kw
             try:
-                params = inspect.signature(fn).parameters.values()
+                params = inspect.signature(fn).parameters
             except (TypeError, ValueError):
                 return _kw
-            if any(
+            kwargs = dict(_kw)
+            if interrupt is not None and not any(
                 p.name == "cancel_token" or p.kind is inspect.Parameter.VAR_KEYWORD
-                for p in params
+                for p in params.values()
             ):
-                return _kw
-            # Entry point predates cancel_token: fall back to the shared
-            # attribute for this turn (best-effort, non-isolated).
-            if hasattr(agent, "interrupt_controller"):
-                agent.interrupt_controller = interrupt
-            return {}
+                # Legacy interruption support uses the shared attribute.
+                if not settle_sync and hasattr(agent, "interrupt_controller"):
+                    agent.interrupt_controller = interrupt
+                kwargs.pop("cancel_token")
+            session_param = params.get("session_id")
+            if session_id is not None and session_param is not None and session_param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            ):
+                kwargs["session_id"] = session_id
+            return kwargs
 
         async def _call_async(fn: Any) -> Any:
             result = await fn(content, **_kwargs_for(fn))
@@ -5334,9 +5582,22 @@ class WebSocketGateway:
 
         # Carry the turn's context into the worker so the admission gate's
         # human-wait hook (#5912) reaches a sync agent's approval wait.
-        return await loop.run_in_executor(
-            None, contextvars.copy_context().run, _call_sync
-        )
+        worker = loop.run_in_executor(None, contextvars.copy_context().run, _call_sync)
+        if not settle_sync:
+            return await worker
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # The hook owns a session lock and an admission slot. A running
+            # thread cannot be cancelled, so keep both until it finishes.
+            while not worker.done():
+                try:
+                    await asyncio.wait({worker})
+                except asyncio.CancelledError:
+                    continue
+            if not worker.cancelled():
+                worker.exception()
+            raise
 
     def _abort_active_turn(self, session_id: str, reason: str = "user") -> bool:
         """Signal (and, if needed, cancel) the in-flight turn for ``session_id``.
@@ -5430,6 +5691,8 @@ class WebSocketGateway:
         content: str,
         controller: Any,
         timeout: float,
+        *,
+        hook_turn: Optional[_QueuedHookTurn] = None,
     ) -> Any:  # noqa: D401 - see _TerminalTurn for the outcome-carrying return
         """Run one agent turn cancellably and under an optional per-turn timeout.
 
@@ -5456,7 +5719,15 @@ class WebSocketGateway:
         ``WorkerWedgedError``, only that session's worker is torn down and the
         session recovered — the wedge no longer forces a whole-process exit.
         """
-        from praisonaiagents.gateway.protocols import NULL_GATEWAY_TRACE_HOOK, WorkerWedgedError
+        from praisonaiagents.gateway.protocols import (
+            InProcessTurnExecutor, NULL_GATEWAY_TRACE_HOOK, WorkerWedgedError,
+        )
+
+        executor = self._executor
+        if hook_turn is not None and type(executor) is not InProcessTurnExecutor:
+            # Existing webhook callbacks execute on this loop. Isolated turn
+            # executors may replace the closure and cannot own durable claims.
+            executor = InProcessTurnExecutor()
 
         sid = session.session_id
         trace = getattr(self, "_trace", NULL_GATEWAY_TRACE_HOOK)
@@ -5466,9 +5737,14 @@ class WebSocketGateway:
 
             correlation_id = current_correlation_id()
 
+        async def _invoke() -> Any:
+            if hook_turn is not None:
+                return await hook_turn.invoke(controller)
+            return await self._dispatch_agent_turn(agent, content, interrupt=controller)
+
         async def _turn() -> Any:
             if not trace_enabled:
-                return await self._dispatch_agent_turn(agent, content, interrupt=controller)
+                return await _invoke()
 
             # Async placement can run in a fresh context. Bind the ID where the
             # agent runs so the span and nested calls see the same turn.
@@ -5478,18 +5754,29 @@ class WebSocketGateway:
                 session=sid,
                 agent=getattr(session, "agent_id", None),
             ):
-                return await self._dispatch_agent_turn(agent, content, interrupt=controller)
+                return await _invoke()
 
-        placement = await self._executor.place(sid)
+        placement = await executor.place(sid if hook_turn is None else session._hook_placement_id)
         limits = getattr(self.config, "executor_limits", None)
         task = asyncio.ensure_future(
-            self._executor.execute_turn(
+            executor.execute_turn(
                 placement, _turn, cancel_token=controller, limits=limits
             )
         )
-        self._active_turns[sid] = (task, controller)
+        if hook_turn is None:
+            self._active_turns[sid] = (task, controller)
         try:
             if timeout and timeout > 0:
+                if hook_turn is not None:
+                    done, _ = await asyncio.wait({task}, timeout=timeout)
+                    if done:
+                        return task.result()
+                    # Signal the worker before cancellation. Keep the lane and
+                    # admission until a running synchronous backend settles.
+                    controller.request("timeout")
+                    task.cancel()
+                    await self._wait_for_hook_settlement(task)
+                    return self._finalise_aborted_turn(controller, "timeout")
                 try:
                     return await asyncio.wait_for(task, timeout=timeout)
                 except asyncio.TimeoutError:
@@ -5498,14 +5785,19 @@ class WebSocketGateway:
             return await task
         except asyncio.CancelledError:
             reason = controller.reason or "user"
-            await self._settle_cancelled_turn(task, controller, reason)
+            if hook_turn is not None:
+                controller.request(reason)
+                task.cancel()
+                await self._wait_for_hook_settlement(task)
+            else:
+                await self._settle_cancelled_turn(task, controller, reason)
             return self._finalise_aborted_turn(controller, reason)
         except WorkerWedgedError:
             # Scope the blast radius to this session only: reclaim the wedged
             # worker and let the session be re-placed on its next turn, instead
             # of the process-wide ``os._exit`` a shared loop would force.
             try:
-                await self._executor.teardown(placement, reason="wedged")
+                await executor.teardown(placement, reason="wedged")
             except Exception:
                 logger.warning(
                     "Executor teardown failed for wedged session %s", sid,
@@ -5522,9 +5814,10 @@ class WebSocketGateway:
                 },
             )
         finally:
-            existing = self._active_turns.get(sid)
-            if existing is not None and existing[0] is task:
-                self._active_turns.pop(sid, None)
+            if hook_turn is None:
+                existing = self._active_turns.get(sid)
+                if existing is not None and existing[0] is task:
+                    self._active_turns.pop(sid, None)
 
     # Bounded window to let a cooperatively-interrupted turn actually unwind
     # (esp. a sync turn in a worker thread that cannot be force-killed) before
@@ -5569,12 +5862,98 @@ class WebSocketGateway:
             return "Turn cancelled: exceeded per-turn timeout."
         return f"Turn cancelled: {reason}."
 
-    async def _run_session_queue(self, session: GatewaySession, agent: Any, client_id: str) -> None:
+    @staticmethod
+    async def _wait_for_hook_settlement(task: asyncio.Future) -> None:
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                continue
+        if not task.cancelled():
+            task.exception()
+
+    async def _run_queued_hook_turn(self, session: GatewaySession, item: _QueuedHookTurn) -> None:
+        if item.completion.cancelled():
+            return
+        from praisonaiagents.agent.interrupt import InterruptController
+
+        controller = InterruptController()
+        timeout = getattr(self.config, "per_turn_timeout", 0.0) or 0.0
+        item.controller = controller
+        item.task = item.context.run(
+            asyncio.create_task,
+            self._drive_turn(session, None, "", controller, timeout, hook_turn=item),
+        )
+        try:
+            result = await item.task
+            if not isinstance(result, tuple):
+                raise _HookTurnInterrupted(str(result))
+        except asyncio.CancelledError:
+            if not item.completion.cancelled():
+                item.completion.cancel()
+                raise
+        except Exception as exc:
+            if not item.completion.done():
+                item.completion.set_exception(exc)
+        else:
+            if not item.completion.done():
+                item.completion.set_result(result)
+
+    def _get_hook_transcript_store(self):
+        store = getattr(self, "_hook_transcript_store", None)
+        if store is None:
+            from pathlib import Path
+            from praisonaiagents.session.store import DefaultSessionStore, get_default_session_store
+
+            default = get_default_session_store()
+            if type(default) is not DefaultSessionStore:
+                raise _HookSessionBindingError("configured transcript store cannot isolate hook sessions")
+            store = DefaultSessionStore(
+                session_dir=str(Path(default.session_dir) / "hook-transcripts"),
+                max_messages=default.max_messages,
+                lock_timeout=default.lock_timeout,
+                retention=default.retention,
+                active_window=default.active_window,
+            )
+            self._hook_transcript_store = store
+        return store
+
+    async def _queue_hook_turn(self, session_id: str, agent_id: str, invoke, *, durable: bool):
+        from ..bots._admission import AdmissionRejected
+
+        if getattr(self, "_draining", False):
+            raise _HookRouteChanged()
+        session = self._create_session(agent_id, None, session_id, hook_owned=True)
+        # The coalescer already bounds the number of claimed durable batches.
+        if not durable and session._inbox.qsize() >= _MAX_HOOK_SESSION_PENDING:
+            raise AdmissionRejected()
+        completion = asyncio.get_running_loop().create_future()
+        item = _QueuedHookTurn(invoke, completion, contextvars.copy_context())
+        await session.queue_message(item)
+        if not session._queue_running:
+            session.mark_executing(True)
+            session._queue_running = True
+            asyncio.create_task(self._run_session_queue(session, None, None))
+        try:
+            return await asyncio.shield(completion)
+        except asyncio.CancelledError:
+            completion.cancel()
+            if item.task is not None:
+                item.controller.request("user")
+                item.task.cancel()
+                # Retain request admission until even a sync worker settles.
+                await self._wait_for_hook_settlement(item.task)
+            raise
+
+    async def _run_session_queue(self, session: GatewaySession, agent: Any, client_id: Optional[str]) -> None:
         """Background task loop that constantly pulls from `_inbox` and executes the agent task."""
         session._queue_running = True
         try:
             while True:
                 content = session.get_next_message()
+                if isinstance(content, _QueuedHookTurn):
+                    await self._run_queued_hook_turn(session, content)
+                    continue
                 if not content:
                     break  # Queue is empty, exit loop
                 # Issue #7076: carry the client's request_id to the final frame.
@@ -5591,6 +5970,13 @@ class WebSocketGateway:
                 # Mark this message as in-flight-but-unstarted so a SESSION stop
                 # in the gap below counts it toward ``pending_cancelled``.
                 session._inflight_unstarted = True
+                # The off-loop record must not let a fast turn overtake its
+                # accepted frame. Keep this wait inside the stop-epoch checks.
+                if receipt is not None:
+                    if receipt.recording is not None:
+                        await receipt.recording.wait()
+                    if not session.is_active or self._sessions.get(session.session_id) is not session:
+                        return
 
                 # Wire streaming relay if agent has a stream_emitter.
                 # ``relay_futures`` collects the cross-thread sends the relay
@@ -5728,6 +6114,10 @@ class WebSocketGateway:
             session._queue_running = False
             session.mark_executing(False)
             session._inflight_unstarted = False
+            if getattr(session, "_hook_placement_id", None) is not None:
+                self._hook_turn_sessions.pop(session.session_id, None)
+                while (item := session.get_next_message()) is not None:
+                    item.completion.cancel()
             if (
                 getattr(session, "_close_when_idle", False)
                 and session._client_id is None
@@ -7019,6 +7409,10 @@ class WebSocketGateway:
         if backend != self._hook_idempotency_backend:
             self._hook_idempotency_backend = backend
             self._hook_idem = None  # rebuild lazily under the new backend
+            self._hook_idem_generation = object()
+            self._hook_fallback = None
+            if getattr(self, "_is_running", False) and self._sqlite_hooks():
+                self._get_hook_coalescer().start_recovery(self)
 
         self._hooks.clear()
         self._apply_outbound_hooks_from_config(cfg)
@@ -7123,17 +7517,85 @@ class WebSocketGateway:
                 registry.unregister(hook_id)
             self._outbound_hook_ids = []
 
+    def _sqlite_hooks(self) -> bool:
+        backend = self._hook_idempotency_backend
+        return backend is None or backend.lower() == "sqlite"
+
+    @staticmethod
+    def _hook_db_path():
+        from ..bots._idempotency import hook_db_path
+
+        return hook_db_path()
+
+    def _has_hook_history(self) -> bool:
+        try:
+            return self._hook_db_path().stat().st_size > 0
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # Unknown is not empty. Let recovery retry without preventing serve().
+            return True
+
+    def _hook_fallback_hit(self, key: str) -> bool:
+        """Honor HTTP and WebSocket IDs from an outage until their normal expiry."""
+        fallback = self._hook_fallback
+        if fallback is None:
+            return False
+        if not fallback.reserve(key):
+            return True
+        fallback.release(key)
+        return False
+
+    async def _websocket_request_store(self) -> Any:
+        """A reload before reservation can safely restart store selection."""
+        while self._hook_idem is None and self._sqlite_hooks():
+            generation = self._hook_idem_generation
+            try:
+                return await self._sqlite_hook_store()
+            except sqlite3.OperationalError:
+                if generation is self._hook_idem_generation:
+                    raise
+        return self._get_hook_idem_store()
+
+    async def _sqlite_hook_store(self) -> Any:
+        """Build off-loop; publish only while the same backend is selected."""
+        from ..bots._idempotency import (
+            SqliteIdempotencyStore,
+            _publish_sqlite_health,
+            _sqlite_candidate,
+        )
+
+        if isinstance(self._hook_idem, SqliteIdempotencyStore):
+            return self._hook_idem
+        generation = self._hook_idem_generation
+        candidate = await asyncio.to_thread(
+            _sqlite_candidate, self._hook_db_path(), self._hook_idempotency_max, self._hook_idempotency_ttl,
+        )
+        if generation is not self._hook_idem_generation:
+            raise sqlite3.OperationalError("hook backend changed")
+        if self._hook_idem is not None:
+            if (isinstance(self._hook_idem, SqliteIdempotencyStore)
+                    or not isinstance(candidate, SqliteIdempotencyStore)):
+                return self._hook_idem
+            self._hook_fallback = self._hook_idem
+        self._hook_idem = candidate
+        _publish_sqlite_health(candidate)
+        return self._hook_idem
+
     def _get_hook_idem_store(self) -> Any:
         """Build (once) and return the inbound idempotency store (#4208).
 
         Backend is selected by ``hooks.idempotency.store_backend`` on the gateway
-        config (``"memory"`` default, ``"sqlite"`` for restart durability). The
+        config (``"sqlite"`` default, ``"memory"`` for ephemeral runs). The
         durable SQLite store reuses the gateway's state dir, exactly as the
         ingress journal and outbound queue do. Falls back to the in-memory
         default on any build failure so inbound delivery keeps working.
         """
-        if self._hook_idem is not None:
-            return self._hook_idem
+        if self._hook_idem is None:
+            self._hook_idem = self._build_hook_idem_store(self._hook_idempotency_backend)
+        return self._hook_idem
+
+    def _build_hook_idem_store(self, backend: str | None) -> Any:
         # Backend is captured from the parsed ``hooks.idempotency`` config in
         # ``_apply_hooks_from_config`` (``GatewayConfig`` carries no field for
         # it). Durable by default (Issue #4339): when no config selected a
@@ -7141,9 +7603,7 @@ class WebSocketGateway:
         # SQLite store so an out-of-box gateway survives a restart rather than
         # silently re-processing a redelivered webhook. ``"memory"`` stays an
         # explicit opt-in for ephemeral runs.
-        backend = self._hook_idempotency_backend
         try:
-            from pathlib import Path
             from praisonai_bot.bots import build_idempotency_store
 
             # Reuse the gateway's push ``RedisConfig`` (as ``build_turn_lock``
@@ -7151,9 +7611,9 @@ class WebSocketGateway:
             # admission (#5154). Non-redis backends ignore it.
             push = getattr(getattr(self, "config", None), "push", None)
             redis_config = getattr(push, "redis", None)
-            self._hook_idem = build_idempotency_store(
+            return build_idempotency_store(
                 backend,
-                path=Path.home() / ".praisonai" / "state" / "hook_idempotency.sqlite",
+                path=self._hook_db_path(),
                 max_size=self._hook_idempotency_max,
                 ttl_seconds=self._hook_idempotency_ttl,
                 redis_config=redis_config,
@@ -7164,11 +7624,10 @@ class WebSocketGateway:
             logger.debug(
                 "build_idempotency_store unavailable, using in-memory dedup: %s", e
             )
-            self._hook_idem = InMemoryIdempotencyStore(
+            return InMemoryIdempotencyStore(
                 max_entries=self._hook_idempotency_max,
                 ttl_seconds=self._hook_idempotency_ttl,
             )
-        return self._hook_idem
 
     def _duplicate_request_reply(
         self, session: GatewaySession, client_id: str, request_id: str, fingerprint: str,
@@ -7206,27 +7665,6 @@ class WebSocketGateway:
                 return frame
         return reply
 
-    def _hook_reserve(self, key: str) -> bool:
-        """Atomically claim ``key`` for processing.
-
-        Returns ``True`` when the caller may proceed, ``False`` when the key was
-        already recorded *or* is currently being processed by a concurrent
-        request. Delegates to the configured :class:`IdempotencyStoreProtocol`
-        store, whose durable backend makes the claim survive a restart.
-
-        On a falsy outcome the caller must release the reservation via
-        :meth:`_hook_release`; on success it must call :meth:`_hook_record`.
-        """
-        return self._get_hook_idem_store().reserve(key)
-
-    def _hook_release(self, key: str) -> None:
-        """Release an in-flight reservation so the delivery can be retried."""
-        self._get_hook_idem_store().release(key)
-
-    def _hook_record(self, key: str) -> None:
-        """Record ``key`` as processed after a successful run."""
-        self._get_hook_idem_store().record(key)
-
     def _get_hook_coalescer(self) -> Any:
         if self._hook_coalescer is None:
             from .hook_coalescer import HookCoalescer
@@ -7242,8 +7680,17 @@ class WebSocketGateway:
             self._hook_coalescer = HookCoalescer(_dispatch)
         return self._hook_coalescer
 
+    @staticmethod
+    def _prepare_hook(hook: Any, payload: dict) -> tuple[str, str]:
+        message = ""
+        if getattr(hook, "deliver_only", False):
+            message = hook.resolve_message(payload, fence=False)
+        elif hook.action != "wake":
+            message = hook.resolve_message(payload)
+        return hook.resolve_session_key(payload), message or ""
+
     async def _run_hook(
-        self, hook: Any, payload: Dict[str, Any], *, coalesced: int = 1
+        self, hook: Any, payload: Dict[str, Any], *, coalesced: int = 1, route_current=None,
     ) -> Dict[str, Any]:
         """Execute a hook: resolve session, run agent (or wake), deliver.
 
@@ -7252,8 +7699,13 @@ class WebSocketGateway:
 
         Returns a JSON-serializable result dict describing what happened.
         """
-        session_key = hook.resolve_session_key(payload)
+        session, message = self._prepare_hook(hook, payload)
+        return await self._run_prepared_hook(hook, session, message, coalesced, route_current=route_current)
 
+    async def _run_prepared_hook(
+        self, hook: Any, session_key: str, message: str, coalesced: int, *,
+        policy: str | None = None, route_current=None, before_effect=None,
+    ) -> dict[str, Any]:
         # deliver_only (#3165): the rendered message *is* the delivered content
         # — route it straight through ``deliver_to`` with no LLM turn, for
         # zero-cost, sub-second notification forwarding. Independent of
@@ -7262,7 +7714,6 @@ class WebSocketGateway:
             # No agent consumes this turn — the rendered message is delivered
             # verbatim to the channel. Skip the untrusted-request fence so the
             # recipient never sees literal ``<external_request_payload>`` markup.
-            message = hook.resolve_message(payload, fence=False) or ""
             if not hook.deliver_to:
                 return {
                     "ok": False,
@@ -7323,36 +7774,173 @@ class WebSocketGateway:
         if agent is None:
             return {"ok": False, "error": "no agent available", "session": session_key}
 
-        message = hook.resolve_message(payload) or ""
         if coalesced > 1:
             message = (
                 f"[{coalesced} events coalesced; only the latest is shown]\n\n"
                 f"{message}"
             )
 
+        import json
+        from collections import OrderedDict
+        from copy import deepcopy
+
+        cache_key = (hook.path, agent_id, session_key)
+        # A receipt keeps the configured label. The actual history key also
+        # identifies its hook route and registered agent.
+        execution_session = "hook:" + json.dumps(cache_key, separators=(",", ":"))
+
+        def _entry_accepts_session_id(target: Any) -> bool:
+            for name in ("arun", "achat", "chat"):
+                fn = getattr(target, name, None)
+                if fn is None or (name != "chat" and not asyncio.iscoroutinefunction(fn)):
+                    continue
+                try:
+                    param = inspect.signature(fn).parameters.get("session_id")
+                except (TypeError, ValueError):
+                    return False
+                return param is not None and param.kind in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            return False
+
+        def _resolve_hook_agent() -> tuple[Any, Optional[str]]:
+            if _entry_accepts_session_id(agent):
+                return agent, execution_session
+            clone_fn = getattr(agent, "clone_for_channel", None)
+            if not callable(clone_fn):
+                if hook.session_key:
+                    raise _HookSessionBindingError("agent does not support explicit hook session binding")
+                return agent, None
+
+            cache = getattr(self, "_hook_session_agents", None)
+            if cache is None:
+                cache = OrderedDict()
+                self._hook_session_agents = cache
+            cached = cache.get(cache_key)
+            if cached is not None and cached[0] is agent:
+                cache.move_to_end(cache_key)
+                return cached[1], None
+
+            try:
+                clone_bound = getattr(agent, "_clone_for_bound_channel", None)
+                if callable(clone_bound):
+                    cloned = clone_bound(execution_session, session_store_factory=self._get_hook_transcript_store)
+                else:
+                    cloned = clone_fn()
+                if cloned is agent or not hasattr(cloned, "_session_id"):
+                    raise TypeError("agent cannot be cloned for a hook session")
+                if not callable(clone_bound):
+                    if getattr(cloned, "_history_enabled", False) or getattr(cloned, "auto_save", None):
+                        raise TypeError("agent history cannot be bound to the hook session")
+                    cloned._session_id = execution_session
+                backend = getattr(agent, "llm_instance", None)
+                if backend is not None:
+                    # Keep endpoint and provider settings while preventing a
+                    # session clone from replacing the original history callback.
+                    configured = deepcopy(backend, {id(agent): cloned})
+                    if configured is backend:
+                        raise TypeError("agent backend cannot be cloned")
+                    cloned.llm_instance = configured
+            except Exception as exc:
+                if hook.session_key:
+                    raise _HookSessionBindingError(
+                        "configured agent could not be bound to the hook session"
+                    ) from exc
+                logger.debug("Could not bind default hook session to a clone (%s)", type(exc).__name__)
+                return agent, None
+
+            cache[cache_key] = (agent, cloned)
+            cache.move_to_end(cache_key)
+            maximum = getattr(self, "_hook_session_agents_max", 256)
+            while len(cache) > maximum:
+                cache.popitem(last=False)
+            return cloned, None
+
+        async def _invoke_hook_turn(controller=None) -> tuple[Any, bool]:
+            if getattr(self, "_draining", False) or _route_changed():
+                raise _HookRouteChanged()
+            target, bound_id = _resolve_hook_agent()
+            dispatch = self._dispatch_agent_turn
+            try:
+                params = inspect.signature(dispatch).parameters
+            except (TypeError, ValueError):
+                params = {}
+            variadic = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kwargs = {}
+            if bound_id is not None and ("session_id" in params or variadic):
+                kwargs["session_id"] = bound_id
+            bound = "session_id" in kwargs or target is not agent
+            if bound_id is not None and not bound and hook.session_key:
+                raise _HookSessionBindingError("dispatcher does not support explicit hook session binding")
+            if controller is not None and ("settle_sync" in params or variadic):
+                kwargs["settle_sync"] = True
+            if controller is not None and ("interrupt" in params or variadic):
+                kwargs["interrupt"] = controller
+            if before_effect is not None and not await before_effect():
+                raise _HookRouteChanged()
+            if getattr(self, "_draining", False) or _route_changed():
+                raise _HookRouteChanged()
+            return await dispatch(target, message, **kwargs), bound
+
+        def _route_changed() -> bool:
+            if self._agents.get(agent_id) is not agent:
+                return True
+            if route_current is not None:
+                return not route_current()
+            if policy is not None:
+                from .hook_coalescer import _policy
+
+                current = self.get_hook(hook.path)
+                return (
+                    current is None or not current.enabled or _policy(self, current) != policy
+                )
+            return False
+
+        supports_session = (
+            _entry_accepts_session_id(agent) or callable(getattr(agent, "clone_for_channel", None))
+        )
+
+        async def execute():
+            if getattr(self, "_draining", False):
+                raise _HookRouteChanged()
+            if supports_session:
+                return await self._queue_hook_turn(
+                    execution_session, agent_id, _invoke_hook_turn, durable=policy is not None
+                )
+            return await _invoke_hook_turn()
+
+        from ..bots._admission import AdmissionRejected
+
         try:
             gate = getattr(self, "_admission_gate", None)
-            if gate is not None and getattr(gate, "enabled", False):
-                # Gateway-wide inbound admission ceiling (#2454). Hook-triggered
-                # runs are a distinct inbound surface; route them through the
-                # shared gate so a burst of POST /hooks/<path> requests cannot
-                # exceed max_concurrent_runs and recreate the overload it guards.
-                from ..bots._admission import AdmissionRejected
-                try:
-                    async with gate.admit(session_id=session_key):
-                        reply = await self._dispatch_agent_turn(agent, message)
-                except AdmissionRejected as rej:
-                    return {
-                        "ok": False,
-                        "error": rej.message,
-                        "action": "agent",
-                        "agent": agent_id,
-                        "session": session_key,
-                        "rejected": True,
-                    }
+            if policy is None and gate is not None and getattr(gate, "enabled", False):
+                # Admission policy is shared with the durable coalescer.
+                # The private execution session remains separately scoped.
+                async with gate.admit(session_id=session_key):
+                    reply, bound = await execute()
             else:
-                reply = await self._dispatch_agent_turn(agent, message)
-        except Exception as e:  # noqa: BLE001 - report run failure to caller
+                reply, bound = await execute()
+        except _HookRouteChanged:
+            return {"ok": False, "configuration_changed": True}
+        except AdmissionRejected as rej:
+            if policy is not None:
+                raise  # Durable work already passed admission before invocation.
+            return {
+                "ok": False,
+                "error": rej.message,
+                "action": "agent",
+                "agent": agent_id,
+                "session": session_key,
+                "rejected": True,
+            }
+        except _HookTurnInterrupted as exc:
+            return {"ok": False, "error": str(exc), "session": session_key, "state": "uncertain"}
+        except _HookSessionBindingError as exc:
+            return {"ok": False, "error": str(exc), "session": session_key}
+        except Exception as e:
+            if policy is not None:
+                raise  # Don't log a possible payload or infer that no effect occurred.
             logger.error("Hook '%s' agent run failed: %s", hook.path, e)
             return {"ok": False, "error": str(e), "session": session_key}
 
@@ -7360,6 +7948,12 @@ class WebSocketGateway:
 
         delivered = None
         if hook.deliver_to and reply_text:
+            if policy is not None:
+                from .hook_coalescer import _policy
+
+                current = self.get_hook(hook.path)
+                if not current or not current.enabled or _policy(self, current) != policy:
+                    return {"ok": False, "delivered": False}
             delivered = await self._deliver_hook_reply(hook.deliver_to, reply_text)
             if not delivered:
                 # Configured delivery failed: surface as a failure so the key is
@@ -7379,6 +7973,7 @@ class WebSocketGateway:
             "agent": agent_id,
             "session": session_key,
             "delivered": delivered,
+            **({"execution_session": execution_session} if bound else {}),
         }
 
     @property
@@ -7622,18 +8217,22 @@ class WebSocketGateway:
         client_id: Optional[str],
         session_id: Optional[str],
         visibility: Optional[str] = None,
+        *,
+        hook_owned: bool = False,
     ) -> GatewaySession:
         sid = session_id or str(uuid.uuid4())
-        
+        sessions = self._hook_turn_sessions if hook_owned else self._sessions
+
         # Check if session exists in memory first
-        if sid in self._sessions:
-            session = self._sessions[sid]
+        if sid in sessions:
+            session = sessions[sid]
             if session.is_active:
-                logger.info(f"Session already active in memory: {sid}")
+                if not hook_owned:
+                    logger.info(f"Session already active in memory: {sid}")
                 return session
-        
-        # Try to rehydrate from persistent store
-        if session_id and self._session_store and self._session_store.session_exists(session_id):
+
+        # Webhook recovery belongs to its coalescer and Agent transcript store.
+        if not hook_owned and session_id and self._session_store and self._session_store.session_exists(session_id):
             try:
                 # Rehydrate session from store - get full session data with metadata
                 session_data_obj = self._session_store.get_session(session_id)
@@ -7693,8 +8292,11 @@ class WebSocketGateway:
             _client_id=client_id,
             _max_messages=self.config.session_config.max_messages,
             _visibility=visibility or "private",
+            _hook_placement_id=uuid.uuid4().hex if hook_owned else None,
         )
-        self._sessions[sid] = session
+        sessions[sid] = session
+        if hook_owned:
+            return session
 
         # Persist initial session state if store is configured
         if self._session_store:
@@ -9681,13 +10283,12 @@ class WebSocketGateway:
             raw = copy.deepcopy(dict(config_path))
             config_path = "<in-memory config>"
         else:
-            import yaml
+            from praisonai_bot.bots._config_compose import load_composed_yaml
 
             if not os.path.exists(config_path):
                 raise FileNotFoundError(f"Gateway config not found: {config_path}")
 
-            with open(config_path, "r", encoding="utf-8") as f:
-                raw = yaml.safe_load(f)
+            raw = load_composed_yaml(config_path)
 
         if not raw or not isinstance(raw, dict):
             raise ValueError(f"Invalid gateway config: {config_path}")
@@ -9846,6 +10447,27 @@ class WebSocketGateway:
                             merged[name][key] = val
                 else:
                     merged[name] = validated_fields
+            display = raw.get("display")
+            if isinstance(display, dict) and display:
+                from praisonai_bot.bots._registry import resolve_adapter
+                from praisonai_bot.bots._streaming import channel_streaming_defaults
+
+                # Materialize defaults on each affected channel so a display
+                # edit is picked up by the normal per-channel reload diff.
+                for name, channel in merged.items():
+                    platform = channel.get("platform") or name
+                    defaults = channel_streaming_defaults(
+                        platform, channel.get("streaming"), display={"display": display},
+                    )
+                    if defaults is None:
+                        continue
+                    try:
+                        adapter = resolve_adapter(platform)
+                    except ValueError:
+                        logger.debug("Display policy skipped for unresolved channel %r", platform)
+                        continue
+                    if callable(getattr(adapter, "configure_streaming", None)):
+                        channel["streaming"] = defaults
             raw["channels"] = merged
 
         return raw
@@ -11461,15 +12083,14 @@ class WebSocketGateway:
                 continue
             init_kwargs[key] = value
 
-        streaming = None
-        if callable(getattr(adapter_cls, "configure_streaming", None)):
-            streaming = init_kwargs.pop("streaming", None)
+        supports_streaming = callable(getattr(adapter_cls, "configure_streaming", None))
+        streaming = init_kwargs.pop("streaming", None) if supports_streaming else None
         try:
             adapter = adapter_cls(**init_kwargs)
-            if streaming is not None:
-                from praisonai_bot.bots._streaming import StreamingConfig
-                config = StreamingConfig.from_dict(streaming) if isinstance(streaming, dict) else streaming
-                adapter.configure_streaming(config)
+            if supports_streaming:
+                from praisonai_bot.bots._streaming import configure_channel_streaming
+
+                configure_channel_streaming(adapter, channel_type, streaming, config)
             # Enforce the capability contract on the gateway construction path
             # too (parity with ``Bot._build_adapter``): a declared-but-unbacked
             # ``supports_*`` flag must fail here — recorded as a degraded
@@ -13192,15 +13813,20 @@ class WebSocketGateway:
         # "disabled" only when the watcher genuinely gives up — so silent
         # degradation is observable rather than assumed-working.
         self._reload_watcher_active = True
+        from ._config_watch import ConfigWatch
+
         try:
-            if await self._watch_config_event_driven(config_path, debounce=debounce):
+            watch = ConfigWatch(config_path)
+            if await self._watch_config_event_driven(
+                config_path, debounce=debounce, poll_interval=poll_interval, watch=watch,
+            ):
                 return
             logger.info(
                 "Config watcher: event-driven watching unavailable, "
                 "falling back to %.1fs polling", poll_interval,
             )
             await self._watch_config_polling(
-                config_path, poll_interval=poll_interval, debounce=debounce
+                config_path, poll_interval=poll_interval, debounce=debounce, watch=watch,
             )
         except asyncio.CancelledError:
             raise
@@ -13209,173 +13835,108 @@ class WebSocketGateway:
             # hot-reload is no longer active.
             self._reload_watcher_active = False
 
-    async def _config_settled(self, config_path: str, debounce: float = 1.0) -> bool:
-        """Return ``True`` once the config file's mtime has stopped changing.
+    async def _reload_watched_config(self, watch: "ConfigWatch", debounce: float) -> None:
+        stamps = watch.snapshot()
+        if stamps == watch.files:
+            return
 
-        Issue #2533: the event-driven watcher can wake mid-write. We sample the
-        mtime, wait a short quiet window, then re-sample; a stable mtime means
-        the write has completed and the file is safe to parse. A missing file
-        (mid ``rename``/truncate) counts as not-yet-settled so the caller re-arms
-        rather than treating it as a hard failure.
-        """
-        try:
-            first = os.path.getmtime(config_path)
-        except OSError:
-            return False
-        await asyncio.sleep(min(debounce, 0.5))
-        try:
-            second = os.path.getmtime(config_path)
-        except OSError:
-            return False
-        return first == second
+        # Keep sampling until the changed files have had a quiet window.
+        while True:
+            await asyncio.sleep(debounce)
+            current = watch.snapshot()
+            if stamps == current:
+                break
+            stamps = current
 
-    async def _watch_config_event_driven(self, config_path: str, debounce: float = 1.0) -> bool:
-        """Event-driven config watch using the optional ``watchdog`` package.
-
-        Returns ``True`` when it ran an event-driven watch loop (until the task
-        is cancelled), or ``False`` immediately when ``watchdog`` is not
-        installed / could not start an observer, so the caller can fall back to
-        polling.
-        """
+        watch.refresh()
         try:
-            from watchdog.observers import Observer  # type: ignore
+            await self.reload_config(watch.path)
+        except Exception as exc:
+            logger.error("Config reload failed, keeping last-known-good: %s", exc)
+            self._record_reload_status(
+                "failed", error="Config reload failed. See the gateway logs for details."
+            )
+
+    async def _watch_config_event_driven(
+        self, config_path: str, debounce: float = 1.0, *, poll_interval: float = 5.0,
+        watch: Optional["ConfigWatch"] = None,
+    ) -> bool:
+        """Watch the current YAML graph with watchdog, or return False to poll."""
+        try:
             from watchdog.events import FileSystemEventHandler  # type: ignore
+            from watchdog.observers import Observer  # type: ignore
         except Exception:
             return False
 
-        loop = asyncio.get_event_loop()
+        from ._config_watch import ConfigWatch
+
+        watch = watch or ConfigWatch(config_path)
+        loop = asyncio.get_running_loop()
         change_event = asyncio.Event()
-        watch_path = os.path.abspath(config_path)
-        watch_dir = os.path.dirname(watch_path) or "."
 
-        class _ConfigChangeHandler(FileSystemEventHandler):  # pragma: no cover - thin adapter
-            def _notify(self, event):
-                try:
-                    src = getattr(event, "src_path", "") or ""
-                    dest = getattr(event, "dest_path", "") or ""
-                    if os.path.abspath(src) == watch_path or (
-                        dest and os.path.abspath(dest) == watch_path
-                    ):
+        class ConfigChangeHandler(FileSystemEventHandler):
+            def on_any_event(self, event):
+                if event.event_type not in {"modified", "created", "deleted", "moved"}:
+                    return
+                files = watch.files
+                for path in (event.src_path, getattr(event, "dest_path", "")):
+                    if path and os.path.normcase(os.path.abspath(os.fsdecode(path))) in files:
                         loop.call_soon_threadsafe(change_event.set)
-                except Exception:
-                    pass
-
-            def on_modified(self, event):
-                self._notify(event)
-
-            def on_created(self, event):
-                self._notify(event)
-
-            def on_moved(self, event):
-                self._notify(event)
+                        break
 
         observer = Observer()
+        handler = ConfigChangeHandler()
+        subscriptions = {}
+
+        def sync_directories():
+            directories = {}
+            for directory in {os.path.dirname(path) for path in watch.files}:
+                if os.path.normcase(os.path.realpath(directory)) != directory:
+                    raise OSError(f"Config watch directory changed: {directory}")
+                info = os.stat(directory)
+                directories[directory] = (info.st_dev, info.st_ino)
+            for path, (identity, subscription) in tuple(subscriptions.items()):
+                if directories.get(path) != identity:
+                    observer.unschedule(subscription)
+                    del subscriptions[path]
+            for directory in directories.keys() - subscriptions.keys():
+                subscription = observer.schedule(handler, directory, recursive=False)
+                subscriptions[directory] = (directories[directory], subscription)
+
         try:
-            observer.schedule(_ConfigChangeHandler(), watch_dir, recursive=False)
+            sync_directories()
             observer.start()
-        except Exception as e:
-            logger.debug("Could not start watchdog observer: %s", e)
-            try:
-                observer.stop()
-            except Exception:
-                pass
-            return False
-
-        logger.info(
-            "Config watcher active (event-driven) for %s", config_path
-        )
-        try:
+            logger.info("Config watcher active (event-driven) for %s", config_path)
             while True:
-                await change_event.wait()
+                # Detect replacements of watched directories or dropped events
+                # without scanning any files outside the current graph.
+                if watch.snapshot() == watch.files:
+                    try:
+                        await asyncio.wait_for(change_event.wait(), timeout=poll_interval)
+                    except asyncio.TimeoutError:
+                        pass
                 change_event.clear()
-                # Debounce rapid consecutive writes: coalesce a burst of events
-                # by waiting for a quiet window before reloading.
-                await asyncio.sleep(debounce)
-                change_event.clear()
-                # Issue #2533: guard against partial/slow writes. A single slow
-                # write can still be in progress after the debounce window, so
-                # verify the file's mtime has settled before parsing. If it is
-                # still changing, skip this cycle and re-arm the event so the
-                # completed write is applied on the next quiet window rather
-                # than dropped after a parse failure.
-                if not await self._config_settled(config_path, debounce):
-                    change_event.set()
-                    continue
-                try:
-                    self.load_gateway_config(config_path)
-                    await self.reload_config(config_path)
-                except Exception as e:
-                    logger.error(
-                        "Config reload failed, keeping last-known-good: %s", e
-                    )
-        except asyncio.CancelledError:
-            raise
+                await self._reload_watched_config(watch, debounce)
+                sync_directories()
+        except Exception as exc:
+            logger.debug("Could not watch config with watchdog: %s", exc)
+            return False
         finally:
-            try:
-                observer.stop()
+            observer.stop()
+            if observer.is_alive():
                 observer.join(timeout=2.0)
-            except Exception:
-                pass
-        return True
 
-    async def _watch_config_polling(self, config_path: str, poll_interval: float = 5.0, debounce: float = 1.0) -> None:
-        """Poll the config file for changes and trigger hot-reload.
-        
-        Args:
-            config_path: Path to the config file
-            poll_interval: How often to check for changes (seconds)
-            debounce: Wait time after detecting change before reloading (seconds)
-        """
-        last_mtime: float = 0.0
-        last_known_good_config = None
-        pending_reload = False
-        
-        try:
-            last_mtime = os.path.getmtime(config_path)
-            # Store initial config as last-known-good
-            last_known_good_config = self.load_gateway_config(config_path)
-        except OSError as e:
-            logger.warning(f"Could not read initial config mtime: {e}")
-        except Exception as e:
-            logger.error(f"Could not load initial config: {e}")
+    async def _watch_config_polling(
+        self, config_path: str, poll_interval: float = 5.0, debounce: float = 1.0,
+        *, watch: Optional["ConfigWatch"] = None,
+    ) -> None:
+        """Poll the root and its current YAML dependencies for changes."""
+        from ._config_watch import ConfigWatch
 
+        watch = watch or ConfigWatch(config_path)
         while True:
             await asyncio.sleep(poll_interval)
-            try:
-                mtime = os.path.getmtime(config_path)
-                if mtime > last_mtime:
-                    if not pending_reload:
-                        logger.info(f"Config change detected, waiting {debounce}s for changes to settle...")
-                        pending_reload = True
-                    last_mtime = mtime
-                    
-                    # Wait for debounce period to handle rapid consecutive writes
-                    await asyncio.sleep(debounce)
-                    
-                    # Check if file was modified again during debounce
-                    current_mtime = os.path.getmtime(config_path)
-                    if current_mtime > last_mtime:
-                        # File still being written, skip this cycle
-                        continue
-                    
-                    pending_reload = False
-                    
-                    # Validate config before applying
-                    try:
-                        test_cfg = self.load_gateway_config(config_path)
-                        last_known_good_config = test_cfg
-                        await self.reload_config(config_path)
-                    except Exception as e:
-                        logger.error(f"Config reload failed, keeping last-known-good: {e}")
-                        # Could restore last_known_good_config here if needed
-                        
-            except asyncio.CancelledError:
-                break
-            except OSError as e:
-                # File might be temporarily unavailable during write
-                logger.debug(f"Config file temporarily unavailable: {e}")
-            except Exception as e:
-                logger.warning(f"Config watch error: {e}")
+            await self._reload_watched_config(watch, debounce)
 
     # Channel supervision control methods
     
@@ -14011,9 +14572,13 @@ class WebSocketGateway:
         # Claim the state root BEFORE channels start: channel setup replays the
         # inbound journal, which a rejected second gateway must never touch.
         self._acquire_state_lock()
+        self._managed_shutdown = True
         try:
             await _run_all()
         finally:
+            # Keep the deadline armed by serve() through the entire channel
+            # drain. LoopWatchdog.arm_deadline is idempotent while armed.
+            self._managed_shutdown = False
             # Issue #5079: this ``finally`` is the *real* supervisor-driven
             # teardown (SIGINT/SIGTERM flips ``should_exit``; ``serve()``
             # returns; ``start()`` disarms the liveness watchdog). It never

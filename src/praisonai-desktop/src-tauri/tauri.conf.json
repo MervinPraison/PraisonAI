@@ -12,8 +12,8 @@
         "title": "PraisonAI",
         "width": 980,
         "height": 720,
-        "minWidth": 560,
-        "minHeight": 420,
+        "minWidth": 680,
+        "minHeight": 520,
         "visible": true
       }
     ],

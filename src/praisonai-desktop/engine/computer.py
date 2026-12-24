@@ -587,6 +587,16 @@ def _pcm16_rms_level(pcm_bytes: bytes) -> float:
     return round(min(1.0, max(0.0, rms * 3.5)), 3)
 
 
+def _mic_settings_path(platform_name: Optional[str] = None) -> str:
+    """Return the OS-appropriate Microphone privacy settings path."""
+    raw = str(platform_name or platform.system() or "").strip().lower()
+    if raw in ("darwin", "macos", "mac", "osx"):
+        return "System Settings -> Privacy & Security -> Microphone"
+    if raw in ("windows", "win32", "win"):
+        return "Settings -> Privacy & security -> Microphone"
+    return "OS privacy settings -> Microphone"
+
+
 def _normalize_permission_state(raw: Any) -> str:
     """Normalize OS/bridge permission values to canonical desktop UI strings."""
     if raw is True:
@@ -984,12 +994,15 @@ def _count_redactions_in_obj(obj: Any) -> Tuple[int, int]:
     elif isinstance(obj, Mapping):
         if obj.get("secure") is True or obj.get("password_masked") is True:
             pw_count += 1
-        if isinstance(obj.get("password_fields_masked"), int):
-            pw_count += max(0, obj["password_fields_masked"])
-        if isinstance(obj.get("secure_rects_masked"), int):
-            pw_count += max(0, obj["secure_rects_masked"])
-        if isinstance(obj.get("redacted_count"), int):
-            secret_count += max(0, obj["redacted_count"])
+        pw_masked = obj.get("password_fields_masked")
+        if isinstance(pw_masked, int) and not isinstance(pw_masked, bool):
+            pw_count += max(0, pw_masked)
+        rects_masked = obj.get("secure_rects_masked")
+        if isinstance(rects_masked, int) and not isinstance(rects_masked, bool):
+            pw_count += max(0, rects_masked)
+        redacted = obj.get("redacted_count")
+        if isinstance(redacted, int) and not isinstance(redacted, bool):
+            secret_count += max(0, redacted)
         for k, v in obj.items():
             if k in ("password_fields_masked", "secure_rects_masked", "redacted_count"):
                 continue
@@ -1629,6 +1642,32 @@ def _node_field(obj: Any, key: str, default: Any = None) -> Any:
     if isinstance(obj, Mapping):
         return obj.get(key, default)
     return getattr(obj, key, default)
+
+
+def _secure_frame_diagnostics(
+    frame: Any,
+    a11y_tree: Any,
+    *,
+    app_name: str = "",
+    display_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build scrubbed diagnostics for a held ``unmaskable_secure_frame``."""
+    fmeta = getattr(frame, "metadata", None)
+    if not isinstance(fmeta, Mapping):
+        fmeta = {}
+    reported_count = fmeta.get("secure_rects_count")
+    resolved_app = str(_node_field(a11y_tree, "app_name", "") or "") or str(app_name or "")
+    resolved_display = str(getattr(frame, "display_id", None) or display_id or "")
+    return {
+        "app_name": scrub_text(resolved_app),
+        "display_id": scrub_text(resolved_display),
+        "secure_rects_truncated": fmeta.get("secure_rects_truncated") is True,
+        "secure_rects_masked": fmeta.get("secure_rects_masked") is True,
+        "secure_rects_count": reported_count
+        if type(reported_count) is int and reported_count >= 0
+        else None,
+        "tree_truncated": bool(_node_field(a11y_tree, "truncated", False)),
+    }
 
 
 def _capture_a11y_context(max_nodes: int = 50, pid: Optional[int] = None) -> Dict[str, Any]:
@@ -2551,7 +2590,9 @@ class _ComputerSessionManager:
             _apply_retention_env(recording_retention)
             prune_expired_runs(recording_retention, runs_dir=target_runs)
 
-            sid = f"sess-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+            # Separate the timestamp from the suffix so the journal scrubber
+            # cannot read both numeric parts as one card number.
+            sid = f"sess-{int(time.time())}.{uuid.uuid4().hex[:8]}"
             self.state = "running"
             self.session_id = sid
             self.mode = mode
@@ -3339,6 +3380,7 @@ class _ComputerVoiceController:
         bridge_perms = self._mgr._query_bridge_permissions(timeout_s=2.5)
         if isinstance(bridge_perms, Mapping) and "microphone" in bridge_perms:
             mic_state = _normalize_permission_state(bridge_perms.get("microphone"))
+            settings_path = _mic_settings_path(bridge_perms.get("platform"))
             if mic_state == "prompt":
                 _req_status, req_body = self._mgr.request_microphone_permission()
                 if isinstance(req_body, Mapping) and "microphone" in req_body:
@@ -3349,8 +3391,8 @@ class _ComputerVoiceController:
                         mic_state = _normalize_permission_state(refreshed.get("microphone"))
                 if mic_state in ("prompt", "unknown"):
                     err_msg = (
-                        "Microphone permission prompt is pending. Accept the macOS Microphone "
-                        "permission prompt (or grant Microphone in System Settings) and try again."
+                        "Microphone permission prompt is pending. Accept the OS Microphone "
+                        f"permission prompt (or grant Microphone in {settings_path}) and try again."
                     )
                     with self._lock:
                         self.active = False
@@ -3366,8 +3408,24 @@ class _ComputerVoiceController:
                         "microphone": mic_state,
                         "error": err_msg,
                     }
+            if mic_state == "unavailable":
+                err_msg = "No microphone device is available. Connect a microphone and try again."
+                with self._lock:
+                    self.active = False
+                    self.voice_mode = norm_vm
+                    self.voice_state = "error"
+                    self.last_error = err_msg
+                self._set_state("error", message=err_msg, push_hud=False)
+                self._revert_hud_voice_off()
+                return 400, {
+                    "ok": False,
+                    "code": "mic_unavailable",
+                    "voice_state": "error",
+                    "microphone": mic_state,
+                    "error": err_msg,
+                }
             if mic_state in ("denied", "restricted"):
-                err_msg = "Microphone access denied. Grant Microphone access in System Settings."
+                err_msg = f"Microphone access denied. Grant Microphone access in {settings_path}."
                 with self._lock:
                     self.active = False
                     self.voice_mode = norm_vm
@@ -4761,7 +4819,7 @@ class ComputerManager:
                 )
             if microphone in ("denied", "restricted"):
                 notes.append(
-                    "Grant Microphone access in System Settings -> Privacy & Security -> Microphone."
+                    f"Grant Microphone access in {_mic_settings_path(bridge_platform or sys_name)}."
                 )
             if isinstance(signing, Mapping) and signing.get("stale_tcc_likely"):
                 notes.append(
@@ -5020,8 +5078,8 @@ class ComputerManager:
                 "microphone": "unknown",
                 "granted": False,
                 "message": (
-                    "Desktop bridge is not connected. Open System Settings -> "
-                    "Privacy & Security -> Microphone to grant access."
+                    f"Desktop bridge is not connected. Open {_mic_settings_path()} "
+                    "to grant access."
                 ),
             }
 
@@ -5042,8 +5100,11 @@ class ComputerManager:
             granted = mic_state == "granted"
             if granted:
                 msg = "Microphone access granted."
+            elif mic_state == "unavailable":
+                msg = "No microphone device is available. Connect a microphone and try again."
             elif mic_state in ("denied", "restricted"):
-                msg = "Microphone access denied. Open System Settings -> Privacy & Security -> Microphone."
+                plat = res.get("platform") if isinstance(res, Mapping) else None
+                msg = f"Microphone access denied. Open {_mic_settings_path(plat)}."
             else:
                 msg = "Microphone permission prompt shown."
             return 200, {
@@ -7169,10 +7230,35 @@ class ComputerManager:
                     # Mask secure/password field pixels before recording or sending to model.
                     safe_to_emit, masked_rects = self._mask_secure_frame(tools, frame, a11y_tree)
                     if not safe_to_emit:
-                        msg = (
-                            "Screenshot contains unmasked password/secure fields — "
-                            "refusing to record or send to model."
+                        diag = _secure_frame_diagnostics(
+                            frame,
+                            a11y_tree,
+                            app_name=app_name,
+                            display_id=display_id,
                         )
+                        self._log(
+                            "unmaskable_secure_frame held: "
+                            f"app={diag['app_name']!r} display={diag['display_id']!r} "
+                            f"scan_truncated={diag['secure_rects_truncated']} "
+                            f"scan_masked={diag['secure_rects_masked']} "
+                            f"scan_count={diag['secure_rects_count']} "
+                            f"tree_truncated={diag['tree_truncated']}"
+                        )
+                        if (
+                            diag.get("secure_rects_truncated")
+                            and diag.get("secure_rects_count") == 0
+                        ):
+                            app_name_diag = diag.get("app_name") or ""
+                            app_label = f" of {app_name_diag!r}" if app_name_diag else ""
+                            msg = (
+                                f"Privacy check could not finish scanning{app_label} for password "
+                                "fields — refusing to record or send screenshot to model."
+                            )
+                        else:
+                            msg = (
+                                "Screenshot contains unmasked password/secure fields — "
+                                "refusing to record or send to model."
+                            )
                         _record_journal_event(
                             journal,
                             "task_error",
@@ -7181,6 +7267,7 @@ class ComputerManager:
                                 "step": step,
                                 "code": "unmaskable_secure_frame",
                                 "error": msg,
+                                "diagnostics": diag,
                             },
                         )
                         emit(
@@ -7191,6 +7278,7 @@ class ComputerManager:
                                 "code": "unmaskable_secure_frame",
                                 "error": msg,
                                 "message": msg,
+                                "diagnostics": diag,
                             },
                         )
                         return {
@@ -7198,6 +7286,7 @@ class ComputerManager:
                             "task_id": task_id,
                             "code": "unmaskable_secure_frame",
                             "error": msg,
+                            "diagnostics": diag,
                         }
 
                     if tools is not None:

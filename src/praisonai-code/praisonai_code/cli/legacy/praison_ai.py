@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import logging
 import importlib
+from functools import cached_property
 
 from praisonai_code._version import get_package_version
 from praisonai_code._framework_availability import is_available
@@ -280,7 +281,10 @@ def _run_acp(acp_args):
 
 
 class PraisonAI:
-    def __init__(self, agent_file="agents.yaml", framework="", auto=False, init=False, agent_yaml=None, tools=None):
+    def __init__(
+        self, agent_file="agents.yaml", framework="", auto=False, init=False,
+        agent_yaml=None, tools=None, *, _lazy_config_list=False,
+    ):
         """
         Initialize the PraisonAI object with default parameters.
         """
@@ -295,10 +299,9 @@ class PraisonAI:
             _ensure_telemetry_defaults()
         self.agent_yaml = agent_yaml
         self._interactive_mode = False  # Flag for interactive TUI mode
-        # Create config_list with AutoGen compatibility
-        # Resolve LLM endpoint configuration from environment variables
-        from praisonai_code.llm.config import build_config_list
-        self.config_list = build_config_list()
+        if not _lazy_config_list:
+            # Legacy callers get a snapshot of the constructor's environment.
+            _ = self.config_list
         self.agent_file = agent_file
         self.framework = framework
         
@@ -313,6 +316,13 @@ class PraisonAI:
         self.auto = auto
         self.init = init
         self.tools = tools or []  # Store tool class names as a list
+
+    @cached_property
+    def config_list(self):
+        """Resolve the AutoGen-style config used by framework and YAML runs."""
+        from praisonai_code.llm.config import build_config_list
+
+        return build_config_list()
 
     def run(self):
         """
@@ -2014,6 +2024,8 @@ class PraisonAI:
         tool_timeout = getattr(self.args, 'tool_timeout', None)
         if tool_timeout is not None:
             cli_config['tool_timeout'] = tool_timeout
+            if getattr(self.args, '_tool_timeout_explicit', False):
+                cli_config['_tool_timeout_explicit'] = True
         
         # Extract --tool-retry-* flags for retry policy
         retry_attempts = getattr(self.args, 'tool_retry_attempts', 3)

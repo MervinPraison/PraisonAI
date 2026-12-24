@@ -38,6 +38,7 @@ Rule File Format (YAML frontmatter + Markdown):
 """
 
 import os
+import posixpath
 import re
 import fnmatch
 import logging
@@ -45,10 +46,140 @@ from praisonaiagents._logging import get_logger
 import subprocess
 from pathlib import Path
 from ..utils.safe_path import safe_child
-from typing import Any, Dict, List, Optional, Literal, Callable
+from typing import Any, Dict, List, Optional, Literal, Callable, Union
 from dataclasses import dataclass, field
 
 logger = get_logger(__name__)
+
+
+def _is_missing(path: str) -> bool:
+    """True only when nothing exists at ``path``.
+
+    Most places a rule could live are empty and every new agent looks at all
+    of them. One ``os.stat`` on a string settles that without building
+    ``pathlib`` objects. Any other outcome, such as a permission error, returns
+    False so the normal loading code decides what to do.
+    """
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _resolve(path: Path) -> Path:
+    """``path.resolve()``, skipping the walk when ``path`` is the current directory.
+
+    POSIX ``getcwd`` never contains symlinks, and agents default to it.
+    """
+    try:
+        if os.name == "posix" and str(path) == os.getcwd():
+            return path
+    except OSError:
+        pass  # The current directory was deleted; ``path`` may still be fine.
+    return path.resolve()
+
+
+def _class_end(pattern: str, i: int) -> int:
+    """Index of the "]" closing the fnmatch class opened at pattern[i], or -1."""
+    j = i + 1
+    if j < len(pattern) and pattern[j] == "!":
+        j += 1
+    if j < len(pattern) and pattern[j] == "]":
+        j += 1
+    return pattern.find("]", j)
+
+
+def _split_glob(pattern: str) -> List[str]:
+    """Split a glob on "/" outside of ``[...]`` classes."""
+    parts, current, i = [], [], 0
+    while i < len(pattern):
+        char = pattern[i]
+        end = _class_end(pattern, i) if char == "[" else -1
+        if end != -1:
+            current.append(pattern[i : end + 1])
+            i = end + 1
+            continue
+        if char == "/":
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+        i += 1
+    parts.append("".join(current))
+    return parts
+
+
+def _segment_regex(segment: str) -> "re.Pattern[str]":
+    """Translate one path segment of a rule glob; nothing in it matches ``/``.
+
+    ``[...]`` classes are translated by ``fnmatch`` itself so ``!`` and
+    reversed ranges behave as they do there.
+    """
+    out = []
+    i, n = 0, len(segment)
+    while i < n:
+        if segment[i] == "*":
+            out.append("[^/]*")
+            while i < n and segment[i] == "*":
+                i += 1
+        elif segment[i] == "?":
+            out.append("[^/]")
+            i += 1
+        elif segment[i] == "[":
+            j = _class_end(segment, i)
+            if j == -1:
+                out.append(re.escape("["))
+                i += 1
+                continue
+            translated = re.fullmatch(
+                r"\(\?s:(.*)\)\\[Zz]", fnmatch.translate(segment[i : j + 1]), re.S
+            )
+            out.append("(?!/)" + (translated.group(1) if translated else "(?!)"))
+            i = j + 1
+        else:
+            out.append(re.escape(segment[i]))
+            i += 1
+    return re.compile("".join(out), re.DOTALL)
+
+
+def _glob_matches_path(pattern: List[str], path: str, *, allow_suffix: bool) -> bool:
+    """Match a recursive rule glob against a path.
+
+    A ``**`` segment spans zero or more directories (one or more when it ends
+    the pattern); every other segment matches exactly one path segment. The
+    table below is filled once per path, so repeated ``**`` segments cannot
+    backtrack exponentially. Callers fold case and separators.
+    """
+    segments: List[Any] = []
+    for part in pattern:
+        if part == "**":
+            # "**/**/" spans the same directories as "**/".
+            if not segments or segments[-1] != "**":
+                segments.append("**")
+        else:
+            segments.append(_segment_regex(part))
+    parts = path.split("/")
+    k, m = len(segments), len(parts)
+    # tail[j]: segments[i:] match parts[j:]; filled for i from k down to 0.
+    tail = [j == m for j in range(m + 1)]
+    for i in range(k - 1, -1, -1):
+        segment = segments[i]
+        row = [False] * (m + 1)
+        for j in range(m, -1, -1):
+            if segment == "**":
+                skip = tail[j] and i + 1 < k
+                row[j] = skip or (j < m and (row[j + 1] or tail[j + 1]))
+            else:
+                row[j] = j < m and tail[j + 1] and bool(segment.fullmatch(parts[j]))
+        tail = row
+    return any(tail) if allow_suffix else tail[0]
+
+
+def _is_absolute_glob_path(path: str) -> bool:
+    return path.startswith("/") or bool(re.match(r"^[A-Za-z]:/", path))
 
 @dataclass
 class Rule:
@@ -62,29 +193,62 @@ class Rule:
     file_path: Optional[str] = None
     
     def matches_file(self, file_path: str) -> bool:
+        """Check if this rule applies to a file path."""
+        return self._matches_file(file_path)
+
+    def _matches_file(
+        self, file_path: str, workspace_path: Optional[Path] = None
+    ) -> bool:
         """Check if this rule matches a given file path."""
         if self.activation == "always":
             return True
         if self.activation == "manual":
             return False  # Only activated via @mention
         if self.activation == "glob" and self.globs:
-            basename = os.path.basename(file_path)
+            normalized = file_path.replace("\\", "/")
             for pattern in self.globs:
-                if fnmatch.fnmatch(file_path, pattern):
-                    return True
+                if "**" not in pattern:
+                    if fnmatch.fnmatch(file_path, pattern):
+                        return True
+                    continue
+                # Fold separators and case the way fnmatch's normcase does,
+                # so Windows-style rules keep matching Windows paths.
+                recursive = pattern.replace("\\", "/")
+                candidate = normalized
+                absolute_pattern = _is_absolute_glob_path(recursive)
+                absolute_path = _is_absolute_glob_path(candidate)
+                if absolute_path and workspace_path is not None and not absolute_pattern:
+                    try:
+                        candidate = os.path.relpath(file_path, workspace_path).replace("\\", "/")
+                    except ValueError:
+                        # A Windows file on another drive has no workspace-relative path.
+                        continue
+                candidate = posixpath.normpath(candidate)
+                if os.path.normcase("A") == "a":
+                    recursive, candidate = recursive.lower(), candidate.lower()
                 # A recursive pattern like "**/*.py" should also match a bare
                 # filename ("foo.py"); match the basename against the pattern
-                # tail so path-less references still activate the rule.
-                if "**/" in pattern:
-                    tail = pattern.split("**/", 1)[1]
-                    if fnmatch.fnmatch(basename, tail):
+                # tail so path-less references still activate the rule. A path
+                # with directories must match the directories in the pattern.
+                if "**/" in recursive and "/" not in normalized:
+                    tail = recursive.split("**/", 1)[1]
+                    if fnmatch.fnmatch(candidate, tail):
                         return True
-                # Also try with ** expansion
-                if "**" in pattern:
-                    # Convert ** to regex for recursive matching
-                    regex_pattern = pattern.replace("**", ".*").replace("*", "[^/]*")
-                    if re.match(regex_pattern, file_path):
+                segments = _split_glob(recursive)
+                # "**" inside a segment ("src/**.py") is not a directory
+                # wildcard; keep fnmatch's matching for it as before, and
+                # still match any standalone "**" segments below.
+                if any("**" in part and part != "**" for part in segments):
+                    if fnmatch.fnmatch(candidate, recursive):
                         return True
+                # Without a workspace, preserve direct matching of absolute
+                # references by suffix. Relative paths always have a root.
+                if _glob_matches_path(
+                    segments,
+                    candidate,
+                    allow_suffix=absolute_path and workspace_path is None and not absolute_pattern,
+                ):
+                    return True
         return False
     
     def to_dict(self) -> Dict[str, Any]:
@@ -156,8 +320,9 @@ class RulesManager:
     # Maximum characters per rule (like Windsurf's 12000 limit)
     MAX_RULE_CHARS = 12000
     
-    # Import pattern for @path/to/file syntax
-    IMPORT_PATTERN = re.compile(r'(?<!`)@((?:~/)?[\w./-]+)(?!`)')
+    # Import pattern for @path/to/file syntax. "@" comes first, before the
+    # backtick check, so the regex engine can jump straight to each "@".
+    IMPORT_PATTERN = re.compile(r'@(?<!`@)((?:~/)?[\w./-]+)(?!`)')
     
     def __init__(
         self,
@@ -210,12 +375,13 @@ class RulesManager:
         start = start_path or self.workspace_path
         
         # Method 1: Walk up looking for .git directory (fastest, no subprocess)
-        current = Path(start).resolve()
-        while current != current.parent:
-            git_dir = current / ".git"
-            if git_dir.exists():
-                return current
-            current = current.parent
+        current = str(_resolve(Path(start)))
+        parent = os.path.dirname(current)
+        while current != parent:
+            git_dir = os.path.join(current, ".git")
+            if not _is_missing(git_dir) and Path(git_dir).exists():
+                return Path(current)
+            current, parent = parent, os.path.dirname(parent)
         
         # Method 2: Only GIT_DIR/GIT_WORK_TREE can locate a repo without a
         # .git on disk; otherwise rev-parse would fail too (~9 ms per agent).
@@ -414,10 +580,13 @@ class RulesManager:
             self._log(f"Error loading rule file {file_path}: {e}", logging.WARNING)
             return None
     
-    def _discover_rules_in_dir(self, rules_dir: Path) -> List[Rule]:
+    def _discover_rules_in_dir(self, rules_dir: Union[str, Path]) -> List[Rule]:
         """Discover all rule files in a directory."""
         rules = []
         
+        if _is_missing(str(rules_dir)):
+            return rules
+        rules_dir = Path(rules_dir)
         if not rules_dir.exists():
             return rules
         
@@ -494,8 +663,9 @@ class RulesManager:
         self._explicit_rule_keys = set()
         
         # Find git root for monorepo support
+        workspace = _resolve(self.workspace_path)
         git_root = self._find_git_root()
-        if git_root is not None:
+        if git_root is not None and git_root != workspace:
             git_root = git_root.resolve()
         
         # 1. Load global rules (lowest priority)
@@ -508,7 +678,6 @@ class RulesManager:
         # For equal base priorities, nearer files render first and get the
         # character budget first. The file type and frontmatter still supply
         # the base priority. Stable insertion order breaks deep-path ties.
-        workspace = self.workspace_path.resolve()
         project_chain = [workspace]
         if git_root and git_root != workspace:
             if workspace.is_relative_to(git_root):
@@ -527,7 +696,10 @@ class RulesManager:
                 scope = "gitroot"
             else:
                 scope = f"ancestor:{directory.relative_to(git_root).as_posix()}"
+            directory_name = str(directory)
             for filename in self.ROOT_INSTRUCTION_FILES:
+                if _is_missing(os.path.join(directory_name, filename)):
+                    continue
                 rule = self._load_root_instruction_file(directory / filename)
                 if rule is None:
                     continue
@@ -539,7 +711,7 @@ class RulesManager:
                 self._rules[f"{scope}:{rule.name}"] = rule
         
         # 4. Load workspace rules from .praisonai/rules/
-        workspace_rules_dir = self.workspace_path / self.RULES_DIR_NAME.replace("/", os.sep)
+        workspace_rules_dir = os.path.join(self.workspace_path, self.RULES_DIR_NAME.replace("/", os.sep))
         workspace_rules = self._discover_rules_in_dir(workspace_rules_dir)
         for rule in workspace_rules:
             self._rules[f"workspace:{rule.name}"] = rule
@@ -547,7 +719,7 @@ class RulesManager:
         # 5. Load additional rules directories (.claude/rules, .windsurf/rules, .cursor/rules)
         for rules_dir_name in self.ADDITIONAL_RULES_DIRS:
             # Check workspace
-            rules_dir = self.workspace_path / rules_dir_name.replace("/", os.sep)
+            rules_dir = os.path.join(self.workspace_path, rules_dir_name.replace("/", os.sep))
             additional_rules = self._discover_rules_in_dir(rules_dir)
             for rule in additional_rules:
                 rule.priority = rule.priority + 50  # Slightly higher priority
@@ -556,7 +728,7 @@ class RulesManager:
             
             # Check git root if different
             if git_root and git_root != self.workspace_path:
-                rules_dir = git_root / rules_dir_name.replace("/", os.sep)
+                rules_dir = os.path.join(git_root, rules_dir_name.replace("/", os.sep))
                 additional_rules = self._discover_rules_in_dir(rules_dir)
                 for rule in additional_rules:
                     dir_prefix = rules_dir_name.split("/")[0].strip(".")
@@ -565,13 +737,13 @@ class RulesManager:
         # 6. Load subdirectory rules (walk up from cwd to workspace/git root).
         # Skipped when cwd is outside that tree, so ancestors such as the
         # user's home directory are never scanned.
-        stop_at = (git_root if git_root else self.workspace_path).resolve()
-        current = Path.cwd().resolve()
+        stop_at = git_root if git_root else workspace
+        current = _resolve(Path.cwd())
         if not current.is_relative_to(stop_at):
             current = stop_at
         while current != stop_at and current != current.parent:
             # Check .praisonai/rules/
-            subdir_rules_dir = current / self.RULES_DIR_NAME.replace("/", os.sep)
+            subdir_rules_dir = os.path.join(current, self.RULES_DIR_NAME.replace("/", os.sep))
             subdir_rules = self._discover_rules_in_dir(subdir_rules_dir)
             for rule in subdir_rules:
                 rule.priority = rule.priority + 100  # Higher priority for closer dirs
@@ -579,7 +751,7 @@ class RulesManager:
             
             # Check additional rules directories in subdirs
             for rules_dir_name in self.ADDITIONAL_RULES_DIRS:
-                subdir_rules_dir = current / rules_dir_name.replace("/", os.sep)
+                subdir_rules_dir = os.path.join(current, rules_dir_name.replace("/", os.sep))
                 subdir_rules = self._discover_rules_in_dir(subdir_rules_dir)
                 for rule in subdir_rules:
                     rule.priority = rule.priority + 150  # Even higher for subdir additional
@@ -687,7 +859,7 @@ class RulesManager:
             if rule.activation == "always":
                 active.append(rule)
             elif rule.activation == "glob" and file_path:
-                if rule.matches_file(file_path):
+                if rule._matches_file(file_path, self.workspace_path):
                     active.append(rule)
             elif rule.activation == "ai_decision":
                 # AI will decide - include for context
@@ -835,7 +1007,7 @@ class RulesManager:
             )
             if rule.name in exclude or identity in seen:
                 continue
-            if any(rule.matches_file(fp) for fp in file_paths):
+            if any(rule._matches_file(fp, self.workspace_path) for fp in file_paths):
                 matched.append(rule)
                 seen.add(identity)
         matched.sort(key=lambda r: r.priority, reverse=True)

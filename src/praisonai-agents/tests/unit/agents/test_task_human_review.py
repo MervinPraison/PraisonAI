@@ -152,3 +152,32 @@ class TestDeclaration:
 
     def test_control_it_defaults_off(self):
         assert Task(description="d", expected_output="e").human_input is False
+
+
+@pytest.mark.parametrize("async_execution", [False, True])
+@pytest.mark.parametrize("approved", [False, True])
+def test_only_human_approved_output_reaches_later_tasks(monkeypatch, tmp_path, async_execution, approved):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(name="reviewer", instructions="Read fixture", output="silent")
+    backend = _Backend(approved)
+    get_approval_registry().set_backend(backend)
+    observed = []
+    draft = Task(
+        name="draft", description="Draft", handler=lambda ctx: "candidate",
+        human_input=True, output_variable="reviewed", on_error="continue",
+        max_retries=0, async_execution=async_execution,
+    )
+    followup = Task(
+        name="followup", description="Follow up",
+        handler=lambda ctx: observed.append(ctx.variables.get("reviewed")) or "done",
+    )
+    team = AgentTeam(agents=[agent], tasks=[draft, followup], output="silent")
+
+    if async_execution:
+        asyncio.run(team.astart())
+    else:
+        team.start()
+
+    assert len(backend.requests) == 1
+    assert observed == (["candidate"] if approved else [None])

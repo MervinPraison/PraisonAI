@@ -23,6 +23,18 @@
       "group": "praisonai"
     },
     {
+      "id": "praisonaiagents-C",
+      "label": "PraisonAI Agents (C: this checkout, PRAISONAI_NATIVE=1 fast path)",
+      "install": ["{repo}/src/praisonai-agents"],
+      "primary": ["praisonaiagents"],
+      "adapter": "ad_praisonai.py",
+      "import_pkg": "import praisonaiagents",
+      "import_agent": "from praisonaiagents import Agent",
+      "env": {"PRAISONAI_NATIVE": "1"},
+      "opt_in": true,
+      "group": "praisonai"
+    },
+    {
       "id": "praisonai-A",
       "label": "PraisonAI wrapper 4.9.0 (A: PyPI baseline)",
       "install": ["praisonai==4.9.0"],
@@ -31,7 +43,35 @@
       "import_pkg": "import praisonai",
       "import_agent": "from praisonai import PraisonAI",
       "cli": [["praisonai", "--version"], ["praisonai", "--help"]],
+      "oneshot": ["praisonai", "say hi"],
       "workloads": ["import", "cold", "first_task", "init", "single", "tokens"],
+      "group": "praisonai"
+    },
+    {
+      "id": "praisonai-B",
+      "label": "PraisonAI wrapper (B: this checkout)",
+      "install": ["{repo}/src/praisonai-agents", "{repo}/src/praisonai-code", "{repo}/src/praisonai-bot", "{repo}/src/praisonai-train", "{repo}/src/praisonai-browser", "{repo}/src/praisonai-mcp", "{repo}/src/praisonai-sandbox", "{repo}/src/praisonai-deploy", "{repo}/src/praisonai"],
+      "primary": ["praisonai"],
+      "adapter": "ad_praisonai.py",
+      "import_pkg": "import praisonai",
+      "import_agent": "from praisonai import PraisonAI",
+      "oneshot": ["praisonai", "say hi"],
+      "workloads": [],
+      "opt_in": true,
+      "group": "praisonai"
+    },
+    {
+      "id": "praisonai-C",
+      "label": "PraisonAI wrapper (C: this checkout, PRAISONAI_NATIVE=1 fast path)",
+      "install": ["{repo}/src/praisonai-agents", "{repo}/src/praisonai-code", "{repo}/src/praisonai-bot", "{repo}/src/praisonai-train", "{repo}/src/praisonai-browser", "{repo}/src/praisonai-mcp", "{repo}/src/praisonai-sandbox", "{repo}/src/praisonai-deploy", "{repo}/src/praisonai"],
+      "primary": ["praisonai"],
+      "adapter": "ad_praisonai.py",
+      "import_pkg": "import praisonai",
+      "import_agent": "from praisonai import PraisonAI",
+      "oneshot": ["praisonai", "say hi"],
+      "workloads": [],
+      "env": {"PRAISONAI_NATIVE": "1"},
+      "opt_in": true,
       "group": "praisonai"
     },
     {

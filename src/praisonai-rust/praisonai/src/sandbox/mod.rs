@@ -1,7 +1,11 @@
 //! Sandbox Module for PraisonAI Rust SDK
 //!
-//! Defines protocols and types for sandbox implementations that enable
-//! safe code execution in isolated environments.
+//! Defines the protocol and types for sandbox implementations.
+//!
+//! **This crate contains no sandbox.** Nothing here runs or isolates code, and
+//! no limit is enforced until a [`SandboxProtocol`] implementation does so. In
+//! particular, `SandboxConfig::subprocess()` only names a kind of sandbox. Code
+//! that needs isolation must refuse to run when it has no implementation.
 //!
 //! # Example
 //!
@@ -306,8 +310,8 @@ impl SandboxResult {
     }
 }
 
-/// Configuration for a sandbox.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Configuration for a sandbox. `Debug` hides the values in `env`.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SandboxConfig {
     /// Sandbox type (docker, subprocess, etc.)
     pub sandbox_type: String,
@@ -321,6 +325,19 @@ pub struct SandboxConfig {
     pub limits: ResourceLimits,
     /// Whether to auto-cleanup after execution
     pub auto_cleanup: bool,
+}
+
+impl std::fmt::Debug for SandboxConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxConfig")
+            .field("sandbox_type", &self.sandbox_type)
+            .field("image", &self.image)
+            .field("working_dir", &self.working_dir)
+            .field("env (names only)", &self.env.keys().collect::<Vec<_>>())
+            .field("limits", &self.limits)
+            .field("auto_cleanup", &self.auto_cleanup)
+            .finish()
+    }
 }
 
 impl Default for SandboxConfig {
@@ -386,9 +403,16 @@ impl SandboxConfig {
 
 /// Protocol for sandbox implementations.
 ///
-/// Sandboxes provide isolated environments for safe code execution.
 /// Implementations can use Docker, subprocess isolation, or other
-/// containerization technologies.
+/// containerization technologies. They must fail closed:
+///
+/// - Return an error if a requested limit or isolation cannot be enforced,
+///   instead of running without it.
+/// - Pass only the given `env` to the code, never the host's environment.
+/// - Resolve paths (`..`, symbolic links) before checking that they are inside
+///   the sandbox.
+/// - Treat `command` as a full shell script. Matching its text against a list
+///   of allowed or denied commands is not a security boundary.
 #[async_trait]
 pub trait SandboxProtocol: Send + Sync {
     /// Whether the sandbox backend is available.

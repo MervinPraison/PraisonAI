@@ -16,15 +16,19 @@ use crate::macos::security::should_redact_accessibility_role;
 pub const DEFAULT_A11Y_MAX_NODES: usize = 128;
 
 /// Maximum Accessibility elements visited by [`scan_secure_rects_macos_for_display`].
-pub const MAX_SECURE_RECT_SCAN_NODES: usize = 8192;
+pub const MAX_SECURE_RECT_SCAN_NODES: usize = 16384;
 
-/// Wall-clock safety deadline (ms) for [`scan_secure_rects_macos_for_display`] so a hung
-/// remote Accessibility server can never stall screen capture.
-pub const SECURE_RECT_SCAN_DEADLINE_MS: u64 = 150;
+/// Wall-clock safety deadline (ms) for [`scan_secure_rects_macos_for_display`]. Combined
+/// with [`SECURE_RECT_SCAN_AX_TIMEOUT_SECS`], this bounds the worst-case stall on a hung
+/// remote Accessibility server to ~1.0-1.25 s while letting real WebKit/Electron windows
+/// (e.g. PraisonAI Desktop at ~347 ms, Claude at ~270 ms, Terminal) finish cleanly.
+pub const SECURE_RECT_SCAN_DEADLINE_MS: u64 = 1000;
 
 /// Per-call Mach IPC messaging timeout (seconds) applied to `AXUIElement`s during
-/// [`scan_secure_rects_macos_for_display`] so a hung remote app cannot stall past the budget.
-pub const SECURE_RECT_SCAN_AX_TIMEOUT_SECS: f32 = 0.05;
+/// [`scan_secure_rects_macos_for_display`]. Must be > 50 ms because healthy macOS apps
+/// (Terminal scrollback, WKWebView, activating Electron windows) routinely take 60-180 ms
+/// on an initial `AXWindows`/`AXChildren` IPC call; 50 ms triggered false `-25204` timeouts.
+pub const SECURE_RECT_SCAN_AX_TIMEOUT_SECS: f32 = 0.25;
 
 /// Result of a fast leaf-pruned Accessibility scan for sensitive credential fields.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -87,6 +91,35 @@ pub fn should_prune_secure_scan_role(role: &str) -> bool {
             | "AXColumn"
             | "AXRowHeader"
     )
+}
+
+/// Returns `true` when an Accessibility node (`role` + optional `subrole`) is a true
+/// non-container leaf, menu, or native window-chrome control that can never enclose a
+/// password/credential input and therefore should not have its children queried during
+/// fast secure-rect scanning.
+///
+/// In addition to [`should_prune_secure_scan_role`], this prunes macOS window title-bar
+/// traffic-light buttons (`AXButton` with `AXCloseButton`, `AXMinimizeButton`,
+/// `AXZoomButton`, `AXFullScreenButton`, `AXToolbarButton`). On macOS 27, querying
+/// `AXChildren` on a process's own `NSWindow` zoom/fullscreen button returns
+/// `kAXErrorFailure (-25200)`, which otherwise causes false fail-closed scan truncation.
+pub fn should_prune_secure_scan_node(role: &str, subrole: Option<&str>) -> bool {
+    if should_prune_secure_scan_role(role) {
+        return true;
+    }
+    if role.trim() == "AXButton" {
+        if let Some(sr) = subrole.map(str::trim) {
+            return matches!(
+                sr,
+                "AXCloseButton"
+                    | "AXMinimizeButton"
+                    | "AXZoomButton"
+                    | "AXFullScreenButton"
+                    | "AXToolbarButton"
+            );
+        }
+    }
+    false
 }
 
 /// Classify whether an accessibility node represents a sensitive password/credential input.
@@ -508,6 +541,27 @@ trait SecureScanSource {
     fn logical_bounds(&self, node: &Self::Node) -> Option<(f64, f64, f64, f64)>;
     fn visible_children(&self, node: &Self::Node) -> Option<Vec<Self::Node>>;
     fn children(&self, node: &Self::Node) -> Option<Vec<Self::Node>>;
+    /// Batched per-node read `(role, subrole, preferred_children)` used by [`scan_secure_rects_bfs`].
+    /// Implementations backed by macOS Accessibility override this with
+    /// `AXUIElementCopyMultipleAttributeValues` to fetch all 4 attributes in a single Mach IPC.
+    fn read_node_scan_attrs(
+        &self,
+        node: &Self::Node,
+    ) -> (String, Option<String>, Option<Vec<Self::Node>>) {
+        let role = self.role(node);
+        let subrole = self.subrole(node);
+        if self.had_read_failure()
+            || is_secure_a11y_node(&role, subrole.as_deref())
+            || should_prune_secure_scan_node(&role, subrole.as_deref())
+        {
+            return (role, subrole, None);
+        }
+        let children = self
+            .visible_children(node)
+            .filter(|v| !v.is_empty())
+            .or_else(|| self.children(node).filter(|v| !v.is_empty()));
+        (role, subrole, children)
+    }
     /// Returns `true` if any AX IPC call timed out or failed (`kAXErrorCannotComplete` /
     /// `kAXErrorFailure`) during the scan, requiring fail-closed `truncated = true`.
     fn had_read_failure(&self) -> bool {
@@ -663,9 +717,8 @@ where
         }
         visited += 1;
 
-        let role = source.role(&elem);
-        let subrole = source.subrole(&elem);
-        if source.had_read_failure() {
+        let (role, subrole, children) = source.read_node_scan_attrs(&elem);
+        if deadline_expired() || source.had_read_failure() {
             truncated = true;
             break;
         }
@@ -688,18 +741,10 @@ where
             continue;
         }
 
-        if should_prune_secure_scan_role(&role) {
+        if should_prune_secure_scan_node(&role, subrole.as_deref()) {
             continue;
         }
 
-        let children = source
-            .visible_children(&elem)
-            .filter(|v| !v.is_empty())
-            .or_else(|| source.children(&elem).filter(|v| !v.is_empty()));
-        if deadline_expired() || source.had_read_failure() {
-            truncated = true;
-            break;
-        }
         if let Some(children) = children {
             let remaining_budget = max_nodes.saturating_sub(visited);
             for child in children {
@@ -721,11 +766,78 @@ where
 #[cfg(target_os = "macos")]
 struct MacAxSecureScanSource {
     app_elem: OwnedCf,
+    scan_attrs_array: Option<OwnedCf>,
     read_failed: std::cell::Cell<bool>,
 }
 
 #[cfg(target_os = "macos")]
 impl MacAxSecureScanSource {
+    fn new(app_elem: OwnedCf) -> Self {
+        let s_role = objc2_foundation::NSString::from_str("AXRole");
+        let s_subrole = objc2_foundation::NSString::from_str("AXSubrole");
+        let s_vis = objc2_foundation::NSString::from_str("AXVisibleChildren");
+        let ptrs: [*const std::ffi::c_void; 3] = [
+            std::ptr::from_ref(&*s_role).cast::<std::ffi::c_void>(),
+            std::ptr::from_ref(&*s_subrole).cast::<std::ffi::c_void>(),
+            std::ptr::from_ref(&*s_vis).cast::<std::ffi::c_void>(),
+        ];
+        let scan_attrs_array = unsafe {
+            let arr = ax_ffi::CFArrayCreate(
+                std::ptr::null(),
+                ptrs.as_ptr(),
+                ptrs.len() as isize,
+                &ax_ffi::kCFTypeArrayCallBacks,
+            );
+            OwnedCf::from_owned(arr)
+        };
+        Self {
+            app_elem,
+            scan_attrs_array,
+            read_failed: std::cell::Cell::new(false),
+        }
+    }
+
+    fn read_node_scan_attrs_fallback(
+        &self,
+        node: &OwnedCf,
+    ) -> (String, Option<String>, Option<Vec<OwnedCf>>) {
+        let role = self.role(node);
+        let subrole = self.subrole(node);
+        if self.had_read_failure()
+            || is_secure_a11y_node(&role, subrole.as_deref())
+            || should_prune_secure_scan_node(&role, subrole.as_deref())
+        {
+            return (role, subrole, None);
+        }
+        let children = self
+            .visible_children(node)
+            .filter(|v| !v.is_empty())
+            .or_else(|| self.children(node).filter(|v| !v.is_empty()));
+        (role, subrole, children)
+    }
+
+    fn inspect_multi_slot_error(&self, val_ptr: *const std::ffi::c_void) -> bool {
+        if val_ptr.is_null() {
+            return false;
+        }
+        unsafe {
+            if ax_ffi::CFGetTypeID(val_ptr) != ax_ffi::AXValueGetTypeID() {
+                return false;
+            }
+            let mut ax_err: i32 = ax_ffi::AX_ERROR_SUCCESS;
+            if ax_ffi::AXValueGetValue(
+                val_ptr,
+                ax_ffi::AX_VALUE_TYPE_AX_ERROR,
+                (&mut ax_err as *mut i32).cast::<std::ffi::c_void>(),
+            ) && is_incomplete_ax_error(ax_err)
+            {
+                self.read_failed.set(true);
+                return true;
+            }
+        }
+        false
+    }
+
     fn copy_attr(&self, elem: &OwnedCf, attr_name: &str) -> Option<OwnedCf> {
         match ax_copy_attribute_checked(elem, attr_name) {
             Ok(v) => v,
@@ -871,6 +983,111 @@ impl SecureScanSource for MacAxSecureScanSource {
         }
         Some(children)
     }
+
+    fn read_node_scan_attrs(
+        &self,
+        node: &Self::Node,
+    ) -> (String, Option<String>, Option<Vec<Self::Node>>) {
+        let Some(attrs_arr) = self.scan_attrs_array.as_ref() else {
+            return self.read_node_scan_attrs_fallback(node);
+        };
+
+        // Batch [AXRole, AXSubrole, AXVisibleChildren] in one Mach IPC; only fetch
+        // AXChildren lazily when AXVisibleChildren is absent/empty so huge AXTables
+        // never pay for off-screen rows or false-fail when visible children succeeded.
+        // Role/subrole pruning runs BEFORE touching AXVisibleChildren/AXChildren so macOS 27
+        // window-chrome buttons (whose AXChildren returns kAXErrorFailure) never false-fail.
+        let mut out_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let err = unsafe {
+            ax_ffi::AXUIElementCopyMultipleAttributeValues(
+                node.as_ptr(),
+                attrs_arr.as_ptr(),
+                0,
+                &mut out_ptr,
+            )
+        };
+        if err != ax_ffi::AX_ERROR_SUCCESS {
+            if is_incomplete_ax_error(err) {
+                self.read_failed.set(true);
+                return (String::new(), None, None);
+            }
+            // Non-timeout error (e.g. kAXErrorNotImplemented / kAXErrorAttributeUnsupported):
+            // fall back to individual attribute reads so subtrees are never silently skipped.
+            return self.read_node_scan_attrs_fallback(node);
+        }
+        let Some(vals) = (unsafe { OwnedCf::from_owned(out_ptr) }) else {
+            return self.read_node_scan_attrs_fallback(node);
+        };
+        unsafe {
+            if ax_ffi::CFGetTypeID(vals.as_ptr()) != ax_ffi::CFArrayGetTypeID()
+                || ax_ffi::CFArrayGetCount(vals.as_ptr()) < 3
+            {
+                return self.read_node_scan_attrs_fallback(node);
+            }
+            let p_role = ax_ffi::CFArrayGetValueAtIndex(vals.as_ptr(), 0);
+            let p_subrole = ax_ffi::CFArrayGetValueAtIndex(vals.as_ptr(), 1);
+            let p_vis = ax_ffi::CFArrayGetValueAtIndex(vals.as_ptr(), 2);
+
+            let _ = self.inspect_multi_slot_error(p_role);
+            let _ = self.inspect_multi_slot_error(p_subrole);
+
+            let role = if !p_role.is_null()
+                && ax_ffi::CFGetTypeID(p_role) == ax_ffi::CFStringGetTypeID()
+            {
+                let ns_str: &objc2_foundation::NSString =
+                    &*(p_role.cast::<objc2_foundation::NSString>());
+                ns_str.to_string()
+            } else {
+                String::new()
+            };
+            let subrole = if !p_subrole.is_null()
+                && ax_ffi::CFGetTypeID(p_subrole) == ax_ffi::CFStringGetTypeID()
+            {
+                let ns_str: &objc2_foundation::NSString =
+                    &*(p_subrole.cast::<objc2_foundation::NSString>());
+                Some(ns_str.to_string())
+            } else {
+                None
+            };
+
+            if self.had_read_failure()
+                || is_secure_a11y_node(&role, subrole.as_deref())
+                || should_prune_secure_scan_node(&role, subrole.as_deref())
+            {
+                return (role, subrole, None);
+            }
+
+            let _ = self.inspect_multi_slot_error(p_vis);
+            if self.had_read_failure() {
+                return (role, subrole, None);
+            }
+
+            let vis_children = if !p_vis.is_null()
+                && ax_ffi::CFGetTypeID(p_vis) == ax_ffi::CFArrayGetTypeID()
+            {
+                let count = ax_ffi::CFArrayGetCount(p_vis);
+                if count > 0 {
+                    let mut out = Vec::with_capacity(count as usize);
+                    for idx in 0..count {
+                        let child_ptr = ax_ffi::CFArrayGetValueAtIndex(p_vis, idx);
+                        if let Some(child) = OwnedCf::from_borrowed(child_ptr) {
+                            ax_set_messaging_timeout(&child, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
+                            out.push(child);
+                        }
+                    }
+                    if out.is_empty() { None } else { Some(out) }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let children = vis_children
+                .or_else(|| self.children(node).filter(|v| !v.is_empty()));
+            (role, subrole, children)
+        }
+    }
 }
 
 /// Fast, leaf-pruned Accessibility scan that locates sensitive credential/password field
@@ -915,16 +1132,36 @@ pub fn scan_secure_rects_macos_for_display(
     ax_set_messaging_timeout(&app_elem, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
 
     let deadline = Instant::now() + Duration::from_millis(SECURE_RECT_SCAN_DEADLINE_MS);
-    let source = MacAxSecureScanSource {
-        app_elem,
-        read_failed: std::cell::Cell::new(false),
-    };
-    scan_secure_rects_bfs(
+    let source = MacAxSecureScanSource::new(app_elem);
+    let first = scan_secure_rects_bfs(
         &source,
         display_bounds,
         MAX_SECURE_RECT_SCAN_NODES,
         || Instant::now() >= deadline,
-    )
+    );
+    // If a live DOM mutation / transient AX IPC error caused a fast read failure while
+    // plenty of deadline budget remains, retry once cleanly on a fresh scan before
+    // failing closed.
+    if first.truncated
+        && source.had_read_failure()
+        && deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(250)
+    {
+        std::thread::sleep(Duration::from_millis(15));
+        if let Some(retry_app) = ax_create_application(resolved_pid as libc::pid_t) {
+            ax_set_messaging_timeout(&retry_app, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
+            let retry_source = MacAxSecureScanSource::new(retry_app);
+            let retry = scan_secure_rects_bfs(
+                &retry_source,
+                display_bounds,
+                MAX_SECURE_RECT_SCAN_NODES,
+                || Instant::now() >= deadline,
+            );
+            if !retry.truncated {
+                return retry;
+            }
+        }
+    }
+    first
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1159,6 +1396,12 @@ mod ax_ffi {
             attribute: *const c_void,
             value: *mut *mut c_void,
         ) -> i32;
+        pub fn AXUIElementCopyMultipleAttributeValues(
+            element: *const c_void,
+            attributes: *const c_void,
+            options: u32,
+            values: *mut *mut c_void,
+        ) -> i32;
         pub fn AXUIElementSetAttributeValue(
             element: *const c_void,
             attribute: *const c_void,
@@ -1175,6 +1418,7 @@ mod ax_ffi {
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         pub static kCFBooleanTrue: *const c_void;
+        pub static kCFTypeArrayCallBacks: c_void;
         pub fn CFRetain(cf: *const c_void) -> *const c_void;
         pub fn CFRelease(cf: *const c_void);
         pub fn CFEqual(cf1: *const c_void, cf2: *const c_void) -> u8;
@@ -1183,6 +1427,12 @@ mod ax_ffi {
         pub fn CFArrayGetTypeID() -> usize;
         pub fn CFBooleanGetTypeID() -> usize;
         pub fn CFNumberGetTypeID() -> usize;
+        pub fn CFArrayCreate(
+            allocator: *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            callbacks: *const c_void,
+        ) -> *mut c_void;
         pub fn CFArrayGetCount(array: *const c_void) -> isize;
         pub fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
         pub fn CFBooleanGetValue(boolean: *const c_void) -> bool;
@@ -1198,6 +1448,7 @@ mod ax_ffi {
     pub const AX_ERROR_CANNOT_COMPLETE: i32 = -25204;
     pub const AX_VALUE_TYPE_CGPOINT: u32 = 1;
     pub const AX_VALUE_TYPE_CGSIZE: u32 = 2;
+    pub const AX_VALUE_TYPE_AX_ERROR: u32 = 5;
     pub const CF_NUMBER_FLOAT64_TYPE: isize = 6;
 }
 
@@ -1939,5 +2190,164 @@ mod tests {
                 "interactive/content role `{interactive}` should always be emitted"
             );
         }
+    }
+
+    #[test]
+    fn should_prune_secure_scan_node_prunes_macos_window_chrome_buttons_only() {
+        for subrole in [
+            "AXCloseButton",
+            "AXMinimizeButton",
+            "AXZoomButton",
+            "AXFullScreenButton",
+            "AXToolbarButton",
+        ] {
+            assert!(
+                should_prune_secure_scan_node("AXButton", Some(subrole)),
+                "window chrome button `{subrole}` should be pruned"
+            );
+        }
+        assert!(
+            !should_prune_secure_scan_node("AXButton", None),
+            "ordinary AXButton must never be pruned"
+        );
+        assert!(
+            !should_prune_secure_scan_node("AXButton", Some("AXSwitch")),
+            "non-chrome AXButton subrole must never be pruned"
+        );
+        assert!(
+            !should_prune_secure_scan_node("AXGroup", Some("AXZoomButton")),
+            "only AXButton chrome subroles are pruned"
+        );
+    }
+
+    #[test]
+    fn scan_secure_rects_bfs_prunes_window_chrome_buttons_before_reading_children() {
+        // Simulates macOS 27's NSWindow traffic-light zoom button whose AXChildren fails
+        // with kAXErrorFailure (-25200) if queried, alongside a real password field nested
+        // inside a regular AXButton that MUST still be scanned and discovered.
+        struct ChromeFailTree {
+            nodes: Vec<FakeAxNode>,
+            read_failed: std::cell::Cell<bool>,
+        }
+        impl SecureScanSource for ChromeFailTree {
+            type Node = usize;
+            fn nodes_equal(&self, a: &usize, b: &usize) -> bool {
+                a == b
+            }
+            fn focused_element(&self) -> Option<usize> {
+                None
+            }
+            fn focused_window(&self) -> Option<usize> {
+                Some(0)
+            }
+            fn main_window(&self) -> Option<usize> {
+                None
+            }
+            fn all_windows(&self) -> Option<Vec<usize>> {
+                Some(vec![0])
+            }
+            fn role(&self, node: &usize) -> String {
+                self.nodes[*node].role.to_string()
+            }
+            fn subrole(&self, node: &usize) -> Option<String> {
+                self.nodes[*node].subrole.map(str::to_string)
+            }
+            fn logical_bounds(&self, node: &usize) -> Option<(f64, f64, f64, f64)> {
+                self.nodes[*node].bounds
+            }
+            fn visible_children(&self, node: &usize) -> Option<Vec<usize>> {
+                if *node == 1 {
+                    self.read_failed.set(true);
+                    return None;
+                }
+                self.nodes[*node].visible_children.clone()
+            }
+            fn children(&self, node: &usize) -> Option<Vec<usize>> {
+                if *node == 1 {
+                    self.read_failed.set(true);
+                    return None;
+                }
+                self.nodes[*node].children.clone()
+            }
+            fn had_read_failure(&self) -> bool {
+                self.read_failed.get()
+            }
+        }
+
+        let mut zoom_btn = FakeAxNode::container("AXButton", vec![]);
+        zoom_btn.subrole = Some("AXZoomButton");
+        let tree = ChromeFailTree {
+            nodes: vec![
+                FakeAxNode::container("AXWindow", vec![1, 2]),
+                zoom_btn,
+                FakeAxNode::container("AXButton", vec![3]),
+                FakeAxNode::secure((100.0, 200.0, 300.0, 40.0)),
+            ],
+            read_failed: std::cell::Cell::new(false),
+        };
+        let res = scan_secure_rects_bfs(&tree, (0.0, 0.0, 1000.0, 1000.0), 64, || false);
+        assert!(
+            !res.truncated,
+            "AXZoomButton must be pruned before reading AXChildren so macOS 27 -25200 does not truncate"
+        );
+        assert_eq!(res.secure_rects.len(), 1);
+    }
+
+    #[test]
+    fn batched_read_node_scan_attrs_propagates_read_failure_fail_closed() {
+        struct BatchedFailSource {
+            failed: std::cell::Cell<bool>,
+        }
+        impl SecureScanSource for BatchedFailSource {
+            type Node = usize;
+            fn nodes_equal(&self, a: &usize, b: &usize) -> bool {
+                a == b
+            }
+            fn focused_element(&self) -> Option<usize> {
+                None
+            }
+            fn focused_window(&self) -> Option<usize> {
+                Some(1)
+            }
+            fn main_window(&self) -> Option<usize> {
+                None
+            }
+            fn all_windows(&self) -> Option<Vec<usize>> {
+                Some(vec![1])
+            }
+            fn role(&self, _node: &usize) -> String {
+                "AXWindow".to_string()
+            }
+            fn subrole(&self, _node: &usize) -> Option<String> {
+                None
+            }
+            fn logical_bounds(&self, _node: &usize) -> Option<(f64, f64, f64, f64)> {
+                Some((0.0, 0.0, 100.0, 30.0))
+            }
+            fn visible_children(&self, _node: &usize) -> Option<Vec<usize>> {
+                None
+            }
+            fn children(&self, _node: &usize) -> Option<Vec<usize>> {
+                None
+            }
+            fn had_read_failure(&self) -> bool {
+                self.failed.get()
+            }
+            fn read_node_scan_attrs(
+                &self,
+                node: &usize,
+            ) -> (String, Option<String>, Option<Vec<usize>>) {
+                if *node == 1 {
+                    return ("AXWindow".to_string(), None, Some(vec![2]));
+                }
+                self.failed.set(true);
+                (String::new(), None, None)
+            }
+        }
+        let src = BatchedFailSource {
+            failed: std::cell::Cell::new(false),
+        };
+        let res = scan_secure_rects_bfs(&src, (0.0, 0.0, 1440.0, 900.0), 100, || false);
+        assert!(res.truncated, "batched scan read failure must fail closed");
     }
 }

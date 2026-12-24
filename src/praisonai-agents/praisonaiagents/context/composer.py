@@ -8,7 +8,7 @@ from typing import Dict, List, Any, Optional
 from .models import (
     ContextLedger, BudgetAllocation, ContextSegment, ContextSnapshot
 )
-from .tokens import estimate_tokens_heuristic, estimate_messages_tokens
+from .tokens import estimate_message_tokens, estimate_tokens_heuristic, estimate_messages_tokens
 from .ledger import ContextLedgerManager
 
 
@@ -213,7 +213,8 @@ class ContextComposer:
         tool_call_ids = set()
         
         for msg in reversed(history):
-            msg_tokens = estimate_tokens_heuristic(str(msg.get("content", "")))
+            # Include the array overhead once, on the first retained message.
+            msg_tokens = estimate_message_tokens(msg) if result else estimate_messages_tokens([msg])
             
             if current_tokens + msg_tokens > budget and len(result) >= min_keep:
                 break
@@ -224,7 +225,7 @@ class ContextComposer:
             # Track tool calls for pair preservation
             if self.preserve_tool_pairs:
                 if "tool_calls" in msg:
-                    for tc in msg.get("tool_calls", []):
+                    for tc in msg.get("tool_calls") or []:
                         if isinstance(tc, dict) and "id" in tc:
                             tool_call_ids.add(tc["id"])
                 if msg.get("tool_call_id"):
@@ -249,6 +250,7 @@ class ContextComposer:
         new missing call. Iterate to a fixed point so the final message list
         never contains a tool_call id without its matching tool response.
         """
+        initial_size = len(result)
         changed = True
         while changed:
             changed = False
@@ -258,7 +260,7 @@ class ContextComposer:
             result_response_ids = set()
             for msg in result:
                 if "tool_calls" in msg:
-                    for tc in msg.get("tool_calls", []):
+                    for tc in msg.get("tool_calls") or []:
                         if isinstance(tc, dict) and "id" in tc:
                             result_call_ids.add(tc["id"])
                 if msg.get("tool_call_id"):
@@ -274,10 +276,10 @@ class ContextComposer:
             for msg in full_history:
                 # Add missing tool calls
                 if "tool_calls" in msg:
-                    for tc in msg.get("tool_calls", []):
+                    for tc in msg.get("tool_calls") or []:
                         if isinstance(tc, dict) and tc.get("id") in missing_calls:
                             if msg not in result:
-                                result.insert(0, msg)
+                                result.append(msg)
                                 changed = True
                             break
 
@@ -287,6 +289,18 @@ class ContextComposer:
                         result.append(msg)
                         changed = True
 
+        if len(result) != initial_size:
+            # A restored sibling response must precede the next user turn.
+            # Match by identity so equal messages from older turns stay evicted.
+            restored = {id(msg) for msg in result[initial_size:]}
+            prefix = full_history[:len(full_history) - initial_size]
+            restored_messages = []
+            for msg in prefix:
+                message_id = id(msg)
+                if message_id in restored:
+                    restored_messages.append(msg)
+                    restored.remove(message_id)
+            return restored_messages + result[:initial_size]
         return result
     
     def get_ledger(self) -> ContextLedger:

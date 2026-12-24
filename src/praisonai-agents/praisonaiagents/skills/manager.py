@@ -761,6 +761,20 @@ version: 1.0.0
             self._revision += 1
             self.activate(skill)
 
+    @staticmethod
+    def _check_editable_manifest(content: str) -> None:
+        if content.startswith("\ufeff"):
+            raise ValidationError("Save SKILL.md as UTF-8 without a BOM before editing it.")
+
+    def _check_writable_skill(self, skill: LoadedSkill) -> None:
+        from codecs import BOM_UTF8
+
+        manifest = find_skill_md(skill.properties.path)
+        if manifest is not None:
+            with manifest.open("rb") as current:
+                if current.read(len(BOM_UTF8)) == BOM_UTF8:
+                    self._check_editable_manifest("\ufeff")
+
     def edit_skill(self, name: str, content: str,
                    propose: Optional[bool] = None) -> dict:
         """Edit an existing skill's content (full rewrite).
@@ -797,6 +811,7 @@ version: 1.0.0
             with open(skill_file, 'r', encoding='utf-8') as f:
                 existing_content = f.read()
             
+            self._check_editable_manifest(existing_content)
             # Snapshot prior content so a broken mutation can be rolled back.
             self._save_backup(skill.properties.path, existing_content)
             
@@ -851,6 +866,8 @@ version: 1.0.0
             if not skill.properties.path:
                 return {"success": False, "error": f"Cannot patch skill '{name}' - no path available"}
             
+            self._check_writable_skill(skill)
+
             # Determine target file
             if file_path:
                 from pathlib import Path
@@ -929,6 +946,8 @@ version: 1.0.0
             if not skill.properties.path:
                 return {"success": False, "error": f"Cannot delete skill '{name}' - no path available"}
             
+            self._check_writable_skill(skill)
+
             # Remove directory first, then update in-memory index.
             import shutil
             shutil.rmtree(skill.properties.path)
@@ -961,6 +980,8 @@ version: 1.0.0
 
             if not skill.properties.path:
                 return {"success": False, "error": f"Cannot archive skill '{name}' - no path available"}
+
+            self._check_writable_skill(skill)
 
             import shutil
             from pathlib import Path
@@ -1065,8 +1086,9 @@ version: 1.0.0
             if not backup_file.exists():
                 return {"success": False, "error": f"No rollback snapshot for skill '{name}'"}
 
+            skill_file = find_skill_md(skill.properties.path) or skill.properties.path / "SKILL.md"
+            self._check_writable_skill(skill)
             previous = backup_file.read_text(encoding="utf-8")
-            skill_file = skill.properties.path / "SKILL.md"
             self._write_skill_atomically(skill_file, previous)
 
             self._refresh_written_manifest(skill, previous)
@@ -1106,6 +1128,8 @@ version: 1.0.0
             if not skill.properties.path:
                 return {"success": False, "error": f"Cannot write to skill '{name}' - no path available"}
             
+            self._check_writable_skill(skill)
+
             # Validate file path is in allowed subdirectories
             from pathlib import Path
             allowed_subdirs = ['references', 'templates', 'scripts', 'assets']
@@ -1159,6 +1183,8 @@ version: 1.0.0
             if not skill.properties.path:
                 return {"success": False, "error": f"Cannot remove from skill '{name}' - no path available"}
             
+            self._check_writable_skill(skill)
+
             target_file = skill.properties.path / file_path
             if not target_file.exists():
                 return {"success": False, "error": f"File not found: {file_path}"}
@@ -1211,14 +1237,11 @@ version: 1.0.0
             # changed the manifest. Reload still needs to detect that change.
             if skill._source_mtime is not None and self._current_mtime(props) != skill._source_mtime:
                 return
-            self._update_frontmatter_fields(
+            if self._update_frontmatter_fields(
                 props.path,
                 {"use-count": props.use_count, "last-used": props.last_used},
-            )
-            # Telemetry writes rewrite SKILL.md and bump its mtime; refresh the
-            # change-detection baseline so the next reload() doesn't misread a
-            # telemetry-only update as a content change and drop activation.
-            self._refresh_mtime_baseline(skill)
+            ):
+                self._refresh_mtime_baseline(skill)
         except Exception:
             logger.debug("Failed to record skill use telemetry", exc_info=True)
 
@@ -1249,24 +1272,24 @@ version: 1.0.0
         except Exception:
             logger.debug("Failed to refresh skill mtime baseline", exc_info=True)
 
-    def _update_frontmatter_fields(self, skill_path, fields: dict) -> None:
-        """Update or insert simple scalar keys in a SKILL.md frontmatter block.
+    def _update_frontmatter_fields(self, skill_path, fields: dict) -> bool:
+        """Return whether the manifest was rewritten with the new telemetry.
 
-        Operates line-wise so existing (possibly hand-authored) frontmatter is
-        preserved verbatim. No-op if there is no path or no frontmatter.
+        BOM-prefixed manifests support reading only. Keep usage counters on the
+        loaded skill and leave the source bytes and reload baseline alone.
         """
         if skill_path is None or not fields:
-            return
+            return False
         from .parser import find_skill_md
         skill_md = find_skill_md(skill_path)
         if skill_md is None:
-            return
+            return False
         try:
             content = skill_md.read_text(encoding="utf-8")
         except OSError:
-            return
+            return False
         if not content.startswith("---"):
-            return
+            return False
         # Split only on a fence that sits on its own line so embedded "---"
         # sequences inside frontmatter values (e.g. "foo---bar") cannot
         # fragment the block and corrupt the file. The opening fence is the
@@ -1274,7 +1297,7 @@ version: 1.0.0
         after_open = content[3:]
         fm_body, sep, body = after_open.partition("\n---\n")
         if not sep:
-            return
+            return False
 
         def _fmt(value):
             # Quote timestamp-like strings so YAML preserves them as strings
@@ -1310,6 +1333,8 @@ version: 1.0.0
             self._write_skill_atomically(skill_md, new_content)
         except Exception:
             logger.debug("Failed to persist frontmatter telemetry for %s", skill_path, exc_info=True)
+            return False
+        return True
 
     def _validate_skill_name(self, name: str) -> bool:
         """Validate skill name according to security constraints."""
@@ -1538,6 +1563,14 @@ version: 1.0.0
         if action == "write_file" and len(payload.get("file_content") or "") > 100_000:
             return {"success": False, "error": "File content exceeds maximum size (100KB)"}
 
+        manifest_path = None
+        if action != "create":
+            skill = self.get_skill(name)
+            if skill is not None and skill.properties.path is not None:
+                manifest = find_skill_md(skill.properties.path)
+                if manifest is not None:
+                    manifest_path = str(manifest.resolve())
+
         request_id = f"skl-{secrets.token_hex(4)}"
         record = {
             "id": request_id,
@@ -1547,6 +1580,8 @@ version: 1.0.0
             "created_at": time.time(),
             "payload": {k: v for k, v in payload.items() if v is not None},
         }
+        if manifest_path is not None:
+            record["manifest_path"] = manifest_path
         with self._pending_lock:
             pending = self._load_pending()
             if len(pending) >= self._max_pending:
@@ -1664,6 +1699,16 @@ version: 1.0.0
         action = record.get("action")
         name = record.get("name")
         payload = record.get("payload", {})
+        expected = record.get("manifest_path")
+        if expected is not None:
+            skill = self.get_skill(name)
+            path = skill.properties.path if skill is not None else None
+            manifest = find_skill_md(path) if path is not None else None
+            if manifest is None or str(manifest.resolve()) != expected:
+                return {
+                    "success": False,
+                    "error": f"The skill manifest for '{name}' changed location. Stage a new proposal.",
+                }
 
         if action == "create":
             return self.create_skill(

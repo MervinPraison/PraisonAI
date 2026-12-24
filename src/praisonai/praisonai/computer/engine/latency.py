@@ -262,6 +262,12 @@ def _normalize_launch_target(
         return target, True
     canonical = _is_known_or_installed_app(target, platform_name=platform_name)
     if canonical is None:
+        stripped = re.sub(
+            r"\s+(?:app|application|window)$", "", target, flags=re.IGNORECASE
+        ).strip()
+        if stripped and stripped != target and stripped.lower() not in _BARE_LAUNCH_DETERMINERS:
+            canonical = _is_known_or_installed_app(stripped, platform_name=platform_name)
+    if canonical is None:
         return None
     return canonical, False
 
@@ -367,6 +373,18 @@ class InstantCommandGrammar:
         raw_trimmed = (utterance or "").strip()
         if not raw_trimmed:
             return None
+        # Unwrap LocalDuplexSession mid-flight correction framing
+        # ("Previous request: ...; correction: Open terminal window.") so direct
+        # Tier-0 voice commands still execute instantaneously.
+        m_corr = re.match(
+            r"^previous\s+request:.*?;\s*correction:\s*(.+)$",
+            raw_trimmed,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if m_corr:
+            raw_trimmed = m_corr.group(1).strip()
+            if not raw_trimmed:
+                return None
         if ";" in raw_trimmed:
             return None
 
@@ -1104,7 +1122,7 @@ class LatencyEngine:
         else:
             pill_res = self.overlay.request_confirmation(req)
 
-        if not getattr(pill_res, "approved", False):
+        if getattr(pill_res, "approved", False) is not True:
             timed_out = bool(getattr(pill_res, "timed_out", False))
             pill_reason = str(getattr(pill_res, "reason", "") or "")
             return ActionResult(

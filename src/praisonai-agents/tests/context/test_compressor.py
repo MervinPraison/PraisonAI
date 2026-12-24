@@ -107,3 +107,24 @@ class TestCompressorSelection:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_truncate_with_one_character_left_after_marker():
+    from praisonaiagents.context.fast.compressor import TruncateCompressor
+
+    compressor = TruncateCompressor()
+    text = "A" * 1000
+    result = compressor.compress(text, max_tokens=8)
+    assert len(result) <= 32
+    assert compressor.config.truncation_marker in result
+
+
+def test_smart_compression_counts_gaps_between_definitions():
+    from praisonaiagents.context.fast.compressor import SmartCompressor
+
+    compressor = SmartCompressor()
+    text = "\n".join(f"def f{i}():\n    " + "x" * 500 for i in range(30))
+    result = compressor.compress(text, max_tokens=50)
+    assert len(result) <= 200
+    assert result.startswith("def f0():\n...\ndef f1():")
+    assert "xxxxx" not in result

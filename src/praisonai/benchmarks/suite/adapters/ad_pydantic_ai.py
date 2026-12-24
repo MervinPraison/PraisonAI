@@ -1,5 +1,7 @@
 """Pydantic AI adapter (OpenAIChatModel against the mock)."""
 BASE_URL = None
+UNSUPPORTED = {"many_threads": "this adapter shares one async client between agents, and an async client "
+               "belongs to a single event loop"}
 MODEL = "gpt-4o-mini"
 IMPORT = "import pydantic_ai"
 _m = {}

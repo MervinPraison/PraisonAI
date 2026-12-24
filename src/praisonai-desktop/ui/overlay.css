@@ -208,6 +208,9 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
+  box-sizing: border-box;
+  max-inline-size: 100%;
+  overflow: hidden;
   padding-block: 8px;
   padding-inline: 14px;
   border-radius: 999px;
@@ -318,6 +321,8 @@ body {
 .hud-status {
   font-weight: 500;
   white-space: nowrap;
+  min-inline-size: 0;
+  flex-shrink: 1;
   max-inline-size: 185px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -328,6 +333,8 @@ body {
   font-weight: 500;
   color: var(--text-secondary);
   white-space: nowrap;
+  min-inline-size: 0;
+  flex-shrink: 1;
   max-inline-size: 140px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -350,7 +357,11 @@ body {
   background: var(--chip-bg);
   color: var(--chip-text);
   white-space: nowrap;
-  flex: 0 0 auto;
+  max-inline-size: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+  min-inline-size: 0;
 }
 
 .hud-privacy {
@@ -406,9 +417,10 @@ body {
   border-radius: 999px;
   cursor: pointer;
   flex: 0 0 auto;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
 }
 
-.hud-mic:hover {
+.hud-mic:hover:not(:disabled) {
   background: var(--mic-hover-bg);
 }
 
@@ -430,10 +442,16 @@ body {
   border-radius: 999px;
   cursor: pointer;
   flex: 0 0 auto;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
 }
 
-.hud-pause:hover {
+.hud-pause:hover:not(:disabled) {
   background: var(--pause-hover-bg);
+}
+
+.hud-pause:disabled {
+  opacity: 0.52;
+  cursor: progress;
 }
 
 .hud-pause.is-paused {
@@ -453,9 +471,10 @@ body {
   border-radius: 999px;
   cursor: pointer;
   flex: 0 0 auto;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
 }
 
-.hud-stop:hover {
+.hud-stop:hover:not(:disabled) {
   background: var(--stop-hover-bg);
 }
 
@@ -673,6 +692,9 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .hud-capsule,
+  .hud-mic,
+  .hud-pause,
+  .hud-stop,
   .countdown-progress {
     transition: none;
   }
@@ -788,9 +810,11 @@ body {
     border-color: Highlight;
   }
 
+  .hud-pause:disabled,
   .btn-allow:disabled {
     color: GrayText;
     border-color: GrayText;
+    opacity: 1;
   }
 
   .countdown-track {

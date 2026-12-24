@@ -409,7 +409,7 @@ async def assert_tool_result(monkeypatch, mode, value, expected):
 
     def create(**kwargs):
         requests.append(deepcopy(kwargs))
-        return [] if mode == 'stream' else next(responses)
+        return [SimpleNamespace(choices=[])] if mode == 'stream' else next(responses)
 
     async def acreate(**kwargs):
         return create(**kwargs)

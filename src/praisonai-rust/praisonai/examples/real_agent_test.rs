@@ -1,7 +1,8 @@
 //! Real Agent Integration Test with LLM API
 //!
 //! This example tests the actual agent functionality with real API calls.
-//! Run with: OPENAI_API_KEY=your_key cargo run --example real_agent_test
+//! Without a key it only checks what needs no model.
+//! Run with: OPENAI_API_KEY=your_key cargo run -p praisonai --example real_agent_test
 //!
 //! Tests:
 //! 1. Simple agent chat
@@ -50,9 +51,13 @@ impl Tool for CalculatorTool {
     }
 
     async fn execute(&self, args: Value) -> praisonai::Result<Value> {
-        let operation = args["operation"].as_str().unwrap_or("add");
-        let a = args["a"].as_f64().unwrap_or(0.0);
-        let b = args["b"].as_f64().unwrap_or(0.0);
+        let number = |name: &str| {
+            args[name]
+                .as_f64()
+                .ok_or_else(|| praisonai::Error::tool(format!("`{name}` must be a number")))
+        };
+        let operation = args["operation"].as_str().unwrap_or_default();
+        let (a, b) = (number("a")?, number("b")?);
 
         let result = match operation {
             "add" => a + b,
@@ -60,11 +65,11 @@ impl Tool for CalculatorTool {
             "multiply" => a * b,
             "divide" => {
                 if b == 0.0 {
-                    return Ok(json!({"error": "Division by zero"}));
+                    return Err(praisonai::Error::tool("division by zero"));
                 }
                 a / b
             }
-            _ => return Ok(json!({"error": "Unknown operation"})),
+            _ => return Err(praisonai::Error::tool("unknown operation")),
         };
 
         Ok(json!({
@@ -125,7 +130,7 @@ async fn main() {
     // Check for API key
     let api_key = env::var("OPENAI_API_KEY").ok();
     if api_key.is_none() {
-        println!("⚠️  OPENAI_API_KEY not set. Running in mock mode.\n");
+        println!("⚠️  OPENAI_API_KEY not set. Steps that need a model are skipped.\n");
         println!("To run with real API calls, set: export OPENAI_API_KEY=your_key\n");
     }
 
@@ -162,8 +167,8 @@ async fn main() {
                             println!("  ✅ Chat response received");
                             passed += 1;
                         } else {
-                            println!("  ⚠️  Unexpected response format");
-                            passed += 1; // Still count as pass since we got a response
+                            println!("  ❌ Unexpected response");
+                            failed += 1;
                         }
                     }
                     Err(e) => {
@@ -209,8 +214,8 @@ async fn main() {
                             println!("  ✅ Correct calculation result");
                             passed += 1;
                         } else {
-                            println!("  ⚠️  Response received but may not contain expected result");
-                            passed += 1;
+                            println!("  ❌ The answer does not contain 42");
+                            failed += 1;
                         }
                     }
                     Err(e) => {
@@ -376,8 +381,8 @@ async fn main() {
                                     println!("  ✅ Memory working - agent remembered the name");
                                     passed += 1;
                                 } else {
-                                    println!("  ⚠️  Agent may not have remembered the name");
-                                    passed += 1;
+                                    println!("  ❌ The agent did not remember the name");
+                                    failed += 1;
                                 }
                             }
                             Err(e) => {
@@ -405,7 +410,6 @@ async fn main() {
                 }
             } else {
                 println!("  ⏭️  Skipping memory test (no API key)");
-                passed += 1;
             }
         }
         Err(e) => {

@@ -60,7 +60,7 @@ class SuiteReporter:
             Path to generated Markdown file.
         """
         totals = report.totals
-        total_count = sum(totals.values())
+        total_count = totals["total"]
         
         suite_name = report.suite.title() if report.suite else "Suite"
         

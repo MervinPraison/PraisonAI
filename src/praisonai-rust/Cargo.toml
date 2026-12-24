@@ -7,9 +7,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
+readme = "README.md"
 authors = ["MervinPraison"]
 repository = "https://github.com/MervinPraison/PraisonAI"
 homepage = "https://docs.praison.ai"
@@ -41,6 +42,7 @@ clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "stream",
+    "multipart",
     "charset",
     "http2",
     "macos-system-configuration",
@@ -74,7 +76,9 @@ proc-macro2 = "1"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# Panics unwind (the default). The agent loop turns a panicking tool or hook into
+# an error the model is told about; with "abort" it would end the whole process.
+# Cost, measured on praisonai-rust for Linux x86-64: 6.4 MB instead of 5.8 MB.
 
 [profile.dev]
 opt-level = 0

@@ -339,3 +339,166 @@ def new_function():
             
             assert "def new_function():" in content
             assert 'return "new"' in content
+
+
+class TestLineEndingPreservation:
+    """apply_search_replace_diff keeps the file's newline layout."""
+
+    DIFF = """<<<<<<< SEARCH
+:start_line:2
+-------
+b = 2
+=======
+b = 3
+>>>>>>> REPLACE"""
+
+    def test_trailing_newline_is_kept(self):
+        from praisonai.code.diff.diff_strategy import apply_search_replace_diff
+
+        result = apply_search_replace_diff("a = 1\nb = 2\nc = 3\n", self.DIFF)
+
+        assert result.success is True
+        assert result.content == "a = 1\nb = 3\nc = 3\n"
+
+    def test_no_trailing_newline_is_not_added(self):
+        from praisonai.code.diff.diff_strategy import apply_search_replace_diff
+
+        result = apply_search_replace_diff("a = 1\nb = 2\nc = 3", self.DIFF)
+
+        assert result.success is True
+        assert result.content == "a = 1\nb = 3\nc = 3"
+
+    def test_crlf_content_matches_and_keeps_crlf(self):
+        from praisonai.code.diff.diff_strategy import apply_search_replace_diff
+
+        result = apply_search_replace_diff("a = 1\r\nb = 2\r\nc = 3\r\n", self.DIFF)
+
+        assert result.success is True
+        assert result.content == "a = 1\r\nb = 3\r\nc = 3\r\n"
+
+    def test_apply_diff_tool_keeps_trailing_newline(self):
+        from praisonai.code.tools.apply_diff import apply_diff
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            file_path = os.path.join(temp_dir, "test.py")
+            with open(file_path, 'w') as f:
+                f.write("a = 1\nb = 2\nc = 3\n")
+
+            result = apply_diff(file_path, self.DIFF, workspace=temp_dir)
+
+            assert result['success'] is True
+            with open(file_path, 'r') as f:
+                assert f.read() == "a = 1\nb = 3\nc = 3\n"
+
+    def test_crlf_search_replace_block_matches_crlf_file(self):
+        from praisonai.code.diff.diff_strategy import apply_search_replace_diff
+        from praisonai.code.tools.apply_diff import create_diff_block
+
+        patch = create_diff_block("a = 1\nb = 2", "a = 4\nb = 5", start_line=1)
+        patch = patch.replace("\n", "\r\n") + "\r\n"
+
+        result = apply_search_replace_diff("a = 1\r\nb = 2\r\n", patch)
+
+        assert result.success is True
+        assert result.content == "a = 4\r\nb = 5\r\n"
+
+    def test_apply_diff_tool_preserves_crlf_file_and_backup(self, tmp_path):
+        from pathlib import Path
+
+        from praisonai.code.tools.apply_diff import apply_diff
+
+        path = tmp_path / "example.py"
+        original = b"a = 1\r\nb = 2\r\nc = 3\r\n"
+        path.write_bytes(original)
+
+        result = apply_diff("example.py", self.DIFF, workspace=str(tmp_path), backup=True)
+
+        assert result["success"] is True
+        assert path.read_bytes() == b"a = 1\r\nb = 3\r\nc = 3\r\n"
+        assert Path(result["backup_path"]).read_bytes() == original
+
+    def test_apply_diff_tool_preserves_mixed_line_endings(self, tmp_path):
+        from praisonai.code.tools.apply_diff import apply_diff, create_diff_block
+
+        path = tmp_path / "mixed.py"
+        path.write_bytes(b"a = 1\nb = 2\r\nc = 3\rd = 4")
+        patch = create_diff_block("b = 2", "b = 5\nb2 = 6", start_line=2)
+
+        result = apply_diff("mixed.py", patch, workspace=str(tmp_path))
+
+        assert result["success"] is True
+        assert path.read_bytes() == b"a = 1\nb = 5\r\nb2 = 6\r\nc = 3\rd = 4"
+
+    def test_apply_diff_tool_preserves_cr_line_endings(self, tmp_path):
+        from praisonai.code.tools.apply_diff import apply_diff
+
+        path = tmp_path / "legacy.py"
+        path.write_bytes(b"a = 1\rb = 2\rc = 3\r")
+
+        result = apply_diff("legacy.py", self.DIFF, workspace=str(tmp_path))
+
+        assert result["success"] is True
+        assert path.read_bytes() == b"a = 1\rb = 3\rc = 3\r"
+
+    def test_delete_final_line_keeps_original_missing_newline(self):
+        from praisonai.code.diff.diff_strategy import apply_search_replace_diff
+        from praisonai.code.tools.apply_diff import create_diff_block
+
+        patch = create_diff_block("c = 3", "", start_line=3)
+        result = apply_search_replace_diff("a = 1\nb = 2\r\nc = 3", patch)
+
+        assert result.success is True
+        assert result.content == "a = 1\nb = 2"
+
+    def test_apply_diff_tool_keeps_blank_line_after_cr_boundary(self, tmp_path):
+        from praisonai.code.tools.apply_diff import apply_diff, create_diff_block
+
+        path = tmp_path / "mixed.py"
+        path.write_bytes(b"a = 1\rremove = 2\n\nc = 3")
+        patch = create_diff_block("remove = 2", "", start_line=2)
+
+        result = apply_diff("mixed.py", patch, workspace=str(tmp_path))
+
+        assert result["success"] is True
+        assert path.read_text() == "a = 1\n\nc = 3"
+        assert path.read_bytes() == b"a = 1\r\r\nc = 3"
+
+    def test_expanding_unterminated_final_line_uses_native_ending_for_mixed_file(self, tmp_path):
+        from praisonai.code.tools.apply_diff import apply_diff, create_diff_block
+
+        path = tmp_path / "mixed.py"
+        patch = create_diff_block("c = 3", "c = 4\nd = 5", start_line=3)
+        for prefix in (b"a = 1\r\nb = 2\n", b"a = 1\rb = 2\n"):
+            path.write_bytes(prefix + b"c = 3")
+
+            result = apply_diff("mixed.py", patch, workspace=str(tmp_path))
+
+            assert result["success"] is True
+            assert path.read_bytes() == prefix + b"c = 4" + os.linesep.encode() + b"d = 5"
+
+    def test_apply_diff_preserves_literal_cr_in_replacement_payload(self, tmp_path):
+        from praisonai.code.tools.apply_diff import apply_diff, create_diff_block
+
+        path = tmp_path / "notes.txt"
+        patch = create_diff_block("old", "replacement\rliteral", start_line=2)
+        for delimiter in ("\n", "\r\n"):
+            path.write_bytes(b"heading\nold\nfooter\n")
+
+            result = apply_diff("notes.txt", patch.replace("\n", delimiter), workspace=str(tmp_path))
+
+            assert result["success"] is True
+            assert path.read_bytes() == b"heading\nreplacement\rliteral\nfooter\n"
+
+    def test_expanding_mixed_ending_tail_preserves_matched_and_adds_native_boundary(self, tmp_path):
+        from praisonai.code.tools.apply_diff import apply_diff, create_diff_block
+
+        path = tmp_path / "notes.txt"
+        patch = create_diff_block("old first\nold last", "new first\ninserted\nnew last", start_line=2)
+        for prefix, matched in ((b"heading\n", b"\r\n"), (b"heading\r\n", b"\n")):
+            path.write_bytes(prefix + b"old first" + matched + b"old last")
+
+            result = apply_diff("notes.txt", patch, workspace=str(tmp_path))
+
+            assert result["success"] is True
+            expected = prefix + b"new first" + matched + b"inserted" + os.linesep.encode() + b"new last"
+            assert path.read_bytes() == expected

@@ -380,13 +380,18 @@ def _coerce_bool(value: Any, default: bool) -> bool:
     return default
 
 
-def resolve_display_policy(platform: str, config: Optional[Dict[str, Any]]) -> DisplayPolicy:
+def resolve_display_policy(
+    platform: str,
+    config: Optional[Dict[str, Any]],
+    *,
+    registered_tier: Optional[str] = None,
+) -> DisplayPolicy:
     """Resolve the effective :class:`DisplayPolicy` for a platform.
 
     Precedence (highest first):
         1. explicit ``display.platforms.<platform>.<setting>``
         2. ``display.<setting>`` global default
-        3. platform-tier default (edit / work / noedit / batch)
+        3. built-in or registered platform-tier default (edit / work / noedit / batch)
         4. built-in :class:`DisplayPolicy` default
 
     Args:
@@ -394,6 +399,10 @@ def resolve_display_policy(platform: str, config: Optional[Dict[str, Any]]) -> D
         config: A ``display`` config dict (the value of the ``display:`` block),
             or a full config dict containing a ``display`` key. ``None`` is
             treated as empty.
+        registered_tier: Default tier declared by a third-party channel.
+            Built-in tiers take precedence. Unknown tier names are ignored.
+            A registered work channel uses progress streaming for inline tool
+            activity by default. An explicit streaming mode takes precedence.
 
     Returns:
         The resolved :class:`DisplayPolicy`.
@@ -404,8 +413,8 @@ def resolve_display_policy(platform: str, config: Optional[Dict[str, Any]]) -> D
     policy = DisplayPolicy()
 
     # Layer 3: platform-tier default.
-    tier = _PLATFORM_TIERS.get((platform or "").lower())
-    if tier and tier in _TIER_DEFAULTS:
+    tier = _PLATFORM_TIERS.get((platform or "").lower()) or registered_tier
+    if isinstance(tier, str) and tier in _TIER_DEFAULTS:
         policy = _merge_policy(policy, _TIER_DEFAULTS[tier].to_dict())
 
     # Layer 2: global default (display.<setting>).
@@ -416,10 +425,26 @@ def resolve_display_policy(platform: str, config: Optional[Dict[str, Any]]) -> D
 
     # Layer 1: explicit platform override.
     platforms = display.get("platforms") or {}
-    if isinstance(platforms, dict):
-        platform_overrides = _lookup_platform(platforms, platform)
+    platform_overrides = _lookup_platform(platforms, platform) if isinstance(platforms, dict) else None
+    if isinstance(platform_overrides, dict):
+        policy = _merge_policy(policy, platform_overrides)
+
+    # A registered work adapter uses the shared progress streamer even when
+    # its platform already has a tier. Unregistered built-ins keep their defaults.
+    if (
+        tier == "work"
+        and isinstance(registered_tier, str)
+        and registered_tier in _TIER_DEFAULTS
+        and policy.streaming == "off"
+        and policy.tool_progress == "inline"
+    ):
+        explicit_mode = _coerce_choice(global_overrides.get("streaming"), _DISPLAY_STREAMING, "")
         if isinstance(platform_overrides, dict):
-            policy = _merge_policy(policy, platform_overrides)
+            explicit_mode = _coerce_choice(
+                platform_overrides.get("streaming"), _DISPLAY_STREAMING, explicit_mode,
+            )
+        if not explicit_mode:
+            policy.streaming = "progress"
 
     return policy
 

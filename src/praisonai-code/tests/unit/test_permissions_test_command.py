@@ -2,7 +2,7 @@
 
 import json
 
-from click.testing import CliRunner
+from typer.testing import CliRunner
 
 from praisonai_code.cli.commands.permissions import permissions
 

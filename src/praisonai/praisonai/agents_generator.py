@@ -145,6 +145,26 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
     return config
 
 
+def _strip_yaml_run_session_keys(config: dict) -> dict:
+    """Drop CLI run-session keys from agent YAML before validation/execution."""
+    if not isinstance(config, dict):
+        return config
+    keys = frozenset(
+        {"session", "session_id", "create_session", "require_existing_session"}
+    )
+    out = dict(config)
+    for key in keys:
+        out.pop(key, None)
+    nested = out.get("run")
+    if isinstance(nested, dict):
+        cleaned = {k: v for k, v in nested.items() if k not in keys}
+        if cleaned:
+            out["run"] = cleaned
+        else:
+            out.pop("run", None)
+    return out
+
+
 def _get_default_adapter_registry():
     """Lazy import for the adapter registry — defers entry-point discovery."""
     from .framework_adapters.registry import get_default_registry
@@ -609,6 +629,12 @@ def _resolve_yaml_cli_backend(cli_backend_config, logger):
         return None
 
 
+class _FailedWorkflowOutput(str):
+    """Preserve the legacy text result and let the CLI distinguish a failed run."""
+
+    workflow_status = "failed"
+
+
 class AgentsGenerator:
     def __init__(self, agent_file, framework, config_list, log_level=None, agent_callback=None, task_callback=None, agent_yaml=None, tools=None, cli_config=None, adapter_registry=None, tool_timeout_executor=None, tool_resolver=None, adapter=None, strict_validation=None, tool_timeout_workers=None):
         """
@@ -942,6 +968,10 @@ class AgentsGenerator:
         agent_overrides = {}
         for key in agent_level_fields:
             if key not in cli_config:
+                continue
+            # Workflow validation reads the CLI value separately. Copying the
+            # parser default into each agent fabricates a YAML timeout.
+            if key == 'tool_timeout' and self._is_workflow_yaml(config):
                 continue
             # The legacy parser fills in a default when the user did not pass
             # --max-tokens. Do not let that default overwrite a per-agent or
@@ -1277,7 +1307,7 @@ class AgentsGenerator:
         """Resolve the effective per-tool timeout in seconds.
 
         Precedence: an explicit CLI ``tool_timeout`` wins; otherwise the tightest
-        (smallest) ``tool_timeout`` declared on any role/agent is applied to the
+        positive ``tool_timeout`` declared on any role/agent is applied to the
         shared tool dict. The tightest value is the safe-by-default choice for a
         multi-agent run: an agent that asked to bail out quickly is never forced
         to wait for another agent's larger budget. Any agent whose declared value
@@ -1291,10 +1321,9 @@ class AgentsGenerator:
         entities = {**(config.get("roles") or {}), **(config.get("agents") or {})}
 
         def _declared(entity):
-            v = entity.get("tool_timeout") if isinstance(entity, dict) else None
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                return v
-            return None
+            # Zero disables the limit for this agent only.
+            value = self._declared_agent_timeout(entity)
+            return value if value is not None and value > 0 else None
 
         timeouts = [v for v in (_declared(e) for e in entities.values()) if v is not None]
         if not timeouts:
@@ -1313,7 +1342,7 @@ class AgentsGenerator:
 
     @staticmethod
     def _declared_agent_timeout(entity):
-        """Return a positive numeric ``tool_timeout`` declared on an entity, else None."""
+        """Return a numeric ``tool_timeout``, including an explicit zero."""
         v = entity.get("tool_timeout") if isinstance(entity, dict) else None
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             return float(v)
@@ -1401,8 +1430,9 @@ class AgentsGenerator:
         argparse default into ``cli_config`` (see direct_prompt.py), so a plain
         ``_resolve_effective_tool_timeout`` would flag every ordinary workflow
         run. Here a per-agent/role YAML timeout always counts as explicit; a CLI
-        value only counts when the user actually changed it away from the bare
-        argparse default. The per-agent/role resolution is delegated to
+        value counts when explicitly supplied, including --tool-timeout 60.
+        Older callers without the marker retain the value-based check.
+        The per-agent/role resolution is delegated to
         ``_resolve_effective_tool_timeout`` so both paths share one source of
         truth and its override warnings still fire.
         """
@@ -1410,12 +1440,15 @@ class AgentsGenerator:
         # from config alone (ignoring the always-injected CLI default) via the
         # shared effective resolver, so the tightest-value warning still fires.
         cli_timeout = (self.cli_config or {}).get("tool_timeout")
-        cli_changed = (
+        cli_explicit = (
             isinstance(cli_timeout, (int, float))
             and not isinstance(cli_timeout, bool)
-            and float(cli_timeout) != float(self._CLI_TOOL_TIMEOUT_DEFAULT)
+            and (
+                self.cli_config.get("_tool_timeout_explicit")
+                or float(cli_timeout) != float(self._CLI_TOOL_TIMEOUT_DEFAULT)
+            )
         )
-        if cli_changed:
+        if cli_explicit:
             return float(cli_timeout)
 
         # No user-changed CLI value: fall back to a YAML-declared timeout, if any.
@@ -1631,6 +1664,7 @@ class AgentsGenerator:
         # ConfigValidator agree within one run (multi-tenant isolation). See
         # _is_strict(); module-level callers still fall back to the env var.
         config = _normalize_yaml_config(config or {}, strict=self._is_strict())
+        config = _strip_yaml_run_session_keys(config)
 
         # Apply CLI config overrides to both paths (agent_yaml and agent_file)
         if self.cli_config:
@@ -1988,8 +2022,8 @@ class AgentsGenerator:
         # its --tool-timeout argparse default (60) into cli_config, so treating
         # that implicit value as a user request would break every ordinary
         # workflow YAML run. We therefore ignore the bare CLI default and only
-        # fail on a per-agent/role YAML tool_timeout or a CLI value the user
-        # actually changed. The per-agent/role resolution is delegated to
+        # fail on a per-agent/role YAML tool_timeout or an explicit CLI value.
+        # The per-agent/role resolution is delegated to
         # _resolve_effective_tool_timeout so the sequential/hierarchical and
         # workflow paths share one source of truth.
         explicit_timeout = self._resolve_explicit_workflow_tool_timeout(config)
@@ -2031,7 +2065,7 @@ class AgentsGenerator:
         """Normalize a workflow execution result into a string."""
         if result.get("status") == "completed":
             return result.get("output", "Workflow completed successfully")
-        return f"Workflow failed: {result.get('error', 'Unknown error')}"
+        return _FailedWorkflowOutput(f"Workflow failed: {result.get('error', 'Unknown error')}")
 
     async def _arun_yaml_workflow(self, config):
         """

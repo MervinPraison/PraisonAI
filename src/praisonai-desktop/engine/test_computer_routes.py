@@ -9,7 +9,9 @@ from __future__ import annotations
 import asyncio
 import http.client
 import importlib.util
+import inspect
 import json
+import logging
 import os
 import pathlib
 import platform
@@ -262,15 +264,31 @@ class ComputerRoutesTests(unittest.TestCase):
             self.assertNotIn("access-control-allow-origin", hdrs)
 
     def test_existing_bridge_rebind_preserved(self):
-        status, body, _ = self._call_json(
-            "POST",
-            "/computer/bridge-rebind",
-            {"socket": "/tmp/test-bridge.sock", "computer_token": "tok-123"},
-            headers=self._auth_headers(),
-        )
-        self.assertEqual(status, 200)
-        self.assertTrue(body.get("ok"))
-        self.assertEqual(os.environ.get("PRAISONAI_COMPUTER_SOCKET"), "/tmp/test-bridge.sock")
+        bridge_env_keys = {
+            "PRAISONAI_COMPUTER_SOCKET",
+            "PRAISONAI_COMPUTER_TOKEN",
+            *(k for k in os.environ if k.startswith("PRAISONAI_COMPUTER_BRIDGE_")),
+        }
+        saved_bridge_env = {k: os.environ.get(k) for k in bridge_env_keys}
+        try:
+            status, body, _ = self._call_json(
+                "POST",
+                "/computer/bridge-rebind",
+                {"socket": "/tmp/test-bridge.sock", "computer_token": "tok-123"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(body.get("ok"))
+            self.assertEqual(os.environ.get("PRAISONAI_COMPUTER_SOCKET"), "/tmp/test-bridge.sock")
+        finally:
+            for k in list(os.environ):
+                if k.startswith("PRAISONAI_COMPUTER_BRIDGE_") and k not in saved_bridge_env:
+                    os.environ.pop(k, None)
+            for k, v in saved_bridge_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
     # --- 2. GET /computer/doctor ---------------------------------------
 
@@ -2374,6 +2392,1023 @@ class ComputerRoutesTests(unittest.TestCase):
         self.assertIn(sentinel_tool, captured_tools[1])
         server._agents.clear()
 
+        # 3) With tools on and no running Computer session, Chat still gets
+        # Guide-safe read-only/annotation computer tools via the chat-guide
+        # fallback — and NEVER stop_computer_session or mutating Drive tools.
+        mgr._session_mgr.state = "idle"
+        mgr._session_mgr.session_id = None
+        mgr._session_mgr.active_tools = None
+        server._reset_chat_guide_computer_tools()
+
+        def observe_screen_visual():
+            return "visual-ok"
+
+        def observe_screen():
+            return "observe-ok"
+
+        def guide_highlight():
+            return "highlight-ok"
+
+        def perform_action():
+            return "mutating-should-not-attach"
+
+        def run_batched_plan():
+            return "batch-should-not-attach"
+
+        def stop_computer_session():
+            return "stop-should-not-attach"
+
+        fake_guide = type(
+            "_FakeGuideCT",
+            (),
+            {
+                "get_tools": lambda _s, visual=True: [
+                    observe_screen_visual,
+                    observe_screen,
+                    guide_highlight,
+                    perform_action,
+                    run_batched_plan,
+                    stop_computer_session,
+                ],
+                "_praison_tools_rev": "chat-guide-1",
+            },
+        )()
+        captured_guide: list = []
+        captured_instructions: list = []
+
+        class _DummyGuideAgent:
+            def __init__(self, **kwargs):
+                captured_guide.append(list(kwargs.get("tools") or []))
+                captured_instructions.append(kwargs.get("instructions") or "")
+                self.instructions = kwargs.get("instructions")
+
+        fake_pkg = type("_FakePraisonPkg", (), {"Agent": _DummyGuideAgent})()
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+            mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
+            mock.patch.object(server, "_chat_guide_computer_tools", return_value=fake_guide),
+        ):
+            server._agents.clear()
+            server._get_agent("chat-no-session", tools=True)
+        self.assertEqual(len(captured_guide), 1)
+        wrapped_targets = {getattr(t, "__wrapped__", t) for t in captured_guide[0]}
+        self.assertIn(observe_screen_visual, wrapped_targets)
+        self.assertIn(observe_screen, wrapped_targets)
+        self.assertIn(guide_highlight, wrapped_targets)
+        self.assertNotIn(stop_computer_session, wrapped_targets)
+        self.assertNotIn(perform_action, wrapped_targets)
+        self.assertNotIn(run_batched_plan, wrapped_targets)
+        self.assertIn("observe_screen_visual", captured_instructions[0])
+        self.assertIn("observe_screen", captured_instructions[0])
+        self.assertIn("guide_highlight", captured_instructions[0])
+        self.assertNotIn("computer_observe", captured_instructions[0])
+        self.assertNotIn("computer_guide", captured_instructions[0])
+        self.assertNotIn("computer_annotate", captured_instructions[0])
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
+    def test_chat_guide_fallback_pause_scope_local_only_rebind_and_stub(self):
+        mgr = computer_mod.get_manager(server.DATA_DIR)
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
+        def observe_screen_visual():
+            return "visual-ok"
+
+        def observe_screen():
+            return "observe-ok"
+
+        def guide_highlight():
+            return "highlight-ok"
+
+        def stop_computer_session():
+            return "stop-must-not-be-exposed"
+
+        def _make_fake_ct(tag: str):
+            return type(
+                "_FakeGuideCT",
+                (),
+                {
+                    "tag": tag,
+                    "get_tools": lambda _s, visual=True: [
+                        observe_screen_visual,
+                        observe_screen,
+                        guide_highlight,
+                        stop_computer_session,
+                    ],
+                },
+            )()
+
+        captured_tools: list = []
+
+        class _CaptureAgent:
+            def __init__(self, **kwargs):
+                captured_tools.append(list(kwargs.get("tools") or []))
+                self.instructions = kwargs.get("instructions")
+
+        fake_pkg = type("_FakePraisonPkg", (), {"Agent": _CaptureAgent})()
+
+        # Ensure clean baseline: idle, no app_scope, local_only=False
+        st0, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": [], "local_only": False},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st0, 200)
+        mgr._session_mgr.state = "idle"
+        mgr._session_mgr.session_id = None
+        mgr._session_mgr.active_tools = None
+
+        # 1) Paused Computer session must NOT fall back to idle Guide tools
+        mgr._session_mgr.state = "paused"
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+            mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
+            mock.patch.object(
+                server, "_chat_guide_computer_tools", return_value=_make_fake_ct("paused-deny")
+            ) as mock_fb,
+        ):
+            server._agents.clear()
+            captured_tools.clear()
+            a_paused = server._get_agent("chat-paused", tools=True)
+        mock_fb.assert_not_called()
+        self.assertEqual(len(captured_tools), 1)
+        self.assertNotIn(observe_screen_visual, captured_tools[0])
+        self.assertNotIn(guide_highlight, captured_tools[0])
+        self.assertIsNone(a_paused.instructions)
+
+        # 2) Non-empty app_scope must NOT fall back to unscoped idle Guide tools
+        mgr._session_mgr.state = "idle"
+        st_sc, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": ["Safari"]},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_sc, 200)
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+            mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
+            mock.patch.object(
+                server, "_chat_guide_computer_tools", return_value=_make_fake_ct("scope-deny")
+            ) as mock_fb_scope,
+        ):
+            captured_tools.clear()
+            a_scoped = server._get_agent("chat-scoped", tools=True)
+        mock_fb_scope.assert_not_called()
+        self.assertEqual(len(captured_tools), 1)
+        self.assertNotIn(observe_screen_visual, captured_tools[0])
+        self.assertIsNone(a_scoped.instructions)
+
+        # Clearing app_scope restores idle Guide fallback (without reusing the nocomp agent)
+        st_clr, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": []},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_clr, 200)
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+            mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
+            mock.patch.object(
+                server, "_chat_guide_computer_tools", return_value=_make_fake_ct("scope-cleared")
+            ),
+        ):
+            captured_tools.clear()
+            a_unscoped = server._get_agent("chat-scoped", tools=True)
+        self.assertIsNot(a_scoped, a_unscoped)
+        unscoped_targets = {getattr(t, "__wrapped__", t) for t in captured_tools[0]}
+        self.assertIn(observe_screen_visual, unscoped_targets)
+        self.assertNotIn(stop_computer_session, unscoped_targets)
+
+        # 3) Transient creation error is NOT permanently cached, local_only is forwarded
+        #    and flipping local_only invalidates/rebuilds the cached instance, and
+        #    POST /computer/bridge-rebind invalidates the cache.
+        create_calls: list = []
+        created_instances: list = []
+        fail_first = {"should_fail": True}
+
+        def _fake_create(**kwargs):
+            create_calls.append(dict(kwargs))
+            if fail_first["should_fail"]:
+                fail_first["should_fail"] = False
+                raise RuntimeError("transient bridge startup error")
+            inst = _make_fake_ct(f"inst-{len(created_instances) + 1}")
+            created_instances.append(inst)
+            return inst
+
+        server._reset_chat_guide_computer_tools()
+        server._agents.clear()
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+            mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
+            mock.patch.object(computer_mod, "_create_computer_tools", side_effect=_fake_create),
+        ):
+            # First call hits transient error -> returns None, NOT permanently cached
+            self.assertIsNone(server._chat_guide_computer_tools(local_only=False))
+            # Second call succeeds and caches instance 1
+            ct1 = server._chat_guide_computer_tools(local_only=False)
+            self.assertIsNotNone(ct1)
+            self.assertIs(ct1, server._chat_guide_computer_tools(local_only=False))
+            self.assertEqual(create_calls[-1], {"mode": "guide", "local_only": False})
+
+            # Flipping local_only invalidates cache, evicts stale \x00chat_guide agents,
+            # and forwards local_only=True
+            server._agents["chat-stale\x00comp:chat-guide:guide:chat-guide-1\x00chat_guide"] = object()
+            server._agents["chat-keep\x00nocomp"] = object()
+            ct2 = server._chat_guide_computer_tools(local_only=True)
+            self.assertIsNotNone(ct2)
+            self.assertIsNot(ct1, ct2)
+            self.assertEqual(create_calls[-1], {"mode": "guide", "local_only": True})
+            self.assertFalse(
+                any("\x00chat_guide" in k for k in server._agents),
+                "Flipping local_only must evict stale \\x00chat_guide agents",
+            )
+            self.assertIn("chat-keep\x00nocomp", server._agents)
+
+            # Build chat-guide agent, then trigger /computer/bridge-rebind.
+            # Also verify post-rebind reset clears anything recreated mid-rebind and
+            # restore all PRAISONAI_COMPUTER_SOCKET/TOKEN/BRIDGE_* env vars in finally.
+            bridge_env_keys = {
+                "PRAISONAI_COMPUTER_SOCKET",
+                "PRAISONAI_COMPUTER_TOKEN",
+                *(k for k in os.environ if k.startswith("PRAISONAI_COMPUTER_BRIDGE_")),
+            }
+            saved_bridge_env = {k: os.environ.get(k) for k in bridge_env_keys}
+            try:
+                server._reset_chat_guide_computer_tools()
+                a_before = server._get_agent("chat-rebind", tools=True)
+                ct_before = server._CHAT_GUIDE_COMPUTER_TOOLS
+                self.assertIsNotNone(ct_before)
+
+                orig_rebind = computer_mod.rebind_bridge
+                rebind_saw_cleared: list[bool] = []
+
+                def _rebind_with_midwindow_race(data_dir):
+                    # Before rebind_bridge runs, pre-rebind reset must already have cleared cache.
+                    rebind_saw_cleared.append(server._CHAT_GUIDE_COMPUTER_TOOLS is None)
+                    # Simulate a concurrent Chat request recreating the cache mid-rebind.
+                    server._chat_guide_computer_tools(local_only=False)
+                    server._agents["chat-mid-rebind\x00chat_guide"] = object()
+                    return orig_rebind(data_dir)
+
+                with mock.patch.object(
+                    computer_mod, "rebind_bridge", side_effect=_rebind_with_midwindow_race
+                ):
+                    st_rb, body_rb, _ = self._call_json(
+                        "POST",
+                        "/computer/bridge-rebind",
+                        {
+                            "socket": "/tmp/praison-rebind-test.sock",
+                            "computer_token": "tok-rebind-123",
+                        },
+                        headers=self._auth_headers(),
+                    )
+                self.assertEqual(st_rb, 200)
+                self.assertTrue(body_rb.get("ok"))
+                self.assertEqual(
+                    rebind_saw_cleared,
+                    [True],
+                    "/computer/bridge-rebind must clear chat-guide cache before rebind_bridge",
+                )
+                self.assertIsNone(
+                    server._CHAT_GUIDE_COMPUTER_TOOLS,
+                    "/computer/bridge-rebind must invalidate cached chat-guide ComputerTools after rebind_bridge",
+                )
+                self.assertFalse(
+                    any("\x00chat_guide" in k for k in server._agents),
+                    "/computer/bridge-rebind must evict chat-guide agents created during rebind window",
+                )
+
+                a_after = server._get_agent("chat-rebind", tools=True)
+                ct_after = server._CHAT_GUIDE_COMPUTER_TOOLS
+                self.assertIsNotNone(ct_after)
+                self.assertIsNot(ct_before, ct_after)
+                self.assertIsNot(a_before, a_after)
+            finally:
+                for k in list(os.environ):
+                    if k.startswith("PRAISONAI_COMPUTER_BRIDGE_") and k not in saved_bridge_env:
+                        os.environ.pop(k, None)
+                for k, v in saved_bridge_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            # Concurrent reset while create() runs unlocked must prevent caching stale tools
+            server._reset_chat_guide_computer_tools()
+
+            def _create_interrupted_by_reset(**kwargs):
+                server._reset_chat_guide_computer_tools()
+                return _make_fake_ct("stale-pre-reset")
+
+            with mock.patch.object(
+                computer_mod, "_create_computer_tools", side_effect=_create_interrupted_by_reset
+            ):
+                self.assertIsNone(server._chat_guide_computer_tools(local_only=False))
+                self.assertIsNone(server._CHAT_GUIDE_COMPUTER_TOOLS)
+
+        # 4) Pre-seeded server._agents[session_id] stub is returned directly without
+        #    calling _chat_guide_computer_tools or importing praisonaiagents.
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+        stub = object()
+        server._agents["preseeded-stub"] = stub
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": None}),
+            mock.patch.object(server, "_chat_guide_computer_tools") as no_fb,
+        ):
+            got = server._get_agent("preseeded-stub", tools=True)
+        self.assertIs(got, stub)
+        no_fb.assert_not_called()
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
+    def test_chat_guide_allowlist_states_nocomp_reset_and_real_tools_contract(self):
+        mgr = computer_mod.get_manager(server.DATA_DIR)
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+        server_logger = logging.getLogger(server.__name__)
+
+        # 1) Allowlist-only live manager states: only ("idle", "stopped") with empty app_scope
+        st0, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": [], "local_only": False},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st0, 200)
+        for allowed_state in ("idle", "stopped"):
+            mgr._session_mgr.state = allowed_state
+            self.assertTrue(
+                server._chat_guide_fallback_allowed(),
+                f"Live state {allowed_state!r} with empty app_scope must allow fallback",
+            )
+        for denied_state in (
+            "paused",
+            "starting",
+            "stopping",
+            "error",
+            "running",
+            "unknown",
+            "",
+        ):
+            mgr._session_mgr.state = denied_state
+            mgr._session_mgr.active_tools = None
+            self.assertFalse(
+                server._chat_guide_fallback_allowed(),
+                f"Live state {denied_state!r} must fail closed and deny fallback",
+            )
+
+        # Non-dict and raising get_session() must fail closed and emit debug logs
+        with mock.patch.object(mgr, "get_session", return_value="not-a-dict"):
+            self.assertFalse(server._chat_guide_fallback_allowed())
+        with (
+            mock.patch.object(mgr, "get_session", side_effect=RuntimeError("boom-policy")),
+            self.assertLogs(server_logger, level="DEBUG") as dbg_policy,
+        ):
+            self.assertFalse(server._chat_guide_fallback_allowed())
+        self.assertTrue(any("boom-policy" in m for m in dbg_policy.output))
+
+        # 2) Allowlist-only persisted computer_config.json when no live manager is registered
+        mgr_key = str(pathlib.Path(server.DATA_DIR).resolve())
+        cfg_path = server.DATA_DIR / "computer_config.json"
+        saved_mgr = computer_mod._MANAGERS.pop(mgr_key, None)
+        try:
+            for allowed_state in ("idle", "stopped"):
+                cfg_path.write_text(
+                    json.dumps({"session": {"state": allowed_state, "app_scope": []}}),
+                    encoding="utf-8",
+                )
+                self.assertTrue(
+                    server._chat_guide_fallback_allowed(),
+                    f"Config state {allowed_state!r} with empty app_scope must allow fallback",
+                )
+            for bad_cfg in (
+                {"session": {"state": "paused", "app_scope": []}},
+                {"session": {"state": "starting", "app_scope": []}},
+                {"session": {"state": "stopping", "app_scope": []}},
+                {"session": {"state": "error", "app_scope": []}},
+                {"session": {"state": "running", "app_scope": []}},
+                {"session": {"app_scope": []}},
+                {"session": {"state": "idle", "app_scope": ["Safari"]}},
+                {"retention": "24h"},
+            ):
+                cfg_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
+                self.assertFalse(
+                    server._chat_guide_fallback_allowed(),
+                    f"Config {bad_cfg!r} must fail closed and deny fallback",
+                )
+            cfg_path.write_text("{corrupt-json", encoding="utf-8")
+            with self.assertLogs(server_logger, level="DEBUG") as dbg_cfg:
+                self.assertFalse(server._chat_guide_fallback_allowed())
+            self.assertTrue(any("config read failed" in m for m in dbg_cfg.output))
+        finally:
+            if saved_mgr is not None:
+                computer_mod._MANAGERS[mgr_key] = saved_mgr
+                saved_mgr._session_mgr.state = "idle"
+
+        # 3) _get_agent() nocomp branch explicitly clears comp_tools even if active_tools
+        #    was returned without a session id
+        def leaked_mutating_tool():
+            return "must-never-attach"
+
+        orphan_ct = type(
+            "_OrphanCT", (), {"get_tools": lambda _s, visual=True: [leaked_mutating_tool]}
+        )()
+        captured_nocomp: list = []
+
+        class _CaptureNoCompAgent:
+            def __init__(self, **kwargs):
+                captured_nocomp.append(list(kwargs.get("tools") or []))
+                self.instructions = kwargs.get("instructions")
+
+        fake_pkg = type("_FakePkg", (), {"Agent": _CaptureNoCompAgent})()
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+            mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
+            mock.patch.object(
+                server, "_active_computer_session_tools", return_value=(None, "drive", orphan_ct)
+            ),
+            mock.patch.object(server, "_chat_guide_fallback_allowed", return_value=False),
+        ):
+            server._agents.clear()
+            a_nocomp = server._get_agent("chat-orphan", tools=True)
+        self.assertEqual(len(captured_nocomp), 1)
+        self.assertNotIn(leaked_mutating_tool, captured_nocomp[0])
+        self.assertIsNone(a_nocomp.instructions)
+        self.assertTrue(any(k.startswith("chat-orphan\x00nocomp") for k in server._agents))
+
+        # 4) Real integration test: verify real _create_computer_tools & ComputerTools
+        #    signatures and real ComputerTools.get_tools(visual=True) filtering
+        from praisonai.computer.tools import ComputerTools
+
+        inspect.signature(computer_mod._create_computer_tools).bind(mode="guide", local_only=True)
+        inspect.signature(ComputerTools.__init__).bind(None, mode="guide", local_only=True)
+
+        server._reset_chat_guide_computer_tools()
+        with mock.patch.dict(os.environ, {"PRAISONAI_COMPUTER_DRIVER": "mock"}):
+            real_ct = server._chat_guide_computer_tools(local_only=True)
+        self.assertIsInstance(real_ct, ComputerTools)
+        self.assertEqual(real_ct.mode.value, "guide")
+        self.assertTrue(real_ct.local_only)
+
+        all_real_names = {
+            server._tool_callable_name(t) for t in real_ct.get_tools(visual=True)
+        }
+        self.assertTrue(
+            {
+                "observe_screen_visual",
+                "observe_screen",
+                "guide_highlight",
+                "perform_action",
+                "run_batched_plan",
+                "stop_computer_session",
+            }.issubset(all_real_names),
+            f"Unexpected real ComputerTools.get_tools(visual=True) names: {all_real_names!r}",
+        )
+
+        filtered_tools: list = []
+        added_count = server._extend_agent_tools_with_computer(
+            filtered_tools, real_ct, guide_fallback_only=True
+        )
+        filtered_names = {server._tool_callable_name(t) for t in filtered_tools}
+        self.assertEqual(added_count, len(server._CHAT_GUIDE_SAFE_TOOL_NAMES))
+        self.assertEqual(filtered_names, set(server._CHAT_GUIDE_SAFE_TOOL_NAMES))
+        self.assertNotIn("perform_action", filtered_names)
+        self.assertNotIn("run_batched_plan", filtered_names)
+        self.assertNotIn("stop_computer_session", filtered_names)
+
+        # 5) POST /reset evicts plain and all composite session\x00* keys cleanly
+        server._agents.clear()
+        server._agents["s-reset"] = object()
+        server._agents["s-reset\x00notools"] = object()
+        server._agents["s-reset\x00nocomp"] = object()
+        server._agents["s-reset\x00comp:chat-guide:guide:chat-guide-1\x00chat_guide"] = object()
+        server._agents["s-reset\x00comp:sid1:drive:1\x00local_only"] = object()
+        server._agents["s-reset-other"] = object()
+        server._agents["s-reset-other\x00nocomp"] = object()
+
+        st_reset, body_reset, _ = self._call_json(
+            "POST", "/reset", {"session": "s-reset"}, headers=self._auth_headers()
+        )
+        self.assertEqual(st_reset, 200)
+        self.assertTrue(body_reset.get("ok"))
+        self.assertNotIn("s-reset", server._agents)
+        self.assertFalse(
+            any(k.startswith("s-reset\x00") for k in server._agents),
+            f"Composite keys for s-reset must be evicted, left: {list(server._agents)!r}",
+        )
+        self.assertIn("s-reset-other", server._agents)
+        self.assertIn("s-reset-other\x00nocomp", server._agents)
+
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
+    def test_chat_guide_execution_target_and_mid_turn_policy_guard(self):
+        mgr = computer_mod.get_manager(server.DATA_DIR)
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
+        # 1) Non-host execution_target ("docker", "lume", "", non-string) denies fallback
+        #    both on the live manager and in persisted computer_config.json.
+        st0, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": [], "local_only": False, "execution_target": "host"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st0, 200)
+        self.assertTrue(server._chat_guide_fallback_allowed())
+
+        for target in ("docker", "lume"):
+            st_t, _, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"execution_target": target},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_t, 200)
+            self.assertFalse(
+                server._chat_guide_fallback_allowed(),
+                f"Live execution_target={target!r} must deny host Chat fallback",
+            )
+            with mock.patch.object(server, "_chat_guide_computer_tools") as no_fb:
+                captured_tools: list = []
+
+                class _TargetAgent:
+                    def __init__(self, **kwargs):
+                        captured_tools.append(list(kwargs.get("tools") or []))
+
+                fake_pkg = type("_FakePkg", (), {"Agent": _TargetAgent})()
+                with (
+                    mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+                    mock.patch.object(
+                        server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)
+                    ),
+                ):
+                    server._get_agent(f"chat-target-{target}", tools=True)
+                no_fb.assert_not_called()
+                self.assertEqual(len(captured_tools), 1)
+                self.assertFalse(
+                    any(
+                        server._tool_callable_name(t) in server._CHAT_GUIDE_SAFE_TOOL_NAMES
+                        for t in captured_tools[0]
+                    ),
+                    f"Host computer tools must not attach when execution_target={target!r}",
+                )
+
+        # Persisted computer_config.json check without live manager
+        mgr_key = str(pathlib.Path(server.DATA_DIR).resolve())
+        cfg_path = server.DATA_DIR / "computer_config.json"
+        saved_mgr = computer_mod._MANAGERS.pop(mgr_key, None)
+        try:
+            for allowed_target_cfg in (
+                {"session": {"state": "idle", "app_scope": [], "execution_target": "host"}},
+                {"session": {"state": "stopped", "app_scope": [], "execution_target": "HOST"}},
+                {"session": {"state": "idle", "app_scope": []}},
+            ):
+                cfg_path.write_text(json.dumps(allowed_target_cfg), encoding="utf-8")
+                self.assertTrue(
+                    server._chat_guide_fallback_allowed(),
+                    f"Config {allowed_target_cfg!r} should allow host fallback",
+                )
+            for denied_target_cfg in (
+                {"session": {"state": "idle", "app_scope": [], "execution_target": "docker"}},
+                {"session": {"state": "idle", "app_scope": [], "execution_target": "lume"}},
+                {"session": {"state": "idle", "app_scope": [], "execution_target": ""}},
+                {"session": {"state": "idle", "app_scope": [], "execution_target": 123}},
+            ):
+                cfg_path.write_text(json.dumps(denied_target_cfg), encoding="utf-8")
+                self.assertFalse(
+                    server._chat_guide_fallback_allowed(),
+                    f"Config {denied_target_cfg!r} must deny host fallback",
+                )
+        finally:
+            if saved_mgr is not None:
+                computer_mod._MANAGERS[mgr_key] = saved_mgr
+
+        # Restore host idle unscoped state
+        st_host, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": [], "local_only": False, "execution_target": "host"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_host, 200)
+        mgr._session_mgr.state = "idle"
+        mgr._session_mgr.active_tools = None
+
+        # 2) Per-call live policy guard on already-selected fallback tools:
+        #    verify signature preservation, pass-through when allowed, and immediate
+        #    refusal WITHOUT invoking the underlying capture/annotation call when
+        #    App Scope, execution_target, pause, local_only, or live session changes mid-turn.
+        call_log: list[tuple[str, tuple, dict]] = []
+
+        def observe_screen_visual(display_id=None, include_a11y: bool = True):
+            """Capture screen visually."""
+            call_log.append(("observe_screen_visual", (display_id, include_a11y), {}))
+            return {"ok": True, "captured": "visual"}
+
+        def observe_screen(display_id=None, include_a11y: bool = True):
+            """Capture screen."""
+            call_log.append(("observe_screen", (display_id, include_a11y), {}))
+            return {"ok": True, "captured": "text"}
+
+        def guide_highlight(x: float, y: float, label: str = ""):
+            """Highlight point."""
+            call_log.append(("guide_highlight", (x, y, label), {}))
+            return {"ok": True, "highlighted": True}
+
+        def stop_computer_session():
+            call_log.append(("stop_computer_session", (), {}))
+            return {"stopped": True}
+
+        spy_ct = type(
+            "_SpyCT",
+            (),
+            {
+                "local_only": False,
+                "get_tools": lambda _s, visual=True: [
+                    observe_screen_visual,
+                    observe_screen,
+                    guide_highlight,
+                    stop_computer_session,
+                ],
+            },
+        )()
+
+        selected_tools: list = []
+
+        class _MidTurnAgent:
+            def __init__(self, **kwargs):
+                self.tools = list(kwargs.get("tools") or [])
+                selected_tools.extend(self.tools)
+
+        fake_pkg = type("_FakePkg", (), {"Agent": _MidTurnAgent})()
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+            mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
+            mock.patch.object(computer_mod, "_create_computer_tools", return_value=spy_ct),
+        ):
+            agent = server._get_agent("chat-mid-turn", tools=True)
+
+        wrapped_by_name = {
+            server._tool_callable_name(t): t
+            for t in agent.tools
+            if server._tool_callable_name(t) in server._CHAT_GUIDE_SAFE_TOOL_NAMES
+        }
+        self.assertEqual(set(wrapped_by_name), set(server._CHAT_GUIDE_SAFE_TOOL_NAMES))
+        self.assertEqual(
+            inspect.signature(wrapped_by_name["observe_screen_visual"]),
+            inspect.signature(observe_screen_visual),
+        )
+        self.assertEqual(
+            inspect.signature(wrapped_by_name["guide_highlight"]),
+            inspect.signature(guide_highlight),
+        )
+
+        # Allowed while idle + unscoped + host + local_only=False
+        ok_res = wrapped_by_name["observe_screen_visual"](include_a11y=False)
+        self.assertEqual(ok_res, {"ok": True, "captured": "visual"})
+        self.assertEqual(len(call_log), 1)
+
+        # Mid-turn App Scope set via POST /computer/session -> blocks already-held tool
+        # AND evicts cached \x00chat_guide agents
+        self.assertTrue(any("\x00chat_guide" in k for k in server._agents))
+        st_scope, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": ["Safari"]},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_scope, 200)
+        self.assertFalse(
+            any("\x00chat_guide" in k for k in server._agents),
+            "POST /computer/session must evict cached \\x00chat_guide agents",
+        )
+        res_scope = wrapped_by_name["observe_screen_visual"]()
+        self.assertFalse(res_scope.get("ok"))
+        self.assertTrue(res_scope.get("paused"))
+        self.assertEqual(res_scope.get("reason"), "computer_policy_changed")
+        self.assertEqual(len(call_log), 1, "Scoped mid-turn update must block capture before call")
+
+        # Clear scope, then switch execution_target to docker mid-turn -> blocked
+        self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": [], "execution_target": "docker"},
+            headers=self._auth_headers(),
+        )
+        res_docker = wrapped_by_name["observe_screen"]()
+        self.assertFalse(res_docker.get("ok"))
+        self.assertEqual(res_docker.get("reason"), "computer_policy_changed")
+        self.assertEqual(len(call_log), 1)
+
+        # Restore host, then flip local_only=True mid-turn -> blocked
+        self._call_json(
+            "POST",
+            "/computer/session",
+            {"execution_target": "host", "local_only": True},
+            headers=self._auth_headers(),
+        )
+        res_lo = wrapped_by_name["guide_highlight"](100.0, 200.0, "Click")
+        self.assertFalse(res_lo.get("ok"))
+        self.assertEqual(res_lo.get("reason"), "local_only_policy_changed")
+        self.assertEqual(len(call_log), 1)
+
+        # Restore local_only=False, then pause session mid-turn -> blocked
+        self._call_json(
+            "POST",
+            "/computer/session",
+            {"local_only": False},
+            headers=self._auth_headers(),
+        )
+        mgr._session_mgr.state = "paused"
+        res_paused = wrapped_by_name["observe_screen_visual"]()
+        self.assertFalse(res_paused.get("ok"))
+        self.assertEqual(res_paused.get("reason"), "computer_policy_changed")
+        self.assertEqual(len(call_log), 1)
+
+        # Active Computer session started mid-turn -> blocked
+        mgr._session_mgr.state = "running"
+        mgr._session_mgr.session_id = "sess-live-mid"
+        mgr._session_mgr.active_tools = object()
+        res_active = wrapped_by_name["observe_screen_visual"]()
+        self.assertFalse(res_active.get("ok"))
+        self.assertEqual(res_active.get("reason"), "computer_session_active")
+        self.assertEqual(len(call_log), 1)
+
+        # Reset to idle -> wrapped tool works again
+        mgr._session_mgr.state = "idle"
+        mgr._session_mgr.session_id = None
+        mgr._session_mgr.active_tools = None
+        ok_after = wrapped_by_name["guide_highlight"](50.0, 60.0, "Done")
+        self.assertEqual(ok_after, {"ok": True, "highlighted": True})
+        self.assertEqual(len(call_log), 2)
+
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
+    def test_chat_guide_toctou_gen_driver_close_overlay_reset_and_routes(self):
+        mgr = computer_mod.get_manager(server.DATA_DIR)
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
+        # Baseline: idle, host, unscoped, local_only=False
+        st0, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": [], "local_only": False, "execution_target": "host"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st0, 200)
+        mgr._session_mgr.state = "idle"
+        mgr._session_mgr.session_id = None
+        mgr._session_mgr.active_tools = None
+
+        # 1) Fix A: Post-call TOCTOU policy flip & retired generation guard
+        underlying_calls: list[str] = []
+
+        def observe_screen_visual_toctou_scope():
+            underlying_calls.append("scope_flip")
+            # Simulate policy changing mid-capture via POST /computer/session while screenshot runs
+            st_mid, _, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"app_scope": ["Safari"]},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_mid, 200)
+            return {"ok": True, "image_b64": "SECRET-FRAME-MUST-NOT-LEAK"}
+
+        def observe_screen_toctou_retire():
+            underlying_calls.append("retire_flip")
+            # Simulate bridge rebind / reset retiring the tool mid-capture
+            server._reset_chat_guide_computer_tools()
+            return {"ok": True, "frame": "STALE-RETIRED-FRAME"}
+
+        def guide_highlight_noop():
+            underlying_calls.append("highlight")
+            return {"ok": True, "highlighted": True}
+
+        wrapped_scope = server._wrap_chat_guide_fallback_tool(
+            observe_screen_visual_toctou_scope, expected_local_only=False
+        )
+        res_toctou = wrapped_scope()
+        self.assertEqual(underlying_calls, ["scope_flip"])
+        self.assertFalse(res_toctou.get("ok"))
+        self.assertTrue(res_toctou.get("paused"))
+        self.assertEqual(res_toctou.get("reason"), "computer_policy_changed")
+        self.assertNotIn("image_b64", res_toctou)
+
+        # Restore empty scope; test mid-call retirement discards captured frame
+        st_clr_scope, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": []},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_clr_scope, 200)
+        wrapped_retire = server._wrap_chat_guide_fallback_tool(
+            observe_screen_toctou_retire, expected_local_only=False
+        )
+        wrapped_pre_retired = server._wrap_chat_guide_fallback_tool(
+            guide_highlight_noop, expected_local_only=False
+        )
+        res_mid_retire = wrapped_retire()
+        self.assertEqual(underlying_calls, ["scope_flip", "retire_flip"])
+        self.assertFalse(res_mid_retire.get("ok"))
+        self.assertTrue(res_mid_retire.get("paused"))
+        self.assertEqual(res_mid_retire.get("reason"), "chat_guide_retired")
+        self.assertNotIn("frame", res_mid_retire)
+
+        # Tool wrapped before the reset is now retired BEFORE call (underlying never invoked)
+        res_pre_retire = wrapped_pre_retired()
+        self.assertEqual(underlying_calls, ["scope_flip", "retire_flip"])
+        self.assertFalse(res_pre_retire.get("ok"))
+        self.assertEqual(res_pre_retire.get("reason"), "chat_guide_retired")
+
+        # 2) Fix B: Replacing / resetting _CHAT_GUIDE_COMPUTER_TOOLS closes ONLY driver.close()
+        #    OUTSIDE _CHAT_GUIDE_LOCK, NEVER calling tools.close() / stop_computer_session().
+        events: list[tuple[str, str, bool]] = []
+
+        class _FakeDriver:
+            def __init__(self, tag: str):
+                self.tag = tag
+
+            def close(self):
+                # Must be called outside _CHAT_GUIDE_LOCK (non-blocking acquire succeeds)
+                lock_free = server._CHAT_GUIDE_LOCK.acquire(blocking=False)
+                if lock_free:
+                    server._CHAT_GUIDE_LOCK.release()
+                events.append(("driver.close", self.tag, lock_free))
+
+        class _FakeOverlay:
+            def __init__(self):
+                self._is_open = True
+
+        class _FakeCT:
+            def __init__(self, tag: str, local_only: bool = False):
+                self.tag = tag
+                self.local_only = local_only
+                self.driver = _FakeDriver(tag)
+                self.overlay = _FakeOverlay()
+                self.engine = type("_FakeEngine", (), {"overlay": _FakeOverlay()})()
+
+            def close(self):
+                events.append(("ct.close", self.tag, False))
+                raise AssertionError("ComputerTools.close() must NEVER be called")
+
+            def stop_computer_session(self):
+                events.append(("ct.stop", self.tag, False))
+                raise AssertionError("stop_computer_session() must NEVER be called")
+
+            def get_tools(self, visual=True):
+                return [guide_highlight_noop]
+
+        created: list[_FakeCT] = []
+
+        def _make_ct(**kwargs):
+            inst = _FakeCT(f"ct-{len(created) + 1}", local_only=bool(kwargs.get("local_only")))
+            created.append(inst)
+            return inst
+
+        server._reset_chat_guide_computer_tools()
+        with mock.patch.object(computer_mod, "_create_computer_tools", side_effect=_make_ct):
+            ct1 = server._chat_guide_computer_tools(local_only=False)
+            self.assertIs(ct1, created[0])
+            # Flipping local_only closes ct1.driver.close() outside lock without ct1.close()
+            ct2 = server._chat_guide_computer_tools(local_only=True)
+            self.assertIs(ct2, created[1])
+            self.assertEqual(events, [("driver.close", "ct-1", True)])
+
+            # Reset closes ct2.driver.close() outside lock without ct2.close()
+            server._reset_chat_guide_computer_tools()
+            self.assertEqual(
+                events,
+                [("driver.close", "ct-1", True), ("driver.close", "ct-2", True)],
+            )
+
+            # Mid-construction reset discards new instance and closes its driver safely
+            def _make_ct_interrupted(**kwargs):
+                server._reset_chat_guide_computer_tools()
+                return _make_ct(**kwargs)
+
+            with mock.patch.object(
+                computer_mod, "_create_computer_tools", side_effect=_make_ct_interrupted
+            ):
+                self.assertIsNone(server._chat_guide_computer_tools(local_only=False))
+            self.assertEqual(
+                events[-1],
+                ("driver.close", "ct-3", True),
+                "Discarded pre-invalidation instance must close its driver outside lock",
+            )
+
+            # 3) Fix B + Fix C: Stale overlay._is_open reset & eviction before HTTP 200
+            #    on POST /computer/session and trailing-slash POST /computer/session/
+            ct4 = server._chat_guide_computer_tools(local_only=False)
+            self.assertTrue(ct4.overlay._is_open)
+            self.assertTrue(ct4.engine.overlay._is_open)
+            server._agents["chat-trail\x00chat_guide"] = object()
+
+            orig_dispatch = computer_mod.dispatch
+            seen_before_http_flush: list = []
+
+            def _spy_dispatch(handler, method, route, **kwargs):
+                # Pre-dispatch eviction must have already cleared the seeded agent & overlay flag
+                self.assertFalse(any("\x00chat_guide" in k for k in server._agents))
+                self.assertFalse(ct4.overlay._is_open)
+                # Simulate a concurrent Chat turn re-seeding during mgr.update_session
+                server._agents["chat-mid-dispatch\x00chat_guide"] = object()
+                ct4.overlay._is_open = True
+                orig_send_resp = handler.send_response
+
+                def _check_before_http_headers(code, message=None):
+                    seen_before_http_flush.append(
+                        (
+                            code,
+                            any("\x00chat_guide" in k for k in server._agents),
+                            ct4.overlay._is_open,
+                        )
+                    )
+                    return orig_send_resp(code, message)
+
+                handler.send_response = _check_before_http_headers
+                return orig_dispatch(handler, method, route, **kwargs)
+
+            with mock.patch.object(computer_mod, "dispatch", side_effect=_spy_dispatch):
+                st_stop, _, _ = self._call_json(
+                    "POST",
+                    "/computer/session/",
+                    {"action": "stop"},
+                    headers=self._auth_headers(),
+                )
+            self.assertEqual(st_stop, 200)
+            self.assertEqual(
+                seen_before_http_flush,
+                [(200, False, False)],
+                "POST /computer/session/ must evict chat_guide agents and clear overlay._is_open before HTTP 200 headers are sent",
+            )
+            self.assertFalse(ct4.overlay._is_open)
+            self.assertFalse(ct4.engine.overlay._is_open)
+            self.assertFalse(any("\x00chat_guide" in k for k in server._agents))
+
+        # 4) Fix D: POST /reset with non-string session must not raise TypeError
+        server._agents["keep-me"] = object()
+        server._agents["keep-me\x00nocomp"] = object()
+        for bad_session in (None, 123, ["a"], {"k": "v"}):
+            st_r, body_r, _ = self._call_json(
+                "POST",
+                "/reset",
+                {"session": bad_session},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_r, 200, f"POST /reset with session={bad_session!r} must return 200")
+            self.assertTrue(body_r.get("ok"))
+        self.assertIn("keep-me", server._agents)
+        self.assertIn("keep-me\x00nocomp", server._agents)
+
+        # 5) Fix E: Non-regular computer_config.json (FIFO / directory) fails closed without hanging
+        mgr_key = str(pathlib.Path(server.DATA_DIR).resolve())
+        cfg_path = server.DATA_DIR / "computer_config.json"
+        saved_mgr = computer_mod._MANAGERS.pop(mgr_key, None)
+        saved_cfg = cfg_path.read_bytes() if cfg_path.is_file() else None
+        try:
+            if cfg_path.exists() or cfg_path.is_symlink():
+                cfg_path.unlink()
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(cfg_path)
+                self.assertFalse(
+                    server._chat_guide_fallback_allowed(),
+                    "FIFO computer_config.json must fail closed immediately without blocking",
+                )
+                cfg_path.unlink()
+            cfg_path.mkdir()
+            self.assertFalse(
+                server._chat_guide_fallback_allowed(),
+                "Directory computer_config.json must fail closed",
+            )
+            cfg_path.rmdir()
+        finally:
+            if cfg_path.is_dir():
+                cfg_path.rmdir()
+            elif cfg_path.exists() or cfg_path.is_symlink():
+                cfg_path.unlink()
+            if saved_cfg is not None:
+                cfg_path.write_bytes(saved_cfg)
+            if saved_mgr is not None:
+                computer_mod._MANAGERS[mgr_key] = saved_mgr
+                saved_mgr._session_mgr.state = "idle"
+                saved_mgr._session_mgr.app_scope = []
+
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
     def test_local_only_bypass_resistance_models_task_knowledge_and_builtin_tools(self):
         # 1) Bare cloud model names with :tag and non-OpenAI cloud models on loopback must be rejected
         for cloud_model in (
@@ -2784,6 +3819,79 @@ class ComputerRoutesTests(unittest.TestCase):
         self.assertEqual(body_p.get("code"), "mic_prompt")
         self.assertEqual(prompt_reqs[0], 1)
 
+        # 2b) Unavailable microphone returns 400 mic_unavailable on /computer/voice/start
+        #     and reports a missing-device message (not "prompt shown") on /computer/permissions/microphone/request.
+        unavail_hud_calls = []
+
+        class _MicUnavailableBridge:
+            def get_permissions(self):
+                return {
+                    "screen_recording": "granted",
+                    "accessibility": "granted",
+                    "microphone": "unavailable",
+                }
+
+            def request_microphone_permission(self):
+                return {"microphone": "unavailable", "granted": False}
+
+            def call_rpc(self, method, params=None, **_kw):
+                unavail_hud_calls.append((method, dict(params or {})))
+                return {"ok": True}
+
+            def close(self):
+                pass
+
+        with mock.patch.object(
+            computer_mod, "_create_bridge_driver", return_value=_MicUnavailableBridge()
+        ):
+            st_u, body_u, _ = self._call_json(
+                "POST",
+                "/computer/voice/start",
+                {"voice_mode": "hands-free"},
+                headers=self._auth_headers(),
+            )
+            st_ur, body_ur, _ = self._call_json(
+                "POST",
+                "/computer/permissions/microphone/request",
+                {},
+                headers=self._auth_headers(),
+            )
+        self.assertEqual(st_u, 400)
+        self.assertEqual(body_u.get("code"), "mic_unavailable")
+        self.assertEqual(body_u.get("voice_state"), "error")
+        self.assertEqual(body_u.get("microphone"), "unavailable")
+        self.assertTrue(
+            any(
+                m == "voice_status" and p.get("active") is False and p.get("voice_state") == "off"
+                for m, p in unavail_hud_calls
+            ),
+            "mic_unavailable voice_start must revert HUD voice_status to off",
+        )
+        self.assertEqual(st_ur, 200)
+        self.assertTrue(body_ur.get("ok"))
+        self.assertEqual(body_ur.get("microphone"), "unavailable")
+        self.assertFalse(body_ur.get("granted"))
+        self.assertIn("No microphone device is available", body_ur.get("message", ""))
+        self.assertNotIn("prompt shown", body_ur.get("message", "").lower())
+
+        # OS-specific settings path helper preserves macOS wording and adapts on Windows/Linux.
+        self.assertEqual(
+            computer_mod._mic_settings_path("darwin"),
+            "System Settings -> Privacy & Security -> Microphone",
+        )
+        self.assertEqual(
+            computer_mod._mic_settings_path("macos"),
+            "System Settings -> Privacy & Security -> Microphone",
+        )
+        self.assertEqual(
+            computer_mod._mic_settings_path("windows"),
+            "Settings -> Privacy & security -> Microphone",
+        )
+        self.assertEqual(
+            computer_mod._mic_settings_path("linux"),
+            "OS privacy settings -> Microphone",
+        )
+
         # 3) PTT mode starts in voice_state="ready" (not "idle")
         class _PttReadyBridge:
             def get_permissions(self):
@@ -3131,13 +4239,17 @@ class ComputerRoutesTests(unittest.TestCase):
                 return_value={**server.DEFAULT_SETTINGS, "model": "qwen3-vl:8b", "base_url": ""},
             ),
         ):
-            # Start session -> pause -> run task -> MUST resume same session_id (not supersede!)
-            st_s, body_s, _ = self._call_json(
-                "POST",
-                "/computer/session",
-                {"action": "start", "mode": "drive"},
-                headers=self._auth_headers(),
-            )
+            # These synthetic ID parts match the card filter if joined with a hyphen.
+            with (
+                mock.patch.object(computer_mod.time, "time", return_value=1797592475),
+                mock.patch.object(computer_mod.uuid, "uuid4", return_value=mock.Mock(hex="00000007")),
+            ):
+                st_s, body_s, _ = self._call_json(
+                    "POST",
+                    "/computer/session",
+                    {"action": "start", "mode": "drive"},
+                    headers=self._auth_headers(),
+                )
             self.assertEqual(st_s, 200)
             orig_sid = body_s.get("session_id")
             self.assertTrue(orig_sid)
@@ -3293,7 +4405,7 @@ class ComputerRoutesTests(unittest.TestCase):
         drv = _SecureMaskDriver()
 
         def _unmasked_jpeg():
-            return FrameEnvelope(
+            frame = FrameEnvelope(
                 image_bytes=b"\xff\xd8\xff\xe0UNMASKED_PASSWORD_PIXELS\xff\xd9",
                 mime_type="image/jpeg",
                 width=4,
@@ -3303,6 +4415,8 @@ class ComputerRoutesTests(unittest.TestCase):
                 geometry=geom,
                 display_id="main",
             )
+            frame.metadata = {"secure_rects_count": "unavailable"}
+            return frame
 
         def _raw_rgba_frame():
             # 4x4 RGBA solid white pixels (64 bytes)
@@ -3366,6 +4480,24 @@ class ComputerRoutesTests(unittest.TestCase):
             evts_fail = self._parse_sse(raw_fail)
             self.assertEqual(evts_fail[0][0], "error")
             self.assertEqual(evts_fail[0][1].get("code"), "unmaskable_secure_frame")
+            expected_diag = {
+                "app_name": "Browser",
+                "display_id": "main",
+                "secure_rects_truncated": False,
+                "secure_rects_masked": False,
+                "secure_rects_count": None,
+                "tree_truncated": False,
+            }
+            self.assertEqual(evts_fail[0][1].get("diagnostics"), expected_diag)
+            journal_events = computer_mod._read_journal_events(self.runs_dir / sid)
+            held_errors = [
+                e
+                for e in journal_events
+                if e.get("kind") == "task_error"
+                and (e.get("payload") or {}).get("code") == "unmaskable_secure_frame"
+            ]
+            self.assertEqual(len(held_errors), 1)
+            self.assertEqual(held_errors[0]["payload"].get("diagnostics"), expected_diag)
             self.assertEqual(len(vlm_frames), 0, "VLM must never receive an unmasked secure frame")
             frames_after = len(list((self.runs_dir / sid / "frames").glob("*")))
             self.assertEqual(
@@ -3415,6 +4547,374 @@ class ComputerRoutesTests(unittest.TestCase):
                 "redaction_count must be incremented when secure rects are masked",
             )
 
+            self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
+
+    def test_unmaskable_secure_frame_diagnostics_scrubbing_and_redaction_summary(self):
+        from praisonaiagents.computer.protocols import (
+            A11yNode,
+            A11yTree,
+            ActionResult,
+            ComputerAction,
+            DisplayGeometry,
+            FrameEnvelope,
+            NormRect,
+        )
+
+        monorepo_wrapper = pathlib.Path(__file__).resolve().parents[2] / "praisonai"
+        if (monorepo_wrapper / "praisonai" / "computer").is_dir() and str(monorepo_wrapper) not in sys.path:
+            sys.path.insert(0, str(monorepo_wrapper))
+
+        expected_keys = {
+            "app_name",
+            "display_id",
+            "secure_rects_truncated",
+            "secure_rects_masked",
+            "secure_rects_count",
+            "tree_truncated",
+        }
+
+        # Unit coverage: _secure_frame_diagnostics schema, preference, scrubbing, and edge values
+        app_secret = "sk-appsecret1234567890"
+        disp_secret = "sk-dispsecret0987654321"
+        geom = DisplayGeometry("main", 0, 0, 4, 4, 4, 4, 1.0, True)
+        sample_frame = FrameEnvelope(
+            image_bytes=b"\xff\xd8\xff\xe0DATA\xff\xd9",
+            mime_type="image/jpeg",
+            width=4,
+            height=4,
+            generation_id=1,
+            capture_ntp_ms=int(time.time() * 1000),
+            geometry=geom,
+            display_id=f"display-{disp_secret}",
+        )
+        sample_frame.metadata = {
+            "secure_rects_truncated": True,
+            "secure_rects_masked": True,
+            "secure_rects_count": True,  # bool must NOT be accepted as int count
+        }
+        sample_tree = A11yTree(app_name=f"TreeApp {app_secret}", pid=404, truncated=True)
+        diag_unit = computer_mod._secure_frame_diagnostics(
+            sample_frame,
+            sample_tree,
+            app_name="FallbackApp",
+            display_id="fallback-display",
+        )
+        self.assertEqual(set(diag_unit.keys()), expected_keys)
+        self.assertIn("TreeApp", diag_unit["app_name"])
+        self.assertNotIn(app_secret, diag_unit["app_name"])
+        self.assertIn(computer_mod.REDACTED_PLACEHOLDER, diag_unit["app_name"])
+        self.assertNotIn(disp_secret, diag_unit["display_id"])
+        self.assertIn(computer_mod.REDACTED_PLACEHOLDER, diag_unit["display_id"])
+        self.assertTrue(diag_unit["secure_rects_truncated"])
+        self.assertTrue(diag_unit["secure_rects_masked"])
+        self.assertIsNone(diag_unit["secure_rects_count"])
+        self.assertTrue(diag_unit["tree_truncated"])
+
+        # Fallback to caller app_name / display_id when frame & tree are None
+        diag_none = computer_mod._secure_frame_diagnostics(
+            None,
+            None,
+            app_name=f"Fallback {app_secret}",
+            display_id=f"caller-{disp_secret}",
+        )
+        self.assertEqual(set(diag_none.keys()), expected_keys)
+        self.assertNotIn(app_secret, diag_none["app_name"])
+        self.assertIn(computer_mod.REDACTED_PLACEHOLDER, diag_none["app_name"])
+        self.assertNotIn(disp_secret, diag_none["display_id"])
+        self.assertIn(computer_mod.REDACTED_PLACEHOLDER, diag_none["display_id"])
+        self.assertFalse(diag_none["secure_rects_truncated"])
+        self.assertFalse(diag_none["secure_rects_masked"])
+        self.assertIsNone(diag_none["secure_rects_count"])
+        self.assertFalse(diag_none["tree_truncated"])
+
+        # Unit coverage: _count_redactions_in_obj ignores bool values but sums real ints
+        self.assertEqual(
+            computer_mod._count_redactions_in_obj(
+                {
+                    "password_fields_masked": True,
+                    "secure_rects_masked": True,
+                    "redacted_count": True,
+                }
+            ),
+            (0, 0),
+        )
+        self.assertEqual(
+            computer_mod._count_redactions_in_obj(
+                {
+                    "password_fields_masked": 2,
+                    "secure_rects_masked": 3,
+                    "redacted_count": 4,
+                }
+            ),
+            (5, 4),
+        )
+
+        # End-to-end run_task_loop: held frame persists diagnostics in journal.jsonl, returns them,
+        # scrubs app_name & display_id, and does NOT inflate password_fields_masked in run/replay summary.
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = str(self.tmp_dir / "diag-scrub.sock")
+
+        class _DiagDriver:
+            def __init__(self):
+                self.fence = type("_F", (), {"current_generation": 1, "validate": lambda _s, _g: True})()
+
+            def get_permissions(self):
+                return {"screen_recording": "granted", "accessibility": "granted", "microphone": "granted"}
+
+            def register_notification_handler(self, method, cb):
+                pass
+
+            def call_rpc(self, method, params=None, **_kw):
+                return {"ok": True}
+
+            def capture_frame(self, display_id=None, app_scope=None):
+                frame = FrameEnvelope(
+                    image_bytes=b"\xff\xd8\xff\xe0UNMASKED\xff\xd9",
+                    mime_type="image/jpeg",
+                    width=4,
+                    height=4,
+                    generation_id=1,
+                    capture_ntp_ms=int(time.time() * 1000),
+                    geometry=geom,
+                    display_id="",
+                )
+                frame.metadata = {
+                    "secure_rects_truncated": True,
+                    "secure_rects_masked": True,
+                    "secure_rects_count": 2,
+                }
+                return frame
+
+            def snapshot_a11y(self, pid=None, redact_secrets=True):
+                return A11yTree(
+                    app_name=f"LoginApp {app_secret}",
+                    pid=404,
+                    truncated=True,
+                    nodes=(
+                        A11yNode(
+                            ref_id="@pw1",
+                            role="AXSecureTextField",
+                            name="Password",
+                            value="[REDACTED]",
+                            bounds=NormRect(0.0, 0.0, 500.0, 500.0),
+                            secure=True,
+                        ),
+                    ),
+                )
+
+            def execute_action(self, action):
+                return ActionResult(success=True, message="ok", delivered_via="desktop_gui")
+
+            def release_all_modifiers(self):
+                pass
+
+            def frontmost_app(self):
+                return (404, "FallbackFrontmost")
+
+            def window_at(self, point, display_id=None):
+                return (404, "FallbackFrontmost")
+
+            def is_secure_input_active(self):
+                return False
+
+            def send_stop(self, reason="user"):
+                pass
+
+            def close(self):
+                pass
+
+        drv = _DiagDriver()
+
+        def _never_planner(goal, frame, a11y, **_kw):
+            raise AssertionError("VLM planner must never be invoked for a held secure frame")
+
+        with (
+            mock.patch.object(computer_mod, "_create_bridge_driver", return_value=drv),
+            mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_never_planner),
+            mock.patch.object(
+                server,
+                "load_settings",
+                return_value={**server.DEFAULT_SETTINGS, "model": "qwen3-vl:8b", "base_url": ""},
+            ),
+        ):
+            st_s, body_s, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"action": "start", "mode": "guide"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_s, 200)
+            sid = body_s["session_id"]
+            mgr = computer_mod.get_manager(server.DATA_DIR)
+
+            emitted = []
+            res = mgr.run_task_loop(
+                "inspect held frame diagnostics",
+                mode="guide",
+                display_id=f"caller-{disp_secret}",
+                emit_fn=lambda evt, data: emitted.append((evt, data)),
+            )
+
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "unmaskable_secure_frame")
+            diag = res.get("diagnostics")
+            self.assertIsInstance(diag, dict)
+            self.assertEqual(set(diag.keys()), expected_keys)
+            self.assertIn("LoginApp", diag["app_name"])
+            self.assertNotIn(app_secret, diag["app_name"])
+            self.assertIn(computer_mod.REDACTED_PLACEHOLDER, diag["app_name"])
+            self.assertNotIn(disp_secret, diag["display_id"])
+            self.assertIn(computer_mod.REDACTED_PLACEHOLDER, diag["display_id"])
+            self.assertTrue(diag["secure_rects_truncated"])
+            self.assertTrue(diag["secure_rects_masked"])
+            self.assertEqual(diag["secure_rects_count"], 2)
+            self.assertTrue(diag["tree_truncated"])
+
+            # Verify SSE emit carried identical diagnostics
+            err_evts = [d for name, d in emitted if name == "error"]
+            self.assertEqual(len(err_evts), 1)
+            self.assertEqual(err_evts[0].get("diagnostics"), diag)
+
+            # Verify journal.jsonl persisted the task_error with identical diagnostics
+            journal_events = computer_mod._read_journal_events(self.runs_dir / sid)
+            held_errors = [
+                e
+                for e in journal_events
+                if e.get("kind") == "task_error"
+                and (e.get("payload") or {}).get("code") == "unmaskable_secure_frame"
+            ]
+            self.assertEqual(len(held_errors), 1)
+            self.assertEqual(held_errors[0]["payload"].get("diagnostics"), diag)
+
+            # Verify boolean diagnostics.secure_rects_masked=True does NOT inflate password_fields_masked
+            pw_count, sec_count = computer_mod._count_redactions_in_obj(held_errors[0]["payload"])
+            self.assertEqual(pw_count, 0)
+            self.assertGreaterEqual(sec_count, 2)
+
+            run_redaction_summary, _ = computer_mod._summarize_events(journal_events)
+            self.assertEqual(run_redaction_summary["password_fields_masked"], 0)
+
+            st_rep, body_rep, _ = self._call_json(
+                "GET", f"/computer/runs/{sid}/replay", headers=self._auth_headers()
+            )
+            self.assertEqual(st_rep, 200)
+            self.assertEqual(body_rep["redaction_summary"]["password_fields_masked"], 0)
+
+            self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
+
+    def test_unmaskable_secure_frame_truncated_zero_count_reports_incomplete_scan(self):
+        try:
+            from praisonaiagents.computer.protocols import (
+                A11yNode,
+                A11yTree,
+                DisplayGeometry,
+                FrameEnvelope,
+            )
+        except ImportError:
+            self.skipTest("praisonaiagents not installed in stdlib-only mode")
+
+        monorepo_wrapper = pathlib.Path(__file__).resolve().parents[2] / "praisonai"
+        if (monorepo_wrapper / "praisonai" / "computer").is_dir() and str(monorepo_wrapper) not in sys.path:
+            sys.path.insert(0, str(monorepo_wrapper))
+
+        geom = DisplayGeometry(
+            display_id="display-5",
+            x=-3440,
+            y=-360,
+            width_pt=3440,
+            height_pt=1440,
+            width_px=1920,
+            height_px=804,
+        )
+
+        class _TruncatedZeroDriver:
+            def __init__(self):
+                self.fence = type("_F", (), {"current_generation": 1, "validate": lambda _s, _g: True})()
+
+            def get_permissions(self):
+                return {"screen_recording": "granted", "accessibility": "granted", "microphone": "granted"}
+
+            def register_notification_handler(self, method, cb):
+                pass
+
+            def call_rpc(self, method, params=None, **_kw):
+                return {"ok": True}
+
+            def frontmost_app(self):
+                return (99, "PraisonAI")
+
+            def window_at(self, point, display_id=None):
+                return (99, "PraisonAI")
+
+            def is_secure_input_active(self):
+                return False
+
+            def release_all_modifiers(self):
+                return None
+
+            def send_stop(self, reason="user"):
+                pass
+
+            def close(self):
+                pass
+
+            def capture_frame(self, display_id=None, app_scope=None):
+                frame = FrameEnvelope(
+                    image_bytes=b"\xff\xd8\xff\xe0EMPTY\xff\xd9",
+                    mime_type="image/jpeg",
+                    width=1920,
+                    height=804,
+                    generation_id=1,
+                    capture_ntp_ms=int(time.time() * 1000),
+                    geometry=geom,
+                    display_id="display-5",
+                )
+                frame.metadata = {
+                    "secure_rects_truncated": True,
+                    "secure_rects_masked": False,
+                    "secure_rects_count": 0,
+                }
+                return frame
+
+            def snapshot_a11y(self, pid=None, redact_secrets=True, display_id=None):
+                return A11yTree(
+                    app_name="PraisonAI",
+                    pid=99,
+                    truncated=True,
+                    nodes=(A11yNode(ref_id="ax-0", role="AXWindow", name="PraisonAI"),),
+                )
+
+        drv = _TruncatedZeroDriver()
+
+        def _never_planner(goal, frame, a11y, **_kw):
+            raise AssertionError("VLM planner must never be invoked for a held frame")
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"PRAISONAI_COMPUTER_SOCKET": str(self.tmp_dir / "trunc-zero.sock")},
+            ),
+            mock.patch.object(computer_mod, "_create_bridge_driver", return_value=drv),
+            mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_never_planner),
+            mock.patch.object(
+                server,
+                "load_settings",
+                return_value={**server.DEFAULT_SETTINGS, "model": "qwen3-vl:8b", "base_url": ""},
+            ),
+        ):
+            st_s, _body_s, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"action": "start", "mode": "guide"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_s, 200)
+            mgr = computer_mod.get_manager(server.DATA_DIR)
+            res = mgr.run_task_loop("inspect screen", mode="guide")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "unmaskable_secure_frame")
+            self.assertIn("could not finish scanning", res["error"])
+            self.assertIn("PraisonAI", res["error"])
+            self.assertNotIn("contains unmasked password", res["error"])
             self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
 
     def test_local_only_transition_cancels_task_stops_cloud_voice_and_invalidates_cloud_tools(self):

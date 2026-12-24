@@ -935,7 +935,12 @@ class PraisonAIDB:
                     "role": msg.role,
                     "content": msg.content,
                     "metadata": msg.metadata,
-                    "created_at": msg.created_at
+                    "created_at": msg.created_at,
+                    **{
+                        field: value
+                        for field in ("tool_calls", "tool_call_id")
+                        if (value := getattr(msg, field, None)) is not None
+                    },
                 }
                 for msg in (messages or [])
             ]
@@ -960,6 +965,8 @@ class PraisonAIDB:
                 session_id=session_id,
                 role=msg_data.get("role", "user"),
                 content=msg_data.get("content", ""),
+                tool_calls=self._redact_tool_calls(msg_data.get("tool_calls")),
+                tool_call_id=msg_data.get("tool_call_id"),
                 metadata=msg_data.get("metadata", {}),
                 created_at=msg_data.get("created_at", time.time())
             )

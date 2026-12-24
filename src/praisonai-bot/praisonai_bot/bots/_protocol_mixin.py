@@ -249,6 +249,10 @@ class MessageHookMixin:
     is guarded by ``getattr`` checks.
     """
 
+    # Most callers pass generated replies. Adapters that also use this hook
+    # for ordinary sends check model narration at their model call site.
+    _checks_narration_on_send = True
+
     # Platform-native mention markup (e.g. ``"<@{}>"``); ``None`` means the
     # platform cannot ping by user id and ``mention_user`` falls back to text.
     _mention_template: Optional[str] = None
@@ -642,6 +646,15 @@ class MessageHookMixin:
             logger.debug(f"MESSAGE_RECEIVED hook error (non-fatal): {e}")
         return result
 
+    def _is_narrated_silence(self, content: str) -> bool:
+        if not getattr(self, "_allow_silence", False):
+            return False
+        try:
+            from praisonaiagents.bots.silence import is_hallucinated_silence
+        except ImportError:
+            return False  # Compatible with older standalone Core releases.
+        return is_hallucinated_silence(content)
+
     def fire_message_sending(
         self, channel_id: str, content: str, reply_to: Optional[str] = None
     ) -> Dict[str, Any]:
@@ -656,16 +669,17 @@ class MessageHookMixin:
         if getattr(self, '_allow_silence', False):
             custom_token = getattr(self.config, 'silence_token', None) if hasattr(self, 'config') else None
             try:
-                from praisonaiagents.bots.silence import is_intentional_silence_response, SILENT_REPLY_TOKEN
-                # Check against custom token if configured, otherwise use default
+                from praisonaiagents.bots.silence import is_intentional_silence_response
+
                 if custom_token:
-                    # Exact match for custom token
-                    if content and content.strip() == custom_token:
-                        return {"content": "", "cancel": True, "silent": True}
+                    explicit_silence = content and content.strip() == custom_token
                 else:
-                    # Use default silence detection
-                    if is_intentional_silence_response(content):
-                        return {"content": "", "cancel": True, "silent": True}
+                    explicit_silence = is_intentional_silence_response(content)
+                if explicit_silence:
+                    return {"content": "", "cancel": True, "silent": True}
+
+                if self._checks_narration_on_send and self._is_narrated_silence(content):
+                    return {"content": "", "cancel": True, "silent": True}
             except ImportError:
                 # Fallback if core module not available
                 if custom_token and content and content.strip() == custom_token:
