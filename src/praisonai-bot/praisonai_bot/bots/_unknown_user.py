@@ -129,9 +129,11 @@ def is_sender_allowed(
         return True
     if is_listed(uid, split_ids(getattr(config, "allowed_users", None)), platform):
         return True
+    if getattr(config, "unknown_user_policy", "deny") == "allow":
+        return True
     if platform == "signal" and any(user_key(i, platform) for i in config.allowed_users or []):
-        return False  # a Signal user list is complete: pairing and the policy add nobody
-    return _is_paired(adapter, uid) or getattr(config, "unknown_user_policy", "deny") == "allow"
+        return False  # a Signal user list is complete: pairing adds nobody
+    return _is_paired(adapter, uid)
 
 
 def is_open_channel_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:

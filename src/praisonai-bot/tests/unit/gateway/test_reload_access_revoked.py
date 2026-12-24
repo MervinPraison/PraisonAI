@@ -359,10 +359,14 @@ def test_signal_ids_are_compared_by_their_digits():
     assert runs["+1666"].reasons == ["access_revoked"]
 
 
-def test_signal_user_list_takes_precedence_over_allow():
+@pytest.mark.parametrize("policy, stopped", [
+    ({}, 1), ({"unknown_user_policy": "deny"}, 1), ({"unknown_user_policy": "pair"}, 1),
+    ({"unknown_user_policy": "allow"}, 0),
+])
+def test_signal_user_list_restricts_unless_allow_is_written(policy, stopped):
     gw, _ = _gateway_with_runs("+1555")
-    new = _cfg(platform="signal", allowed_users=["+1666"], unknown_user_policy="allow")
-    assert gw._stop_revoked_runs(_signal(), new) == 1
+    new = _cfg(platform="signal", allowed_users=["+1666"], **policy)
+    assert gw._stop_revoked_runs(_signal(), new) == stopped
 
 
 class _LinkedIdentity:

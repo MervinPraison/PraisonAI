@@ -49,8 +49,7 @@ def _assert_applied(bot):
     from praisonai_bot.bots._unknown_user import is_sender_allowed
 
     assert is_sender_allowed(bot, "1", "c")
-    # On Signal a user list takes precedence over ``allow``.
-    assert is_sender_allowed(bot, "55", "c") is (bot.platform != "signal")
+    assert is_sender_allowed(bot, "55", "c")  # ``allow`` admits users who are not listed
     assert not is_sender_allowed(bot, "2", "c") and not is_sender_allowed(bot, "9", "c")
     assert bot.fire_message_received(_message("9"))["drop"]
     assert not bot.fire_message_received(_message("55"))["drop"]
@@ -737,7 +736,11 @@ def test_signal_allowed_channels_cover_groups_and_listed_users(access):
     ({"allowed_users": ["15550009"]}, False),
     ({"allowed_users": ["15550009"], "owner_user_id": "+15550001"}, True),
     ({"allowed_users": ["15550009"], "owner_user_id": UUID_1}, True),
-    ({"allowed_users": ["15550009"], "unknown_user_policy": "allow"}, False),
+    ({"allowed_users": ["15550009"], "unknown_user_policy": "allow"}, True),
+    ({"allowed_users": ["15550009"], "unknown_user_policy": "allow",
+      "metadata": {"blocklist": ["15550001"]}}, False),
+    ({"allowed_users": ["15550009"], "unknown_user_policy": "pair"}, False),
+    ({"allowed_users": ["15550009"], "metadata": {"deny_unknown_users": True}}, False),
     ({"allowed_users": ["15550009"], "owner_user_id": "+15550001",
       "metadata": {"blocklist": ["15550001"]}}, False),
     ({"owner_user_id": "+15550001", "metadata": {"deny_unknown_users": True}}, True),
@@ -910,3 +913,32 @@ def test_start_without_allowed_channels_reports_an_open_bot(start, tmp_path, mon
     start("telegram", {"token": "t", "unknown_user_policy": "allow"}, tmp_path, monkeypatch)
     assert "Bot will respond to EVERYONE" in caplog.text
     assert "allowed_channels is set" not in caplog.text
+
+
+@pytest.mark.parametrize("policy, admitted", [("allow", True), ("", False), ("deny", False), ("pair", False)])
+@pytest.mark.parametrize("platform", ["telegram", "discord", "slack", "email", "whatsapp", "signal"])
+@pytest.mark.parametrize("start", [_started_by_gateway, _started_by_cli])
+def test_every_channel_applies_the_policy_beside_a_user_list(
+    start, platform, policy, admitted, tmp_path, monkeypatch
+):
+    from praisonai_bot.bots._unknown_user import is_sender_allowed
+
+    channel = {"token": "t", "allowed_users": ["15550001"]}
+    if policy:
+        channel["unknown_user_policy"] = policy
+    bot = start(platform, channel, tmp_path, monkeypatch)
+    for sender, reached in ("15550001", True), ("15550002", admitted):
+        if platform in ("whatsapp", "signal"):
+            assert _reaches_agent(bot, sender) is reached
+        else:
+            assert is_sender_allowed(bot, sender, sender) is reached
+
+
+@pytest.mark.parametrize("policy, admitted", [("allow", True), ("", False), ("deny", False), ("pair", False)])
+def test_whatsapp_web_applies_the_policy_beside_a_user_list(policy, admitted, tmp_path, monkeypatch):
+    channel = {"token": "t", "mode": "web", "allowed_users": ["15550001"]}
+    if policy:
+        channel["unknown_user_policy"] = policy
+    bot = _started_by_bot_class("whatsapp", channel, tmp_path, monkeypatch)
+    assert _web_reaches_agent(bot, "15550001")
+    assert _web_reaches_agent(bot, "15550002") is admitted
