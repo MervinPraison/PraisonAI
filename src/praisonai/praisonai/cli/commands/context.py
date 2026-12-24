@@ -30,66 +30,28 @@ _EMPTY_STORE_MESSAGE = (
 def context_show(
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
 ):
-    """Show current context."""
-    from praisonai_code.cli.main import PraisonAI
-    import sys
-    
-    argv = ['context', 'show']
-    if verbose:
-        argv.append('--verbose')
-    
-    original_argv = sys.argv
-    sys.argv = ['praisonai'] + argv
-    
-    try:
-        praison = PraisonAI()
-        praison.main()
-    except SystemExit:
-        pass
-    finally:
-        sys.argv = original_argv
+    """Show current context (not available from the CLI)."""
+    typer.echo(_EMPTY_STORE_MESSAGE, err=True)
+    raise typer.Exit(1)
 
 
 @app.command("clear")
 def context_clear():
-    """Clear current context."""
-    from praisonai_code.cli.main import PraisonAI
-    import sys
-    
-    argv = ['context', 'clear']
-    
-    original_argv = sys.argv
-    sys.argv = ['praisonai'] + argv
-    
-    try:
-        praison = PraisonAI()
-        praison.main()
-    except SystemExit:
-        pass
-    finally:
-        sys.argv = original_argv
+    """Clear current context (not available from the CLI)."""
+    typer.echo(_EMPTY_STORE_MESSAGE, err=True)
+    raise typer.Exit(1)
 
 
 @app.command("add")
 def context_add(
     content: str = typer.Argument(..., help="Content to add to context"),
 ):
-    """Add content to context."""
-    from praisonai_code.cli.main import PraisonAI
-    import sys
-    
-    argv = ['context', 'add', content]
-    
-    original_argv = sys.argv
-    sys.argv = ['praisonai'] + argv
-    
-    try:
-        praison = PraisonAI()
-        praison.main()
-    except SystemExit:
-        pass
-    finally:
-        sys.argv = original_argv
+    """Add content to context (not available from the CLI)."""
+    typer.echo(
+        "Context added here would be lost when this command exits.\n" + _EMPTY_STORE_MESSAGE,
+        err=True,
+    )
+    raise typer.Exit(1)
 
 
 @app.command("stats")

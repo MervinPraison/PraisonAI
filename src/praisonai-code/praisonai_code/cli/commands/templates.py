@@ -24,14 +24,14 @@ def templates_create(
     name: str = typer.Argument(..., help="Template name"),
     source: str = typer.Option(None, "--source", "-s", help="Source file to create template from"),
 ):
-    """Create a new template."""
-    from praisonai_code._wrapper_bridge import run_wrapper_command
-    
-    argv = ['templates', 'create', name]
-    if source:
-        argv.extend(['--source', source])
-    
-    run_wrapper_command(argv, feature="templates")
+    """Create a new template (not available)."""
+    typer.echo(
+        "Error: 'praisonai templates create' is not available. "
+        f"Add a TEMPLATE.yaml under .praison/templates/{name}/ instead; "
+        "'praisonai templates list' will then show it.",
+        err=True,
+    )
+    raise typer.Exit(1)
 
 
 @app.command("run", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
