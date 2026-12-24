@@ -14,7 +14,7 @@ import pytest
 
 from praisonaiagents.config.feature_configs import ExecutionConfig
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
-    REQUESTS, STATE, _agent, _cells, _drift, _tool_outputs, _turn, stub,
+    REQUESTS, STATE, USAGE_IN, USAGE_OUT, _agent, _cells, _drift, _tool_outputs, _turn, stub,
 )
 
 LITELLM = ("litellm_chat", "litellm_responses")
@@ -56,6 +56,30 @@ def test_tool_rounds_stop_at_max_steps(stub, mode, route):
     agent = _agent(route, stub, tools=[_counting_lookup(calls)], execution=ExecutionConfig(max_steps=2))
     _turn(agent, mode)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_stop_reason_says_max_steps_and_only_for_that_turn(stub, mode, route):
+    agent = _agent(route, stub, tools=[_counting_lookup([])], execution=ExecutionConfig(max_steps=2))
+    for before in ("chat", mode):  # chat() and the stream keep their reason in different places
+        STATE["tool_rounds"] = 5
+        _turn(agent, before)
+        assert agent.last_stop_reason == "max_steps"
+        STATE["tool_rounds"] = 0
+        agent.clear_history()
+        assert _turn(agent, mode) == "hello"
+        assert agent.last_stop_reason == "completed"
+        agent.clear_history()
+
+
+@pytest.mark.parametrize("limit", [{"max_steps": 2}, {"max_tool_calls_per_turn": 2}], ids=["steps", "tools"])
+@pytest.mark.parametrize("mode,route", _cells())
+def test_every_request_at_a_limit_is_billed_once(stub, mode, route, limit):
+    STATE["tool_rounds"] = 5
+    agent = _agent(route, stub, tools=[_counting_lookup([])], execution=ExecutionConfig(**limit))
+    _turn(agent, mode)
+    assert (agent._total_tokens_in, agent._total_tokens_out) == (
+        USAGE_IN * len(REQUESTS), USAGE_OUT * len(REQUESTS))
 
 
 # --- gates around a tool call ---------------------------------------------------

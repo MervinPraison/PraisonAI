@@ -85,6 +85,24 @@ def test_stream_runs_the_calls_that_still_fit_the_cap(stub, route, rounds, batch
         assert asked == [m["tool_call_id"] for m in messages if m.get("role") == "tool"]
 
 
+@every_mode
+@on_litellm
+def test_a_budget_spent_by_the_closing_request_ends_the_turn(stub, monkeypatch, mode, route):
+    from praisonaiagents.errors import BudgetExceededError
+    STATE["tool_rounds"] = 5
+    agent = _agent(route, stub, tools=[_counting_lookup([])], execution=ExecutionConfig(max_steps=2))
+    record = agent._record_model_llm_usage
+
+    def spend(*args, **kwargs):
+        record(*args, **kwargs)
+        if len(REQUESTS) == 3:  # two tool rounds, then the request made at the limit
+            raise BudgetExceededError("over budget")
+
+    monkeypatch.setattr(agent, "_record_model_llm_usage", spend)
+    with pytest.raises(BudgetExceededError):
+        _turn(agent, mode)
+
+
 @stream_loops
 def test_stream_honours_the_agents_own_max_steps_on_a_shared_llm(stub, new_query_each_round, fallback):
     """An LLM object passed in keeps its own ``max_iter``; the agent's limit still applies."""

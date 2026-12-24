@@ -2219,10 +2219,8 @@ Respond with ONLY a valid JSON tool call in this format:
     def _tool_limit_result(self, results, limit, response=None, responses=False):
         if response is not None:
             if responses:
-                self._track_token_usage(response, self.model)
                 answer = self._extract_from_responses_output(response)[0]
             else:
-                # Chat Completions already records usage in the retry wrapper.
                 answer = response["choices"][0]["message"].get("content")
             if isinstance(answer, str) and answer.strip():
                 return answer, response
@@ -2237,8 +2235,10 @@ Respond with ONLY a valid JSON tool call in this format:
             try:
                 params = self._tool_limit_params(messages, temperature, tools, kwargs, responses)
                 self._notify_llm_start(agent_name)
-                complete = self._call_responses_api if responses else self._completion_with_retry
-                return self._tool_limit_result(results, limit, complete(**params), responses)
+                response = (self._call_responses_api if responses else self._completion_with_retry)(**params)
+                if responses:  # the only one of the four calls that does not record its own usage
+                    self._track_token_usage(response, self.model)
+                return self._tool_limit_result(results, limit, response, responses)
             except (BudgetExceededError, _AgentRequestCancelled):
                 raise
             except Exception as error:
@@ -3271,7 +3271,7 @@ Respond with ONLY a valid JSON tool call in this format:
             summary = resp["choices"][0]["message"].get("content")
             if summary and summary.strip():
                 return summary.strip()
-        except _AgentRequestCancelled:
+        except (BudgetExceededError, _AgentRequestCancelled):
             raise
         except Exception as e:
             logger.warning(f"Step-limit finalisation call failed, using fallback: {e}")
@@ -3308,7 +3308,7 @@ Respond with ONLY a valid JSON tool call in this format:
             summary = resp["choices"][0]["message"].get("content")
             if summary and summary.strip():
                 return summary.strip()
-        except _AgentRequestCancelled:
+        except (BudgetExceededError, _AgentRequestCancelled):
             raise
         except Exception as e:
             logger.warning(f"Step-limit finalisation call failed, using fallback: {e}")
@@ -5536,6 +5536,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         cancel_token = kwargs.pop("cancel_token", None)
         steering_drain = kwargs.pop("steering_drain", None)
         max_iterations = kwargs.pop("max_iterations", getattr(self, "max_iter", 20))
+        self._last_stop_reason = "completed"  # not the previous turn's
 
         def _stream_is_cancelled() -> bool:
             return cancel_token is not None and getattr(

@@ -7515,6 +7515,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Check if OpenAI client is available
                     if self._openai_client is None:
                         raise ValueError("OpenAI client is not initialized. Please provide OPENAI_API_KEY or use a custom LLM provider.")
+                    # The stream runs its own loop; drop what chat() left on the client.
+                    self._openai_client._last_stop_reason = "completed"
                     
                     # Format tools for OpenAI and let hooks/plugins inspect
                     # or rewrite the advertised definitions, exactly as the
@@ -7737,6 +7739,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _tool_round = 0
                         _max_tool_calls = self._resolve_max_tool_calls()
                         _tool_call_count = 0
+                        _calls_skipped = False
                         while True:
                             _tool_round += 1
                             # Drop any partial record for this turn before writing
@@ -7916,7 +7919,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         )
 
                             for tool_call in _over_limit:
-                                self._last_stop_reason = "max_steps"
+                                _calls_skipped = True
                                 _limit_msg = tool_limit_message(
                                     tool_call['function']['name'], tool_call['id'], _max_tool_calls)
                                 self._append_to_chat_history(_limit_msg)
@@ -8109,6 +8112,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 response_reasoning = followup_reasoning
                                 continue
                             if followup_text:
+                                if _calls_skipped or _tool_round >= _max_tool_rounds:
+                                    self._last_stop_reason = "max_steps"
                                 self._append_to_chat_history(
                                     {"role": "assistant", "content": followup_text}
                                 )
