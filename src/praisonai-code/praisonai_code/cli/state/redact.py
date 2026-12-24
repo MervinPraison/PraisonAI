@@ -268,18 +268,18 @@ def _lines_spans(text: str) -> List[Tuple[int, int, str]]:
         line = max(line, *(text.rfind(c, line, match.start()) + 1 for c in "\r\n"))
         if text.count('"', line, match.start()) % 2:
             continue
-        # Other quotes on the last line: in ``name=" x"`` they are a value of their own,
-        # in ``a "b" c"`` the last one closes this value.
-        end = match.end()
-        others = [m.end() for m in _LAST_LINE.finditer(text, end, _REST.match(text, end).end()) if m[0] == '"']
-        if not _SEPARATOR.match(text, end):
-            if not others or len(others) % 2:
-                continue
-            end = others[-1]
-        elif value.endswith(("=", ":")) and len(others) % 2:
+        # A quote before a word opens a pair inside the value, as in ``a "b" c"``.
+        rest = _REST.match(text, match.end()).end()
+        quotes = [match.end(), *(m.end() for m in _LAST_LINE.finditer(text, match.end(), rest) if m[0] == '"')]
+        i = next((i for i in range(0, len(quotes), 2) if _SEPARATOR.match(text, quotes[i])), None)
+        if i is None:
             continue
-        spans.append((match.start(), end, "secret"))
-        pos = end
+        # In ``name=" x"`` the quote opens a value of its own, unless the next one does.
+        after = quotes[i + 1:]
+        if len(after) % 2 and text[quotes[i] - 2] in "=:" and text[after[0] - 2] not in "=:":
+            continue
+        spans.append((match.start(), quotes[i], "secret"))
+        pos = quotes[i]
     return spans
 
 

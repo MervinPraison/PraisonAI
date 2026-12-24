@@ -464,6 +464,8 @@ def test_long_quoted_values_are_scanned_in_linear_time(unit):
     ("token: |+\nhunter2secret9\ndone", "[redacted:secret:1]\ndone"),
     ("token: `\nhunter2secret9\ndone", "[redacted:secret:1]\ndone"),
     ('password="hunter\nnotes\nHe said "hi" to all" done', "[redacted:secret:1] done"),
+    ('password="hunter\nHe said "hi" to all" done name="x"', '[redacted:secret:1] done name="x"'),
+    ('password="correct horse\nbattery staple=" label="public\nnote"', '[redacted:secret:1] label="public\nnote"'),
     ('secret_key="MIIBhunter\nabcdefg=" done', "[redacted:secret:1] done"),
     ('password="hunter\nnotes" name="x"', '[redacted:secret:1] name="x"'),
     *[(text, text) for text in (
