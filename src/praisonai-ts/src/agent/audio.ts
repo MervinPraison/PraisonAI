@@ -153,7 +153,7 @@ export interface TranscribeResult {
 export class AudioAgent {
     readonly id: string;
     readonly name: string;
-    private config: Required<Omit<AudioAgentConfig, 'name'>>;
+    private config: Required<Omit<AudioAgentConfig, 'name' | 'language'>> & { language?: string };
 
     constructor(config: AudioAgentConfig = {}) {
         this.id = randomUUID();
@@ -164,7 +164,8 @@ export class AudioAgent {
             model: config.model ?? this.getDefaultModel(config.provider ?? 'openai'),
             format: config.format ?? 'mp3',
             speed: config.speed ?? 1.0,
-            language: config.language ?? 'en',
+            // No default: a wrong hint makes speech in other languages come out wrong.
+            language: config.language,
             verbose: config.verbose ?? false,
         };
     }
@@ -206,6 +207,7 @@ export class AudioAgent {
         const voice = options?.voice ?? this.config.voice;
         const model = options?.model ?? this.config.model;
         const speed = options?.speed ?? this.config.speed;
+        const format = options?.format ?? this.config.format;
 
         if (this.config.verbose) {
             console.log(`[AudioAgent] Speaking with ${this.config.provider}/${model}, voice: ${voice}`);
@@ -213,7 +215,9 @@ export class AudioAgent {
 
         try {
             // Lazy import AI SDK
-            const { experimental_generateSpeech: generateSpeech } = await import('ai');
+            const sdk: any = await import('ai');
+            // ai 7 dropped the prefix
+            const generateSpeech = sdk.generateSpeech ?? sdk.experimental_generateSpeech;
 
             // Get provider-specific speech model
             const speechModel = await this.getSpeechModel(model, voice);
@@ -222,20 +226,16 @@ export class AudioAgent {
                 model: speechModel,
                 text,
                 voice,
-                // Note: speed is provider-specific, may not be supported by all
+                outputFormat: format,
+                // Not every provider supports speed, so 1x is left out.
+                ...(speed !== 1 ? { speed } : {}),
             });
 
-            // Handle both Buffer and audio file object types
-            const audioData = result.audio instanceof Buffer
-                ? result.audio
-                : ((result.audio as any).arrayBuffer
-                    ? await (result.audio as any).arrayBuffer()
-                    : result.audio);
-
+            const { uint8Array: bytes } = result.audio;
             return {
-                audio: audioData as Buffer,
-                format: this.config.format,
-                duration: (result as any).duration, // If available
+                audio: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+                format,
+                duration: result.duration, // If available
             };
         } catch (error: any) {
             // Check for common issues
@@ -303,7 +303,9 @@ export class AudioAgent {
 
         try {
             // Lazy import AI SDK
-            const { experimental_transcribe: transcribe } = await import('ai');
+            const sdk: any = await import('ai');
+            // ai 7 dropped the prefix
+            const transcribe = sdk.transcribe ?? sdk.experimental_transcribe;
 
             // Convert input to appropriate format
             const audio = await this.prepareAudioInput(audioInput);
@@ -314,15 +316,17 @@ export class AudioAgent {
             const result = await transcribe({
                 model: transcriptionModel,
                 audio,
-                // language, // If supported by provider
+                ...(language ? { providerOptions: { [this.config.provider]: { language } } } : {}),
             });
 
             return {
                 text: result.text,
-                language: (result as any).language,
-                duration: (result as any).duration,
-                words: options?.timestamps ? (result as any).words : undefined,
-                segments: options?.segments ? (result as any).segments : undefined,
+                language: result.language,
+                duration: result.durationInSeconds,
+                words: options?.timestamps ? result.words : undefined,
+                segments: options?.segments
+                    ? result.segments?.map((s: any) => ({ text: s.text, start: s.startSecond, end: s.endSecond }))
+                    : undefined,
             };
         } catch (error: any) {
             if (error.message?.includes('Cannot find module')) {
@@ -335,13 +339,13 @@ export class AudioAgent {
     }
 
     /**
-     * Prepare audio input for transcription
+     * Prepare audio input for transcription: the bytes, or a URL the AI SDK downloads
      */
-    private async prepareAudioInput(input: string | Buffer | ArrayBuffer): Promise<any> {
+    private async prepareAudioInput(input: string | Buffer | ArrayBuffer): Promise<Uint8Array | ArrayBuffer | URL> {
         if (typeof input === 'string') {
             // Check if it's a URL
             if (input.startsWith('http://') || input.startsWith('https://')) {
-                return { type: 'url', url: input };
+                return new URL(input);
             }
 
             // Assume it's a file path - load with fs
@@ -350,12 +354,10 @@ export class AudioAgent {
                 throw new Error('File loading requires Node.js fs module');
             }
 
-            const buffer = fs.readFileSync(input);
-            return { type: 'buffer', data: buffer };
+            return fs.readFileSync(input);
         }
 
-        // Already a buffer
-        return { type: 'buffer', data: input };
+        return input;
     }
 
     /**
