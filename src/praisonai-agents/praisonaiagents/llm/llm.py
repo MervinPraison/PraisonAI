@@ -7954,16 +7954,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         
         # Override with any provided parameters
         base_model = params.get("model")
-        params.update(override_params)
         if self._responses_fallback_marked(self._responses_target_url(override_params)):
             # This turn comes here because its endpoint has no /responses, so
             # read its options as that route would. It must also stay on that
             # server: completion() lets base_url win, responses() api_base.
-            params.update(self._chat_options_from_responses(override_params))
-            for key in ("max_output_tokens", "text"):
-                params.pop(key, None)
+            override_params.update(self._chat_options_from_responses(override_params))
+            for key in ("max_output_tokens", "text", "reasoning"):
+                override_params.pop(key, None)
             if override_params.get("api_base"):
-                params["base_url"] = override_params["api_base"]
+                override_params["base_url"] = override_params["api_base"]
+        params.update(override_params)
 
         # A per-call or failover-profile model override bypasses
         # _resolve_openai_compatible_model, so route nvidia/ ids here too.
@@ -8488,9 +8488,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if options.get("max_output_tokens") is not None:
             chat["max_tokens"] = options["max_output_tokens"]
         text = options.get("text")
-        response_format = self._chat_response_format(text.get("format") if isinstance(text, dict) else None)
-        if response_format:
-            chat["response_format"] = response_format
+        if isinstance(text, dict) and text.get("format"):
+            # None for plain text, which overrides a format set on the instance.
+            chat["response_format"] = self._chat_response_format(text["format"])
+        reasoning = options.get("reasoning")
+        if isinstance(reasoning, dict) and reasoning.get("effort") is not None:
+            chat["reasoning_effort"] = reasoning["effort"]
         choice = options.get("tool_choice")
         if isinstance(choice, dict) and choice.get("type") == "function" and "function" not in choice:
             choice = {"type": "function", "function": {"name": choice.get("name")}}
@@ -8528,10 +8531,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             chat["tools"] = tools
         else:
             chat.pop("tool_choice", None)
-        reasoning = params.get("reasoning")
-        effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
-        if effort is not None:
-            chat["reasoning_effort"] = effort
         return chat
 
     def _usage_counts(self, usage: Any) -> Dict[str, Any]:

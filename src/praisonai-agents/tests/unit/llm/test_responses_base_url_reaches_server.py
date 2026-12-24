@@ -430,3 +430,14 @@ def test_responses_only_options_survive_on_every_chat_turn(missing_404, mode):
         assert body["response_format"] == {"type": "json_object"}
         assert body["tool_choice"] == {"type": "function", "function": {"name": "lookup"}}
         assert not {"max_output_tokens", "text"} & set(body)
+
+
+def test_plain_text_and_reasoning_overrides_survive_on_every_chat_turn(missing_404):
+    base, hits = missing_404
+    llm = LLM(model="gpt-5", base_url=base, api_key="x", response_format={"type": "json_object"})
+    for _ in range(2):
+        _run(llm, "sync", text={"format": {"type": "text"}}, reasoning={"effort": "low"})
+    assert hits == ["/v1/responses", "/v1/chat/completions", "/v1/chat/completions"]
+    for body in hits.bodies[1:]:
+        assert body["reasoning_effort"] == "low"
+        assert not {"response_format", "reasoning", "text"} & set(body)
