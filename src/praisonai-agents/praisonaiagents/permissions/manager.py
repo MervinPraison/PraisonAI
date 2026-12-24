@@ -1102,7 +1102,7 @@ class PermissionManager:
                 return self.is_denied(target, agent_name)
             except Exception as e:  # noqa: BLE001
                 logger.warning("Permission check failed for '%s': %s", target, e)
-                return isinstance(e, TypeError)  # the policy itself is broken
+                return True  # no answer must not read as permission
 
         with self._lock:
             start = list(self._approvals)
@@ -1163,10 +1163,11 @@ class PermissionManager:
         for target in (tool_name, f"tool:{tool_name}"):
             try:
                 result = (self.check if consume else self._preview)(target, agent_name)
-            except TypeError as e:  # the policy itself cannot be evaluated
-                logger.warning("Permission check failed for '%s': %s. Denying it.", target, e)
-                return True
             except Exception as e:  # noqa: BLE001
+                # The policy itself cannot be evaluated, or a call is waiting to run.
+                if isinstance(e, TypeError) or hasattr(self._call, "run"):
+                    logger.warning("Permission check failed for '%s': %s. Denying it.", target, e)
+                    return True
                 logger.warning(
                     "Permission check failed for tool '%s' (target '%s'): %s. "
                     "Not hiding the tool.", tool_name, target, e,
@@ -1193,6 +1194,7 @@ class PermissionManager:
         Both the bare tool name and the ``tool:<name>`` form are checked, and
         ``DENY`` wins over ``ASK`` which wins over ``ALLOW`` when the two forms
         disagree. With ``consume=False`` a one-time approval is not used up.
+        A target that cannot be checked counts as ``ASK``.
         """
         if not tool_name:
             return None
@@ -1205,18 +1207,19 @@ class PermissionManager:
         for target in (tool_name, f"tool:{tool_name}"):
             try:
                 result = (self.check if consume else self._preview)(target, agent_name)
+                # Only honour an *explicit* match: a matched rule or a persistent
+                # approval. The bare "no matching rule" ASK default has no rule.
+                if result.action == PermissionAction.ASK and result.rule is None:
+                    continue
+                action = result.action
             except Exception as e:  # noqa: BLE001
-                logger.debug(
-                    "Permission resolve failed for tool '%s' (target '%s'): %s",
-                    tool_name, target, e,
+                logger.warning(
+                    "Permission check failed for tool '%s' (target '%s'): %s. "
+                    "Asking for approval.", tool_name, target, e,
                 )
-                continue
-            # Only honour an *explicit* match: a matched rule or a persistent
-            # approval. The bare "no matching rule" ASK default has no rule.
-            if result.action == PermissionAction.ASK and result.rule is None:
-                continue
-            if best is None or priority[result.action] > priority[best]:
-                best = result.action
+                action = PermissionAction.ASK
+            if best is None or priority[action] > priority[best]:
+                best = action
         return best
 
     def resolve_read_action(

@@ -10,6 +10,8 @@ import shutil
 import tempfile
 import time
 
+import pytest
+
 from praisonaiagents.permissions import (
     PermissionManager,
     PermissionRule,
@@ -1197,3 +1199,86 @@ class TestShellDenyTildeExpansion:
         # Shell expansion path (has_unresolvable_expansion)
         res_expansion = pm.check("bash:cat ~/.ssh/id_rsa $EXTRA")
         assert res_expansion.action == PermissionAction.DENY
+
+
+class TestSubclassedManager:
+    """Subclasses with the 4.9 method signatures keep deciding; an error never permits."""
+
+    CALLS = {
+        "read_file": {"path": "a.txt"},
+        "send_mail": {"to": "x"},
+        "execute_command": {"command": "ls", "cwd": ".", "env": {"A": "b"}},
+    }
+
+    def _run(self, manager, name, is_async=False, mode="dont_ask"):
+        import asyncio
+        from praisonaiagents import Agent
+
+        def tool(path=None, to=None, command=None, cwd=None, env=None):
+            """Tool."""
+            return "RAN"
+
+        tool.__name__ = name
+        agent = Agent(name="a", instructions="x", tools=[tool], approval={"permissions": manager})
+        agent._perm_deny = frozenset()
+        agent._permission_mode = mode
+        if is_async:
+            return asyncio.run(agent.execute_tool_async(name, self.CALLS[name]))
+        return agent.execute_tool(name, self.CALLS[name])
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize("name", list(CALLS))
+    @pytest.mark.parametrize("action", ["ask", "deny"])
+    def test_decisions_hold_for_every_tool(self, tmp_path, monkeypatch, name, action, is_async):
+        class Audited(PermissionManager):
+            def check(self, target, agent_name=None):
+                return super().check(target, agent_name)
+
+            def is_denied(self, tool_name, agent_name=None):
+                return super().is_denied(tool_name, agent_name)
+
+            def resolve_tool_action(self, tool_name, agent_name=None):
+                return super().resolve_tool_action(tool_name, agent_name)
+
+        monkeypatch.chdir(tmp_path)
+        manager = Audited(storage_dir=str(tmp_path / "perm"))
+        manager.load_rules_from_config({name: action})
+        result = self._run(manager, name, is_async)
+        assert result.get("approval_denied" if action == "ask" else "permission_denied") is True
+
+    @pytest.mark.parametrize("name", ["read_file", "send_mail"])
+    @pytest.mark.parametrize("action", [PermissionAction.ASK, PermissionAction.DENY])
+    def test_action_decided_by_the_override_alone(self, tmp_path, monkeypatch, name, action):
+        class Fixed(PermissionManager):
+            def resolve_tool_action(self, tool_name, agent_name=None):
+                return action
+
+        monkeypatch.chdir(tmp_path)
+        assert self._run(Fixed(storage_dir=str(tmp_path / "perm")), name).get("approval_denied") is True
+
+    @pytest.mark.parametrize("name", ["read_file", "send_mail"])
+    @pytest.mark.parametrize("error", [TypeError, RuntimeError])
+    @pytest.mark.parametrize("method", ["check", "is_denied", "resolve_tool_action"])
+    def test_error_never_permits(self, tmp_path, monkeypatch, name, error, method):
+        def fail(self, target, agent_name=None):
+            raise error("no answer")
+
+        monkeypatch.chdir(tmp_path)
+        manager = type("Failing", (PermissionManager,), {method: fail})(storage_dir=str(tmp_path / "perm"))
+        result = self._run(manager, name)
+        assert result.get("approval_denied") or result.get("permission_denied")
+
+    def test_error_for_one_command_never_permits(self, tmp_path):
+        class Failing(PermissionManager):
+            def check(self, target, agent_name=None):
+                if target.startswith("bash:"):
+                    raise RuntimeError("no answer")
+                return super().check(target, agent_name)
+
+        manager = Failing(storage_dir=str(tmp_path))
+        assert manager.is_denied("bash:ls") is False  # does not hide the tool
+        assert manager.is_call_denied(["execute_command", "bash:ls"]) is True
+
+    def test_manager_without_rules_still_permits(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        assert self._run(PermissionManager(storage_dir=str(tmp_path / "perm")), "send_mail") == "RAN"
