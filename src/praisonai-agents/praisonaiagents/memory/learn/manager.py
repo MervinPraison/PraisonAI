@@ -6,7 +6,7 @@ capturing and retrieving learned information.
 """
 
 from typing import Any, Dict, List, Optional
-import logging
+from praisonaiagents._logging import get_logger
 
 from ...config.feature_configs import LearnConfig, LearnScope, LearnBackend
 from .stores import (
@@ -21,7 +21,7 @@ from .stores import (
 )
 from ...llm.model_providers import default_auxiliary_model
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class LearnManager:

@@ -168,13 +168,18 @@ def test_yaml_fork_uses_only_an_existing_session(env, monkeypatch, tmp_path, exi
     monkeypatch.setattr(
         HierarchicalSessionStore, "fork_session", lambda self, sid: forks.append(sid) or "child"
     )
-    monkeypatch.setattr(run_cmd, "_record_session_usage", lambda *args: None)
+    recorded = []
+    monkeypatch.setattr(
+        run_cmd, "_record_session_usage", lambda *args, **kwargs: recorded.append(kwargs)
+    )
     result = CliRunner().invoke(run_cmd.app, ["--no-checkpoint", "--fork", str(agents)])
 
     if exists:
         assert result.exit_code == 0, result.output
         assert forks == ["job"]
         assert executed == ["child"]
+        # YAML agents never write their own totals to the session.
+        assert recorded == [{"agent_saves_totals": False}]
     else:
         assert result.exit_code != 0, result.output
         assert "Session not found: job" in result.output
@@ -290,7 +295,7 @@ def test_yaml_no_save_still_requires_explicitly_existing_session(
     "declaration",
     [
         "run:\n  session_id: job\n  require_existng_session: true\n",
-        "session_id: job\nrun:\n  require_existng_session: true\n",
+        "session_id: root\nrun:\n  session_id: job\n  require_existng_session: true\n",
     ],
 )
 def test_yaml_unknown_nested_session_field_stops_before_credentials(
@@ -508,6 +513,11 @@ def test_explicit_session_creation_persists_and_resumes(monkeypatch, tmp_path, m
 
     monkeypatch.setattr(run_cmd, "_try_attach_runtime", lambda *args, **kwargs: False)
     monkeypatch.setattr(run_cmd, "_maybe_autostart_runtime", lambda *args, **kwargs: None)
+    # Title in this process: a detached one would escape the test's patches.
+    monkeypatch.setattr(
+        "praisonai_code.cli.utils.detached.spawn_detached_python",
+        lambda *args, **kwargs: False,
+    )
     monkeypatch.setattr(
         "praisonai_code.llm.credentials.ensure_configured_or_onboard",
         lambda *args, **kwargs: "gpt-4o-mini",

@@ -1,7 +1,8 @@
 """
 Context command group for PraisonAI CLI.
 
-Provides context management commands:
+Runs context engineering for a repository (``context --url ... --goal ...``)
+and provides context management commands:
 - stats: Show context statistics
 - compact: Manually trigger context compaction
 - export: Export context to file
@@ -24,6 +25,40 @@ _EMPTY_STORE_MESSAGE = (
     "store: it is not populated by agent runs, and a CLI process can never see "
     "another process's store. Nothing was done."
 )
+
+
+@app.callback(invoke_without_command=True)
+def context_callback(
+    ctx: typer.Context,
+    url: str = typer.Option(None, "--url", help="Repository URL for context engineering"),
+    goal: str = typer.Option(None, "--goal", help="Goal for context engineering"),
+    auto_analyze: bool = typer.Option(False, "--auto-analyze", help="Enable automatic analysis"),
+):
+    """Context management, or context engineering for a repository with --url and --goal."""
+    requested = url is not None or goal is not None or auto_analyze
+    if ctx.invoked_subcommand is not None:
+        if requested:
+            ctx.fail("--url, --goal and --auto-analyze cannot be combined with a subcommand.")
+        return
+    if not requested:
+        ctx.fail("Missing command.")
+
+    for name, value in (("--url", url), ("--goal", goal)):
+        # ``--goal --auto-analyze``: Click takes the next option as the value.
+        if value and value.split("=")[0] in ("--url", "--goal", "--auto-analyze"):
+            ctx.fail(f"Option '{name}' requires an argument.")
+
+    from praisonai_code._wrapper_bridge import run_wrapper_command
+
+    # The legacy ``context`` command implements this and reports a missing option.
+    argv = ["context"]
+    if url is not None:
+        argv.append(f"--url={url}")
+    if goal is not None:
+        argv.append(f"--goal={goal}")
+    if auto_analyze:
+        argv.append("--auto-analyze")
+    run_wrapper_command(argv, feature="context")
 
 
 @app.command("show")

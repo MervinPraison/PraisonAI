@@ -351,7 +351,7 @@ class ModelMiddleware:
         try:
             with _hooks(self.failures):
                 response = self.manager.run_after_model(reply)
-        except Exception:
+        except BaseException:  # a cancel too: the reply is paid for
             if raw is not None and unused is not None:
                 with suppress(BudgetExceededError):  # the hook's error ends the turn already
                     unused(raw)

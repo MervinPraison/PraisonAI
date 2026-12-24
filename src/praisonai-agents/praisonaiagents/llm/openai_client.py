@@ -8,7 +8,6 @@ supporting both synchronous and asynchronous operations.
 import os
 import sys as _sys
 import base64
-import logging
 import mimetypes
 import re
 from praisonaiagents._logging import get_logger
@@ -37,7 +36,7 @@ from ..tools.call_executor import _durable_iteration_kwargs
 from .error_classifier import is_hook_failure
 from .model_providers import DEFAULT_MODEL
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # pydantic loads on first use: a plain text task never needs it, and it is a
 # large share of that task's first answer.
@@ -64,12 +63,16 @@ def _responses_error_should_fallback(error: Exception) -> bool:
     Authentication failures (401/403, invalid API key) fail the same way on
     both OpenAI APIs. Falling back only doubles the error and hides the cause.
     An account without credit is refused on both as well. Compatibility and
-    availability failures may still fall back.
+    availability failures may still fall back, and so may a valid key whose
+    permissions leave out this endpoint: they are set per endpoint, so Chat
+    Completions can still be allowed.
     """
-    from .error_classifier import _extract_status_code, _is_billing_error
+    from .error_classifier import _extract_status_code, _is_billing_error, _is_missing_scope_error
 
     if _is_billing_error(error):
         return False
+    if _is_missing_scope_error(error):
+        return True
     status_code = _extract_status_code(error)
     if status_code in (401, 403) or getattr(error, "code", None) == "invalid_api_key":
         return False
