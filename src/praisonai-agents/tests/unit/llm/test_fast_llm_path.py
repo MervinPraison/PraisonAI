@@ -74,6 +74,12 @@ def _both(monkeypatch, transport, script, run):
     return out
 
 
+@pytest.fixture
+def quick_retries(monkeypatch):
+    """The SDK still retries as often, without its half-second back-off."""
+    monkeypatch.setattr("openai._base_client.INITIAL_RETRY_DELAY", 0.001)
+
+
 def _bodies(server):
     return [body for _, _, body in server.requests]
 
@@ -385,7 +391,7 @@ def test_ineligible_calls_go_to_the_sdk(monkeypatch, transport, extra):
     {"ALL_PROXY": "https://127.0.0.1:9"},
     {"SSL_CERT_FILE": "/nonexistent/ca.pem"},
 ])
-def test_sdk_only_environment_goes_to_the_sdk(monkeypatch, transport, env):
+def test_sdk_only_environment_goes_to_the_sdk(monkeypatch, transport, quick_retries, env):
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     _set_mode(monkeypatch, True)
@@ -799,7 +805,7 @@ def test_in_place_list_edits_reach_model_dump_like_the_sdk(monkeypatch, transpor
 
 
 @pytest.mark.parametrize("option,value", [("timeout", "httpx-timeout"), ("max_retries", -1), ("max_retries", 1.5)])
-def test_unsupported_client_options_go_to_the_sdk(monkeypatch, transport, option, value):
+def test_unsupported_client_options_go_to_the_sdk(monkeypatch, transport, quick_retries, option, value):
     if value == "httpx-timeout":
         from openai import _base_client
         value = (getattr(_base_client, "httpx2", None) or _base_client.httpx).Timeout(3.0)
