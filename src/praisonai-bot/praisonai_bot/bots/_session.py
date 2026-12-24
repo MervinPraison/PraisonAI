@@ -2509,9 +2509,13 @@ class BotSessionManager:
                                 # applied a per-user override for this turn.
                                 if _restore_model is not None:
                                     _restore_model()
+                                # cancel_runs_where() takes the entry of a run whose
+                                # answer must not be sent.
+                                _answer_dropped = bool(controller) and (
+                                    self._run_origins.pop(id(controller), None) is None
+                                )
                                 # Clean up active run tracking only if this
                                 # turn's controller is still the registered one.
-                                self._run_origins.pop(id(controller), None)
                                 if (
                                     controller
                                     and self._active_runs.get(storage_key)
@@ -2521,6 +2525,10 @@ class BotSessionManager:
                     finally:
                         if not _deferred_agent_cleanup:
                             agent_lock.release()
+
+                    # The model call that was in flight still returned an answer.
+                    if _answer_dropped:
+                        raise InterruptedError("Run cancelled")
 
                     # Persist outside the agent_lock — it's session-scoped and
                     # the agent is no longer touched. ``route`` keys the shared
@@ -3196,11 +3204,14 @@ class BotSessionManager:
         """Cancel active runs for which ``should_cancel(sender_id, chat_id)`` holds.
 
         The sender is the raw platform id, also when the run is keyed by a
-        linked identity or a profile. Returns how many were cancelled.
+        linked identity or a profile. ``chat()`` raises ``InterruptedError`` for
+        such a run, also when its agent still finishes with an answer. Returns
+        how many were cancelled.
         """
         cancelled = 0
-        for controller, sender_id, chat_id in list(self._run_origins.values()):
+        for key, (controller, sender_id, chat_id) in list(self._run_origins.items()):
             if should_cancel(sender_id, chat_id):
+                self._run_origins.pop(key, None)
                 controller.request(reason)
                 cancelled += 1
         return cancelled

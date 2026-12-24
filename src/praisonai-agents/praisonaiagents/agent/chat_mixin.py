@@ -332,7 +332,8 @@ class _TurnCancelToken:
         if self.timed_out:
             return "timeout"
         if self.stopped:
-            return "run abandoned by caller"
+            reasons = (getattr(s, "reason", None) for s in self._stops if s.is_set())
+            return next(filter(None, reasons), "run abandoned by caller")
         return getattr(self._source, "reason", None)
 
     def check(self) -> None:

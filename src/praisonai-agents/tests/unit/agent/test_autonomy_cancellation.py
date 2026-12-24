@@ -87,7 +87,8 @@ def test_task_cancel_raises_cancelled_error(slow_stub):
         asyncio.run(go())
 
 
-def test_astart_cancel_token_stops_the_iterative_loop(monkeypatch):
+@pytest.mark.parametrize("raises", [False, True])
+def test_astart_cancel_token_stops_the_iterative_loop(raises, monkeypatch):
     """The loop and the turns that it starts both see the caller's token."""
     from praisonaiagents.agent.interrupt import InterruptController
 
@@ -103,12 +104,15 @@ def test_astart_cancel_token_stops_the_iterative_loop(monkeypatch):
         token.request("stop")
         turn = agent._turn_cancel_token(agent.interrupt_controller, explicit=False)
         seen.append(turn is not None and turn.is_set())
+        if raises:
+            turn.check()
         return f"step {len(seen)}"
 
     monkeypatch.setattr(agent, "achat", achat)
     result = asyncio.run(agent.astart("work", stream=True, cancel_token=token))
     assert seen == [True]
     assert result.completion_reason == "interrupted"
+    assert result.output.endswith(": stop")
     assert result.success is False
 
 

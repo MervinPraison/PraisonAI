@@ -26,9 +26,17 @@ class _Pairings:
         return (user_id, platform) in self._paired
 
 
+class _Runs(dict):
+    """Keeps a stopped run, so that one test can judge it under several configs."""
+
+    def pop(self, key, default=None):
+        return self.get(key, default)
+
+
 def _gateway_with_runs(*user_ids, paired=()):
     gw = WebSocketGateway()
     session = BotSessionManager()
+    session._run_origins = _Runs()
     controllers = {}
     for uid in user_ids:
         controllers[uid] = session._active_runs[session._storage_key(uid)] = _Controller()
@@ -374,7 +382,9 @@ def test_live_run_is_judged_by_its_sender_and_chat(
             return gw._stop_revoked_runs(old, new)
         finally:
             release.set()
-            await turn
+            # A stopped run gives no answer, even though its agent finished.
+            (answer,) = await asyncio.gather(turn, return_exceptions=True)
+            assert isinstance(answer, InterruptedError) if expected else answer == "done"
 
     assert asyncio.run(_run()) == expected
     assert session._run_origins == {}
@@ -413,13 +423,15 @@ def test_every_concurrent_run_of_a_removed_user_is_stopped():
             )
         finally:
             release.set()
-            await asyncio.gather(*turns)
+            answers = await asyncio.gather(*turns, return_exceptions=True)
+            assert [type(a) for a in answers] == [InterruptedError] * 2
 
     assert asyncio.run(_run()) == 2
     assert session._run_origins == {}
 
 
-def test_streamed_iterative_autonomy_run_is_stopped(monkeypatch):
+@pytest.mark.parametrize("raises", [False, True])
+def test_streamed_iterative_autonomy_run_is_stopped(raises, monkeypatch):
     """The autonomous loop must see the controller that a reload cancels."""
     from praisonaiagents import Agent
 
@@ -443,13 +455,43 @@ def test_streamed_iterative_autonomy_run_is_stopped(monkeypatch):
             stopped.append(gw._stop_revoked_runs(
                 _cfg(allowed_users=["alice"]), _cfg(allowed_users=["bob"])
             ))
+            if raises:  # as achat() does when it sees the stop itself
+                raise InterruptedError("Agent chat cancelled")
         return f"still working, step {len(turns)}"
 
     monkeypatch.setattr(agent, "achat", _achat)
-    asyncio.run(session.chat(agent, "alice", "hi", stream_callback=lambda event: None))
+    with pytest.raises(InterruptedError):
+        asyncio.run(session.chat(agent, "alice", "hi", stream_callback=lambda event: None))
 
     assert stopped == [1]
     assert len(turns) == 1
+
+
+def test_a_removed_user_does_not_get_the_answer_of_the_stopped_run():
+    from praisonai_bot.bots._failure import failure_reply_text
+    from praisonai_bot.bots.signal import SignalBot
+
+    gw = WebSocketGateway()
+
+    class _Agent:
+        name = "a"
+        chat_history = []
+
+        def chat(self, prompt, **kwargs):
+            # The reload comes during the last model call, which still completes.
+            assert gw._stop_revoked_runs(_signal("+1555"), _signal("+1666")) == 1
+            return "the answer"
+
+    gw._channel_bots["tg"] = bot = SignalBot(agent=_Agent())
+    sent = []
+
+    async def _send(chat_id, text, **kwargs):
+        sent.append(text)
+
+    bot.send_message = _send
+    asyncio.run(bot._handle_envelope({"source": "+1555", "dataMessage": {"message": "hi"}}))
+    assert sent == [failure_reply_text(InterruptedError())]
+    assert not any(bot._session._histories.values())
 
 
 @pytest.mark.parametrize("full_restart", [False, True])
