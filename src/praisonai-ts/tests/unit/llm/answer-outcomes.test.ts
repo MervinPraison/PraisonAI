@@ -7,6 +7,7 @@ jest.unmock('openai');
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { OpenAIService } from '../../../src/llm/openai';
+import { OpenAIProvider } from '../../../src/llm/providers/openai';
 import { AnthropicProvider } from '../../../src/llm/providers/anthropic';
 import { GoogleProvider } from '../../../src/llm/providers/google';
 import { AISDKBackend } from '../../../src/llm/providers/ai-sdk/backend';
@@ -136,6 +137,7 @@ const PATHS: Array<[string, Run]> = [
       undefined, undefined, undefined, signal);
     return { text, finishReason };
   }],
+  ['OpenAIProvider', fromChunks(() => new OpenAIProvider('gpt-4o-mini', { apiKey: 'test', baseUrl: `${origin}/v1` }))],
   ['AnthropicProvider', fromChunks(() => new AnthropicProvider('claude-x', { apiKey: 'test', baseUrl: origin }))],
   ['GoogleProvider', fromChunks(() => new GoogleProvider('gemini-x', { apiKey: 'test', baseUrl: `${origin}/v1beta` }))],
   ['AISDKBackend', fromChunks(() => new AISDKBackend('anthropic/claude-x', {
@@ -209,7 +211,7 @@ describe('opening a stream', () => {
       real(fn, ms !== undefined && ms >= 500 && ms < 30000 ? 1 : ms, ...(args as []))) as typeof setTimeout);
   };
 
-  it.each(PATHS.filter(([name]) => name.endsWith('Provider')))('%s retries a failed open', async (_name, run) => {
+  it.each(PATHS.filter(([name]) => name === 'AnthropicProvider' || name === 'GoogleProvider'))('%s retries a failed open', async (_name, run) => {
     quickTimers();
     mode = 'http500';
     failuresLeft = 2;

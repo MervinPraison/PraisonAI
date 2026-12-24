@@ -8,11 +8,14 @@ import { buildOpenAIClientOptions, resolveOpenAIApiKey } from '../openaiClientOp
 import {
   openaiSamplingParams,
   openaiTokenLimitParam,
+  assertChatToolsSupported,
   isUnverifiedStreamError,
   warnUnverifiedStreamFallback,
 } from '../openai';
 import { isSchemaObject, toJsonSchema } from '../../schema/to-json-schema';
 import { BaseProvider } from './base';
+import { checkModelRequest } from '../../model-harness/guard';
+import { cutObjectError, readStreamChunk, untilFinished } from '../answer-outcome';
 import type {
   ProviderConfig,
   GenerateTextOptions,
@@ -47,6 +50,7 @@ export class OpenAIProvider extends BaseProvider {
   async generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
     return this.withRetry(async () => {
       const tools = options.tools ? this.formatTools(options.tools) : undefined;
+      if (tools?.length) assertChatToolsSupported(this.modelId, this.client.baseURL);
       const hasCustomSampling =
         options.topP !== undefined ||
         options.frequencyPenalty !== undefined ||
@@ -99,15 +103,17 @@ export class OpenAIProvider extends BaseProvider {
         finishReason: this.mapFinishReason(choice.finish_reason),
         raw: response,
       };
-    });
+    }, undefined, options.signal);
   }
 
   async streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>> {
     const self = this;
     
-    return {
+    return untilFinished<StreamChunk>({
       async *[Symbol.asyncIterator]() {
+        checkModelRequest(self.modelId);
         const tools = options.tools ? self.formatTools(options.tools) : undefined;
+        if (tools?.length) assertChatToolsSupported(self.modelId, self.client.baseURL);
         let stream: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
         try {
           stream = await self.client.chat.completions.create({
@@ -149,7 +155,7 @@ export class OpenAIProvider extends BaseProvider {
         let latestUsage: StreamChunk['usage'];
         
         for await (const chunk of stream) {
-          const delta = chunk.choices[0]?.delta;
+          const delta = chunk.choices?.[0]?.delta;
           
           if (delta?.content) {
             if (options.onToken) {
@@ -215,7 +221,7 @@ export class OpenAIProvider extends BaseProvider {
         }
         if (!usageSent && latestUsage) yield { usage: latestUsage };
       },
-    };
+    }, readStreamChunk, options.signal);
   }
 
   async generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
@@ -239,6 +245,7 @@ export class OpenAIProvider extends BaseProvider {
 
       const choice = response.choices[0];
       const content = choice.message.content || '{}';
+      if (choice.finish_reason === 'length') throw cutObjectError(choice.message.content || '');
       
       let parsed: T;
       try {
@@ -256,7 +263,7 @@ export class OpenAIProvider extends BaseProvider {
         },
         raw: response,
       };
-    });
+    }, undefined, options.signal);
   }
 
   protected formatMessages(messages: Message[]): ChatCompletionMessageParam[] {

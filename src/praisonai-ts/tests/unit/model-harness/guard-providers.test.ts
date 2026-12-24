@@ -12,6 +12,7 @@ import { AnthropicProvider } from '../../../src/llm/providers/anthropic';
 import { GoogleProvider } from '../../../src/llm/providers/google';
 import { AISDKBackend } from '../../../src/llm/providers/ai-sdk/backend';
 import { embed, embedMany } from '../../../src/llm/embeddings';
+import { BaseLLM } from '../../../src/llm';
 import { Agent } from '../../../src/agent/simple';
 import type { LLMProvider } from '../../../src/llm/providers/types';
 
@@ -30,6 +31,8 @@ const google = () => new GoogleProvider('gemini-x', { apiKey: 'test', baseUrl: o
 const aiSdk = () => new AISDKBackend('anthropic/claude-x', { providers: { anthropic: { apiKey: 'test', baseURL: origin } } });
 const openai = () => new OpenAIProvider('gpt-4o-mini', { apiKey: 'test', baseUrl: `${origin}/v1` });
 
+const llm = () => new BaseLLM({ model: 'gpt-4o-mini', apiKey: 'test', baseURL: `${origin}/v1` });
+
 const providerCalls = (name: string, make: () => LLMProvider): Array<[string, () => Promise<unknown>]> => [
   [`${name}.generateText`, () => make().generateText({ messages })],
   [`${name}.streamText`, async () => drain(await make().streamText({ messages }))],
@@ -46,8 +49,9 @@ const CALLS: Array<[string, () => Promise<unknown>]> = [
   ...providerCalls('AnthropicProvider', anthropic),
   ...providerCalls('GoogleProvider', google),
   ...providerCalls('AISDKBackend', aiSdk),
-  // OpenAIProvider.streamText opens its own request; see its own tests.
-  ...providerCalls('OpenAIProvider', openai).filter(([name]) => !name.endsWith('streamText')),
+  ...providerCalls('OpenAIProvider', openai),
+  ['BaseLLM.generate', () => llm().generate('hi')],
+  ['BaseLLM.generateStream', async () => drain(llm().generateStream('hi'))],
   ...(['ai-sdk', 'native', 'auto'] as const).flatMap((backend): Array<[string, () => Promise<unknown>]> => [
     [`embed (${backend})`, () => embed('hi', { backend })],
     [`embedMany (${backend})`, () => embedMany(['hi'], { backend })],

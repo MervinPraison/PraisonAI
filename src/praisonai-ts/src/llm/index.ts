@@ -23,6 +23,8 @@ import OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 import { buildOpenAIClientOptions, resolveOpenAIApiKey } from './openaiClientOptions';
 import { openaiSamplingParams, openaiTokenLimitParam } from './openai';
+import { checkModelRequest } from '../model-harness/guard';
+import { untilFinished } from './answer-outcome';
 import { FunctionTool, type ToolConfig, type ToolContext } from '../tools/decorator';
 import { timerDelay } from '../utils/timers';
 
@@ -855,6 +857,7 @@ export class BaseLLM implements LLM {
    * request is made once (the OpenAI SDK's own transport retries still apply).
    */
   protected async completion(body: Record<string, unknown>, signal?: AbortSignal): Promise<any> {
+    checkModelRequest(String(body.model ?? this.config.model));
     const options = this.buildRequestOptions(signal);
     const manager = this.config.failoverManager;
     let active = this.startingProfile();
@@ -957,7 +960,11 @@ export class BaseLLM implements LLM {
     const messages = this.buildMessages(prompt, options);
     const body = { ...this.buildRequestParams(messages), stream: true };
     const stream: any = await this.completion(body, options?.signal);
-    for await (const chunk of stream) {
+    const chunks = untilFinished(stream as AsyncIterable<any>, (chunk) => {
+      const choice = chunk?.choices?.[0];
+      return { text: choice?.delta?.content, finished: choice?.finish_reason || (!choice && chunk?.usage) };
+    }, options?.signal);
+    for await (const chunk of chunks) {
       const token = chunk?.choices?.[0]?.delta?.content;
       if (token) yield token;
     }
