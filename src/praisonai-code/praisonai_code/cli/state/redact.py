@@ -96,6 +96,10 @@ _SEPARATOR = re.compile(r"[\s,;:)\]}>|&`'\"\\]|\.(?:\s|\Z)|\Z")
 _BEFORE_OPENER = re.compile(r"[\s,(\[{<]")
 _REST = re.compile(r"[^\r\n]*")
 _LAST_LINE = re.compile(r'\\.|"')
+# A quote that may open a phrase inside a value, as in ``split(" ")``, and one that
+# opens a value or a word after it, as in ``name="x"`` or ``and "x"``.
+_INNER = re.compile(r'(?:(?<=[(\[{<,=:+])|(?<=\S[ ]))"')
+_NEXT = re.compile(r'(?<=[=:])"|"(?=[\w"/$])')
 _MIN_VALUE = 8
 
 # Extra high-signal shapes only masked under ``strict`` — broader by design, so
@@ -255,6 +259,14 @@ def _pattern_spans(
     return spans
 
 
+def _opens_phrase(text: str, quotes: List[int], i: int) -> bool:
+    """Whether the quote that ends at ``quotes[i]`` opens a phrase that the next one closes."""
+    if i + 1 == len(quotes):
+        return False
+    start, end = quotes[i] - 1, quotes[i + 1] - 1
+    return end == start + 1 or bool(_INNER.match(text, start) and not _NEXT.match(text, end))
+
+
 def _lines_spans(text: str) -> List[Tuple[int, int, str]]:
     """Return the pairs with a value in double quotes that goes over more than one line."""
     spans: List[Tuple[int, int, str]] = []
@@ -271,15 +283,18 @@ def _lines_spans(text: str) -> List[Tuple[int, int, str]]:
         # A quote before a word opens a pair inside the value, as in ``a "b" c"``.
         rest = _REST.match(text, match.end()).end()
         quotes = [match.end(), *(m.end() for m in _LAST_LINE.finditer(text, match.end(), rest) if m[0] == '"')]
-        i = next((i for i in range(0, len(quotes), 2) if _SEPARATOR.match(text, quotes[i])), None)
-        if i is None:
+        ends = [i for i in range(0, len(quotes), 2) if _SEPARATOR.match(text, quotes[i])]
+        if not ends:
             continue
+        i = ends[0]
         # In ``name=" x"`` the quote opens a value of its own, unless the next one does.
         after = quotes[i + 1:]
         if len(after) % 2 and text[quotes[i] - 2] in "=:" and text[after[0] - 2] not in "=:":
             continue
-        spans.append((match.start(), quotes[i], "secret"))
         pos = quotes[i]
+        # A quote that opens a phrase inside the value is its end only if no later one is.
+        i = next((i for i in ends if not _opens_phrase(text, quotes, i)), i)
+        spans.append((match.start(), quotes[i], "secret"))
     return spans
 
 

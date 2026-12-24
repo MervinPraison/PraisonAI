@@ -467,6 +467,15 @@ def test_long_quoted_values_are_scanned_in_linear_time(unit):
     ('password="hunter\nHe said "hi" to all" done name="x"', '[redacted:secret:1] done name="x"'),
     ('password="correct horse\nbattery staple=" label="public\nnote"', '[redacted:secret:1] label="public\nnote"'),
     ('secret_key="MIIBhunter\nabcdefg=" done', "[redacted:secret:1] done"),
+    *[(f'password="hunter\n{inner} now" done', "[redacted:secret:1] done") for inner in (
+        'replace("hi", "")', 'replace("", "hi")', 'split(" ")', 'split(",")', 'f(", ".join(x))', 'say ""hi""',
+        'a+" "+b', 'split(" ") key=" x"',
+    )],
+    *[(f'password="hunter\nnotes{after}', f"[redacted:secret:1]{after[after.index('"') + 1:]}") for after in (
+        '" + "" + "b"', '", " ", ""', '"; f("a", "")', '\n  ", " ", "x"', ' " name="x"', ' " and "x"',
+        '=" name="x"', '=", ""', '" if x else ""', '", sep=" ", end=""',
+    )],
+    ('password="hunter\nsplit("", a) token="\nother secret text\n" done', "[redacted:secret:1] done"),
     ('password="hunter\nnotes" name="x"', '[redacted:secret:1] name="x"'),
     *[(text, text) for text in (
         'token="abcdefg\nuser=" bob"',
