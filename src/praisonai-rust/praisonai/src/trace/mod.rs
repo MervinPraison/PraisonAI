@@ -744,9 +744,11 @@ impl ContextTraceSinkProtocol for ContextListSink {
 const REDACTED: &str = "[REDACTED]";
 
 /// Names whose values are secret. Same list as the Python SDK's trace, except
-/// that `auth` must be a whole word, so that `author` is kept.
+/// that `auth` must be a whole word, so that `author` is kept. The boundary is
+/// an ASCII one: a Unicode `\b` makes the regex engine about 90 times slower on
+/// text with a single other character in it.
 const SECRET_NAMES: &str = "api[_ -]?key|secret|private[_ -]?key|passwd|password|pwd|token|bearer\
-    |authorization|\\bauth\\b|cookie|session|credential|connection[_ -]?string|database_url|db_?url\
+    |authorization|(?-u:\\b)auth(?-u:\\b)|cookie|session|credential|connection[_ -]?string|database_url|db_?url\
     |db_pass|azure_key|gcp_key";
 
 struct Redactor {
@@ -1265,6 +1267,16 @@ mod tests {
         let mut raw = ContextTraceEmitter::with_list_sink().with_redaction(false);
         raw.tool_start("http", args.clone());
         assert_eq!(raw.events()[0].input, Some(args));
+    }
+
+    #[test]
+    fn auth_is_found_as_a_word_beside_any_script() {
+        for text in ["“auth: x9”", "é auth=x9", "éauth=x9", "Auth: Bearer x9", "auth: x9 é"] {
+            assert!(!redact_text(text).contains("x9"), "{text}");
+        }
+        for text in ["author=x9", "é author: x9", "oauth=x9"] {
+            assert_eq!(redact_text(text), text);
+        }
     }
 
     #[tokio::test]
