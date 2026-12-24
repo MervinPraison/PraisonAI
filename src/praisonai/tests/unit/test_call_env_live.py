@@ -39,6 +39,7 @@ def test_call_server_env_file_sets_settings_but_not_operator_switches(tmp_path, 
     for name in names:
         monkeypatch.setenv(name, "x")  # so that monkeypatch removes what the file sets
         monkeypatch.delenv(name)
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
     (tmp_path / ".env").write_text(
         "PRAISONAI_TEST_DOTENV_SENTINEL=loaded\nPRAISONAI_CALL_AUTH=disabled\nPRAISONAI_HOME=.\n")
     monkeypatch.chdir(tmp_path)

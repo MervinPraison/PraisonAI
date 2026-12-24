@@ -1,23 +1,64 @@
 """Code that uses litellm applies the project ``.env`` rule before litellm loads a file."""
 
+import ast
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 import praisonai_code
 
-_IMPORT = re.compile(r"^\s*(?:import litellm\b|from litellm\b)|__import__\(\"litellm\"\)", re.M)
+_RULE = ("praisonaiagents.agent", "praisonaiagents.llm")  # importing either one installs the rule
+_BLOCKS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.If, ast.ExceptHandler)  # an import inside counts only there
 
 
-def test_every_module_that_imports_litellm_applies_the_rule():
+def _check(text, ruled=False):
+    """Functions of ``text`` that import litellm before one of ``_RULE``, and whether the module itself has the rule."""
+    early = set()
+
+    def visit(node, ruled, place):
+        before, names = ruled, []
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            names = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+        elif isinstance(node, ast.Call) and node.args and ast.unparse(node.func).endswith(("__import__", "import_module")):
+            names = [str(getattr(node.args[0], "value", ""))]
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            place = node.name
+        for name in names:
+            if name.split(".")[0] == "litellm" and not ruled:
+                early.add(place)
+            ruled = ruled or ".".join(name.split(".")[:2]) in _RULE
+        for child in ast.iter_child_nodes(node):
+            ruled = visit(child, ruled, place)
+        return before if isinstance(node, _BLOCKS) else ruled
+
+    return early, visit(ast.parse(text), ruled, "module")
+
+
+@pytest.mark.parametrize("body,early", [
+    ("import praisonaiagents.agent\n    import litellm", set()),
+    ("from praisonaiagents.llm import LLM\n    from litellm import completion", set()),
+    ("import litellm\n    import praisonaiagents.agent", {"f"}),
+    ("if x:\n        import praisonaiagents.agent\n    __import__('litellm')", {"f"}),
+    ("pass  # import praisonaiagents.agent\ndef g():\n    import litellm", {"g"}),
+    ("import praisonaiagents.agent\ndef g():\n    import litellm", {"g"}),
+])
+def test_the_check_looks_at_the_order_in_one_function(body, early):
+    assert _check(f"def f():\n    {body}\n")[0] == early
+
+
+#: Both call ``check_dependencies()`` first, which imports the two in the right order.
+_EXEMPT = {("cli/features/image.py", "describe_image"), ("cli/features/image.py", "describe_multiple_images")}
+
+
+def test_every_litellm_import_comes_after_the_rule():
     root = Path(praisonai_code.__file__).parent
-    texts = {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8") for p in root.rglob("*.py")}
-    users = {name for name, text in texts.items() if _IMPORT.search(text)}
-    assert {"llm/catalogue.py"} <= users
-    assert not [name for name in sorted(users) if "import praisonaiagents.agent " not in texts[name]
-                and name != "cli/features/benchmark.py"]
+    assert {(path.relative_to(root).as_posix(), place) for path in root.rglob("*.py")
+            for place in _check(path.read_text(encoding="utf-8"))[0]} == _EXEMPT
 
 
 def test_the_model_catalogue_follows_the_project_env_rule(tmp_path):
@@ -33,7 +74,8 @@ def test_the_model_catalogue_follows_the_project_env_rule(tmp_path):
                       "from praisonai_code.llm.catalogue import ModelCatalogue\n"
                       "assert ModelCatalogue(Path(sys.argv[1]) / 'cache')._load_from_litellm()\n"
                       "print([os.environ.get(n) for n in ('PLAIN', 'PRAISONAI_AUTO_APPROVE')])\n")
-    env = {n: v for n, v in os.environ.items() if n not in ("PRAISONAI_AUTO_APPROVE", "LITELLM_MODE", "PLAIN")}
+    env = {n: v for n, v in os.environ.items()
+           if n not in ("PRAISONAI_AUTO_APPROVE", "LITELLM_MODE", "PLAIN", "PYTHON_DOTENV_DISABLED")}
     env.update(HOME=str(tmp_path / "home"), PYTHONPATH=os.pathsep.join(filter(None, sys.path)))
     out = subprocess.run([sys.executable, str(script), str(package.parent)],
                          text=True, capture_output=True, env=env, cwd=tmp_path)

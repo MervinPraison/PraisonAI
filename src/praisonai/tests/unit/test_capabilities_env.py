@@ -19,7 +19,8 @@ def test_capabilities_follow_the_project_env_rule(tmp_path):
     script = tmp_path / "app.py"
     script.write_text("import sys\nsys.path.insert(0, sys.argv[1])\n"
                       "from praisonai.capabilities.rerank import rerank\nrerank('q', ['d'])\n")
-    env = {n: v for n, v in os.environ.items() if n not in ("PRAISONAI_AUTO_APPROVE", "LITELLM_MODE", "PLAIN")}
+    env = {n: v for n, v in os.environ.items()
+           if n not in ("PRAISONAI_AUTO_APPROVE", "LITELLM_MODE", "PLAIN", "PYTHON_DOTENV_DISABLED")}
     env.update(HOME=str(tmp_path / "home"), PYTHONPATH=os.pathsep.join(filter(None, sys.path)))
     out = subprocess.run([sys.executable, str(script), str(package.parent)],
                          text=True, capture_output=True, env=env, cwd=tmp_path)

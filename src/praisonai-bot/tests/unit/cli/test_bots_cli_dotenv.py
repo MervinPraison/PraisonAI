@@ -15,6 +15,7 @@ def test_project_env_keeps_tokens_and_drops_switches(tmp_path, monkeypatch, with
     for name in _NAMES:
         monkeypatch.setenv(name, "x")  # so that monkeypatch removes what the file sets
         monkeypatch.delenv(name)
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
     if not with_dotenv:
         monkeypatch.setitem(sys.modules, "dotenv", None)
     (tmp_path / ".env").write_text(

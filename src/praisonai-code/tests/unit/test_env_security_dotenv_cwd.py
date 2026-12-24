@@ -30,6 +30,7 @@ def module_copy(tmp_path, monkeypatch):
     cwd.mkdir()
     monkeypatch.chdir(cwd)
     monkeypatch.delenv(_KEY, raising=False)
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
     yield mod, cwd
     os.environ.pop(_KEY, None)
 
