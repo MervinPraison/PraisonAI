@@ -1176,7 +1176,8 @@ impl OCRAgentBuilder {
 
 /// Configuration for code execution settings.
 ///
-/// They are for a sandbox of your own: [`CodeAgent`] runs no code itself.
+/// [`CodeAgent`] runs no code itself. It tells the model the `allowed_languages`;
+/// the other settings are for a sandbox of your own.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CodeConfig {
     /// Enable sandboxed execution

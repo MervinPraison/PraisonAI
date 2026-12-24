@@ -63,7 +63,8 @@ use crate::tools::ToolDefinition;
 ///
 /// [`model`](LlmProvider::model) is always the model of the first provider,
 /// also while another one answers. Prompts are sized by it, so a backup with a
-/// smaller context window can fail with `ContextLength`.
+/// smaller context window can fail with `ContextLength`. If providers take turns,
+/// put the one with the smallest window first.
 pub struct FailoverProvider {
     model: String,
     providers: Vec<(String, Arc<dyn LlmProvider>)>,
@@ -182,12 +183,14 @@ impl FailoverProvider {
         providers: Vec<(String, Arc<dyn LlmProvider>)>,
     ) -> Result<Self> {
         manager.config.validate()?;
-        // Both lists are in order of priority.
+        // Both lists are in the same order. That is not always the order of
+        // priority, which may have been changed through `get_profile_mut`.
         let first = manager
             .list_profiles()
             .iter()
             .zip(&providers)
-            .find(|(profile, _)| profile.status != ProviderStatus::Disabled);
+            .filter(|(profile, _)| profile.status != ProviderStatus::Disabled)
+            .min_by_key(|(profile, _)| profile.priority);
         let Some((_, (_, first))) = first else {
             return Err(Error::config(
                 "failover needs at least one enabled provider",
@@ -835,6 +838,18 @@ mod tests {
         off.status = ProviderStatus::Disabled;
         assert!(build(off).is_err());
         assert!(build(AuthProfile::new("a", "OpenAI", "k")).is_ok());
+    }
+
+    #[test]
+    fn the_model_is_that_of_the_best_priority() {
+        let mut manager = FailoverManager::default();
+        for (name, priority) in [("small", 1), ("big", 2)] {
+            let profile = AuthProfile::new(name, "openai", "k").model(name);
+            manager.add_profile(profile.priority(priority));
+        }
+        manager.get_profile_mut("big").unwrap().priority = 0;
+        let pool = FailoverProvider::from_profiles(manager, LlmConfig::new("m")).unwrap();
+        assert_eq!(pool.model(), "big");
     }
 
     /// Told by the key that each asks for, so nothing is sent.

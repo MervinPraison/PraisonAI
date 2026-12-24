@@ -271,7 +271,7 @@ pub struct LlmConfig {
     /// OpenAI itself through Chat Completions.
     ///
     /// A user and password in the URL are sent only if there is no API key at all,
-    /// see [`api_key`](Self::api_key).
+    /// see [`api_key`](Self::api_key). [`GeminiProvider`] sends both.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     /// Temperature (0.0 - 2.0)
@@ -449,8 +449,9 @@ impl LlmConfig {
     }
 
     /// Set the temperature. Claude refuses one other than 1. OpenAI's reasoning
-    /// models take one only with the reasoning effort "none", else a warning is
-    /// logged; `gpt-6-luna` stops reasoning for it, unless an effort is set.
+    /// models take none while they reason, and a warning is logged. GPT-5.1 and
+    /// later take one with the reasoning effort "none", which `gpt-6-luna` gets by
+    /// itself for a temperature, unless an effort is set.
     pub fn temperature(mut self, temp: f32) -> Self {
         self.temperature = temp;
         self.temperature_explicit = true;

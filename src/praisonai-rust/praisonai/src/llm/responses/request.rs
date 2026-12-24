@@ -464,6 +464,12 @@ mod tests {
                 (Some(0.5), Some("none")),
             ),
             ("ft:o4-mini:org::id", (Some(0.5), None), (None, None)),
+            ("o3", (Some(0.5), Some("none")), (None, Some("none"))),
+            (
+                "gpt-5-mini",
+                (Some(0.5), Some("none")),
+                (None, Some("none")),
+            ),
         ] {
             let mut config = config(model, OFFICIAL);
             if let Some(temperature) = set.0 {

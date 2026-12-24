@@ -188,7 +188,7 @@ impl OpenAiProvider {
     ///
     /// Reasoning models (the `gpt-5`, `gpt-6`, `o1`, `o3` and `o4` families, but not
     /// `gpt-5-chat`) use `max_completion_tokens` instead of `max_tokens` and reject
-    /// `temperature` unless they are run with `reasoning_effort = "none"`.
+    /// `temperature`, except from GPT-5.1 on with `reasoning_effort = "none"`.
     pub fn build_request_body(
         &self,
         messages: &[Message],
@@ -202,6 +202,8 @@ impl OpenAiProvider {
 struct Family {
     is_luna: bool,
     is_reasoning: bool,
+    /// Whether it accepts the effort "none", which turns reasoning off.
+    can_stop_reasoning: bool,
     /// Known not to reason. For an unknown model both are false.
     never_reasons: bool,
 }
@@ -217,6 +219,8 @@ impl Family {
         Self {
             is_luna: in_family(bare, "gpt-6-luna"),
             is_reasoning: is_one_of(&["gpt-5", "gpt-6", "o1", "o3", "o4"]) && !never_reasons,
+            // Not `gpt-5` itself, `gpt-5-mini` and so on.
+            can_stop_reasoning: bare.starts_with("gpt-5.") || in_family(bare, "gpt-6"),
             never_reasons,
         }
     }
@@ -228,12 +232,12 @@ pub(super) fn never_reasons(model: &str) -> bool {
 }
 
 /// Whether OpenAI's `config.model` accepts a temperature that somebody sets.
-/// Reasoning models take one only with the effort "none". `gpt-6-luna` gets that
-/// by itself for a temperature, unless an effort is set.
+/// Reasoning models take one only with the effort "none", which GPT-5.1 and later
+/// know. `gpt-6-luna` gets it by itself for a temperature, unless an effort is set.
 pub(super) fn takes_temperature(config: &LlmConfig) -> bool {
     let family = Family::of(&config.model);
     match config.reasoning_effort.as_deref() {
-        Some("none") => true,
+        Some("none") => !family.is_reasoning || family.can_stop_reasoning,
         None => !family.is_reasoning || family.is_luna,
         Some(_) => !family.is_reasoning,
     }
@@ -244,7 +248,7 @@ pub(super) fn warn_if_temperature_is_ignored(config: &LlmConfig) {
     if config.has_custom_temperature() && !takes_temperature(config) {
         tracing::warn!(
             model = config.model,
-            "the temperature {} has no effect, because this model takes one only with the reasoning effort \"none\"",
+            "the temperature {} has no effect, because this model takes none while it reasons",
             config.temperature
         );
     }

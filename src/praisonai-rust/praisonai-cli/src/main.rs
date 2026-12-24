@@ -134,7 +134,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         output::note(error.to_string()).await;
         return Ok(ExitCode::from(2));
     }
-    if command.is_some() && !prompt.is_empty() {
+    if command.is_some() && prompt.iter().any(|word| !word.is_empty()) {
         let message = "there is text before the subcommand; put a whole prompt in quotes";
         let error = Cli::command().error(ErrorKind::ArgumentConflict, message);
         output::note(error.to_string()).await;

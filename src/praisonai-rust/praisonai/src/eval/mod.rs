@@ -309,7 +309,7 @@ pub trait Evaluator {
     fn evaluate(&self) -> Self::Result;
 }
 
-/// Configuration for evaluators of your own. Those of this crate do not read it.
+/// Configuration for evaluators. Those of this crate use only the threshold.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvaluatorConfig {
     /// Passing threshold

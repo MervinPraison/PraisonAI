@@ -6,7 +6,7 @@ For the crates `praisonai`, `praisonai-derive` and `praisonai-cli`.
 
 Fixed:
 
-- OpenAI's reasoning models get the temperature that you set together with the reasoning effort `"none"`: OpenAI takes both. Before, only `gpt-6-luna` got it.
+- GPT-5.1 and later get the temperature that you set together with the reasoning effort `"none"`: OpenAI takes both. Before, only `gpt-6-luna` got it.
 - A temperature that has no effect is logged as a warning when the provider is made. OpenAI's reasoning models (`o3`, `gpt-5.4`, ...) take none while they reason, and neither does `gpt-6-luna` with an effort other than `"none"`. Before, it was left out without a word.
 - An `LlmConfig` that was saved and loaded again remembers that its temperature was set. Before, a chosen 0.7 became the default.
 - `rotate_on_success` works in `FailoverProvider::with_config`, and a priority that is changed with `get_profile_mut` counts.
@@ -14,14 +14,14 @@ Fixed:
 - The target of a handoff sees the source agent as the input filters leave it. A filter that clears `source_agent` hides the name.
 - `TaskOutput::tokens_used` is filled in.
 - `AGUIEvent::with("runId", ...)` sets the run ID instead of writing it twice.
-- `praisonai-rust some words chat` stops with exit code 2. Before, the words in front of a subcommand were dropped.
+- `praisonai-rust some words -v chat` stops with exit code 2. Before, the text in front of the subcommand was dropped.
 - A hierarchical team whose manager has the name of one of its agents fails with `Error::Config`, which says so. It was a handoff cycle error.
 
-New warnings in the log, for settings that have no effect: `memory` and `memory_config` beside `with_memory`; a second call of `input_guardrails` or `output_guardrails`, which replaces the first; a policy rule without a pattern and keywords; HTTP headers for a stdio MCP server, and environment variables for an HTTP one; a tool added to an MCP server that is already running.
+New warnings in the log, for settings that have no effect: `memory` and `memory_config` beside `with_memory`; a second call of `input_guardrails` or `output_guardrails`, which replaces the first; a policy rule that matches nothing, as it has no pattern and no keywords; HTTP headers for a stdio MCP server, and environment variables for an HTTP one; a tool added to an MCP server that is already running.
 
 Documentation:
 
-- Options that this crate only stores say so, among them most of `config`, `presets` and `parity`.
+- Options that this crate only stores say so, among them most of `config`, the `presets`, and parts of `parity`.
 - The documentation says that failover does not enforce `rate_limit_rpm` and `rate_limit_tpm`, and that `#[tool(name = "find")]` makes a `FindTool`.
 
 ## 0.5.0

@@ -1,7 +1,8 @@
 //! Preset configurations for PraisonAI
 //!
 //! This module provides preset configurations that match the Python SDK's presets.py.
-//! Presets allow users to configure features using simple string names.
+//! Presets allow users to configure features using simple string names. They
+//! hold settings only: agents do not read them.
 //!
 //! # Example
 //!

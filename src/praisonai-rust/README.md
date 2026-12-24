@@ -191,9 +191,9 @@ permission for Responses (`api.responses.write`).
 `gpt-6-luna` reasons beside tools too, at its default effort (`medium`), as in the
 Python SDK. Earlier versions of this crate turned that off, which at OpenAI now
 happens only if you set a temperature. An `OpenAiProvider`, which uses Chat
-Completions, still does so beside tools. It takes longer and uses more tokens. Reasoning counts
-towards `max_tokens`: a small limit can be used up before there is any text. The
-run then ends with the finish reason `length` and an empty text.
+Completions, still does so beside tools. Reasoning takes longer and uses more
+tokens, which count towards `max_tokens`: a small limit can be used up before there
+is any text. The run then ends with the finish reason `length` and an empty text.
 `.reasoning_effort("none")` turns reasoning off.
 
 The reasoning that goes back with a tool call is encrypted and can be long. It

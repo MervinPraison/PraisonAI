@@ -241,7 +241,8 @@ impl SecurityConfig {
         self
     }
 
-    /// Add allowed path of a program. Only for stdio.
+    /// Add allowed path. It cannot be enforced: a stdio server with any other than
+    /// `*` is refused, and HTTP does not use it.
     pub fn allowed_path(mut self, path: impl Into<String>) -> Self {
         self.allowed_paths.push(path.into());
         self

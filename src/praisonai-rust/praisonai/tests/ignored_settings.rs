@@ -47,6 +47,8 @@ fn an_ignored_temperature_gives_one_warning() {
     };
     for (model, effort, expected) in [
         ("o3", None, 1),
+        ("o3", Some("none"), 1),
+        ("gpt-5-mini", Some("none"), 1),
         ("gpt-5.4", None, 1),
         ("gpt-5.4", Some("none"), 0),
         ("gpt-6-luna", Some("low"), 1),

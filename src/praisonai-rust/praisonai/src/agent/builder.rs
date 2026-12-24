@@ -165,8 +165,9 @@ impl AgentBuilder {
     }
 
     /// Set the temperature. Claude refuses one other than 1. OpenAI's reasoning
-    /// models take one only with the reasoning effort "none", else a warning is
-    /// logged; `gpt-6-luna` stops reasoning for it, unless an effort is set.
+    /// models take none while they reason, and a warning is logged. GPT-5.1 and
+    /// later take one with the reasoning effort "none", which `gpt-6-luna` gets by
+    /// itself for a temperature, unless an effort is set.
     pub fn temperature(mut self, temp: f32) -> Self {
         self.llm_config.temperature = temp;
         self.llm_config.temperature_explicit = true;
