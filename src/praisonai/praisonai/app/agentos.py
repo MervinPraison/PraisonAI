@@ -87,6 +87,9 @@ class AgentOS:
             security: Optional security policy (``bool``, ``SecurityConfig``,
                 or dict). Scoped to this ``AgentOS`` instance via a private
                 ``HookRegistry``; never mutates the process-global registry.
+                Injection defense checks every incoming message, and tool
+                inputs of ``agents``. The audit log covers tools of ``agents``.
+                Tools run by teams, flows and handoff targets get neither.
             **kwargs: Additional configuration passed to AgentOSConfig
         """
         self.name = name
@@ -117,7 +120,6 @@ class AgentOS:
             InjectionDefense,
             ThreatLevel,
             enable_audit_log,
-            enable_injection_defense,
             resolve_security_config,
         )
 
@@ -126,22 +128,19 @@ class AgentOS:
             return
         self.security = cfg
 
-        from praisonaiagents.hooks import HookRegistry
+        from praisonaiagents.hooks import HookEvent, HookRegistry
+        from praisonai.api.agent_invoke import _supports_session_isolation
 
         registry = HookRegistry()
         if cfg.injection_defense:
-            threshold = ThreatLevel(cfg._resolved_threshold())
-            patterns = cfg.extra_patterns or None
-            enable_injection_defense(
-                extra_patterns=patterns,
-                block_threshold=threshold,
-                trusted_sources=cfg.trusted_sources,
-                registry=registry,
-            )
+            # Messages are scanned on arrival, so only tool inputs need a hook.
             self._injection_defense = InjectionDefense(
-                extra_patterns=patterns,
-                block_threshold=threshold,
+                extra_patterns=cfg.extra_patterns,
+                block_threshold=ThreatLevel(cfg._resolved_threshold()),
                 trusted_sources=cfg.trusted_sources,
+            )
+            registry.register_function(
+                HookEvent.BEFORE_TOOL, self._injection_defense.create_hook()
             )
         if cfg.audit_enabled:
             enable_audit_log(
@@ -151,10 +150,26 @@ class AgentOS:
             )
         self._security_registry = registry
 
-    def _check_input_security(self, message: str) -> Optional[str]:
+        uncovered = [a for a in self.agents if not _supports_session_isolation(a)]
+        uncovered += [*self.teams, *self.flows]
+        if uncovered:
+            import logging
+            logging.getLogger(__name__).warning(
+                "AgentOS security= does not check or log the tool calls of: %s",
+                ", ".join(str(getattr(t, "name", None) or type(t).__name__) for t in uncovered),
+            )
+
+    def _check_input_security(self, message: Any) -> Optional[str]:
         """Return a rejection reason if ``message`` violates injection defense."""
         if self._injection_defense is None or not message:
             return None
+        from ..security.injection import _EXTRACT_MAX_TOTAL_BYTES
+
+        # Refuse what cannot be fully scanned, as the tool-input hook does.
+        if not isinstance(message, str):
+            return "Message blocked by security policy: it must be text"
+        if len(message) > _EXTRACT_MAX_TOTAL_BYTES:
+            return "Message blocked by security policy: it is too long to scan"
         result = self._injection_defense.scan(message, source="external")
         if result.blocked:
             return (
@@ -164,24 +179,22 @@ class AgentOS:
         return None
 
     def _attach_security(self, agent: Any) -> Any:
-        """Attach this AgentOS's scoped HookRegistry to an isolated agent clone."""
+        """Add this AgentOS's hooks to those an isolated agent clone already has."""
         if self._security_registry is None:
             return agent
         from copy import copy
-        from praisonaiagents.hooks import HookEvent, HookRegistry
+        from praisonaiagents.hooks import HookEvent, HookRegistry, get_default_registry
 
+        # An agent without a registry of its own runs the process-global hooks.
         existing = getattr(agent, "_hooks_registry_param", None)
-        if isinstance(existing, HookRegistry) and existing is not self._security_registry:
-            merged = HookRegistry()
+        if not isinstance(existing, HookRegistry):
+            existing = get_default_registry()
+        merged = HookRegistry()
+        for registry in (existing, self._security_registry):
             for event in HookEvent:
-                for hook in existing.get_hooks(event):
+                for hook in registry.get_hooks(event):
                     merged.register(copy(hook))
-                for hook in self._security_registry.get_hooks(event):
-                    merged.register(copy(hook))
-            target_registry = merged
-        else:
-            target_registry = self._security_registry
-        agent._hooks_registry_param = target_registry
+        agent._hooks_registry_param = merged
         agent._Agent__hook_runner = None
         return agent
     
