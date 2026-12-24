@@ -229,7 +229,7 @@ from ._framework_availability import is_available
 
 def _get_litellm():
     """Lazy load litellm module."""
-    import praisonaiagents.embedding  # noqa: F401  (applies the project .env rule before litellm loads a .env)
+    import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
 
     result = lazy_get("litellm", lambda: __import__("litellm"))
     if result is None:

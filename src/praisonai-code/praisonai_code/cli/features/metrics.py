@@ -130,7 +130,7 @@ class MetricsHandler(FlagHandler):
         
         # Try to get from litellm's success callback data
         try:
-            import praisonaiagents.embedding  # noqa: F401  (applies the project .env rule before litellm loads a .env)
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             # Check if there's accumulated usage data
             if hasattr(litellm, '_thread_context') and litellm._thread_context:

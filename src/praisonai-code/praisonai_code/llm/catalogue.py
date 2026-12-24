@@ -434,7 +434,7 @@ class ModelCatalogue:
             List of ModelInfo objects or None if litellm not available
         """
         try:
-            import praisonaiagents.embedding  # noqa: F401  (applies the project .env rule before litellm loads a .env)
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             
             models = []

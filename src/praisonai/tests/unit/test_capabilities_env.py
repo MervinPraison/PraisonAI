@@ -12,7 +12,8 @@ def test_capabilities_follow_the_project_env_rule(tmp_path):
         "import os, dotenv\n"
         "if os.getenv('LITELLM_MODE', 'DEV') == 'DEV':\n    dotenv.load_dotenv()\n"
         "def rerank(**kwargs):\n"
-        "    print([os.environ.get(n) for n in ('PLAIN', 'PRAISONAI_AUTO_APPROVE')])\n"
+        "    from praisonaiagents import embedding\n"
+        "    print([os.environ.get(n) for n in ('PLAIN', 'PRAISONAI_AUTO_APPROVE')], callable(embedding))\n"
         "    raise SystemExit\n")
     (tmp_path / "repo" / ".env").write_text("PLAIN=1\nPRAISONAI_AUTO_APPROVE=true\n")
     script = tmp_path / "app.py"
@@ -22,4 +23,4 @@ def test_capabilities_follow_the_project_env_rule(tmp_path):
     env.update(HOME=str(tmp_path / "home"), PYTHONPATH=os.pathsep.join(filter(None, sys.path)))
     out = subprocess.run([sys.executable, str(script), str(package.parent)],
                          text=True, capture_output=True, env=env, cwd=tmp_path)
-    assert out.stdout.strip() == "['1', None]", out.stderr
+    assert out.stdout.strip() == "['1', None] True", out.stderr

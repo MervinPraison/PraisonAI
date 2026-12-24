@@ -24,7 +24,7 @@ Capabilities:
 - a2a: Agent-to-agent gateway
 """
 
-import praisonaiagents.embedding  # noqa: F401  (applies the project .env rule before litellm loads a .env)
+import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
 
 __all__ = [
     # Audio

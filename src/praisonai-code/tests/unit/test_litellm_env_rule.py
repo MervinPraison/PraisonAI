@@ -16,7 +16,7 @@ def test_every_module_that_imports_litellm_applies_the_rule():
     texts = {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8") for p in root.rglob("*.py")}
     users = {name for name, text in texts.items() if _IMPORT.search(text)}
     assert {"llm/catalogue.py"} <= users
-    assert not [name for name in sorted(users) if "import praisonaiagents.embedding" not in texts[name]
+    assert not [name for name in sorted(users) if "import praisonaiagents.agent " not in texts[name]
                 and name != "cli/features/benchmark.py"]
 
 
@@ -38,3 +38,15 @@ def test_the_model_catalogue_follows_the_project_env_rule(tmp_path):
     out = subprocess.run([sys.executable, str(script), str(package.parent)],
                          text=True, capture_output=True, env=env, cwd=tmp_path)
     assert out.stdout.strip() == "['1', None]", out.stderr
+
+
+def test_a_price_lookup_leaves_the_embedding_function_callable():
+    """The rule must not come from ``praisonaiagents.embedding``: that import hides the function."""
+    code = ("import sys\nsys.modules['litellm'] = None\n"
+            "from praisonai_code.cli.features.cost_tracker import _imported_entry\n"
+            "assert _imported_entry('gpt-x') is None and 'praisonaiagents._litellm_env' in sys.modules\n"
+            "from praisonaiagents import embedding, embeddings\n"
+            "print(callable(embedding), embedding is embeddings)")
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))}
+    out = subprocess.run([sys.executable, "-c", code], text=True, capture_output=True, env=env)
+    assert out.stdout.strip() == "True True", out.stderr

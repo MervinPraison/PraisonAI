@@ -13,5 +13,5 @@ def test_every_module_that_imports_litellm_applies_the_rule():
     texts = {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8") for p in root.rglob("*.py")}
     users = {name for name, text in texts.items() if _IMPORT.search(text)}
     assert {"auto.py", "llm/registry.py"} <= users
-    assert not [name for name in sorted(users) if "import praisonaiagents.embedding" not in texts[name]
+    assert not [name for name in sorted(users) if "import praisonaiagents.agent " not in texts[name]
                 and not name.startswith("capabilities/")]
