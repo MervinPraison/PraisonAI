@@ -1,70 +1,364 @@
 # PraisonAI Rust SDK
 
-High-performance, agentic AI framework for Rust.
+Agents, tools and multi-agent workflows for Rust, on Tokio.
 
-## Quick Start
+## Quick start
 
-```rust
-use praisonai::{Agent, tool, Tool};
+```toml
+[dependencies]
+praisonai = "0.5"
+tokio = { version = "1", features = ["full"] }
+```
+
+```rust,no_run
+use praisonai::{tool, Agent};
 
 #[tool(description = "Search the web")]
 async fn search(query: String) -> String {
-    format!("Results for: {}", query)
+    format!("Results for: {query}")
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> praisonai::Result<()> {
+    // Reads OPENAI_API_KEY from the environment.
     let agent = Agent::new()
         .instructions("You are a helpful assistant")
-        .tool(SearchTool::new())
+        .tool(SearchTool::new()) // the macro turns `search` into `SearchTool`
         .build()?;
-    
-    let response = agent.chat("Hello!").await?;
-    println!("{}", response);
+
+    println!("{}", agent.chat("Find news about Rust").await?);
     Ok(())
 }
 ```
 
-## Installation
+The model is `gpt-6-luna` unless set with `.model("...")`.
 
-Add to your `Cargo.toml`:
+## Features
 
-```toml
-[dependencies]
-praisonai = "0.1"
-tokio = { version = "1", features = ["full"] }
+- **Agents**: tool loop, conversation memory, streaming, typed errors
+- **OpenAI-compatible models**: OpenAI, Ollama or any gateway, through `.base_url(..)` or `OPENAI_BASE_URL`. Only OpenAI itself needs a key. Other APIs: implement `LlmProvider`
+- **Tools**: the `#[tool]` macro, the `Tool` trait, and tools of MCP servers
+- **Reliability**: timeouts and retries for model calls, failover between models, tool timeouts, panics of tools contained
+- **Controls**: hooks, policies, guardrails, approval of tool calls. They deny when they cannot decide
+- **Workflows**: `AgentTeam` and `AgentFlow`, handoffs
+- **Sessions**: conversations saved to disk, in the format of the Python SDK
+
+Some modules hold only types that mirror the Python SDK. Functions there return
+`Error::Unsupported` instead of an invented result. [PARITY.md](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-rust/PARITY.md)
+compares exported names, not behaviour.
+
+## Running an agent
+
+`chat` returns the text. `execute` returns everything about the run, and
+`execute_stream` reports it while it happens:
+
+```rust,no_run
+use futures::StreamExt; // needs the `futures` crate
+use praisonai::{Agent, AgentEvent};
+
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    let agent = Agent::simple("Be brief")?;
+
+    let run = agent.execute("What is Rust?").await?;
+    println!("{}", run.content);
+    if run.finish_reason.as_deref() == Some("length") {
+        eprintln!("the answer was cut off at the token limit");
+    }
+    println!("{:?}, {} tool calls", run.usage, run.tool_calls.len());
+
+    let mut events = agent.execute_stream("Tell me more");
+    while let Some(event) = events.next().await {
+        match event? {
+            AgentEvent::TextDelta(text) => print!("{text}"),
+            AgentEvent::ToolStarted { name, .. } => eprintln!("running {name}"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
 ```
 
-## CLI Usage
+Dropping the future or the stream cancels the run. History changes only when a
+run succeeds. A run dropped while it stores its finished turn still stores all of
+it, so check `history()` before you repeat a prompt. If a memory of your own fails
+halfway, part of a turn can stay; override `MemoryAdapter::store_turn` with a
+transaction to prevent that.
+
+## Limits, retries and errors
+
+```rust,no_run
+use praisonai::{Agent, Error, LlmConfig, LlmErrorKind};
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    let agent = Agent::new()
+        .llm_config(
+            LlmConfig::new("gpt-6-luna")
+                .timeout(Duration::from_secs(120)) // one attempt (default 600 s)
+                .max_retries(3), // rate limits, server and connection errors (default 2)
+        )
+        .max_iterations(20) // model calls in one run (default 10)
+        .tool_timeout(Duration::from_secs(30)) // one tool call (default: no limit)
+        .max_parallel_tools(2) // tool calls at the same time (default 5)
+        .build()?;
+
+    match agent.execute("Do the work").await {
+        Ok(run) => println!("{}", run.content),
+        Err(Error::MaxIterations(partial)) => {
+            println!("stopped after {} tool calls", partial.tool_calls.len())
+        }
+        Err(error) => match error.llm_failure() {
+            Some(failure) if failure.kind == LlmErrorKind::RateLimited => {
+                println!("try again in {:?}", failure.retry_after)
+            }
+            _ => return Err(error),
+        },
+    }
+    Ok(())
+}
+```
+
+A tool that fails, times out or panics does not end the run: the model is told
+and can react. Containing a panic needs a binary that unwinds. That is Cargo's
+default; a profile of yours with `panic = "abort"` ends the process instead.
+Cargo ignores the profiles of dependencies, so this is your binary's choice.
+
+## Other models, failover and tests
+
+Any `LlmProvider` can be injected. `FailoverProvider` moves on to the next model
+when one is down:
+
+```rust,no_run
+use praisonai::{Agent, FailoverProvider, LlmConfig, OpenAiProvider};
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    let main = LlmConfig::new("gpt-6-luna").max_retries(0);
+    let local = LlmConfig::new("llama3.2").base_url("http://localhost:11434/v1");
+    let models = FailoverProvider::new(vec![
+        Arc::new(OpenAiProvider::new(main)),
+        // An empty key: do not send OPENAI_API_KEY to this server.
+        Arc::new(OpenAiProvider::new(local.api_key("").max_retries(0))),
+    ])?;
+    let agent = Agent::new().llm_provider(Arc::new(models)).build()?;
+    println!("{}", agent.chat("Hello!").await?);
+    Ok(())
+}
+```
+
+`MockLlmProvider` replaces the model in tests:
+
+```rust
+use praisonai::{Agent, MockLlmProvider};
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    let model = Arc::new(MockLlmProvider::new());
+    model.add_response("Hi!");
+    let agent = Agent::new().llm_provider(model.clone()).build()?;
+
+    assert_eq!(agent.chat("Hello").await?, "Hi!");
+    assert_eq!(model.requests().len(), 1);
+    Ok(())
+}
+```
+
+## Hooks, guardrails and approval
+
+```rust,no_run
+use praisonai::display::{ApprovalDecision, ApprovalRequest, Approver, RiskLevel};
+use praisonai::guardrails::{GuardrailChain, LengthGuardrail};
+use praisonai::{async_trait, tool, Agent, HookEvent, HookRegistry, HookResult};
+use std::io::stdin;
+use std::sync::{Arc, Mutex, PoisonError};
+
+#[tool(description = "Delete a file")]
+async fn delete_file(path: String) -> praisonai::Result<String> {
+    tokio::fs::remove_file(&path).await?;
+    Ok(format!("deleted {path}"))
+}
+
+/// Held from a question to its answer, so that no answer goes to another one.
+static TERMINAL: Mutex<()> = Mutex::new(());
+
+struct AskOnTerminal;
+
+#[async_trait]
+impl Approver for AskOnTerminal {
+    async fn approve(&self, request: &ApprovalRequest) -> ApprovalDecision {
+        let (request, (reply, answer)) = (request.clone(), tokio::sync::oneshot::channel());
+        // A thread of its own: waiting for the keyboard must hold up neither other
+        // tasks nor the end of the program.
+        std::thread::spawn(move || {
+            let _turn = TERMINAL.lock().unwrap_or_else(PoisonError::into_inner);
+            if reply.is_closed() {
+                return; // The run was cancelled before its question came up.
+            }
+            println!("Allow {} {}? [y/N]", request.tool_name, request.arguments);
+            for note in &request.notes {
+                println!("The model will also read: {note}");
+            }
+            let line = stdin().lines().next().and_then(Result::ok);
+            let _ = reply.send(line.is_some_and(|line| line.trim() == "y"));
+        });
+        match answer.await {
+            Ok(true) => ApprovalDecision::Approve,
+            _ => ApprovalDecision::Deny,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    let mut hooks = HookRegistry::new();
+    hooks.add_hook(HookEvent::BeforeTool, |input| {
+        if input.tool_args.as_ref().is_some_and(|args| args.to_string().contains("..")) {
+            return HookResult::deny("paths must not contain `..`");
+        }
+        HookResult::allow()
+    });
+
+    let agent = Agent::new()
+        .tool(DeleteFileTool::new())
+        .hooks(Arc::new(hooks))
+        .require_approval("delete_file", RiskLevel::High)
+        .approver(AskOnTerminal)
+        .output_guardrails(GuardrailChain::new().add(LengthGuardrail::new().max(2000)))
+        .build()?;
+    println!("{}", agent.chat("Clean up /tmp/report.txt").await?);
+    Ok(())
+}
+```
+
+Without an approver, a call that needs approval is denied. With an output check
+in place, streamed text arrives in one piece after the check.
+
+## Sessions
+
+```rust,no_run
+use praisonai::{Agent, Memory, Session};
+
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    // Empty if there is no such session yet. Kept in ~/.praisonai/sessions.
+    let mut session = Session::load("my-session")?;
+    let mut memory = Memory::default_memory();
+    session.restore_into(&mut memory).await?;
+
+    let agent = Agent::new().with_memory(memory).build()?;
+    println!("{}", agent.chat("What did we talk about?").await?);
+
+    session.sync_history(&agent.history().await?)?;
+    Ok(())
+}
+```
+
+## MCP
+
+Connects over stdio, or Streamable HTTP with `.http(url)`:
+
+```rust,no_run
+use praisonai::{Agent, MCP};
+
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    let mut mcp = MCP::new()
+        .name("memory")
+        .server("npx", &["-y", "@modelcontextprotocol/server-memory"])
+        .build()?;
+    mcp.connect().await?;
+
+    let agent = Agent::new().tools(mcp.tools().await?).build()?;
+    println!("{}", agent.chat("Remember that I like Rust").await?);
+    Ok(())
+}
+```
+
+A server process gets `PATH`, `HOME` and a few more variables, but not your API
+keys or proxy settings. Add what it needs with `TransportConfig::stdio(..).env(..)`
+and `.transport(..)`, or pass everything on with `SecurityConfig::allow_env`.
+
+## Several agents
+
+```rust,no_run
+use praisonai::{Agent, AgentTeam, Process};
+
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    let team = AgentTeam::new()
+        .agent(Agent::new().name("researcher").instructions("Find facts").build()?)
+        .agent(Agent::new().name("writer").instructions("Write clearly").build()?)
+        .process(Process::Sequential) // or Parallel, or Hierarchical with .manager(..)
+        .build();
+    println!("{}", team.start("Write about Rust").await?);
+    Ok(())
+}
+```
+
+`AgentFlow` adds routes, loops and repeats:
+[examples/workflow_patterns.rs](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-rust/examples/workflow_patterns.rs).
+
+## CLI
 
 ```bash
-# Install CLI
 cargo install praisonai-cli
 
-# Interactive chat
-praisonai-rust chat
-
-# Single-shot prompt
-praisonai-rust "What is 2+2?"
-
-# Run workflow from YAML
-praisonai-rust run agents.yaml
+praisonai-rust "What is 2+2?"        # one prompt
+praisonai-rust chat                  # a conversation
+praisonai-rust run workflow.yaml     # a workflow
 ```
+
+`-m/--model` and `-v/--verbose` work before and after a subcommand. Answers go to
+stdout as they arrive; everything else goes to stderr. The exit code is 0 on
+success, 1 on failure, 2 for wrong usage and 130 after Ctrl-C. `chat` also reads
+from a pipe, one prompt per line, and then exits with 1 if any line got no answer.
+
+A workflow file:
+
+```yaml
+name: Article
+process: sequential        # or parallel: steps do not see each other
+agents:
+  - name: researcher
+    role: Research assistant
+    instructions: Find accurate information
+  - name: writer
+    instructions: Write clear, engaging content
+    model: gpt-6-luna      # default: --model
+steps:                     # each step also gets the output of the one before
+  - agent: researcher
+    action: Research the Rust borrow checker
+  - agent: writer
+    action: Write an article based on the research
+```
+
+Without `steps`, every agent runs once. Unknown keys, agents and process values
+are errors. So are `tools`, because the CLI has none to offer, and
+`process: hierarchical`, because the file cannot name a manager.
 
 ## Jobs HTTP client
 
 Use `praisonai::jobs::JobsClient` to submit, list, inspect, wait for, retrieve,
 or cancel runs on a running PraisonAI Jobs server.
 
-```rust
+```rust,no_run
 use praisonai::jobs::{JobSubmitRequest, JobsClient};
+use std::time::Duration;
 
-let key = std::env::var("PRAISONAI_JOBS_API_KEY").ok();
-let jobs = JobsClient::new("http://127.0.0.1:8005", key.as_deref())?;
-let request = JobSubmitRequest::builder("Summarize the report").build();
-let run = jobs.submit(&request, Some("report-summary-42")).await?;
-if let Some(status) = jobs.wait(&run.job_id, std::time::Duration::from_secs(60)).await? {
-    println!("{:?}", status.status);
+#[tokio::main]
+async fn main() -> Result<(), praisonai::jobs::JobsError> {
+    let key = std::env::var("PRAISONAI_JOBS_API_KEY").ok();
+    let jobs = JobsClient::new("http://127.0.0.1:8005", key.as_deref())?;
+    let request = JobSubmitRequest::builder("Summarize the report").build();
+    let run = jobs.submit(&request, Some("report-summary-42")).await?;
+    if let Some(status) = jobs.wait(&run.job_id, Duration::from_secs(60)).await? {
+        println!("{:?}", status.status);
+    }
+    Ok(())
 }
 ```
 
@@ -75,9 +369,11 @@ retrying the same submission. A nonempty header key takes precedence over the
 body's `idempotency_key`. Use `list` with `JobListOptions` for pagination and
 filtering. Call `status` for a single observation or `wait` to poll until the job
 reaches a terminal state. The SDK returns `Ok(None)` when the local wait expires.
+Once `wait` has seen the job, it polls on through lost connections, request
+timeouts and HTTP 408, 429, 502, 503 and 504 until its deadline.
 An early `result` or a late `cancel` returns HTTP 409.
 `JobsError::Http` exposes the status, response body, and any `Retry-After`
-header. Redirects and retries are left to the caller. HTTP requests, including
+header. Redirects, and retries of all other calls, are left to the caller. HTTP requests, including
 response body reads, time out after 30 seconds by default. SDK callers can set
 a custom deadline with `JobsClient::with_request_timeout`. The submission
 body's `timeout` controls job execution on the server.
@@ -109,53 +405,13 @@ wait. It prints the terminal status as JSON and exits successfully for
 A local timeout exits nonzero with a message on stderr. The remote job continues
 independently. Use `jobs result` to fetch the result of a terminal run.
 
-## Features
-
-- **Agent-Centric**: Every design decision centers on Agents
-- **OpenAI-compatible LLMs**: OpenAI, Ollama or any OpenAI-compatible gateway, via `base_url` or `OPENAI_BASE_URL` (`OPENAI_API_KEY` must be set; any value works for servers without auth, such as Ollama)
-- **Tool System**: `#[tool]` macro for easy tool creation
-- **Multi-Agent Workflows**: AgentTeam, AgentFlow patterns
-- **Memory**: Conversation history and long-term storage
-- **Async-First**: Built on Tokio for high performance
-
 ## Crates
 
 | Crate | Description |
 |-------|-------------|
-| `praisonai` | Core library (Agent, Tools, Workflows) |
-| `praisonai-derive` | Proc macros (`#[tool]`) |
-| `praisonai-cli` | CLI binary |
-
-## API Parity with Python
-
-```python
-# Python
-from praisonaiagents import Agent, tool
-
-@tool
-def search(query: str) -> str:
-    """Search the web."""
-    return f"Results for: {query}"
-
-agent = Agent(instructions="Be helpful", tools=[search])
-response = agent.start("Hello!")
-```
-
-```rust
-// Rust
-use praisonai::{Agent, tool, Tool};
-
-#[tool(description = "Search the web")]
-async fn search(query: String) -> String {
-    format!("Results for: {}", query)
-}
-
-let agent = Agent::new()
-    .instructions("Be helpful")
-    .tool(SearchTool::new())
-    .build()?;
-let response = agent.chat("Hello!").await?;
-```
+| `praisonai` | The library |
+| `praisonai-derive` | The `#[tool]` macro, re-exported by `praisonai` |
+| `praisonai-cli` | The `praisonai-rust` binary |
 
 ## License
 

@@ -2,21 +2,37 @@
 //!
 //! Provides tracing and observability for agent execution.
 //!
+//! - [`Tracer`] and [`TraceContext`] time nested spans and export them.
+//! - [`ContextTraceEmitter`] records what happened as a list of events, and
+//!   [`AgentRunRecorder`] feeds it from an agent run.
+//!
 //! # Example
 //!
-//! ```ignore
-//! use praisonai::trace::{TraceContext, Span, SpanKind};
+//! ```
+//! use praisonai::trace::{SpanKind, TraceContext};
 //!
-//! let mut ctx = TraceContext::new("my-trace");
-//! let span = ctx.start_span("agent-execution", SpanKind::Internal);
+//! let mut trace = TraceContext::new("my-trace");
+//! let span = trace.start_span("agent-execution", SpanKind::Internal);
 //! // ... do work ...
-//! ctx.end_span(span);
+//! trace.end_span(&span);
 //! ```
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::io::Write;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+
+use crate::agent::{Agent, AgentEvent};
+use crate::error::{Error, Result};
+use crate::session::write_private_atomic;
+use crate::sync::{catch_panic, read, write};
+
+/// Spans a trace keeps. Later ones are only counted.
+const MAX_SPANS: usize = 10_000;
+
+/// Events a [`ContextListSink`] keeps by default.
+const DEFAULT_MAX_EVENTS: usize = 10_000;
 
 // =============================================================================
 // SPAN KIND
@@ -145,7 +161,7 @@ impl Span {
         self.events.push(event);
     }
 
-    /// End the span.
+    /// End the span. Its status becomes `Ok`, unless one was set before.
     pub fn end(&mut self, end_offset: Duration) {
         self.end_offset = Some(end_offset);
         self.duration = Some(end_offset.saturating_sub(self.start_offset));
@@ -209,12 +225,17 @@ pub struct TraceContext {
     pub id: String,
     /// Trace name
     pub name: String,
+    /// Wall-clock start, to compare traces with each other and with logs. Span
+    /// times are offsets from it, measured with a monotonic clock.
+    pub started_at: chrono::DateTime<chrono::Utc>,
     /// Start time
     start_time: Instant,
     /// All spans
     spans: Vec<Span>,
-    /// Current span stack
+    /// Current span stack, with the IDs of open spans that were not kept
     span_stack: Vec<String>,
+    /// Spans that were not kept
+    dropped_spans: usize,
     /// Attributes
     pub attributes: HashMap<String, serde_json::Value>,
 }
@@ -225,9 +246,11 @@ impl TraceContext {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             name: name.into(),
+            started_at: chrono::Utc::now(),
             start_time: Instant::now(),
             spans: Vec::new(),
             span_stack: Vec::new(),
+            dropped_spans: 0,
             attributes: HashMap::new(),
         }
     }
@@ -238,6 +261,14 @@ impl TraceContext {
     }
 
     /// Start a new span.
+    ///
+    /// Its parent is the most recently started span that has not ended. For
+    /// spans that run at the same time, set `parent_id` through
+    /// [`get_span_mut`](Self::get_span_mut).
+    ///
+    /// A trace keeps 10,000 spans. After that, the returned ID belongs to no
+    /// span, and `dropped_spans` in the JSON counts it. Until such a span ends,
+    /// events and attributes for the current span are dropped too.
     pub fn start_span(&mut self, name: impl Into<String>, kind: SpanKind) -> String {
         let mut span = Span::new(&self.id, name, kind, self.elapsed());
         
@@ -247,23 +278,44 @@ impl TraceContext {
         }
 
         let span_id = span.id.clone();
+        if self.spans.len() >= MAX_SPANS {
+            self.dropped_spans += 1;
+            // It is the current span all the same, or its data would go to its
+            // parent. Bounded, for callers that never end their spans.
+            if self.span_stack.len() < 2 * MAX_SPANS {
+                self.span_stack.push(span_id.clone());
+            }
+            return span_id;
+        }
         self.spans.push(span);
         self.span_stack.push(span_id.clone());
         span_id
     }
 
-    /// End a span.
+    /// End a span. Ending it again changes nothing.
     pub fn end_span(&mut self, span_id: &str) {
         let end_offset = self.elapsed();
-        
-        if let Some(span) = self.spans.iter_mut().find(|s| s.id == span_id) {
-            span.end(end_offset);
-        }
 
-        // Remove from stack
-        if let Some(pos) = self.span_stack.iter().position(|id| id == span_id) {
-            self.span_stack.remove(pos);
+        match self.get_span_mut(span_id) {
+            Some(span) if !span.is_ended() => span.end(end_offset),
+            Some(_) => {}
+            None => tracing::debug!(span_id, "no such span to end"),
         }
+        self.span_stack.retain(|id| id != span_id);
+    }
+
+    /// Close the spans that were never ended, for example because of an early
+    /// return. They get the attribute `unfinished`, and keep the status `Unset`
+    /// because nobody said how they went.
+    fn close(&mut self) {
+        let end_offset = self.elapsed();
+        for span in self.spans.iter_mut().filter(|span| !span.is_ended()) {
+            let status = span.status;
+            span.end(end_offset);
+            span.status = status;
+            span.set_attribute("unfinished", true);
+        }
+        self.span_stack.clear();
     }
 
     /// Get current span ID.
@@ -273,12 +325,12 @@ impl TraceContext {
 
     /// Get a span by ID.
     pub fn get_span(&self, span_id: &str) -> Option<&Span> {
-        self.spans.iter().find(|s| s.id == span_id)
+        self.spans.iter().rev().find(|s| s.id == span_id)
     }
 
     /// Get mutable span by ID.
     pub fn get_span_mut(&mut self, span_id: &str) -> Option<&mut Span> {
-        self.spans.iter_mut().find(|s| s.id == span_id)
+        self.spans.iter_mut().rev().find(|s| s.id == span_id)
     }
 
     /// Add event to current span.
@@ -315,6 +367,8 @@ impl TraceContext {
         serde_json::json!({
             "trace_id": self.id,
             "name": self.name,
+            "started_at": self.started_at,
+            "dropped_spans": self.dropped_spans,
             "spans": self.spans,
             "attributes": self.attributes
         })
@@ -328,16 +382,20 @@ impl TraceContext {
 /// Trait for trace exporters.
 pub trait TraceExporter: Send + Sync {
     /// Export a trace.
-    fn export(&self, trace: &TraceContext) -> Result<(), Box<dyn std::error::Error>>;
+    fn export(&self, trace: &TraceContext) -> std::result::Result<(), Box<dyn std::error::Error>>;
 }
 
-/// Console exporter (prints to stdout).
+/// Console exporter (prints to stdout). Attributes are not printed.
 #[derive(Debug, Default)]
 pub struct ConsoleExporter;
 
 impl TraceExporter for ConsoleExporter {
-    fn export(&self, trace: &TraceContext) -> Result<(), Box<dyn std::error::Error>> {
-        println!("=== Trace: {} ({}) ===", trace.name, trace.id);
+    fn export(&self, trace: &TraceContext) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // `println!` would panic when stdout is closed. Names can come from a
+        // model, so control characters are escaped.
+        let mut out = std::io::stdout().lock();
+        let name = |name: &str| name.escape_debug().to_string();
+        writeln!(out, "=== Trace: {} ({}) ===", name(&trace.name), trace.id)?;
         for span in &trace.spans {
             let status = match span.status {
                 SpanStatus::Ok => "✓",
@@ -346,13 +404,24 @@ impl TraceExporter for ConsoleExporter {
             };
             let duration = span.duration.map(|d| format!("{:.2}ms", d.as_secs_f64() * 1000.0))
                 .unwrap_or_else(|| "ongoing".to_string());
-            println!("  {} [{:?}] {} ({})", status, span.kind, span.name, duration);
+            writeln!(
+                out,
+                "  {} [{:?}] {} ({})",
+                status,
+                span.kind,
+                name(&span.name),
+                duration
+            )?;
         }
         Ok(())
     }
 }
 
 /// JSON file exporter.
+///
+/// The file holds one trace, so each export replaces the one before. It is
+/// replaced as a whole and readable by its owner only, because a trace can hold
+/// prompts and tool data. Missing directories are created.
 #[derive(Debug)]
 pub struct JsonFileExporter {
     path: std::path::PathBuf,
@@ -366,9 +435,9 @@ impl JsonFileExporter {
 }
 
 impl TraceExporter for JsonFileExporter {
-    fn export(&self, trace: &TraceContext) -> Result<(), Box<dyn std::error::Error>> {
+    fn export(&self, trace: &TraceContext) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let json = serde_json::to_string_pretty(&trace.to_json())?;
-        std::fs::write(&self.path, json)?;
+        write_private_atomic(&self.path, json.as_bytes())?;
         Ok(())
     }
 }
@@ -383,14 +452,15 @@ pub struct Tracer {
     /// Active traces
     traces: Arc<RwLock<HashMap<String, TraceContext>>>,
     /// Exporters
-    exporters: Arc<RwLock<Vec<Box<dyn TraceExporter>>>>,
+    exporters: Arc<RwLock<Vec<Arc<dyn TraceExporter>>>>,
 }
 
 impl std::fmt::Debug for Tracer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Tracer")
-            .field("traces", &self.traces)
-            .field("exporters", &format!("<{} exporters>", self.exporters.read().unwrap().len()))
+            // Counts only: attributes can be private.
+            .field("traces", &self.trace_count())
+            .field("exporters", &read(&self.exporters).len())
             .finish()
     }
 }
@@ -403,47 +473,71 @@ impl Tracer {
 
     /// Add an exporter.
     pub fn add_exporter(&self, exporter: impl TraceExporter + 'static) {
-        self.exporters.write().unwrap().push(Box::new(exporter));
+        write(&self.exporters).push(Arc::new(exporter));
     }
 
     /// Start a new trace.
     pub fn start_trace(&self, name: impl Into<String>) -> String {
         let trace = TraceContext::new(name);
         let id = trace.id.clone();
-        self.traces.write().unwrap().insert(id.clone(), trace);
+        write(&self.traces).insert(id.clone(), trace);
         id
     }
 
-    /// End a trace and export.
+    /// End a trace and export. Export failures are logged;
+    /// [`try_end_trace`](Self::try_end_trace) returns them.
     pub fn end_trace(&self, trace_id: &str) {
-        if let Some(trace) = self.traces.write().unwrap().remove(trace_id) {
-            for exporter in self.exporters.read().unwrap().iter() {
-                let _ = exporter.export(&trace);
-            }
+        if let Err(error) = self.try_end_trace(trace_id) {
+            tracing::error!(trace_id, %error, "trace not exported");
+        }
+    }
+
+    /// End a trace and give it to every exporter. Spans that are still open
+    /// are closed and marked `unfinished`.
+    ///
+    /// All exporters run, also if one fails; the error names each failure.
+    pub fn try_end_trace(&self, trace_id: &str) -> Result<()> {
+        // No lock is held during an export: it can be slow, or use the tracer.
+        let mut trace = write(&self.traces)
+            .remove(trace_id)
+            .ok_or_else(|| Error::config(format!("no active trace '{trace_id}'")))?;
+        trace.close();
+        let exporters = read(&self.exporters).clone();
+        let failures: Vec<String> = exporters
+            .iter()
+            .filter_map(|exporter| {
+                catch_panic(|| exporter.export(&trace).map_err(|e| e.to_string()))
+                    .unwrap_or_else(Err)
+                    .err()
+            })
+            .collect();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::io(format!(
+                "trace export failed: {}",
+                failures.join("; ")
+            )))
         }
     }
 
     /// Start a span in a trace.
     pub fn start_span(&self, trace_id: &str, name: impl Into<String>, kind: SpanKind) -> Option<String> {
-        self.traces.write().unwrap().get_mut(trace_id).map(|t| t.start_span(name, kind))
+        write(&self.traces).get_mut(trace_id).map(|t| t.start_span(name, kind))
     }
 
     /// End a span in a trace.
     pub fn end_span(&self, trace_id: &str, span_id: &str) {
-        if let Some(trace) = self.traces.write().unwrap().get_mut(trace_id) {
+        if let Some(trace) = write(&self.traces).get_mut(trace_id) {
             trace.end_span(span_id);
         }
     }
 
     /// Get trace count.
     pub fn trace_count(&self) -> usize {
-        self.traces.read().unwrap().len()
+        read(&self.traces).len()
     }
 }
-
-// =============================================================================
-// TESTS
-// =============================================================================
 
 // =============================================================================
 // CONTEXT EVENT TYPES (for replay)
@@ -598,10 +692,20 @@ impl ContextTraceSinkProtocol for ContextNoOpSink {
     fn clear(&mut self) {}
 }
 
-/// List sink (stores events in memory).
-#[derive(Debug, Default)]
+/// List sink (stores the most recent events in memory, 10,000 by default).
+#[derive(Debug)]
 pub struct ContextListSink {
     events: Vec<ContextEvent>,
+    max_events: usize,
+}
+
+impl Default for ContextListSink {
+    fn default() -> Self {
+        Self {
+            events: Vec::new(),
+            max_events: DEFAULT_MAX_EVENTS,
+        }
+    }
 }
 
 impl ContextListSink {
@@ -609,15 +713,27 @@ impl ContextListSink {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Set how many events to keep. The oldest are dropped first.
+    pub fn with_max_events(mut self, max_events: usize) -> Self {
+        self.max_events = max_events;
+        self
+    }
 }
 
 impl ContextTraceSinkProtocol for ContextListSink {
     fn record(&mut self, event: ContextEvent) {
         self.events.push(event);
+        // Let it grow to twice the limit, so that not every event moves all
+        // the others. `events` hides the surplus.
+        if self.events.len() >= self.max_events.saturating_mul(2) {
+            let surplus = self.events.len() - self.max_events;
+            self.events.drain(..surplus);
+        }
     }
-    
+
     fn events(&self) -> &[ContextEvent] {
-        &self.events
+        &self.events[self.events.len().saturating_sub(self.max_events)..]
     }
     
     fn clear(&mut self) {
@@ -625,9 +741,80 @@ impl ContextTraceSinkProtocol for ContextListSink {
     }
 }
 
+const REDACTED: &str = "[REDACTED]";
+
+/// Names whose values are secret. Same list as the Python SDK's trace, except
+/// that `auth` must be a whole word, so that `author` is kept.
+const SECRET_NAMES: &str = "api[_ -]?key|secret|private[_ -]?key|passwd|password|pwd|token|bearer\
+    |authorization|\\bauth\\b|cookie|session|credential|connection[_ -]?string|database_url|db_?url\
+    |db_pass|azure_key|gcp_key";
+
+struct Redactor {
+    name: regex::Regex,
+    pair: regex::Regex,
+    userinfo: regex::Regex,
+}
+
+/// The patterns are constants, and a test compiles them.
+fn redactor() -> Option<&'static Redactor> {
+    static REDACTOR: OnceLock<Option<Redactor>> = OnceLock::new();
+    REDACTOR
+        .get_or_init(|| {
+            let regex = |pattern: &str| regex::Regex::new(&format!("(?i){pattern}")).ok();
+            Some(Redactor {
+                name: regex(SECRET_NAMES)?,
+                // `name=value` and `"name": "value"`, with the scheme of an
+                // `Authorization: Bearer value` header.
+                pair: regex(&format!(
+                    r#"((?:{SECRET_NAMES})\w*["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic|Token|Digest)\s+)?[^"'\s,}}\]&]+"#
+                ))?,
+                userinfo: regex(r"\b([a-z][a-z0-9+.\-]*://)[^/?#\s@]+@")?,
+            })
+        })
+        .as_ref()
+}
+
+fn redact_text(text: &str) -> String {
+    let Some(redactor) = redactor() else {
+        return REDACTED.to_string();
+    };
+    let text = redactor.pair.replace_all(text, format!("${{1}}{REDACTED}"));
+    redactor
+        .userinfo
+        .replace_all(&text, format!("${{1}}{REDACTED}@"))
+        .into_owned()
+}
+
+/// Replace what looks secret in a value that is about to be shown or logged.
+pub(crate) fn redact(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => *text = redact_text(text),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact),
+        serde_json::Value::Object(fields) => redact_fields(fields.iter_mut()),
+        _ => {}
+    }
+}
+
+fn redact_fields<'a>(fields: impl Iterator<Item = (&'a String, &'a mut serde_json::Value)>) {
+    for (name, value) in fields {
+        // `max_tokens: 100` is a count, not a credential.
+        let is_count = value.is_number() && name.ends_with("tokens");
+        if !is_count && redactor().is_none_or(|r| r.name.is_match(name)) {
+            *value = REDACTED.into();
+        } else {
+            redact(value);
+        }
+    }
+}
+
 /// Context trace emitter.
+///
+/// Values that look secret are replaced by `[REDACTED]` before they reach the
+/// sink: fields named like a credential, `key=value` pairs in text and logins in
+/// URLs. This cannot find every secret, so treat a trace as private.
 pub struct ContextTraceEmitter {
     sink: Box<dyn ContextTraceSinkProtocol>,
+    redact: bool,
 }
 
 impl std::fmt::Debug for ContextTraceEmitter {
@@ -642,6 +829,8 @@ impl Default for ContextTraceEmitter {
     fn default() -> Self {
         Self {
             sink: Box::new(ContextNoOpSink),
+            // Nothing is kept, so there is nothing to redact.
+            redact: false,
         }
     }
 }
@@ -651,7 +840,14 @@ impl ContextTraceEmitter {
     pub fn new(sink: impl ContextTraceSinkProtocol + 'static) -> Self {
         Self {
             sink: Box::new(sink),
+            redact: true,
         }
+    }
+
+    /// Set whether to redact values that look secret. On by default.
+    pub fn with_redaction(mut self, redact: bool) -> Self {
+        self.redact = redact;
+        self
     }
 
     /// Create with no-op sink (zero overhead).
@@ -665,7 +861,15 @@ impl ContextTraceEmitter {
     }
 
     /// Emit an event.
-    pub fn emit(&mut self, event: ContextEvent) {
+    pub fn emit(&mut self, mut event: ContextEvent) {
+        if self.redact {
+            event.input.iter_mut().for_each(redact);
+            event.output.iter_mut().for_each(redact);
+            redact_fields(event.metadata.iter_mut());
+            if let Some(error) = &mut event.error {
+                *error = redact_text(error);
+            }
+        }
         self.sink.record(event);
     }
 
@@ -717,6 +921,118 @@ impl ContextTraceEmitter {
         );
     }
 }
+
+// =============================================================================
+// AGENT RUN RECORDER
+// =============================================================================
+
+/// Records an agent run in a [`ContextTraceEmitter`].
+///
+/// It only watches the event stream, so it combines with anything else that
+/// reads it. A run that is dropped before its end has no `AgentEnd` event.
+///
+/// ```
+/// use futures::StreamExt;
+/// use praisonai::trace::{AgentRunRecorder, ContextEventType, ContextTraceEmitter};
+/// use praisonai::{Agent, MockLlmProvider, StreamConverter, StreamHandler};
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> praisonai::Result<()> {
+/// let agent = Agent::new()
+///     .llm_provider(std::sync::Arc::new(MockLlmProvider::with_response("Hello")))
+///     .build()?;
+/// let mut recorder =
+///     AgentRunRecorder::start(ContextTraceEmitter::with_list_sink(), &agent, "Hi");
+/// let events = agent.execute_stream("Hi").inspect(|event| recorder.observe(event));
+/// StreamHandler::new().drive(events, StreamConverter::new()).await?;
+///
+/// let trace = recorder.into_emitter();
+/// assert_eq!(trace.events()[1].event_type, ContextEventType::AgentEnd);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct AgentRunRecorder {
+    emitter: ContextTraceEmitter,
+    agent_id: String,
+    agent_name: String,
+    started: Instant,
+    /// Start of each running tool, by call ID
+    tools: HashMap<String, Instant>,
+}
+
+fn millis_since(start: Instant) -> u64 {
+    start.elapsed().as_millis() as u64
+}
+
+impl AgentRunRecorder {
+    /// Record the start of a run of `agent`.
+    pub fn start(mut emitter: ContextTraceEmitter, agent: &Agent, prompt: &str) -> Self {
+        emitter.agent_start(agent.id(), agent.name(), prompt);
+        Self {
+            emitter,
+            agent_id: agent.id().to_string(),
+            agent_name: agent.name().to_string(),
+            started: Instant::now(),
+            tools: HashMap::new(),
+        }
+    }
+
+    /// Record one item of [`Agent::execute_stream`]. Tool events have the call
+    /// ID in their metadata, because tools can overlap.
+    pub fn observe(&mut self, event: &Result<AgentEvent>) {
+        let event = match event {
+            Ok(AgentEvent::TextDelta(_)) => return,
+            Ok(AgentEvent::ToolStarted {
+                id,
+                name,
+                arguments,
+            }) => {
+                self.tools.insert(id.clone(), Instant::now());
+                ContextEvent::new(ContextEventType::ToolStart, "tool_start")
+                    .tool(name)
+                    .input(arguments.clone())
+                    .metadata("call_id", id.as_str().into())
+            }
+            Ok(AgentEvent::ToolFinished(record)) => {
+                let mut event = ContextEvent::new(ContextEventType::ToolEnd, "tool_end")
+                    .tool(&record.result.name)
+                    .output(record.result.value.clone())
+                    .metadata("call_id", record.id.as_str().into());
+                event.error = record.result.error.clone();
+                // A call that was refused never started.
+                event.duration_ms = self.tools.remove(&record.id).map(millis_since);
+                event
+            }
+            Ok(AgentEvent::Completed(output)) => self
+                .end()
+                .output(output.content.as_str().into())
+                .metadata("iterations", output.iterations.into())
+                .metadata("finish_reason", output.finish_reason.clone().into())
+                .metadata(
+                    "usage",
+                    serde_json::to_value(&output.usage).unwrap_or_default(),
+                ),
+            Err(error) => self.end().error(error.to_string()),
+        };
+        self.emitter
+            .emit(event.agent(&self.agent_id, &self.agent_name));
+    }
+
+    fn end(&self) -> ContextEvent {
+        ContextEvent::new(ContextEventType::AgentEnd, "agent_end")
+            .duration_ms(millis_since(self.started))
+    }
+
+    /// Get the emitter back, with what was recorded.
+    pub fn into_emitter(self) -> ContextTraceEmitter {
+        self.emitter
+    }
+}
+
+// =============================================================================
+// TESTS
+// =============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -830,5 +1146,160 @@ mod tests {
         let json = ctx.to_json();
         assert!(json.get("trace_id").is_some());
         assert!(json.get("spans").is_some());
+    }
+
+    use crate::llm::{MockLlmProvider, ToolCall};
+    use futures::StreamExt;
+    use serde_json::json;
+
+    #[test]
+    fn export_failures_are_reported_and_do_not_stop_other_exporters() {
+        struct Fails(bool);
+        impl TraceExporter for Fails {
+            fn export(
+                &self,
+                _: &TraceContext,
+            ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+                if self.0 {
+                    panic!("bug");
+                }
+                Err("disk full".into())
+            }
+        }
+        let dir = crate::fsutil::TempDir::new();
+        let path = dir.0.join("new/trace.json");
+        let tracer = Tracer::new();
+        tracer.add_exporter(Fails(true));
+        tracer.add_exporter(Fails(false));
+        tracer.add_exporter(JsonFileExporter::new(&path));
+        let id = tracer.start_trace("t");
+        let error = tracer.try_end_trace(&id).unwrap_err().to_string();
+        assert!(
+            error.contains("bug") && error.contains("disk full"),
+            "{error}"
+        );
+        assert!(path.exists());
+        assert!(tracer.try_end_trace(&id).is_err(), "already ended");
+    }
+
+    #[test]
+    fn overlapping_spans_keep_a_live_parent() {
+        let mut trace = TraceContext::new("t");
+        let a = trace.start_span("a", SpanKind::Agent);
+        let b = trace.start_span("b", SpanKind::Tool);
+        trace.end_span(&a);
+        assert_eq!(trace.current_span_id(), Some(b.as_str()));
+        trace.end_span(&b);
+        let c = trace.start_span("c", SpanKind::Tool);
+        assert_eq!(trace.get_span(&c).unwrap().parent_id, None);
+    }
+
+    #[test]
+    fn spans_and_events_are_bounded() {
+        let mut trace = TraceContext::new("t");
+        for _ in 0..MAX_SPANS + 2 {
+            let id = trace.start_span("s", SpanKind::Internal);
+            trace.span_stack.clear();
+            trace.end_span(&id);
+        }
+        assert_eq!(trace.span_count(), MAX_SPANS);
+        assert_eq!(trace.to_json()["dropped_spans"], 2);
+
+        for _ in 0..3 * MAX_SPANS {
+            trace.start_span("never ended", SpanKind::Internal);
+        }
+        assert_eq!(trace.span_stack.len(), 2 * MAX_SPANS);
+
+        for max in [0, 1, 3] {
+            let mut sink = ContextListSink::new().with_max_events(max);
+            for i in 0..10 {
+                sink.record(ContextEvent::new(ContextEventType::Custom, i.to_string()));
+                assert!(sink.events().len() <= max && sink.events.len() <= 2 * max.max(1));
+            }
+            assert_eq!(sink.events().len(), max);
+            assert_eq!(
+                sink.events().last().map(|e| e.name.as_str()),
+                (max > 0).then_some("9")
+            );
+        }
+    }
+
+    #[test]
+    fn data_of_a_dropped_span_does_not_go_to_its_parent() {
+        let mut trace = TraceContext::new("t");
+        let root = trace.start_span("root", SpanKind::Agent);
+        for _ in 1..MAX_SPANS {
+            let id = trace.start_span("s", SpanKind::Internal);
+            trace.end_span(&id);
+        }
+        let dropped = trace.start_span("dropped", SpanKind::Tool);
+        trace.set_attribute("tool", "x");
+        trace.add_event("called");
+        trace.end_span(&dropped);
+        trace.set_attribute("own", true);
+        let root = trace.get_span(&root).unwrap();
+        assert!(root.events.is_empty());
+        assert_eq!(root.attributes, HashMap::from([("own".to_string(), json!(true))]));
+    }
+
+    #[test]
+    fn secrets_are_redacted_before_the_sink() {
+        // Put in at run time, so that scanners do not take this for a real one.
+        let secret = "REDACT-ME";
+        let mut emitter = ContextTraceEmitter::with_list_sink();
+        let args = json!({
+            "apiKey": secret, "nested": [{"db_password": secret}], "author": "Ann",
+            "url": format!("https://user:{secret}@host/?access_token={secret}&page=2"),
+            "header": format!("Authorization: Bearer {secret}"), "body": json!({"client_secret": secret}).to_string(),
+        });
+        emitter.tool_start("http", args.clone());
+        emitter.emit(
+            ContextEvent::new(ContextEventType::Error, "e")
+                .error(format!("login failed: password={secret}"))
+                .metadata("token", json!(secret)),
+        );
+        let shown = serde_json::to_string(emitter.events()).unwrap();
+        assert!(!shown.contains(secret), "{shown}");
+        assert!(shown.contains("Ann") && shown.contains("page=2"), "{shown}");
+
+        let mut raw = ContextTraceEmitter::with_list_sink().with_redaction(false);
+        raw.tool_start("http", args.clone());
+        assert_eq!(raw.events()[0].input, Some(args));
+    }
+
+    #[tokio::test]
+    async fn an_agent_run_is_recorded() {
+        let provider = MockLlmProvider::new();
+        provider.add_tool_calls(vec![ToolCall::new("c1", "missing", "{}")]);
+        provider.add_error(crate::error::Error::llm("down"));
+        let agent = Agent::new()
+            .name("writer")
+            .llm_provider(Arc::new(provider))
+            .build()
+            .unwrap();
+
+        // The queued error comes first: a failed run.
+        let mut trace = ContextTraceEmitter::with_list_sink();
+        for _ in 0..2 {
+            let mut recorder = AgentRunRecorder::start(trace, &agent, "hi");
+            let events = agent.execute_stream("hi");
+            events
+                .for_each(|e| std::future::ready(recorder.observe(&e)))
+                .await;
+            trace = recorder.into_emitter();
+        }
+        use ContextEventType::*;
+        let types: Vec<_> = trace.events().iter().map(|e| e.event_type).collect();
+        assert_eq!(types, [AgentStart, AgentEnd, AgentStart, ToolEnd, AgentEnd]);
+        let events = trace.events();
+        assert!(events[1].error.as_ref().unwrap().contains("down"));
+        assert!(events[3].error.is_some() && events[3].duration_ms.is_none());
+        assert_eq!(events[3].metadata["call_id"], "c1");
+        assert_eq!(events[4].output, Some(json!("Mock response")));
+        assert_eq!(events[4].metadata["iterations"], 2);
+        assert_eq!(events[4].metadata["usage"]["total_tokens"], 60);
+        assert!(events
+            .iter()
+            .all(|e| e.agent_name.as_deref() == Some("writer")));
     }
 }

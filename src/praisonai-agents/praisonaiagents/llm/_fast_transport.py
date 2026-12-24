@@ -231,7 +231,8 @@ class FastTransport:
 
     def _proxies(self):
         """``(proxies by scheme, no-proxy rules, unsupported reason)`` from the environment, cached."""
-        key = tuple(sorted((k, v) for k, v in os.environ.items() if k.lower().endswith("_proxy"))) \
+        # Runs on every request: read only the matching values, as os.environ decodes each one it returns.
+        key = tuple(sorted((k, os.environ.get(k)) for k in os.environ if k[-6:].lower() == "_proxy")) \
             + ("REQUEST_METHOD" in os.environ,)
         cached_key, value = self._proxy_cache
         if cached_key != key:
@@ -359,9 +360,11 @@ class FastTransport:
             conn._create_connection = dial  # a later reconnect dials normally
         return conn
 
-    def _send_once(self, method, url, headers, body, timeout, inflight=None, conn=None, sock=None, deadline=None):
+    def _send_once(self, method, url, headers, body, timeout, key=None, inflight=None, conn=None, sock=None,
+                   deadline=None):
         parts = urlsplit(url)
-        key = self._route_key(parts)
+        if key is None:
+            key = self._route_key(parts)
         connect_timeout, read_timeout = timeout
         if deadline is not None:  # TLS and a CONNECT tunnel get what is left of the connect timeout
             connect_timeout = max(deadline - time.monotonic(), 0.001)
@@ -457,8 +460,7 @@ class FastTransport:
         for info in infos:
             families.setdefault(info[0], []).append(info)
         queue = [info for group in itertools.zip_longest(*families.values()) for info in group if info]
-        running, winner = set(), None
-        error = LLMTransportError("connect", f"no address for {host}")
+        running, winner, errors = set(), None, []
         try:
             while (queue or running) and winner is None and left() > 0:
                 if queue:
@@ -474,7 +476,7 @@ class FastTransport:
                         else:
                             task.result().close()
                     elif isinstance(task.exception(), OSError):
-                        error = LLMTransportError("connect", str(task.exception()))
+                        errors.append(task.exception())
                     else:
                         raise task.exception()
         except BaseException:
@@ -500,7 +502,13 @@ class FastTransport:
             return winner
         if running or left() <= 0:
             raise LLMTransportError("connect_timeout", f"connecting to {host} timed out")
-        raise error
+        if not errors:
+            raise LLMTransportError("connect", f"no address for {host}")
+        if len(errors) == 1:
+            raise LLMTransportError("connect", str(errors[0])) from errors[0]
+        # As anyio reports it to the SDK: the error classifier has to see every attempt, since a
+        # refused connection is final only when no address answered.
+        raise LLMTransportError("connect", "All connection attempts failed") from _exception_group(errors)
 
     async def _asend_threaded_once(self, method, url, headers, body, timeout):
         parts = urlsplit(url)
@@ -517,7 +525,7 @@ class FastTransport:
             raise LLMTransportError("connect", str(e)) from e
         try:
             return await asyncio.to_thread(
-                self._send_once, method, url, headers, body, timeout, inflight, conn, sock, deadline)
+                self._send_once, method, url, headers, body, timeout, key, inflight, conn, sock, deadline)
         except asyncio.CancelledError:
             # Close alone does not interrupt a blocking read in the worker thread.
             if not inflight.cancel():  # the worker never started: nobody else will close these
@@ -664,6 +672,16 @@ def _reusable(conn):
     except (OSError, ValueError):
         return False
     return not readable
+
+
+def _exception_group(errors):
+    """Keep individual address failures available to the retry classifier."""
+    message = "multiple connection attempts failed"
+    if sys.version_info >= (3, 11):
+        return ExceptionGroup(message, errors)
+    group = LLMTransportError("connect", message)
+    group.exceptions = tuple(errors)
+    return group
 
 
 def _aiohttp_error(aiohttp, e):

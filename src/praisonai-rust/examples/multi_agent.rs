@@ -37,12 +37,19 @@ async fn main() -> anyhow::Result<()> {
     println!("Team created with {} agents", team.len());
     println!("Process: Sequential (researcher -> writer -> editor)");
 
-    // Run the workflow
-    // Note: Requires OPENAI_API_KEY environment variable
-    // let result = team.start("Write a blog post about Rust programming").await?;
-    // println!("Final output:\n{}", result);
-
-    println!("\nTo test with real API, set OPENAI_API_KEY and uncomment the start() call.");
+    if std::env::var("OPENAI_API_KEY").is_err() {
+        println!("\nSet OPENAI_API_KEY to run it.");
+        return Ok(());
+    }
+    // `start` returns only the final output. `execute` also returns what each
+    // agent did, even if a later one failed.
+    let run = team
+        .execute("Write a blog post about Rust programming")
+        .await;
+    for step in &run.context.results {
+        println!("{}: {} characters", step.agent, step.output.len());
+    }
+    println!("\nFinal output:\n{}", run.outcome?);
 
     Ok(())
 }

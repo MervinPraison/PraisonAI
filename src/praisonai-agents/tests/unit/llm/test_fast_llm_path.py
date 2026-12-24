@@ -325,6 +325,32 @@ def test_refused_connection_matches_the_sdk(monkeypatch, transport):
     assert len(transport.calls) == 1
 
 
+def test_agent_does_not_retry_a_refused_connection(monkeypatch, transport):
+    """``Agent.chat()`` used to retry it for about 48 s: the threaded route lost the refusal."""
+    from praisonaiagents import Agent
+    from praisonaiagents.llm.error_classifier import _is_connection_refused
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    url = f"http://127.0.0.1:{sock.getsockname()[1]}/v1"
+    sock.close()
+    monkeypatch.setenv("OPENAI_BASE_URL", url)
+    monkeypatch.setenv("OPENAI_MAX_RETRIES", "0")
+    errors = []
+    for fast in (False, True):
+        _set_mode(monkeypatch, fast)
+        monkeypatch.setattr(openai_client, "_global_client", None)
+        agent = Agent(name="r", instructions="x", llm="gpt-4o-mini", output="silent",
+                      retry={"max_retries": 2, "base_delay": 0.01, "max_delay": 0.02, "jitter_ratio": 0.0})
+        with pytest.warns(FutureWarning):
+            assert agent.chat("hi") is None
+        errors.append(agent._last_error)
+    sdk, fast = errors
+    assert len(transport.calls) == 1, "a refused connection was retried"
+    assert type(fast) is type(sdk) and type(fast.__cause__) is type(sdk.__cause__)
+    assert str(fast.__cause__) == str(sdk.__cause__)
+    assert _is_connection_refused(sdk) and _is_connection_refused(fast)
+
+
 # -- fallback to the SDK ------------------------------------------------------
 
 @pytest.mark.parametrize("extra", [
@@ -1865,6 +1891,30 @@ def test_sync_bridge_pool_is_shared_with_sync_send(threaded):
         server.close()
 
 
+def test_sync_bridge_works_out_the_route_once_per_request(threaded, monkeypatch):
+    """The worker uses the route its socket was connected for instead of working it out again."""
+    native = threaded
+    server = _RawServer()
+    routes, real = [], native._route_key
+
+    def route_key(parts):
+        routes.append(real(parts))
+        return routes[-1]
+
+    monkeypatch.setattr(native, "_route_key", route_key)
+
+    async def run():
+        for n in (1, 2):  # a new connection, then a pooled one
+            assert (await native.asend("POST", server.url, {}, b'{"n": %d}' % n, (5, 5)))[0] == 200
+            assert len(routes) == n
+
+    try:
+        asyncio.run(run())
+        assert server.count("connections") == 1
+    finally:
+        server.close()
+
+
 def test_sync_bridge_connect_errors_map_to_transport_kinds(threaded, monkeypatch):
     from praisonaiagents.llm.protocols import LLMTransportError
     native = threaded
@@ -1923,6 +1973,62 @@ def test_sync_bridge_connect_errors_map_to_transport_kinds(threaded, monkeypatch
         asyncio.run(slow_dns())
     assert stalled.value.kind == "connect_timeout"
     assert native.opened == []
+
+
+@pytest.mark.parametrize("failures,refused,unreachable", [
+    (["ECONNREFUSED"], True, False),
+    (["ECONNREFUSED", "ECONNREFUSED"], True, False),  # localhost: IPv6 and IPv4
+    (["ENETUNREACH", "ECONNREFUSED"], False, False),  # another address may come back: keep retrying
+    (["ECONNREFUSED", "ENETUNREACH"], False, False),
+    (["ENETUNREACH", "ENETUNREACH"], False, True),
+], ids=lambda v: "+".join(v) if isinstance(v, list) else None)
+def test_sync_bridge_connect_error_keeps_what_each_address_answered(threaded, failures, refused, unreachable):
+    """The retry rules read the original errors, so none may be reduced to its text."""
+    import errno
+    from praisonaiagents.llm.error_classifier import _is_connection_refused, _is_unreachable
+    from praisonaiagents.llm.protocols import LLMTransportError
+    pending = [OSError(getattr(errno, name), f"Connect call failed ({i})") for i, name in enumerate(failures)]
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        async def getaddrinfo(*args, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (f"127.0.0.{i + 1}", 9)) for i in range(len(failures))]
+
+        async def sock_connect(sock, address):
+            raise pending.pop(0)
+
+        loop.getaddrinfo, loop.sock_connect = getaddrinfo, sock_connect
+        await threaded.asend("POST", "http://several.invalid/v1", {}, b"{}", (5, 5))
+
+    with pytest.raises(LLMTransportError) as caught:
+        asyncio.run(run())
+    assert caught.value.kind == "connect" and not pending
+    assert _is_connection_refused(caught.value) is refused
+    assert _is_unreachable(caught.value) is unreachable
+
+
+def test_connection_error_group_on_python310_does_not_need_a_backport(monkeypatch):
+    import errno
+
+    from praisonaiagents.llm import _fast_transport
+    from praisonaiagents.llm.error_classifier import _is_connection_refused, _is_unreachable
+    from praisonaiagents.llm.protocols import LLMTransportError
+
+    monkeypatch.setattr(_fast_transport, "sys", types.SimpleNamespace(version_info=(3, 10)))
+    refused = OSError(errno.ECONNREFUSED, "refused")
+    unreachable = OSError(errno.ENETUNREACH, "unreachable")
+
+    all_refused = _fast_transport._exception_group([refused, refused])
+    mixed = _fast_transport._exception_group([refused, unreachable])
+    all_unreachable = _fast_transport._exception_group([unreachable, unreachable])
+
+    assert isinstance(mixed, LLMTransportError)
+    assert mixed.exceptions == (refused, unreachable)
+    assert _is_connection_refused(all_refused)
+    assert not _is_connection_refused(mixed)
+    assert not _is_unreachable(mixed)
+    assert _is_unreachable(all_unreachable)
 
 
 @pytest.mark.parametrize("connect_timeout", [1.0, 0.2])

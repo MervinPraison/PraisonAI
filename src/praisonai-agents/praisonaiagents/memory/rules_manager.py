@@ -46,10 +46,40 @@ from praisonaiagents._logging import get_logger
 import subprocess
 from pathlib import Path
 from ..utils.safe_path import safe_child
-from typing import Any, Dict, List, Optional, Literal, Callable
+from typing import Any, Dict, List, Optional, Literal, Callable, Union
 from dataclasses import dataclass, field
 
 logger = get_logger(__name__)
+
+
+def _is_missing(path: str) -> bool:
+    """True only when nothing exists at ``path``.
+
+    Most places a rule could live are empty and every new agent looks at all
+    of them. One ``os.stat`` on a string settles that without building
+    ``pathlib`` objects. Any other outcome, such as a permission error, returns
+    False so the normal loading code decides what to do.
+    """
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _resolve(path: Path) -> Path:
+    """``path.resolve()``, skipping the walk when ``path`` is the current directory.
+
+    POSIX ``getcwd`` never contains symlinks, and agents default to it.
+    """
+    try:
+        if os.name == "posix" and str(path) == os.getcwd():
+            return path
+    except OSError:
+        pass  # The current directory was deleted; ``path`` may still be fine.
+    return path.resolve()
 
 
 def _class_end(pattern: str, i: int) -> int:
@@ -290,8 +320,9 @@ class RulesManager:
     # Maximum characters per rule (like Windsurf's 12000 limit)
     MAX_RULE_CHARS = 12000
     
-    # Import pattern for @path/to/file syntax
-    IMPORT_PATTERN = re.compile(r'(?<!`)@((?:~/)?[\w./-]+)(?!`)')
+    # Import pattern for @path/to/file syntax. "@" comes first, before the
+    # backtick check, so the regex engine can jump straight to each "@".
+    IMPORT_PATTERN = re.compile(r'@(?<!`@)((?:~/)?[\w./-]+)(?!`)')
     
     def __init__(
         self,
@@ -344,12 +375,13 @@ class RulesManager:
         start = start_path or self.workspace_path
         
         # Method 1: Walk up looking for .git directory (fastest, no subprocess)
-        current = Path(start).resolve()
-        while current != current.parent:
-            git_dir = current / ".git"
-            if git_dir.exists():
-                return current
-            current = current.parent
+        current = str(_resolve(Path(start)))
+        parent = os.path.dirname(current)
+        while current != parent:
+            git_dir = os.path.join(current, ".git")
+            if not _is_missing(git_dir) and Path(git_dir).exists():
+                return Path(current)
+            current, parent = parent, os.path.dirname(parent)
         
         # Method 2: Only GIT_DIR/GIT_WORK_TREE can locate a repo without a
         # .git on disk; otherwise rev-parse would fail too (~9 ms per agent).
@@ -548,10 +580,13 @@ class RulesManager:
             self._log(f"Error loading rule file {file_path}: {e}", logging.WARNING)
             return None
     
-    def _discover_rules_in_dir(self, rules_dir: Path) -> List[Rule]:
+    def _discover_rules_in_dir(self, rules_dir: Union[str, Path]) -> List[Rule]:
         """Discover all rule files in a directory."""
         rules = []
         
+        if _is_missing(str(rules_dir)):
+            return rules
+        rules_dir = Path(rules_dir)
         if not rules_dir.exists():
             return rules
         
@@ -628,8 +663,9 @@ class RulesManager:
         self._explicit_rule_keys = set()
         
         # Find git root for monorepo support
+        workspace = _resolve(self.workspace_path)
         git_root = self._find_git_root()
-        if git_root is not None:
+        if git_root is not None and git_root != workspace:
             git_root = git_root.resolve()
         
         # 1. Load global rules (lowest priority)
@@ -642,7 +678,6 @@ class RulesManager:
         # For equal base priorities, nearer files render first and get the
         # character budget first. The file type and frontmatter still supply
         # the base priority. Stable insertion order breaks deep-path ties.
-        workspace = self.workspace_path.resolve()
         project_chain = [workspace]
         if git_root and git_root != workspace:
             if workspace.is_relative_to(git_root):
@@ -661,7 +696,10 @@ class RulesManager:
                 scope = "gitroot"
             else:
                 scope = f"ancestor:{directory.relative_to(git_root).as_posix()}"
+            directory_name = str(directory)
             for filename in self.ROOT_INSTRUCTION_FILES:
+                if _is_missing(os.path.join(directory_name, filename)):
+                    continue
                 rule = self._load_root_instruction_file(directory / filename)
                 if rule is None:
                     continue
@@ -673,7 +711,7 @@ class RulesManager:
                 self._rules[f"{scope}:{rule.name}"] = rule
         
         # 4. Load workspace rules from .praisonai/rules/
-        workspace_rules_dir = self.workspace_path / self.RULES_DIR_NAME.replace("/", os.sep)
+        workspace_rules_dir = os.path.join(self.workspace_path, self.RULES_DIR_NAME.replace("/", os.sep))
         workspace_rules = self._discover_rules_in_dir(workspace_rules_dir)
         for rule in workspace_rules:
             self._rules[f"workspace:{rule.name}"] = rule
@@ -681,7 +719,7 @@ class RulesManager:
         # 5. Load additional rules directories (.claude/rules, .windsurf/rules, .cursor/rules)
         for rules_dir_name in self.ADDITIONAL_RULES_DIRS:
             # Check workspace
-            rules_dir = self.workspace_path / rules_dir_name.replace("/", os.sep)
+            rules_dir = os.path.join(self.workspace_path, rules_dir_name.replace("/", os.sep))
             additional_rules = self._discover_rules_in_dir(rules_dir)
             for rule in additional_rules:
                 rule.priority = rule.priority + 50  # Slightly higher priority
@@ -690,7 +728,7 @@ class RulesManager:
             
             # Check git root if different
             if git_root and git_root != self.workspace_path:
-                rules_dir = git_root / rules_dir_name.replace("/", os.sep)
+                rules_dir = os.path.join(git_root, rules_dir_name.replace("/", os.sep))
                 additional_rules = self._discover_rules_in_dir(rules_dir)
                 for rule in additional_rules:
                     dir_prefix = rules_dir_name.split("/")[0].strip(".")
@@ -699,13 +737,13 @@ class RulesManager:
         # 6. Load subdirectory rules (walk up from cwd to workspace/git root).
         # Skipped when cwd is outside that tree, so ancestors such as the
         # user's home directory are never scanned.
-        stop_at = (git_root if git_root else self.workspace_path).resolve()
-        current = Path.cwd().resolve()
+        stop_at = git_root if git_root else workspace
+        current = _resolve(Path.cwd())
         if not current.is_relative_to(stop_at):
             current = stop_at
         while current != stop_at and current != current.parent:
             # Check .praisonai/rules/
-            subdir_rules_dir = current / self.RULES_DIR_NAME.replace("/", os.sep)
+            subdir_rules_dir = os.path.join(current, self.RULES_DIR_NAME.replace("/", os.sep))
             subdir_rules = self._discover_rules_in_dir(subdir_rules_dir)
             for rule in subdir_rules:
                 rule.priority = rule.priority + 100  # Higher priority for closer dirs
@@ -713,7 +751,7 @@ class RulesManager:
             
             # Check additional rules directories in subdirs
             for rules_dir_name in self.ADDITIONAL_RULES_DIRS:
-                subdir_rules_dir = current / rules_dir_name.replace("/", os.sep)
+                subdir_rules_dir = os.path.join(current, rules_dir_name.replace("/", os.sep))
                 subdir_rules = self._discover_rules_in_dir(subdir_rules_dir)
                 for rule in subdir_rules:
                     rule.priority = rule.priority + 150  # Even higher for subdir additional
