@@ -36,7 +36,7 @@ import os
 import re
 from bisect import bisect_left
 from itertools import accumulate
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 __all__ = ["redact_transcript", "REDACT_LEVELS"]
 
@@ -165,6 +165,12 @@ def _collect_registered_secrets() -> List[str]:
     return sorted(values, key=len, reverse=True)
 
 
+def _may_hold_name(text: str) -> bool:
+    """Whether ``_SECRET_KEY`` can match in ``text``; a quick look before the patterns."""
+    lower = text.lower()
+    return not text.isascii() or any(word in lower for word in ("key", "secret", "token", "password"))
+
+
 def _quoted_end(text: str, start: int, opener: str) -> Optional[Tuple[int, int]]:
     """Return where the value after ``opener`` ends, without and with its closing quote.
 
@@ -213,8 +219,8 @@ def _is_code(text: str, name: re.Match) -> bool:
     return bool(_STATEMENT.match(text, name.end()) and _TEST.search(before))
 
 
-def _name_spans(text: str) -> Tuple[List[Tuple[int, int, str]], Set[int]]:
-    """Return the pairs that start at each ``_NAME``, and where closing quotes end.
+def _name_spans(text: str) -> Tuple[List[Tuple[int, int, str]], Set[int], bool]:
+    """Return the pairs that start at each ``_NAME``, where closing quotes end, and if any name is there.
 
     Every name is looked at, also inside the value of another pair, so spans may
     overlap. A value ends at the latest at the next quote like its own, so the
@@ -240,25 +246,32 @@ def _name_spans(text: str) -> Tuple[List[Tuple[int, int, str]], Set[int]]:
             word_end = _WORD.match(text, start).end()
             if word_end - start >= _MIN_VALUE and not _is_code(text, match):
                 spans.append((match.start(), word_end, "secret"))
-    return spans, closed
+    return spans, closed, pos > 0
 
 
 def _pattern_spans(
-    text: str, closed: Set[int], patterns: List[re.Pattern], chars: Optional[Dict[str, str]] = None
+    text: str, closed: Set[int], patterns: Sequence[re.Pattern], shown: Optional[str] = None
 ) -> List[Tuple[int, int, str]]:
     """Return what ``patterns`` match in ``text``, each in what the ones before it left.
 
-    With ``chars`` the patterns read the text with each character replaced by its
-    entry there; the spans are still those of ``text``.
+    With ``shown`` the patterns read that instead, which is ``text`` as it looks inside
+    a JSON string; the spans are still those of ``text``.
     """
-    pieces = [chars[c] for c in text] if chars else text
-    offsets = list(accumulate(map(len, pieces), initial=0))
+    offsets: List[int] = []
     spans: List[Tuple[int, int, str]] = []
 
+    def _at(index: int) -> int:
+        if shown is None:
+            return index
+        if not offsets:
+            sizes = {c: len(json.dumps(c)) - 2 for c in set(text)}
+            offsets.extend(accumulate(map(sizes.__getitem__, text), initial=0))
+        return bisect_left(offsets, index)
+
     def _note(match: re.Match) -> str:
-        start, end = (bisect_left(offsets, i) for i in match.span())
+        start, end = map(_at, match.span())
         if match.re is _PAIR:
-            value = bisect_left(offsets, match.start("value"))
+            value = _at(match.start("value"))
             if value + 1 in closed and text[value + 1:value + 2] in ("\r", "\n"):
                 return match.group()  # the quote ends a value and its line
             if not match.group("q"):  # not closed, so it ends with its line
@@ -270,7 +283,7 @@ def _pattern_spans(
         spans.append((start, end, category))
         return ":" * len(match.group())  # like a placeholder, this ends a path or a token
 
-    rest = "".join(pieces)
+    rest = text if shown is None else shown
     for pattern in patterns:
         rest = pattern.sub(_note, rest)
     return spans
@@ -322,14 +335,18 @@ def _mask_spans(text: str, get: Callable[[str, str], str], strict: bool, as_json
     hides a value from the other. ``as_json`` also reads the text as it looks inside
     a JSON string, where a value may hold escaped line breaks.
     """
-    secrets = [_PAIR, *(_STRICT_SECRET_PATTERNS if strict else ())]
-    spans, closed = _name_spans(text)
+    others = _STRICT_SECRET_PATTERNS if strict else ()
+    signs = ":" in text or "=" in text  # no pair without one of them
+    # Where ``_NAME`` finds nothing, the other pair rules find nothing either.
+    spans, closed, named = _name_spans(text) if signs and _may_hold_name(text) else ([], set(), False)
+    secrets = [_PAIR, *others] if named else others
     spans += _pattern_spans(text, closed, [*secrets, _JSON_PATH_PATTERN if as_json else _PATH_PATTERN])
     if as_json:
-        chars = {c: json.dumps(c)[1:-1] for c in set(text)}
-        if any(c != shown for c, shown in chars.items()):
-            spans += _pattern_spans(text, closed, secrets, chars)
-        spans += _lines_spans(text)
+        shown = json.dumps(text)[1:-1]
+        if shown != text:
+            spans += _pattern_spans(text, closed, [_PAIR, *others] if signs and _may_hold_name(shown) else others, shown)
+        if named and '"' in text and ("\n" in text or "\r" in text):
+            spans += _lines_spans(text)
     merged: List[Tuple[int, int, str]] = []
     for start, end, category in sorted(spans):
         if merged and start < merged[-1][1]:
@@ -346,7 +363,7 @@ def _mask_spans(text: str, get: Callable[[str, str], str], strict: bool, as_json
 
 def _is_secret_field(name: Any, value: Any) -> bool:
     """Whether a mapping entry holds a value to mask, by the name rule used for text."""
-    if not isinstance(name, str) or not _FIELD.search(name):
+    if not isinstance(name, str) or not (_may_hold_name(name) and _FIELD.search(name)):
         return False
     if isinstance(value, str):
         return len(value) >= _MIN_VALUE and not _PLACEHOLDER.fullmatch(f'"{value}"')

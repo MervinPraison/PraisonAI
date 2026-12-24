@@ -528,3 +528,8 @@ def test_many_keys_with_one_masked_name_are_all_kept():
     keys = [" ".join("samplevalue" if n >> i & 1 else "[redacted:secret:1]" for i in range(10)) for n in range(1024)]
     out = redact_transcript({"m": {key: key.count("sample") for key in keys}}, extra_secrets=["samplevalue"])
     assert len(out["m"]) == 1024 and "samplevalue" not in str(out)
+
+
+def test_a_name_in_other_letters_is_recognised():
+    text = "pa\u017f\u017fword=hunter2222 and api_\u212aey: hunter3333"
+    assert redact_transcript({"m": text}) == {"m": "[redacted:secret:1] and [redacted:secret:2]"}
