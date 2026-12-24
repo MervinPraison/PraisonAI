@@ -4,11 +4,14 @@
 * A rule loaded from a dict/YAML with the documented ``match:`` key matches
   only that resource, not every resource.
 * Rules loaded from a dict are evaluated by priority, as ``add_rule`` does.
+* Rules passed to the ``Policy`` constructor are evaluated by priority too.
 * ``load_from_dict(engine.to_dict())`` keeps ``default_action``/``strict_mode``.
 """
 import pytest
 
 from praisonaiagents.policy import Policy, PolicyConfig, PolicyEngine
+from praisonaiagents.policy.policy import PolicyRule
+from praisonaiagents.policy.types import PolicyAction
 
 
 def test_default_action_deny_denies_unmatched_resource():
@@ -39,6 +42,21 @@ def test_dict_rules_are_evaluated_by_priority():
             {"resource": "tool:shell_exec", "action": "deny", "priority": 100},
         ],
     })
+    engine = PolicyEngine()
+    engine.add_policy(policy)
+    assert engine.check("tool:shell_exec").allowed is False
+    assert engine.check("tool:read_file").allowed is True
+
+
+def test_constructor_rules_are_evaluated_by_priority():
+    # The documented construction path: Policy(name=..., rules=[...]).
+    # A high-priority deny listed after a low-priority allow must still win,
+    # exactly as it does via add_rule()/from_dict().
+    policy = Policy(name="p", rules=[
+        PolicyRule(action=PolicyAction.ALLOW, resource="tool:*", priority=0),
+        PolicyRule(action=PolicyAction.DENY, resource="tool:shell_exec",
+                   priority=100),
+    ])
     engine = PolicyEngine()
     engine.add_policy(policy)
     assert engine.check("tool:shell_exec").allowed is False
