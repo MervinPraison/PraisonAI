@@ -316,7 +316,6 @@ class ScheduleStoreProtocol(Protocol):
         duration: float = 0.0,
         delivered: bool = False,
         job_name: str = "",
-        queued: bool = False,
     ) -> None:
         """Log an execution run for a job.
 
@@ -328,8 +327,6 @@ class ScheduleStoreProtocol(Protocol):
             duration: Wall-clock seconds for execution.
             delivered: Whether result was delivered to a channel bot.
             job_name: Human-readable job name for display.
-            queued: Whether the result was left for the gateway to deliver.
-                Passed only when True, and only to stores that accept it.
 
         Note:
             This method is optional. Stores that don't support history

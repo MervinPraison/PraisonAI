@@ -691,13 +691,6 @@ class TestReviewRegressionFixes:
         # Explicit qualified registry key selects the qualified entry unambiguously.
         assert view.get_bot("telegram", account="telegram/work") is qual_work
 
-        # Stamping preserves full registry key when a bare sibling conflicts.
-        sess = BotSessionManager(platform="telegram")
-        qual_work._session = sess
-        gw._stamp_channel_account(qual_work, "telegram/work")
-        assert sess._account == "telegram/work"
-        assert view.get_bot("telegram", account=sess._account) is qual_work
-
         # Unrelated platform under the bare key does not conflict.
         discord_work = _AccountBot("discord", "discord-work")
         non_conflict = _ChannelBotOS({"work": discord_work, "telegram/work": qual_work})
@@ -711,7 +704,7 @@ class TestReviewRegressionFixes:
         gw._channel_bots["telegram/team/work"] = nested
         gw._stamp_channel_account(nested, "telegram/team/work")
 
-        assert sess._account == "telegram/team/work"
+        assert sess._account == "team/work"
         view = _ChannelBotOS(gw._channel_bots)
         assert view.get_bot("telegram", account=sess._account) is nested
         assert view.get_bot("telegram", account="team/work") is nested
@@ -783,30 +776,6 @@ class TestReviewRegressionFixes:
         )
         assert sole.sends and "secret legacy payload" not in sole.sends[-1][1]
 
-    def test_stamp_reconciles_conflicting_qualified_sibling_registered_first(self):
-        qual_work = _AccountBot("telegram", "qual-work")
-        qual_sess = BotSessionManager(platform="telegram")
-        qual_work._session = qual_sess
-
-        bare_work = _AccountBot("telegram", "bare-work")
-        bare_sess = BotSessionManager(platform="telegram")
-        bare_work._session = bare_sess
-
-        gw = WebSocketGateway()
-        # Register qualified channel BEFORE bare sibling (the problematic order)
-        gw._channel_bots["telegram/work"] = qual_work
-        gw._stamp_channel_account(qual_work, "telegram/work")
-        assert qual_sess._account == "work"
-
-        # Later registering bare "work" must reconcile telegram/work's stamp
-        gw._channel_bots["work"] = bare_work
-        gw._stamp_channel_account(bare_work, "work")
-        assert qual_sess._account == "telegram/work"
-
-        view = _ChannelBotOS(gw._channel_bots)
-        assert view.get_bot("telegram", account=qual_sess._account) is qual_work
-        assert view.get_bot("telegram", account="work") is None
-
     @pytest.mark.asyncio
     async def test_nested_channel_origin_and_scheduled_routes_do_not_double_prefix(
         self, tmp_path
@@ -820,11 +789,9 @@ class TestReviewRegressionFixes:
         gw._channel_bots["telegram/team/work"] = nested
         gw._stamp_channel_account(nested, "telegram/team/work")
 
-        assert (
-            gw._qualify_delivery_channel("telegram", "telegram/team/work")
-            == "telegram/team/work"
-        )
-        assert gw._qualify_delivery_channel("telegram", "tg_work") == "telegram/tg_work"
+        for account in ("telegram/team/work", "team/work"):
+            saved = SimpleNamespace(channel="telegram", account=account)
+            assert gw._delivery_channel(saved) == "telegram/team/work"
 
         dead = DeadTargetRegistry(persist_path=tmp_path / "dead.json")
         router = DeliveryRouter(
@@ -861,93 +828,37 @@ class TestReviewRegressionFixes:
         assert await router.deliver("origin", "suppressed", origin2) is False
 
     @pytest.mark.asyncio
-    async def test_conflicting_bare_and_qualified_siblings_both_reply_and_keep_reusable_identities(
-        self, tmp_path
-    ):
-        from praisonai_bot.bots import DeadTargetRegistry
+    async def test_channels_sharing_one_account_name_never_reach_each_other(self, caplog):
+        """``work`` and ``telegram/work`` are one address: refuse it, never guess."""
+        gw = WebSocketGateway()
+        bots = {name: _AccountBot("telegram", name) for name in ("work", "telegram/work")}
+        for name, bot in bots.items():
+            bot._session = BotSessionManager(platform="telegram")
+            gw._channel_bots[name] = bot
+            gw._stamp_channel_account(bot, name)
+        router = DeliveryRouter(_ChannelBotOS(gw._channel_bots))
+        for bot in bots.values():
+            origin = SessionSource(
+                platform="telegram", channel_id="100", account=bot._session._account
+            )
+            assert await router.deliver("origin", "hi", origin) is False
+        assert await router.deliver("telegram/work:100", "hi") is False
+        assert await router.deliver("work:100", "by channel name") is True
+        assert [len(bot.sends) for bot in bots.values()] == [1, 0]
+        assert "rename one" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_channel_named_after_its_platform_keeps_the_plain_address(self):
         from praisonai_bot.bots._outbound_messenger import BotOutboundMessenger
 
-        bare_work = _AccountBot("telegram", "bare-work")
-        bare_sess = BotSessionManager(platform="telegram")
-        bare_work._session = bare_sess
-
-        qual_work = _AccountBot("telegram", "qual-work")
-        qual_sess = BotSessionManager(platform="telegram")
-        qual_work._session = qual_sess
-
         gw = WebSocketGateway()
-        gw._channel_bots["work"] = bare_work
-        gw._stamp_channel_account(bare_work, "work")
-        gw._channel_bots["telegram/work"] = qual_work
-        gw._stamp_channel_account(qual_work, "telegram/work")
-
-        assert bare_sess._account == "work"
-        assert qual_sess._account == "telegram/work"
-
-        # Scheduled delivery qualification preserves distinct reusable heads for both siblings.
-        assert gw._qualify_delivery_channel("telegram", bare_sess._account) == "work"
-        assert (
-            gw._qualify_delivery_channel("telegram", qual_sess._account)
-            == "telegram/telegram/work"
-        )
-
-        dead = DeadTargetRegistry(persist_path=tmp_path / "dead.json")
-        router = DeliveryRouter(_ChannelBotOS(gw._channel_bots), dead_targets=dead)
-        bare_origin = SessionSource(
-            platform="telegram",
-            channel_id="100",
-            message_id="m1",
-            account=bare_sess._account,
-        )
-        qual_origin = SessionSource(
-            platform="telegram",
-            channel_id="100",
-            message_id="m2",
-            account=qual_sess._account,
-        )
-
-        # Both siblings resolve their own origin, react, create threads, and send via messenger.
-        assert router.adapter_for(bare_origin) is bare_work
-        assert router.adapter_for(qual_origin) is qual_work
-
-        bare_messenger = BotOutboundMessenger(router, origin=bare_origin)
-        qual_messenger = BotOutboundMessenger(router, origin=qual_origin)
-
-        bare_res = await bare_messenger.send("origin", "bare reply")
-        qual_res = await qual_messenger.send("origin", "qual reply")
-        assert bare_res.ok is True and bare_res.target == "work:100"
-        assert qual_res.ok is True and qual_res.target == "telegram/telegram/work:100"
-        assert bare_work.sends == [("100", "bare reply", None)]
-        assert qual_work.sends == [("100", "qual reply", None)]
-
-        # Reusable targets returned by resolve/send/create_thread route back to the exact bot.
-        assert await router.deliver(bare_res.target, "bare follow-up") is True
-        assert await router.deliver(qual_res.target, "qual follow-up") is True
-        assert bare_work.sends[-1] == ("100", "bare follow-up", None)
-        assert qual_work.sends[-1] == ("100", "qual follow-up", None)
-
-        # Ambiguous "telegram/work:100" still fails closed.
-        assert await router.deliver("telegram/work:100", "ambiguous") is False
-
-        # Cross-sibling attestation is refused even on the same chat_id.
-        assert bare_messenger._is_attested("telegram/telegram/work", "100") is False
-        assert qual_messenger._is_attested("work", "100") is False
-
-        # Reactions and threads work for bare_work as well as qual_work.
-        react_status, react_target = await router.react("origin", "👍", "m1", bare_origin)
-        assert react_status == "ok" and react_target == "work:100"
-        assert bare_work.reactions == [("100", "m1", "👍")]
-
-        th_status, th_target, th_id = await router.create_thread(
-            "origin", "bare thread", bare_origin
-        )
-        assert th_status == "ok" and th_target == "work:100" and th_id == "thread-bare-work"
-
-        # Dead-target state on bare_work does not poison qual_work on the same chat_id.
-        bare_work._fail_next = RuntimeError("403 Forbidden: bot was blocked by the user")
-        assert await router.deliver("origin", "fail bare", bare_origin) is False
-        assert await router.deliver("origin", "still healthy qual", qual_origin) is True
-        assert qual_work.sends[-1] == ("100", "still healthy qual", None)
+        bot = _AccountBot("telegram", "default")
+        bot._session = BotSessionManager(platform="telegram")
+        gw._channel_bots["telegram"] = bot
+        gw._stamp_channel_account(bot, "telegram")
+        origin = SessionSource(platform="telegram", channel_id="100", account=bot._session._account)
+        messenger = BotOutboundMessenger(DeliveryRouter(_ChannelBotOS(gw._channel_bots)), origin=origin)
+        assert (await messenger.send("origin", "hi")).target == "telegram:100"
 
     @pytest.mark.asyncio
     async def test_nested_channel_origin_attested_in_outbound_messenger(self):

@@ -483,10 +483,7 @@ def schedule_runs(
             raise typer.Exit(0)
         _print_header(output, f"Runs for '{job.name}' ({len(records)}):")
         for r in records:
-            delivered = (
-                "delivered" if r.delivered
-                else "queued" if getattr(r, "queued", False) else "not-delivered"
-            )
+            delivered = "delivered" if r.delivered else "not-delivered"
             detail = f" — {r.error}" if r.error else ""
             output.print_info(
                 f"  {_fmt_ts(r.timestamp)} [{r.status}] "

@@ -26,7 +26,6 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set,
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
-    from praisonaiagents.gateway.protocols import DeliveryHandoffProtocol, HandoffRow
     from praisonaiagents.scheduler.models import DeliveryTarget
     from praisonaiagents.scheduler.protocols import SessionActivityProtocol
 
@@ -273,31 +272,6 @@ class _ChannelBotOS:
     def list_bots(self) -> List[str]:
         return list(self._channel_bots.keys())
 
-    def _get_origin_bot(
-        self, platform: str, account: Optional[str] = None
-    ) -> Optional[Any]:
-        """Resolve a receiving channel by its exact stamped registry key before
-        falling back to standard lookup, so conflicting bare (``work``) and
-        qualified (``telegram/work``) siblings can both reply to their own
-        ``origin`` (#7863)."""
-        plat_low = platform.strip().lower()
-        if account:
-            acct_low = account.strip().lower()
-            for name, candidate in self._channel_bots.items():
-                if name.lower() != acct_low:
-                    continue
-                bot_plat = getattr(candidate, "platform", None)
-                if bot_plat and str(bot_plat).lower() != plat_low:
-                    continue
-                return candidate
-            return self.get_bot(platform, account=account)
-        for name, candidate in self._channel_bots.items():
-            if name.lower() == plat_low:
-                bot_plat = getattr(candidate, "platform", None)
-                if not bot_plat or str(bot_plat).lower() == plat_low:
-                    return candidate
-        return self.get_bot(platform)
-
     def get_bot(
         self, platform: str, *, account: Optional[str] = None
     ) -> Optional[Any]:
@@ -306,42 +280,25 @@ class _ChannelBotOS:
             return self.get_bot(plat.strip(), account=acct.strip() or None)
 
         if account:
-            account = account.strip()
             plat_low = platform.strip().lower()
-            prefix = f"{plat_low}/"
-            if account.lower().startswith(prefix):
-                names: Tuple[str, ...] = (account,)
-            else:
-                names = (account, f"{prefix}{account}")
-            matches: List[Tuple[str, Any]] = []
-            seen_ids: set = set()
-            for key in names:
-                key_low = key.lower()
-                for name, candidate in self._channel_bots.items():
-                    if name.lower() != key_low:
-                        continue
-                    bot_plat = getattr(candidate, "platform", None)
-                    if bot_plat and str(bot_plat).lower() != plat_low:
-                        continue
-                    if id(candidate) not in seen_ids:
-                        seen_ids.add(id(candidate))
-                        matches.append((name, candidate))
-            if len(matches) == 1:
-                return matches[0][1]
+            account = account.strip().lower()
+            qualified = f"{plat_low}/{account}"
+            matches = [
+                name for name, bot in self._channel_bots.items()
+                if name.lower() in (account, qualified)
+                and str(getattr(bot, "platform", None) or plat_low).lower() == plat_low
+            ]
             if len(matches) > 1:
-                matched_names = ", ".join(name for name, _ in matches)
                 logger.warning(
-                    "Ambiguous account target '%s/%s': conflicting channels configured (%s)",
-                    platform,
-                    account,
-                    matched_names,
+                    "Ambiguous account target '%s': channels %s share that name; rename one",
+                    qualified, ", ".join(matches),
                 )
                 return None
             # A channel may itself be called ``team/work``: its exact name still
             # reaches it although "team" is not its platform.
-            full_low = f"{plat_low}/{account.lower()}"
             return next(
-                (bot for name, bot in self._channel_bots.items() if name.lower() == full_low),
+                (bot for name, bot in self._channel_bots.items()
+                 if name.lower() == (matches[0].lower() if matches else qualified)),
                 None,
             )
 
@@ -1751,7 +1708,6 @@ class WebSocketGateway:
         
         # Scheduler tick background task
         self._scheduler_task: Optional[asyncio.Task] = None
-        self._handoff_task: Optional[asyncio.Task] = None
         
         # Store last loaded config for diff-driven reload
         self._loaded_config: Optional[Dict[str, Any]] = None
@@ -3471,14 +3427,12 @@ class WebSocketGateway:
             self._ledger_heartbeat_task = asyncio.create_task(
                 self._ledger_heartbeat_loop(), name="gateway-lifecycle-ledger"
             )
-        self._handoff_task = asyncio.create_task(self._run_handoff(), name="gateway-delivery-handoff")
         try:
             # Lock cleanup on failure is handled by ``start()``.
             if self._sqlite_hooks() and await asyncio.to_thread(self._has_hook_history):
                 self._get_hook_coalescer().start_recovery(self, self._hook_db_path())
             await self._server.serve()
         finally:
-            await self._cancel_handoff()
             self._disarm_watchdog()
             if self._hook_coalescer is not None:
                 # SIGTERM can unwind serve() without ever calling stop().
@@ -4688,8 +4642,6 @@ class WebSocketGateway:
         # Issue #3410: a deliberate stop is not a wedge — disarm the liveness
         # watchdog so it never hard-exits the process during graceful shutdown.
         self._disarm_watchdog()
-
-        await self._cancel_handoff()
 
         # Issue #2798/#3911: stop the connection-liveness heartbeat/reaper.
         await self._cancel_liveness_task()
@@ -9476,272 +9428,15 @@ class WebSocketGateway:
 
     # ── Scheduled delivery ────────────────────────────────────────────
 
-    def _qualify_delivery_channel(self, channel: str, account: Optional[str]) -> str:
-        """Combine ``channel`` and ``account`` into an unambiguous delivery head.
+    @staticmethod
+    def _delivery_channel(delivery: Any) -> str:
+        """Head of a delivery's route: ``platform/account`` when it names an account."""
+        from praisonai_bot.bots.delivery import _format_route_key
 
-        Avoids doubling a ``<channel>/`` prefix for nested channels like
-        ``telegram/team/work``, while keeping conflicting bare (``work``) and
-        qualified (``telegram/work``) siblings distinct and reusable
-        (``work`` vs ``telegram/telegram/work``).
-        """
-        if not account or not channel or "/" in channel:
+        channel = getattr(delivery, "channel", "") or ""
+        if not channel or "/" in channel:
             return channel
-        acct = str(account).strip()
-        if not acct:
-            return channel
-        chan_low = channel.strip().lower()
-        prefix = f"{chan_low}/"
-        if acct.lower().startswith(prefix):
-            bare_low = acct[len(prefix):].lower()
-            if "/" not in bare_low and any(
-                name.lower() == bare_low
-                and (
-                    not getattr(cand, "platform", None)
-                    or str(getattr(cand, "platform", "")).strip().lower() == chan_low
-                )
-                for name, cand in self._channel_bots.items()
-            ):
-                return f"{channel}/{acct}"
-            return acct
-        qual_low = f"{prefix}{acct.lower()}"
-        has_bare = any(
-            name.lower() == acct.lower()
-            and (
-                not getattr(cand, "platform", None)
-                or str(getattr(cand, "platform", "")).strip().lower() == chan_low
-            )
-            for name, cand in self._channel_bots.items()
-        )
-        has_qual = any(
-            name.lower() == qual_low
-            and (
-                not getattr(cand, "platform", None)
-                or str(getattr(cand, "platform", "")).strip().lower() == chan_low
-            )
-            for name, cand in self._channel_bots.items()
-        )
-        if has_bare and has_qual:
-            return acct
-        return f"{channel}/{acct}"
-
-    async def _cancel_handoff(self) -> None:
-        task = self._handoff_task
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            self._handoff_task = None
-
-    def _handoff_routes(self) -> Dict[str, str]:
-        """Every spelling that names exactly one channel, with the rules live sends use.
-
-        Text targets are plain keys: a channel name, ``platform`` or
-        ``platform/account``. A saved ``account`` field has its own key, which
-        includes the platform, so ``telegram`` never reaches another platform's
-        channel of the same name.
-        """
-        from ..scheduler._handoff import SQLiteHandoff
-
-        routes = {name.lower(): name for name in self._channel_bots}
-        aliases: Dict[str, List[str]] = {}
-        accounts, short_accounts = {}, {}
-        for name, bot in self._channel_bots.items():
-            platform = getattr(bot, "platform", None)
-            if not isinstance(platform, str) or not platform:
-                continue
-            platform = platform.lower()
-            account = name.lower()
-            short = account[len(platform) + 1:] if account.startswith(f"{platform}/") else account
-            aliases.setdefault(platform, []).append(name)
-            aliases.setdefault(f"{platform}/{short}", []).append(name)
-            accounts[SQLiteHandoff._bound(platform, account)] = name
-            short_accounts[SQLiteHandoff._bound(platform, short)] = name
-        for key, names in aliases.items():
-            if len(names) == 1:
-                routes.setdefault(key, names[0])
-            elif "/" in key:
-                routes.pop(key, None)
-        return {**routes, **short_accounts, **accounts}
-
-    async def _run_handoff(self) -> None:
-        """Advertise configured routes and drain while we own the state lock."""
-        from .port_utils import resolve_state_dir
-        from ..scheduler._handoff import SQLiteHandoff
-
-        queue = SQLiteHandoff(resolve_state_dir())
-        lock = self._state_lock.get_lock_info() if self._state_lock else None
-        published: Dict[str, str] = {}
-        last_error = None
-        while self._is_running:
-            try:
-                if not self._draining and not (self._reload_lock and self._reload_lock.locked()):
-                    routes = self._handoff_routes()
-                    if lock and routes != published:
-                        await asyncio.to_thread(queue.publish_routes, lock, routes)
-                        published = routes
-                    if routes and queue.path.is_file():
-                        await self._drain_handoff(queue)
-                last_error = None
-            except Exception as exc:
-                # Polling repeats a lasting fault every two seconds. Log it once.
-                if repr(exc) != last_error:
-                    logger.exception("Scheduled delivery handoff failed")
-                last_error = repr(exc)
-            await asyncio.sleep(2)
-
-    async def _release_handoff(self, queue: DeliveryHandoffProtocol, key: str, owner: str) -> None:
-        """Return an unstarted send to the queue before releasing the gateway lock."""
-        import sqlite3
-
-        # Match SQLite's usual five-second wait, leaving room for teardown.
-        deadline = time.monotonic() + 5.0
-        shutdown = getattr(self, "_shutdown_deadline_at", None)
-        if shutdown is not None:
-            deadline = min(deadline, shutdown - 1.0)
-
-        async def release():
-            while True:
-                try:
-                    await asyncio.to_thread(queue.settle, key, "pending", owner=owner)
-                    return
-                except sqlite3.OperationalError as exc:
-                    # Python 3.10 only exposes the error message.
-                    code = getattr(exc, "sqlite_errorname", "")
-                    busy = code.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")) or "locked" in str(exc).lower()
-                    if not busy or time.monotonic() + 0.05 >= deadline:
-                        logger.exception("Cannot release unstarted scheduled delivery %s", key)
-                        return
-                    await asyncio.sleep(0.05)
-
-        # Shutdown can cancel a worker already releasing a claim during drain.
-        task = asyncio.create_task(release())
-        cancelled = None
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError as exc:
-                cancelled = exc
-        task.result()
-        if cancelled is not None:
-            raise cancelled
-
-    async def _drain_handoff(self, queue: DeliveryHandoffProtocol) -> None:
-        from ..scheduler._handoff import SQLiteHandoff
-        from .home_channels import HomeChannelRegistry
-
-        if self._reload_lock is None:
-            self._reload_lock = asyncio.Lock()
-        owner = uuid.uuid4().hex
-        while not self._draining:
-            # Release between sends so a waiting config reload gets its turn.
-            async with self._reload_lock:
-                routes = self._handoff_routes()
-                routes.update({SQLiteHandoff._bound(name): name for name in self._channel_bots})
-                ready = []
-                for route, name in routes.items():
-                    bot = self._channel_bots[name]
-                    web = getattr(bot, "_web_adapter", None)
-                    if getattr(bot, "is_running", True) and getattr(web, "is_connected", True):
-                        ready.append(route)
-                if not ready:
-                    return
-                claim = asyncio.create_task(asyncio.to_thread(
-                    queue.claim_next, owner=owner, channels=ready,
-                ))
-                row = None
-                try:
-                    row = await asyncio.shield(claim)
-                    if not row:
-                        return
-                    target = row["target"]
-                    if not target.channel_id:
-                        heads = [target.channel]
-                        account = getattr(target, "account", None) or target.channel.partition("/")[2]
-                        if account:
-                            # Never the platform's own home: it may be another account's.
-                            heads = [f"{target.channel.partition('/')[0]}/{account}", account]
-                        registry = await asyncio.to_thread(HomeChannelRegistry)
-                        directory = self.delivery_router.directory
-                        for head in heads:
-                            home = registry.get_home(head)
-                            if home:
-                                target.channel_id, thread = home
-                                target.thread_id = target.thread_id or thread
-                            else:
-                                target.channel_id = directory.get_home_channel(head)
-                            if target.channel_id:
-                                break
-                except asyncio.CancelledError:
-                    # Cancelling an await cannot stop the SQLite thread. Release
-                    # its claim only while no adapter call has been attempted.
-                    row = await claim
-                    if row:
-                        await self._release_handoff(queue, row["key"], owner)
-                    raise
-                except Exception:
-                    if row is None:
-                        raise
-                    logger.exception("Cannot resolve scheduled destination for %s", row["key"])
-                    await asyncio.to_thread(queue.settle, row["key"], "failed", owner=owner)
-                    continue
-                if self._draining:
-                    await self._release_handoff(queue, row["key"], owner)
-                    return
-                outcome = await self._send_handoff(row, routes[row["route"]], queue, owner)
-                if outcome == "failed":
-                    # The scheduler only recorded "queued", so this log is where a loss shows.
-                    logger.error(
-                        "Scheduled result %s for channel '%s' was not delivered%s",
-                        row["key"], routes[row["route"]],
-                        "" if target.channel_id else ": the job names no chat and no home chat is set",
-                    )
-                await asyncio.to_thread(queue.settle, row["key"], outcome, owner=owner)
-
-    async def _send_handoff(
-        self, row: HandoffRow, name: str, queue: DeliveryHandoffProtocol, owner: str,
-    ) -> str:
-        from ..bots._resilience import _outbox_managed_send
-        from ..bots.delivery import _HandoffSource
-
-        target = row["target"]
-        router = self.delivery_router
-        if not target.channel_id or router is None:
-            return "failed"
-        platform, account = getattr(self._channel_bots[name], "platform", None), name
-        if not isinstance(platform, str) or not platform:
-            platform, account = name, None
-        origin = _HandoffSource(
-            platform=platform, account=account,
-            channel_id=target.channel_id, thread_id=target.thread_id,
-        )
-        sent = False
-
-        def confirmed(bot, destination, text):
-            nonlocal sent
-            sent = True
-            target.channel, target.account = platform, account
-            if getattr(bot, "_mode", None) == "web" and getattr(bot, "platform", None) == "whatsapp":
-                target.channel_id = bot._web_session_id(target.channel_id)
-            self._seed_continuable_session(target, text, row["authored_by"])
-
-        token = _outbox_managed_send.set(True)
-        try:
-            handled = await router.deliver(
-                "origin", row["text"], origin=origin, category="agent_finished",
-                identity=target.session_id, _on_delivered=confirmed, _delivery_source="scheduled",
-            )
-            if not sent:
-                return "suppressed" if handled else "failed"
-            for path in row["media"]:
-                if not await router.send_media("origin", path, origin=origin):
-                    return "failed"
-            return "delivered"
-        except asyncio.CancelledError:
-            # A rate-limit wait can be cancelled before the adapter is called.
-            if not origin.send_started:
-                await self._release_handoff(queue, row["key"], owner)
-            raise
-        finally:
-            _outbox_managed_send.reset(token)
+        return _format_route_key(channel, getattr(delivery, "account", None))
 
     async def _deliver_scheduled_result(
         self, delivery: Any, text: str, authored_by: str = "agent",
@@ -9761,9 +9456,7 @@ class WebSocketGateway:
         """
         from praisonai_bot.bots._provenance import delivery_sender
 
-        channel = getattr(delivery, "channel", "") or ""
-        account = getattr(delivery, "account", None) or ""
-        channel = self._qualify_delivery_channel(channel, account)
+        channel = self._delivery_channel(delivery)
         channel_id = getattr(delivery, "channel_id", "") or ""
         thread_id = getattr(delivery, "thread_id", None)
         session_id = getattr(delivery, "session_id", None)
@@ -9872,9 +9565,7 @@ class WebSocketGateway:
         """
         if not getattr(delivery, "continuable", True):
             return
-        channel = getattr(delivery, "channel", "") or ""
-        account = getattr(delivery, "account", None) or ""
-        channel = self._qualify_delivery_channel(channel, account)
+        channel = self._delivery_channel(delivery)
         channel_id = getattr(delivery, "channel_id", "") or ""
         if not channel or not channel_id:
             return
@@ -10071,9 +9762,7 @@ class WebSocketGateway:
         """Scope a legacy idle check to the same channel route used for delivery."""
         from praisonai_bot.bots.botos import BotOS
 
-        channel = delivery.channel
-        account = getattr(delivery, "account", None) or ""
-        channel = self._qualify_delivery_channel(channel, account)
+        channel = self._delivery_channel(delivery)
         chat_id = str(delivery.channel_id) if delivery.channel_id is not None else ""
         if not channel or not chat_id:
             return self
@@ -10084,12 +9773,7 @@ class WebSocketGateway:
         activity = getattr(manager, "_delivery_activity", None)
         if not callable(activity):
             return self
-        channel_name = next(
-            (name for name, candidate in self._channel_bots.items() if candidate is bot),
-            channel if channel in self._channel_bots else next(
-                (name for name in self._channel_bots if name.lower() == channel.lower()), channel,
-            ),
-        )
+        channel_name = next(name for name, candidate in self._channel_bots.items() if candidate is bot)
         adapter = getattr(bot, "_adapter", None) or bot
         storage_account = getattr(getattr(adapter, "config", None), "account", None) or "default"
         route_account = _routing_bot_account(bot)
@@ -11980,52 +11664,25 @@ class WebSocketGateway:
         store = os.path.expanduser(str(store)) if store else None
         return (True, store)
 
-    def _stamp_channel_account(self, bot: Any, channel_name: str) -> None:
-        """Stamp the receiving channel name onto ``bot`` and its session manager
-        so inbound ``SessionSource`` preserves account provenance (#7863)."""
+    @staticmethod
+    def _stamp_channel_account(bot: Any, channel_name: str) -> None:
+        """Record the receiving channel on ``bot`` and its session manager, so an
+        inbound ``SessionSource`` keeps the account it came from (#7863).
+
+        A channel named after its platform is that platform's default account and
+        keeps the plain ``telegram:<chat>`` address.
+        """
         try:
             bot._channel_name = channel_name
         except Exception:  # pragma: no cover - defensive
             pass
-        self._apply_channel_account_stamp(bot, channel_name)
-        # Reconcile any existing qualified sibling whose bare counterpart just
-        # registered (order-independent across start_channels and hot-reload).
-        if "/" not in channel_name:
-            bot_platform = str(getattr(bot, "platform", "") or "").strip().lower()
-            if bot_platform:
-                qual_low = f"{bot_platform}/{channel_name.strip().lower()}"
-                for other_name, other_bot in list(self._channel_bots.items()):
-                    if other_bot is not bot and other_name.lower() == qual_low:
-                        self._apply_channel_account_stamp(other_bot, other_name)
-
-    def _apply_channel_account_stamp(self, bot: Any, channel_name: str) -> None:
-        sess = (
-            getattr(bot, "_session", None)
-            or getattr(bot, "_session_mgr", None)
-        )
-        if sess is None:
+        session = getattr(bot, "_session", None) or getattr(bot, "_session_mgr", None)
+        if session is None:
             return
-        try:
-            from praisonai_bot.bots.delivery import _split_platform_account
-
-            platform, account = _split_platform_account(channel_name)
-            bot_platform = str(getattr(bot, "platform", "") or "").strip().lower()
-            if account and platform == bot_platform and "/" not in account:
-                acct_low = account.lower()
-                has_bare_sibling = any(
-                    name.lower() == acct_low
-                    and candidate is not bot
-                    and (
-                        not getattr(candidate, "platform", None)
-                        or str(getattr(candidate, "platform", "")).strip().lower() == bot_platform
-                    )
-                    for name, candidate in self._channel_bots.items()
-                )
-                sess._account = channel_name if has_bare_sibling else account
-            else:
-                sess._account = channel_name
-        except Exception:  # pragma: no cover - defensive
-            pass
+        platform = str(getattr(bot, "platform", "") or "").lower()
+        if channel_name.lower().startswith(f"{platform}/"):
+            channel_name = channel_name[len(platform) + 1:]
+        session._account = None if channel_name.lower() == platform else channel_name
 
     def _stamp_identity_resolver(self, bot: Any, channel_name: Optional[str] = None) -> None:
         """Share the gateway's identity resolver with a channel bot (Issue #3020).

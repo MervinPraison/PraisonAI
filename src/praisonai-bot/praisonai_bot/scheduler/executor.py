@@ -40,7 +40,7 @@ import subprocess
 import threading
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 from typing import (
     Any,
@@ -51,7 +51,6 @@ from typing import (
     Optional,
     Tuple,
     TYPE_CHECKING,
-    Union,
 )
 
 if TYPE_CHECKING:
@@ -88,7 +87,6 @@ class JobResult:
         delivery_error: Delivery failure message, separate from execution
             ``error`` so a job that ran but failed to deliver is auditable.
         audit_path: Local path where full output was persisted (if any).
-        queued: Whether the result waits in the queue for the gateway to send.
     """
 
     job: Any  # ScheduleJob
@@ -99,7 +97,6 @@ class JobResult:
     delivered: bool = False
     delivery_error: Optional[str] = None
     audit_path: Optional[str] = None
-    queued: bool = False
 
 
 @dataclass
@@ -133,9 +130,11 @@ class ScheduledAgentExecutor:
             ``(delivery: DeliveryTarget, text: str) -> None``.
             Called after successful execution when the job has a
             delivery target.  Typically routes to a channel bot's
-            ``send_message()``. An out-of-process tick hands results to the
-            resident gateway, using a standalone sender when the gateway is
-            offline or queuing for the next gateway if there is no sender.
+            ``send_message()``.  When it is ``None`` (``praisonai schedule
+            tick`` run out of process with no live gateway) delivery falls back
+            to a stateless, token-authenticated standalone sender for the target
+            platform (Telegram/Slack/Discord) using the same ``{PLATFORM}_BOT_TOKEN``
+            env the gateway uses, so scheduled delivery works unattended.
         on_success: Optional callback ``(job, result) -> None``.
         on_failure: Optional callback ``(job, error) -> None``.
         run_policy: Optional :class:`~praisonai.scheduler.run_policy.RunPolicy`
@@ -728,7 +727,7 @@ class ScheduledAgentExecutor:
             silent = False
 
         # Deliver to channel bot if delivery target exists
-        delivered = queued = False
+        delivered = False
         delivery_error: Optional[str] = None
         delivery = getattr(job, "delivery", None)
         if silent:
@@ -737,15 +736,13 @@ class ScheduledAgentExecutor:
             )
         elif delivery and self._can_deliver(delivery):
             try:
-                sent = await self._dispatch_delivery(delivery, result_str, job=job)
-                delivered = sent is True
-                queued = sent == "queued"
+                delivered = await self._dispatch_delivery(delivery, result_str)
                 if delivered:
                     logger.info(
                         "Delivered job '%s' result to %s:%s",
                         job.id, delivery.channel, delivery.channel_id,
                     )
-                elif sent is False:
+                else:
                     delivery_error = (
                         f"delivery to {delivery.channel}:{delivery.channel_id} "
                         "did not complete"
@@ -770,14 +767,12 @@ class ScheduledAgentExecutor:
             result=result_str,
             duration=duration,
             delivered=delivered,
-            **self._queued_field(queued),
         )
 
         if self._on_success:
             self._on_success(job, result_str)
 
         job_result.delivered = delivered
-        job_result.queued = queued
         job_result.delivery_error = delivery_error
         return job_result
 
@@ -962,20 +957,18 @@ class ScheduledAgentExecutor:
             except Exception:  # pragma: no cover - core primitive always present
                 silent = False
 
-        delivered = queued = False
+        delivered = False
         delivery_error: Optional[str] = None
         delivery = getattr(job, "delivery", None)
         if succeeded and text and not silent and delivery and self._can_deliver(delivery):
             try:
-                sent = await self._dispatch_delivery(delivery, text, authored_by="external", job=job)
-                delivered = sent is True
-                queued = sent == "queued"
+                delivered = await self._dispatch_delivery(delivery, text, authored_by="external")
                 if delivered:
                     logger.info(
                         "Delivered backend job '%s' output to %s:%s",
                         job.id, delivery.channel, delivery.channel_id,
                     )
-                elif sent is False:
+                else:
                     delivery_error = (
                         f"delivery to {delivery.channel}:{delivery.channel_id} "
                         "did not complete"
@@ -1009,7 +1002,6 @@ class ScheduledAgentExecutor:
             error=None if succeeded else str(error),
             duration=duration,
             delivered=delivered,
-            **self._queued_field(queued),
         )
         if succeeded and self._on_success:
             self._on_success(job, text)
@@ -1023,7 +1015,6 @@ class ScheduledAgentExecutor:
             error=None if succeeded else str(error),
             duration=duration,
             delivered=delivered,
-            queued=queued,
             delivery_error=delivery_error,
         )
         await asyncio.to_thread(self._audit_output, job, result)
@@ -1075,20 +1066,18 @@ class ScheduledAgentExecutor:
         text = output if succeeded else f"[exit {code}] {output}".rstrip()
 
         # Deliver verbatim through the existing DeliveryTarget path, unchanged.
-        delivered = queued = False
+        delivered = False
         delivery_error: Optional[str] = None
         delivery = getattr(job, "delivery", None)
         if text and delivery and self._can_deliver(delivery):
             try:
-                sent = await self._dispatch_delivery(delivery, text, authored_by="external", job=job)
-                delivered = sent is True
-                queued = sent == "queued"
+                delivered = await self._dispatch_delivery(delivery, text, authored_by="external")
                 if delivered:
                     logger.info(
                         "Delivered command job '%s' output to %s:%s",
                         job.id, delivery.channel, delivery.channel_id,
                     )
-                elif sent is False:
+                else:
                     delivery_error = (
                         f"delivery to {delivery.channel}:{delivery.channel_id} "
                         "did not complete"
@@ -1110,7 +1099,6 @@ class ScheduledAgentExecutor:
             error=None if succeeded else text,
             duration=duration,
             delivered=delivered,
-            **self._queued_field(queued),
         )
         if succeeded and self._on_success:
             self._on_success(job, text)
@@ -1124,7 +1112,6 @@ class ScheduledAgentExecutor:
             error=None if succeeded else text,
             duration=duration,
             delivered=delivered,
-            queued=queued,
             delivery_error=delivery_error,
         )
 
@@ -1729,105 +1716,66 @@ class ScheduledAgentExecutor:
             return getattr(job, "origin", None) or getattr(job, "delivery", None)
         return target
 
-    def _queued_field(self, queued: bool) -> Dict[str, bool]:
-        """History argument for a queued result, omitted for runners that predate it."""
-        if not queued or "queued" not in inspect.signature(self._runner.mark_run).parameters:
-            return {}
-        return {"queued": True}
-
     def _can_deliver(self, delivery: "DeliveryTarget") -> bool:
-        """Attempt every configured target, including adapter-only channels."""
+        """Whether a configured ``delivery`` target should be dispatched.
+
+        A configured target is *always* dispatched so that a target with no
+        delivery mechanism (no live handler and no standalone sender for its
+        platform) surfaces an actionable ``delivery_error`` via
+        :meth:`_dispatch_delivery` instead of being silently dropped. Only a
+        missing target (``None``) short-circuits — there is nothing to deliver.
+        The capability decision (live handler vs. standalone sender vs. neither)
+        is made in :meth:`_dispatch_delivery`, which raises when neither exists.
+        """
         return delivery is not None
 
     async def _dispatch_delivery(
         self, delivery: "DeliveryTarget", text: str, authored_by: str = "agent",
-        *, job: Optional["ScheduleJob"] = None,
-    ) -> Union[bool, str]:
-        """Return True for sent, False for rejected, or ``"queued"`` for the gateway to send.
+    ) -> bool:
+        """Deliver ``text`` to ``delivery``, preferring the live adapter.
 
-        Incident notices omit job because their state transitions require a
-        synchronous acknowledgement. Live handlers keep their existing contract.
+        When a live ``delivery_handler`` is wired (a running gateway) it is used
+        unchanged. When it is absent — ``praisonai schedule tick`` run out of
+        process as a plain OS-cron / CI / serverless job — this falls back to a
+        stateless, token-authenticated standalone sender for the target platform
+        so scheduled delivery works without a persistent gateway. If neither is
+        available the send raises, so the caller records ``delivery_error``
+        exactly as it does for any other delivery failure.
+
+        Returns whether the payload actually reached the target. A handler that
+        signals a non-raising failure by returning ``False`` (issue #4193) is
+        propagated so the caller does not record a failed delivery as
+        ``delivered``; a handler that returns ``None`` is treated as delivered,
+        preserving the prior behaviour of adapters that report success by not
+        raising.
+
+        ``authored_by`` (#5928) is ``"external"`` for non-agent text (command
+        stdout, backend output, system notices) so a session-seeding handler
+        mirrors it honestly; it is only forwarded to handlers that accept it.
         """
-        token = getattr(delivery, "deliver", "")
-        if job is not None and token and (self._deliver is None or token == "origin"):
-            from praisonaiagents.scheduler.models import DeliveryTarget
+        if self._deliver is not None:
+            kwargs = {}
+            if authored_by != "agent":
+                try:
+                    if "authored_by" in inspect.signature(self._deliver).parameters:
+                        kwargs["authored_by"] = authored_by
+                except (TypeError, ValueError):  # pragma: no cover - builtins
+                    pass
+            result = self._deliver(delivery, text, **kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            return result is not False
+        from ._standalone_sender import resolve_standalone_sender
 
-            route = DeliveryTarget.parse(delivery.deliver)
-            if route and route.deliver == "origin":
-                route = getattr(job, "origin", None)
-            if route and route.channel:
-                # A token such as "telegram" adds nothing to a saved telegram
-                # chat, so keep that chat's thread and account.
-                same_chat = token != "origin" and route.channel.lower() == delivery.channel.lower() and (
-                    route.channel_id in ("", delivery.channel_id)
-                )
-                if not same_chat:
-                    # An older praisonaiagents has no account field.
-                    account = {"account": route.account} if hasattr(route, "account") else {}
-                    delivery = replace(delivery, channel=route.channel, channel_id=route.channel_id,
-                                       thread_id=route.thread_id, **account)
-                elif route.thread_id:
-                    delivery = replace(delivery, thread_id=route.thread_id)
-            elif not delivery.channel:
-                raise ValueError("Scheduled delivery needs a single destination")
-        channel = getattr(delivery, "channel", "")
-        account = getattr(delivery, "account", None)
-        # Only a tick without a live gateway hands its result to the queue.
-        offer = job is not None and self._deliver is None and bool(channel)
-        sender = self._deliver
-        kwargs = {}
+        sender = resolve_standalone_sender(
+            getattr(delivery, "channel", ""), account=getattr(delivery, "account", None),
+        )
         if sender is None:
-            from ._standalone_sender import resolve_standalone_sender
-
-            try:
-                sender = resolve_standalone_sender(channel, account=account)
-            except RuntimeError:
-                # No offline sender knows a named account. The gateway does.
-                if not offer:
-                    raise
-        elif authored_by != "agent":
-            try:
-                if "authored_by" in inspect.signature(sender).parameters:
-                    kwargs["authored_by"] = authored_by
-            except (TypeError, ValueError):  # pragma: no cover - builtins
-                pass
-
-        if offer:
-            import sqlite3
-
-            from ..gateway.port_utils import resolve_state_dir
-            from ._handoff import SQLiteHandoff
-
-            queue = SQLiteHandoff(resolve_state_dir())
-            # A crashed one-shot is claimed again with the same timestamp.
-            claimed = getattr(job, "_run_counted", False) and job.last_run_at is not None
-            key = f"{job.id}:{job.last_run_at!r}" if claimed else uuid.uuid4().hex
-            home = os.getenv(f"{channel.upper()}_HOME_CHANNEL", "").strip()
-            # The platform's home chat may belong to a different account.
-            use_home = home and not delivery.channel_id and not account
-            target = replace(delivery, channel_id=home) if use_home else delivery
-            try:
-                status = await asyncio.to_thread(
-                    queue._offer, target, text, key, authored_by, standalone=sender is not None,
-                )
-            except (sqlite3.Error, OSError) as exc:
-                if sender is None:
-                    raise RuntimeError(f"Cannot queue for the gateway in {queue.path}: {exc}") from exc
-                logger.warning("Cannot use the delivery queue; sending job '%s' directly", job.id, exc_info=True)
-                status = None
-            if status == "pending":
-                return "queued"
-            if status in ("delivered", "suppressed"):
-                return True
-            if status is not None:
-                raise RuntimeError(
-                    f"An earlier attempt left this result to the gateway, which recorded it as '{status}'. "
-                    "It is not sent again, to avoid sending it twice"
-                )
-
-        if sender is None:
-            raise RuntimeError(f"no live adapter and no standalone sender for channel {channel!r}")
-        result = sender(delivery, text, **kwargs)
+            raise RuntimeError(
+                "no live adapter and no standalone sender for channel "
+                f"{getattr(delivery, 'channel', '')!r}"
+            )
+        result = sender(delivery, text)
         if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
             result = await result
         return result is not False

@@ -231,13 +231,6 @@ class SessionSource:
     account: Optional[str] = None
 
 
-@dataclass
-class _HandoffSource(SessionSource):
-    """Origin of a queued scheduled result; records whether the send began."""
-
-    send_started: bool = False
-
-
 class ChannelDirectory:
     """
     Directory of reachable channels with friendly aliases.
@@ -616,95 +609,28 @@ class DeliveryRouter:
         self._notification_gate = gate
 
     def _lookup_bot(
-        self, platform: str, account: Optional[str] = None, *, receiving: bool = False,
+        self, platform: str, account: Optional[str] = None,
     ) -> Optional[Any]:
         """Resolve the live bot for ``(platform, account)`` (Issue #7863).
 
         When ``account`` is specified, resolves that exact account and fails
         closed (returns ``None``) rather than falling back to a sibling account
-        on the same platform. An unnamed or bare-conflicting receiving account
-        can use its exact registration without making ambiguous targets resolve.
+        on the same platform.
         """
-        if receiving:
-            get_origin = getattr(self._botos, "_get_origin_bot", None)
-            if callable(get_origin):
-                return get_origin(platform, account)
         if account:
-            # Prefer registries whose get_bot accepts ``account=`` (BotOS, _ChannelBotOS).
             try:
                 return self._botos.get_bot(platform, account=account)
-            except TypeError:
-                pass
-            bot = self._botos.get_bot(f"{platform}/{account}")
-            if bot is not None:
-                return bot
-            bot = self._botos.get_bot(account)
-            if bot is not None:
-                bot_plat = getattr(bot, "platform", None)
-                if not bot_plat or str(bot_plat).lower() == platform.lower():
-                    return bot
-            return None
+            except TypeError:  # a registry without account support
+                return self._botos.get_bot(f"{platform}/{account}")
         return self._botos.get_bot(platform)
-
-    def _reusable_route_key(
-        self,
-        platform: str,
-        account: Optional[str],
-        bot: Optional[Any] = None,
-    ) -> str:
-        """Return a route head that resolves back to ``bot`` via ``_lookup_bot``.
-
-        Normally ``_format_route_key(platform, account)`` is already reusable
-        (e.g. ``telegram/team/work``). When conflicting bare (``work``) and
-        qualified (``telegram/work``) gateway channels exist on one platform,
-        or an unnamed default bot shares a platform with a named sibling,
-        this returns an exact, unambiguous head (``work``,
-        ``telegram/telegram/work``, or ``telegram/telegram``) that resolves
-        directly back to ``bot``.
-        """
-        default_key = _format_route_key(platform, account)
-        if bot is None:
-            return default_key
-        def_plat, def_acct = _split_platform_account(default_key)
-        if self._lookup_bot(def_plat, def_acct) is bot:
-            return default_key
-
-        candidates: list[str] = []
-        for raw in (
-            account,
-            getattr(bot, "_routing_account", None),
-            getattr(bot, "_channel_name", None),
-        ):
-            if not raw:
-                continue
-            val = str(raw).strip()
-            if not val:
-                continue
-            candidates.append(val)
-            candidates.append(f"{platform}/{val}")
-        if account is None:
-            candidates.append(f"{platform}/{platform}")
-
-        seen: set[str] = set()
-        for cand in candidates:
-            low = cand.lower()
-            if low in seen:
-                continue
-            seen.add(low)
-            c_plat, c_acct = _split_platform_account(cand)
-            if c_plat and self._lookup_bot(c_plat, c_acct) is bot:
-                return cand
-        return default_key
 
     def adapter_for(self, source: SessionSource) -> Optional[Any]:
         """Return the exact bot/adapter that received ``source`` (Issue #7863)."""
         platform, parsed_account = _split_platform_account(source.platform)
         account = getattr(source, "account", None) or parsed_account
-        return self._lookup_bot(platform, account, receiving=True)
+        return self._lookup_bot(platform, account)
 
-    def _rate_limiter_for(
-        self, platform: str, account: Optional[str] = None, *, bot: Any = None,
-    ) -> Optional[Any]:
+    def _rate_limiter_for(self, platform: str, account: Optional[str] = None) -> Optional[Any]:
         """Return a rate limiter for ``platform`` (scoped by ``account`` when set).
 
         Prefers the live adapter's ``_rate_limiter`` (so proactive and reply
@@ -712,19 +638,13 @@ class DeliveryRouter:
         limiter. Returns None only if the rate-limit helper cannot be imported,
         in which case delivery proceeds unthrottled exactly as before.
         """
-        if bot is None:
-            bot = self._lookup_bot(platform, account)
+        bot = self._lookup_bot(platform, account)
         adapter = getattr(bot, "adapter", None) or bot
         existing = getattr(adapter, "_rate_limiter", None)
         if existing is not None:
             return existing
-        route_key = _format_route_key(platform, account)
-        cache_key: Any = id(bot) if bot is not None else route_key
-        limiter = self._rate_limiters.get(cache_key)
-        if limiter is None:
-            limiter = self._rate_limiters.get(route_key)
-        if limiter is None and account is None:
-            limiter = self._rate_limiters.get(platform)
+        scope = _bot_scope_key(platform, account, bot)
+        limiter = self._rate_limiters.get(scope)
         if limiter is not None:
             return limiter
         try:
@@ -733,12 +653,11 @@ class DeliveryRouter:
             limiter = RateLimiter.for_platform(platform)
         except Exception:  # pragma: no cover - defensive
             logger.debug(
-                "DeliveryRouter: rate limiter unavailable for %s",
-                _format_route_key(platform, account),
+                "DeliveryRouter: rate limiter unavailable for %s", scope,
                 exc_info=True,
             )
             return None
-        self._rate_limiters[cache_key] = limiter
+        self._rate_limiters[scope] = limiter
         return limiter
 
     def _is_duplicate(self, idempotency_key: Optional[str]) -> bool:
@@ -870,7 +789,10 @@ class DeliveryRouter:
                 getattr(origin, "thread_id", None),
             )
 
-        # Handle "platform[/account]:channel_id[:thread_id]" format.
+        # Handle "platform[/account]:channel_id[:thread_id]" format. A third
+        # segment names a thread (Slack thread_ts, Telegram forum topic, Discord
+        # thread) and is preserved end-to-end so proactive/scheduled sends land
+        # in the thread rather than the parent channel.
         if ":" in target:
             parts = [p.strip() for p in target.split(":")]
             raw_head, channel_id = parts[0], parts[1] if len(parts) > 1 else ""
@@ -927,14 +849,24 @@ class DeliveryRouter:
         """
         Resolve a target string to (platform, channel_id, thread_id).
 
-        When an account is named (``platform/account:channel``) or carried on
-        ``origin.account``, the first element is ``platform/account`` (or an
-        exact unambiguous registry head when bare and qualified siblings share
-        one name); single-account targets continue to return bare ``platform``.
+        Args:
+            target: Target specification
+                (origin|platform|platform:channel|platform:channel:thread|alias),
+                where ``platform`` may be ``platform/account``
+            origin: Optional source of the original request
+
+        Returns:
+            Tuple of (platform, channel_id, thread_id). ``platform`` is
+            ``platform/account`` when the target or origin names an account.
+            ``thread_id`` is ``None`` when the target names no thread; adapters
+            that do not support threads ignore it, so delivery is unchanged for
+            them.
+
+        Raises:
+            ValueError: If target cannot be resolved
         """
         platform, account, channel_id, thread_id = self._resolve_target(target, origin)
-        bot = self._lookup_bot(platform, account, receiving=target == "origin")
-        return (self._reusable_route_key(platform, account, bot), channel_id, thread_id)
+        return (_format_route_key(platform, account), channel_id, thread_id)
     
     async def _outbox_chunks(self, bot, text, payload, checkpoint):
         from ._chunk import _calculate_length, chunk_message, enforce_hard_cap
@@ -1022,18 +954,12 @@ class DeliveryRouter:
         try:
             platform, account, channel_id, thread_id = self._resolve_target(target, origin)
             route_key = _format_route_key(platform, account)
-            bot = self._lookup_bot(platform, account, receiving=target == "origin")
+            bot = self._lookup_bot(platform, account)
             
             if not bot:
                 logger.warning(f"DeliveryRouter: platform '{route_key}' not available")
                 return False
             dead_key = _bot_scope_key(platform, account, bot)
-            dead_plat, dead_acct = _split_platform_account(dead_key)
-            if self._lookup_bot(dead_plat, dead_acct) is not bot:
-                reusable_key = self._reusable_route_key(platform, account, bot)
-                r_plat, r_acct = _split_platform_account(reusable_key)
-                if self._lookup_bot(r_plat, r_acct) is bot:
-                    dead_key = reusable_key
 
             # Outbound secret redaction (Issue #5055): the proactive/scheduled
             # path (agent ``send_message``, continuable deliveries) does NOT pass
@@ -1126,12 +1052,10 @@ class DeliveryRouter:
             # token-bucket the reply/streaming path uses so it cannot trip
             # platform 429s. Best-effort — if no limiter is available delivery
             # proceeds unthrottled exactly as before.
-            if target == "origin":
-                limiter = self._rate_limiter_for(platform, account, bot=bot)
-            elif account is not None:
-                limiter = self._rate_limiter_for(platform, account)
-            else:
-                limiter = self._rate_limiter_for(platform)
+            limiter = (
+                self._rate_limiter_for(platform, account) if account
+                else self._rate_limiter_for(platform)
+            )
             if limiter is not None:
                 try:
                     await limiter.acquire(channel_id)
@@ -1154,8 +1078,6 @@ class DeliveryRouter:
                 from ._provenance import delivery_sender
 
                 send = delivery_sender(bot, _delivery_source)
-                if isinstance(origin, _HandoffSource):
-                    origin.send_started = True
                 if _outbox_progress is not None:
                     send = partial(self._send_outbox, bot, send, limiter, _outbox_progress)
                 # Thread the resolved thread_id through so a target that names a
@@ -1385,7 +1307,7 @@ class DeliveryRouter:
         try:
             platform, account, channel_id, thread_id = self._resolve_target(target, origin)
             route_key = _format_route_key(platform, account)
-            bot = self._lookup_bot(platform, account, receiving=target == "origin")
+            bot = self._lookup_bot(platform, account)
             if not bot:
                 logger.warning(
                     "DeliveryRouter: platform '%s' not available for media", route_key
@@ -1477,8 +1399,8 @@ class DeliveryRouter:
             logger.debug("DeliveryRouter.react: cannot resolve '%s': %s", target, e)
             return ("no_route", target)
 
-        bot = self._lookup_bot(platform, account, receiving=target == "origin")
-        resolved = f"{self._reusable_route_key(platform, account, bot)}:{channel_id}"
+        bot = self._lookup_bot(platform, account)
+        resolved = f"{_format_route_key(platform, account)}:{channel_id}"
         if not bot:
             return ("no_route", resolved)
 
@@ -1533,8 +1455,8 @@ class DeliveryRouter:
             )
             return ("no_route", target, "")
 
-        bot = self._lookup_bot(platform, account, receiving=target == "origin")
-        resolved = f"{self._reusable_route_key(platform, account, bot)}:{channel_id}"
+        bot = self._lookup_bot(platform, account)
+        resolved = f"{_format_route_key(platform, account)}:{channel_id}"
         if not bot:
             return ("no_route", resolved, "")
 
@@ -1674,8 +1596,8 @@ class DeliveryRouter:
             )
             return (None, "", target, "no_route")
 
-        bot = self._lookup_bot(platform, account, receiving=target == "origin")
-        resolved = f"{self._reusable_route_key(platform, account, bot)}:{channel_id}"
+        bot = self._lookup_bot(platform, account)
+        resolved = f"{_format_route_key(platform, account)}:{channel_id}"
         if not bot:
             return (None, channel_id, resolved, "no_route")
 
