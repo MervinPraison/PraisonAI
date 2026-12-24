@@ -51,7 +51,7 @@ const FALLBACKS: &[Fallback] = &[
 ];
 
 /// Claude 4.7 and later, and OpenAI's reasoning models. A temperature that the
-/// caller chose is never dropped silently.
+/// caller chose is never dropped silently: see [`warn_if_temperature_is_ignored`].
 pub(super) const NO_TEMPERATURE: Fallback = Fallback {
     signs: &["temperature"],
     change: |config, body| !config.has_custom_temperature() && body.remove("temperature").is_some(),
@@ -175,6 +175,7 @@ fn add_instruction(body: &mut Map<String, Value>, text: &str) {
 impl OpenAiProvider {
     /// Create a new OpenAI provider
     pub fn new(config: LlmConfig) -> Self {
+        warn_if_temperature_is_ignored(&config);
         Self(Driver::new(config))
     }
 
@@ -226,8 +227,27 @@ pub(super) fn never_reasons(model: &str) -> bool {
     Family::of(model).never_reasons
 }
 
-/// The effort and the temperature to send. Reasoning models take no temperature,
-/// except for `gpt-6-luna` when it does not reason.
+/// Whether OpenAI's `config.model` accepts a temperature that somebody sets.
+/// Reasoning models take none, except for `gpt-6-luna` when it does not reason.
+/// It stops reasoning for a temperature, unless an effort is set.
+pub(super) fn takes_temperature(config: &LlmConfig) -> bool {
+    let family = Family::of(&config.model);
+    let may_not_reason = matches!(config.reasoning_effort.as_deref(), None | Some("none"));
+    !family.is_reasoning || (family.is_luna && may_not_reason)
+}
+
+/// Say once per provider that the temperature of the caller has no effect.
+pub(super) fn warn_if_temperature_is_ignored(config: &LlmConfig) {
+    if config.has_custom_temperature() && !takes_temperature(config) {
+        tracing::warn!(
+            model = config.model,
+            "the temperature {} has no effect, because this model takes none while it reasons",
+            config.temperature
+        );
+    }
+}
+
+/// The effort and the temperature to send, see [`takes_temperature`].
 ///
 /// `must_not_reason`: the API would refuse the rest of this request otherwise.
 pub(super) fn effort_and_temperature(
@@ -238,9 +258,9 @@ pub(super) fn effort_and_temperature(
     let custom = config.has_custom_temperature();
     let effort = config.reasoning_effort.as_deref();
     let effort = effort.or((family.is_luna && (must_not_reason || custom)).then_some("none"));
-    let takes_temperature =
-        !family.is_reasoning || (family.is_luna && custom && effort == Some("none"));
-    (effort, takes_temperature.then_some(config.temperature))
+    // The default temperature is only for models that do not reason.
+    let sends_temperature = takes_temperature(config) && (custom || !family.is_reasoning);
+    (effort, sends_temperature.then_some(config.temperature))
 }
 
 /// The name of the model for whoever gets the request. OpenAI itself wants it

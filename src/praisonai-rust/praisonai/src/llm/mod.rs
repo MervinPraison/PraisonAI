@@ -444,7 +444,9 @@ impl LlmConfig {
         self
     }
 
-    /// Set the temperature
+    /// Set the temperature. Claude refuses one other than 1. OpenAI's reasoning
+    /// models take none, and a warning is logged; `gpt-6-luna` stops reasoning for
+    /// it, unless a reasoning effort is set.
     pub fn temperature(mut self, temp: f32) -> Self {
         self.temperature = temp;
         self.temperature_explicit = true;

@@ -1444,6 +1444,15 @@ mod tests {
         }
     }
 
+    /// Its own temperature would give a warning about something nobody chose.
+    #[test]
+    fn the_usual_temperature_is_left_out_where_it_has_no_effect() {
+        for (model, is_set) in [("o3", false), ("gpt-6-luna", true), ("gpt-4o", true)] {
+            let config = PromptExpanderAgent::new().model(model).build().llm_config();
+            assert_eq!(config.temperature_explicit, is_set, "{model}");
+        }
+    }
+
     #[test]
     fn only_whole_words_are_abbreviations() {
         let agent = QueryRewriterAgent::new()

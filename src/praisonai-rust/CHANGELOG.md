@@ -2,6 +2,12 @@
 
 For the crates `praisonai`, `praisonai-derive` and `praisonai-cli`.
 
+## 0.5.1
+
+- A temperature that has no effect is logged as a warning when the agent or provider is built. OpenAI's reasoning models (`o3`, `gpt-5.4`, ...) take none, and neither does `gpt-6-luna` with a reasoning effort. Before, it was left out without a word. The requests are the same.
+- A hierarchical team whose manager has the name of one of its agents fails with `Error::Config`, which says so. It was a handoff cycle error.
+- The documentation says that failover does not enforce `rate_limit_rpm` and `rate_limit_tpm`, and that `#[tool(name = "find")]` makes a `FindTool`.
+
 ## 0.5.0
 
 The previous release on crates.io is 0.4.0.

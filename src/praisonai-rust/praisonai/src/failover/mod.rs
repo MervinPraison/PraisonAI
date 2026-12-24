@@ -100,9 +100,9 @@ pub struct AuthProfile {
     pub model: Option<String>,
     /// Priority for failover (lower = higher priority)
     pub priority: i32,
-    /// Requests per minute limit
+    /// Requests per minute limit. For your own use: failover does not enforce it.
     pub rate_limit_rpm: Option<u32>,
-    /// Tokens per minute limit
+    /// Tokens per minute limit. For your own use: failover does not enforce it.
     pub rate_limit_tpm: Option<u32>,
     /// Current status
     pub status: ProviderStatus,
@@ -207,13 +207,13 @@ impl AuthProfile {
         self
     }
 
-    /// Set rate limit (requests per minute)
+    /// Note a limit of requests per minute. Failover does not enforce it.
     pub fn rate_limit_rpm(mut self, rpm: u32) -> Self {
         self.rate_limit_rpm = Some(rpm);
         self
     }
 
-    /// Set rate limit (tokens per minute)
+    /// Note a limit of tokens per minute. Failover does not enforce it.
     pub fn rate_limit_tpm(mut self, tpm: u32) -> Self {
         self.rate_limit_tpm = Some(tpm);
         self

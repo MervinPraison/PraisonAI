@@ -455,6 +455,13 @@ impl AgentTeam {
         let mut names = HashMap::new();
         let mut tools = Vec::new();
         for worker in &self.agents {
+            if worker.name() == manager.name() {
+                return Err(Error::config(format!(
+                    "the manager and an agent of its team are both named {:?}; give them \
+                     different names",
+                    worker.name()
+                )));
+            }
             let tool_name = handoff::agent_tool_name("delegate_to_", worker.name());
             if let Some(other) = names.insert(tool_name.clone(), worker.name()) {
                 return Err(Error::config(format!(
@@ -1120,6 +1127,12 @@ mod tests {
                     .agent(agent("a", &llm))
                     .process(Process::Hierarchical)
                     .manager(agent("m", &llm)),
+            ),
+            (
+                "are both named",
+                team()
+                    .process(Process::Hierarchical)
+                    .manager(agent("a", &llm)),
             ),
         ];
         for (reason, team) in bad {
