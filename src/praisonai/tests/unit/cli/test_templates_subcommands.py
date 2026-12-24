@@ -143,8 +143,8 @@ def test_a_half_downloaded_github_template_is_an_error(templates, monkeypatch):
 @pytest.mark.parametrize("status, code", [(404, 0), (500, 1)])
 def test_the_raw_fallback_only_skips_missing_files(templates, monkeypatch, status, code):
     def request(self, url, headers=None):
-        if url.endswith("/agents.yaml") and "/contents/" not in url:
-            return b"steps: []"
+        if url.endswith("/TEMPLATE.yaml") and "/contents/" not in url:  # the first file, before the others fail
+            return b"name: c"
         raise HTTPError(url, status if "/contents/" not in url else 403, "no", None, None)
 
     monkeypatch.setattr(TemplateRegistry, "_make_request", request)
