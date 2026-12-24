@@ -24,7 +24,7 @@ from ..llm._helpers import (
     _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns,
     _tool_turns_for_response,
 )
-from ..llm.error_classifier import is_hook_failure
+from ..llm.error_classifier import is_hook_failure, mark_hook_failure
 from ..llm.model_providers import DEFAULT_MODEL
 from .tool_execution import _active_turn_cancel
 from .interrupt import protect_turn
@@ -3318,7 +3318,7 @@ class ChatMixin:
                     used=current_cost,
                     agent_id=self.name
                 )
-        from ..llm.llm import _bind_deferred_tool_history, _usage_sink
+        from ..llm.llm import LLM, _bind_deferred_tool_history, _usage_sink
         from ..utils.cost_utils import _lookup_model_pricing
 
         llm = llm if llm is not None else self.llm_instance
@@ -3338,6 +3338,10 @@ class ChatMixin:
         from ..llm._model_middleware import bind as bind_middleware
         fallback = None if llm is self.llm_instance else getattr(llm, "model", None)
         middleware = self._model_middleware(live=live, model=fallback)
+        if middleware is not None and not isinstance(llm, LLM):
+            logger.warning(
+                f"Agent {self.name}: model hooks do not run, because {type(llm).__name__} makes its "
+                "own requests. Subclass praisonaiagents.llm.LLM to have them run.")
 
         @contextlib.contextmanager
         def bind():
@@ -8671,13 +8675,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # A model hook answered instead of the client, which parses its replies.
         return _get_display_functions()['ReflectionOutput'].model_validate_json(message.content)
 
+    @staticmethod
+    def _blocked_reflection(reason):
+        error = RuntimeError(f"LLM request blocked by hook: {reason}")
+        mark_hook_failure(error)  # asking again would be blocked again
+        return error
+
     def _reflect_natively(self, messages, temperature):
         """Ask the reflection model for a structured verdict, with the hooks of any model call."""
         middleware, params = self._reflection_request(messages, temperature)
         model, start_time = params["model"], time.time()
         params["messages"], blocked = self._before_llm_gate(messages, temperature, model)
         if blocked is not None:
-            raise RuntimeError(f"LLM request blocked by hook: {blocked}")
+            raise self._blocked_reflection(blocked)
 
         def send(**sent):
             return self._count_reflection(self._openai_client.sync_client.beta.chat.completions.parse(**sent), model)
@@ -8692,7 +8702,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         model, start_time = params["model"], time.time()
         params["messages"], blocked = await self._abefore_llm_gate(messages, temperature, model)
         if blocked is not None:
-            raise RuntimeError(f"LLM request blocked by hook: {blocked}")
+            raise self._blocked_reflection(blocked)
 
         async def send(**sent):
             return self._count_reflection(

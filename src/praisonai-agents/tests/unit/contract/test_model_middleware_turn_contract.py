@@ -16,6 +16,7 @@ from dataclasses import replace
 
 import pytest
 
+from praisonaiagents import Agent
 from praisonaiagents.config.feature_configs import ExecutionConfig, HooksConfig
 from praisonaiagents.errors import BudgetExceededError
 from praisonaiagents.guardrails import LLMGuardrail
@@ -126,19 +127,44 @@ def test_sync_turn_with_hooks_works_inside_a_running_loop(stub):
 @pytest.mark.parametrize("raised_in", ["hook", "wait"])
 def test_interrupt_ends_a_sync_turn_with_hooks(stub, raised_in):
     """Ctrl-C while a hook runs, or while the caller waits for the provider."""
+    ctrl_c = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT))
+
     def interrupt(_request):
         if raised_in == "hook":
             raise KeyboardInterrupt
-        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        ctrl_c.start()
 
     if raised_in == "wait" and sys.platform == "win32":
         pytest.skip("os.kill(SIGINT) ends the process on Windows")
     STATE["delay"] = 2.0 if raised_in == "wait" else 0.0
     agent = _agent("openai_client", stub, hooks=[_hook("before", interrupt)])
     started = time.monotonic()
-    with pytest.raises(KeyboardInterrupt):
-        agent.chat("go")
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            agent.chat("go")
+    finally:
+        ctrl_c.cancel()  # it must not reach another test
     assert time.monotonic() - started < 1.5
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat", "stream"])
+def test_model_object_that_hooks_cannot_reach_is_reported(mode, caplog):
+    class Own:
+        model = "own"
+
+        def get_response(self, prompt=None, **_):
+            return "hello"
+
+        async def get_response_async(self, prompt=None, **_):
+            return "hello"
+
+        def get_response_stream(self, prompt=None, **_):
+            yield "hello"
+
+    agent = Agent(name="c", instructions="hi", model=Own(), hooks=[redact], output="silent")
+    with caplog.at_level("WARNING"):
+        assert _turn(agent, mode) == "hello"
+    assert "model hooks do not run, because Own" in caplog.text
 
 
 # --- a wrapper cannot retry past the end of the turn ---------------------------------------

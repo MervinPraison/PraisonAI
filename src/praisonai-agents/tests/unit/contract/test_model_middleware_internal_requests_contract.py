@@ -229,11 +229,12 @@ def test_failing_hook_on_a_panel_reference_ends_the_turn(asynchronous):
 @pytest.mark.parametrize("block", [False, True], ids=["rewrite", "block"])
 @pytest.mark.parametrize("mode,route", NATIVE)
 def test_llm_events_cover_the_reflection_request(stub, mode, route, block):  # noqa: F811
-    after = []
+    after, asked = [], []
     registry = HookRegistry()
 
     def before(data):
         if block and "Reflect on" in str(data.messages[-1]):
+            asked.append(1)
             return HookResult.block("no reflection")
         messages = [{**m, "content": m["content"].replace("s3cret", "[redacted]")} for m in data.messages]
         return HookResult(decision="allow", modified_input={"messages": messages})
@@ -241,8 +242,9 @@ def test_llm_events_cover_the_reflection_request(stub, mode, route, block):  # n
     registry.register_function(event=HookEvent.BEFORE_LLM, func=before, sequential=True)
     registry.register_function(event=HookEvent.AFTER_LLM, func=lambda data: after.append(data.tokens_used))
     agent = _agent(route, stub, hooks=registry,
-                   reflection=ReflectionConfig(min_iterations=1, max_iterations=1))
+                   reflection=ReflectionConfig(min_iterations=1, max_iterations=3))
     assert _turn(agent, mode, SECRET) == "answer s3cret"
+    assert len(asked) == block  # a blocked request is not tried again
     assert "s3cret" not in str(REQUESTS)
     assert len(REQUESTS) == (1 if block else 2)
     assert after == [10] * len(REQUESTS)
