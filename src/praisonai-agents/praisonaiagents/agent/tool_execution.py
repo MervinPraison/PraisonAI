@@ -3004,13 +3004,10 @@ class ToolExecutionMixin:
                     cfg_timeout = getattr(self, '_approval_timeout', 0)
 
                     async def _ask_backend_async():
-                        if cfg_timeout is None:
-                            decision = await backend.request_approval(request)
-                        elif cfg_timeout > 0:
-                            from ..approval.registry import _ask_with_timeout
-                            decision = await _ask_with_timeout(backend, request, cfg_timeout)
-                        else:
-                            decision = await backend.request_approval(request)
+                        from ..approval.registry import _ask_with_timeout
+                        # 0 keeps the backend's own default.
+                        decision = await _ask_with_timeout(
+                            backend, request, cfg_timeout if cfg_timeout and cfg_timeout > 0 else None)
                         return _remember(decision)
 
                     return _ask_backend_async()

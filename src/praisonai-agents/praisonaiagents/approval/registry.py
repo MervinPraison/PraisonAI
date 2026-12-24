@@ -26,6 +26,7 @@ from praisonaiagents._logging import get_logger
 import os
 from typing import Callable, Dict, List, Optional, Set
 
+from ..utils.turn_limit import tool_limit
 from .protocols import ApprovalDecision, ApprovalProtocol, ApprovalRequest
 
 logger = get_logger(__name__)
@@ -165,13 +166,17 @@ def _accepts_timeout(backend) -> bool:
 
 
 async def _ask_with_timeout(backend: ApprovalProtocol, request: ApprovalRequest, timeout):
-    """Bound the console worker too. Cancelling its future cannot stop a blocking read."""
+    """Bound the console worker too. Cancelling its future cannot stop a blocking read.
+
+    A positive *timeout* is the configured one; the time left in the turn bounds every wait.
+    """
     from .backends import ConsoleBackend
+    limit = tool_limit(timeout)
     if type(backend) is ConsoleBackend and timeout is not None:
-        pending = asyncio.to_thread(backend.request_approval_sync, request, timeout=timeout)
+        pending = asyncio.to_thread(backend.request_approval_sync, request, timeout=limit)
     else:
         pending = backend.request_approval(request)
-    return await asyncio.wait_for(pending, timeout=timeout)
+    return await asyncio.wait_for(pending, timeout=limit)
 
 
 def _answered_all_uses(backend, decision, tool_name, agent_name) -> bool:
@@ -861,7 +866,7 @@ class ApprovalRegistry:
         _trace = _approval_begin(request)
         try:
             sync = hasattr(backend, "request_approval_sync")
-            wait = self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout
+            wait = tool_limit(self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout)
             # Sync methods keep their own default. The bridge enforces the registry wait.
             deadline = _approval_deadline(backend_timeout if sync else wait)
             with _human_wait_scope():

@@ -329,3 +329,46 @@ def test_request_parameters_change_only_with_a_limit():
     with _bind_agent_request_limiter(llm, None, token):
         assert list(llm._send_in_turn(provider, **request)) == []
     assert sent[1] == {**request, "timeout": 5, "max_retries": 0}
+
+
+# Approvals.
+
+class Approver:
+    """Approve each call after ``wait`` seconds and count the questions."""
+
+    def __init__(self, wait=0):
+        self.wait, self.asked = wait, []
+
+    async def request_approval(self, request):
+        from praisonaiagents.approval import ApprovalDecision
+        self.asked.append(request.tool_name)
+        await asyncio.sleep(self.wait)
+        return ApprovalDecision(approved=True, scope="session")
+
+
+@pytest.mark.parametrize("backend_of", ["agent", "registry"])
+@pytest.mark.parametrize("mode", MODES)
+def test_limit_holds_while_an_approval_is_open(server, monkeypatch, mode, backend_of):
+    from praisonaiagents.approval import get_approval_registry
+    started, registry, approver = [], get_approval_registry(), Approver(wait=IGNORED)
+
+    def first():
+        """First."""
+        started.append("first")
+
+    agent = make(server, "native", tools=[first])
+    monkeypatch.setitem(registry._agent_backends, "t", approver)
+    registry.add_requirement("first", agent_name="t")
+    if backend_of == "agent":
+        agent._approval_backend = approver
+    agent.max_execution_time = TOOL_LIMIT
+    server.mode = "tools"
+    try:
+        out, elapsed = run(agent, mode)
+    finally:
+        registry.remove_requirement("first", agent_name="t")
+    assert isinstance(out, InterruptedError)
+    assert elapsed < IGNORED / 2
+    assert approver.asked == ["first"] and started == []
+    assert agent.last_stop_reason == "timeout"
+    assert not registry._is_session_scoped("t", "first", {}, agent._approval_scope_id)
