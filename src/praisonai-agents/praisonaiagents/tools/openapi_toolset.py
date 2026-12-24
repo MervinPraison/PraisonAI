@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote, urljoin, urlsplit
 
@@ -433,12 +434,16 @@ class OpenAPIToolset:
                 # Server URLs may be templated ("https://{region}.example.com");
                 # every variable carries a required default, which is what a
                 # client uses when nothing else is chosen.
+                # One pass over the original URL, so a default that itself
+                # contains "{name}" is never expanded again.
                 variables = first.get("variables")
                 if isinstance(variables, dict):
-                    for var, info in variables.items():
-                        if isinstance(info, dict) and "default" in info:
-                            url = url.replace("{" + str(var) + "}",
-                                              str(info["default"]))
+                    defaults = {str(var): str(info["default"])
+                                for var, info in variables.items()
+                                if isinstance(info, dict) and "default" in info}
+                    url = re.sub(r"\{([^{}]+)\}",
+                                 lambda m: defaults.get(m.group(1), m.group(0)),
+                                 url)
                 # A spec loaded from a URL may declare a relative server such
                 # as ``/v1``; resolve it against the origin it was fetched from
                 # so generated operations do not produce hostless URLs.

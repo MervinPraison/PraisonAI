@@ -225,6 +225,15 @@ class TestServerVariables:
         req = ts.get_tools()[0].build_request()
         assert req["url"] == "https://eu.api.example.com/v2/pets"
 
+    def test_a_default_is_not_expanded_again(self):
+        spec = {"openapi": "3.0.0",
+                "servers": [{"url": "https://{a}.example.com",
+                             "variables": {"a": {"default": "{b}{b}"},
+                                           "b": {"default": "x"}}}],
+                "paths": {}}
+        ts = OpenAPIToolset(spec_dict=spec)
+        assert ts.base_url == "https://{b}{b}.example.com"
+
     def test_a_relative_templated_server_is_resolved_against_the_spec_url(self):
         spec = {"openapi": "3.0.0",
                 "servers": [{"url": "/{base}",
