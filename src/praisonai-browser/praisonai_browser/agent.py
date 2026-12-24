@@ -372,7 +372,7 @@ class BrowserAgent:
         """Initialize browser agent.
         
         Args:
-            model: LLM model to use (e.g., "gpt-4o", "gemini/gemini-2.0-flash")
+            model: LLM model to use (e.g., "gpt-6-luna", "gemini/gemini-2.0-flash")
             max_steps: Maximum steps before stopping
             verbose: Enable verbose logging
             session_id: Session ID for Agent memory isolation
@@ -510,12 +510,11 @@ class BrowserAgent:
                 
                 llm_start = time.time()
                 try:
-                    from ._model_utils import is_reasoning_model
-                    _token_key = "max_completion_tokens" if is_reasoning_model(self.model) else "max_tokens"
+                    from ._model_utils import completion_limit_kwargs
                     _completion_kwargs = {
                         "model": self.model,
                         "messages": messages,
-                        _token_key: 500,
+                        **completion_limit_kwargs(self.model, 500),
                     }
                     # Use response_format for structured output if model supports it
                     if action_model is not None:

@@ -183,7 +183,7 @@ Examples:
   praisonai acp --debug            # Enable debug logging
   praisonai acp --resume --last    # Resume last session
   praisonai acp --allow-write      # Enable file writes
-  praisonai acp -m gpt-4o          # Use specific model
+  praisonai acp -m gpt-6-luna      # Use specific model
 
 Editor Configuration:
 

@@ -4,7 +4,7 @@ Deep Research Agent Module
 This module provides the DeepResearchAgent class for automating complex research 
 workflows using Deep Research APIs from multiple providers:
 
-- **OpenAI**: o3-deep-research, o4-mini-deep-research (via Responses API)
+- **OpenAI**: gpt-5.6-sol with web search (via Responses API)
 - **Gemini**: deep-research-pro (via Interactions API)
 
 The agent automatically detects the provider based on the model name and uses
@@ -16,7 +16,7 @@ Example:
     # OpenAI Deep Research
     agent = DeepResearchAgent(
         name="Research Assistant",
-        model="o3-deep-research",
+        model="gpt-5.6-sol",
         instructions="You are a professional researcher..."
     )
     
@@ -153,7 +153,7 @@ class DeepResearchAgent:
     Agent for performing deep research using multiple provider APIs.
     
     Supports:
-    - **OpenAI Deep Research**: o3-deep-research, o4-mini-deep-research
+    - **OpenAI Deep Research**: gpt-5.6-sol
     - **Gemini Deep Research**: deep-research-pro-preview
     - **LiteLLM**: Unified interface for OpenAI models
     
@@ -162,7 +162,7 @@ class DeepResearchAgent:
     Example:
         # OpenAI (default)
         agent = DeepResearchAgent(
-            model="o3-deep-research",
+            model="gpt-5.6-sol",
             instructions="You are a professional researcher."
         )
         
@@ -174,7 +174,7 @@ class DeepResearchAgent:
         
         # Using LiteLLM
         agent = DeepResearchAgent(
-            model="o3-deep-research",
+            model="gpt-5.6-sol",
             use_litellm=True
         )
         
@@ -182,7 +182,8 @@ class DeepResearchAgent:
         print(result.report)
     """
     
-    # OpenAI Deep Research models
+    # OpenAI switched its deep-research models off on 2026-07-23 and names gpt-5.6-sol
+    # as the replacement. The old ids stay accepted for other endpoints.
     OPENAI_MODELS = {
         "o3-deep-research": "o3-deep-research-2025-06-26",
         "o3-deep-research-2025-06-26": "o3-deep-research-2025-06-26",
@@ -199,14 +200,14 @@ class DeepResearchAgent:
     }
     
     # Default models
-    DEFAULT_OPENAI_MODEL = "o3-deep-research-2025-06-26"
+    DEFAULT_OPENAI_MODEL = "gpt-5.6-sol"
     DEFAULT_GEMINI_MODEL = "deep-research-pro-preview-12-2025"
     
     def __init__(
         self,
         name: Optional[str] = None,
         instructions: Optional[str] = None,
-        model: str = "o3-deep-research",
+        model: str = DEFAULT_OPENAI_MODEL,
         provider: Optional[Literal["openai", "gemini", "litellm", "auto"]] = "auto",
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
@@ -228,7 +229,7 @@ class DeepResearchAgent:
             name: Name of the agent for identification
             instructions: System instructions that define the agent's behavior
             model: Deep Research model to use:
-                - OpenAI: "o3-deep-research", "o4-mini-deep-research"
+                - OpenAI: "gpt-5.6-sol" (default)
                 - Gemini: "deep-research-pro", "deep-research-pro-preview"
             provider: Provider to use ("openai", "gemini", "litellm", or "auto")
             api_key: API key (defaults to OPENAI_API_KEY or GEMINI_API_KEY)

@@ -5,7 +5,7 @@ YAML-driven (``--config bench.yaml``) to match ``generate`` / ``validate`` /
 (fastest first) and, optionally, writes machine-readable JSON.
 
     praisonai-train benchmark --config bench.yaml
-    praisonai-train benchmark -d gpt-4o -d gpt-4o-mini --n 24 --concurrency 8 -o bench.json
+    praisonai-train benchmark -d gpt-6-luna -d gpt-6.1-terra --n 24 --concurrency 8 -o bench.json
 """
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def benchmark(
     config or the AZURE_OPENAI_* / OPENAI_* environment.
 
     Example: praisonai-train benchmark --config bench.yaml
-             praisonai-train benchmark -d gpt-4o -d gpt-4o-mini --n 24 -o bench.json
+             praisonai-train benchmark -d gpt-6-luna -d gpt-6.1-terra --n 24 -o bench.json
     """
     from praisonai_train.data import benchmark_deployments
     from praisonai_train.data.benchmark import (

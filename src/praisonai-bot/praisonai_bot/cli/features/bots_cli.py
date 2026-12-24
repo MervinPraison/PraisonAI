@@ -1549,7 +1549,7 @@ Examples:
   praisonai bot telegram --token $TELEGRAM_BOT_TOKEN --tools DuckDuckGoTool WikipediaTool
 
   # Full-featured bot
-  praisonai bot slack --token $SLACK_BOT_TOKEN --agent agents.yaml --browser --web --memory --model gpt-4o
+  praisonai bot slack --token $SLACK_BOT_TOKEN --agent agents.yaml --browser --web --memory --model gpt-6-luna
 """,
         )
         subparsers = parser.add_subparsers(dest="platform", help="Bot platform")

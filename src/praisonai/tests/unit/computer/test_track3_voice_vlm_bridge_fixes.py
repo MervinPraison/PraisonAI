@@ -585,7 +585,7 @@ def test_duplex_barge_in_calls_on_stop_and_nonblocking_dispatch() -> None:
 
 
 def test_realtime_default_model_and_aiohttp_fallback() -> None:
-    assert OpenAIRealtimeConfig().model == "gpt-4o-mini-realtime-preview"
+    assert OpenAIRealtimeConfig().model == "gpt-realtime-2.1-mini"
 
     # Simulate missing `websockets` package -> falls back cleanly to aiohttp.ClientSession.ws_connect
     real_import = builtins.__import__

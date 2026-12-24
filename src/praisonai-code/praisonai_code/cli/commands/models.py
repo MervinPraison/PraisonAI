@@ -287,7 +287,7 @@ def validate_model(
     Validate if a model ID is valid and available.
     
     Examples:
-        praisonai models validate gpt-4o
+        praisonai models validate gpt-6-luna
         praisonai models validate invalid-model
     """
     output = get_output_controller()

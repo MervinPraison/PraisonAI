@@ -258,7 +258,7 @@ def register_extended_capability_tools() -> None:
     @register_tool("praisonai.ocr")
     def ocr_extract(
         image_path: str,
-        model: str = "gpt-4o",
+        model: str = "mistral/mistral-ocr-latest",
     ) -> str:
         """Extract text from image using OCR."""
         try:
@@ -277,10 +277,14 @@ def register_extended_capability_tools() -> None:
     def assistants_create(
         name: str,
         instructions: str,
-        model: str = "gpt-4o",
+        model: str = "gpt-6-luna",
         tools: Optional[List[str]] = None,
     ) -> str:
-        """Create an OpenAI-style assistant."""
+        """Create an OpenAI-style assistant.
+
+        OpenAI shut its Assistants API down on Aug 26, 2026; this needs another
+        server that still offers it.
+        """
         try:
             assistant_create = _cap("assistant_create")
             result = assistant_create(
@@ -316,7 +320,11 @@ def register_extended_capability_tools() -> None:
         model: str = "gpt-4o-mini-2024-07-18",
         suffix: Optional[str] = None,
     ) -> str:
-        """Create a fine-tuning job."""
+        """Create a fine-tuning job.
+
+        OpenAI shut its self-serve fine-tuning API down on Dec 15, 2026; this
+        needs another server that still offers it, and a base model it can train.
+        """
         try:
             fine_tuning_create = _cap("fine_tuning_create")
             result = fine_tuning_create(

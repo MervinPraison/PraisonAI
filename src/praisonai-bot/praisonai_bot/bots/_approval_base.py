@@ -204,18 +204,30 @@ async def classify_with_llm(
         resolve_llm_endpoint = import_code_module("praisonai_code.llm.env").resolve_llm_endpoint
         ep = resolve_llm_endpoint()
         
+        model = _os.environ.get("APPROVAL_LLM_MODEL", ep.model)
+        from praisonaiagents.llm.model_capabilities import is_gpt6_luna_model
+
+        if is_gpt6_luna_model(model):
+            # Luna accepts temperature only without reasoning, and its output
+            # limit has another name.
+            options = {"max_completion_tokens": 300, "reasoning_effort": "none", "temperature": 0}
+        elif model.rsplit("/", 1)[-1].startswith(("gpt-5", "gpt-6", "o1", "o3", "o4")):
+            # These refuse temperature, and the limit also pays for reasoning.
+            options = {"max_completion_tokens": 4000}
+        else:
+            options = {"max_tokens": 300, "temperature": 0}
+
         client = OpenAI(
             api_key=ep.api_key or "",
             base_url=ep.base_url,
         )
         response = client.chat.completions.create(
-            model=_os.environ.get("APPROVAL_LLM_MODEL", ep.model),
+            model=model,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0,
-            max_tokens=300,
+            **options,
         )
         raw = response.choices[0].message.content.strip()
         # Strip markdown code fences if present
