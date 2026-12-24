@@ -2,6 +2,7 @@
  * The examples documented for `praisonai/ai`, run through the real `ai` package
  * with a scripted model. A mocked `generateText` is what hid their failures.
  */
+import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
@@ -229,6 +230,69 @@ describe('createRouteHandler', () => {
     const response = await post(createRouteHandler({ agent, streaming: true }), { message: 'Hi' });
     const events = (await response.text()).trim().split('\n\n').map(line => JSON.parse(line.slice('data: '.length)));
     expect(events).toEqual([{ type: 'text', content: 'Hel' }, { type: 'text', content: 'lo' }, { type: 'done' }]);
+  });
+
+  describe('when the visitor leaves while the model is silent', () => {
+    let silent: http.Server;
+    let quiet: Agent;
+    let asked: Promise<void>;
+    let closed: Promise<string>;
+    const soon = (what: Promise<string>) =>
+      Promise.race([what, new Promise<string>(resolve => setTimeout(resolve, 2000, 'still running').unref())]);
+
+    beforeEach(async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => {}); // the agent logs a cancelled run
+      let onAsked: () => void;
+      let onClosed: (value: string) => void;
+      asked = new Promise(resolve => { onAsked = resolve; });
+      closed = new Promise(resolve => { onClosed = resolve; });
+      silent = http.createServer((req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.flushHeaders();
+        res.on('close', () => onClosed('stopped'));
+        req.resume().on('end', () => onAsked());
+      });
+      await new Promise<void>(resolve => silent.listen(0, '127.0.0.1', resolve));
+      quiet = new Agent({
+        instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'test', verbose: false,
+        baseURL: `http://127.0.0.1:${(silent.address() as AddressInfo).port}/v1`,
+      });
+    });
+    afterEach(async () => {
+      jest.restoreAllMocks();
+      silent.closeAllConnections();
+      await new Promise(resolve => silent.close(resolve));
+    });
+
+    it('createRouteHandler stops the model request at once', async () => {
+      const response = await post(createRouteHandler({ agent: quiet, streaming: true }), { message: 'Hi' });
+      const reader = response.body!.getReader();
+      reader.read().catch(() => {});
+      await asked;
+      void reader.cancel();
+      expect(await soon(closed)).toBe('stopped');
+    });
+
+    it('createPagesHandler stops the model request at once', async () => {
+      const res = Object.assign(new EventEmitter(), { setHeader: jest.fn(), write: jest.fn(), end: jest.fn() });
+      const handled = createPagesHandler({ agent: quiet, streaming: true })({ method: 'POST', body: { message: 'Hi' } }, res);
+      await asked;
+      res.emit('close');
+      expect(await soon(closed)).toBe('stopped');
+      await handled;
+      expect(res.write).not.toHaveBeenCalled();
+    });
+
+    it("still follows the agent's own signal", async () => {
+      const shutdown = new AbortController();
+      (quiet as any).signal = shutdown.signal;
+      const response = await post(createRouteHandler({ agent: quiet, streaming: true }), { message: 'Hi' });
+      const text = response.text();
+      await asked;
+      shutdown.abort();
+      expect(await soon(closed)).toBe('stopped');
+      expect(await text).toContain('"type":"error"');
+    });
   });
 
   it('answers 400 when there is no message, and refuses a config without an agent or handler', async () => {

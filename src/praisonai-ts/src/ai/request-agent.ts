@@ -7,11 +7,12 @@
  * Tools, knowledge, the model client and a memory file stay shared.
  */
 import { forkAgent, isSdkAgent, prepareAgent } from '../agent/fork';
+import { linkAbortSignal } from '../utils/abort-link';
 
 /** What a route needs from an agent. */
 export interface RouteAgent {
   chat(prompt: string): Promise<unknown>;
-  stream?(prompt: string): AsyncIterable<string>;
+  stream?(prompt: string, options?: { signal?: AbortSignal }): AsyncIterable<string>;
 }
 
 /** The request does not say what to ask: answered with 400. */
@@ -68,15 +69,30 @@ async function forRequest(agent: any, history: Turn[]): Promise<RouteAgent> {
   return copy;
 }
 
-/** Answer one request body: the whole text, or a stream of it. */
+/** The answer in pieces, until `visitor` aborts or the agent's own `signal` does. */
+async function* streamUntilGone(own: RouteAgent, prompt: string, visitor?: AbortSignal): AsyncGenerator<string, void> {
+  // A signal given to stream() replaces the agent's own, so follow both.
+  const link = linkAbortSignal(isSdkAgent(own) ? (own as any).signal : undefined);
+  const leave = () => link.abort(visitor?.reason);
+  if (visitor?.aborted) leave();
+  else visitor?.addEventListener('abort', leave, { once: true });
+  try {
+    yield* own.stream!(prompt, { signal: link.signal });
+  } finally {
+    link.unlink();
+  }
+}
+
+/** Answer one request body: the whole text, or a stream of it that `signal` stops. */
 export async function runAgentRequest(
   agent: RouteAgent,
   body: unknown,
-  streaming: boolean
+  streaming: boolean,
+  signal?: AbortSignal
 ): Promise<{ text: string } | { textStream: AsyncIterable<string> }> {
   const { prompt, history } = readBody(body);
   const own = await forRequest(agent, history);
-  if (streaming && typeof own.stream === 'function') return { textStream: own.stream(prompt) };
+  if (streaming && typeof own.stream === 'function') return { textStream: streamUntilGone(own, prompt, signal) };
   const reply: any = await own.chat(prompt);
   return { text: typeof reply === 'string' ? reply : reply?.text ?? JSON.stringify(reply) };
 }
