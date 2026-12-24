@@ -2,6 +2,19 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## Unreleased
+
+- OpenAI turns off `tts-1`, `tts-1-hd` and `gpt-4o-mini-tts` on January 6, 2027.
+  `AudioAgent`, `generateSpeech`, `OpenAIVoiceProvider` and `praisonai-ts voice
+  speak` now speak with `gpt-audio-1.5` by default. It costs about $0.08 per
+  minute of speech in place of $0.015, and needs a paid OpenAI usage tier. A
+  chat model does the reading, so the speed is approximate and small wording
+  differences are possible: a warning tells you when much of the text differs.
+  With an `OPENAI_BASE_URL` that is not OpenAI's, `AudioAgent` and `voice speak`
+  keep `tts-1`.
+- Sending one of the old models to OpenAI logs a warning.
+- `praisonai-ts voice speak` uses the `--model` you give it.
+
 ## 1.11.0 (2026-12-24, not released yet)
 
 This release makes the README and the main docs pages work as written, and

@@ -5,6 +5,7 @@
  * text-to-speech and speech-to-text capabilities.
  * 
  * Requires AI SDK: npm install ai @ai-sdk/openai
+ * (OpenAI speech with the default model works without it)
  * 
  * @example Text-to-Speech
  * ```typescript
@@ -30,6 +31,8 @@
 
 import { checkModelRequest } from '../model-harness/guard';
 import { randomUUID } from '../utils/uuid';
+import { chatAudioBytes, chatAudioRequest, defaultSpeechModel, usesChatAudio } from '../ai/chat-audio';
+import { buildOpenAIClientOptions, resolveOpenAIApiKey } from '../llm/openaiClientOptions';
 
 /**
  * Supported audio providers
@@ -196,7 +199,7 @@ export class AudioAgent {
     private getDefaultModel(provider: AudioProvider): string {
         switch (provider) {
             case 'openai':
-                return 'tts-1';
+                return defaultSpeechModel();
             case 'elevenlabs':
                 return 'eleven_multilingual_v2';
             case 'google':
@@ -233,6 +236,15 @@ export class AudioAgent {
             console.log(`[AudioAgent] Speaking with ${this.config.provider}/${model}, voice: ${voice}`);
         }
         checkModelRequest(`${this.config.provider}/${model}`);
+
+        // The AI SDK has no audio output for chat models.
+        if (this.config.provider === 'openai' && usesChatAudio(model)) {
+            const { default: OpenAI } = await import('openai');
+            const client = new OpenAI(buildOpenAIClientOptions({ apiKey: resolveOpenAIApiKey() }));
+            const request = chatAudioRequest(model, text, { voice, format, speed });
+            const bytes = chatAudioBytes(await client.chat.completions.create(request as any), text);
+            return { audio: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), format };
+        }
 
         try {
             // Lazy import AI SDK
