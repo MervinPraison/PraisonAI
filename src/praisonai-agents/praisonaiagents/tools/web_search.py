@@ -400,10 +400,13 @@ def _check_provider_egress(provider_name: str, searxng_url: Optional[str] = None
     if not egress_policy_active():
         return
     host = _PROVIDER_HOSTS.get(provider_name)
-    if provider_name == "searxng":
-        host = urlsplit(searxng_url or os.environ.get("SEARXNG_URL", DEFAULT_SEARXNG_URL)).hostname
-    elif provider_name == "exa" and os.environ.get("EXA_BASE_URL", "").strip():
-        host = urlsplit(os.environ["EXA_BASE_URL"].strip()).hostname
+    try:
+        if provider_name == "searxng":
+            host = urlsplit(searxng_url or os.environ.get("SEARXNG_URL", DEFAULT_SEARXNG_URL)).hostname
+        elif provider_name == "exa" and os.environ.get("EXA_BASE_URL", "").strip():
+            host = urlsplit(os.environ["EXA_BASE_URL"].strip()).hostname
+    except (AttributeError, TypeError, ValueError):  # malformed URL: refuse it, so the next provider runs
+        host = None
     if not host:
         raise EgressBlockedError(f"API host of {provider_name} is unknown, so the egress policy cannot check it.")
     check_egress_host(host, purpose="web_search")

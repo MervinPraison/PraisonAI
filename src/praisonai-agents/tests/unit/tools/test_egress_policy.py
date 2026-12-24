@@ -280,6 +280,16 @@ def test_search_web_checks_the_configured_host(search_calls, monkeypatch):
     assert search_calls == ["searxng"]
 
 
+def test_search_web_skips_a_provider_with_a_malformed_url(search_calls, monkeypatch):
+    from praisonaiagents.tools.web_search import search_web
+
+    monkeypatch.setenv("EXA_BASE_URL", "http://[invalid")
+    with egress_policy_scope(_engine(allow_hosts=["api.search.brave.com"])):
+        error = search_web("q", providers="exa, searxng, brave", searxng_url="http://[invalid")[0]["error"]
+    assert search_calls == ["brave"]
+    assert "exa: " in error and "searxng: " in error
+
+
 def test_search_web_without_an_enabled_policy_is_unchanged(search_calls):
     from praisonaiagents.tools.web_search import search_web
 
