@@ -994,7 +994,7 @@ export class Agent {
   private dbInitialized: boolean = false;
   /** The restore in flight, so turns that start together restore once. */
   private _dbRestore?: Promise<void>;
-  /** Set once the saved session could not be read, so the next turn tries again: ids of the rows saved since. */
+  /** Set once the saved session could not be read, so the next turn tries again: ids of the rows saved since that are in `messages`. */
   private _savedUnrestored?: Set<string>;
   private historyLimit: number;
   private autoRestore: boolean;
@@ -2759,8 +2759,9 @@ export class Agent {
     // Saved together once there is an answer: a question saved on its own would
     // come back with the next restore as if it still had to be answered.
     if (persist) {
-      await this.persistMessage('user', prompt, askedAt);
-      await this.persistMessage('assistant', response);
+      const saved = scope ? undefined : this._savedUnrestored;
+      await this.persistMessage('user', prompt, askedAt, saved);
+      await this.persistMessage('assistant', response, Date.now(), saved);
     }
     return response;
   }
@@ -3977,8 +3978,10 @@ export class Agent {
 
   /**
    * Persist a message to the database
+   *
+   * @param saved - gets the id of the row, when the message is in memory too
    */
-  private async persistMessage(role: 'user' | 'assistant' | 'system' | 'tool', content: string, createdAt = Date.now()): Promise<void> {
+  private async persistMessage(role: 'user' | 'assistant' | 'system' | 'tool', content: string, createdAt: number, saved?: Set<string>): Promise<void> {
     if (!this.dbAdapter) return;
     
     try {
@@ -3990,7 +3993,7 @@ export class Agent {
         content,
         createdAt
       };
-      this._savedUnrestored?.add(message.id);
+      saved?.add(message.id);
       await this.dbAdapter.saveMessage(message);
     } catch (error) {
       await Logger.warn('Failed to persist message:', error);

@@ -1,4 +1,5 @@
 import { Agent } from '../../../src/index';
+import { withRunScope } from '../../../src/agent/run-scope';
 
 function setUp(failures: number) {
   const rows: any[] = [
@@ -37,6 +38,14 @@ describe('a saved chat that cannot be read at first', () => {
     state.failures = 0;
     await agent.chat('two');
     expect(texts()).toEqual(['old', 're: old', 'one', 're: one', 'from another process', 'two', 're: two']);
+  });
+
+  it('brings back saved branch turns, which are not in memory', async () => {
+    const { agent, state, texts } = setUp(Infinity);
+    await agent.chat('branch', undefined, undefined, withRunScope(undefined, { history: [], branch: true }) as any);
+    state.failures = 0;
+    await agent.chat('two');
+    expect(texts()).toEqual(['old', 're: old', 'branch', 're: branch', 'two', 're: two']);
   });
 
   it('stops following saved rows once setHistory() gives the conversation', async () => {
