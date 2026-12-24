@@ -15,8 +15,13 @@ UUID_1, UUID_2 = "9b2f0c1e-0000-4000-8000-00000000000a", "9b2f0c1e-0000-4000-800
 
 @pytest.fixture(autouse=True)
 def _isolated_home(monkeypatch, tmp_path):
+    from praisonai_bot.gateway import pairing
+
     monkeypatch.setenv("HOME", str(tmp_path))
+    # Resolved when the module is imported, which may be before this fixture runs.
+    monkeypatch.setattr(pairing, "_DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)  # agents keep their memory under the working directory
     # Platform settings that a file may leave to the environment.
     for key, value in {"SLACK_APP_TOKEN": "xapp-t", "SIGNAL_ACCOUNT": "+1", "WHATSAPP_PHONE_NUMBER_ID": "1",
                        "WHATSAPP_VERIFY_TOKEN": "v"}.items():

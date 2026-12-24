@@ -13,9 +13,13 @@ from test_group_policy_uniform import _slack_handlers
 @pytest.fixture(autouse=True)
 def _isolated_home(monkeypatch, tmp_path):
     from praisonai_bot.bots import _channel_access
+    from praisonai_bot.gateway import pairing
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    # Resolved when the module is imported, which may be before this fixture runs.
+    monkeypatch.setattr(pairing, "_DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)  # agents keep their memory under the working directory
     if hasattr(_channel_access, "_warn_unmatched"):
         _channel_access._warn_unmatched.cache_clear()
         _channel_access._warn_no_admins.cache_clear()
