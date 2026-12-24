@@ -547,13 +547,18 @@ def _pump_bridge(process, allowed, registry, timeout, max_output_size, policy_ho
     import json
     import threading
 
+    from ..agent.tool_execution import _active_turn_cancel
+    from ..utils.turn_limit import run_deadline
     from .url_safety import keep_egress_policy
 
+    turn, deadline = _active_turn_cancel.get(), run_deadline.get()
     outcome: Dict[str, Any] = {}
     captured_stdout: list = []
     policy_error: list = []
 
     def _drive():
+        _active_turn_cancel.set(turn)  # so that no tool starts once the turn is over
+        run_deadline.set(deadline)
         # Reads the child's stdout and services tool-call requests. Runs in its
         # own thread so the parent can enforce the wall-clock timeout by killing
         # the child. Do NOT use process.communicate() here: it would consume the
@@ -590,7 +595,7 @@ def _pump_bridge(process, allowed, registry, timeout, max_output_size, policy_ho
             logger.debug("Isolated code bridge stopped reading child output "
                          "early", exc_info=True)
 
-    # Tool calls run on this thread, under the caller's egress policy.
+    # Tool calls run on this thread, under the caller's egress policy and turn limit.
     driver = threading.Thread(target=keep_egress_policy(_drive), daemon=True)
     driver.start()
     driver.join(timeout=timeout)

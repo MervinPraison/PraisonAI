@@ -1380,7 +1380,7 @@ Write the complete compiled report:"""
                     # Start chat in background thread
                     # daemon: a Ctrl-C in the display loop must not leave the
                     # process waiting on an in-flight LLM call to exit.
-                    chat_thread = threading.Thread(target=run_chat, daemon=True)
+                    chat_thread = threading.Thread(target=contextvars.copy_context().run, args=(run_chat,), daemon=True)
                     chat_thread.start()
                     
                     from rich.panel import Panel

@@ -99,13 +99,13 @@ def call(check, fn, /, *args, **kwargs):
     try:
         while not done.wait(_POLL_SECONDS):
             check()
+        check()  # an answer, or an error, that came after the limit is the limit
     except BaseException:
         box["left"] = True
         if done.is_set():
             _close(box.get("result"))
         raise
     if "error" in box:
-        check()  # a request cut by the limit is the limit, not a provider error
         raise box["error"]
     return box["result"]
 
@@ -144,6 +144,7 @@ async def acall(check, awaitable):
         check()
         while not (await asyncio.wait({task}, timeout=_POLL_SECONDS))[0]:
             check()
+        check()  # an answer that came after the limit is the limit
     except BaseException:
         task.cancel()
         # A second cancel ends this wait, not the clean-up.
@@ -214,8 +215,8 @@ class LimitedStream:
             self._reader = _Reader(self._stream)
         try:
             chunk, error = self._reader.next(self._check)
+            self._check()  # a read that ended after the limit is the limit
             if error is not None:
-                self._check()  # a read cut by the limit is the limit, not a provider error
                 raise error
         except BaseException:
             self._ended = True

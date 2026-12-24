@@ -514,6 +514,51 @@ def test_a_sync_stream_that_fails_is_closed():
     assert list(stream) == []
 
 
+class _Late:
+    """A stream whose first chunk, and a request whose answer, come just after the limit."""
+
+    def __init__(self, error=None):
+        self.closed, self.over, self.error = [], False, error
+
+    def check(self):
+        if self.over:
+            raise InterruptedError("out of time")
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        time.sleep(0.01)  # well inside one poll
+        self.over = True
+        if self.error:
+            raise self.error
+        return "late"
+
+    def request(self):
+        next(self)
+        return self
+
+    async def arequest(self):
+        return self.request()
+
+    def close(self):
+        self.closed.append(1)
+
+
+@pytest.mark.parametrize("error", [None, ValueError("late error")])
+@pytest.mark.parametrize("how", ["call", "acall", "stream"])
+def test_an_answer_that_comes_after_the_limit_does_not_count(how, error):
+    late = _Late(error)
+    with pytest.raises(InterruptedError):
+        if how == "call":
+            turn_limit.call(late.check, late.request)
+        elif how == "acall":
+            asyncio.run(turn_limit.acall(late.check, late.arequest()))
+        else:
+            next(turn_limit.LimitedStream(late.check, late))
+    assert late.closed or error
+
+
 def test_a_stopped_retry_wait_leaves_no_thread():
     from praisonaiagents.llm.llm import LLM, _AgentRequestCancelled, _bind_agent_request_limiter
     llm, before, sent = LLM(model="openai/local-model"), set(threading.enumerate()), []
@@ -574,3 +619,29 @@ def test_a_tool_that_queued_gets_only_the_time_that_is_left(server):
         release.set()
     assert "timed out" in result["error"]
     assert elapsed < 3  # 3.8 if the limit starts again
+
+
+def test_start_in_a_terminal_keeps_the_limit_of_the_turn_it_runs_in(server, monkeypatch):
+    """The terminal display runs the chat on a thread of its own."""
+    import io
+    import sys
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+    seen, helper, token = [], make(server, "native"), Token()
+
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(helper, "chat", lambda *a, **k: seen.append(
+        (threading.current_thread(), turn_limit.run_deadline.get(), _active_turn_cancel.get())) or "ok")
+    monkeypatch.setattr(sys, "stdout", Terminal())
+    deadline, turn = time.monotonic() + 60, (helper, token)
+    bound, active = turn_limit.run_deadline.set(deadline), _active_turn_cancel.set(turn)
+    try:
+        helper.start("go", stream=False, output="verbose")
+    finally:
+        _active_turn_cancel.reset(active)
+        turn_limit.run_deadline.reset(bound)
+    [(thread, *limits)] = seen
+    assert thread is not threading.main_thread()
+    assert limits == [deadline, turn]

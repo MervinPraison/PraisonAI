@@ -476,6 +476,35 @@ def test_code_left_behind_by_a_turn_starts_no_other_tool():
     assert started == ["first"]
 
 
+def test_isolated_code_starts_no_tool_after_the_turn(monkeypatch):
+    """Its tool calls run on a thread of their own, which must know the turn's limit."""
+    started, stopped = [], Token()
+
+    def first():
+        """First."""
+        started.append("first")
+        stopped._event.set()
+
+    def second():
+        """Second."""
+        started.append("second")
+
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+    from praisonaiagents.config.feature_configs import ExecutionConfig
+    agent = Agent(name="t", instructions="x", llm=ROUTES["native"], tools=[first, second], output="silent",
+                  execution=ExecutionConfig(code_execution=True, code_mode="isolated", code_tools=True,
+                                            code_tools_allow=["first", "second"]))
+    run_code = next(t for t in agent.tools if getattr(t, "__name__", "") == "execute_code")
+    monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", "true")
+    turn = _active_turn_cancel.set((agent, stopped))
+    try:
+        with pytest.raises(PermissionError, match="turn was stopped"):
+            run_code("tools.first()\ntools.second()\n")
+    finally:
+        _active_turn_cancel.reset(turn)
+    assert started == ["first"]
+
+
 def test_code_starts_no_tool_approved_after_the_turn_was_cancelled(monkeypatch):
     from praisonaiagents.agent.tool_execution import _active_turn_cancel
     from praisonaiagents.approval import ApprovalDecision, get_approval_registry
