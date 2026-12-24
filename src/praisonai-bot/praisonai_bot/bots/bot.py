@@ -206,6 +206,17 @@ class Bot:
             session_key = str(uuid.uuid4())[:8]
         return apply_bot_smart_defaults(agent, self._config, session_key=session_key)
 
+    def _adapter_config(self) -> Optional[Any]:
+        """The given config, else one built from the channel's access settings."""
+        from ._channel_access import channel_access_kwargs
+
+        access = channel_access_kwargs(self._kwargs) if self._config is None else {}
+        if not access:
+            return self._config
+        from praisonaiagents.bots import BotConfig
+
+        return BotConfig(token=self.token, **access)
+
     def _build_adapter(self) -> Any:
         """Lazy-resolve and instantiate the platform adapter."""
         import uuid
@@ -225,11 +236,12 @@ class Bot:
                 transport=self._transport,
                 platform=self._platform,
                 agent=agent,
-                config=self._config,
+                config=self._adapter_config(),
             )
             self._apply_pending_commands(relay)
             return relay
 
+        from ._channel_access import ACCESS_KEYS, accepts
         from ._registry import resolve_adapter
 
         adapter_cls = resolve_adapter(self._platform)
@@ -245,8 +257,15 @@ class Bot:
 
         if agent is not None:
             init_kwargs["agent"] = agent
-        if self._config is not None:
-            init_kwargs["config"] = self._config
+        config = self._adapter_config()
+        if config is not None:
+            if config is self._config or accepts(adapter_cls, "config"):
+                init_kwargs["config"] = config
+            else:
+                logger.warning(
+                    "The '%s' adapter takes no config, so it must apply the "
+                    "channel's access settings itself", self._platform,
+                )
 
         # Resolve extra env vars (e.g. SLACK_APP_TOKEN)
         extras = _EXTRA_ENV_MAP.get(self._platform, {})
@@ -257,7 +276,10 @@ class Bot:
                     init_kwargs[param] = env_val
 
         # Merge user kwargs (override defaults)
-        init_kwargs.update(self._kwargs)
+        init_kwargs.update({
+            key: value for key, value in self._kwargs.items()
+            if key not in ACCESS_KEYS or accepts(adapter_cls, key)
+        })
         supports_streaming = callable(getattr(adapter_cls, "configure_streaming", None))
         streaming = init_kwargs.pop("streaming", None) if supports_streaming else None
 

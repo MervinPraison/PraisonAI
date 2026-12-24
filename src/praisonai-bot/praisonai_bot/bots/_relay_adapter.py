@@ -52,6 +52,9 @@ class RelayAdapter:
         self._platform = platform
         self._agent = agent
         self._config = config
+        from ._channel_access import warn_if_nobody_matches
+
+        warn_if_nobody_matches(getattr(config, "allowed_users", None) or [], platform)
 
         self._is_running = False
         self._capabilities: Optional[Any] = None
@@ -74,6 +77,10 @@ class RelayAdapter:
     @property
     def platform(self) -> str:
         return self._platform
+
+    @property
+    def config(self) -> Optional[Any]:
+        return self._config
 
     @property
     def capabilities(self) -> Optional[Any]:
@@ -149,6 +156,14 @@ class RelayAdapter:
         transport. Manually-registered ``on_message`` handlers still fire so
         application-level hooks keep working.
         """
+        from ._unknown_user import is_open_channel_sender_allowed
+
+        sender_id = getattr(message, "sender_id", "")
+        if self.config is not None and not is_open_channel_sender_allowed(
+            self, sender_id, getattr(message, "session_id", "") or sender_id
+        ):
+            logger.warning("Dropped relayed message from %s: sender not allowed", sender_id)
+            return
         if self._agent is not None:
             await self._route_to_agent(message)
 
