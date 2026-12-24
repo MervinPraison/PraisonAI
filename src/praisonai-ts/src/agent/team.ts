@@ -6,6 +6,7 @@ import { notYetHonoured, unhonouredFor } from '../utils/parity-notice';
 // `import('./simple')` in ./team-manager. A value import here would put
 // the two modules back in a cycle, which is what hid the cost below.
 import type { Agent, AgentChatOptions } from './simple';
+import { supportsRunScope, withRunScope } from './run-scope';
 import type { Task, TaskOutput } from './types';
 import type { ContextManager } from '../context/manager';
 import type { Plan, TodoList } from '../planning';
@@ -729,10 +730,13 @@ export class AgentTeam {
       result = cached;
       completed = passes(result);
     } else {
+      // A task is not a turn of the member's own conversation: it reads what
+      // the member already knows but must not reach the next task or run.
+      const scoped = supportsRunScope(agent) ? withRunScope(options, {}) : options;
       const attempts = Math.max(1, this.maxRetries);
       for (let attempt = 0; attempt < attempts; attempt++) {
         try {
-          result = await agent.start(finalPrompt, previousResult, undefined, undefined, undefined, options);
+          result = await agent.start(finalPrompt, previousResult, undefined, undefined, undefined, scoped);
         } catch (error) {
           entry.status = 'failed';
           task?.markFailed();

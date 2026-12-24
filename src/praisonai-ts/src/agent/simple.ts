@@ -12,6 +12,7 @@ import { parseModelString } from '../llm/backend-resolver';
 import { nvidiaNimReasoningKwargs } from '../llm/providers/ai-sdk/nvidia-nim';
 import { notYetHonoured, unhonouredFor } from '../utils/parity-notice';
 import { Handoff, promptWithHandoffInstructions } from './handoff';
+import { registerScopedAgent, runScopeOf } from './run-scope';
 import { Memory, type MemoryConfig } from '../memory/memory';
 import { KnowledgeBase, type KnowledgeBaseConfig } from '../knowledge/rag';
 import { Guardrail, GuardrailRetry, type GuardrailConfig, type GuardrailContext, type GuardrailResult } from '../guardrails';
@@ -896,6 +897,8 @@ export class Agent {
   private runId: string;
   private messages: Array<{ role: string; content: string | null; tool_calls?: any[]; tool_call_id?: string; name?: string }> = [];
   private dbInitialized: boolean = false;
+  /** The restore in flight, so turns that start together restore once. */
+  private _dbRestore?: Promise<void>;
   private historyLimit: number;
   private autoRestore: boolean;
   private autoPersist: boolean;
@@ -1179,6 +1182,7 @@ export class Agent {
     }
 
     this.initialiseParityOptions(config);
+    registerScopedAgent(this);
   }
 
   /**
@@ -2101,7 +2105,11 @@ export class Agent {
   /**
    * Initialize DB session - restore history on first chat (lazy)
    */
-  private async initDbSession(): Promise<void> {
+  private initDbSession(): Promise<void> {
+    return (this._dbRestore ??= this.restoreDbSession());
+  }
+
+  private async restoreDbSession(): Promise<void> {
     if (this.dbInitialized || !this.dbAdapter || !this.autoRestore) return;
     
     try {
@@ -2521,7 +2529,8 @@ export class Agent {
   }
 
   /**
-   * Run one turn and return the response.
+   * Run one turn and return the response. The turn joins the agent's
+   * conversation, exactly as with {@link Agent.chat}.
    *
    * @param prompt - The task to run. Optional (Python parity: `start(prompt=None)`):
    *   when omitted, the agent's own `instructions` become the task, so
@@ -2549,7 +2558,7 @@ export class Agent {
     // Python parity (execution_mixin.py: `if prompt is None: prompt =
     // self.instructions or "Hello"`). An agent whose instructions ALREADY
     // describe the job should not have to repeat them as a prompt.
-    return this.runTurn(this.resolveStartPrompt(prompt), previousResult, onToken, signal, onEvent, options);
+    return this.runRecorded(this.resolveStartPrompt(prompt), previousResult, onToken, signal, onEvent, options);
   }
 
   /**
@@ -2563,10 +2572,41 @@ export class Agent {
   }
 
   /**
+   * One turn of the agent's conversation: restore the saved session, run the
+   * turn, then keep it in history and in the session. Every public entry point
+   * -- start(), chat(), stream(), streamEvents() -- goes through here, so they
+   * all remember the same conversation. A turn that fails is not kept.
+   *
+   * A run marked with a `RunScope` (a team task, a handoff) is not part of this
+   * agent's conversation and leaves no trace in it.
+   */
+  private async runRecorded(
+    prompt: string,
+    previousResult: string | undefined,
+    onToken: ((token: string) => void) | undefined,
+    signal: AbortSignal | undefined,
+    onEvent: ((event: AgentEvent) => void) | undefined,
+    options?: AgentChatOptions,
+  ): Promise<string> {
+    if (runScopeOf(options)) return this.runTurn(prompt, previousResult, onToken, signal, onEvent, options);
+    await this.initDbSession();
+    const persist = this.dbAdapter !== undefined && this.autoPersist;
+    if (persist) await this.persistMessage('user', prompt);
+
+    // runTurn() replays this.messages AND appends the prompt itself, so the
+    // user message goes into history only AFTER the call — pushing it first
+    // sent every prompt to the model twice.
+    const response = await this.runTurn(prompt, previousResult, onToken, signal, onEvent, options);
+    this.messages.push({ role: 'user', content: prompt }, { role: 'assistant', content: response });
+
+    if (persist) await this.persistMessage('assistant', response);
+    return response;
+  }
+
+  /**
    * One complete turn: resolve per-call options and retrieval (prepareTurn),
    * run the model with retry (runTurnOnce), then apply rules, guardrails,
-   * hooks, context and memory (finishTurn). Every public entry point --
-   * start(), chat(), stream(), streamEvents() -- goes through here.
+   * hooks, context and memory (finishTurn).
    */
   private async runTurn(
     prompt: string,
@@ -3575,7 +3615,7 @@ export class Agent {
       wake();
     };
 
-    const run = this.runTurn(prompt, opts?.previousResult, onToken, controller.signal, onEvent, opts)
+    const run = this.runRecorded(prompt, opts?.previousResult, onToken, controller.signal, onEvent, opts)
       .then((text) => ({ text } as { text: string }))
       .catch((error) => ({
         error: error instanceof Error ? error : new Error(String(error)),
@@ -3678,6 +3718,8 @@ export class Agent {
     signal?: AbortSignal,
     options?: AgentChatCallOptions,
   ): Promise<string> {
+    // Not this agent's conversation: its cached answers do not apply either.
+    if (runScopeOf(options)) return this.runTurn(prompt, previousResult, undefined, signal, undefined, options);
     // Lazy init: restore history on first chat (like Python SDK)
     await this.initDbSession();
     
@@ -3693,24 +3735,7 @@ export class Agent {
       return cached;
     }
     
-    // Persist user message if db is configured and autoPersist is enabled
-    if (this.dbAdapter && this.autoPersist) {
-      await this.persistMessage('user', prompt);
-    }
-
-    // start() replays this.messages AND appends the prompt itself, so the
-    // user message goes into history only AFTER the call — pushing it first
-    // sent every prompt to the model twice.
-    const response = await this.runTurn(prompt, previousResult, undefined, signal, undefined, options);
-
-    // Add user message and assistant response to history
-    this.messages.push({ role: 'user', content: prompt });
-    this.messages.push({ role: 'assistant', content: response });
-    
-    // Persist assistant response if db is configured and autoPersist is enabled
-    if (this.dbAdapter && this.autoPersist) {
-      await this.persistMessage('assistant', response);
-    }
+    const response = await this.runRecorded(prompt, previousResult, undefined, signal, undefined, options);
     
     // Cache the response under the same previousResult-aware key.
     this.cacheResponse(prompt, response, previousResult);
