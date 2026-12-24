@@ -1,22 +1,23 @@
 """What the real OpenAI service showed: an account without credit is refused on both
 endpoints, and a streamed gpt-4* call must not import litellm before its first request."""
 from contextlib import nullcontext
+from types import SimpleNamespace
 
-import httpx
 import openai
 import pytest
-from types import SimpleNamespace
+from openai import _base_client
 
 import praisonaiagents.llm.model_capabilities as mc
 from praisonaiagents.llm.error_classifier import ErrorCategory, classify_error
 from praisonaiagents.llm.openai_client import OpenAIClient, _normalize_chat_params
 
+# The HTTP library the installed openai SDK uses; only one of the two may be installed.
+httpx = getattr(_base_client, "httpx2", None) or _base_client.httpx
+
 # As api.openai.com answered on 2026-12-24.
 NO_CREDIT = {"code": "credit_balance_exhausted", "type": "insufficient_quota", "param": None,
              "message": "You have no credits remaining. Add credits to continue using the API."}
 RATE_LIMITED = {"code": "rate_limit_exceeded", "type": "requests", "param": None, "message": "Rate limit reached."}
-
-
 NOT_FOUND = {"code": None, "type": "invalid_request_error", "param": None, "message": "Invalid URL (POST /v1/responses)"}
 
 
