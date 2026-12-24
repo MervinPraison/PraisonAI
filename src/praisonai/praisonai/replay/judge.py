@@ -494,6 +494,7 @@ class ChunkedEvaluator:
     def _get_litellm(self):
         """Lazy import litellm."""
         try:
+            import praisonaiagents.embedding  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             return litellm
         except ImportError:
@@ -938,6 +939,7 @@ SUGGESTIONS:
     def _get_litellm(self):
         """Lazy import litellm."""
         try:
+            import praisonaiagents.embedding  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             return litellm
         except ImportError:

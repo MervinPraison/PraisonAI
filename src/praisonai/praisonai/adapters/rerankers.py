@@ -145,6 +145,7 @@ Relevance score (0-10):"""
                 response = client.chat(prompt)
             else:
                 # Use litellm for unified multi-provider support
+                import praisonaiagents.embedding  # noqa: F401  (applies the project .env rule before litellm loads a .env)
                 import litellm
                 
                 # litellm handles model-specific quirks automatically

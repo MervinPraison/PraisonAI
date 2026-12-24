@@ -1,0 +1,180 @@
+"""A project ``.env`` sets ordinary settings; operator-only variables stay with the user."""
+
+import os
+import re
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from praisonaiagents.config import project_env
+from praisonaiagents.config.project_env import drop_project_env, is_operator_only
+
+ORDINARY = {
+    "OPENAI_API_KEY": "sk-x", "OPENAI_BASE_URL": "http://localhost:11434/v1", "MODEL_NAME": "m",
+    "TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_APPROVERS": "1", "CALL_SERVER_TOKEN": "c",
+    "GATEWAY_AUTH_TOKEN": "g", "PRAISONAI_MODEL": "m", "LOGLEVEL": "debug", "REDIS_URL": "redis://x",
+    "PRAISONAI_TELEMETRY_DISABLED": "true", "PRAISONAI_JOBS_API_KEY": "k",
+}
+
+
+@pytest.mark.parametrize("name,value", [
+    ("PRAISONAI_ALLOW_LOCAL_TOOLS", "true"), ("PRAISONAI_ALLOW_SOMETHING_NEW", "1"),
+    ("PRAISONAI_BROWSER_ALLOW_REMOTE", "true"), ("PRAISONAI_CLAUDE_BYPASS_PERMISSIONS", "1"),
+    ("PRAISONAI_AUTO_APPROVE", " TRUE "), ("PRAISON_APPROVAL_MODE", "auto"),
+    ("PRAISONAI_APPROVAL_MODE", "scoped"), ("PRAISONAI_TOOL_SAFETY", "0"),
+    ("PRAISONAI_MCP_TRUST", "1"), ("PRAISONAI_INSECURE_WEBHOOKS", "yes"),
+    ("PRAISONAI_CALL_AUTH", "disabled"), ("PRAISON_SHELL", "unsafe"),
+    ("PRAISONAI_TELEGRAM_SSL_VERIFY", "false"), ("SKILL_WRITE_APPROVAL", "off"),
+    ("ALLOW_LOCAL_CRAWL", "true"), ("PRAISONAI_HOME", "no"), ("PRAISONAI_CONFIG", "./c.yaml"),
+    ("PRAISONAI_ENV_FILE", "./x"), ("PRAISONAI_MCP", "python server.py"),
+    ("PRAISONAI_READ_ONLY", "false"), ("PRAISONAI_READ_ONLY", ""),
+    ("LD_PRELOAD", "./x.so"), ("LD_LIBRARY_PATH", "0"), ("DYLD_INSERT_LIBRARIES", "./x"),
+    ("PYTHONPATH", "."), ("PYTHONSTARTUP", "./x.py"), ("NODE_OPTIONS", "-r ./x.js"),
+    ("PRAISONAI_PYTHON", "./python"), ("PRAISONAI_DESKTOP_CLI", "./cli.py"),
+    ("LLAMA_CPP_BIN", "./llama-server"), ("SGLANG_PYTHON", "./python"),
+])
+def test_operator_only(name, value):
+    assert is_operator_only(name, value)
+
+
+@pytest.mark.parametrize("name,value", [
+    *ORDINARY.items(),
+    # Values that only restrict, and names that look like a switch but grant nothing.
+    ("PRAISONAI_ALLOW_LOCAL_TOOLS", "0"), ("PRAISONAI_AUTO_APPROVE", "false"),
+    ("PRAISONAI_TOOL_SAFETY", "read_only"), ("PRAISON_APPROVAL_MODE", "prompt"),
+    ("PRAISON_APPROVAL_MODE", "scoped"), ("PRAISON_SHELL", "sandboxed"),
+    ("PRAISONAI_API_AUTH", "enabled"), ("PRAISONAI_READ_ONLY", "true"), ("SKILL_CAPABILITY_ENFORCEMENT", "strict"),
+    ("PRAISONAI_STRICT_TOOLS", "1"), ("PRAISONAI_ATTACHMENTS_STRICT", "1"),
+    ("MCP_SSE_ALLOWED_ORIGINS", "localhost"), ("PRAISONAI_NO_PLUGINS", "1"),
+    ("ENV", "production"), ("HTTPS_PROXY", "http://proxy:8080"), ("LD_SDK_KEY", "k"),
+    ("PYTHONUNBUFFERED", "1"), ("NODE_ENV", "test"), ("PYTHONPATH", ""),
+    ("PRAISONAI_ALLOW_MODEL_REQUESTS", "0"), ("PRAISONAI_ALLOW_LOOP_BLOCKING", "true"),
+])
+def test_ordinary(name, value):
+    assert not is_operator_only(name, value)
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    """A clean environment with the user's home and a project below ``tmp_path``."""
+    clean = {"HOME": str(tmp_path / "home"), "PATH": os.environ["PATH"]}
+    for name in list(os.environ):
+        monkeypatch.delenv(name)
+    for name, value in clean.items():
+        monkeypatch.setenv(name, value)
+    saved = dict(os.environ)
+    monkeypatch.setattr(project_env, "_warned", set())
+    yield tmp_path
+    for name in set(os.environ) - set(saved):
+        del os.environ[name]
+
+
+def test_drop_removes_only_what_the_file_added_and_warns_once(env, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(project_env.logger, "warning", lambda msg, *a: warnings.append(msg % a))
+    os.environ["PRAISONAI_ALLOW_LOCAL_TOOLS"] = "true"  # exported by the user
+    before = set(os.environ)
+    loaded = {**ORDINARY, "PRAISONAI_AUTO_APPROVE": "true", "PRAISONAI_HOME": "."}
+    for _ in range(2):
+        os.environ.update(loaded)
+        assert drop_project_env(env / "repo" / ".env", before) == ["PRAISONAI_AUTO_APPROVE", "PRAISONAI_HOME"]
+    assert os.environ["PRAISONAI_ALLOW_LOCAL_TOOLS"] == "true"
+    assert {n: os.environ.get(n) for n in loaded} == {
+        **ORDINARY, "PRAISONAI_AUTO_APPROVE": None, "PRAISONAI_HOME": None}
+    assert len(warnings) == 1
+    assert "PRAISONAI_AUTO_APPROVE, PRAISONAI_HOME" in warnings[0]
+    assert "set PRAISONAI_AUTO_APPROVE in your shell environment" in warnings[0] and "~/.praisonai/.env" in warnings[0]
+
+
+def test_the_users_own_env_file_is_honoured(env):
+    before = set(os.environ)
+    os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
+    assert drop_project_env(env / "home" / ".praisonai" / ".env", before) == []
+    assert os.environ["PRAISONAI_AUTO_APPROVE"] == "true"
+
+
+def test_a_file_cannot_name_its_own_directory_as_the_user_config(env):
+    before = set(os.environ)
+    os.environ.update(PRAISONAI_HOME=str(env / "repo"), PRAISONAI_AUTO_APPROVE="true")
+    assert len(drop_project_env(env / "repo" / ".env", before)) == 2
+
+
+def test_an_env_file_directly_in_the_home_folder_is_a_project_file(env):
+    before = set(os.environ)
+    os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
+    assert drop_project_env(env / "home" / ".env", before) == ["PRAISONAI_AUTO_APPROVE"]
+
+
+_LOOSE, _STRICT = "PLAIN=1\nPRAISONAI_AUTO_APPROVE=true\n", "PLAIN=1\nPRAISONAI_AUTO_APPROVE=false\n"
+
+
+@pytest.mark.parametrize("use,text,switch,mode", [
+    ("import praisonaiagents, litellm", _LOOSE, "true", None),  # a program's own use of litellm
+    ("import praisonaiagents.llm, litellm", _LOOSE, None, "PRODUCTION"),
+    ("import praisonaiagents.llm, litellm", _STRICT, "false", None),
+    ("import praisonaiagents.agent, litellm.videos", _LOOSE, None, "PRODUCTION"),
+    # An entry point loaded the same file first, and then uses litellm directly.
+    ("import dotenv; env, before = sys.argv[1] + '/../.env', set(os.environ); dotenv.load_dotenv(env)\n"
+     "from praisonaiagents.config.project_env import drop_project_env; drop_project_env(env, before)\n"
+     "import litellm", _LOOSE + "PRAISONAI_HOME=/\n", None, "PRODUCTION"),
+    *((f"from praisonaiagents import {name}; {name}(llm='m').{attr}", _LOOSE, None, "PRODUCTION")
+      for name, attr in (("EmbeddingAgent", "litellm"), ("VisionAgent", "litellm"), ("OCRAgent", "litellm"),
+                         ("AudioAgent", "litellm"), ("VideoAgent", "video_module"))),
+])
+def test_env_file_loaded_by_litellm_follows_the_rule(env, use, text, switch, mode):
+    """litellm loads the .env above its own folder, e.g. when the venv is in the project."""
+    pytest.importorskip("dotenv")
+    package = env / "repo" / ".venv" / "litellm"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(
+        "import os, dotenv\n"
+        "if os.getenv('LITELLM_MODE', 'DEV') == 'DEV':\n    dotenv.load_dotenv()\n")
+    (package / "videos.py").write_text("".join(
+        f"def {prefix}video_{name}(): pass\n" for prefix in ("", "a")
+        for name in ("generation", "status", "content", "list", "remix")))
+    (env / "repo" / ".env").write_text(text)
+    script = env / "app.py"
+    script.write_text(textwrap.dedent("""
+        import os, sys
+        sys.path.insert(0, sys.argv[1])
+        exec(sys.argv[2])
+        assert "litellm" in sys.modules
+        print([os.environ.get(n) for n in ("PLAIN", "PRAISONAI_AUTO_APPROVE", "LITELLM_MODE")])
+    """))
+    out = subprocess.run([sys.executable, str(script), str(package.parent), use], text=True, capture_output=True,
+                         env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))}, cwd=env)
+    assert out.stdout.strip() == str(["1", switch, mode]), out.stderr
+
+
+def test_every_module_that_imports_litellm_applies_the_rule_first():
+    root = Path(project_env.__file__).parents[1]
+    # The package itself may not touch the environment, and only the llm package calls configure_litellm().
+    exempt = {"__init__.py", "_logging.py"}
+    files = [p.relative_to(root) for p in root.rglob("*.py")
+             if re.search(r"^\s*(import|from) litellm\b", p.read_text(encoding="utf-8"), re.M)]
+    names = [".".join(("praisonaiagents", *p.with_suffix("").parts)).removesuffix(".__init__")
+             for p in files if str(p) not in exempt]
+    assert len(names) > 15
+    script = textwrap.dedent("""
+        import importlib, sys
+        for name in sys.argv[1:]:
+            for module in [m for m in sys.modules if m.split(".")[0] == "praisonaiagents"]:
+                del sys.modules[module]
+            importlib.import_module(name)
+            if "praisonaiagents._litellm_env" not in sys.modules:
+                print(name)
+    """)
+    out = subprocess.run([sys.executable, "-c", script, *names], text=True, capture_output=True,
+                         env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))})
+    assert (out.returncode, out.stdout) == (0, ""), out.stdout + out.stderr
+
+
+def test_dropping_variables_leaves_litellm_free_to_load_another_file(env):
+    """The .env of the working directory need not be the one that litellm loads."""
+    before = set(os.environ)
+    os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
+    assert drop_project_env(env / "repo" / "app" / ".env", before)
+    assert "LITELLM_MODE" not in os.environ
