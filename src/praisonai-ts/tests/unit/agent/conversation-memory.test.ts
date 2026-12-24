@@ -251,6 +251,30 @@ describe('conversation memory', () => {
     expect(a.getHistory()).toHaveLength(5);
   });
 
+  it('saves overlapping turns one after the other, in the order the agent remembers them', async () => {
+    await server.close();
+    server = await startTinyChatServer((body) => ({ text: `re ${lastUser(body)}`, delayMs: lastUser(body) === 'slow' ? 120 : 20 }));
+    const db = new SqliteDbAdapter({ filename: ':memory:' });
+    const a = agent({ db, sessionId: 's' });
+    await Promise.all([a.chat('slow'), a.chat('quick')]);
+    expect((await db.getMessages('s')).map((r) => r.content)).toEqual(['quick', 're quick', 'slow', 're slow']);
+    expect(a.getHistory().map((m) => m.content)).toEqual(['quick', 're quick', 'slow', 're slow']);
+  });
+
+  it('also when they end together and the store is slow', async () => {
+    const db = new SqliteDbAdapter({ filename: ':memory:' });
+    const save = db.saveMessage.bind(db);
+    db.saveMessage = async (row) => { await new Promise((done) => setTimeout(done, 5)); return save(row); };
+    const a = agent({ db, sessionId: 's' });
+    const answers: Array<() => void> = [];
+    (a as any).runTurn = (prompt: string) => new Promise((done) => { answers.push(() => done(`re ${prompt}`)); });
+    const turns = Promise.all([a.chat('one'), a.chat('two')]);
+    await new Promise((done) => setTimeout(done, 20));
+    for (const answer of answers) answer();
+    await turns;
+    expect((await db.getMessages('s')).map((r) => r.content)).toEqual(['one', 're one', 'two', 're two']);
+  });
+
   it.each(['start', 'chat'] as const)('%s() continues the history given to setHistory, not the saved one', async (method) => {
     const db = new SqliteDbAdapter({ filename: ':memory:' });
     await db.saveMessage({ id: '1', sessionId: 's', role: 'user', content: 'old', createdAt: 1 });
