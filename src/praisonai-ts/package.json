@@ -400,8 +400,12 @@
   },
   "typesVersions": {
     "*": {
+      "package.json": [
+        "package.json"
+      ],
       "dist/*": [
-        "dist/*"
+        "dist/*",
+        "dist/*/index"
       ],
       "*": [
         "dist/*",
