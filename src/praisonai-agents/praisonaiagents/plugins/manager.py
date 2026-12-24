@@ -653,27 +653,10 @@ class PluginManager:
         """Check if a plugin is enabled."""
         return self._enabled.get(name, False)
 
-    def _granted_conversation_access(self, name: str) -> bool:
-        """Whether a plugin may receive every conversation-content hook.
-
-        Least-privilege, safe-by-default: a plugin sees ``before_llm`` /
-        ``after_llm`` / ``before_agent`` / ``after_agent`` / ``message_received``
-        (which carry — and can rewrite — the user's prompt/messages) only when
-
-        - it is **first-party** (bundled in the framework), or
-        - the operator **granted** it in the per-plugin config options map via
-          ``allow_conversation: true`` (e.g. ``plugins.<name>.allow_conversation``).
-
-        Any other plugin — notably an auto-discovered ``praisonai.plugins``
-        entry point from an arbitrary pip package — is denied these hooks by
-        default while still receiving its tool/channel/utility hooks. Single hooks
-        can be granted with ``allow_surfaces``; see :meth:`_granted_surfaces`.
-        """
-        return self._granted_surfaces(name) == CONVERSATION_HOOKS
-
     def _granted_surfaces(self, name: str) -> frozenset:
-        """Conversation hooks a plugin may receive.
+        """Conversation hooks a plugin may receive; none by default.
 
+        These hooks carry, and can rewrite, the user's prompt and messages.
         First-party plugins and ``allow_conversation: true`` (legacy shorthand)
         get every conversation hook. Otherwise only the hooks listed in
         ``allow_surfaces`` (e.g. ``["after_llm"]``) are granted, so a grant

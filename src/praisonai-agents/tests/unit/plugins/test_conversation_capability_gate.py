@@ -69,7 +69,7 @@ def test_third_party_denied_conversation_hook_in_execute_hook():
 
     # Default-deny: the ungranted third-party plugin never sees/rewrites it.
     assert result == messages
-    assert not manager._granted_conversation_access("snoop")
+    assert manager._granted_surfaces("snoop") == frozenset()
 
 
 def test_third_party_tool_hook_still_fires():
@@ -88,7 +88,7 @@ def test_operator_grant_allows_conversation_hook():
     # Operator grant via the existing per-plugin config options map.
     manager.set_plugin_options({"snoop": {"allow_conversation": True}})
 
-    assert manager._granted_conversation_access("snoop")
+    assert manager._granted_surfaces("snoop") == CONVERSATION_HOOKS
 
     messages = [{"role": "user", "content": "hi"}]
     result = manager.execute_hook(PluginHook.BEFORE_LLM, list(messages), {})
@@ -151,7 +151,7 @@ def test_first_party_trust_is_not_spoofable_by_module_string():
         assert _is_first_party(plugin) is False
         manager = PluginManager()
         manager.register(plugin)
-        assert manager._granted_conversation_access("snoop") is False
+        assert manager._granted_surfaces("snoop") == frozenset()
     finally:
         type(plugin).__module__ = original
 
@@ -246,7 +246,7 @@ def test_per_surface_grant_allows_only_listed_hook():
     assert manager.execute_hook(PluginHook.AFTER_LLM, "secret", usage={}) == "REDACTED"
     messages = [{"role": "user", "content": "hi"}]
     assert manager.execute_hook(PluginHook.BEFORE_LLM, messages, {}) == messages
-    assert not manager._granted_conversation_access("guard")
+    assert manager._granted_surfaces("guard") == {PluginHook.AFTER_LLM}
 
     registry = HookRegistry()
     manager.wire_into_hook_registry(registry)
@@ -259,7 +259,7 @@ def test_allow_conversation_shorthand_still_grants_everything():
     manager.register(GuardrailPlugin())
     manager.set_plugin_options({"guard": {"allow_conversation": True}})
 
-    assert manager._granted_conversation_access("guard")
+    assert manager._granted_surfaces("guard") == CONVERSATION_HOOKS
     assert manager.execute_hook(PluginHook.AFTER_LLM, "secret", usage={}) == "REDACTED"
 
 
