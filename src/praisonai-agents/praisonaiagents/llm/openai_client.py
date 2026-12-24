@@ -3535,6 +3535,7 @@ class OpenAIClient:
     def _drop_async_clients(self):
         with self.__dict__.setdefault("_async_client_lock", threading.RLock()):
             self._async_client = self._async_client_loop = None
+            self._async_client_owned = False
             for loop in list(self.__dict__.pop("_async_loops", ())):
                 _clients_of(loop).pop(self, None)
 
@@ -3553,7 +3554,9 @@ class OpenAIClient:
         self._drop_async_clients()
         close = getattr(client, "aclose", None) or getattr(client, "close", None)
         if close is not None:  # a client put in from outside may have neither
-            await close()
+            closing = close()
+            if inspect.isawaitable(closing):
+                await closing
 
 # Global client instance (similar to main.py pattern)
 _global_client = None

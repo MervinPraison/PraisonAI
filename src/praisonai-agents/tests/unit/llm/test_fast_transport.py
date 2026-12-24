@@ -1,6 +1,7 @@
 """The built-in fast-path transport: pooling, timeouts, errors, redirects, cancellation, loading."""
 
 import asyncio
+import gc
 import gzip
 import logging
 import socket
@@ -583,3 +584,17 @@ def test_a_forked_process_leaves_its_parents_sessions_alone(monkeypatch):
         for loop in (first, second):
             loop.run_until_complete(loop.shutdown_asyncgens())
             loop.close()
+
+
+def test_a_transport_dropped_as_the_interpreter_exits_is_quiet(monkeypatch):
+    """Module globals can be None by then."""
+    import aiohttp
+    transport, loop, noise = FastTransport(), asyncio.new_event_loop(), []
+    loop.run_until_complete(transport._session(aiohttp))
+    session = transport._sessions[loop][0]
+    monkeypatch.setattr(sys, "unraisablehook", noise.append)
+    monkeypatch.setattr(_fast_transport, "_discard", None)
+    del transport
+    gc.collect()
+    assert not noise and session.closed
+    loop.close()

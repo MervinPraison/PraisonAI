@@ -191,6 +191,16 @@ def _parse_proxy_env():
     return proxies, rules, None
 
 
+def _discard(session):
+    """Mark a session of a loop that will not run again closed (its sockets die with the loop)."""
+    connector = session.connector
+    if connector is not None and not connector.closed:
+        try:
+            connector._close()
+        except Exception:  # noqa: BLE001 - best effort on a dead loop
+            logger.debug("Could not close a fast-path session", exc_info=True)
+
+
 class FastTransport:
     """:class:`LLMTransportProtocol` on ``http.client`` (sync) and aiohttp (async)."""
 
@@ -203,7 +213,7 @@ class FastTransport:
         self._proxy_cache = (None, None)
         self._sessions = {}  # event loop -> (aiohttp session, closing generator, thread, process)
 
-    def __del__(self):
+    def __del__(self, _discard=_discard):  # module names may be gone when the interpreter exits
         for session, *_ in list(getattr(self, "_sessions", {}).values()):
             _discard(session)
 
@@ -601,16 +611,6 @@ class FastTransport:
                 return session
         await closer.aclose()  # another first call on this loop stored its session meanwhile
         return entry[0]
-
-
-def _discard(session):
-    """Mark a session of a loop that will not run again closed (its sockets die with the loop)."""
-    connector = session.connector
-    if connector is not None and not connector.closed:
-        try:
-            connector._close()
-        except Exception:  # noqa: BLE001 - best effort on a dead loop
-            logger.debug("Could not close a fast-path session", exc_info=True)
 
 
 class _Inflight:

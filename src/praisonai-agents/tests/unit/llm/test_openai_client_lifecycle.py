@@ -289,6 +289,18 @@ def test_aclose_accepts_a_client_put_in_that_cannot_be_closed(client):
     assert client._async_client is None
 
 
+def test_aclose_accepts_a_client_put_in_whose_close_is_synchronous(client):
+    class Mine:
+        closed = 0
+
+        def close(self):
+            self.closed += 1
+
+    client._async_client = mine = Mine()
+    asyncio.run(client.aclose())
+    assert mine.closed == 1 and client._async_client is None
+
+
 @pytest.mark.parametrize("name, value", [
     ("api_key", "other"), ("base_url", "http://127.0.0.1:9/v1"), ("max_retries", 7), ("timeout", 3.5)])
 def test_a_changed_setting_takes_effect_on_every_loop(any_client, name, value):
@@ -328,3 +340,11 @@ def test_a_shallow_copy_keeps_working_when_the_original_is_closed(any_client):
         twin = copy.copy(any_client)
         any_client.close()
         assert one.run(_ask(twin)) == one.run(_ask(any_client)) == "hi"
+
+
+def test_a_client_put_in_after_close_is_used_on_every_loop(any_client):
+    with _LoopThread() as one, _LoopThread() as two:
+        one.run(_ask(any_client))
+        any_client.close()
+        mine = any_client._async_client = object()
+        assert one.run(_get(any_client)) is two.run(_get(any_client)) is mine
