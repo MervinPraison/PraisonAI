@@ -2257,7 +2257,8 @@ export class Agent {
       }
     } catch (error) {
       Logger.warn('Failed to initialize DB session, the next turn tries again:', error);
-      this._savedUnrestored ??= new Set();
+      // dbInitialized: setHistory() was called meanwhile, so there is nothing left to restore.
+      if (!this.dbInitialized) this._savedUnrestored ??= new Set();
       return;
     }
     
@@ -4161,6 +4162,11 @@ export class Agent {
    */
   async clearHistory(clearDb: boolean = true): Promise<void> {
     this.messages = [];
+    if (this._savedUnrestored) {
+      // The next turn would try the failed read again and bring the old chat back.
+      this._savedUnrestored = undefined;
+      this.dbInitialized = true;
+    }
     if (clearDb && this.dbAdapter) {
       try {
         await this.dbAdapter.deleteMessages(this.sessionId);
