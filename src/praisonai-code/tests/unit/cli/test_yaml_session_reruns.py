@@ -107,7 +107,7 @@ def test_unquoted_scalars_still_name_a_session(store, tmp_path, value, expected)
     assert _apply(path) == (expected, True)
 
 
-@pytest.mark.parametrize(
+NO_SESSION_RUNS = pytest.mark.parametrize(
     ("extra", "flags"),
     [
         ("process: workflow\n", {}),
@@ -116,15 +116,106 @@ def test_unquoted_scalars_still_name_a_session(store, tmp_path, value, expected)
         ("", {"cli_framework": "crewai"}),
     ],
 )
-def test_runs_that_cannot_keep_a_session_ignore_it(store, tmp_path, caplog, extra, flags):
+
+
+@NO_SESSION_RUNS
+@pytest.mark.parametrize(
+    "settings",
+    [
+        "session_id: job\n",
+        "session_id: job\ncreate_session: true\n",
+        "session_id: job\nrun: {max: 3}\n",
+        "session_id: job\nrun: nightly\n",
+        "session_id: job\ncreate_session: sometimes\n",
+        "run: {session_id: job, max: 3}\n",
+    ],
+)
+def test_runs_that_cannot_keep_a_session_ignore_it(store, tmp_path, caplog, extra, flags, settings):
     path = tmp_path / "agents.yaml"
-    path.write_text("session_id: job\n" + extra + TASKS)
+    path.write_text(settings + extra + TASKS)
     with caplog.at_level(logging.WARNING, logger=yrs.__name__):
         assert _apply(path, **flags) == (None, False)
-    assert "Session 'job'" in caplog.text
-    # Asking for the session in the file as well is still reported by the run.
-    path.write_text("session_id: job\ncreate_session: true\n" + extra + TASKS)
-    assert _apply(path, **flags) == ("job", True)
+    assert "ignored: workflow files and frameworks without session support" in caplog.text
+
+
+@NO_SESSION_RUNS
+@pytest.mark.parametrize("setting", ["require_existing_session: true", "create_session: false"])
+def test_a_required_session_is_not_dropped_silently(store, tmp_path, extra, flags, setting):
+    path = tmp_path / "agents.yaml"
+    path.write_text(f"session_id: job\n{setting}\n" + extra + TASKS)
+    with pytest.raises(ValueError, match="only in the existing session 'job'.*Remove"):
+        _apply(path, **flags)
+
+
+@pytest.mark.parametrize(
+    ("run", "named"),
+    [("{max: 3}", "max"), ("nightly", "'nightly'"), ("{sesion_id: other}", "sesion_id")],
+)
+def test_unrelated_run_settings_do_not_stop_a_session(store, tmp_path, caplog, run, named):
+    path = tmp_path / "agents.yaml"
+    path.write_text(f"session_id: job\nrun: {run}\n" + TASKS)
+    with caplog.at_level(logging.WARNING, logger=yrs.__name__):
+        assert _apply(path) == ("job", True)
+    assert f"is ignored: {named} is not a session setting" in caplog.text
+
+
+def test_invalid_settings_are_reported_when_the_file_can_keep_a_session(store, tmp_path):
+    path = tmp_path / "agents.yaml"
+    path.write_text("create_session: sometimes\n" + TASKS)
+    with pytest.raises(ValueError, match="create_session must be a boolean"):
+        _apply(path)
+
+
+def test_a_registered_framework_declares_its_own_session_support(store, tmp_path, monkeypatch):
+    registry_module = pytest.importorskip("praisonai.framework_adapters.registry")
+    from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
+
+    registry = registry_module.FrameworkAdapterRegistry(discover_entry_points=False)
+    registry.register("keeps", type("Keeps", (PraisonAIAdapter,), {"name": "keeps"}))
+    registry.register("forgets", type("Forgets", (PraisonAIAdapter,), {
+        "name": "forgets", "SUPPORTS_SESSION_CONTINUITY": False,
+    }))
+    monkeypatch.setattr(registry_module, "get_default_registry", lambda: registry)
+
+    path = tmp_path / "agents.yaml"
+    path.write_text("session_id: job\n" + TASKS)
+    assert _apply(path, cli_framework="keeps") == ("job", True)
+    assert _apply(path, cli_framework="forgets") == (None, False)
+    assert _apply(path, cli_framework="unknown") == (None, False)
+    path.write_text("session_id: job\nprocess: workflow\n" + TASKS)
+    assert _apply(path, cli_framework="keeps") == (None, False)
+
+
+def _broken_lookup(name, flag):
+    raise RuntimeError("registry unavailable")
+
+
+@pytest.mark.parametrize("lookup", [None, _broken_lookup])
+def test_the_framework_name_decides_without_the_wrapper_registry(
+    store, tmp_path, monkeypatch, lookup
+):
+    monkeypatch.setattr(
+        "praisonai_code._wrapper_bridge.optional_wrapper_attr", lambda *args: lookup
+    )
+    path = tmp_path / "agents.yaml"
+    path.write_text("session_id: job\n" + TASKS)
+    assert _apply(path, cli_framework="keeps") == (None, False)
+    assert _apply(path, cli_framework="PraisonAI") == ("job", True)
+
+
+def test_the_registry_is_only_loaded_when_it_decides(store, tmp_path, monkeypatch):
+    loaded = []
+    monkeypatch.setattr(
+        "praisonai_code._wrapper_bridge.optional_wrapper_attr", lambda *args: loaded.append(args)
+    )
+    path = tmp_path / "agents.yaml"
+    path.write_text("run: {max: 3}\nsession: {reset: daily}\n" + TASKS)
+    assert _apply(path, cli_framework="keeps") == (None, False)
+    path.write_text("session_id: job\n" + TASKS)
+    assert _apply(path) == ("job", True)
+    assert loaded == []
+    _apply(path, cli_framework="keeps")
+    assert len(loaded) == 1
 
 
 @pytest.fixture
@@ -226,3 +317,10 @@ def test_no_save_does_the_tasks_without_touching_the_session(team, store):
     saved = _team_state(store)
     assert team.run("--no-save") == ["ONE", "TWO"]
     assert _team_state(store) == saved
+
+
+@pytest.mark.parametrize("run", ["{max: 3}", "nightly"])
+def test_a_file_with_unrelated_run_metadata_keeps_running(team, run):
+    team.path.write_text(f"session_id: job\nrun: {run}\n" + TASKS)
+    assert team.run() == ["ONE", "TWO"]
+    assert team.exit_code == 0

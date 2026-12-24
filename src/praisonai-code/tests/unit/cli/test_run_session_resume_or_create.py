@@ -290,7 +290,7 @@ def test_yaml_no_save_still_requires_explicitly_existing_session(
     "declaration",
     [
         "run:\n  session_id: job\n  require_existng_session: true\n",
-        "session_id: job\nrun:\n  require_existng_session: true\n",
+        "session_id: root\nrun:\n  session_id: job\n  require_existng_session: true\n",
     ],
 )
 def test_yaml_unknown_nested_session_field_stops_before_credentials(

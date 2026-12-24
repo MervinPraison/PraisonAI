@@ -57,6 +57,11 @@ def _has_run_session_keys(settings: Dict[str, Any]) -> bool:
     )
 
 
+def _is_session_block(run: Any) -> bool:
+    """Whether ``run`` declares a session, rather than unrelated run metadata."""
+    return isinstance(run, dict) and _has_run_session_keys(run)
+
+
 def _session_id_from(settings: Dict[str, Any]) -> Optional[str]:
     for key in ("session_id", "session"):
         value = settings.get(key)
@@ -74,12 +79,9 @@ def parse_yaml_run_session(config: Dict[str, Any]) -> YamlRunSession:
 
     block: Dict[str, Any] = {}
     nested = config.get("run")
-    has_root_settings = _has_run_session_keys(config)
-    if has_root_settings and nested is not None and not isinstance(nested, dict):
-        raise ValueError("YAML run must be a mapping.")
 
-    # Older files can carry unrelated run metadata without session settings.
-    if isinstance(nested, dict) and (has_root_settings or _has_run_session_keys(nested)):
+    # Older files can carry unrelated run metadata next to a root session name.
+    if _is_session_block(nested):
         unknown_keys = nested.keys() - _RUN_SESSION_KEYS
         if unknown_keys:
             names = ", ".join(sorted(map(str, unknown_keys)))
@@ -145,6 +147,24 @@ def load_yaml_run_session(file_path: str) -> YamlRunSession:
     return parse_yaml_run_session(_load_yaml_mapping(file_path))
 
 
+def _framework_keeps_sessions(framework: Optional[str]) -> bool:
+    """Whether the adapter that runs the file declares session support."""
+    name = str(framework or "").strip().lower() or "praisonai"
+    if name == "praisonai":
+        return True  # Built in; skip loading the wrapper's registry.
+    from praisonai_code._wrapper_bridge import optional_wrapper_attr
+
+    try:
+        lookup = optional_wrapper_attr(
+            "praisonai.framework_adapters.registry", "adapter_capability"
+        )
+        # None: the adapter cannot be loaded, which the run itself reports.
+        return lookup is not None and lookup(name, "SUPPORTS_SESSION_CONTINUITY") is True
+    except Exception as exc:
+        logger.debug("Looking up framework %s failed", name, exc_info=exc)
+        return False
+
+
 def _can_hold_session(config: Dict[str, Any], framework: Optional[str]) -> bool:
     """Whether this run keeps a session (mirrors the wrapper's own checks)."""
     is_workflow = (
@@ -152,7 +172,34 @@ def _can_hold_session(config: Dict[str, Any], framework: Optional[str]) -> bool:
         or ("steps" in config and "workflow" in config)
         or config.get("type") in ("job", "hybrid")
     )
-    return not is_workflow and (framework or "praisonai").lower() == "praisonai"
+    return not is_workflow and _framework_keeps_sessions(framework)
+
+
+def _ignore_session_settings(config: Dict[str, Any], file_path: str) -> None:
+    """Report session settings in a file whose run keeps no session.
+
+    The settings have no use here, so not even a malformed one stops the run.
+    The exception is a file that asks to run only in an existing session: such a
+    run would start without the context that it requires.
+    """
+    reason = "workflow files and frameworks without session support do not keep a session"
+    try:
+        spec = parse_yaml_run_session(config)
+    except ValueError as exc:
+        logger.warning(
+            "The session settings in %s are ignored: %s. They are also not valid: %s",
+            file_path, reason, exc,
+        )
+        return
+    if not spec.session_id:
+        return
+    if not resolve_create_session(spec):
+        raise ValueError(
+            f"{file_path} asks to run only in the existing session '{spec.session_id}', "
+            f"but {reason}. Remove require_existing_session (or create_session: false) "
+            "to run it without a session."
+        )
+    logger.warning("Session '%s' in %s is ignored: %s.", spec.session_id, file_path, reason)
 
 
 def _saved_team_run(session_id: str) -> Optional[Dict[str, Any]]:
@@ -227,7 +274,6 @@ def apply_yaml_session_defaults(
         return cli_session, cli_create_session
 
     config = _load_yaml_mapping(file_path)
-    spec = parse_yaml_run_session(config)
     nested = config.get("run")
     for settings in (config, nested if isinstance(nested, dict) else {}):
         for key in ("session", "session_id"):
@@ -236,17 +282,23 @@ def apply_yaml_session_defaults(
                     "'%s' in %s is ignored: it must be a session name, for "
                     "example '%s: nightly'.", key, file_path, key,
                 )
-    if not spec.session_id:
+    has_root_settings = _has_run_session_keys(config)
+    if not has_root_settings and not _is_session_block(nested):
         return cli_session, cli_create_session
-    only_named = spec.create_session is None and not spec.require_existing_session
-    if (
-        only_named and not cli_create_session and not cli_fork
-        and not _can_hold_session(config, cli_framework)
-    ):
+    # --create-session and --fork ask for a session, so the run reports them.
+    if not cli_create_session and not cli_fork and not _can_hold_session(config, cli_framework):
+        _ignore_session_settings(config, file_path)
+        return cli_session, cli_create_session
+
+    spec = parse_yaml_run_session(config)
+    if has_root_settings and nested and not _is_session_block(nested):
         logger.warning(
-            "Session '%s' in %s is ignored: workflow files and other frameworks "
-            "do not keep a session.", spec.session_id, file_path,
+            "'run' in %s is ignored: %s is not a session setting (%s).",
+            file_path,
+            ", ".join(map(str, nested)) if isinstance(nested, dict) else repr(nested),
+            ", ".join(sorted(_RUN_SESSION_KEYS)),
         )
+    if not spec.session_id:
         return cli_session, cli_create_session
 
     if cli_create_session:
