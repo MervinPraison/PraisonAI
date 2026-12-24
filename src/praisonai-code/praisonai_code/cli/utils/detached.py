@@ -6,18 +6,17 @@ import sys
 from typing import Optional
 
 # ``python -c`` puts the working directory first on sys.path, where a user's
-# own ``json.py`` would shadow the standard library. ``-P`` stops that before
-# Python's own start-up imports; 3.10 lacks it and drops the entry instead.
+# own ``linecache.py`` would run during Python's start-up. 3.10 lacks ``-P``, but
+# imports nothing from there before ``code`` replaces the path.
 _SAFE_PATH = ["-P"] if sys.version_info >= (3, 11) else []
-_DROP_CWD = "import sys; sys.path[:1] == [''] and sys.path.pop(0); "
 
 
 def spawn_detached_python(code: str, *args: str, cwd: Optional[str] = None) -> bool:
     """Start ``code`` in a detached Python process and return without waiting.
 
     ``sys`` is already imported for ``code``, and ``args`` arrive in
-    ``sys.argv[1:]``. The process has no terminal, inherits the environment,
-    and runs in ``cwd`` (default: the current directory). Returns ``False``
+    ``sys.argv[1:]``. The process has no terminal, inherits the environment
+    and this process's import path, and runs in ``cwd`` (default: the current directory). Returns ``False``
     when it could not start.
     """
     if not sys.executable or getattr(sys, "frozen", False):
@@ -33,15 +32,15 @@ def spawn_detached_python(code: str, *args: str, cwd: Optional[str] = None) -> b
     # Otherwise litellm loads the first ``.env`` above ``cwd``, which the
     # caller never read and which can point its API key at another server.
     env["LITELLM_MODE"] = "PRODUCTION"
-    if cwd and env.get("PYTHONPATH"):
-        # Relative entries would point into ``cwd`` instead of this directory.
-        env["PYTHONPATH"] = os.pathsep.join(
-            os.path.abspath(entry)
-            for entry in env["PYTHONPATH"].split(os.pathsep) if entry
-        )
+    # Zip apps and wrapper scripts add their packages to sys.path at run time,
+    # and relative entries would point into ``cwd`` instead of this directory.
+    path = [os.path.abspath(p) if os.path.exists(p) else p for p in sys.path if p]
     try:
         subprocess.Popen(
-            [sys.executable, *_SAFE_PATH, "-c", _DROP_CWD + code, *args],
+            [
+                sys.executable, *_SAFE_PATH, "-c",
+                f"import sys; sys.path[:] = {path!r}; {code}", *args,
+            ],
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,

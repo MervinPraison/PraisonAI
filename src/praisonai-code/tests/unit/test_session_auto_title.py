@@ -300,17 +300,25 @@ def test_title_does_not_replace_a_name_given_meanwhile(project, monkeypatch):
     assert fresh.get_session("sess-race").metadata["title"] == "Mine"
 
 
-def test_detached_python_keeps_relative_pythonpath_entries(tmp_path, monkeypatch):
-    from praisonai_code.cli.utils import detached
+def test_detached_python_uses_the_import_path_of_this_process(tmp_path, monkeypatch):
+    """Zip apps extend sys.path at run time; relative entries name this folder."""
+    import sys
 
-    seen = {}
-    monkeypatch.setattr(detached.subprocess, "Popen", lambda cmd, **k: seen.update(k))
+    from praisonai_code.cli.utils.detached import spawn_detached_python
+
+    for folder, module in (("src", "relative_mod"), ("lib", "added_mod")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / f"{module}.py").write_text("")
+    (tmp_path / "sessions").mkdir()
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(["src", "", str(tmp_path / "lib")]))
-    assert detached.spawn_detached_python("pass", cwd=str(tmp_path / "sessions"))
-    assert seen["env"]["PYTHONPATH"].split(os.pathsep) == [
-        str(tmp_path / "src"), str(tmp_path / "lib")
-    ]
+    monkeypatch.setattr(sys, "path", ["", "src", str(tmp_path / "lib"), *sys.path])
+    out = tmp_path / "out"
+    assert spawn_detached_python(
+        "import os, relative_mod, added_mod; p = sys.argv[1]; "
+        "open(p + '.tmp', 'w').write(str('' in sys.path)); os.replace(p + '.tmp', p)",
+        str(out), cwd=str(tmp_path / "sessions"),
+    )
+    assert _wait_for(out) == "False"
 
 
 def _capture_spawn(monkeypatch):
@@ -461,6 +469,8 @@ def test_detached_python_reports_a_failed_start(monkeypatch):
 
     monkeypatch.setattr(detached.subprocess, "Popen", _fail)
     assert detached.spawn_detached_python("pass") is False
+    monkeypatch.setattr(detached.subprocess, "Popen", lambda *a, **k: None)
+    assert detached.spawn_detached_python("pass") is True
     monkeypatch.setattr(detached.sys, "executable", "")
     assert detached.spawn_detached_python("pass") is False
 

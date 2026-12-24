@@ -26,6 +26,7 @@ except ImportError:
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, List, Optional
 
 from ..paths import get_sessions_dir
@@ -580,16 +581,10 @@ class FileLock:
                             )
                             _WARNED_NO_FCNTL = True
                 return True
-            except (IOError, OSError, BlockingIOError) as e:
+            except (IOError, OSError, BlockingIOError):
                 if self._lock_file:
                     self._lock_file.close()
                     self._lock_file = None
-
-                # Waiting cannot fix a lock file we may not open. On Windows
-                # the same error also means "held by another process".
-                if isinstance(e, PermissionError) and sys.platform != "win32":
-                    logger.warning(f"Cannot open lock for {self.filepath}: {e}")
-                    return False
                 
                 if time.time() - start_time > self.timeout:
                     logger.warning(f"Failed to acquire lock for {self.filepath} after {self.timeout}s")
@@ -2205,10 +2200,17 @@ class DefaultSessionStore:
                 self._cache.pop(session_id, None)
             return True
 
+        # Under the writers' lock, so one that already read the session cannot
+        # save it back after the delete. A lock file this user may not open
+        # (left by ``sudo``, or a read-only disk) must not block the delete.
+        lock: Any = FileLock(filepath, self.lock_timeout)
         try:
-            # Under the writers' lock, so one that already read the session
-            # cannot save it back after the delete.
-            with FileLock(filepath, self.lock_timeout):
+            open(lock._lock_path, "a").close()
+        except OSError:
+            lock = nullcontext()
+
+        try:
+            with lock:
                 if os.path.exists(filepath):
                     os.remove(filepath)
                 with self._lock:

@@ -1,6 +1,4 @@
 """``delete_session`` takes the writers' file lock."""
-import os
-import sys
 import threading
 import time
 
@@ -42,15 +40,24 @@ def test_delete_of_an_unknown_session_leaves_no_lock_file(tmp_path):
     assert not list(tmp_path.glob("*.lock"))
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
-def test_a_lock_file_that_cannot_be_opened_fails_at_once(tmp_path, monkeypatch):
-    def _denied(*a, **k):
-        raise PermissionError("denied")
+def test_delete_does_not_need_a_lock_file_it_may_not_open(tmp_path, monkeypatch):
+    """``sudo`` can leave a lock file behind that the folder's owner cannot open."""
+    import builtins
 
-    monkeypatch.setattr("builtins.open", _denied)
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    store.add_message("s1", "user", "hi")
+    real_open = builtins.open
+
+    def _denied(file, *args, **kwargs):
+        if str(file).endswith(".lock"):
+            raise PermissionError(13, "denied", file)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _denied)
     started = time.monotonic()
-    assert FileLock(os.path.join(str(tmp_path), "s.json"), 5).acquire() is False
+    assert store.delete_session("s1")
     assert time.monotonic() - started < 1
+    assert not store.session_exists("s1")
 
 
 @pytest.mark.parametrize("kind", ["default", "hierarchical", "sqlite", "transcript"])
@@ -64,7 +71,11 @@ def test_a_write_can_leave_the_last_used_time_and_history_alone(tmp_path, kind):
     else:
         from praisonaiagents.session.sqlite_transcript_store import SqliteTranscriptStore as cls
     store = cls(session_dir=str(tmp_path))
-    store.add_message("s1", "user", "hi")
+    store.set_chat_history("s1", [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(30)
+    ])
+    # A smaller window, as another process with other settings would have.
+    store = cls(session_dir=str(tmp_path), max_messages=10)
     before = store.get_session("s1").updated_at
 
     def _name(session):
@@ -74,3 +85,4 @@ def test_a_write_can_leave_the_last_used_time_and_history_alone(tmp_path, kind):
     after = store.get_session("s1")
     assert after.metadata["title"] == "T"
     assert after.updated_at == before
+    assert len(after.messages) == 30

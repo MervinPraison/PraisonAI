@@ -3795,7 +3795,10 @@ def _run_custom_agent(
             bridge.emit_run_result(
                 result, ok=succeeded and not truncated and not block_reason
             )
-        _record_session_usage(session_id or auto_save_name, model, output)
+        # With --no-save the agent keeps nothing in the session, totals included.
+        _record_session_usage(
+            session_id or auto_save_name, model, output, agent_saves_totals=not no_save
+        )
         # A provider block/refusal/truncation wins over a generic empty-result
         # failure so the specific, actionable reason is not masked.
         if block_reason:
