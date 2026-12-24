@@ -133,7 +133,7 @@ _NEGATIONS = frozenset({"NOT", "NO", "NEVER", "DONT", "DON", "CANT", "CAN"})
 
 # Matches an opening/closing ``<arguments>`` tag (any case, with optional
 # whitespace/slash) so attacker-supplied values cannot forge the trust boundary.
-_ARGUMENTS_TAG_RE = re.compile(r"<\s*/?\s*arguments\s*>", re.IGNORECASE)
+_ARGUMENTS_TAG_RE = re.compile(r"<\s*(?:/\s*)?arguments\s*>", re.IGNORECASE)
 
 
 def _neutralise_delimiters(value: str) -> str:
