@@ -366,6 +366,9 @@ FAKE = "x1" * 4
     (f"got {JWT} back", "got [REDACTED] back"),
     ("postgres://" + f"bob:{FAKE}@db/app", "postgres://bob:[REDACTED]@db/app"),
     ("redis://" + f":{FAKE}@{FAKE}@db:6379/0", "redis://:[REDACTED]@db:6379/0"),
+    ("postgres://" + "bob:1234)x@db/app", "postgres://bob:[REDACTED]@db/app"),
+    ("postgres://" + "admin:admin@prod-db.example.com/app", "postgres://admin:[REDACTED]@prod-db.example.com/app"),
+    ("postgres://" + "admin:admin@localhost.example.com", "postgres://admin:[REDACTED]@localhost.example.com"),
 ])
 def test_redact_outbound_masks_jwts_and_url_passwords(text, expected):
     assert redact_outbound(text) == expected
@@ -375,6 +378,8 @@ def test_redact_outbound_masks_jwts_and_url_passwords(text, expected):
     f"password={FAKE}", f'client = Client(api_key="{FAKE}")', "postgres://" + "user:password@localhost/db",
     "postgres://" + "postgres:postgres@localhost/db", "docker://alpine:3.19@sha256:ab12", "https://example.com/@me",
     "ssh://git@example.com:22/a", r"http://localhost:8080\nme@example.com",
+    "http://localhost:8080,me@example.com", "wss://h:8080;me@example.com", "postgres://localhost:5432,me@example.com",
+    "postgres://" + "admin:admin@127.0.0.1:5432/db", "postgres://" + "admin:admin@[::1]/db",
     "http://localhost:8080 and me@example.com", "[a](http://h:8080)(mailto:me@example.com)",
 ])
 def test_redact_outbound_keeps_examples_in_replies(text):

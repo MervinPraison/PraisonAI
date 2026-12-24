@@ -342,6 +342,42 @@ def test_every_member_of_an_exception_group_is_checked(name, shape, caplog, regi
     assert registered in str(member) or registered in str(member.__cause__)
 
 
+@pytest.mark.parametrize("shape", ["group", "cause"])
+def test_error_check_time_grows_linearly(shape):
+    import time
+
+    from praisonaiagents._logging import _error_text
+
+    if shape == "group" and sys.version_info < (3, 11):
+        pytest.skip("exception groups")
+
+    def seconds(depth):
+        error = ValueError("innermost")
+        for _ in range(depth):
+            cause = error
+            error = ExceptionGroup("g", [cause]) if shape == "group" else ValueError("outer")  # noqa: F821
+            error.__cause__ = None if shape == "group" else cause
+        start = time.perf_counter()
+        assert "innermost" in _error_text(error)
+        return time.perf_counter() - start
+
+    assert seconds(4000) < 40 * seconds(400) + 0.2
+
+
+def test_all_texts_of_an_error_are_checked(caplog, registered):
+    class Unreadable(Exception):
+        def __str__(self):
+            raise RuntimeError
+
+    noted, syntax = ValueError("a"), SyntaxError("bad", ("f.py", 1, 1, f"x = {registered}"))
+    noted.__notes__ = [f"at {registered}"]
+    for error in (noted, syntax):
+        error.__cause__ = Unreadable()
+        get_logger("log_redaction_test").error("failed", exc_info=error)
+        text = logging.Formatter().format(caplog.records[-1])
+        assert registered not in text and "[REDACTED]" in text
+
+
 @pytest.mark.parametrize("line", ["raise ValueError('plain') if '{0}' else None", "x = '{0}'; y = 1\n    raise ValueError('plain')"])
 def test_a_registered_value_in_a_source_line_is_masked(line, tmp_path, caplog, registered):
     path = tmp_path / "job.py"

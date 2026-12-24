@@ -343,9 +343,22 @@ def _error_tree(error: Optional[BaseException]) -> List[BaseException]:
 def _error_text(error: Optional[BaseException]) -> str:
     """The texts of the whole error tree, without stack frames.
 
-    A formatted traceback leaves out some members of a large or deep group.
+    A formatted traceback leaves out some members of a large or deep group. The
+    ``traceback`` functions also read all errors below the given one, so each
+    error is read here directly: the time grows linearly with the tree.
     """
-    return "".join(line for item in _error_tree(error) for line in traceback.format_exception_only(type(item), item))
+    lines = []
+    for item in _error_tree(error):
+        try:
+            text = str(item)
+        except Exception:  # a traceback shows a fixed text for it
+            text = ""
+        notes = getattr(item, "__notes__", None)
+        lines += [f"{type(item).__module__}.{type(item).__qualname__}: {text}",
+                  *(map(str, notes) if isinstance(notes, (list, tuple)) else [str(notes or "")])]
+        if isinstance(item, SyntaxError):  # printed with the line it is about
+            lines += [str(item.filename or ""), str(item.text or "")]
+    return "\n".join(lines)
 
 
 def _source_text(error: Optional[BaseException]) -> str:

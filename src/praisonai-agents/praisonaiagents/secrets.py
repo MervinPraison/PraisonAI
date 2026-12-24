@@ -381,10 +381,9 @@ def _get_credential_shape_re():
 
 
 # The password of ``scheme://user:password@host``. A match starts at ``://`` and
-# never crosses a ``/``. A port in running text and an image tag do not match.
-_URL_PASSWORD_PATTERN = (
-    r"""(://([^\s/?#:@"'`<>\[\]]*):)(?!\d{1,5}[),;|\\*])([^\s/?#"'`<>\[\]]+)(?=@(?!sha256:))"""
-)
+# never crosses a ``/``. An image tag does not match.
+_URL_PASSWORD_PATTERN = r"""(://([^\s/?#:@"'`<>\[\]]*):)([^\s/?#"'`<>\[\]]+)(?=@(?!sha256:))"""
+_LOCAL_HOST_PATTERN = r"(?i)(?:localhost|127\.0\.0\.1|\[::1\])(?![\w-]|\.\w)"
 
 # ``name=value`` / ``"name": "value"`` where the name ENDS in a credential word,
 # so ``max_tokens`` and ``token_count`` do not match. A quoted value runs to its
@@ -442,8 +441,20 @@ def _follows_a_string(match, group: str) -> bool:
 
 
 def _mask_url_password(match) -> str:
-    # ``postgres:postgres`` and the like are the defaults of examples.
-    return match[0] if match[3] == match[2] or _is_placeholder(match[3]) else match[1] + _REDACTED
+    import re
+
+    user, password, text = match[2], match[3], match.string
+    # ``postgres:postgres@localhost`` and the like are the defaults of examples.
+    if _is_placeholder(password) or (
+            password == user and re.compile(_LOCAL_HOST_PATTERN).match(text, match.end() + 1)):
+        return match[0]
+    # ``http://host:8080,me@example.com``: a port in running text. Other schemes than
+    # web ones have a password there, unless a local host stands before the port.
+    if re.match(r"\d{1,5}[),;|\\*]", password) and (
+            re.search(r"(?i)(?:https?|wss?)\Z", text[max(0, match.start() - 5):match.start()])
+            or re.fullmatch(_LOCAL_HOST_PATTERN, user)):
+        return match[0]
+    return match[1] + _REDACTED
 
 
 def _mask_assignment(match) -> str:

@@ -273,3 +273,32 @@ def test_custom_patterns_apply_to_lists_that_are_readable_by_default():
     assert redact_content(content, [rule]) == masked
     # The default patterns still leave such lists readable when a rule is added to them.
     assert redact_content(content, [*DEFAULT_SECRET_PATTERNS, rule]) == masked
+
+
+@pytest.mark.parametrize("patterns", [
+    [r'"from": [\s\S]*?"to": "\w+', r'"to": "\w+'], [r'"to": "\w+', r'"from": [\s\S]*?"to": "\w+'],
+])
+def test_one_mask_does_not_hide_a_match_of_another_pattern(patterns):
+    content = {"from": "alpha", "to": "omega", "id": 1}
+    assert redact_content(content, patterns) == {"from": "[REDACTED]", "to": "[REDACTED]", "id": 1}
+    assert redact_content(json.dumps(content), patterns) == '{[REDACTED]", "id": 1}'
+    assert redact_content({"from": GHO, "to": GHO}, [r'"from": "gho_\w+", "to": "gho', r'"to": "\w+']) == {
+        "from": "[REDACTED]", "to": "[REDACTED]"}
+
+
+def test_masks_of_one_value_are_combined():
+    content = {"note": f"for ACCT-12 see {GHO} or \u00e9", "pin": [f"{GHO} 1"]}
+    assert redact_content(content, [r"ACCT-\d+", r'"note": "for']) == {
+        "note": "[REDACTED]", "pin": ["[REDACTED] 1"]}
+    assert redact_content(content, [r"ACCT-\d+"])["note"] == "for [REDACTED] see [REDACTED] or \u00e9"
+
+
+def test_a_registered_value_that_is_json_is_masked(monkeypatch):
+    value = json.dumps({"credential": FAKE, "zone": 7})
+    monkeypatch.setattr("praisonaiagents.secrets._redaction_values", {value, '{"' + FAKE + '": null}'})
+    expected = {"credential": "[REDACTED]", "zone": "[REDACTED]"}
+    assert json.loads(redact_content(value)) == expected
+    assert json.loads(redact_content(f'{{"a": [{value}], "id": 1}}')) == {"a": [expected], "id": 1}
+    assert json.loads(redact_content({"out": value, "id": 1})["out"]) == expected
+    assert redact_content('[{"' + FAKE + '": null}, 1]') == '["[REDACTED]", 1]'
+    assert redact_content({"out": value}, [r"\d{9}"]) == {"out": "[REDACTED]"}

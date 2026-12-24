@@ -30,6 +30,7 @@ import re
 import json
 import time
 import hashlib
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Protocol, Sequence, Union, runtime_checkable
 
@@ -532,18 +533,20 @@ def _mask_tokens(text: str, mask_text: Any, keys: bool) -> str:
     return _JSON_TOKEN.sub(token, text)
 
 
-def _mask_fields(text: str, mask_field: Any) -> str:
+def _mask_fields(text: str, values: str, mask_field: Any) -> str:
     """Apply ``mask_field`` to each value of a JSON text together with its key.
 
+    ``values`` is the text after :func:`_mask_tokens`, whose masks are kept.
     The items of a list count as values of the list's key; ``mask_field`` is told
     when that key is one of a list that is readable by default.
     """
     key, readable = "", False  # the key of the next value, and whether that is an item of a readable list
     outer: List[Any] = []  # the same for the open lists and objects
+    parts = _JSON_PART.finditer(values)
 
     def part(match: "re.Match") -> str:
         nonlocal key, readable
-        raw = match[0]
+        raw, masked = match[0], next(parts)[0]
         if raw in ("[", "{"):
             outer.append((key, readable))
             if raw == "{":
@@ -554,14 +557,41 @@ def _mask_fields(text: str, mask_field: Any) -> str:
         elif _is_key(text, match):
             key, readable = raw, False
         elif key and raw != '""' and raw not in _CONSTANTS:
-            return mask_field(key, raw, readable)
-        return raw
+            return mask_field(key, raw, masked, readable)
+        return masked
 
     return _JSON_PART.sub(part, text)
 
 
-def _mask_matches(text: str, compiled: Sequence["re.Pattern"]) -> str:
+def _hidden_spans(raw: str, masked: str) -> Optional[List[Any]]:
+    """The spans of ``raw`` that ``masked`` does not show, or None if that is not clear."""
+    spans, position = [], 0
+    pieces = masked.split(_MASK)
+    for number, piece in enumerate(pieces):
+        start = len(raw) - len(piece) if number == len(pieces) - 1 else raw.find(piece, position)
+        if start < position or not raw.startswith(piece, start) or (number == 0 and start):
+            return None
+        if number:
+            spans.append((position, start))
+        position = start + len(piece)
+    return spans
+
+
+def _mask_spans(text: str, spans: Sequence[Any]) -> str:
+    """The text with each span, or run of overlapping spans, replaced by the mask."""
+    pieces, position = [], 0
+    for start, end in sorted(spans):
+        if start >= position:
+            pieces += [text[position:start], _MASK]
+        position = max(position, end)
+    return "".join(pieces) + text[position:]
+
+
+def _mask_matches(text: str, compiled: Sequence["re.Pattern"], masked: Optional[str] = None) -> str:
     """Mask the pattern matches in a JSON text, which stays valid JSON.
+
+    ``masked`` is a copy of the text with some values masked already; they are
+    masked in the result, too.
 
     A match inside one string is replaced. A match that also covers a key, the
     quotes or a neighbour masks each value it touches as a whole; a key is
@@ -569,6 +599,26 @@ def _mask_matches(text: str, compiled: Sequence["re.Pattern"]) -> str:
     """
     tokens: List[Any] = []
     hits: Dict[int, List[Any]] = {}  # token index -> matched spans
+    ready: Dict[int, str] = {}  # token index -> the value as ``masked`` has it
+    hidden: Dict[int, List[Any]] = {}  # token index -> the spans that ``masked`` does not show
+    if masked not in (None, text):
+        tokens = list(_JSON_TOKEN.finditer(text))
+        for i, match in enumerate(_JSON_TOKEN.finditer(masked)):
+            raw, first = tokens[i][0], tokens[i].start()
+            if match[0] != raw:
+                spans = _hidden_spans(raw, match[0]) if raw[0] == '"' else None
+                spans = [(0, len(raw))] if spans is None else spans
+                hidden[i] = [(first + start, first + end) for start, end in spans]
+                hits[i], ready[i] = list(hidden[i]), match[0]
+
+    def is_hidden(i: int, start: int, end: int) -> bool:
+        """Whether ``masked`` hides all that the match covers inside the quotes of the value."""
+        first, last = tokens[i].span()
+        quote = int(text[first] == '"')
+        spans = hidden.get(i, [])
+        at = bisect_right(spans, (max(start, first + quote), len(text)))
+        return at > 0 and spans[at - 1][1] >= min(end, last - quote)
+
     for regex in compiled:
         index = 0
         for match in regex.finditer(text):
@@ -583,30 +633,32 @@ def _mask_matches(text: str, compiled: Sequence["re.Pattern"]) -> str:
                 last += 1
             touched = range(index, last)
             values = [i for i in touched if not _is_key(text, tokens[i])]
+            if len(touched) == 1 and is_hidden(index, start, end):
+                continue
             for i in values or touched:
+                ready.pop(i, None)
                 hits.setdefault(i, []).append((start, end))
 
     parts, done = [], 0
     for i in sorted(hits):
         raw, (first, last) = tokens[i][0], tokens[i].span()
+        if i in ready:
+            parts += [text[done:first], ready[i]]
+            done = last
+            continue
         quote = int(raw[0] == '"')
         spans = [s for s in sorted(hits[i]) if s[0] < last - quote and s[1] > first + quote]
         if not spans or raw in _CONSTANTS:
             continue
-        masked = json.dumps(_MASK)
+        value = json.dumps(_MASK)
         if quote and all(first < start and end < last for start, end in spans):
-            pieces, position = [], first
-            for start, end in spans:
-                if start >= position:
-                    pieces += [text[position:start], _MASK]
-                position = max(position, end)
-            inner = "".join(pieces) + text[position:last]
+            inner = _mask_spans(raw, [(start - first, end - first) for start, end in spans])
             try:
                 json.loads(inner)
-                masked = inner
+                value = inner
             except ValueError:
                 pass  # the match cuts an escape such as \n in two
-        parts += [text[done:first], masked]
+        parts += [text[done:first], value]
         done = last
     return "".join(parts) + text[done:]
 
@@ -630,14 +682,16 @@ def redact_content(content: Any, patterns: Optional[Sequence[str]] = None) -> An
     ``patterns`` replaces :data:`DEFAULT_SECRET_PATTERNS`; the credential shapes
     of :func:`praisonaiagents.secrets.redact_outbound` always apply, and with the
     default patterns its assignments too. Structured content is masked in its
-    serialized form, so nesting depth does not matter: first each decoded value,
-    then each value and list item with its key, then the JSON text itself, where
-    a pattern also sees keys, quotes and escapes, and last each decoded key. The
-    result is the JSON data, or ``content`` itself if there was nothing to mask.
+    serialized form, so nesting depth does not matter: each decoded value, each
+    value and list item with its key, and the JSON text itself, where a pattern
+    also sees keys, quotes and escapes. Custom patterns and registered values are
+    looked up in the original text each time, so that one mask does not hide a
+    match of another. Decoded keys come last. The result is the JSON data, or
+    ``content`` itself if there was nothing to mask.
     With the default patterns, JSON held as text is masked in the same way.
     Content that is itself bytes is returned as it is.
     """
-    from ..secrets import redact_outbound
+    from ..secrets import _redaction_values, redact_outbound
 
     compiled, own = [], []  # ``own``: those that are not default patterns
     for pattern in DEFAULT_SECRET_PATTERNS if patterns is None else patterns:
@@ -651,31 +705,46 @@ def redact_content(content: Any, patterns: Optional[Sequence[str]] = None) -> An
     custom = patterns is not None and tuple(patterns) != DEFAULT_SECRET_PATTERNS
     secret_keys: Dict[str, bool] = {}  # keys repeat across rows
 
+    def registered(text: str) -> List[str]:
+        """The registered values in the text that can reach over more than one JSON value."""
+        return [value for value in _redaction_values.copy() if value in text and re.search(r'[\[\]{}:,"]', value)]
+
     def mask_json(text: str) -> str:
-        masked = _mask_fields(_mask_tokens(text, mask_text, keys=False), mask_field)
-        return _mask_tokens(_mask_matches(masked, compiled), mask_text, keys=True)
+        rules = [re.compile(re.escape(value)) for value in registered(text)] + (compiled if custom else [])
+        masked = _mask_fields(text, _mask_tokens(text, mask_text, keys=False), mask_field)
+        masked = _mask_matches(text, rules, masked)
+        if not custom:  # these keep a value that is masked already
+            masked = _mask_matches(masked, compiled)
+        return _mask_tokens(masked, mask_text, keys=True)
 
     def mask_text(value: str) -> str:
         if not custom and value.lstrip()[:1] in ("{", "["):
             try:
                 json.loads(value)
-                return mask_json(value)  # JSON held as text stays JSON
+                masked = mask_json(value)  # JSON held as text stays JSON
+                for secret in registered(masked):  # one without a value to mask, such as {"name": null}
+                    masked = masked.replace(secret, json.dumps(_MASK))
+                return masked
             except (ValueError, RecursionError):
                 pass
-        value = redact_outbound(value, assignments=not custom)
+        if custom:
+            spans = [m.span() for regex in compiled for m in regex.finditer(value) if m[0] and not _in_mask(m)]
+            return _mask_spans(value, spans + (_hidden_spans(value, redact_outbound(value)) or []))
+        value = redact_outbound(value, assignments=True)
         for regex in compiled:
             value = regex.sub(lambda m: m[0] if _in_mask(m) else _MASK, value)
         return value
 
-    def mask_field(key: str, raw: str, readable: bool) -> str:
+    def mask_field(key: str, raw: str, masked: str, readable: bool) -> str:
         if custom:
-            return _JSON_TOKEN.findall(_mask_matches(f"{key}: {raw}", own if readable else compiled))[-1]
+            rules = own if readable else compiled
+            return _JSON_TOKEN.findall(_mask_matches(f"{key}: {raw}", rules, f"{key}: {masked}"))[-1]
         if readable:
-            return raw
+            return masked
         if key not in secret_keys:
             probe = '"Xx0Xx0Xx0"'
             secret_keys[key] = not redact_outbound(f"{key}: {probe}", assignments=True).endswith(probe)
-        return json.dumps(_MASK) if secret_keys[key] else raw
+        return json.dumps(_MASK) if secret_keys[key] else masked
 
     if isinstance(content, bytes):
         return content
