@@ -1,6 +1,7 @@
 """A turn cut by its time limit is over: nothing runs it again or keeps a request open."""
 import asyncio
 import json
+import threading
 import time
 
 import pytest
@@ -165,7 +166,7 @@ def test_an_abandoned_worker_sends_nothing_after_the_turn_returned():
         chat_mixin._sending_for.reset(bound)
 
 
-def test_background_work_does_not_inherit_the_limit():
+def test_background_work_does_not_inherit_the_limit(server):
     from praisonaiagents.background import BackgroundRunner
 
     async def main():
@@ -180,3 +181,221 @@ def test_background_work_does_not_inherit_the_limit():
             turn_limit.run_deadline.reset(bound)
 
     assert asyncio.run(main()) is None
+
+    # Nor the cancel token: a job may use its agent's tools after that turn ended.
+    from praisonaiagents.agent import chat_mixin
+
+    def ping():
+        """Ping."""
+        return "pong"
+
+    async def job():
+        token = Token()
+        token._event.set()
+        turn = chat_mixin._enter_turn(agent, token)
+        try:
+            task = await BackgroundRunner().submit(lambda: agent.execute_tool("ping", {}))
+            await task._future
+            return task.result
+        finally:
+            chat_mixin._exit_turn(agent, turn)
+
+    agent = make(server, "native", tools=[ping])
+    assert asyncio.run(job()) == "pong"
+
+
+# Other callers of an agent that ran out of time.
+
+@pytest.mark.parametrize("pick", ["factory", "resolver"])
+@routes
+def test_a_subagent_out_of_time_fails_once(server, script, route, pick):
+    from praisonaiagents.tools.subagent_tool import create_subagent_tool
+    target, charged, _ = _charging_agent(server, route)
+    options = {"agent_factory": lambda **_: target} if pick == "factory" else {"agent_resolver": lambda name: target}
+    spawn = create_subagent_tool(**options)["function"]
+    source = make(server, route, tools=[spawn])
+    seen = []
+
+    def decide(tools, results):
+        if "spawn_subagent" not in tools:
+            return _slow_after_charge(server, tools, results)
+        seen.extend(results)
+        return ("done", None) if results else (None, "spawn_subagent")
+
+    script(decide)
+    outcome = source._execute_tool_with_circuit_breaker("spawn_subagent", {"task": "go", "agent_name": "t"})
+    assert (outcome["success"], len(charged)) == (False, 1)
+    assert "timeout" in outcome["error"]
+
+
+@pytest.mark.parametrize("run", ["execute", "aexecute"])
+@routes
+def test_a_managed_workflow_step_out_of_time_fails_once(server, script, tmp_path, route, run):
+    from praisonaiagents.workflows import Task, Workflow, WorkflowManager
+    agent, charged, _ = _charging_agent(server, route)
+    script(lambda tools, results: _slow_after_charge(server, tools, results))
+    manager = WorkflowManager(workspace_path=str(tmp_path))
+    manager._workflows["w"], manager._loaded = Workflow(name="w", steps=[Task(name="s", action="go")]), True
+    result = getattr(manager, run)("w", default_agent=agent)
+    result = asyncio.run(result) if run == "aexecute" else result
+    assert (result["success"], len(charged)) == (False, 1)
+    assert "timeout" in str(result)
+
+
+def test_a_handoff_answer_counts_even_if_the_caller_wakes_late(server, monkeypatch):
+    """Dropping it would report a timeout, which is retried although the target has done its work."""
+    from praisonaiagents.agent.handoff import Handoff, HandoffConfig
+    target, source = make(server, "native"), make(server, "native")
+    join = threading.Thread.join
+
+    def late(self, timeout=None):
+        join(self, 30 if self.name.startswith("handoff-") else timeout)
+        if self.name.startswith("handoff-"):
+            time.sleep(1)
+
+    monkeypatch.setattr(threading.Thread, "join", late)
+    target.chat = lambda *args, **kwargs: "answer"
+    result = Handoff(target, config=HandoffConfig(timeout_seconds=1)).execute_programmatic(source, "go")
+    assert (result.success, result.response) == (True, "answer")
+
+
+# Nothing stays open or running after a stop.
+
+def test_a_litellm_async_stream_is_really_closed(server):
+    import litellm
+
+    async def main():
+        cut = []
+
+        def check():
+            if cut:
+                raise InterruptedError("timeout")
+
+        source = await litellm.acompletion(
+            model="openai/local-model", messages=[{"role": "user", "content": "x"}], stream=True,
+            api_base=server.url, api_key="sk-test")
+        connection = source.completion_stream.response
+        stream = turn_limit.LimitedStream(check, source)
+        await stream.__anext__()
+        assert not connection.is_closed
+        cut.append(1)
+        with pytest.raises(InterruptedError):
+            await stream.__anext__()
+        assert connection.is_closed
+
+    server.mode = "drip"
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("how", ["ignores the cancel", "finishes as the task is cancelled"])
+def test_a_stream_opened_as_the_turn_stops_is_closed(how):
+    async def main():
+        source, opened = _Stream(), asyncio.Event()
+
+        async def create():
+            try:
+                await opened.wait()
+            except asyncio.CancelledError:
+                pass
+            return source
+
+        def check():
+            if stop:
+                raise InterruptedError("timeout")
+
+        stop = []
+        request = asyncio.ensure_future(turn_limit.acall(check, create()))
+        await asyncio.sleep(0.01)
+        if how == "ignores the cancel":
+            stop.append(1)
+        else:
+            opened.set()
+            await asyncio.sleep(0)
+            request.cancel()
+        with pytest.raises((InterruptedError, asyncio.CancelledError)):
+            await request
+        assert source.closed == 1
+
+    asyncio.run(main())
+
+
+def test_a_sync_stream_that_fails_is_closed():
+    closed = []
+
+    class Broken:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise ValueError("broken")
+
+        def close(self):
+            closed.append(1)
+
+    stream = turn_limit.LimitedStream(lambda: None, Broken())
+    with pytest.raises(ValueError):
+        next(stream)
+    assert closed == [1]
+    assert list(stream) == []
+
+
+def test_a_stopped_retry_wait_leaves_no_thread():
+    from praisonaiagents.llm.llm import LLM, _AgentRequestCancelled, _bind_agent_request_limiter
+    llm, before, sent = LLM(model="openai/local-model"), set(threading.enumerate()), []
+    llm._unreachable_retry_delay = lambda error, state: state.setdefault("n", 1) and 30
+
+    def provider(**params):
+        sent.append(1)
+        raise ConnectionError("refused")
+
+    with _bind_agent_request_limiter(llm, None, Token().later()), pytest.raises(_AgentRequestCancelled):
+        llm._call_with_retry(provider, messages=[])
+    assert sent == [1]
+    time.sleep(0.1)  # the thread that sent the request ends by itself
+    assert not [t for t in set(threading.enumerate()) - before if t.name == "turn-step"]
+
+
+# Limits at the edges.
+
+@pytest.mark.parametrize("route", ["native", "litellm"])
+@pytest.mark.parametrize("limit", [float("inf"), 1e12])
+def test_a_limit_beyond_any_wait_is_no_limit(server, route, limit):
+    def ping():
+        """Ping."""
+        return "pong"
+
+    agent = make(server, route, tools=[ping])
+    agent.max_execution_time = limit
+    assert agent.execute_tool("ping", {}) == "pong"
+    assert agent.chat("go") == "late"
+    bound = turn_limit.run_deadline.set(time.monotonic() + limit)
+    try:
+        assert agent.execute_tool("ping", {}) == "pong"
+    finally:
+        turn_limit.run_deadline.reset(bound)
+
+
+def test_a_tool_that_queued_gets_only_the_time_that_is_left(server):
+    """Waiting for a free worker used to restart the turn's limit."""
+    from praisonaiagents.agent import tool_execution
+    release, busy = threading.Event(), tool_execution._TOOL_POOL_MAX_WORKERS
+
+    def hang():
+        """Hang."""
+        release.wait(30)
+
+    agent = make(server, "native", tools=[hang])
+    queue_done = threading.Event()
+    for _ in range(busy):
+        agent._submit_to_tool_pool(queue_done.wait, 30)
+    threading.Timer(1.8, queue_done.set).start()
+    bound = turn_limit.run_deadline.set(time.monotonic() + 2)
+    started = time.monotonic()
+    try:
+        result = agent.execute_tool("hang", {})
+        elapsed = time.monotonic() - started
+    finally:
+        turn_limit.run_deadline.reset(bound)
+        release.set()
+    assert "timed out" in result["error"]
+    assert elapsed < 3  # 3.8 if the limit starts again
