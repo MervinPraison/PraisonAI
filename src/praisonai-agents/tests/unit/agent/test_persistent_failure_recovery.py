@@ -28,6 +28,8 @@ FAST = {"base_delay": 0.001, "max_delay": 0.002, "max_retries": 3}
 OVERFLOW = {"message": "This model's maximum context length is 8192 tokens.",
             "type": "invalid_request_error", "code": "context_length_exceeded"}
 NO_CREDIT = {"message": "You exceeded your current quota.", "type": "insufficient_quota", "code": "insufficient_quota"}
+NOT_CHAT = {"message": "This is not a chat model and thus not supported in the v1/chat/completions endpoint.",
+            "type": "invalid_request_error", "param": "model", "code": None}
 CALL_PAY = {"role": "assistant", "content": None, "tool_calls": [
     {"index": 0, "id": "c1", "type": "function", "function": {"name": "pay", "arguments": "{}"}}]}
 
@@ -61,6 +63,13 @@ def llm(monkeypatch, tmp_path):
                 code, payload = 400, {"error": OVERFLOW}
             elif reply is NO_CREDIT:
                 code, payload = 429, {"error": NO_CREDIT}
+            elif reply is NOT_CHAT:
+                code, payload = 404, {"error": NOT_CHAT}
+            elif "input" in body:
+                payload = {"id": "r", "object": "response", "created_at": 1, "model": body["model"], "status": "completed",
+                           "output": [{"type": "message", "id": "m", "role": "assistant", "status": "completed",
+                                       "content": [{"type": "output_text", "text": reply, "annotations": []}]}],
+                           "parallel_tool_calls": True, "tool_choice": "auto", "tools": []}
             else:
                 message = reply if isinstance(reply, dict) else {"role": "assistant", "content": reply}
                 finish = "tool_calls" if message.get("tool_calls") else "stop"
@@ -242,7 +251,7 @@ def test_a_failure_longer_than_the_sdk_retries_recovers_after_a_tool(llm, defaul
 
 @MODES
 def test_agent_backoff_follows_the_fast_path_too(llm, monkeypatch, mode):
-    """PRAISONAI_NATIVE=1 keeps its own response views in the messages; the later tries still send them."""
+    """PRAISONAI_NATIVE=1 keeps its own response views in the messages; the later tries use the same transport."""
     from praisonaiagents.llm._fast_client import AsyncFastOpenAIClient
     from praisonaiagents.llm._fast_views import FastView
 
@@ -258,7 +267,29 @@ def test_agent_backoff_follows_the_fast_path_too(llm, monkeypatch, mode):
     llm.answer = lambda n, body: (429 if n < 5 else "done") if _after_tool(body) else CALL_PAY
     agent, paid = _paying_agent()
     assert _ask(agent, mode) == "done"
-    assert (paid, len(llm.bodies), fast) == ([1], 5, [False, True])
+    assert (paid, len(llm.bodies), fast) == ([1], 5, [False, True, True, True])
+
+
+@pytest.mark.parametrize("wrapped, requests", [(False, 6), (True, 12)], ids=["plain", "traced"])
+def test_agent_backoff_with_a_client_the_user_passed_in(llm, default_sdk_retries, wrapped, requests):
+    """Its quick retries run once too, unless its method was replaced: a tracer must see every try."""
+    from openai import AsyncOpenAI
+
+    llm.answer = lambda n, body: 500 if _after_tool(body) else CALL_PAY
+    agent, paid = _paying_agent()
+    client, traced = AsyncOpenAI(), []
+    if wrapped:
+        create = client.chat.completions.create
+
+        async def trace(**params):
+            traced.append(1)
+            return await create(**params)
+
+        client.chat.completions.create = trace
+    agent._openai_client._async_client = client
+    assert _ask(agent, "async") is None
+    assert (paid, len(llm.bodies) - 1) == ([1], requests)
+    assert len(traced) == (1 + 1 + FAST["max_retries"] if wrapped else 0)
 
 
 @pytest.mark.parametrize("refusal", [401, NO_CREDIT], ids=["key", "credit"])
@@ -281,6 +312,45 @@ def test_failed_responses_request_tries_chat_completions_before_waiting(llm, mon
     assert _ask(agent, mode) is None
     assert paid == [1]
     assert ["input" in body for body in llm.bodies[1:]] == [True] + [False] * (1 + FAST["max_retries"])
+
+
+def _responses_only(llm, monkeypatch, after_tool):
+    """A model that Chat Completions refuses, from the request after the tool on."""
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    monkeypatch.setattr(OpenAIClient, "_use_responses_api", lambda self, model: bool(llm.bodies))
+    llm.answer = lambda n, body: CALL_PAY if n == 1 else after_tool(n) if "input" in body else NOT_CHAT
+
+
+@ALL_MODES
+def test_responses_only_model_waits_on_the_responses_api_after_a_tool(llm, monkeypatch, mode):
+    _responses_only(llm, monkeypatch, lambda n: 429 if n < 5 else "done")
+    agent, paid = _paying_agent()
+    assert _ask(agent, mode) == "done"
+    assert paid == [1]
+    assert ["input" in body for body in llm.bodies] == [False, True, False, True, True]
+
+
+@ALL_MODES
+def test_responses_only_model_reports_the_rate_limit_when_it_gives_up(
+        llm, monkeypatch, caplog, default_sdk_retries, mode):
+    _responses_only(llm, monkeypatch, lambda n: 429)
+    agent, paid = _paying_agent()
+    assert _ask(agent, mode) is None
+    assert "mock 429" in caplog.text and "not a chat model" not in caplog.text
+    assert paid == [1]
+    assert ["input" in body for body in llm.bodies[1:]] == (
+        [True] * (1 + default_sdk_retries) + [False] + [True] * FAST["max_retries"])
+
+
+@pytest.mark.parametrize("refusal, retry", [(404, FAST), (429, False)], ids=["permanent", "retry-off"])
+@MODES
+def test_responses_only_model_does_not_wait_for_nothing(llm, monkeypatch, mode, refusal, retry):
+    _responses_only(llm, monkeypatch, lambda n: refusal)
+    agent, paid = _paying_agent(retry=retry)
+    with pytest.raises(LLMError, match="not a chat model"):
+        _ask(agent, mode)
+    assert (paid, len(llm.bodies)) == ([1], 3)
 
 
 def test_retry_false_sends_the_next_request_once(llm):
