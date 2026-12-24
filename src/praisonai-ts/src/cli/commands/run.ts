@@ -55,8 +55,13 @@ export async function execute(args: string[], options: RunOptions): Promise<void
       verbose: config.verbose
     });
 
-    // Execute task
-    const result = await agent.start(task);
+    // Execute task. Pretty output shows the answer while it arrives.
+    let shown = false;
+    const show = (token: string) => {
+      shown = true;
+      process.stdout.write(token);
+    };
+    const result = await agent.start(task, undefined, outputFormat === 'pretty' ? show : undefined);
 
     const duration = Date.now() - startTime;
 
@@ -73,11 +78,7 @@ export async function execute(args: string[], options: RunOptions): Promise<void
         }
       ));
     } else {
-      if (typeof result === 'string') {
-        console.log(result);
-      } else {
-        console.log(JSON.stringify(result, null, 2));
-      }
+      console.log(shown ? '' : result);
     }
 
   } catch (error) {
