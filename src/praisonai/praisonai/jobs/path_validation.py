@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 from typing import Optional
 
@@ -27,7 +28,17 @@ def validate_agent_file_path(agent_file: Optional[str]) -> Optional[str]:
         agent_file if os.path.isabs(agent_file) else os.path.join(os.getcwd(), agent_file)
     )
     try:
-        resolve_inside(root, candidate, expand=False)
+        if "expand" in inspect.signature(resolve_inside).parameters:
+            resolve_inside(root, candidate, expand=False)
+        else:
+            # SDK releases the wrapper still allows predate expand=False;
+            # judge the literal pathname directly instead of crashing.
+            resolved = os.path.realpath(candidate)
+            root_resolved = os.path.realpath(os.path.abspath(root))
+            if resolved != root_resolved and not resolved.startswith(
+                root_resolved.rstrip(os.sep) + os.sep
+            ):
+                raise ValueError("agent_file escapes the jobs root")
     except ValueError:
         root_resolved = os.path.realpath(os.path.abspath(root))
         raise ValueError(

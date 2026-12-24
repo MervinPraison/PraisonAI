@@ -182,3 +182,26 @@ def test_praisonai_workspace_still_sets_the_root(tools_box, monkeypatch):
 
     monkeypatch.setenv("PRAISONAI_WORKSPACE", str(tools_box["outside"]))
     assert MARKER in str(glob_files("*.py", directory=str(tools_box["outside"])))
+
+
+def test_jobs_agent_file_with_older_sdk_without_expand(box, monkeypatch):
+    # Wrapper installs may carry an SDK whose resolve_inside has no expand
+    # keyword; submission must still judge the literal pathname, not crash.
+    import sys
+    import types
+
+    stub = types.ModuleType("praisonaiagents.tools.path_safety")
+
+    def old_resolve_inside(root, path):
+        raise AssertionError("expand-less SDK helper must not be called")
+
+    stub.resolve_inside = old_resolve_inside
+    monkeypatch.setitem(sys.modules, "praisonaiagents.tools.path_safety", stub)
+
+    from praisonai.jobs.path_validation import validate_agent_file_path
+
+    assert validate_agent_file_path("inside.py") == "inside.py"
+    with pytest.raises(ValueError):
+        validate_agent_file_path(str(box["outside"] / f"{MARKER}.py"))
+    with pytest.raises(ValueError):
+        validate_agent_file_path("link/x.yaml")
