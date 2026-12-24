@@ -28,7 +28,7 @@ import binascii
 import re
 import shlex
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 
 # Operators that separate simple-commands within a compound command.
@@ -943,6 +943,101 @@ def parse_command(cmd: str, *, dialect: str = DIALECT_POSIX) -> List[ShellOp]:
     except Exception:  # noqa: BLE001 - conservative: never weaken a rule on parse failure
         # Any unexpected failure must not weaken the rule: fall back.
         return [_fallback_op(cmd, dialect)]
+
+
+# Commands that move the shell to another directory.
+_CHDIR_COMMANDS = frozenset({"cd", "chdir", "pushd", "set-location", "sl", "push-location"})
+# ``git -C dir``, ``tar --directory=dir``, ``env --chdir dir`` (or a prefix of it).
+_CHDIR_FLAG_RE = re.compile(r"(?:-[A-Za-z]*C|--(?:c|ch|chd|chdi|chdir|dir[a-z]*)(?=$|=))=?(.*)", re.DOTALL)
+_SUDO_CHDIR_FLAG_RE = re.compile(r"-[A-Za-z]*D(.*)", re.DOTALL)
+# Commands whose arguments hold more shell text.
+_TEXT_RUNNERS = _POSIX_SHELLS | {"eval", "trap", "su", "-S", "powershell", "pwsh", "cmd"}
+# Constructs that repeat, reorder or hide a directory change.
+_UNORDERED_WORDS = frozenset(
+    {"while", "until", "for", "select", "function", "eval", "source", "trap", "-execdir", "-okdir"}
+)
+_FUNCTION_RE = re.compile(r"[\w-]+\s*\(\s*\)\s*[{(]")
+_DIR_VARIABLE_RE = re.compile(r"\b(?:HOME|PWD|OLDPWD|CDPATH)=")
+
+
+def runs_shell_text(cmd: str) -> bool:
+    """Return ``True`` if *cmd* starts a POSIX shell, which expands words itself."""
+    try:
+        return any(_basename(w) in _POSIX_SHELLS for w in shlex.split(cmd))
+    except ValueError:
+        return False
+
+
+def chdir_operands(words: List[str]) -> List[Optional[str]]:
+    """Return the directories one simple command moves to, in order.
+
+    ``None`` stands for a directory that cannot be told from the words.
+    """
+    moves: List[Optional[str]] = []
+    sudo = any(_basename(w) in ("sudo", "doas") for w in words)
+    for i, word in enumerate(words):
+        if word.lower() in _CHDIR_COMMANDS:
+            operands: List[str] = []
+            flags, skip = True, False
+            for arg in words[i + 1:]:
+                if skip:
+                    skip = False
+                elif re.match(r"\d*[<>]|&>", arg):
+                    skip = arg[-1] in "<>|&"  # the file is the next word
+                elif flags and arg == "--":
+                    flags = False
+                elif flags and re.match(r"[-+].", arg):
+                    continue
+                else:
+                    operands.append(arg)
+            if len(operands) > 1:
+                moves.append(None)
+            elif operands:
+                moves.append(operands[0])
+            elif word.lower() in ("cd", "chdir"):
+                moves.append("$HOME")
+            continue
+        match = _CHDIR_FLAG_RE.fullmatch(word) or (sudo and _SUDO_CHDIR_FLAG_RE.fullmatch(word))
+        if match:
+            value = match.group(1) or (words[i + 1] if i + 1 < len(words) else "")
+            if value:
+                moves.append(value)
+    return moves
+
+
+def directory_changes(cmd: str, _depth: int = 0) -> Tuple[List[Optional[str]], bool]:
+    """Return the directories *cmd* may move to, and whether their order is unsure.
+
+    Best effort, not a shell: it looks inside ``sh -c``, ``eval`` and
+    substitutions, and reports loops, functions and sourced files as unsure.
+    """
+    if _depth > 8:
+        return [None], True
+    moves: List[Optional[str]] = []
+    unsure = _FUNCTION_RE.search(cmd) is not None
+    nested: List[str] = []
+    for segment in _split_simple_commands(cmd):
+        try:
+            words = shlex.split(segment)
+        except ValueError:
+            words = segment.split()
+        moves += chdir_operands(words)
+        unsure = unsure or words[:1] == ["."] or any(
+            w in _UNORDERED_WORDS or w.startswith(("--wd", "--working-dir")) for w in words
+        )
+        runs_text = False
+        for word in words:
+            if runs_text and re.search(r"[\s;&|()]", word):
+                nested.append(word)
+            runs_text = runs_text or re.sub(r"\.exe$", "", _basename(word)) in _TEXT_RUNNERS
+        nested += _extract_substitutions(segment)
+    for text in nested:
+        inner, inner_unsure = directory_changes(text, _depth + 1)
+        moves += inner
+        unsure = unsure or inner_unsure
+    if moves and _DIR_VARIABLE_RE.search(cmd):
+        moves.append(None)
+    return moves, unsure
 
 
 def _fallback_op(cmd: str, dialect: str = DIALECT_POSIX) -> ShellOp:

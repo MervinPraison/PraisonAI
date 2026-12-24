@@ -13,7 +13,7 @@ from praisonaiagents._logging import get_logger
 import os
 import threading
 from dataclasses import replace
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval
 from .doom_loop import DoomLoopDetector
@@ -107,6 +107,79 @@ def _follow_folders(path: str, base: str) -> str:
         return os.path.join(os.path.realpath(folder), name)
     except (OSError, ValueError):  # the current directory is gone, or a NUL byte
         return posixpath.normpath(path)
+
+
+class _RunDirs:
+    """The directories the parts of one shell command may run in.
+
+    A change of directory may fail or sit in a subshell, so each one adds a
+    directory and none is dropped. A path must be fine from all of them.
+    """
+
+    LIMIT = 32
+
+    def __init__(self, command: str, start: str, root: Optional[str], env: Dict[str, str]):
+        from ..tools.shell_tools import _expandvars
+        from .command_parser import directory_changes
+
+        moves, unsure = directory_changes(command)
+        self.dirs = [start]
+        self.outside: List[str] = []  # where the command moves to
+        self.unknown = bool(moves) and bool(env.get("CDPATH"))
+        self._before: Dict[str, List[str]] = {}
+        if unsure and root:
+            self.dirs.append(root)
+        if not moves:
+            return
+        pwd = env.get("PWD", "")  # a shell keeps the links in it for ``cd ..``
+        if os.path.isabs(pwd) and self._real(pwd) == self._real(start):
+            self.dirs.append(pwd)
+        for value in moves * (2 if unsure else 1):
+            if value == "-":
+                value = env.get("OLDPWD")  # else a directory it was in before
+                if not value:
+                    continue
+            value = _expandvars(value, env) if value else "$"
+            if value.startswith("~"):
+                home = env.get("HOME", "~")
+                value = home + value[1:] if value[1:2] in ("", "/") else os.path.expanduser(value)
+            if re.search(r"[$`*?\[{]|^~", value) or len(self.dirs) > self.LIMIT:
+                self.unknown = True
+                continue
+            before = self._before.setdefault(posixpath.normpath(value), [])
+            before += [d for d in self.dirs if d not in before]
+            for folder in list(self.dirs):
+                # The shell folds ``link/..`` as text, other programs do not.
+                path = os.path.join(folder, value)
+                for new in (posixpath.normpath(path), self._real(path)):
+                    if new not in self.dirs:
+                        self.dirs.append(new)
+                        self.outside.append(new)
+
+    @staticmethod
+    def _real(path: str) -> str:
+        try:
+            return os.path.realpath(path)
+        except (OSError, ValueError):  # the current directory is gone, or a NUL byte
+            return posixpath.normpath(path)
+
+    def for_paths(self, op: Any, paths: List[str]) -> "List[tuple[str, List[str]]]":
+        """Pair each of *op*'s *paths* with the directories it may start from.
+
+        The operand of ``cd`` or ``-C`` starts from where the command was before.
+        """
+        from .command_parser import chdir_operands
+
+        own = [posixpath.normpath(v) for v in chdir_operands([op.executable, *op.args]) if v]
+        pairs = []
+        for path in paths:
+            key = posixpath.normpath(path)
+            if key in own and key in self._before:
+                own.remove(key)
+                pairs.append((path, self._before[key]))
+            else:
+                pairs.append((path, self.dirs))
+        return pairs
 
 
 class PermissionManager:
@@ -468,7 +541,11 @@ class PermissionManager:
         return True
 
     def check(
-        self, target: str, agent_name: Optional[str] = None, cwd: Optional[str] = None
+        self,
+        target: str,
+        agent_name: Optional[str] = None,
+        cwd: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
     ) -> PermissionResult:
         """
         Check permission for a target.
@@ -477,6 +554,7 @@ class PermissionManager:
             target: The target to check (e.g., "bash:rm -rf /tmp")
             agent_name: Optional agent name
             cwd: Directory a shell command runs in (default: the current one)
+            env: Variables a shell command is given on top of the inherited ones
             
         Returns:
             PermissionResult with the decision
@@ -503,10 +581,10 @@ class PermissionManager:
             command = target[len(prefix):]
             if cwd:
                 cwd = os.path.expanduser(cwd)
-            resolved = self._check_resolved_paths(prefix, command, agent, cwd)
+            resolved = self._check_resolved_paths(prefix, command, agent, cwd, env)
             if resolved is not None:
                 return resolved
-            structured = self._check_shell_command(prefix, command, agent, cwd)
+            structured = self._check_shell_command(prefix, command, agent, cwd, env)
             if structured is not None:
                 return structured
             return self._check_flat(target, agent)
@@ -638,7 +716,12 @@ class PermissionManager:
         )
 
     def _check_resolved_paths(
-        self, prefix: str, command: str, agent: Optional[str], cwd: Optional[str] = None
+        self,
+        prefix: str,
+        command: str,
+        agent: Optional[str],
+        cwd: Optional[str] = None,
+        call_env: Optional[Dict[str, str]] = None,
     ) -> Optional[PermissionResult]:
         """Return a deny that applies once the command's paths are resolved.
 
@@ -651,14 +734,21 @@ class PermissionManager:
 
         ``link/..`` is judged twice when the two readings differ: folded as
         text, and as the OS opens it (relative to *cwd*). A deny on either wins.
+
+        *call_env* applies to the command only. A rule keeps the meaning its
+        author gave it, whatever variables the call sets.
         """
         from ..tools.shell_tools import _build_subprocess_env, _expand_arg
         from .command_parser import has_unresolvable_expansion, parse_command
 
-        env = _build_subprocess_env()
+        rule_env = _build_subprocess_env()
+        env = _build_subprocess_env(call_env)
         # Path arguments are only judged against the workspace here when a
         # variable hides them from _check_shell_command.
         check_boundary = self.workspace_root is not None and has_unresolvable_expansion(command)
+        fold_dirs = _RunDirs(command, cwd or ".", self.workspace_root, env).dirs
+        if self.workspace_root is not None:
+            run_dirs = _RunDirs(command, cwd or self.workspace_root, self.workspace_root, env)
 
         def matches(entry: Any, base: Optional[str], *args: Any) -> bool:
             if entry.matches(*args):
@@ -670,13 +760,13 @@ class PermissionManager:
             for word in rest.split(" "):
                 # Resolve only the folders before the first wildcard, so that
                 # ``./*`` never turns into a match-everything ``*``.
-                word = _expand_arg(word, env)
+                word = _expand_arg(word, rule_env)
                 glob = re.search(r"[*?[]", word)
                 cut = word.rfind("/", 0, glob.start()) + 1 if glob else len(word)
                 words.append(word[:cut])
                 globs.append(word[cut:])
             for root in dict.fromkeys((None, base)):
-                resolved = _resolve_shell_words(words, env, root)
+                resolved = _resolve_shell_words(words, rule_env, root)
                 pattern = kind + colon + " ".join(w + g for w, g in zip(resolved, globs))
                 if pattern != entry.pattern and replace(entry, pattern=pattern).matches(*args):
                     return True
@@ -710,11 +800,17 @@ class PermissionManager:
             return None
 
         with self._lock:
+            if self.workspace_root is not None:
+                for ext in self._moved_outside(run_dirs):
+                    if (res := denied(ext, "", None)) is not None:
+                        return res
             for op in parse_command(command):
                 bases: List[Optional[str]] = [None]
                 words = [op.executable, *op.args, *op.write_targets]
-                if any(_folds_to_another_file(w, env, cwd or ".") for w in words):
-                    bases.append(cwd or ".")
+                bases += [
+                    d for d in fold_dirs
+                    if any(_folds_to_another_file(w, env, d) for w in words)
+                ]
                 for base in bases:
                     executable, *args = _resolve_shell_words([op.executable, *op.args], env, base)
                     resolved = replace(
@@ -729,16 +825,15 @@ class PermissionManager:
                         for p, w in zip(resolved.write_targets, op.write_targets)
                     ]
                     if check_boundary:
-                        for path in self._boundary_paths(resolved):
+                        paths = self._boundary_paths(resolved)
+                        for path, dirs in run_dirs.for_paths(resolved, paths):
                             # Not a path: a list such as $PATH, or the separator
                             # in ``awk -F/``.
                             if (f"{os.pathsep}/" in path and not os.path.exists(path)) or (
                                 path == "/" and "/" not in resolved.args
                             ):
                                 continue
-                            ext = self._external_dir_target(path, cwd)
-                            if ext is not None:
-                                targets.append((ext, ""))
+                            targets += [(ext, "") for ext in self._external_dirs(path, dirs)]
                     for target, written in targets:
                         if (res := denied(target, written, base)) is not None:
                             return res
@@ -758,8 +853,27 @@ class PermissionManager:
             paths.append(op.executable)
         return paths
 
+    def _external_dirs(self, path: str, dirs: List[str]) -> List[str]:
+        """Return the distinct ``external_dir:`` targets of *path* from *dirs*."""
+        found = (self._external_dir_target(path, d) for d in dirs)
+        return list(dict.fromkeys(ext for ext in found if ext is not None))
+
+    def _moved_outside(self, run_dirs: _RunDirs) -> List[str]:
+        """Return the targets for the directories a command moves to."""
+        found = []
+        for folder in run_dirs.outside:
+            found += self._external_dirs(os.path.join(folder, "_"), [folder])
+        if run_dirs.unknown:
+            found.append("external_dir:(unknown directory)/*")
+        return list(dict.fromkeys(found))
+
     def _check_shell_command(
-        self, prefix: str, command: str, agent: Optional[str], cwd: Optional[str] = None
+        self,
+        prefix: str,
+        command: str,
+        agent: Optional[str],
+        cwd: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
     ) -> Optional[PermissionResult]:
         """Command-structure-aware check for a shell command target.
 
@@ -824,6 +938,12 @@ class PermissionManager:
 
         # Build the list of sub-targets to evaluate.
         sub_targets: List[str] = []
+        if self.workspace_root is not None:
+            from ..tools.shell_tools import _build_subprocess_env
+
+            run_dirs = _RunDirs(
+                command, cwd or self.workspace_root, self.workspace_root, _build_subprocess_env(env)
+            )
         for op in ops:
             cmd_str = op.command_string
             if cmd_str:
@@ -834,10 +954,14 @@ class PermissionManager:
             # resolves outside the workspace root gets a distinct
             # ``external_dir:`` sub-target (default ``ask``).
             if self.workspace_root is not None:
-                for path in self._boundary_paths(op):
-                    ext = self._external_dir_target(path, cwd)
-                    if ext is not None:
-                        sub_targets.append(ext)
+                for path, dirs in run_dirs.for_paths(op, self._boundary_paths(op)):
+                    sub_targets += self._external_dirs(path, dirs)
+        if self.workspace_root is not None:
+            # ``cd /x/y`` above already asks for ``external_dir:/x/*``.
+            sub_targets += [
+                ext for ext in self._moved_outside(run_dirs)
+                if not any(fnmatch.fnmatch(ext, t) for t in sub_targets if t.startswith("external_dir:"))
+            ]
 
         # No structured decomposition possible, or it collapses to exactly the
         # original target — defer to the existing flat matcher.
@@ -919,8 +1043,46 @@ class PermissionManager:
             )
             return fail_closed
 
+    def is_call_denied(
+        self,
+        targets: Sequence[str],
+        agent_name: Optional[str] = None,
+        also: Sequence[str] = (),
+        cwd: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
+    ) -> bool:
+        """Return ``True`` if any target of one tool call is denied.
+
+        *also* holds other readings of the same call, such as its command with
+        variables expanded; *cwd* itself is one more. Each of them starts from
+        the same one-time decisions as *targets*, so a ``once`` grant covers
+        the call instead of being used up by the first check, and is gone after.
+        """
+        if cwd:
+            # A name inside it, so the target is ``external_dir:<cwd>/*``.
+            ext = self._external_dir_target(os.path.join(cwd, "_"))
+            also = [*([ext] if ext else []), *also]
+        with self._lock:
+            start = list(self._approvals)
+            used: List[PersistentApproval] = []
+            denied = False
+            for target in also:
+                denied = self.is_denied(target, agent_name, cwd, env)
+                used += [a for a in start if not any(a is b for b in self._approvals)]
+                self._approvals = list(start)
+                if denied:
+                    break
+            denied = denied or any(self.is_denied(t, agent_name, cwd, env) for t in targets)
+            if used:
+                self._approvals = [a for a in self._approvals if not any(a is u for u in used)]
+            return denied
+
     def is_denied(
-        self, tool_name: str, agent_name: Optional[str] = None, cwd: Optional[str] = None
+        self,
+        tool_name: str,
+        agent_name: Optional[str] = None,
+        cwd: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
     ) -> bool:
         """Return ``True`` if *tool_name* resolves to a hard ``deny``.
 
@@ -940,6 +1102,7 @@ class PermissionManager:
             tool_name: The tool name to evaluate (native or MCP-namespaced).
             agent_name: Optional agent name for per-agent rule filtering.
             cwd: Directory a shell command runs in (default: the current one).
+            env: Variables a shell command is given on top of the inherited ones.
 
         Returns:
             ``True`` only when a matching rule/approval yields ``DENY``.
@@ -948,7 +1111,7 @@ class PermissionManager:
             return False
         for target in (tool_name, f"tool:{tool_name}"):
             try:
-                result = self.check(target, agent_name, cwd)
+                result = self.check(target, agent_name, cwd, env)
             except Exception as e:  # noqa: BLE001
                 logger.warning(
                     "Permission check failed for tool '%s' (target '%s'): %s. "

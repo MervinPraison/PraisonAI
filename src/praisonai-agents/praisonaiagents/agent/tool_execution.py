@@ -6,6 +6,7 @@ cost tracking, and hook integration. Extracted from agent.py
 for maintainability.
 """
 
+import re
 import sys
 import os
 import dataclasses
@@ -3420,7 +3421,7 @@ class ToolExecutionMixin:
             return None
         agent_name = getattr(self, "name", None)
         targets = [function_name]
-        run_dir = {}
+        run = {}
         if arguments:
             try:
                 from ..approval.utils import build_permission_target
@@ -3438,51 +3439,53 @@ class ToolExecutionMixin:
                 scoped_target = build_permission_target(function_name, normalized_args)
                 if scoped_target and scoped_target != function_name:
                     targets.append(scoped_target)
-                if function_name == "execute_command" and isinstance(normalized_args, dict):
+                if function_name == "execute_command" and isinstance(arguments, dict):
                     # Judge the call ``ShellTools.execute_command`` will run:
-                    # names fold case and the last one wins, as in
+                    # names are cleaned and fold case in one pass over the raw
+                    # arguments, so the same one wins as in
                     # ``_cast_arguments``; quotes, ``env`` and ``cwd`` resolve
                     # through the executor's own helpers. ``acp_execute_command``
                     # is not included: it resolves and contains cwd itself.
                     from ..tools import shell_tools
-                    call = {k.lower(): v for k, v in normalized_args.items() if isinstance(k, str)}
+                    from ..permissions.command_parser import runs_shell_text
+                    call = {
+                        k.strip().rstrip('=').strip().lower(): v
+                        for k, v in arguments.items() if isinstance(k, str)
+                    }
                     env = _coerce_value(call.get("env"), typing.Dict[str, str])
-                    env = env if isinstance(env, dict) else {}
+                    env = {
+                        k: v for k, v in (env.items() if isinstance(env, dict) else ())
+                        if isinstance(k, str) and isinstance(v, str)
+                    }
+                    run["env"] = env
                     command, cwd = call.get("command"), call.get("cwd")
                     if isinstance(command, str):
                         command = shell_tools._strip_command_quotes(command)
-                        command = f"bash:{shell_tools._expandvars(command, env).strip()}"
-                        if command not in targets:
-                            targets.append(command)
+                        command = shell_tools._expandvars(command, env).strip()
+                        run["also"] = [f"bash:{command}"]
+                        if "~" in command and env.get("HOME") and runs_shell_text(command):
+                            # An inner shell reads ``~`` from the call's HOME.
+                            run["also"].append("bash:" + re.sub(
+                                r"(?<![^\s'\"=:;&|(<>])~(?=[/\s'\";&|)]|$)",
+                                lambda _: env["HOME"], command,
+                            ))
                     if cwd and isinstance(cwd, str):
                         cwd = shell_tools._resolve_cwd(cwd, shell_tools._build_subprocess_env(env))
                         # Follow symlinks before ``..``, as the OS does.
-                        cwd = os.path.realpath(cwd)
-                        run_dir = {"cwd": cwd}
-                        # A name inside the directory, so the target is
-                        # ``external_dir:<cwd>/*`` and not its parent.
-                        boundary = manager.check_path_boundary(
-                            os.path.join(cwd, "_"), agent_name
-                        )
-                        if boundary is not None and boundary.is_denied:
-                            return {
-                                "error": f"Tool '{function_name}' blocked by permission policy",
-                                "permission_denied": True,
-                            }
+                        run["cwd"] = os.path.realpath(cwd)
             except Exception as e:  # noqa: BLE001
                 logger.debug(
                     "could not build argument-scoped permission target for %s: %s",
                     function_name, e,
                 )
-        for target in targets:
-            try:
-                if manager.is_denied(target, agent_name, **run_dir):
-                    return {
-                        "error": f"Tool '{function_name}' blocked by permission policy",
-                        "permission_denied": True,
-                    }
-            except Exception as e:
-                logger.debug("permission manager is_denied failed for %s: %s", target, e)
+        try:
+            if manager.is_call_denied(targets, agent_name, **run):
+                return {
+                    "error": f"Tool '{function_name}' blocked by permission policy",
+                    "permission_denied": True,
+                }
+        except Exception as e:
+            logger.debug("permission manager check failed for %s: %s", function_name, e)
         return None
 
     def _check_permission_manager_doom_loop(self, function_name, arguments=None):

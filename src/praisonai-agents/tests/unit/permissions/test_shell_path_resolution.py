@@ -1,6 +1,7 @@
 """Shell rules and the executor agree on which path a command names."""
 
 import asyncio
+import tempfile
 import types
 from pathlib import Path
 
@@ -33,7 +34,8 @@ def box(tmp_path, monkeypatch):
 
     def manager(*rules, workspace=False):
         pm = PermissionManager(
-            storage_dir=str(tmp_path / "perm"),
+            # Rules are saved, so each manager needs a folder of its own.
+            storage_dir=tempfile.mkdtemp(dir=tmp_path),
             workspace_root=str(ws) if workspace else None,
         )
         for pattern, action, *priority in rules:
@@ -278,3 +280,97 @@ def test_home_run_directory_is_expanded(linked):
     assert pm.check("bash:cat link/../secret", cwd="~").action == DENY
     pm = linked.manager(("external_dir:*", DENY), workspace=True)
     assert pm.check("bash:cat ./public", cwd="~").action == DENY
+
+
+def test_last_cwd_spelling_wins_in_the_order_dispatch_reads_them(box):
+    pm = box.manager(("external_dir:*", DENY), workspace=True)
+    assert denied(pm, command="cat f", **{"cwd": box.outside, "CWD": box.ws, "cwd ": box.outside})
+    assert not denied(pm, command="cat f", **{"cwd": box.ws, "CWD": box.outside, "cwd ": box.ws})
+
+
+@pytest.mark.parametrize("arguments", [
+    {"command": "cat {outside}/note", "cwd": "{outside}"},
+    {"command": "cat $DIR/note", "env": {"DIR": "{outside}"}},
+    {"command": "ls", "cwd": "{outside}"},
+])
+def test_one_time_grant_covers_one_call(box, arguments):
+    def fill(value):
+        if isinstance(value, dict):
+            return {k: fill(v) for k, v in value.items()}
+        return value.format(outside=box.outside)
+
+    pm = box.manager(("bash:*", ALLOW), ("external_dir:*", DENY), workspace=True)
+    pm.approve(f"external_dir:{box.outside}/*", True, scope="once")
+    assert not denied(pm, **fill(arguments))
+    assert denied(pm, **fill(arguments))
+
+
+def test_one_time_grant_is_not_stretched_within_a_command(box):
+    pm = box.manager(("external_dir:*", DENY), workspace=True)
+    pm.approve(f"external_dir:{box.outside}/*", True, scope="once")
+    assert denied(pm, command=f"cat {box.outside}/a {box.outside}/b")
+
+
+def test_variables_come_from_the_call(box):
+    pm = box.manager((f"bash:cat {box.home}/private/*", DENY))
+    assert not denied(pm, command="cat $HOME/private/note", env={"HOME": box.outside})
+    assert denied(pm, command="cat $HOME/note", env={"HOME": box.home + "/private"})
+    # ``~`` is expanded by the executor, but by the shell inside ``sh -c``.
+    assert denied(pm, command="cat ~/private/note", env={"HOME": box.outside})
+    assert denied(pm, command="sh -c 'cat ~/note'", env={"HOME": box.home + "/private"})
+
+
+@pytest.mark.parametrize("rule", ["$HOME/private/*", "~/private/*"])
+def test_call_variables_do_not_move_a_rule(box, rule):
+    pm = box.manager((f"bash:cat {rule}", DENY))
+    assert denied(pm, command=f"cat {box.home}/private/note", env={"HOME": box.outside})
+
+
+@pytest.mark.parametrize("command, cwd, refused", [
+    # Later paths start from where the command has moved to.
+    ("sh -c 'cd ..; cat ../outside/secret'", "sub", True),
+    ("sh -c 'cd .. && echo x > ../outside/new'", "sub", True),
+    ("sh -c '{{ cd ..; cat ../outside/secret; }}'", "sub", True),
+    ("sh -c 'if true; then builtin cd ..; fi; cat ../outside/secret'", "sub", True),
+    ("sh -c 'eval \"cd ..\"; cat ../outside/secret'", "sub", True),
+    ("sh -c 'for i in 1 2; do cat ../outside/secret; cd ..; done'", "sub", True),
+    ("sh -c 'f() {{ cat ../outside/secret; }}; cd ..; f'", "sub", True),
+    ("sh -c 'cd $UP; cat ../outside/secret'", "sub", True),
+    ("env -C .. cat ../outside/secret", "sub", True),
+    ("git -C .. diff --no-index f ../outside/secret", "sub", True),
+    ("sh -c 'cd sub; cat up/f'", None, True),
+    # The move itself may leave the workspace.
+    ("sh -c 'cd link; cat f'", None, True),
+    ("sh -c 'cd; cat public'", None, True),
+    ("sh -c 'cd \"$(cat where)\"; cat f'", None, True),
+    # A move that failed leaves the command where it was.
+    ("sh -c 'cd missing; cat ../f'", None, True),
+    # Moves inside the workspace are fine.
+    ("cd sub && ls", None, False),
+    ("cd sub && cat ./f", None, False),
+    ("sh -c 'cd sub; ls; cd -'", None, False),
+    ("sh -c 'cd .. && ls'", "sub", False),
+    ("sh -c 'cd ../sub && cat ./f'", "sub", False),
+    ("git -C .. status", "sub", False),
+    ("make -C sub", None, False),
+    # Not a move.
+    ("git commit -m 'say cd .. here'", "sub", False),
+    ("grep -C 3 word ../note", "sub", False),
+])
+def test_workspace_check_follows_directory_changes(linked, command, cwd, refused):
+    pm = linked.manager(("bash:*", ALLOW), ("write:*", ALLOW), ("external_dir:*", DENY), workspace=True)
+    arguments = {"command": command.format(), "env": {"UP": ".."}, **({"cwd": cwd} if cwd else {})}
+    assert denied(pm, **arguments) is refused
+
+
+def test_link_dotdot_starts_from_the_directory_moved_to(linked):
+    pm = linked.manager((f"bash:cat {linked.outside}/*", DENY))
+    assert denied(pm, command="sh -c 'cd sub; cat up/../secret'")
+
+
+def test_moving_outside_asks_when_no_rule_covers_it(linked):
+    pm = linked.manager(("bash:*", ALLOW), workspace=True)
+    assert pm.check("bash:cd link && ls").action == PermissionAction.ASK
+    assert pm.check("bash:cd sub && ls").action == ALLOW
+    pm.approve(f"external_dir:{linked.outside}/*", True, scope="once")
+    assert pm.check(f"bash:cd {linked.outside}/deep && ls").action == ALLOW
