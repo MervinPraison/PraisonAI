@@ -1,0 +1,35 @@
+"""Permission rules the user gave this process (command-line flags, config file).
+
+Every permission manager checks them next to its own rules. Kept apart from the
+manager so a host can register rules without loading the permission engine.
+"""
+
+import threading
+from typing import Any, Callable, Dict, Optional, Union
+
+Rules = Union[Dict[str, Any], Callable[[], Optional[Dict[str, Any]]]]
+
+_rules: Rules = {}  # empty unless a host sets them
+_lock = threading.RLock()
+
+
+def set_user_permissions(permissions_config: Optional[Rules]) -> Rules:
+    """Set the pattern->action rules that apply to every agent in this process.
+
+    A callable is called once, when the first agent needs the rules. Returns
+    the previous rules so a host can restore them.
+    """
+    global _rules
+    rules = permissions_config if callable(permissions_config) else dict(permissions_config or {})
+    with _lock:
+        previous, _rules = _rules, rules
+    return previous
+
+
+def get_user_permissions() -> Dict[str, Any]:
+    """Return the rules set with :func:`set_user_permissions`."""
+    global _rules
+    with _lock:  # agents built meanwhile in other threads wait for the rules
+        if callable(_rules):
+            _rules = dict(_rules() or {})
+        return dict(_rules)

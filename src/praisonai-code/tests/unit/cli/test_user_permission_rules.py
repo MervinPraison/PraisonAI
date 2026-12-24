@@ -1,5 +1,7 @@
 """Config and flag permission rules apply to every agent a CLI command builds."""
 
+import sys
+
 import pytest
 from praisonaiagents.permissions.manager import get_user_permissions, set_user_permissions
 
@@ -50,24 +52,54 @@ def test_rules_last_for_one_command(tmp_path, monkeypatch):
     assert get_user_permissions() == {}
 
 
-@pytest.mark.parametrize("command, expected", [
-    ("permissions", [{"read:*.txt": "deny"}]),
-    ("version", [{}]),  # builds no agent, so the config (maybe remote) is not read
-])
-def test_root_callback_applies_config_rules(tmp_path, monkeypatch, command, expected):
-    import importlib
+@pytest.fixture
+def loads(monkeypatch):
+    """Record each time the config (maybe remote) is resolved."""
+    from praisonai_code.cli.configuration.resolver import ConfigResolver
 
+    calls, resolve = [], ConfigResolver.resolve
+    monkeypatch.setattr(ConfigResolver, "resolve", lambda self, *a, **k: calls.append(self) or resolve(self, *a, **k))
+    return calls
+
+
+@pytest.mark.parametrize("argv", [
+    ["version"], ["agents", "--help"], ["agents", "list"], ["chat", "--help"], ["run", "--help"], ["session", "list"],
+], ids=" ".join)
+def test_a_command_without_an_agent_does_not_load_the_config(loads, caplog, tmp_path, monkeypatch, argv):
     from typer.testing import CliRunner
 
-    from praisonai_code.cli.app import app
+    from praisonai_code.cli.app import app, register_commands
 
-    _config(tmp_path, "home", '  "read:*.txt": deny\n')
-    seen = []
-    module = importlib.import_module(f"praisonai_code.cli.commands.{command}")
-    entry = {"version": "get_output_controller", "permissions": "get_project_permissions_dir"}[command]
-    monkeypatch.setattr(module, entry, lambda: seen.append(get_user_permissions()) or 1 / 0)
-    CliRunner().invoke(app, [command] if command == "version" else [command, "list"])
-    assert seen == expected
+    register_commands()
+    (tmp_path / "home/.praisonai/config.yaml").write_text("- a\n")
+    monkeypatch.setattr(sys, "argv", ["praisonai", *argv])
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)  # else the legacy parser ignores argv
+    result = CliRunner().invoke(app, argv)
+    assert result.exit_code == 0, result.output
+    assert not loads and "No permission rules" not in caplog.text
+
+
+def test_rules_are_loaded_once_from_the_folder_the_command_started_in(loads, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _config(tmp_path, "work", '  "read:*.txt": deny\n')
+    apply_user_permissions({"web:*": "ask"})
+    assert not loads
+    monkeypatch.chdir(tmp_path)  # as ``run --worktree`` does
+    with ThreadPoolExecutor(4) as pool:
+        seen = list(pool.map(lambda _: get_user_permissions(), range(8)))
+    assert seen == [{"read:*.txt": "deny", "web:*": "ask"}] * 8 and len(loads) == 1
+
+
+def test_the_rules_of_a_command_are_kept_until_it_ends():
+    import click
+
+    with click.Context(click.Command("run")) as ctx:
+        apply_user_permissions({"web:*": "ask"}, ctx)
+        apply_user_permissions()  # the legacy entry point, inside the command
+        assert get_user_permissions() == {"web:*": "ask"}
+    apply_user_permissions()
+    assert get_user_permissions() == {}
 
 
 def test_run_loads_the_rules_once_with_its_flags(monkeypatch):
@@ -117,7 +149,7 @@ def test_run_approval_without_a_stdin(monkeypatch):
 
 
 def test_core_without_process_rules_keeps_working(monkeypatch, caplog):
-    monkeypatch.delattr("praisonaiagents.permissions.manager.set_user_permissions")
+    monkeypatch.setitem(sys.modules, "praisonaiagents.permissions.user_rules", None)
     apply_user_permissions()
     assert not caplog.records
     apply_user_permissions({"read:*.txt": "deny"})

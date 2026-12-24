@@ -301,3 +301,12 @@ def test_an_ask_rule_of_another_manager_type_is_asked(is_async, monkeypatch):
     with open(os.devnull) as stdin:  # the prompt gets no answer
         monkeypatch.setattr("sys.stdin", stdin)
         assert "User denied" in _lookup(agent, is_async)
+
+
+def test_rules_given_as_a_callable_load_with_the_first_agent():
+    calls = []
+    set_user_permissions(lambda: calls.append(1) or {"read:*.txt": "deny"})
+    assert not calls
+    agents = [Agent(name=name, instructions="x") for name in "ab"]
+    assert calls == [1]
+    assert all(agent._check_permission_manager_deny("read_file", {"filepath": "a.txt"}) for agent in agents)

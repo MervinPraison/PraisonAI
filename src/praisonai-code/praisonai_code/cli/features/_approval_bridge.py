@@ -11,6 +11,7 @@ are delegated there only when requested.
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import warnings
 from typing import Any, Optional
@@ -175,33 +176,52 @@ def resolve_run_approval(
     )
 
 
+_command_has_rules = False  # a running command applied its rules, flags included
+
+
 def apply_user_permissions(flag_rules: Optional[dict] = None, ctx: Optional[Any] = None) -> None:
     """Apply the user's permission rules to every agent this process builds.
 
     ``flag_rules`` (``--allow``/``--deny``/``--permissions``) are layered over
-    the ``permissions`` section of the resolved config. With the command's
-    ``ctx``, the previous rules are restored when the command ends.
+    the ``permissions`` section of the resolved config, which is loaded when the
+    first agent is built. With the command's ``ctx``, the previous rules are
+    restored when the command ends; until then a call without one changes nothing.
     """
-    from praisonai_code.cli.commands.run import _permissions_from_config
-    from praisonai_code.cli.configuration.resolver import ConfigResolver
-
-    config_rules = None
-    try:  # own resolver: the shared one keeps the folder it was first used in
-        with warnings.catch_warnings():  # commands that use the config show its warnings
-            warnings.simplefilter("ignore")
-            config_rules = _permissions_from_config(ConfigResolver().resolve())
-    except Exception as e:  # noqa: BLE001 -- commands that need no config still run
-        logger.warning("No permission rules read from the config, which could not be loaded: %s", e)
-    rules = {**(config_rules or {}), **(flag_rules or {})}
-    if not rules and "praisonaiagents.permissions.manager" not in sys.modules:
-        return  # nothing to set or clear; skip loading the core package
+    global _command_has_rules
+    if ctx is None and _command_has_rules:
+        return
     try:
-        from praisonaiagents.permissions.manager import set_user_permissions
+        folder: Optional[str] = os.getcwd()  # the run may move to a worktree before it builds an agent
+    except OSError:
+        folder = None
+
+    def load() -> dict:
+        from praisonai_code.cli.commands.run import _permissions_from_config
+        from praisonai_code.cli.configuration.resolver import ConfigResolver
+
+        config_rules = None
+        try:  # own resolver: the shared one keeps the folder it was first used in
+            with warnings.catch_warnings():  # commands that use the config show its warnings
+                warnings.simplefilter("ignore")
+                config_rules = _permissions_from_config(ConfigResolver(folder).resolve())
+        except Exception as e:  # noqa: BLE001 -- commands that need no config still run
+            logger.warning("No permission rules read from the config, which could not be loaded: %s", e)
+        return {**(config_rules or {}), **(flag_rules or {})}
+
+    try:
+        from praisonaiagents.permissions.user_rules import set_user_permissions
     except ImportError:  # older core: rules reach agents through ``approval`` only
-        if rules:
+        if load():
             logger.warning("Upgrade praisonaiagents to apply permission rules to every agent.")
         return
 
-    previous = set_user_permissions(rules)
+    previous = set_user_permissions(load)
     if ctx is not None:
-        ctx.call_on_close(lambda: set_user_permissions(previous))
+        outer, _command_has_rules = _command_has_rules, True
+
+        def restore() -> None:
+            global _command_has_rules
+            _command_has_rules = outer
+            set_user_permissions(previous)
+
+        ctx.call_on_close(restore)

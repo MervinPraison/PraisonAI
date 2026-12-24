@@ -379,6 +379,11 @@ class PraisonAI:
         initializes the necessary attributes, and then calls the appropriate methods based on the
         provided arguments.
         """
+        # A modern ``run`` in this process reads its rules before the .env counts.
+        if os.environ.get("PRAISONAI_IN_MODERN_RUN"):
+            _permissions = sys.modules.get("praisonaiagents.permissions.user_rules")
+            getattr(_permissions, "get_user_permissions", dict)()
+
         # Load environment variables from .env file
         _load_env_once()
 
@@ -387,13 +392,9 @@ class PraisonAI:
         # deferred to command execution to keep plain `import` cheap.
         _ensure_availability_flags()
 
-        # The modern ``run`` command has already applied config plus its flags. A
-        # command started by one of its tools inherits the variable, not the rules.
-        _permissions = sys.modules.get("praisonaiagents.permissions.manager")
-        if not (os.environ.get("PRAISONAI_IN_MODERN_RUN")
-                and getattr(_permissions, "get_user_permissions", dict)()):
-            from ..features._approval_bridge import apply_user_permissions
-            apply_user_permissions()
+        # Without effect inside a command that applied the config plus its flags.
+        from ..features._approval_bridge import apply_user_permissions
+        apply_user_permissions()
 
         # Warning filters now installed via Typer callback for CLI-only usage
         

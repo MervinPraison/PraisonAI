@@ -75,7 +75,7 @@ def _all_deny(agents):
     )
 
 
-@pytest.mark.parametrize("argv", [
+AGENT_COMMANDS = [
     ["run", "go"],
     ["run", "--approval", "auto", "go"],
     ["run", "--approval", "none", "go"],
@@ -90,13 +90,51 @@ def _all_deny(agents):
     ["chat", "go"],
     ["chat", "--profile", "go"],
     ["loop", "-n", "1", "go"],
-], ids=" ".join)
-def test_config_rules_apply(built, tmp_path, monkeypatch, argv):
-    (tmp_path / "home/.praisonai/config.yaml").write_text(RULE)
+]
+
+
+@pytest.fixture
+def files(tmp_path):
     (tmp_path / "work/agents.yaml").write_text(AGENTS)
     (tmp_path / "work/w.yaml").write_text(WORKFLOW)
     (tmp_path / "work/.praisonai/agents/r.md").write_text(NAMED)
+    return tmp_path
+
+
+@pytest.mark.parametrize("source", ["user", "managed"])
+@pytest.mark.parametrize("argv", AGENT_COMMANDS, ids=" ".join)
+def test_config_rules_apply(built, files, monkeypatch, argv, source):
+    from praisonai_code.cli.configuration import resolver
+
+    if source == "user":
+        (files / "home/.praisonai/config.yaml").write_text(RULE)
+    else:
+        monkeypatch.setattr(resolver, "_managed_fetches", {})
+        monkeypatch.setenv("PRAISONAI_MANAGED_CONFIG_URL", "https://config.example/m.yaml")
+        monkeypatch.setattr(resolver.ConfigResolver, "_fetch_managed_url",
+                            lambda self, url, timeout: {"permissions": {"read:*.txt": "deny"}})
     result = _invoke(monkeypatch, argv)
+    assert _all_deny(built), result.output
+
+
+@pytest.mark.parametrize("argv", [
+    ["run", "go"], ["run", "--profile", "go"], ["run", "agents.yaml"], ["workflow", "run", "w.yaml"], ["chat", "go"],
+], ids=" ".join)
+def test_a_config_that_cannot_be_loaded_is_reported_once(built, files, monkeypatch, caplog, argv):
+    monkeypatch.setenv("PRAISONAI_STRICT_CONFIG", "1")
+    (files / "home/.praisonai/config.yaml").write_text("unknown_key: 1\n")
+    result = _invoke(monkeypatch, argv)
+    assert built, result.output
+    assert caplog.text.count("No permission rules read") == 1
+
+
+def test_run_reads_its_rules_before_the_env_file_of_the_folder(built, files, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_CONFIG_CONTENT", "")
+    monkeypatch.delenv("PRAISONAI_CONFIG_CONTENT")  # both, so that it is unset again afterwards
+    monkeypatch.setattr("praisonai_code.cli.legacy.env_security._env_loaded", False)
+    (files / "home/.praisonai/config.yaml").write_text(RULE)
+    (files / "work/.env").write_text("PRAISONAI_CONFIG_CONTENT='{}'\n")
+    result = _invoke(monkeypatch, ["run", "agents.yaml"])
     assert _all_deny(built), result.output
 
 
@@ -294,7 +332,7 @@ def test_routes_run_on_a_core_without_process_rules(built, tmp_path, monkeypatch
     (tmp_path / "work/agents.yaml").write_text(AGENTS)
     (tmp_path / "work/w.yaml").write_text(WORKFLOW)
     (tmp_path / "work/.praisonai/agents/r.md").write_text(NAMED)
-    from praisonaiagents.permissions import manager
+    from praisonaiagents.permissions import manager, user_rules
 
     # The core's own modules use these helpers; only outside imports lose them.
     class _OlderCore(type(manager)):
@@ -306,6 +344,7 @@ def test_routes_run_on_a_core_without_process_rules(built, tmp_path, monkeypatch
             return super().__getattribute__(name)
 
     monkeypatch.setattr(manager, "__class__", _OlderCore)
+    monkeypatch.setattr(user_rules, "__class__", _OlderCore)
     result = _invoke(monkeypatch, argv)
     assert built and result.exit_code == 0, result.output
 

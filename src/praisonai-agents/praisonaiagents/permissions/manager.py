@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval
 from .doom_loop import DoomLoopDetector
+from .user_rules import get_user_permissions, set_user_permissions  # noqa: F401 -- also public here
 
 from ..paths import get_permissions_dir
 
@@ -214,26 +215,6 @@ class _RunDirs:
         return [d for d, via in self.dirs.items() if key not in via or self._seen[key] > 1]
 
 
-#: Rules the user gave this process (command-line flags, config file). Every
-#: manager checks them next to its own rules. Empty unless a host sets them.
-_user_config: Dict[str, Any] = {}
-
-
-def set_user_permissions(permissions_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """Set the pattern->action rules that apply to every agent in this process.
-
-    Returns the previous rules so a host can restore them.
-    """
-    global _user_config
-    previous, _user_config = _user_config, dict(permissions_config or {})
-    return previous
-
-
-def get_user_permissions() -> Dict[str, Any]:
-    """Return the rules set with :func:`set_user_permissions`."""
-    return dict(_user_config)
-
-
 def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> None:
     """Apply the permission rules an agents or workflow YAML file declares to ``agent``.
 
@@ -245,6 +226,7 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
     agent_config = agent_config if isinstance(agent_config, dict) else {}
     approval = agent_config.get("approval")
     rules: Dict[str, Any] = {}
+    user_rules = get_user_permissions()
     for block in (approval.get("permissions") if isinstance(approval, dict) else None,
                   agent_config.get("permissions"), file_config.get("permissions")):
         if not block:
@@ -252,7 +234,7 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
         if not isinstance(block, dict):
             raise ValueError("'permissions' must map patterns to allow, deny or ask, "
                              f"got {type(block).__name__}")
-        rules.update({p: a for p, a in block.items() if p not in rules and p not in _user_config})
+        rules.update({p: a for p, a in block.items() if p not in rules and p not in user_rules})
     if not rules:
         return
     manager = getattr(agent, "_permission_manager", None)
@@ -336,8 +318,9 @@ class PermissionManager:
         self._lock = threading.RLock()
         self._call = threading.local()  # cwd and env of the call being judged
         
-        if _user_config:
-            self.load_rules_from_config(_user_config)
+        user_rules = get_user_permissions()
+        if user_rules:
+            self.load_rules_from_config(user_rules)
             self._user_rules, self._rules = self._rules, []
             self._host_ids.update(r.id for r in self._user_rules)
 

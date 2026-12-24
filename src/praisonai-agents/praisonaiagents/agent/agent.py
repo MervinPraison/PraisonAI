@@ -2094,7 +2094,7 @@ Your Role: {self.role}
         # non-fatal — the frozenset tier and call-time gate remain in effect.
         # Rules the user gave the whole process (``set_user_permissions``) apply
         # to every agent, so they attach a manager even without a block.
-        from ..permissions.manager import get_user_permissions
+        from ..permissions.user_rules import get_user_permissions
         if self._approval_permissions or get_user_permissions():
             try:
                 from ..permissions import PermissionManager, PermissionRule
