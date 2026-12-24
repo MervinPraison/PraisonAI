@@ -441,3 +441,35 @@ def test_plain_text_and_reasoning_overrides_survive_on_every_chat_turn(missing_4
     for body in hits.bodies[1:]:
         assert body["reasoning_effort"] == "low"
         assert not {"response_format", "reasoning", "text"} & set(body)
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_model_hooks_see_the_fallback_reply(missing_404, mode):
+    """One request to the caller, even when the first turn takes two on the wire."""
+    from praisonaiagents import Agent
+    from praisonaiagents.hooks import after_model, before_model
+
+    asked = []
+
+    @before_model
+    def redact(request):
+        asked.append(request)
+        for message in request.messages:
+            message["content"] = message["content"].replace("s3cret", "[redacted]")
+        return request
+
+    @after_model
+    def shout(response):
+        response.content = response.content.upper()
+        return response
+
+    base, hits = missing_404
+    agent = Agent(instructions="x", llm={"model": "gpt-4o-mini", "base_url": base, "api_key": "x"},
+                  hooks=[redact, shout], output="silent")
+    for turn in (1, 2):
+        prompt = "my key is s3cret"
+        answer = agent.chat(prompt) if mode == "chat" else asyncio.run(agent.achat(prompt))
+        assert answer == "HELLO"
+        assert len(asked) == turn
+    assert hits == ["/v1/responses", "/v1/chat/completions", "/v1/chat/completions"]
+    assert "s3cret" not in str(hits.bodies)
