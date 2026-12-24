@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
+from time import monotonic
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -395,9 +396,9 @@ class SafeEditPipeline:
         
         Only applies if auto_approve is True or approval_callback returns True.
         
-        An async approval callback has five minutes to respond. From async code,
-        call this method with asyncio.to_thread so the caller's event loop can
-        continue while the callback waits.
+        Async approval expires after five minutes. Cancellation depends on the
+        callback cooperating, and late verdicts are rejected. From async code,
+        use asyncio.to_thread so the caller's event loop can keep running.
 
         Args:
             file_path: Path to file
@@ -423,7 +424,10 @@ class SafeEditPipeline:
                     async def wait():  # the bridge takes coroutines only
                         return await result
 
+                    deadline = monotonic() + _APPROVAL_TIMEOUT_SECONDS
                     answer = run_coroutine_safely(wait(), timeout=_APPROVAL_TIMEOUT_SECONDS)
+                    if monotonic() >= deadline:
+                        raise TimeoutError("Approval callback deadline elapsed")
                 else:
                     answer = result
                 self._apply_callback_answer(proposal, answer)

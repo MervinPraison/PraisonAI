@@ -409,6 +409,23 @@ class TestSafeEditPipeline:
         assert proposal.status == EditStatus.REJECTED
         assert not path.exists()
 
+    def test_rejects_an_async_verdict_received_after_the_deadline(self, temp_workspace, monkeypatch):
+        from praisonai.acp import safe_edit
+
+        times = iter([10.0, 10.0 + safe_edit._APPROVAL_TIMEOUT_SECONDS])
+        monkeypatch.setattr(safe_edit, "monotonic", lambda: next(times))
+
+        async def review(proposal):
+            return True
+
+        pipeline = SafeEditPipeline(workspace=temp_workspace, approval_callback=review)
+        path = temp_workspace / "test.txt"
+        proposal = pipeline.propose_and_apply(path, "New", "Expired approval")
+
+        assert proposal.status == EditStatus.REJECTED
+        assert "deadline elapsed" in proposal.error
+        assert not path.exists()
+
     def test_rejects_when_an_async_callback_fails(self, temp_workspace):
         async def review(proposal):
             raise RuntimeError("review service down")
