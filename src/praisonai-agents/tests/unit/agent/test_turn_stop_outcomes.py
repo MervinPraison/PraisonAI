@@ -13,6 +13,7 @@ import pytest
 pytest.importorskip("litellm")
 
 from praisonaiagents import Agent, AgentTeam, Task  # noqa: E402
+from praisonaiagents.agent import chat_mixin  # noqa: E402
 from praisonaiagents.agent.handoff import Handoff  # noqa: E402
 from praisonaiagents.agent.interrupt import InterruptController  # noqa: E402
 from praisonaiagents.hooks import before_tool  # noqa: E402
@@ -135,9 +136,10 @@ def test_handoff_to_an_agent_out_of_time_fails(server, route, run_async):
 
 @pytest.mark.parametrize("how", ["limit", "cancel"])
 @pytest.mark.parametrize("mode", ["chat", "achat"])
-def test_reflection_ends_with_the_turn(server, mode, how):
+def test_reflection_ends_with_the_turn(server, mode, how, caplog):
     agent = make(server, "native", reflection=True)
     server.requests = 0
+    caplog.clear()
     answer_with(server, ["ok", "silent"])
     stop = {}
     if how == "limit":
@@ -149,6 +151,65 @@ def test_reflection_ends_with_the_turn(server, mode, how):
     assert elapsed < IGNORED / 2
     assert server.requests == 2
     assert agent.chat_history == []
+    assert "Reflection parsing failed" not in caplog.text  # the stop is not a bad reflection
+
+
+def test_stream_that_falls_back_keeps_its_limit(server):
+    """The request without streaming gets the time that is left, not a new limit."""
+    agent, deadlines, enter = make(server, "native"), [], chat_mixin._enter_turn
+
+    def watched(agent, cancel):
+        deadlines.append(cancel.deadline)
+        return enter(agent, cancel)
+
+    server.mode = "error"
+    agent._openai_client.sync_client.max_retries = 0
+    agent.max_execution_time = 30
+    started = time.monotonic()
+    stream = agent.iter_stream("go")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(chat_mixin, "_enter_turn", watched)
+        patch.setattr(chat_mixin.ChatMixin, "_stream_fallback_chat",
+                      lambda self, prompt, kwargs, error, run=chat_mixin.ChatMixin._stream_fallback_chat:
+                      (setattr(server, "mode", "ok"), time.sleep(LIMIT), run(self, prompt, kwargs, error))[-1])
+        assert "".join(stream) == "late"
+    assert deadlines and deadlines[-1] - started < 30 + LIMIT
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_wait_before_a_tool_retry_ends_with_the_turn(server, mode):
+    def first():
+        raise ConnectionError("connection reset")
+
+    agent = make(server, "native", tools=two_tools(first))
+    agent.tool_retry_policy = agent._tool_retry_policy = RetryPolicy(
+        max_attempts=2, initial_delay_ms=20_000, max_delay_ms=20_000, backoff_factor=1, jitter=False)
+    turn, started = chat_mixin._enter_turn(agent, Token().later()), time.monotonic()
+    try:
+        result = (agent.execute_tool("first", {}) if mode == "sync"
+                  else asyncio.run(agent.execute_tool_async("first", {})))
+    finally:
+        chat_mixin._exit_turn(agent, turn)
+    assert time.monotonic() - started < 10
+    assert "was not started" in result["error"]
+
+
+@pytest.mark.parametrize("cut_by, failures", [("turn", 0), ("tool", 1)])
+def test_only_the_tools_own_timeout_counts_against_it(server, cut_by, failures):
+    async def first():
+        await asyncio.sleep(30)
+
+    agent = make(server, "native", tools=two_tools(first))
+    if cut_by == "tool":
+        agent._tool_timeout = LIMIT
+    breaker = agent._get_tool_circuit_breaker("first")
+    before = breaker.stats.failure_count
+    limit = turn_limit.run_deadline.set(time.monotonic() + (LIMIT if cut_by == "turn" else 30))
+    try:
+        assert asyncio.run(agent.execute_tool_async("first", {}))["timeout"] is True
+    finally:
+        turn_limit.run_deadline.reset(limit)
+    assert breaker.stats.failure_count - before == failures
 
 
 # One outcome on the native route, wherever the stop lands.

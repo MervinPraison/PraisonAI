@@ -5907,9 +5907,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             reflection_count += 1
                             continue  # Continue the loop for more reflections
 
-                        except InterruptedError:
-                            raise
-                        except BudgetExceededError:
+                        except (BudgetExceededError, InterruptedError):
                             self._rollback_chat_history_to(chat_history_length)
                             raise
                         except Exception as e:

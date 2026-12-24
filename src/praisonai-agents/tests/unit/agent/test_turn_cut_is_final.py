@@ -245,6 +245,28 @@ def test_background_work_does_not_inherit_the_limit(server):
     assert asyncio.run(job()) == "pong"
 
 
+def test_a_spawned_team_member_does_not_inherit_the_limit(server):
+    from praisonaiagents import AgentTeam, Task
+    agent, seen = make(server, "native"), []
+
+    async def astart(task):
+        seen.append(turn_limit.time_left())
+
+    agent.astart = astart
+    team = AgentTeam(agents=[agent], tasks=[Task(description="go", agent=agent)], output="silent")
+
+    async def main():
+        bound = turn_limit.run_deadline.set(time.monotonic())
+        try:
+            await team.aspawn_sub_agent(agent, "go")
+            await asyncio.gather(*team._bg_spawn_tasks)
+        finally:
+            turn_limit.run_deadline.reset(bound)
+
+    asyncio.run(main())
+    assert seen == [None]
+
+
 # Other callers of an agent that ran out of time.
 
 @pytest.mark.parametrize("pick", ["factory", "resolver"])
