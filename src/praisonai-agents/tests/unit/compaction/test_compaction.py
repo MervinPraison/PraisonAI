@@ -1107,6 +1107,35 @@ class TestPreserveSystemFalse:
             for i in range(4):
                 assert f"FACT-0-{i}" in text
 
+    @pytest.mark.parametrize("strategy", [
+        CompactionStrategy.SUMMARIZE, CompactionStrategy.LLM_SUMMARIZE,
+        CompactionStrategy.SLIDING, CompactionStrategy.PRUNE,
+    ])
+    @pytest.mark.parametrize("prefix", [None, ""])
+    @pytest.mark.parametrize("use_async", [False, True])
+    def test_summary_restored_from_a_session_is_kept(self, strategy, prefix, use_async):
+        """A session stores only role and text, so the ``_compacted`` tag is gone."""
+        def compactor(chosen):
+            result = self._compactor(chosen)
+            if prefix is not None:
+                result.config.compaction_prefix = prefix
+            return result
+
+        first = compactor(CompactionStrategy.LLM_SUMMARIZE)
+        turns = [{"role": "user", "content": f"FACT-{i} " + "y" * 200} for i in range(3)]
+        messages = turns + [{"role": "user", "content": "question"}]
+        if use_async:  # no LLM function: the "no LLM function" fallback summary
+            compacted = asyncio.run(first._llm_summarize_async(messages))
+        else:
+            compacted, _ = first.compact(messages)
+        summary = next(m for m in compacted if m.get("_compacted"))
+        restored = {"role": "system", "content": summary["content"]}
+        later = [{"role": "user", "content": "new " + "z" * 200}, {"role": "user", "content": "next"}]
+
+        kept, _ = compactor(strategy).compact([restored] + later)
+        assert restored in kept
+        assert kept[-1] == later[-1]
+
     def test_preview_covers_turns_dropped_behind_a_kept_summary(self):
         summary = {"role": "system", "content": "[Previous conversation summary]\nuser: FACT"}
         dropped = {"role": "user", "content": "old " + "y" * 400}

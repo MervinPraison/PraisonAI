@@ -841,13 +841,22 @@ class ContextCompactor:
             (preserved if keep else other).append(msg)
         return preserved, other
 
-    @staticmethod
-    def _is_generated_summary(message: Dict[str, Any]) -> bool:
-        """Whether a system message is a summary written by an earlier pass."""
+    def _is_generated_summary(self, message: Dict[str, Any]) -> bool:
+        """Whether a system message is a summary written by an earlier pass.
+
+        A summary restored from a session has lost its ``_compacted`` tag, so
+        the text it starts with is checked too.
+        """
         content = message.get("content")
         return bool(message.get("_compacted")) or (
             isinstance(content, str)
-            and content.startswith("[Previous conversation summary]")
+            and content.startswith((
+                "[Previous conversation summary]",
+                "[Iterative conversation summary",
+                "[Compacted conversation history",
+                # An empty prefix would match every message.
+                self.config.compaction_prefix or "[Previous conversation summary]",
+            ))
         )
 
     def _truncate(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
