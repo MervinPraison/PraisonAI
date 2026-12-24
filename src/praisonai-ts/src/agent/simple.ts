@@ -834,6 +834,8 @@ function wrapFetchWithBodyExtras(
       try {
         const parsed = JSON.parse(init.body);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.messages)) {
+          // OpenAI refuses this field on a request without tools.
+          if (!parsed.tools?.length) delete fields.parallel_tool_calls;
           // The client measured the body before the fields were added, and a
           // stale length fails the request. The transport sets the right one.
           const headers = new Headers(init.headers);

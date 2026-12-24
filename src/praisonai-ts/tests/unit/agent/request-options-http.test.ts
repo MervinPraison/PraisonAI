@@ -66,7 +66,7 @@ const cases: Case[] = [
   ['no option', { model: 'gpt-4o-mini' }, {}, {}],
   ['llm.maxTokens', { llm: mini }, {}, { max_tokens: 50 }],
   ['reasoningEffort', { model: 'gpt-5-mini', reasoningEffort: 'low' }, {}, { reasoning_effort: 'low' }],
-  ['toolConfig.parallel', { model: 'gpt-4o-mini', toolConfig: { parallel: true } }, {}, { parallel_tool_calls: true }],
+  ['toolConfig.parallel', { model: 'gpt-4o-mini', toolConfig: { parallel: true }, tools: [function now() { return 1; }] }, {}, { parallel_tool_calls: true }],
   ['chat seed', { model: 'gpt-4o-mini' }, { seed: 7 }, { seed: 7 }],
   ['own fetch + maxTokens', { llm: mini, fetch: (url, init) => fetch(url, init) }, {}, { max_tokens: 50 }],
 ];
@@ -87,6 +87,16 @@ describe.each([false, true])('request options over real HTTP (stream: %s)', (str
     expect(seen[0].headers.authorization).toBe('Bearer test');
     expect(seen[0].headers['content-type']).toBe('application/json');
   });
+});
+
+it('leaves parallel_tool_calls out of a request without tools, which OpenAI would refuse', async () => {
+  const agent = new Agent({
+    instructions: 'x', verbose: false, stream: false, apiKey: 'test', baseURL, llm: mini, toolConfig: { parallel: true },
+  });
+
+  await expect(agent.chat('hi')).resolves.toBe('Hi');
+  expect(seen[0].body).toMatchObject({ max_tokens: 50 });
+  expect(seen[0].body).not.toHaveProperty('parallel_tool_calls');
 });
 
 it('sends Anthropic only the option its API knows', async () => {

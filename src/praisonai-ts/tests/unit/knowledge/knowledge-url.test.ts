@@ -23,6 +23,8 @@ describe('knowledge from a URL', () => {
       if (req.url === '/loop') { res.writeHead(302, { location: '/loop' }); res.end(); return; }
       if (req.url === '/file') { res.writeHead(302, { location: 'file:///etc/hostname' }); res.end(); return; }
       if (req.url === '/gzip') { res.writeHead(200, { 'content-encoding': 'gzip' }); res.end(zlib.gzipSync('packed café')); return; }
+      if (req.url === '/deflate') { res.writeHead(200, { 'content-encoding': 'deflate' }); res.end(zlib.deflateSync('packed café')); return; }
+      if (req.url === '/raw') { res.writeHead(200, { 'content-encoding': 'deflate' }); res.end(zlib.deflateRawSync('packed café')); return; }
       if (req.url === '/missing') { res.writeHead(404); res.end('no'); return; }
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end('<html><body><p>Office hours are nine to five.</p></body></html>');
@@ -61,7 +63,9 @@ describe('knowledge from a URL', () => {
     expect(item.text).toContain('Office hours are nine to five.');
     expect(item.metadata).toMatchObject({ source_type: 'url', source: `${origin}/moved` });
     expect((await safeFetchText(origin.replace('127.0.0.1', 'localhost'))).status).toBe(200);
-    expect((await safeFetchText(`${origin}/gzip`)).text).toBe('packed café');
+    for (const packed of ['gzip', 'deflate', 'raw']) {
+      expect((await safeFetchText(`${origin}/${packed}`)).text).toBe('packed café');
+    }
   });
 
   it('reports HTTP errors, endless redirects and redirects to other schemes', async () => {
