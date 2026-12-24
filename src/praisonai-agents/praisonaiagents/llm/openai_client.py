@@ -2757,6 +2757,10 @@ class OpenAIClient:
                     "content": _MAX_STEPS_WRAPUP_PROMPT,
                 })
                 _wrapup_injected = True
+                if formatted_tools:
+                    # The prompt only asks; a tool call here would run and its
+                    # result would never reach the model, leaving no answer.
+                    kwargs["tool_choice"] = "none"
 
             if stream:
                 # Process as streaming response with formatted tools
