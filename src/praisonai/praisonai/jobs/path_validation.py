@@ -18,11 +18,15 @@ def validate_agent_file_path(agent_file: Optional[str]) -> Optional[str]:
 
     root = os.environ.get("PRAISONAI_JOBS_AGENT_ROOT") or os.getcwd()
 
-    # Follow the same path components the Jobs executor passes to open().
-    resolved = os.path.realpath(agent_file)
-    root_resolved = os.path.realpath(os.path.abspath(root))
-    if resolved != root_resolved and not resolved.startswith(root_resolved.rstrip(os.sep) + os.sep):
+    from praisonaiagents.tools.path_safety import resolve_inside
+
+    try:
+        # abspath first: the executor opens agent_file relative to the cwd,
+        # so containment must judge that same file, not a root-relative one.
+        resolve_inside(root, os.path.abspath(agent_file))
+    except ValueError:
+        root_resolved = os.path.realpath(os.path.abspath(root))
         raise ValueError(
             f"agent_file must be within PRAISONAI_JOBS_AGENT_ROOT ({root_resolved})"
-        )
+        ) from None
     return agent_file
