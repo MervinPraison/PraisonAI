@@ -129,7 +129,7 @@ export class FileMemory {
 
     this.entries.set(id, entry);
     await this.appendEntry(entry);
-    this.enforceLimit();
+    await this.enforceLimit();
 
     return entry;
   }
@@ -329,12 +329,13 @@ export class FileMemory {
     return `fmem_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
   }
 
-  private enforceLimit(): void {
+  /** Evict the oldest entries through delete(), so the eviction is also logged to the file. */
+  private async enforceLimit(): Promise<void> {
     const active = Array.from(this.entries.values()).filter(e => !e.deleted);
     while (active.length > this.maxEntries) {
       const oldest = active.shift();
       if (oldest) {
-        oldest.deleted = true;
+        await this.delete(oldest.id);
       }
     }
   }

@@ -34,7 +34,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::embedding::{best_first, cosine_similarity, EmbeddingProvider};
+use crate::embedding::{best_first, length, similarity_of_length, EmbeddingProvider};
 use crate::error::{Error, Result};
 
 mod index;
@@ -323,7 +323,8 @@ pub trait VectorStoreProtocol: Send + Sync {
 /// Compares the query with every record. All vectors must have the same length.
 #[derive(Debug, Default)]
 pub struct InMemoryVectorStore {
-    records: Keyed<VectorRecord>,
+    /// Each with the length of its vector.
+    records: Keyed<(VectorRecord, f64)>,
 }
 
 impl InMemoryVectorStore {
@@ -335,7 +336,7 @@ impl InMemoryVectorStore {
     /// Vectors of another length (from another model) would silently score 0.
     fn check_dimensions(&self, vector: &[f32]) -> Result<()> {
         match self.records.items().first() {
-            Some(first) if first.embedding.len() != vector.len() => Err(Error::Embedding(format!(
+            Some((first, _)) if first.embedding.len() != vector.len() => Err(Error::Embedding(format!(
                 "the store holds vectors of {} dimensions, got {}",
                 first.embedding.len(),
                 vector.len()
@@ -351,17 +352,20 @@ impl VectorStoreProtocol for InMemoryVectorStore {
     async fn add(&mut self, record: VectorRecord) -> Result<String> {
         self.check_dimensions(&record.embedding)?;
         let id = record.id.clone();
-        self.records.insert(id.clone(), record);
+        let length = length(&record.embedding);
+        self.records.insert(id.clone(), (record, length));
         Ok(id)
     }
 
     async fn search(&self, query_embedding: &[f32], limit: usize) -> Result<Vec<SearchResultItem>> {
         self.check_dimensions(query_embedding)?;
-        let mut scored: Vec<(f32, &VectorRecord)> = self
-            .records
-            .items()
-            .iter()
-            .map(|r| (cosine_similarity(query_embedding, &r.embedding), r))
+        let query_length = length(query_embedding);
+        let score = |record: &VectorRecord, length: f64| {
+            similarity_of_length(query_embedding, query_length, &record.embedding, length)
+        };
+        let records = self.records.items().iter();
+        let mut scored: Vec<(f32, &VectorRecord)> = records
+            .map(|(record, length)| (score(record, *length), record))
             .collect();
 
         scored.sort_by(|a, b| best_first(a.0, b.0));
@@ -377,7 +381,7 @@ impl VectorStoreProtocol for InMemoryVectorStore {
     }
 
     async fn get(&self, id: &str) -> Result<Option<VectorRecord>> {
-        Ok(self.records.get(id).cloned())
+        Ok(self.records.get(id).map(|(record, _)| record.clone()))
     }
 
     async fn delete(&mut self, id: &str) -> Result<bool> {
@@ -385,7 +389,8 @@ impl VectorStoreProtocol for InMemoryVectorStore {
     }
 
     async fn get_all(&self, limit: usize) -> Result<Vec<VectorRecord>> {
-        Ok(self.records.items().iter().take(limit).cloned().collect())
+        let records = self.records.items().iter().take(limit);
+        Ok(records.map(|(record, _)| record.clone()).collect())
     }
 
     async fn clear(&mut self) -> Result<()> {
@@ -1262,6 +1267,7 @@ impl std::error::Error for ScopeRequiredError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embedding::cosine_similarity;
 
     #[test]
     fn test_document_creation() {
@@ -1489,6 +1495,16 @@ mod tests {
         assert!(store.add(VectorRecord::new("4", "", vec![1.0])).await.is_err());
         assert!(store.search(&[1.0], 5).await.is_err());
         assert!(store.search(&[1.0, 0.0], 0).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_score_of_a_replaced_vector_is_that_of_the_new_one() {
+        let mut store = InMemoryVectorStore::new();
+        for vector in [vec![100.0, 0.0], vec![3.0, 4.0]] {
+            store.add(VectorRecord::new("a", "text", vector.clone())).await.unwrap();
+            let found = store.search(&[0.0, 2.0], 1).await.unwrap();
+            assert_eq!(found[0].score, cosine_similarity(&[0.0, 2.0], &vector));
+        }
     }
 
     #[test]

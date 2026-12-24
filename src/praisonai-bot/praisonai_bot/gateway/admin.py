@@ -449,6 +449,7 @@ def _editable_channels(cfg: dict) -> dict:
     platform = cfg.get("platform")
     if platform:
         # Mirrors the loader's single-bot migration, which wins over BotOS.
+        from praisonai_bot.bots._channel_access import top_level_access
         from praisonai_bot.bots._config_schema import GatewayConfigSchema
 
         # Resolve a ``${VAR}`` platform first, as the loader does.
@@ -459,9 +460,9 @@ def _editable_channels(cfg: dict) -> dict:
         block["token"] = token or GatewayConfigSchema._credential_env_ref(platform)
         if platform == "slack" and cfg.get("app_token") is not None:
             block["app_token"] = cfg.pop("app_token")
-        for key in ("unknown_user_policy", "owner_user_id"):
-            if cfg.get(key) is not None:
-                block[key] = cfg[key]
+        for key, value in top_level_access(cfg).items():
+            block[key] = value
+            del cfg[key]
         channels[platform] = block
     elif cfg.get("platforms"):
         for pname, pcfg in cfg.pop("platforms").items():

@@ -31,6 +31,7 @@ EXPECTED = {
     "supports_pdf_input": False, "supports_audio_input": False,
     "is_reasoning_model": False, "max_output_tokens": None,
 }
+MODELS = {"is_reasoning_model": "my-model"}  # gpt-4* is answered by name, without litellm
 LOOKUPS = {"max_output_tokens": 2}  # get_model_info, then model_cost
 
 
@@ -46,9 +47,10 @@ def broken_litellm(monkeypatch):
 
 @pytest.mark.parametrize("name", sorted(EXPECTED))
 def test_failure_is_logged_and_answer_unchanged(name, broken_litellm, caplog):
+    model = MODELS.get(name, "gpt-4o")
     with caplog.at_level(logging.DEBUG, logger=mc.__name__):
-        assert getattr(mc, name)("gpt-4o") == EXPECTED[name]
+        assert getattr(mc, name)(model) == EXPECTED[name]
     records = [r for r in caplog.records if r.name == mc.__name__ and r.exc_info]
     assert len(records) == LOOKUPS.get(name, 1)
-    assert all(name in r.getMessage() and "gpt-4o" in r.getMessage() for r in records)
+    assert all(name in r.getMessage() and model in r.getMessage() for r in records)
     assert all(isinstance(r.exc_info[1], RuntimeError) for r in records)

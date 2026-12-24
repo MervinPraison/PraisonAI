@@ -178,6 +178,9 @@ impl AgentBuilder {
     }
 
     /// Add a tool
+    ///
+    /// To give one tool to many agents, make it an `Arc` and pass clones of that:
+    /// a tool that holds its schema takes a few kilobytes.
     pub fn tool(mut self, tool: impl Tool + 'static) -> Self {
         self.tools.push(Arc::new(tool));
         self

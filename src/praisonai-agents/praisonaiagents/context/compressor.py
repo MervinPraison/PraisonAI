@@ -394,8 +394,8 @@ Provide a concise summary under {max_tokens} tokens that preserves the essential
                 
         except Exception as e:
             # Log error but don't raise - fallback will handle
-            import logging
-            logging.getLogger(__name__).warning(f"LLM summarization failed: {e}")
+            from praisonaiagents._logging import get_logger
+            get_logger(__name__).warning(f"LLM summarization failed: {e}")
             return None
     
     def _create_fallback_summary(self, messages: List[Dict[str, Any]]) -> str:

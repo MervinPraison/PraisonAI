@@ -80,3 +80,64 @@ def test_storage_sorts_mixed_timestamps_by_instant(tmp_path):
 
     storage.cleanup_old_plans(keep_count=2)
     assert [plan["id"] for plan in storage.list_plans()] == ["latest", "offset"]
+
+
+def test_storage_round_trip_keeps_step_details(tmp_path):
+    storage = PlanStorage(base_path=str(tmp_path))
+    plan = Plan(
+        name="Ship auth",
+        description="Goals:\n\n1. Be secure\n2. Be fast",
+        steps=[
+            PlanStep(
+                id="design", description="Design API", agent="Architect",
+                tools=["read_file", "search"], status="completed",
+            ),
+            PlanStep(id="build", description="Build API", dependencies=["design"]),
+            PlanStep(id="test", description="Test API", dependencies=["design", "build"]),
+        ],
+    )
+    storage.save_plan(plan)
+
+    loaded = storage.load_plan(plan.id)
+
+    assert loaded.steps == plan.steps
+    assert loaded.description == plan.description
+    assert [s.id for s in loaded.get_next_steps()] == ["build"]
+    assert loaded.to_markdown() == plan.to_markdown()
+
+
+def test_storage_round_trip_keeps_multi_line_step_descriptions(tmp_path):
+    storage = PlanStorage(base_path=str(tmp_path))
+    plan = Plan(name="N", steps=[
+        PlanStep(
+            id="a", description="Do A\n1. sub detail\n\n  - Agent: nobody\n- ID: example\n## Steps\n2. more",
+            agent="Dev",
+        ),
+        PlanStep(id="b", description="Do B", dependencies=["a"]),
+    ])
+    storage.save_plan(plan)
+
+    loaded = storage.load_plan(plan.id)
+
+    assert loaded.steps == plan.steps
+    assert [s.id for s in loaded.get_next_steps()] == ["a"]
+
+
+def test_from_markdown_without_step_ids_does_not_block_steps():
+    # Files saved before step IDs were written name IDs no loaded step has.
+    loaded = Plan.from_markdown(
+        "# Demo\n\n## Steps\n\n"
+        "1. ✅ First\n   - Agent: Developer\n\n"
+        "2. ⬜ Second\n   - Depends on: 1a2b3c4d\n"
+    )
+
+    assert loaded.steps[0].agent == "Developer"
+    assert [s.description for s in loaded.get_next_steps()] == ["Second"]
+
+
+def test_from_markdown_without_steps_heading_still_reads_steps():
+    loaded = Plan.from_markdown("# Demo\n\n1. First\n2. ✅ Second\n")
+
+    assert [(s.description, s.status) for s in loaded.steps] == [
+        ("First", "pending"), ("Second", "completed"),
+    ]

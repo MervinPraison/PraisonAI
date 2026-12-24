@@ -439,13 +439,11 @@ def _crawl_with_httpx(urls: List[str]) -> List[Dict[str, Any]]:
             except Exception:
                 # Fall back to the flat-text extraction so the tool never fails.
                 import re
-                raw = content
-                raw = re.sub(r'<script[^>]*>.*?</script>', '', raw, flags=re.DOTALL | re.IGNORECASE)
-                raw = re.sub(r'<style[^>]*>.*?</style>', '', raw, flags=re.DOTALL | re.IGNORECASE)
-                title_match = re.search(r'<title[^>]*>([^<]+)</title>', raw, re.IGNORECASE)
+                from praisonaiagents.utils.text_spans import remove_tag_spans, remove_tags
+                raw = remove_tag_spans(remove_tag_spans(content, "script"), "style")
+                title_match = re.search(r'<title[^<>]*>([^<]+)</title>', raw, re.IGNORECASE)
                 title = title_match.group(1).strip() if title_match else ""
-                raw = re.sub(r'<[^>]+>', ' ', raw)
-                content = re.sub(r'\s+', ' ', raw).strip()
+                content = re.sub(r'\s+', ' ', remove_tags(raw)).strip()
 
             results.append({
                 "url": url,

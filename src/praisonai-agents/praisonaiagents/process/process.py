@@ -1,4 +1,4 @@
-import logging
+from praisonaiagents._logging import get_logger
 import asyncio
 import threading
 import time
@@ -14,7 +14,7 @@ from .manager_schema import ManagerInstructions
 import csv
 import os
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 class LoopItems(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
