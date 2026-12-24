@@ -222,9 +222,7 @@ class RetrievalConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RetrievalConfig":
         """Create from dictionary."""
-        # to_dict() lists every field; without a chosen policy they are only the defaults.
-        named = ("policy", "auto_min_length") if data.get("policy_chosen", True) else ()
-        chosen = {name: data[name] for name in named if name in data}
+        chosen = {name: data[name] for name in ("policy", "auto_min_length") if name in data}
         if isinstance(chosen.get("policy"), str):
             chosen["policy"] = RetrievalPolicy(chosen["policy"])
         
@@ -238,7 +236,7 @@ class RetrievalConfig:
                 auto_keywords = frozenset(auto_keywords)
             chosen["auto_keywords"] = auto_keywords
         
-        return cls(
+        config = cls(
             enabled=data.get("enabled", True),
             top_k=data.get("top_k", 5),
             min_score=data.get("min_score", 0.0),
@@ -271,6 +269,9 @@ class RetrievalConfig:
             system_separation=data.get("system_separation", True),
             **chosen,
         )
+        # to_dict() lists every field, so it also says whether the policy was chosen.
+        config._policy_chosen = data.get("policy_chosen", config._policy_chosen)
+        return config
     
     def to_knowledge_config(self) -> Dict[str, Any]:
         """Convert to Knowledge-compatible config."""

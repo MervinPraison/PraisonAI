@@ -419,3 +419,11 @@ def test_dict_copy_keeps_whether_a_policy_was_chosen(config, searches):
     copied = RetrievalConfig.from_dict(config.to_dict())
     assert copied == config
     assert config.should_retrieve("office location") is copied.should_retrieve("office location") is searches
+
+
+def test_dict_copy_keeps_a_policy_set_after_construction():
+    config = RetrievalConfig()
+    config.policy, config.auto_min_length = RetrievalPolicy.NEVER, 20
+    copied = RetrievalConfig.from_dict(config.to_dict())
+    assert copied == config
+    assert copied.should_retrieve("what is it?") is False
