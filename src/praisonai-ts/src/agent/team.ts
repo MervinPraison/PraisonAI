@@ -371,6 +371,15 @@ export class AgentTeam {
   private failedStop?: TeamTask;
   /** True once a run has finished, so the next one starts its Tasks afresh. */
   private hasRun = false;
+  /**
+   * Runs and tasks under way: a failed run can leave tasks behind that still
+   * finish. A run that starts meanwhile gets {@link forOverlappingRun}.
+   */
+  private active = 0;
+  /** The tasks as given; `tasks` holds the plan's steps while a planned run lasts. */
+  private givenTasks: TeamTask[];
+  /** Set for an overlapping run, whose tasks already refer to each other. */
+  private linked = false;
   /** The `content` the current run was started with, handed to task handlers. */
   private runContent?: string;
 
@@ -515,6 +524,7 @@ export class AgentTeam {
     this.tasks = config.tasks
       ? this.taskList.prepare(config.tasks, { ...(this.variables ?? {}) }).map((task, i) => this.normaliseTask(task, i))
       : this.generateTasks();
+    this.givenTasks = this.tasks;
 
     // The shared context starts from what the members are for, so a task that
     // reads it sees who is on the team as well as what they have produced.
@@ -995,7 +1005,12 @@ export class AgentTeam {
     // that and nothing else, also where `{{previous}}` or a handler reads it.
     const chosen = chosenInput(entry);
     const prompt = this.promptFor(entry, isFirst, content, previousResult, previousOutputs, chosen);
-    return this.runTask(entry, agent, prompt, chosen ?? previousResult);
+    this.active++;
+    try {
+      return await this.runTask(entry, agent, prompt, chosen ?? previousResult);
+    } finally {
+      this.active--;
+    }
   }
 
   /**
@@ -1256,6 +1271,31 @@ export class AgentTeam {
   }
 
   /**
+   * This team for a run that starts while another one is under way: the same
+   * members and settings, with task state of its own, so neither run reads or
+   * skips on the other's answers. The caller's Task objects show the first run.
+   */
+  private forOverlappingRun(): AgentTeam {
+    const copies = new Map<unknown, Task>();
+    for (const { task } of this.givenTasks) {
+      if (task) copies.set(task, Object.assign(Object.create(Object.getPrototypeOf(task)), task));
+    }
+    const own = <T>(items: readonly T[]): T[] => items.map((item) => (copies.get(item) as T | undefined) ?? item);
+    copies.forEach((copy) => {
+      copy.context = own(copy.context);
+      copy.dependencies = own(copy.dependencies);
+    });
+    const tasks = this.givenTasks.map((entry): TeamTask => ({
+      ...entry,
+      task: entry.task && copies.get(entry.task),
+      chosen: entry.chosen && own(entry.chosen),
+      dependencies: entry.dependencies && own(entry.dependencies),
+    }));
+    const run: AgentTeam = Object.create(this);
+    return Object.assign(run, { tasks, givenTasks: tasks, active: 0, hasRun: true, linked: true, currentPlan: undefined, todoList: undefined });
+  }
+
+  /**
    * Run every task.
    *
    * @param content - Python parity: content. Added to every task's context.
@@ -1266,30 +1306,34 @@ export class AgentTeam {
   async start(content: string | undefined, options: AgentTeamStartDictOptions): Promise<Record<string, string>>;
   async start(content?: string, options?: AgentTeamStartOptionsInput): Promise<string[] | Record<string, string>>;
   async start(content?: string, options?: AgentTeamStartOptionsInput): Promise<string[] | Record<string, string>> {
+    if (this.active > 0) return this.forOverlappingRun().start(content, options);
     const returnDict = options?.returnDict ?? false;
     const printResults = resolveOutputPreset(options?.output, 'AgentTeam.start') ?? this.verbose;
 
-    await Logger.debug('Starting AgentTeam execution...');
-    await Logger.debug('Process mode:', this.process);
-    await Logger.debug('Tasks:', this.tasks.map((t) => t.prompt));
-
-    // Fresh run: clear stale status/results so a reused team does not skip
-    // already-"completed" tasks, and scope the shared context to this run so a
-    // task is handed only what this run has produced. Per-run engine state --
-    // the variables a handler publishes and the stop flag -- starts clean too,
-    // and `nextTasks` edges become each task's `previousTasks` before anything
-    // runs (Python does this at the top of process.workflow()).
-    const savedTasks = this.tasks;
-    this.resetTaskState();
-    this.contextRunOffset = this.contextManager?.getByRole('assistant').length ?? 0;
-    this.runContent = content;
-    this.runVariables = {};
-    this.stopRequested = false;
-    this.failedStop = undefined;
-    linkEntries(this.tasks);
-    this.taskList.link(this.tasks);
+    this.active++;
 
     try {
+      // Fresh run: clear stale status/results so a reused team does not skip
+      // already-"completed" tasks, and scope the shared context to this run so a
+      // task is handed only what this run has produced. Per-run engine state --
+      // the variables a handler publishes and the stop flag -- starts clean too,
+      // and `nextTasks` edges become each task's `previousTasks` before anything
+      // runs (Python does this at the top of process.workflow()).
+      // All of it before the first `await`, so that a run started next finds the
+      // tasks linked.
+      this.resetTaskState();
+      this.contextRunOffset = this.contextManager?.getByRole('assistant').length ?? 0;
+      this.runContent = content;
+      this.runVariables = {};
+      this.stopRequested = false;
+      this.failedStop = undefined;
+      linkEntries(this.tasks);
+      if (!this.linked) this.taskList.link(this.tasks);
+
+      await Logger.debug('Starting AgentTeam execution...');
+      await Logger.debug('Process mode:', this.process);
+      await Logger.debug('Tasks:', this.tasks.map((t) => t.prompt));
+
       if (this.planningSettings.enabled) {
         const outcome = await this.applyPlanning();
         if (outcome === 'aborted') return returnDict ? {} : [];
@@ -1336,8 +1380,9 @@ export class AgentTeam {
       // Planning replaces the tasks for one run only; restore the configured
       // tasks so the next run re-plans from the originals (Python parity:
       // `_run_with_planning` -> `self.tasks = original_tasks`).
-      this.tasks = savedTasks;
+      this.tasks = this.givenTasks;
       this.hasRun = true;
+      this.active--;
     }
   }
 
