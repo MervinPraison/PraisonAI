@@ -39,6 +39,6 @@ def todo_done(
     """Mark a todo as done."""
     from praisonai_code._wrapper_bridge import run_wrapper_command
     
-    argv = ['todo', 'done', task_id]
+    argv = ['todo', 'complete', task_id]
     
     run_wrapper_command(argv, feature="todo")

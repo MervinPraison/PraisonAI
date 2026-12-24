@@ -210,12 +210,14 @@ def judge_goal(
     """
     from ..eval.grader import _normalize_litellm_params
     from ..eval.judge import Judge
+    from ..llm._model_middleware import send
 
     prompt = _build_goal_judge_prompt(state, transcript_tail, verification_block)
     try:
         judge = Judge(model=judge_model or _default_judge_model(), temperature=0.0)
         litellm = judge._get_litellm()
-        response = litellm.completion(
+        response = send(
+            litellm.completion,
             **_normalize_litellm_params({
                 "model": judge.model,
                 "messages": [{"role": "user", "content": prompt}],

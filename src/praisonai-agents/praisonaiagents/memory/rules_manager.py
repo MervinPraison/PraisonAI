@@ -448,7 +448,7 @@ class RulesManager:
                                    import_path, file_path)
                     return match.group(0)
                 try:
-                    imported_content = file_path.read_text(encoding="utf-8")
+                    imported_content = file_path.read_text(encoding="utf-8-sig")
                     # Recursively process imports in imported content
                     imported_content = self._process_imports(
                         imported_content, 
@@ -550,7 +550,7 @@ class RulesManager:
     def _load_rule_file(self, file_path: Path) -> Optional[Rule]:
         """Load a single rule file with @import processing and truncation."""
         try:
-            content = file_path.read_text(encoding="utf-8")
+            content = file_path.read_text(encoding="utf-8-sig")
             frontmatter, body = self._parse_frontmatter(content)
             
             # Process @imports in the body
@@ -610,7 +610,7 @@ class RulesManager:
                 if not file_path.exists():
                     return None
             
-            content = file_path.read_text(encoding="utf-8")
+            content = file_path.read_text(encoding="utf-8-sig")
             frontmatter, body = self._parse_frontmatter(content)
             
             # Process @imports in the body

@@ -225,7 +225,7 @@ class YAMLWorkflowParser:
                     for field in ['expected_output', 'context', 'output_file', 
                                   'output_json', 'create_directory', 'callback',
                                   'async_execution', 'guardrail', 'max_retries',
-                                  'skip_on_failure', 'retry_delay']:
+                                  'skip_on_failure', 'retry_delay', 'on_error']:
                         if field in task_config:
                             step[field] = task_config[field]
                     
@@ -923,6 +923,8 @@ class YAMLWorkflowParser:
         Returns:
             Step object (Agent, Task, or pattern)
         """
+        self._warn_unused_on_error(step_data)
+
         # Check for pattern types
         if 'route' in step_data:
             return self._parse_route_step(step_data)
@@ -942,6 +944,61 @@ class YAMLWorkflowParser:
             # Generic step
             return self._parse_generic_step(step_data)
     
+    @staticmethod
+    def _read_on_error(step_data: Dict) -> Optional[str]:
+        """Return the step's ``on_error`` as ``Task`` expects it, or None for the default.
+
+        The engine continues past a failure for every value but ``"stop"``, so a
+        value it does not know is dropped here rather than passed on.
+        """
+        value = step_data.get("on_error")
+        if value is None:
+            return None
+        step_name = step_data.get("name") or step_data.get("agent") or "step"
+        policy = value.strip().lower() if isinstance(value, str) else None
+        if policy not in ("stop", "continue", "retry"):
+            logger.warning(
+                "Ignoring on_error=%r on step '%s': expected 'stop', 'continue' or 'retry'. "
+                "The default, 'stop', applies.", value, step_name,
+            )
+            return None
+        if policy == "retry":
+            logger.warning(
+                "on_error='retry' on step '%s' adds no attempts ('max_retries' sets those, with "
+                "any on_error): if the step still fails, the workflow continues, as with 'continue'.",
+                step_name,
+            )
+        return policy
+
+    # Where ``on_error`` belongs when a step only holds other steps.
+    _ON_ERROR_ADVICE = {
+        "route": "a route lists agent names, which take no step settings, and stops when one "
+                 "fails. To choose per agent, use an 'if' step and set it on the agent steps inside",
+        "parallel": "set it on the agent steps inside it",
+        "loop": "set it on the agent steps inside it",
+        "if": "set it on the agent steps under 'then' and 'else'",
+        "include": "set it on the steps of the included recipe",
+    }
+
+    def _warn_unused_on_error(self, step_data: Dict) -> None:
+        """Say so when ``on_error`` sits on a step that only holds other steps."""
+        if step_data.get("on_error") is None:
+            return
+        # Same order as the dispatch in _parse_single_step.
+        forms = ("route", "parallel", "loop", "repeat", "include", "if")
+        form = next((key for key in forms if key in step_data), None)
+        if form == "loop":
+            loop_config = step_data["loop"]
+            in_loop = loop_config if isinstance(loop_config, dict) else {}
+            if not (step_data.get("steps") or in_loop.get("steps")):
+                # A single-step loop passes the key on, unless that step is an include.
+                runs_agent = "agent" in step_data or "step" in step_data or "step" in in_loop
+                form = "include" if "include" in step_data and not runs_agent else None
+        if form in self._ON_ERROR_ADVICE:
+            logger.warning(
+                "'on_error' on a '%s' step has no effect: %s.", form, self._ON_ERROR_ADVICE[form]
+            )
+
     def _parse_agent_step(
         self, step_data: Dict, index: int = 0, step_names: Optional[set[str]] = None,
         position: Optional[int] = None,
@@ -961,6 +1018,9 @@ class YAMLWorkflowParser:
             "output_variable", "skip_on_failure", "retry_delay",
         )
         options = {key: step_data[key] for key in fields if step_data.get(key) is not None}
+        on_error = self._read_on_error(step_data)
+        if on_error is not None:
+            options["on_error"] = on_error
         if step_data.get("guardrail") is not None:
             options["guardrails"] = step_data["guardrail"]
         name = step_data.get("name")
@@ -1120,10 +1180,12 @@ class YAMLWorkflowParser:
             Loop pattern object
             
         Supports multiple syntax forms:
-            # Simple form with agent at step level
+            # Simple form with agent at step level (on_error: continue keeps
+            # looping past an item whose agent failed)
             - loop:
                 over: items
               agent: processor
+              on_error: continue
               
             # Nested step form
             - loop:
@@ -1203,7 +1265,11 @@ class YAMLWorkflowParser:
         # First check for agent at step level (original syntax)
         agent_id = step_data.get('agent')
         if agent_id and agent_id in self._agents:
-            agent_or_step = self._parse_agent_step({"agent": agent_id, "action": step_data.get("action")})
+            agent_or_step = self._parse_agent_step({
+                "agent": agent_id, "action": step_data.get("action"),
+                "on_error": step_data.get("on_error"),
+                "max_retries": step_data.get("max_retries"),
+            })
 
         # Check for step: syntax (nested form)
         if 'step' in step_data:
@@ -1211,17 +1277,27 @@ class YAMLWorkflowParser:
             if isinstance(step_def, dict) and 'agent' in step_def:
                 agent_id = step_def['agent']
                 if agent_id in self._agents:
-                    agent_or_step = self._parse_agent_step(step_def)
+                    agent_or_step = self._parse_agent_step({
+                        "on_error": step_data.get("on_error"),
+                        "max_retries": step_data.get("max_retries"),
+                        **step_def,
+                    })
             elif isinstance(step_def, str):
                 # step: agent_name shorthand
                 if step_def in self._agents:
-                    agent_or_step = self._agents[step_def]
+                    agent_or_step = self._parse_agent_step({
+                        "agent": step_def, "on_error": step_data.get("on_error"),
+                        "max_retries": step_data.get("max_retries"),
+                    })
         
         # Check for step inside loop config
         if 'step' in loop_config:
             step_def = loop_config['step']
             if isinstance(step_def, str) and step_def in self._agents:
-                agent_or_step = self._agents[step_def]
+                agent_or_step = self._parse_agent_step({
+                    "agent": step_def, "on_error": step_data.get("on_error"),
+                    "max_retries": step_data.get("max_retries"),
+                })
         
         # Check for include at step level (include inside loop)
         if agent_or_step is None and 'include' in step_data:
@@ -1266,7 +1342,11 @@ class YAMLWorkflowParser:
         agent_id = step_data.get('agent')
         
         if agent_id and agent_id in self._agents:
-            agent = self._parse_agent_step({"agent": agent_id, "action": step_data.get("action")})
+            agent = self._parse_agent_step({
+                "agent": agent_id, "action": step_data.get("action"),
+                "on_error": step_data.get("on_error"),
+                "max_retries": step_data.get("max_retries"),
+            })
 
             # Get repeat parameters
             until = repeat_config.get('until')
@@ -1318,10 +1398,13 @@ class YAMLWorkflowParser:
         """
         name = step_data.get('name', 'step')
         action = step_data.get('action', '')
+        on_error = self._read_on_error(step_data)
+        options = {} if on_error is None else {'on_error': on_error}
         
         return Task(
             name=name,
             action=action,
+            **options,
         )
     
     def register_tool(self, name: str, tool: Callable) -> None:

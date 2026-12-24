@@ -321,3 +321,12 @@ class TestProviderMapping:
             assert ep.model == "anthropic/claude-3-5-sonnet"
             # Should be None, not any other provider's key
             assert ep.api_key is None
+
+
+@pytest.mark.parametrize("module", ["praisonai_code.llm.credentials", "praisonai.llm.credentials"])
+def test_credentials_modules_still_export_the_default_model_helper(module):
+    import importlib
+
+    from praisonai_code.llm.env import default_model_for_available_provider
+
+    assert importlib.import_module(module).default_model_for_available_provider is default_model_for_available_provider
