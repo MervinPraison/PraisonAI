@@ -2223,18 +2223,19 @@ export class Agent {
    * the same raw prompt with a different chained context is a DIFFERENT model
    * input and must not share a cache entry. Omitting it let `execute(task,
    * contextA)` return the response computed for `execute(task, contextB)`.
+   * The same goes for attachments: one question about two pictures is two turns.
    */
-  private cacheKeyFor(prompt: string, previousResult?: string): string {
-    return `${this.sessionId}:${previousResult ?? ''}:${prompt}`;
+  private cacheKeyFor(prompt: string, previousResult?: string, attachments: string[] = []): string {
+    return JSON.stringify([this.sessionId, previousResult ?? '', prompt, ...attachments]);
   }
 
   /**
    * Get cached response if available and not expired
    */
-  private getCachedResponse(prompt: string, previousResult?: string): string | null {
+  private getCachedResponse(prompt: string, previousResult?: string, attachments?: string[]): string | null {
     if (!this.cache) return null;
     
-    const cacheKey = this.cacheKeyFor(prompt, previousResult);
+    const cacheKey = this.cacheKeyFor(prompt, previousResult, attachments);
     const cached = this.responseCache.get(cacheKey);
     
     if (cached) {
@@ -2252,10 +2253,10 @@ export class Agent {
   /**
    * Cache a response
    */
-  private cacheResponse(prompt: string, response: string, previousResult?: string): void {
+  private cacheResponse(prompt: string, response: string, previousResult?: string, attachments?: string[]): void {
     if (!this.cache) return;
     
-    const cacheKey = this.cacheKeyFor(prompt, previousResult);
+    const cacheKey = this.cacheKeyFor(prompt, previousResult, attachments);
     this.responseCache.set(cacheKey, { response, timestamp: Date.now() });
   }
 
@@ -3832,7 +3833,7 @@ export class Agent {
     // Check cache first. previousResult is part of the key: it is substituted
     // into the prompt before the model sees it, so a different chained context
     // is a different call and must miss the cache.
-    const cached = this.getCachedResponse(prompt, previousResult);
+    const cached = this.getCachedResponse(prompt, previousResult, options?.attachments);
     if (cached) {
       // A served cache hit is still what the agent produced this turn, so
       // getResult() must reflect it -- runTurn (which records _lastResult) is
@@ -3843,8 +3844,8 @@ export class Agent {
     
     const response = await this.runRecorded(prompt, previousResult, undefined, signal, undefined, options);
     
-    // Cache the response under the same previousResult-aware key.
-    this.cacheResponse(prompt, response, previousResult);
+    // Cache the response under the same key.
+    this.cacheResponse(prompt, response, previousResult, options?.attachments);
     
     return response;
   }
