@@ -235,8 +235,21 @@ def test_key_value_secrets_are_masked(line, kept):
     assert not any(v in content for v in ("abcdefgh", "hunter2222", "SECRET", "stripe"))
 
 
+@pytest.mark.parametrize("line, expected", [
+    ("password='my long secret' done", "[redacted:secret:1] done"),
+    ('api_key: "two words", next', "[redacted:secret:1], next"),
+    (r"password='it\'s a secret' done", "[redacted:secret:1] done"),
+    ("password='C:\\my dir\\' done", "[redacted:secret:1] done"),
+    # An unclosed value does not run into the value after it.
+    ("token='abcdefgh password='hunter2222'", "[redacted:secret:1] [redacted:secret:2]"),
+])
+def test_quoted_values_are_masked_whole(line, expected):
+    out = redact_transcript({"chat_history": [{"role": "tool", "content": line}]})
+    assert out["chat_history"][0]["content"] == expected
+
+
 def test_long_tokens_are_scanned_in_linear_time():
-    text = "a" * 100_000 + " " + "token" * 20_000
+    text = "a" * 100_000 + " " + "token" * 20_000 + " token='" + "= " * 50_000
     start = time.process_time()
     out = redact_transcript({"chat_history": [{"role": "tool", "content": text}]})
     assert out["chat_history"][0]["content"] == text

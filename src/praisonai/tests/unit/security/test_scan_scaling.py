@@ -6,8 +6,8 @@ import time
 
 import pytest
 
-from praisonai.computer.privacy import scrub_secrets
-from praisonai.scheduler.run_policy import _INJECTION_PATTERNS
+from praisonai.computer.privacy import _KV_SECRET_RE, scrub_secrets
+from praisonai.scheduler.run_policy import _INJECTION_PATTERNS, RunPolicy
 from praisonai.security import injection
 from praisonai.security.injection import scan_text
 
@@ -80,9 +80,30 @@ def test_long_text_is_scanned_in_linear_time(text):
     ("PASSWORD='C:\\my dir\\' x", "PASSWORD='[REDACTED]' x"),
     ('api_key="a b"', 'api_key="[REDACTED]"'),
     ("SECRET='abc def", "SECRET='[REDACTED] def"),
+    ("TOKEN='a\\\\\rb\\\\' PASSWORD='two'", "TOKEN='[REDACTED]' PASSWORD='[REDACTED]'"),
 ])
 def test_quoted_secret_values_are_masked(value, expected):
     assert scrub_secrets(value) == expected
+
+
+def test_quoted_values_end_where_the_plain_pattern_ends():
+    plain = re.compile(
+        r"(?i)(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY)\s*[:=]\s*)"
+        r"(?:(?P<quote>['\"])(?:\\.|(?!(?P=quote))[^\r\n])*(?P=quote)|(?P<unclosed>['\"]?)[^\s'\",;]+)"
+    )
+    tokens = ["\\", "\\", "\\\\", "\r", "\\\r", "\n", "'", '"', "\\'", '\\"', "a", " ", ";",
+              "TOKEN='", 'TOKEN="', "' PASSWORD='", '" API_KEY: "', "SECRET="]
+    rnd = random.Random(5)
+    for _ in range(40_000):
+        text = "TOKEN=" + rnd.choice("'\"") + "".join(rnd.choice(tokens) for _ in range(rnd.randint(1, 12)))
+        expected = [(m.span(), m["quote"], m["unclosed"]) for m in plain.finditer(text)]
+        assert [(m.span(), m["quote"], m["unclosed"]) for m in _KV_SECRET_RE.finditer(text)] == expected, repr(text)
+
+
+def test_reported_reason_of_a_tag_is_stable():
+    """An ongoing failure is recognised by its reason, also after an update."""
+    reason = RunPolicy().scan_prompt("a </ system > b").reason
+    assert reason == r"assembled prompt matched injection pattern: '<\\s*/?\\s*system\\s*>'"
 
 
 def test_unclosed_value_with_many_backslashes_is_masked_quickly():

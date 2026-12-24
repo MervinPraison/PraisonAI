@@ -56,7 +56,11 @@ _SECRET_PATTERNS: Tuple[re.Pattern, ...] = (
         # The key is taken whole from its first character, so a long token that
         # is not a key is read once.
         r"(?i)(?<![A-Za-z0-9_.\-])(?=[A-Za-z0-9_.\-]*(?:api[_-]?key|secret|token|password|access[_-]?key))"
-        r"[A-Za-z0-9_.\-]+\s*[:=]\s*['\"]?([^\s'\"]{8,})"
+        r"[A-Za-z0-9_.\-]+\s*[:=]\s*"
+        # A quoted value is taken up to its closing quote, spaces included. A quote
+        # right after "=" or ":" opens the next value, so it closes nothing.
+        r"(?:(?P<q>['\"])(?:\\.|[:=](?!\s*(?P=q))|(?!(?P=q))[^\r\n\\:=]){8,}\\?(?P=q)"
+        r"|['\"]?[^\s'\"]{8,})"
     ),
 )
 
