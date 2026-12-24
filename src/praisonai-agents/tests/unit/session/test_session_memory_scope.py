@@ -25,6 +25,23 @@ def test_direct_write_is_found_by_the_session_that_made_it(user_id, memory_type)
     assert _texts(Session(session_id="S", user_id="other"), "apple", memory_type) == []
 
 
+@pytest.mark.parametrize("memory_type", ["long", "short"])
+def test_older_records_without_a_user(memory_type, caplog):
+    """The default user still finds them; a named user is told that they exist."""
+    session = Session(session_id="S")
+    session.memory.owner_id = None  # as writes were made before
+    getattr(session.memory, f"store_{memory_type}_term")("apple pie recipe")
+    assert _texts(Session(session_id="S"), "apple", memory_type) == ["apple pie recipe"]
+    assert _texts(Session(session_id="S", user_id="ann"), "apple", memory_type) == []
+    assert "name no user" in caplog.text
+
+
+def test_user_named_in_the_memory_config_is_the_sessions_user():
+    session = Session(session_id="S", memory_config={"user_id": "alice"})
+    session.memory.store_long_term("apple pie recipe")
+    assert session.user_id == "alice" and _texts(session, "apple") == ["apple pie recipe"]
+
+
 def test_record_naming_another_user_keeps_that_user():
     session = Session(session_id="S", user_id="u1")
     session.memory.store_long_term("apple tart", metadata={"user_id": "u2"})

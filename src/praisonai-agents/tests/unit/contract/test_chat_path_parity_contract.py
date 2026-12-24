@@ -238,6 +238,33 @@ def test_retrieval_keeps_the_image_in_a_multimodal_prompt(stub, mode, route):
 
 
 @pytest.mark.parametrize("mode,route", _cells())
+def test_an_image_alone_searches_for_nothing(stub, mode, route):
+    knowledge = _Knowledge()
+    agent = _agent(route, stub, knowledge=knowledge)
+    prompt = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]
+    assert _ask(agent, mode, prompt) == "hello"
+    assert knowledge.queries == []
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_context_template_may_hold_other_braces(stub, mode, route):
+    agent = _agent(route, stub, knowledge=_Knowledge(), retrieval_config={"context_template": '{"ctx": "{context}"}'})
+    assert _ask(agent, mode, "hi") == "hello"
+    assert "ctx" in str(REQUESTS[0][1]) and "the office is in Leeds" in str(REQUESTS[0][1])
+
+
+@pytest.mark.parametrize("flags,searches", [({}, 0), ({"force_retrieval": True}, 1)], ids=["skipped", "forced"])
+def test_auto_rag_agent_decides_alone_whether_to_search(stub, flags, searches):
+    from praisonaiagents.agents.auto_rag_agent import AutoRagAgent
+
+    knowledge = _Knowledge()
+    agent = AutoRagAgent(agent=_agent("openai_client", stub, knowledge=knowledge))
+    assert "hello" in agent.chat("hi", **flags)
+    assert len(knowledge.queries) == searches
+    assert str(REQUESTS[0][1]).count("the office is in Leeds") == searches
+
+
+@pytest.mark.parametrize("mode,route", _cells())
 def test_failed_search_sends_nothing_and_leaves_the_agent_usable(stub, mode, route):
     """A failed search raises on every path: it is not a failed model call."""
     knowledge = _Knowledge()

@@ -788,7 +788,7 @@ class Memory(MemoryCoreMixin):
             return results
         return [
             r for r in results
-            if all(r.get("metadata", {}).get(k) == v for k, v in metadata_filter.items())
+            if all((r.get("metadata") or {}).get(k) == v for k, v in metadata_filter.items())
         ]
 
     @staticmethod

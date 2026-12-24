@@ -214,6 +214,7 @@ class RetrievalConfig:
             "embedder_model": self.embedder_model,
             "embedder_config": self.embedder_config,
             "auto_min_length": self.auto_min_length,
+            "policy_chosen": self._policy_chosen,
             "context_template": self.context_template,
             "system_separation": self.system_separation,
         }
@@ -221,7 +222,9 @@ class RetrievalConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RetrievalConfig":
         """Create from dictionary."""
-        chosen = {name: data[name] for name in ("policy", "auto_min_length") if name in data}
+        # to_dict() lists every field; without a chosen policy they are only the defaults.
+        named = ("policy", "auto_min_length") if data.get("policy_chosen", True) else ()
+        chosen = {name: data[name] for name in named if name in data}
         if isinstance(chosen.get("policy"), str):
             chosen["policy"] = RetrievalPolicy(chosen["policy"])
         

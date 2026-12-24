@@ -832,6 +832,8 @@ class ChatMixin:
         self._ensure_knowledge_processed()
         # Search for what the user wrote, never the repr of image parts.
         query = prompt if isinstance(prompt, str) else self._memory_prefetch_query(prompt)
+        if not query.strip():  # an image alone: nothing to search for
+            return llm_prompt
         config = self._retrieval_config
         # Without a config, knowledge is always searched unless skipped.
         wanted = config.should_retrieve(query, force=force, skip=skip) if config is not None else not skip
@@ -843,7 +845,10 @@ class ChatMixin:
         template = (config.context_template if config is not None else "") or (
             "<retrieved_context>\n{context}\n</retrieved_context>"
         )
-        block = template.format(context=context)
+        try:
+            block = template.format(context=context)
+        except (KeyError, IndexError, ValueError):  # other braces in it, such as JSON
+            block = template.replace("{context}", context)
         if not isinstance(llm_prompt, list):
             return f"{llm_prompt}\n\n{block}"
         parts = list(llm_prompt)

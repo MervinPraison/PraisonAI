@@ -101,6 +101,8 @@ class Session:
             if agent_url is None:
                 while self._get_session_dir().exists():
                     self.session_id = uuid.uuid4().hex[:16]
+        user_id = user_id or (memory_config or {}).get("user_id")  # memory writes are stamped with it
+        self._user_named = bool(user_id)
         self.user_id = user_id or "default_user"
         self.agent_url = agent_url
         self.timeout = timeout
@@ -677,9 +679,19 @@ class Session:
         Returns:
             List of memory results
         """
-        if memory_type == "short":
-            return self.memory.search_short_term(query, limit=limit, user_id=self.user_id)
-        return self.memory.search_long_term(query, limit=limit, user_id=self.user_id)
+        search = self.memory.search_short_term if memory_type == "short" else self.memory.search_long_term
+        found = search(query, limit=limit, user_id=self.user_id)
+        if len(found) >= limit:
+            return found
+        # Records written before writes carried the session's user name nobody.
+        unowned = [r for r in search(query, limit=limit) if not (r.get("metadata") or {}).get("user_id")]
+        if not self._user_named:
+            return (found + unowned)[:limit]
+        if unowned:
+            logger.warning(
+                "Session %s: %d matching memories name no user, so they are not shown to user %r",
+                self.session_id, len(unowned), self.user_id)
+        return found
 
     def add_knowledge(self, source: str) -> None:
         """
@@ -701,9 +713,9 @@ class Session:
         Returns:
             List of knowledge results
         """
-        return self.knowledge.search(
-            query, user_id=self.user_id, agent_id=self.session_id, limit=limit
-        )
+        # Without a named user, the session id alone is the scope.
+        user = {"user_id": self.user_id} if self._user_named else {}
+        return self.knowledge.search(query, agent_id=self.session_id, limit=limit, **user)
 
     def clear_memory(self, memory_type: str = "all") -> None:
         """

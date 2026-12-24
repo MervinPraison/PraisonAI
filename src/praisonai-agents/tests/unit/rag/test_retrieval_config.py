@@ -411,3 +411,11 @@ class TestSerialization:
         assert restored.min_score == original.min_score
         assert restored.hybrid == original.hybrid
         assert restored.citations_mode == original.citations_mode
+
+
+@pytest.mark.parametrize("config,searches", [
+    (RetrievalConfig(top_k=3), True), (RetrievalConfig(policy=RetrievalPolicy.AUTO), False)], ids=["unset", "auto"])
+def test_dict_copy_keeps_whether_a_policy_was_chosen(config, searches):
+    copied = RetrievalConfig.from_dict(config.to_dict())
+    assert copied == config
+    assert config.should_retrieve("office location") is copied.should_retrieve("office location") is searches

@@ -27,6 +27,13 @@ def test_search_knowledge_returns_the_session_users_notes(sessions):
     assert [item.text for item in found.results] == ["office of ann"]
 
 
+def test_session_without_a_user_finds_knowledge_that_names_none(sessions):
+    session = Session(session_id="solo")
+    session._knowledge = sessions["ann"].knowledge
+    session.knowledge.store("office of nobody", agent_id="solo")
+    assert [item.text for item in session.search_knowledge("office").results] == ["office of nobody"]
+
+
 @pytest.mark.parametrize("memory_type", ["short", "long"])
 def test_search_memory_returns_the_session_users_notes(sessions, memory_type):
     for user, session in sessions.items():
