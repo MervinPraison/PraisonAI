@@ -92,6 +92,19 @@ describe('over HTTP', () => {
   afterAll(() => new Promise((resolve) => server.close(resolve)));
   beforeEach(() => { requests = []; judgeStatus = 200; });
 
+  it("an agent's written rule is judged with the agent's own model, key and base URL", async () => {
+    const agent = new Agent({
+      instructions: 'x', llm: 'my-model', apiKey: 'agent-key', baseURL, stream: false, verbose: false, guardrails: 'Be polite',
+    });
+    expect(await agent.chat('hi')).toBe('the answer');
+    expect(requests).toEqual([
+      { key: 'Bearer agent-key', model: 'my-model' },
+      { key: 'Bearer agent-key', model: 'my-model' },
+    ]);
+    judgeStatus = 401;
+    await expect(agent.chat('hi')).rejects.toThrow(/could not be completed/);
+  });
+
   it('an agent does not return an answer its judge could not check', async () => {
     judgeStatus = 401;
     const guard = new LLMGuardrail({ name: 'g', criteria: 'Be polite', llm: 'gpt-4o-mini', apiKey: 'k', baseURL });

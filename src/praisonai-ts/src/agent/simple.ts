@@ -1647,7 +1647,7 @@ export class Agent {
     const entries = Array.isArray(input) ? input : [input];
     entries.forEach((entry, i) => {
       if (typeof entry === 'string') {
-        const llmGuard = new LLMGuardrail({ name: `llm_guardrail_${i + 1}`, criteria: entry, llm: this._modelObject ?? this.llm });
+        const llmGuard = new LLMGuardrail({ name: `llm_guardrail_${i + 1}`, criteria: entry, llm: this._modelObject ?? this.llm, complete: (prompt) => this.completeOnce([{ role: 'user', content: prompt }]) });
         this.guardrails.push(new Guardrail({ name: llmGuard.name, check: (content) => llmGuard.run(content) }));
       } else if (entry instanceof Guardrail) {
         this.guardrails.push(entry);
