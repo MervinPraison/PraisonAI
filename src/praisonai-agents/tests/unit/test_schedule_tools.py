@@ -395,6 +395,33 @@ class TestScheduleManageTools:
             schedule_add(name="reminder", schedule="in 5 minutes", message="x", once=True)
         assert store.get_by_name("reminder").delete_after_run is True
 
+    def test_add_rejects_unparseable_until(self, tmp_path):
+        # A bad ``until`` would be treated as elapsed and the job retired
+        # before its first run, so it must be refused at add time.
+        from praisonaiagents.tools.schedule_tools import schedule_add
+        store = self._store(tmp_path)
+        with patch('praisonaiagents.tools.schedule_tools._get_store', return_value=store):
+            result = schedule_add(
+                name="standup", schedule="every day at 9am", message="x",
+                until="next friday",
+            )
+        assert result.startswith("Error adding schedule")
+        assert "until" in result
+        assert store.get_by_name("standup") is None
+
+    def test_add_keeps_valid_until(self, tmp_path):
+        from praisonaiagents.tools.schedule_tools import schedule_add
+        store = self._store(tmp_path)
+        with patch('praisonaiagents.tools.schedule_tools._get_store', return_value=store):
+            result = schedule_add(
+                name="standup", schedule="every day at 9am", message="x",
+                until="2099-01-01T00:00:00", tz="Europe/London",
+            )
+        assert "added" in result
+        job = store.get_by_name("standup")
+        assert job.until == "2099-01-01T00:00:00"
+        assert job.should_retire(time.time()) is False
+
     @pytest.mark.parametrize("schedule, once", [("in 20 minutes", True), ("*/30m", False)])
     def test_silent_tool_job_stays_unbound_after_reopen(self, tmp_path, schedule, once):
         from praisonaiagents.tools.schedule_tools import schedule_add
