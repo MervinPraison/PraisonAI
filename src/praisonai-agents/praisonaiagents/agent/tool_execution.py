@@ -588,6 +588,8 @@ def _with_additional_context(result: Any, context: str) -> Any:
         if isinstance(result, ToolResult):
             with_context = copy(result)
             with_context.content = [*result.content, {"type": "text", "text": context}]
+            if result.output is not None and all(p["type"] in ("text", "file") for p in _coerce_parts(result.content)):
+                with_context.output = f"{result.output}\n\n{context}"  # sent as text, not as parts
             return with_context
         logger.debug("AFTER_TOOL additional_context cannot be added to a %s", type(result).__name__)
         return result

@@ -2143,11 +2143,12 @@ Write the complete compiled report:"""
                 ))
             with _tool_clock_paused():
                 refusal, result = await self._gate_tool_async(function_name, arguments)
-            loop_blocked = result is not None
             if refusal is not None:
                 result = refusal
             elif result is None:
                 result = await self._execute_tool_async_retry_loop(function_name, arguments, tool_call_id, tools_override)
+            # The loop detector (a gate) and the loop guard (in the retry loop) both set it.
+            loop_blocked = isinstance(result, dict) and result.get("loop_blocked") is True
             _duration_ms = (time.time() - _tool_start_time) * 1000
             if _stream_active:
                 await _stream_emitter.emit_async(self._tool_stream_event(

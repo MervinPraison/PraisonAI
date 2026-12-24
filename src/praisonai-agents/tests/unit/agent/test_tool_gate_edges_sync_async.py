@@ -1,6 +1,7 @@
 """Edges of the tool gates that must hold on execute_tool and execute_tool_async."""
 import asyncio
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -101,6 +102,38 @@ def test_after_tool_context_is_added_to_a_copy_of_tool_result_parts(mode):
     assert result.content == [image, {"type": "text", "text": "note"}]
     assert result.output == value.output
     assert value.content == [image]
+
+
+@both
+def test_after_tool_context_reaches_a_result_that_is_sent_as_text(mode):
+    """Without an image the model gets ``str(result)``, not the parts."""
+    value = ToolResult(output="report", content=[{"type": "file", "name": "report.pdf"}])
+
+    def lookup():
+        """Look something up."""
+        return value
+
+    agent = _agent(lookup)
+    _on(agent, HookEvent.AFTER_TOOL, lambda data: HookResult(additional_context="note"))
+    assert str(_call(agent, mode)) == "report\n\nnote"
+    assert value.output == "report"
+
+
+def test_a_call_that_the_loop_guard_blocks_is_not_counted_as_executed(monkeypatch):
+    from praisonaiagents.escalation.loop_guard import GuardAction
+    calls = []
+
+    def lookup():
+        """Look something up."""
+        calls.append(1)
+        return "found it"
+
+    agent = _agent(lookup)
+    monkeypatch.setattr(agent._ensure_loop_guard(), "check", lambda *args, **kwargs: SimpleNamespace(
+        action=GuardAction.BLOCK, message="again"))
+    assert _call(agent, "async")["loop_blocked"] is True
+    assert calls == []
+    assert getattr(agent, "_autonomy_turn_tool_count", 0) == 0
 
 
 @both
