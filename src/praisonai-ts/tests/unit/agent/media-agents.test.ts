@@ -21,6 +21,8 @@ interface Seen { url: string; type: string; body: Buffer }
 const requests: Seen[] = [];
 let server: http.Server;
 let dir: string;
+/** Whether whisper-1 answers with word times. */
+let withWords = true;
 const saved = { ...process.env };
 
 beforeAll(async () => {
@@ -38,6 +40,9 @@ beforeAll(async () => {
         return res.end(JSON.stringify({
           text: 'hello world', language: 'english', duration: 1.5,
           segments: [{ id: 0, seek: 0, start: 0, end: 1.5, text: 'hello world', tokens: [], temperature: 0, avg_logprob: 0, compression_ratio: 1, no_speech_prob: 0 }],
+          ...(String(Buffer.concat(chunks)).includes('whisper-1') && withWords
+            ? { words: [{ word: 'hello', start: 0, end: 0.7 }, { word: 'world', start: 0.8, end: 1.5 }] }
+            : {}),
         }));
       }
       const text = 'a cat, a mat';
@@ -69,7 +74,7 @@ afterAll(async () => {
   await new Promise(resolve => server.close(resolve));
 });
 
-beforeEach(() => { requests.length = 0; });
+beforeEach(() => { requests.length = 0; withWords = true; });
 afterEach(() => { process.env.PATH = saved.PATH; });
 
 /** Parts of the last user message of request `index`. */
@@ -160,6 +165,20 @@ describe('AudioAgent', () => {
     const result = await new AudioAgent({ language: 'fr' }).transcribe(SPEECH, { segments: true });
     expect(String(requests[0].body)).toMatch(/name="language"\s+fr/);
     expect(result).toMatchObject({ duration: 1.5, segments: [{ text: 'hello world', start: 0, end: 1.5 }] });
+  });
+
+  it('transcribe asks for word times and returns them', async () => {
+    const result = await new AudioAgent({ language: 'fr' }).transcribe(SPEECH, { timestamps: true, segments: true });
+    expect(result.words).toEqual([{ word: 'hello', start: 0, end: 0.7 }, { word: 'world', start: 0.8, end: 1.5 }]);
+    expect(result.segments).toEqual([{ text: 'hello world', start: 0, end: 1.5 }]);
+    expect(String(requests[0].body)).toMatch(/name="timestamp_granularities\[\]"\s+word/);
+    expect(String(requests[0].body)).toMatch(/name="language"\s+fr/);
+  });
+
+  it('transcribe fails when word times were asked for and none came', async () => {
+    withWords = false;
+    await expect(new AudioAgent().transcribe(SPEECH, { timestamps: true })).rejects.toThrow(/No word timestamps/);
+    expect((await new AudioAgent().transcribe(SPEECH)).words).toBeUndefined();
   });
 });
 
