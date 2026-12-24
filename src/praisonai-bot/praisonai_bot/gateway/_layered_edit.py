@@ -37,6 +37,8 @@ def files_defining(config_path: str, keys: Sequence[str]) -> List[str]:
     load_composed_yaml(config_path, on_file=lambda p: seen.append(os.path.realpath(p)))
     found = []
     for path in dict.fromkeys(seen):
+        if os.path.isdir(path):  # a symlinked folder on the way to an include
+            continue
         with open(path, encoding="utf-8") as fh:
             value = yaml.safe_load(fh)
         for key in keys:

@@ -37,6 +37,7 @@ ROOT = "# my deployment\n$include: shared.yaml  # base\n"
 @pytest.fixture
 def make(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home" / ".praisonai"))
     monkeypatch.delenv("GATEWAY_AUTH_TOKEN", raising=False)
 
     def _make(root=ROOT, shared=SHARED):
@@ -293,3 +294,18 @@ def test_doctor_prints_why_a_repair_was_refused(make, monkeypatch):
     result = CliRunner().invoke(app, ["doctor", "--fix", "--config", str(path)])
     assert result.exit_code == 1
     assert "cannot change gateway.auth_token" in result.output.replace("\n", "")
+
+
+def test_include_through_a_symlinked_folder_can_be_edited(make, tmp_path):
+    from praisonai_bot.gateway._layered_edit import files_defining
+
+    path = make(root="$include: current/shared.yaml\nschedules:\n  own: {agent: default}\n")
+    (tmp_path / "v1").mkdir()
+    (tmp_path / "v1" / "shared.yaml").write_text(SHARED, encoding="utf-8")
+    try:
+        (tmp_path / "current").symlink_to("v1", target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not available")
+    assert files_defining(str(path), ("schedules",)) == [
+        str(path.resolve()), str((tmp_path / "v1" / "shared.yaml").resolve())
+    ]
