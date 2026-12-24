@@ -153,6 +153,60 @@ def _expandvars(value: str, env: Dict[str, str]) -> str:
     return _ENV_REF.sub(_sub, value) if "$" in value else value
 
 
+def _is_path_list(value: str) -> bool:
+    """Whether *value* lists paths, as ``PATH`` does, and holds no shell syntax."""
+    return f"{os.pathsep}/" in value and re.fullmatch(r"[\w./+~:-]+", value) is not None
+
+
+def _strip_command_quotes(command: str) -> str:
+    """Drop one pair of quotes wrapped around a whole command line."""
+    if command and len(command) >= 2 and command[0] == command[-1] and command[0] in ("'", '"'):
+        # In "my python" "my script.py" the next quote ends a token.
+        # In "python -c "print(123)"" it starts a quoted argument.
+        next_quote = command.index(command[0], 1)
+        # Skip apostrophes escaped by shlex.join inside a quoted path.
+        # Parsing the whole command can succeed even with an extra wrapper.
+        escaped_apostrophe = """'"'"'"""
+        while command.startswith(escaped_apostrophe, next_quote):
+            next_quote = command.find("'", next_quote + len(escaped_apostrophe))
+        rest = command[next_quote + 1:]
+        separate_argument = rest[:1].isspace()
+        if separate_argument and command[next_quote - 1].isspace():
+            # A quote surrounded by spaces is ambiguous. Look for a
+            # separate quoted argument, possibly after unquoted flags.
+            # In a wrapped command the next quote closes the padded
+            # argument and is followed by whitespace or the wrapper.
+            boundary = rest.find(command[0])
+            separate_argument = rest.lstrip().startswith(("'", '"')) or (
+                0 < boundary < len(rest) - 2
+                and rest[boundary - 1].isspace()
+                and not rest[boundary + 1].isspace()
+            )
+        if next_quote == -1 or not separate_argument:
+            command = command[1:-1]
+    return command
+
+
+def _expand_arg(arg: str, env: Dict[str, str]) -> str:
+    """Expand variables, then a leading ``~``, in one command argument."""
+    return os.path.expanduser(_expandvars(arg, env))
+
+
+def _resolve_cwd(cwd: str, env: Dict[str, str]) -> str:
+    """Return the directory a command given *cwd* runs in.
+
+    Expands ``~`` and variables. A missing directory falls back to the home
+    directory, then to the current one.
+    """
+    cwd = _expandvars(os.path.expanduser(cwd), env)
+    if os.path.isdir(cwd):
+        return cwd
+    home = os.path.expanduser("~")
+    fallback = home if os.path.isdir(home) else os.getcwd()
+    logger.warning(f"Working directory '{cwd}' does not exist, using '{fallback}'")
+    return fallback
+
+
 class ShellTools:
     """Tools for executing shell commands safely."""
     
@@ -212,30 +266,7 @@ class ShellTools:
             Dictionary with execution results
         """
         try:
-            if command and len(command) >= 2 and command[0] == command[-1] and command[0] in ("'", '"'):
-                # In "my python" "my script.py" the next quote ends a token.
-                # In "python -c "print(123)"" it starts a quoted argument.
-                next_quote = command.index(command[0], 1)
-                # Skip apostrophes escaped by shlex.join inside a quoted path.
-                # Parsing the whole command can succeed even with an extra wrapper.
-                escaped_apostrophe = """'"'"'"""
-                while command.startswith(escaped_apostrophe, next_quote):
-                    next_quote = command.find("'", next_quote + len(escaped_apostrophe))
-                rest = command[next_quote + 1:]
-                separate_argument = rest[:1].isspace()
-                if separate_argument and command[next_quote - 1].isspace():
-                    # A quote surrounded by spaces is ambiguous. Look for a
-                    # separate quoted argument, possibly after unquoted flags.
-                    # In a wrapped command the next quote closes the padded
-                    # argument and is followed by whitespace or the wrapper.
-                    boundary = rest.find(command[0])
-                    separate_argument = rest.lstrip().startswith(("'", '"')) or (
-                        0 < boundary < len(rest) - 2
-                        and rest[boundary - 1].isspace()
-                        and not rest[boundary + 1].isspace()
-                    )
-                if next_quote == -1 or not separate_argument:
-                    command = command[1:-1]
+            command = _strip_command_quotes(command)
             # Treat empty-string cwd same as None to avoid subprocess failure
             if not cwd:
                 cwd = None
@@ -288,17 +319,11 @@ class ShellTools:
             # Expand tilde and environment variables in command arguments
             # (shell=False means the shell won't do this for us). Expansion
             # uses the scrubbed env so `echo $OPENAI_API_KEY` cannot leak it.
-            command = [os.path.expanduser(_expandvars(arg, process_env)) for arg in command]
+            command = [_expand_arg(arg, process_env) for arg in command]
 
-            # Expand tilde in cwd (subprocess doesn't do this)
+            # Expand tilde and variables in cwd (subprocess doesn't do this)
             if cwd:
-                cwd = os.path.expanduser(cwd)
-                cwd = _expandvars(cwd, process_env)  # Also expand $HOME, $USER, etc.
-                if not os.path.isdir(cwd):
-                    # Fallback: try home directory, then current working directory
-                    fallback = os.path.expanduser("~") if os.path.isdir(os.path.expanduser("~")) else os.getcwd()
-                    logger.warning(f"Working directory '{cwd}' does not exist, using '{fallback}'")
-                    cwd = fallback
+                cwd = _resolve_cwd(cwd, process_env)
 
             if run_in_background:
                 return self._start_background(command, cwd, process_env)
