@@ -126,8 +126,9 @@ pub use hooks::{
     Hook, HookDecision, HookEvent, HookInput, HookOutcome, HookRegistry, HookResult, HookRunner,
 };
 pub use llm::{
-    LlmConfig, LlmEvent, LlmEventStream, LlmProvider, LlmResponse, Message, MockLlmProvider,
-    OpenAiProvider, Role, ToolCall, Usage,
+    AnthropicProvider, GeminiProvider, LlmConfig, LlmEvent, LlmEventStream, LlmProvider,
+    LlmRequest, LlmResponse, Message, MockLlmProvider, OpenAiProvider, OutputSchema, Role,
+    ToolCall, Usage,
 };
 pub use memory::{ConversationHistory, Memory, MemoryAdapter};
 pub use session::{

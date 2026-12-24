@@ -123,3 +123,69 @@ async def test_stream_error_event_prevents_pending_tool_execution(mode, shape, m
             await llm.get_response_async('question', **kwargs)
     assert effects == []
     assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('is_async', [False, True], ids=['sync', 'async'])
+@pytest.mark.parametrize('status, text, fails', [
+    ('cancelled', 'partial', True),
+    ('in_progress', '', True),
+    ('in_progress', 'whole answer', False),  # a gateway that never updates the status
+    (None, 'partial', True),  # the stream was cut: no last event at all
+    (None, '', True),
+])
+async def test_the_last_stream_event_decides_by_its_status(is_async, status, text, fails, monkeypatch):
+    import litellm
+    monkeypatch.setattr('praisonaiagents.llm.llm.check_model_request', lambda *args: None)
+    events = [{'type': 'response.output_text.delta', 'delta': text}] if text else []
+    if status:
+        events.append({'type': 'response.completed', 'response': {'status': status, 'output': []}})
+
+    async def aevents(**kwargs):
+        async def iterate():
+            for event in events:
+                yield event
+        return iterate()
+
+    monkeypatch.setattr(litellm, 'responses', lambda **kwargs: iter(events))
+    monkeypatch.setattr(litellm, 'aresponses', aevents)
+    llm = LLM(model='gpt-4o-mini')
+
+    async def answer():
+        if is_async:
+            return (await llm._stream_responses_api_async({}))[0]
+        return ''.join(llm._stream_responses_api_events({}))
+
+    if fails:
+        with pytest.raises(LLMResponseError):
+            await answer()
+    else:
+        assert await answer() == text
+
+
+def test_only_the_answer_items_decide_whether_an_in_progress_response_is_usable():
+    from praisonaiagents.llm.openai_client import response_failed
+    reasoning = {'type': 'reasoning', 'status': 'in_progress'}
+    message = {'type': 'message', 'status': 'completed', 'content': [{'type': 'output_text', 'text': 'hi'}]}
+    assert not response_failed({'status': 'in_progress', 'output': [reasoning, message]})
+    assert response_failed({'status': 'in_progress', 'output': [reasoning]})
+    assert response_failed({'status': 'in_progress', 'output': [reasoning, {**message, 'status': 'in_progress'}]})
+
+
+@pytest.mark.parametrize('base_url, raises', [
+    (None, True),
+    ('https://api.openai.com/v1', True),
+    ('https://eu.api.openai.com/v1', True),
+    ('https://API.OPENAI.COM/v1', True),
+    ('https://api.openai.com.example.test/v1', False),
+    ('http://127.0.0.1:8000/v1', False),
+])
+def test_a_cut_stream_is_an_error_only_on_openai_hosts(base_url, raises):
+    from praisonaiagents.llm.openai_client import check_stream_end
+    cut = [SimpleNamespace(choices=[SimpleNamespace(finish_reason=None)], usage=None)]
+    client = SimpleNamespace(base_url=base_url)
+    if raises:
+        with pytest.raises(LLMResponseError):
+            check_stream_end(cut, client)
+    else:
+        check_stream_end(cut, client)

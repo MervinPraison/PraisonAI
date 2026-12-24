@@ -2984,7 +2984,9 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                             ),
                         }
                     
-                    approved = decision_data.get("approved", True)
+                    from ..approval.utils import explicit_approval
+
+                    approved = explicit_approval(decision_data.get("approved"))
                     reason = decision_data.get("reason", "No reason provided")
                     
                     if verbose:

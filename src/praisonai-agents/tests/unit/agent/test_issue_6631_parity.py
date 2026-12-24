@@ -77,7 +77,10 @@ def test_streamed_responses_acquires_agent_limiter(monkeypatch, tmp_path, mode, 
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     trace = []
-    events = [{"type": "response.output_text.delta", "delta": "done"}]
+    events = [
+        {"type": "response.output_text.delta", "delta": "done"},
+        {"type": "response.completed", "response": {"status": "completed", "output": []}},
+    ]
 
     def send(**_kwargs):
         trace.append("request")

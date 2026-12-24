@@ -139,6 +139,42 @@ pub fn conversation_problem(messages: &[Value]) -> Option<String> {
     }
 }
 
+/// The same for the Messages API of Anthropic.
+pub fn anthropic_problem(messages: &[Value]) -> Option<String> {
+    let mut open: Vec<&str> = Vec::new();
+    for (i, message) in messages.iter().enumerate() {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        let blocks = message["content"].as_array().map_or(&[][..], Vec::as_slice);
+        if message["role"] != role || blocks.is_empty() {
+            return Some(format!("message {i} should be from {role} and have blocks"));
+        }
+        for (at, block) in blocks.iter().enumerate() {
+            let id = |name: &str| block[name].as_str().unwrap_or_default();
+            match (role, block["type"].as_str().unwrap_or_default()) {
+                ("user", "tool_result") => {
+                    let id = id("tool_use_id");
+                    // Results come first, so all blocks before it are results too.
+                    if blocks[..at].iter().any(|b| b["type"] != "tool_result")
+                        || !open.contains(&id)
+                    {
+                        return Some(format!("message {i}: misplaced result {id:?}"));
+                    }
+                    open.retain(|known| *known != id);
+                }
+                (_, "text") if !id("text").trim().is_empty() => {}
+                ("assistant", "thinking") if !id("signature").is_empty() => {}
+                ("assistant", "redacted_thinking") => {}
+                ("assistant", "tool_use") if block["input"].is_object() => open.push(id("id")),
+                _ => return Some(format!("message {i}: unexpected {block}")),
+            }
+        }
+        if role == "user" && !open.is_empty() {
+            return Some(format!("message {i} has no results for {open:?}"));
+        }
+    }
+    messages.len().is_multiple_of(2).then(|| "the last message is not from the user".into())
+}
+
 // --- replies -----------------------------------------------------------------
 
 /// What happens to the connection after a reply.
@@ -548,7 +584,15 @@ async fn serve(stream: TcpStream, connection: usize, shared: Arc<Shared>) {
     let _ = stream.set_nodelay(true);
     let mut stream = BufReader::new(stream);
     while let Some(request) = read_request(&mut stream, connection).await {
-        if let Some(problem) = conversation_problem(request.messages()) {
+        let problem = if request.head.starts_with("post /v1/messages ") {
+            anthropic_problem(request.messages())
+        } else if request.body.get("contents").is_some() {
+            // Gemini has rules of its own, see `gemini_contract.rs`.
+            None
+        } else {
+            conversation_problem(request.messages())
+        };
+        if let Some(problem) = problem {
             let problem = format!("{problem} in {:#}", request.body["messages"]);
             shared.problems.lock().unwrap().push(problem);
         }

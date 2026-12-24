@@ -2654,12 +2654,15 @@ class WebSocketGateway:
                     {"error": "request_id is required"}, status_code=400,
                 )
 
+            from ..bots._approval_base import explicit_approval
+
+            approved = explicit_approval(body.get("approved", False))
             resolution = Resolution(
-                approved=bool(body.get("approved", False)),
+                approved=approved,
                 reason=str(body.get("reason", "")),
-                allow_always=bool(body.get("allow_always", False)),
-                scope_to_agent=bool(body.get("scope_to_agent", True)),
-                scope_to_args=bool(body.get("scope_to_args", False)),
+                allow_always=explicit_approval(body.get("allow_always", False)),
+                scope_to_agent=body.get("scope_to_agent", True),
+                scope_to_args=body.get("scope_to_args", False),
                 resolver=_resolve_operator_identity(request),
             )
 
