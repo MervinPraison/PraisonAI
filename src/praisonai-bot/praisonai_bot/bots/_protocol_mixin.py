@@ -622,6 +622,9 @@ class MessageHookMixin:
             logger.debug("Message dropped: sender is on the channel blocklist")
             result["drop"] = True
             return result
+        if username := getattr(author, 'username', None):
+            # Sender -> username, so a config reload can judge runs by ``@name`` entries.
+            self.__dict__.setdefault('_usernames', {})[str(author.user_id)] = username
         runner = self._get_hook_runner()
         if runner is None:
             return result

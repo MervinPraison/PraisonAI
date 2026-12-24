@@ -13,7 +13,7 @@ import re
 from praisonaiagents._logging import get_logger
 from ._helpers import (
     _RequestLimitCancelled, _StreamToolCalls, _captured_tool_turns,
-    inject_steering, usage_detail, usage_value,
+    inject_steering, split_at_tool_limit, tool_limit_message, usage_detail, usage_value,
 )
 import time
 import json
@@ -2726,14 +2726,16 @@ class OpenAIClient:
             stream_request = partial(model_middleware.acompletion, _unless_cancelled(stream_request))
             create_request = partial(model_middleware.acompletion, _unless_cancelled(create_request))
 
-        def _inject_steering(msgs) -> None:
-            inject_steering(msgs, steering_drain)
-
         # Work on a local copy so the tool-loop mutations (assistant/tool
         # turns and the graceful wrap-up control message) never leak back into
         # the caller's conversation history and pollute subsequent turns.
         messages = list(messages)
         initial_len = len(messages)
+        # Notes stay in the captured transcript with the tool turns. They have left
+        # the queue, so when the agent sends a failed turn again, they come from there.
+        captured = _captured_tool_turns.get()
+        _steering_notes = [] if captured is None else captured.steering.setdefault(steering_drain, [])
+        messages.extend(_steering_notes)
         
         # Format tools for OpenAI API
         formatted_tools = self.format_tools(tools)
@@ -2743,6 +2745,7 @@ class OpenAIClient:
         # Structured stop reason (unified with the sync/LiteLLM paths).
         self._last_stop_reason = "completed"
         _wrapup_injected = False
+        _answer_only = False
         from ._continuation import OutputContinuation, is_structured
         # Schema-enforced output cannot be continued as a text suffix.
         _continuation = OutputContinuation(False if is_structured(kwargs.get("response_format")) else output_continuation)
@@ -2766,7 +2769,7 @@ class OpenAIClient:
                 usage_callback(preceding)
 
             # G2: Mid-run steering - inject pending steering notes before next call.
-            _inject_steering(messages)
+            _steering_notes += inject_steering(messages, steering_drain)
             # Trigger LLM callback for status/trace output (mirrors the sync
             # tool-loop at chat_completion_with_tools so async runs emit the same
             # llm_start/llm_end lifecycle events consumed by trace/status output).
@@ -2939,7 +2942,7 @@ class OpenAIClient:
                     # Narrative display is optional - log for debugging
                     get_logger(__name__).debug(f"Narrative display failed: {e}")
             
-            if tool_calls and execute_tool_fn:
+            if tool_calls and execute_tool_fn and not _answer_only:
                 # G2: Second cancel check before dispatching tools so a /stop
                 # mid-iteration skips running them.
                 if _is_cancelled():
@@ -2971,16 +2974,9 @@ class OpenAIClient:
                 _parsed = [(tc, *_extract_tool_call_name_and_args(tc)) for tc in tool_calls]
                 # Same per-turn cap as the LiteLLM loop. Calls over the budget are
                 # not run but still get a tool reply, so no tool_call_id is orphaned.
-                _over_budget = []
-                if max_tool_calls_per_turn is not None:
-                    _room = max(int(max_tool_calls_per_turn) - tool_call_count, 0)
-                    _parsed, _over_budget = _parsed[:_room], _parsed[_room:]
-                    if _over_budget:
-                        self._last_stop_reason = "max_steps"
-                        logger.warning(
-                            f"Tool call limit reached ({max_tool_calls_per_turn}); "
-                            f"skipping {len(_over_budget)} tool call(s)."
-                        )
+                _parsed, _over_budget = split_at_tool_limit(_parsed, max_tool_calls_per_turn, tool_call_count)
+                if _over_budget:
+                    self._last_stop_reason = "max_steps"
                 tool_call_count += len(_parsed)
                 _specs = [(n, a, t) for _, n, a, t, e in _parsed if e is None]
 
@@ -3095,6 +3091,7 @@ class OpenAIClient:
                         tool_output=_output_preview,
                         elapsed_time=_tool_elapsed,
                         success=_tool_success,
+                        agent_name=agent_name,
                     )
                     
                     _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
@@ -3115,14 +3112,7 @@ class OpenAIClient:
                         })
 
                 for _, _skipped_name, _, _skipped_id, _ in _over_budget:
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": _skipped_id,
-                        "content": json.dumps({
-                            "error": f"Tool call limit reached ({max_tool_calls_per_turn} calls); "
-                                     f"'{_skipped_name}' was not run."
-                        }),
-                    })
+                    messages.append(tool_limit_message(_skipped_name, _skipped_id, max_tool_calls_per_turn))
 
                 if _batch_error is not None:
                     raise _batch_error
@@ -3147,6 +3137,11 @@ class OpenAIClient:
                 iteration_count += 1
                 if iteration_count >= max_iterations:
                     self._last_stop_reason = "max_steps"
+                    # The model has not seen these results: ask once more for an
+                    # answer, without tools (as LLM._finalise_on_limit does).
+                    _answer_only = True
+                    max_iterations += 1
+                    kwargs["tool_choice"] = "none"
             else:
                 # No tool calls, we're done -- unless the output-token limit cut
                 # the answer off, in which case ask the model to continue (bounded).
@@ -3168,6 +3163,7 @@ class OpenAIClient:
             captured.append((final_response, [
                 message for message in messages[initial_len:]
                 if message.get("tool_calls") or message.get("role") == "tool"
+                or any(message is note for note in _steering_notes)
             ]))
         return final_response
         

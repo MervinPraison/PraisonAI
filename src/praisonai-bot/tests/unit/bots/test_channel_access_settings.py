@@ -21,7 +21,7 @@ def _isolated_home(monkeypatch, tmp_path):
     # Resolved when the module is imported, which may be before this fixture runs.
     monkeypatch.setattr(pairing, "_DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    monkeypatch.chdir(tmp_path)  # agents keep their memory under the working directory
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "fixture")  # else a gateway saves and exports a new one
     # Platform settings that a file may leave to the environment.
     for key, value in {"SLACK_APP_TOKEN": "xapp-t", "SIGNAL_ACCOUNT": "+1", "WHATSAPP_PHONE_NUMBER_ID": "1",
                        "WHATSAPP_VERIFY_TOKEN": "v"}.items():
@@ -817,3 +817,73 @@ def test_command_buttons_tell_the_user_about_a_refusal(platform):
         sent = event.followup.send.await_args
         assert "not permitted" in sent.args[0] and sent.kwargs["ephemeral"]
     bot._command_handlers["deploy"].assert_not_awaited()
+
+
+def _telegram_admits(bot, sender, chat):
+    from praisonai_bot.bots.telegram import process_inbound_telegram_message
+
+    message = BotMessage(
+        message_id="m", content="hi", message_type=MessageType.TEXT,
+        sender=BotUser(user_id=sender, username=sender, display_name=sender),
+        channel=BotChannel(channel_id=chat, name=chat, channel_type="dm"))
+    update = SimpleNamespace(message=SimpleNamespace(
+        voice=None, audio=None, text="hi", reply_to_message=None, quote=None, external_reply=None))
+    with patch.object(bot, "_convert_update_to_message", return_value=message):
+        return asyncio.run(process_inbound_telegram_message(update, bot)) is not None
+
+
+def _mail_reaches_agent(bot, sender, chat):
+    bot._agent, bot._session = object(), _Session()
+    message = _message(sender)
+    message.channel = BotChannel(channel_id=chat, name=chat, channel_type="dm")
+    asyncio.run(bot._handle_message(message))
+    return bool(bot._session.seen)
+
+
+JID = "@s.whatsapp.net"
+MESSAGES = {  # mode -> (send, sender id and chat id of the run it starts)
+    "telegram": [(_telegram_admits, u, c) for u in ("15550001", "15550002", "15550003") for c in (u, "g1")],
+    "email": [(_mail_reaches_agent, u, u) for u in ("15550001", "15550002", "15550003")],
+    "whatsapp": [(lambda bot, u, c: _reaches_agent(bot, u), u, u) for u in ("15550001", "15550002", "15550003")],
+    "signal": [
+        (lambda bot, u, c: _reaches_agent(bot, u[1:], "" if c == u else c), u, c)
+        for u in ("+15550001", "+15550002", "+15550003") for c in (u, "g1=")],
+    "whatsapp-web": [
+        (lambda bot, u, c: _web_reaches_agent(bot, u.split("@")[0], c if "@g.us" in c else ""), u + JID, c or u + JID)
+        for u in ("15550001", "15550002", "15550003") for c in ("", "g1@g.us", "g2@g.us")
+    ] + [  # what the account itself writes: to itself, to a friend, to a group
+        (lambda bot, u, c: _web_reaches_agent(bot, u.split("@")[0], c, from_me=True), u + JID, c)
+        for u, c in (("15557777", "15557777" + JID), ("15550001", "15558888" + JID), ("15557777", "g1@g.us"))],
+}
+
+
+@pytest.mark.parametrize("channel", [
+    {},
+    {"unknown_user_policy": "allow"},
+    {"unknown_user_policy": "deny", "owner_user_id": "15550001"},
+    {"allowed_users": ["15550001"]},
+    {"allowed_users": "15550001, 15550003", "blocklist": ["15550003"]},
+    {"allowed_users": ["${UNSET}"]},
+    {"allowlist": ["+1 555-0001"], "unknown_user_policy": "allow"},
+    {"allowed_users": ["15550001"], "allowed_channels": ["g1", "g1=", "g1@g.us"]},
+    {"allowed_channels": ["15550001", "g1", "g1=", "g1@g.us"]},
+    {"allowed_numbers": ["15550003"], "allowed_groups": ["g2"]},
+    {"respond_to_all": True, "blocklist": ["+1 555-0001"]},
+])
+@pytest.mark.parametrize("mode", list(MESSAGES))
+def test_the_reload_check_gives_the_answer_of_the_message_handler(mode, channel):
+    from praisonai_bot.bots._channel_access import channel_access_kwargs
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    platform = mode.split("-")[0]
+    channel = {"platform": platform, **channel}
+    if platform == "whatsapp":
+        channel["mode"] = "web" if mode.endswith("web") else "cloud"
+    gateway = WebSocketGateway()
+    config = BotConfig(token="t", **channel_access_kwargs(channel))
+    bot = gateway._build_channel_adapter(platform, "t", None, config, channel)
+    bot._pairing_store = SimpleNamespace(is_paired=lambda uid, _: uid.lstrip("+") == "15550002")
+    gateway._channel_bots[platform] = bot
+    for send, sender, chat in MESSAGES[mode]:
+        reached = send(bot, sender, chat)
+        assert gateway._channel_gate(platform, channel)(sender, chat)[1] is reached, (sender, chat)

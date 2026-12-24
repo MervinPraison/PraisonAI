@@ -45,13 +45,13 @@ from praisonaiagents.bots import (
 )
 from praisonaiagents.bots.protocols import ChannelField, PlatformCapabilities
 
-from ._channel_access import is_sender_blocked, user_ids, warn_if_nobody_matches
+from ._channel_access import user_ids, warn_if_nobody_matches
 from ._commands import format_status, format_help, handle_stop_command
 from ._failure import failure_reply_text
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
-from ._unknown_user import is_chat_allowed, is_open_channel_sender_allowed
+from ._unknown_user import is_signal_sender_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +132,8 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if more := [u for u in user_ids({"allowed_users": allowed_users}) if u not in listed]:
             self.config = replace(self.config, allowed_users=[*listed, *more])
         warn_if_nobody_matches(self.config.allowed_users or [], "signal")
+        # Sender -> every id of that account, so a config reload can judge its runs.
+        self._sender_ids: Dict[str, List[str]] = {}
 
         self._is_running = False
         self._started_at: Optional[float] = None
@@ -395,18 +397,10 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
         # One account, named by its number, its UUID or both.
         ids = [i for i in (source, envelope.get("sourceNumber"), envelope.get("sourceUuid")) if i]
-        if any(is_sender_blocked(self.config, i, "signal") for i in ids):
-            logger.debug("Signal: sender %s is on the blocklist", source)
-            return
-
-        # The user list gates DMs; in a group, membership does.
-        if is_group:
-            allowed = any(is_chat_allowed(self, i, group_id) for i in ids)
-        else:
-            allowed = any(is_open_channel_sender_allowed(self, i, i) for i in ids)
-        if not allowed:
+        if not is_signal_sender_allowed(self, ids, group_id):
             logger.debug("Signal: sender %s not allowed in chat %s", source, chat_id)
             return
+        self._sender_ids[source] = ids
 
         # Issue #5929: transcribe only after the allowlist gate so rejected
         # senders trigger no download or STT work.

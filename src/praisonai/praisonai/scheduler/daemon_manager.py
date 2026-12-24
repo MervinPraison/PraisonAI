@@ -128,12 +128,12 @@ class DaemonManager:
         else:
             raise ValueError("Either task or recipe_name must be provided")
         
-        command.extend(["--interval", interval, "--max-retries", str(max_retries)])
+        command.extend(["--interval", interval, "--schedule-max-retries", str(max_retries)])
         
         if timeout:
             command.extend(["--timeout", str(timeout)])
         
-        if max_cost:
+        if max_cost is not None:  # 0 is a real budget
             command.extend(["--max-cost", str(max_cost)])
         
         if deliver:

@@ -202,6 +202,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._respond_to_all = respond_to_all
         self._allowed_numbers: set[str] = set()
         self._allowed_groups: set[str] = set()
+        # Where the account itself wrote: (sender, chat) -> phone form of that chat, "" for
+        # its chat with itself. A config reload judges the runs of these messages by it.
+        self._own_messages: Dict[tuple[str, str], str] = {}
         users = self.config.allowed_users or []
         listed = [*(allowed_numbers or []), *users]
         self._allowed_numbers.update(key for n in listed if (key := user_key(n, "whatsapp")))
@@ -484,6 +487,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 )
 
                 sender_num = _jid_user(sender_jid)
+                if is_from_me:
+                    self._own_messages[sender_jid, chat_jid] = "" if is_self_chat else canonical_chat_jid
                 if is_self_chat:
                     pass  # always allow
                 elif is_from_me and not self._respond_to_all:

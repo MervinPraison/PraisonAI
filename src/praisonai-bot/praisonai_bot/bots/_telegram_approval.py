@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from typing import Any, Dict, Iterable, Optional
 
@@ -42,6 +43,15 @@ from ._approval_base import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _escape_markdown(text: Any) -> str:
+    """Return *text* for a message with ``parse_mode="Markdown"``, outside of code.
+
+    Telegram refuses the whole message if a ``_`` or ``*`` has no counterpart, as
+    in the agent name ``research_agent``.
+    """
+    return re.sub(r"([_*`\[])", r"\\\1", str(text))
 
 
 class TelegramApproval(DurableApprovalMixin):
@@ -218,7 +228,7 @@ class TelegramApproval(DurableApprovalMixin):
 
         args_text, _ = format_arguments(request)
 
-        agent_line = f"\n*Agent:* {request.agent_name}" if request.agent_name else ""
+        agent_line = f"\n*Agent:* {_escape_markdown(request.agent_name)}" if request.agent_name else ""
 
         return (
             f"🔒 *Tool Approval Required*\n\n"
@@ -430,7 +440,7 @@ class TelegramApproval(DurableApprovalMixin):
             f"*Tool:* `{request.tool_name}`\n"
             f"*Decision:* {status_text}"
             + (f" by user {approver}" if decision.approver else "")
-            + (f"\n*Reason:* {reason}" if reason else "")
+            + (f"\n*Reason:* {_escape_markdown(reason)}" if reason else "")
         )
 
         try:
