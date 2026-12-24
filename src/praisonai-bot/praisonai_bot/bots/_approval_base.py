@@ -14,7 +14,7 @@ import logging
 import re
 import time
 from dataclasses import replace
-from typing import Any, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from praisonaiagents.approval.utils import explicit_approval
 
@@ -128,6 +128,14 @@ def enforce_deny_only(decision: Any, deny_only: bool) -> Any:
     return decision
 
 
+def reply_edits(result: Dict[str, Any]) -> Dict[str, Any]:
+    """The fields of an ``ApprovalDecision`` for the changes that a classified reply asks for."""
+    edits = {"modified_args": result.get("modified_args", {})}
+    if result.get("removed_args"):  # only then: an older praisonaiagents has no such field
+        edits["removed_args"] = result["removed_args"]
+    return edits
+
+
 async def classify_with_llm(
     text: str,
     tool_name: str,
@@ -170,7 +178,7 @@ async def classify_with_llm(
         "2. Extract any MODIFIED ARGUMENTS from their reply.\n\n"
         "Respond with ONLY valid JSON (no markdown fences):\n"
         '{"approved": true/false, "reason": "short explanation", '
-        '"modified_args": {"arg_name": "new_value", ...}}\n\n'
+        '"modified_args": {"arg_name": "new_value", ...}, "removed_args": ["arg_name", ...]}\n\n'
         "Rules:\n"
         '- If the reply clearly means yes/approve/go ahead (even with extra context), set approved=true.\n'
         '- If the reply clearly means no/deny/reject, set approved=false.\n'
@@ -178,6 +186,7 @@ async def classify_with_llm(
         "include them in modified_args using the EXACT original argument key names.\n"
         "- modified_args should be empty {} if no modifications were mentioned.\n"
         "- Only include arguments that were actually changed, not unchanged ones.\n"
+        "- If the reply asks to leave out or drop an argument, name it in removed_args.\n"
     )
 
     user_prompt = (
@@ -228,6 +237,7 @@ async def classify_with_llm(
             "approved": explicit_approval(result.get("approved", False)),
             "reason": str(result.get("reason", text)),
             "modified_args": result.get("modified_args", {}),
+            "removed_args": result.get("removed_args") or [],
         }
     except Exception as e:
         logger.warning(f"LLM approval classification failed: {e}")

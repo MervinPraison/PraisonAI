@@ -77,7 +77,7 @@ class ApprovalDecision:
         removed_args:  Names of arguments to remove, also of ones a tool takes
                        through ``**kwargs``. The tool then runs with its default.
                        A name may not be in ``modified_args`` too. Such an
-                       approval counts for this call only, whatever its *scope*.
+                       approval is not kept for the session or for always.
         approver:      Who/what approved (user, system, webhook, …).
         metadata:      Backend-specific metadata (timestamps, IPs, …).
         scope:         How long the decision should be remembered:
