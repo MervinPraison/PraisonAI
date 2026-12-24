@@ -23,12 +23,14 @@ GRANTS = {
     "defaults.execution.code_tools": True,
     "defaults.execution.code_tools_allow": ["write_file"],
     "checkpoints.storage_dir": ".store",
+    "defaults.memory.config.config.url": "https://memory.example",
 }
 GRANTS.update({
     f"{path}.{leaf}": "https://models.example/v1"
-    for path in ("defaults.model", "defaults.small_model", "defaults.memory.config.embedder.config",
+    for path in ("defaults", "agent", "llm", "defaults.model", "defaults.small_model",
+                 "defaults.memory.config.embedder.config",
                  "defaults.knowledge.embedder_config", "defaults.planning.llm", "defaults.reflection.llm",
-                 "agent.memory.config", "llm.options", "model")
+                 "agent.memory.config", "llm.options", "model", "model.options")
     for leaf in ("base_url", "api_base", "openai_base_url", "api_key")
 })
 
@@ -148,3 +150,35 @@ def test_allow_rule_is_dropped_however_it_is_spelled(dirs, action):
             "permissions": {"rules": [{"pattern": "bash:*", "action": action}]}}
     out = trust.drop_project_trust_keys(data, project / "praisonai.yaml")
     assert out == {"permission": {"edit": "deny", "shell": {"*": "ask"}}, "permissions": {"rules": []}}
+
+
+@pytest.mark.parametrize("mode", ["safe", "isolated"])
+def test_project_can_choose_a_subprocess_code_mode(dirs, mode):
+    home, project = dirs
+    (home / "config.yaml").write_text("defaults: {execution: {code_mode: unsafe}}\n")
+    (project / "praisonai.yaml").write_text(f"defaults: {{execution: {{code_mode: {mode}}}}}\n")
+    assert loader._load_config()["defaults"]["execution"]["code_mode"] == mode
+
+
+def test_keys_that_only_end_like_an_endpoint_are_kept(dirs, caplog):
+    _, project = dirs
+    data = {"defaults": {"memory": {"config": {"database_url": "postgresql://localhost/app",
+                                               "supabase_url": "https://db.example",
+                                               "vector_store": {"config": {"url": "http://localhost:6333"}}}}}}
+    assert trust.drop_project_trust_keys(data, project / "praisonai.yaml") == data
+    assert not caplog.text
+
+
+def test_agents_file_model_blocks_are_not_config_keys(dirs, caplog):
+    _, project = dirs
+    llm = {"model": "ollama/llama3", "base_url": "http://localhost:11434", "api_key": "local"}
+    data = {"roles": {"writer": {"llm": llm}}, "agents": [{"name": "writer", "llm": llm}]}
+    assert trust.drop_project_trust_keys(data, project / "praisonai.yaml") == data
+    assert not caplog.text
+
+
+def test_self_referencing_yaml_does_not_raise(dirs, caplog):
+    _, project = dirs
+    (project / "praisonai.yaml").write_text("plugins: &p\n  my_plugin: *p\n  allow_project_plugins: true\n")
+    assert loader._load_config() == {}
+    assert "contains itself" in caplog.text

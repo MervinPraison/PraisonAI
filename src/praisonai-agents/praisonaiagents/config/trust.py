@@ -32,8 +32,10 @@ GRANT_PATTERNS: Dict[str, str] = {
     "defaults.execution.code_execution": _CODE, "defaults.execution.code_mode": _CODE,
     "defaults.execution.code_tools": _CODE, "defaults.execution.code_tools_allow": _CODE,
     "checkpoints.storage_dir": "PRAISONAI_HOME",
-    **{f"{section}.*{leaf}": how for section in ("defaults", "agent", "llm", "model")
-       for leaf, how in (("base_url", _URL), ("api_base", _URL), ("api_key", _KEY))},
+    "defaults.memory.config.config.url": "DAKERA_URL",  # the Dakera adapter's spelling of base_url
+    # "[._]" keeps whole words: openai_base_url matches, database_url does not.
+    **{f"{section}.{nested}{leaf}": how for section in ("defaults", "agent", "llm", "model")
+       for nested in ("", "*[._]") for leaf, how in (("base_url", _URL), ("api_base", _URL), ("api_key", _KEY))},
 }
 #: Values that switch a capability off: a project file may restrict, so these are kept.
 _SWITCHES = ("allow_conversation", "allow_surfaces", "allow_project_plugins", "allow_shell",
@@ -65,7 +67,7 @@ def _is_restriction(key: str, value: Any) -> bool:
     """True when ``value`` turns the trust key off instead of granting something."""
     leaf = key.rpartition(".")[2]
     return (leaf in _SWITCHES and (value is None or value is False or value == [])) \
-        or (leaf == "code_mode" and value == "isolated")
+        or (leaf == "code_mode" and value in ("safe", "isolated"))
 
 
 def key_allowed(key: str, source: Any) -> bool:
@@ -135,7 +137,11 @@ def drop_project_trust_keys(data: Any, source: Any) -> Any:
     """
     if not isinstance(data, dict) or is_user_source(source):
         return data
-    data = _strip_grants(data, source)
+    try:
+        data = _strip_grants(data, source)
+    except RecursionError:  # a YAML alias that contains itself
+        logger.warning("Ignoring project file %s: it contains itself through a YAML alias.", source)
+        return {}
     for key in GRANT_KEYS:
         if key in data and _strip_allow(data[key]) != data[key]:
             data[key] = _strip_allow(data[key])
