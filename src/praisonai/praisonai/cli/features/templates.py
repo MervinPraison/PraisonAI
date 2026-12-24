@@ -10,7 +10,7 @@ Provides CLI commands for template management:
 
 import shutil
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 class TemplatesHandler:
@@ -728,7 +728,12 @@ class TemplatesHandler:
             print(f"✓ Created project '{project_name}' from template '{template.name}'")
             print("Next steps:")
             print(f"  cd {project_name}")
-            print(f"  praisonai run {'workflow.yaml' if (project_dir / 'workflow.yaml').exists() else 'agents.yaml'}")
+            to_run = next(
+                (name for name in (template.workflow_file, "workflow.yaml")
+                 if isinstance(name, str) and (project_dir / name).is_file()),
+                "agents.yaml",
+            )
+            print(f"  praisonai run {to_run}")
             
             return 0
             
@@ -792,6 +797,22 @@ class TemplatesHandler:
         with open(config_path, 'w') as f:
             yaml.dump(config, f, default_flow_style=False)
     
+    def _install_template(self, src: Path) -> Optional[Path]:
+        """Copy ``src`` to ~/.praison/templates/, replacing the old copy only once that worked."""
+        import tempfile
+        if not any((src / name).is_file() for name in ("TEMPLATE.yaml", "workflow.yaml", "agents.yaml")):
+            print(f"Not a valid template: {src.name} (no TEMPLATE.yaml, workflow.yaml or agents.yaml)")
+            return None
+        templates_dir = Path.home() / ".praison" / "templates"
+        templates_dir.mkdir(parents=True, exist_ok=True)
+        dest = templates_dir / src.name
+        with tempfile.TemporaryDirectory(dir=templates_dir) as staging:
+            shutil.copytree(src, Path(staging) / "new")
+            if dest.exists():
+                dest.rename(Path(staging) / "old")
+            (Path(staging) / "new").rename(dest)
+        return dest
+    
     def cmd_add(self, args: List[str]) -> int:
         """
         Add template from GitHub or local path.
@@ -815,23 +836,13 @@ class TemplatesHandler:
         if source.startswith("./") or source.startswith("/"):
             path = Path(source).resolve()
             if path.exists() and path.is_dir():
-                # Check for TEMPLATE.yaml
-                template_yaml = path / "TEMPLATE.yaml"
-                if not template_yaml.exists():
-                    print(f"[red]Not a valid template: {path} (missing TEMPLATE.yaml)[/red]")
-                    return 1
-                
-                # Copy to ~/.praison/templates/
                 templates_dir = Path.home() / ".praison" / "templates"
-                templates_dir.mkdir(parents=True, exist_ok=True)
-                dest = templates_dir / path.name
-                
-                if path.is_relative_to(dest.resolve()):
+                if path.is_relative_to((templates_dir / path.name).resolve()):
                     print(f"Template is already in {templates_dir}")
                     return 1
-                if dest.exists():
-                    shutil.rmtree(dest)
-                shutil.copytree(path, dest)
+                dest = self._install_template(path)
+                if not dest:
+                    return 1
                 
                 print(f"\n✅ Added template: {path.name}")
                 print(f"   Copied to: {dest}")
@@ -893,14 +904,9 @@ class TemplatesHandler:
                         print(f"[red]Template not found: {template_path}[/red]")
                         return 1
                     
-                    # Copy to ~/.praison/templates/
-                    templates_dir = Path.home() / ".praison" / "templates"
-                    templates_dir.mkdir(parents=True, exist_ok=True)
-                    dest = templates_dir / template_src.name
-                    
-                    if dest.exists():
-                        shutil.rmtree(dest)
-                    shutil.copytree(template_src, dest)
+                    dest = self._install_template(template_src)
+                    if not dest:
+                        return 1
                     
                     print(f"\n✅ Added template from GitHub: {user}/{repo}/{template_path}")
                     print(f"   Saved to: {dest}")
@@ -1113,6 +1119,7 @@ class TemplatesHandler:
             possible_paths = [
                 Path.home() / "Agent-Recipes" / "agent_recipes" / "templates",
                 Path.cwd() / "Agent-Recipes" / "agent_recipes" / "templates",
+                Path.home() / ".praison" / "cache" / "Agent-Recipes" / "agent_recipes" / "templates",  # catalog sync
             ]
             templates_dir = None
             for p in possible_paths:
@@ -1310,6 +1317,7 @@ class TemplatesHandler:
             possible_paths = [
                 Path.home() / "Agent-Recipes" / "agent_recipes" / "templates",
                 Path.cwd() / "Agent-Recipes" / "agent_recipes" / "templates",
+                Path.home() / ".praison" / "cache" / "Agent-Recipes" / "agent_recipes" / "templates",  # catalog sync
             ]
             templates_dir = None
             for p in possible_paths:
@@ -1318,7 +1326,8 @@ class TemplatesHandler:
                     break
         
         if not templates_dir or not templates_dir.exists():
-            print(f"Templates directory not found: {source_dir or 'default locations'}")
+            message = f"Templates directory not found: {source_dir or 'default locations'}"
+            print(json_module.dumps({"error": message}) if json_output else message)
             return 1
         
         if not json_output:

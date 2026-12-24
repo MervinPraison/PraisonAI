@@ -8,6 +8,7 @@ All network operations are lazy and only performed when explicitly requested.
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -151,7 +152,9 @@ class TemplateRegistry:
                 file_path.write_bytes(file_content)
                 
         except Exception as exc:
-            # Fallback to raw.githubusercontent.com
+            # Fallback to raw.githubusercontent.com, without what a broken download left
+            shutil.rmtree(temp_dir)
+            temp_dir.mkdir()
             raw_url = f"{self.GITHUB_RAW_BASE}/{owner}/{repo}/{ref}/templates/{template_path}"
             self._fetch_raw_template(raw_url, temp_dir, template_path)
             if not any(temp_dir.iterdir()):

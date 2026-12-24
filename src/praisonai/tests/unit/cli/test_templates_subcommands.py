@@ -83,6 +83,31 @@ def test_add_leaves_installed_templates_alone_on_bad_input(templates):
     assert (installed / "workflow.yaml").is_file()
 
 
+def test_a_failed_add_keeps_the_installed_template(templates, monkeypatch):
+    templates("add", "./src/demo")
+
+    def download(url, target):
+        with zipfile.ZipFile(target, "w") as archive:
+            archive.writestr("recipes-main/demo", "a file, not a template")
+
+    monkeypatch.setattr("urllib.request.urlretrieve", download)
+    templates("add", "github:me/recipes/demo", code=1)
+
+    (Path("src/demo") / "gone.yaml").symlink_to("missing")
+    assert CliRunner().invoke(app, ["add", "./src/demo"]).exit_code == 1
+
+    installed = Path.home() / ".praison" / "templates"
+    assert [path.name for path in installed.iterdir()] == ["demo"]
+    assert (installed / "demo" / "workflow.yaml").is_file()
+
+
+def test_init_names_the_workflow_the_template_declares(templates):
+    Path("src/demo/workflow.yaml").rename("src/demo/pipeline.yml")
+    Path("src/demo/TEMPLATE.yaml").write_text("name: demo\nworkflow: pipeline.yml\n", encoding="utf-8")
+    templates("add", "./src/demo")
+    assert "praisonai run pipeline.yml" in templates("init", "app", "--template", "demo")
+
+
 def test_add_follows_the_source_settings(templates):
     settings = Path.home() / ".praison" / "security.yaml"
     settings.parent.mkdir(parents=True)
@@ -100,6 +125,20 @@ def test_unreachable_github_template_is_an_error(templates, monkeypatch):
     assert not Path("app").exists()
 
 
+def test_a_half_downloaded_github_template_is_an_error(templates, monkeypatch):
+    def request(self, url, headers=None):
+        if "/contents/" in url:
+            return json.dumps([{"type": "file", "name": name, "download_url": name}
+                               for name in ("TEMPLATE.yaml", "workflow.yaml")]).encode()
+        if url == "TEMPLATE.yaml":
+            return b"name: c"
+        raise OSError("connection lost")
+
+    monkeypatch.setattr(TemplateRegistry, "_make_request", request)
+    for _ in range(2):  # and it is not cached
+        assert "connection lost" in templates("init", "app", "--template", "github:a/b/c", code=1)
+
+
 def test_validate_reports_broken_templates(templates):
     assert json.loads(templates("validate", "--source", "src", "--json"))[0]["valid"] is True
     Path("src/demo/TEMPLATE.yaml").write_text("name: demo\n", encoding="utf-8")
@@ -109,6 +148,7 @@ def test_validate_reports_broken_templates(templates):
 def test_option_values_are_never_dropped(templates):
     assert json.loads(templates("validate", "--source=src", "--json"))[0]["name"] == "demo"
     assert "missing-dir" in templates("validate", "--source=missing-dir", code=1)
+    assert "missing-dir" in json.loads(templates("validate", "--source", "missing-dir", "--json", code=1))["error"]
     for argv in (["validate", "--source"], ["validate", "--source", "--json"], ["init", "app", "--template"]):
         assert "requires an argument" in templates(*argv, code=2)
 
@@ -116,6 +156,11 @@ def test_option_values_are_never_dropped(templates):
 def test_catalog_cache_and_browse(templates, monkeypatch):
     templates("catalog", "build", "--source", "src", "--out", "out.json")
     assert json.loads(Path("out.json").read_text(encoding="utf-8"))["count"] == 1
+    synced = Path.home() / ".praison" / "cache" / "Agent-Recipes" / "agent_recipes" / "templates"
+    synced.parent.mkdir(parents=True)
+    Path("src").rename(synced)
+    templates("catalog", "build", "--out", "synced.json")
+    assert json.loads(Path("synced.json").read_text(encoding="utf-8"))["count"] == 1
     templates("catalog", "bogus", code=1)
     templates("cache", "list")
     templates("cache", "bogus", code=1)
