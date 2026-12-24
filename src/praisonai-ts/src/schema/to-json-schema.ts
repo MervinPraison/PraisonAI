@@ -58,8 +58,10 @@ export function toJsonSchema(schema: any): Json {
   const standard = schema?.['~standard']?.jsonSchema;
   if (typeof standard?.input === 'function') return withoutDialect(standard.input({ target: 'draft-07' }));
   if (typeof schema?.toJSONSchema === 'function') return withoutDialect(schema.toJSONSchema());
+  // A JSON Schema may carry helper functions; without `properties` it is some other library's schema.
+  const validator = typeof schema?.parse === 'function' || typeof schema?.validate === 'function';
   if (!schema || typeof schema !== 'object' || Array.isArray(schema) || isSchemaObject(schema) ||
-      typeof schema.parse === 'function' || typeof schema.validate === 'function') {
+      (validator && !schema.properties)) {
     throw new TypeError('expected a zod schema or a JSON Schema object');
   }
   if (Object.values(schema).some(isZod)) {

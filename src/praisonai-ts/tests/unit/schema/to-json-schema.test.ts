@@ -155,6 +155,8 @@ describe('schemas that are not zod', () => {
     const schema = { type: 'object', properties: { a: { type: 'string' } } };
     expect(convert(schema)).toBe(schema);
     expect(convert(undefined)).toEqual(obj({}));
+    const withHelper = { ...schema, validate: () => true };
+    expect(convert(withHelper)).toBe(withHelper);
   });
 
   it('asks a Standard JSON Schema for its input form', () => {
