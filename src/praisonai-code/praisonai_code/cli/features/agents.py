@@ -134,26 +134,20 @@ class MultiAgentHandler:
         tools = []
         
         try:
-            from praisonaiagents.tools import (
-                internet_search, read_file, write_file, list_files,
-                execute_command, read_csv, write_csv, analyze_csv
-            )
+            from praisonai_code.tool_resolver import ToolResolver
             
-            tool_map = {
-                'internet_search': internet_search,
-                'read_file': read_file,
-                'write_file': write_file,
-                'list_files': list_files,
-                'execute_command': execute_command,
-                'read_csv': read_csv,
-                'write_csv': write_csv,
-                'analyze_csv': analyze_csv,
+            available_tools = {
+                'internet_search', 'read_file', 'write_file', 'list_files',
+                'execute_command', 'read_csv', 'write_csv', 'analyze_csv',
             }
+            # One by one, so a missing tool does not drop the others: the csv
+            # tools are no longer in praisonaiagents.
+            resolver = ToolResolver()
+            tool_map = {name: resolver.resolve(name) for name in tool_names if name in available_tools}
             
             # Apply ALLOWED_TOOLS filter if enabled
             try:
                 from praisonaiagents.allowed_tools_filter import filter_tools_with_allowed_tools
-                available_tools = set(tool_map.keys())
                 filtered_tools = filter_tools_with_allowed_tools(available_tools, log_diagnostics=False)
                 
                 # Filter tool_map to only include whitelisted tools
@@ -171,7 +165,7 @@ class MultiAgentHandler:
                 raise
             
             for name in tool_names:
-                if name in tool_map:
+                if tool_map.get(name) is not None:
                     tools.append(tool_map[name])
                 else:
                     if self.verbose:
@@ -211,12 +205,15 @@ class MultiAgentHandler:
                 # Load tools for this agent
                 tools = self._load_tools(config.get('tools', []))
                 
+                # Agent leaves instructions out of the prompt when a role, goal
+                # and backstory are given, so carry them in the backstory.
+                instructions = config.get('instructions', '')
                 agent = Agent(
                     name=config['name'],
                     role=config['role'],
                     goal=config.get('goal') or f"Complete tasks as {config['role']}",
-                    backstory=f"You are a skilled {config['role']}.",
-                    instructions=config.get('instructions', ''),
+                    backstory=f"You are a skilled {config['role']}. {instructions}".strip(),
+                    instructions=instructions,
                     tools=tools if tools else None,
                     llm=config.get('llm') or llm or os.environ.get('OPENAI_MODEL_NAME', 'gpt-6-luna'),
                     output="verbose" if self.verbose else "silent"
@@ -314,6 +311,12 @@ def handle_agents_command(args) -> int:
                 llm=getattr(args, 'llm', None),
                 instructions=getattr(args, 'instructions', None)
             )
+            
+            # A failed run returns the status of every task instead of an answer.
+            if isinstance(result, dict) and "failed" in result.get("task_status", {}).values():
+                errors = result.get("task_errors", {}).values()
+                print(f"Error: {'; '.join(errors) or 'a task failed'}")
+                return 1
             
             print("\n" + "="*50)
             print("RESULT:")
