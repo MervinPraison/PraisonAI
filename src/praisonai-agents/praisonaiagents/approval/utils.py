@@ -213,6 +213,17 @@ def build_permission_target(
     return build_call_target(tool_name, args)
 
 
+def target_prefixes(tool_name: str) -> tuple:
+    """Prefixes of the argument targets that rules use for *tool_name* (``("bash:",)``)."""
+    if tool_name in _SHELL_TOOLS:
+        return ("bash:",)
+    if tool_name in _FILE_TOOL_PREFIXES:
+        return (f"{_FILE_TOOL_PREFIXES[tool_name]}:",)
+    if read_tool_paths(tool_name) is None:
+        return ()
+    return ("read:", "read_file:") if tool_name.endswith("read_file") else ("read:",)
+
+
 def build_call_target(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
     """Target for one exact call: ``tool:<name>:<args-hash>`` (bare without arguments)."""
     return f"tool:{tool_name}:{hash_tool_args(arguments)}" if arguments else f"tool:{tool_name}"

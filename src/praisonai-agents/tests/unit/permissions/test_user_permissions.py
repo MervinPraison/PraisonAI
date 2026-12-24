@@ -5,6 +5,7 @@ import os
 import pytest
 
 from praisonaiagents import Agent
+from praisonaiagents.approval.protocols import ApprovalConfig
 from praisonaiagents.permissions import PermissionAction, PermissionManager, PermissionRule
 from praisonaiagents.permissions.manager import (
     attach_file_permissions, get_user_permissions, set_user_permissions,
@@ -382,3 +383,72 @@ def test_an_invalid_rule_is_reported_once(monkeypatch, caplog):
         Agent(name=name, instructions="x")
     assert caplog.text.count("Skipping invalid permission rule") == 1
     assert caplog.text.count("Invalid permission config") == 1
+
+
+READ = ("read_file", {"filepath": "notes.txt"})
+WRITE = ("write_file", {"filepath": "out.txt", "content": "x"})
+STATUS = ("execute_command", {"command": "git status"})
+STATUS_RM = ("execute_command", {"command": "git status && rm x"})
+
+
+@pytest.mark.parametrize("source", ["user", "agent"])
+@pytest.mark.parametrize("rules, call, expected", [
+    ({"read:*": "allow", "*": "deny"}, READ, None),
+    ({"read:*": "allow", "*": "deny"}, WRITE, "deny"),
+    ({"read:*": "allow", "*": "deny"}, STATUS, "deny"),
+    ({"read:*": "ask", "*": "deny"}, READ, "ask"),
+    ({"read:*.md": "allow", "*": "deny"}, READ, "deny"),
+    ({"read:*.md": "allow", "*": "ask"}, READ, "ask"),
+    ({"read:*.txt": "allow", "*": "ask"}, READ, None),
+    ({"read_file": "allow", "*": "deny"}, READ, None),
+    ({"tool:read_file": "allow", "*": "deny"}, READ, None),
+    ({"read:*.txt": "allow", "read_file": "deny"}, READ, "deny"),
+    ({"read:*.txt": "allow", "*file": "deny"}, READ, "deny"),
+    ({"*": "deny", "read:*": "allow"}, READ, "deny"),
+    ({"bash:git *": "allow", "*": "deny"}, STATUS, None),
+    ({"bash:git *": "allow", "*": "deny"}, STATUS_RM, "deny"),
+    ({"bash:git *": "allow", "*": "ask"}, STATUS, None),
+    ({"bash:git *": "allow", "*": "ask"}, STATUS_RM, "ask"),
+    ({"execute_command": "allow", "*": "deny"}, STATUS_RM, None),
+    ({"write:src/*": "allow", "*": "deny"}, WRITE, "deny"),
+    ({"write:out*": "allow", "*": "deny"}, WRITE, None),
+])
+def test_an_earlier_rule_comes_before_a_catch_all(source, rules, call, expected):
+    set_user_permissions(rules if source == "user" else {})
+    agent = Agent(name="a", instructions="i", approval=ApprovalConfig(permissions=rules if source == "agent" else {}))
+    denied = agent._check_permission_manager_deny(*call)
+    action = agent._permission_manager_restriction(*call)
+    assert ("deny" if denied else action and action.value) == expected
+    if expected != "deny":  # else the model would not see the tool
+        assert agent._tool_name_allowed(call[0])
+
+
+@pytest.mark.parametrize("rules, implied, runs", [
+    ({"read:*": "allow"}, True, False),
+    ({"*": "ask"}, True, True),
+    ({"read:*": "allow"}, False, True),
+])
+def test_auto_approve_lifts_a_default_denial_only_for_a_rule_about_the_tool(rules, implied, runs, monkeypatch):
+    from praisonaiagents.approval.protocols import ApprovalDecision
+
+    class Refuses:
+        implied_by_rules = implied
+
+        def request_approval_sync(self, request, timeout=None):
+            return ApprovalDecision(approved=False, reason="nobody to ask")
+
+    monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", "true")
+    agent = Agent(name="a", instructions="i", approval=ApprovalConfig(backend=Refuses(), permissions=rules))
+    assert agent._resolve_approval_decision(*STATUS).approved is runs
+
+
+def test_spelled_out_defaults_are_the_approved_call():
+    """A helper that passes a tool's defaults on does not need a second approval."""
+    from praisonaiagents.approval import _bind_call_args
+
+    def tool(command, cwd=None, timeout=30, background=False):
+        """Example."""
+
+    assert _bind_call_args(tool, ("ls",), {"cwd": None, "timeout": 30}) == {"command": "ls"}
+    assert _bind_call_args(tool, ("ls",), {"timeout": 31, "background": 0}) == {
+        "command": "ls", "timeout": 31, "background": 0}

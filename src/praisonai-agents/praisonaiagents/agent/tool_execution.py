@@ -2875,7 +2875,11 @@ class ToolExecutionMixin:
                 scope_id = getattr(self, '_approval_scope_id', None) or agent_name_for_registry
                 try:
                     standing_grant = (
-                        approval_registry.is_env_auto_approve()
+                        (approval_registry.is_env_auto_approve()
+                         # Rules about other tools do not lift a default denial.
+                         and not (getattr(backend, "implied_by_rules", False) is True
+                                  and not manager_forces_approval
+                                  and tool_name in self._resolve_default_deny_set()))
                         or approval_registry.is_yaml_approved(tool_name)
                         or approval_registry._skill_grant_covers(tool_name, scope_id)
                         or (sticky and approval_registry.is_already_approved(
@@ -3382,9 +3386,11 @@ class ToolExecutionMixin:
                 # For a read, the check of its paths below uses up one-time approvals.
                 is_read = arguments is not None and self._read_call(
                     "resolve_read_action", function_name, arguments) is not None
-                action = manager.resolve_tool_action(
-                    function_name, getattr(self, "name", None),
-                    **({} if consume and not is_read else {"consume": False}))
+                options = {} if consume and not is_read else {"consume": False}
+                if arguments and getattr(manager, "is_call_denied", None):
+                    from ..approval.utils import build_permission_target
+                    options["call_target"] = "read:" if is_read else build_permission_target(function_name, arguments)
+                action = manager.resolve_tool_action(function_name, getattr(self, "name", None), **options)
                 if is_read and action not in restricting:
                     action = self._permission_manager_read_action(function_name, arguments, consume=consume)
                 elif action == PermissionAction.DENY and not is_read:

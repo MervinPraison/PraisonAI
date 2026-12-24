@@ -313,3 +313,45 @@ def test_a_prompt_is_shown_while_stdout_is_captured(monkeypatch, backend_name):
     decision = asyncio.run(backend.request_approval(request))
     assert decision.approved is False and sys.stdout is captured
     assert "lookup" in terminal.getvalue() and captured.getvalue() == ""
+
+
+@pytest.mark.parametrize("approval, terminal, implied", [(None, False, True), (None, True, False), ("console", False, False)])
+def test_a_console_that_only_rules_imply_is_marked(approval, terminal, implied, monkeypatch):
+    from praisonai_code.cli.features._approval_bridge import resolve_run_approval
+
+    monkeypatch.setattr("sys.stdin", type("In", (), {"isatty": lambda self: terminal})())
+    config = resolve_run_approval(approval, permissions_config={"read:*": "allow"})
+    assert getattr(config.backend, "implied_by_rules", False) is implied
+
+
+def test_a_refusal_without_a_terminal_names_the_reason():
+    import asyncio
+
+    from praisonaiagents.approval.protocols import ApprovalRequest
+    from praisonai_code.cli.features._approval_bridge import resolve_run_approval
+
+    backend = resolve_run_approval(None, permissions_config={"*": "ask"}).backend
+    backend.non_interactive = True
+    decision = asyncio.run(backend.request_approval(ApprovalRequest("lookup", {"q": "x"}, "low")))
+    assert not decision.approved and "No terminal" in decision.reason
+
+
+@pytest.mark.parametrize("rules,command,approved", [
+    ({"bash:echo *": "allow", "*": "deny"}, "echo hi", True),
+    ({"execute_command": "allow"}, "echo hi", True),
+    ({"tool:execute_command": "allow"}, "echo hi", True),
+    ({"bash:rm *": "ask", "execute_command": "allow"}, "rm x", False),
+    ({"bash:rm *": "deny", "*": "allow"}, "echo hi && rm x", False),
+    ({"read:*": "allow"}, "echo hi", False),
+])
+def test_command_line_backend_reads_every_way_to_name_a_call(tmp_path, monkeypatch, rules, command, approved):
+    import asyncio
+
+    from praisonai_code.cli.approval_backend import InteractiveCLIApprovalBackend
+    from praisonaiagents.approval import ApprovalRequest
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    backend = InteractiveCLIApprovalBackend(
+        project_dir=str(tmp_path), non_interactive=True, permissions_config=rules)
+    request = ApprovalRequest(tool_name="execute_command", arguments={"command": command}, risk_level="critical")
+    assert asyncio.run(backend.request_approval(request)).approved is approved

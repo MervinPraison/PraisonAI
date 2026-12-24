@@ -170,13 +170,17 @@ def resolve_run_approval(
     """
     if not (approval or permissions_config):
         return None
-    return resolve_approval_config(
+    non_interactive = approval is None and not (sys.stdin and sys.stdin.isatty())
+    config = resolve_approval_config(
         approval or "console",
         all_tools=all_tools,
         timeout=timeout,
-        non_interactive=approval is None and not (sys.stdin and sys.stdin.isatty()),
+        non_interactive=non_interactive,
         permissions_config=permissions_config,
     )
+    if non_interactive:  # PRAISONAI_AUTO_APPROVE then approves only what it does without rules
+        getattr(config, "backend", config).implied_by_rules = True
+    return config
 
 
 _command_has_rules = False  # a running command applied its rules, flags included

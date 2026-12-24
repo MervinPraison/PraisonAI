@@ -807,6 +807,8 @@ def handle_direct_prompt(self, prompt):
                         agent_config["approval"] = approval_val
                         if not approval_flag:
                             approval_val.backend.default_prompt = True
+                            # PRAISONAI_AUTO_APPROVE then approves what it does without rules.
+                            approval_val.backend.implied_by_rules = True
                         else:
                             print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
                 except ValueError as e:

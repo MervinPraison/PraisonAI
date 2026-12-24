@@ -16,6 +16,7 @@ import uuid
 from typing import Optional, Dict, Any
 
 from praisonaiagents.approval import ApprovalRequest, ApprovalDecision
+from praisonaiagents.approval.utils import build_permission_target
 from praisonaiagents.permissions import (
     PermissionManager,
     PermissionRule,
@@ -385,6 +386,13 @@ class InteractiveCLIApprovalBackend:
         
         # Check existing permissions
         result = self.permission_manager.check(target, agent_name=request.agent_name)
+        # Rules are usually written for ``bash:<command>``, ``read:<path>`` or just the
+        # tool. The narrowest one that matches decides, and ``*`` only if no other does.
+        for form in (build_permission_target(request.tool_name, request.arguments),
+                     request.tool_name, f"tool:{request.tool_name}"):
+            if not (result.rule.matches(form) if result.rule else result.reason.startswith("No matching rule")):
+                break
+            result = self.permission_manager.check(form, agent_name=request.agent_name)
         
         if result.action == PermissionAction.ALLOW:
             return ApprovalDecision(
@@ -431,6 +439,8 @@ class InteractiveCLIApprovalBackend:
         reason_text = "User decision" + (" (persisted)" if persist else "")
         if not approved and deny_reason:
             reason_text = f"User denied: {deny_reason}"
+        elif self.non_interactive:
+            reason_text = "No terminal to ask for approval; add an allow rule or name an --approval backend"
 
         return ApprovalDecision(
             approved=approved,

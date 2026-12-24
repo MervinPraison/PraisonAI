@@ -785,9 +785,9 @@ class PermissionManager:
         broader pattern around it (``bash:git *`` allow, then ``bash:*`` deny).
         """
         strictness = (PermissionAction.ALLOW, PermissionAction.ASK, PermissionAction.DENY).index
-        found = None
+        found, aside = None, getattr(self._call, "aside", None) or ()
         for rule in self._user_rules:
-            if rule.agent_name and agent and rule.agent_name != agent or not applies(rule):
+            if rule.agent_name and agent and rule.agent_name != agent or rule.id in aside or not applies(rule):
                 continue
             if found is None or rule.priority == found.priority and not rule.is_regex \
                     and strictness(rule.action) > strictness(found.action) \
@@ -815,8 +815,9 @@ class PermissionManager:
         two ``ask`` rules, one that is not in *settled* counts.
         """
         user = self._user_rule(agent, applies)
-        own = next((r for r in self._rules
-                    if not (r.agent_name and agent and r.agent_name != agent) and applies(r)), None)
+        aside = getattr(self._call, "aside", None) or ()
+        own = next((r for r in self._rules if r.id not in aside
+                    and not (r.agent_name and agent and r.agent_name != agent) and applies(r)), None)
         if user is None or own is None:
             return user or own
         if user.action == PermissionAction.DENY or own.action == PermissionAction.ALLOW and (
@@ -1194,6 +1195,41 @@ class PermissionManager:
             )
             return fail_closed
 
+    def _defaults(self, tool_name: str, agent: Optional[str], by_args: bool) -> set:
+        """Ids of catch-all rules (``*``) that only set the default for other calls.
+
+        ``"*": deny`` after ``read_file: allow`` leaves ``read_file`` alone. After
+        ``"read:*": allow`` it does so for the tool names when *by_args*: the caller
+        then judges the arguments, where ``*`` counts for paths without an earlier rule.
+        """
+        from ..approval.utils import target_prefixes
+
+        kinds = target_prefixes(tool_name) if by_args else ()
+        ids = set()
+        for rules in () if self._rules_unavailable else (self._user_rules, self._rules):
+            named = scoped = False
+            for rule in rules:
+                if not rule.enabled or rule.agent_name and agent and rule.agent_name != agent:
+                    continue
+                hits = [rule.matches(n) for n in (tool_name, f"tool:{tool_name}")]
+                if all(hits):
+                    if rule.action != PermissionAction.ALLOW and (
+                            named or scoped and all(rule.matches(k + "x") for k in kinds)):
+                        ids.add(rule.id)
+                named = named or any(hits) and not all(hits)
+                scoped = scoped or rule.action != PermissionAction.DENY and rule.pattern.startswith(kinds or "\0")
+        return ids
+
+    @contextmanager
+    def _set_aside(self, ids):
+        """Leave the rules with these *ids* out of the checks of this thread."""
+        before = getattr(self._call, "aside", None)
+        self._call.aside = ids
+        try:
+            yield
+        finally:
+            self._call.aside = before
+
     def is_call_denied(
         self,
         targets: Sequence[str],
@@ -1209,8 +1245,15 @@ class PermissionManager:
         variables expanded; *cwd* itself is one more. Each of them starts from
         the same one-time decisions as *targets*, so a ``once`` grant covers
         the call instead of being used up by the first check, and is gone after.
-        Without *consume* the grants of a call that is not denied are kept.
+        Without *consume* the grants of a call that is not denied are kept. The
+        first target is the tool's name; the paths of a read are judged by
+        :meth:`resolve_read_action`.
         """
+        from ..approval.utils import read_tool_paths, target_prefixes
+
+        agent = agent_name or self.agent_name
+        kinds = target_prefixes(targets[0]) or ("\0",)
+        by_args = read_tool_paths(targets[0]) is not None or any(t.startswith(kinds) for t in targets[1:])
         if cwd:
             # A name inside it, so the target is ``external_dir:<cwd>/*``.
             ext = self._external_dir_target(os.path.join(cwd, "_"))
@@ -1218,7 +1261,10 @@ class PermissionManager:
 
         def denies(target: str) -> bool:
             try:
-                return self.is_denied(target, agent_name)
+                aside = () if target.startswith("external_dir:") else self._defaults(
+                    targets[0], agent, by_args and not target.startswith(kinds))
+                with self._set_aside(aside):
+                    return self.is_denied(target, agent_name)
             except Exception as e:  # noqa: BLE001
                 logger.warning("Permission check failed for '%s': %s", target, e)
                 return isinstance(e, TypeError)  # the policy itself is broken
@@ -1289,9 +1335,13 @@ class PermissionManager:
         """
         if not tool_name:
             return False
+        aside = getattr(self._call, "aside", None)  # set while a call is judged
+        if aside is None:
+            aside = self._defaults(tool_name, agent_name or self.agent_name, True)
         for target in (tool_name, f"tool:{tool_name}"):
             try:
-                result = (self.check if consume else self._preview)(target, agent_name)
+                with self._set_aside(aside):
+                    result = (self.check if consume else self._preview)(target, agent_name)
             except TypeError as e:  # the policy itself cannot be evaluated
                 logger.warning("Permission check failed for '%s': %s. Denying it.", target, e)
                 return True
@@ -1301,12 +1351,15 @@ class PermissionManager:
                     "Not hiding the tool.", tool_name, target, e,
                 )
                 continue
-            if result.action == PermissionAction.DENY:
+            if result.action == PermissionAction.DENY and not (
+                    # Already judged as written, where the parts of a command count.
+                    target != tool_name and result.rule and result.rule.matches(tool_name)):
                 return True
         return False
 
     def resolve_tool_action(
-        self, tool_name: str, agent_name: Optional[str] = None, *, consume: bool = True
+        self, tool_name: str, agent_name: Optional[str] = None, *, consume: bool = True,
+        call_target: str = "",
     ) -> Optional[PermissionAction]:
         """Return the effective action for *tool_name* from an explicit rule.
 
@@ -1322,9 +1375,16 @@ class PermissionManager:
         Both the bare tool name and the ``tool:<name>`` form are checked, and
         ``DENY`` wins over ``ASK`` which wins over ``ALLOW`` when the two forms
         disagree. With ``consume=False`` a one-time approval is not used up.
+        *call_target* (``bash:<command>``, ``read:``) lets a rule on the arguments
+        come before a catch-all; the paths of a read are left to the caller.
         """
         if not tool_name:
             return None
+        from ..approval.utils import target_prefixes
+
+        agent = agent_name or self.agent_name
+        by_args = bool(call_target) and call_target.startswith(target_prefixes(tool_name) or "\0")
+        aside = self._defaults(tool_name, agent, by_args)
         best: Optional[PermissionAction] = None
         priority = {
             PermissionAction.ALLOW: 0,
@@ -1333,7 +1393,8 @@ class PermissionManager:
         }
         for target in (tool_name, f"tool:{tool_name}"):
             try:
-                result = (self.check if consume else self._preview)(target, agent_name)
+                with self._set_aside(aside):
+                    result = (self.check if consume else self._preview)(target, agent_name)
             except Exception as e:  # noqa: BLE001
                 logger.debug(
                     "Permission resolve failed for tool '%s' (target '%s'): %s",
@@ -1345,6 +1406,11 @@ class PermissionManager:
             if result.action == PermissionAction.ASK and result.rule is None:
                 continue
             if best is None or priority[result.action] > priority[best]:
+                best = result.action
+        if aside and by_args and not call_target.startswith("read:"):
+            with self._set_aside(self._defaults(tool_name, agent, False)):
+                result = self._preview(call_target, agent_name)
+            if result.rule and result.rule.id in aside and (best is None or priority[result.action] > priority[best]):
                 best = result.action
         return best
 
@@ -1552,12 +1618,15 @@ class PermissionManager:
             return resolved is not item and any(resolved.matches(t, *args) for t in targets)
 
         asks: list = []
+        # A ``*`` after a rule about paths counts here, one after a tool name does not.
+        name = call_targets[0] if call_targets else ""
+        by_path = self._defaults(name, agent, True) - self._defaults(name, agent, False)
 
         def _applies(rule):
             allows = rule.action == PermissionAction.ALLOW
             # Rules that name the tool itself (``*``, ``tool:*``) were already
             # weighed against other tool-name rules by the caller.
-            if not allows and any(rule.matches(t) for t in call_targets):
+            if not allows and rule.id not in by_path and any(rule.matches(t) for t in call_targets):
                 return False
             if secret and allows and not self._is_specific_secret_allow(rule):
                 return False

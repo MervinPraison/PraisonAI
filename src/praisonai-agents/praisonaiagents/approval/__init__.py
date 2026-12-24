@@ -200,7 +200,9 @@ def _bind_call_args(func: Callable, args: tuple, kwargs: Dict) -> Dict:
         first_param = next(iter(sig.parameters), None)
         if first_param in ("self", "cls"):
             result.pop(first_param, None)
-        return result
+        # A helper may spell out the defaults: that is still the approved call.
+        defaults = {n: p.default for n, p in sig.parameters.items()}
+        return {n: v for n, v in result.items() if type(v) is not type(defaults[n]) or v != defaults[n]}
     except (TypeError, ValueError):
         merged = dict(kwargs)
         if args:
