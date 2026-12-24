@@ -498,7 +498,7 @@ class ApprovalRegistry:
         self._approved_context.set(fresh)
 
     def adopt_approvals(self, context: contextvars.Context) -> None:
-        """Keep the calls approved in *context*, a copy of the current one that has run to its end."""
+        """Keep the calls approved so far in *context*, a copy of the current one."""
         approved = context.get(self._approved_context)
         if approved:
             self._approved_context.set(approved)

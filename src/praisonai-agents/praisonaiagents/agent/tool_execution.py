@@ -2089,9 +2089,6 @@ class ToolExecutionMixin:
                                     # The turn's limit went on during that wait.
                                     result = future.result(
                                         timeout=tool_limit(getattr(self, '_tool_timeout', None)))
-                                    # As without a limit, the same call is not asked about again.
-                                    from ..approval import get_approval_registry
-                                    get_approval_registry().adopt_approvals(ctx)
                                 except concurrent.futures.TimeoutError:
                                     if _progress_active is not None:
                                         _progress_active.clear()
@@ -2104,6 +2101,10 @@ class ToolExecutionMixin:
                                     # earns an outer retry pass under the single budget.
                                     result = {"error": f"Tool timed out after {tool_timeout}s", "timeout": True, "_outer_timeout": True}
                                     self._retire_tool_executor(executor)
+                                finally:
+                                    # As without a limit, the same call is not asked about again.
+                                    from ..approval import get_approval_registry
+                                    get_approval_registry().adopt_approvals(ctx)
                         else:
                             with tool_progress_channel(_progress_sink), with_injection_context(state):
                                 result = self._execute_tool_with_circuit_breaker(function_name, arguments)

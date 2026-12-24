@@ -372,6 +372,7 @@ def test_limit_holds_while_an_approval_is_open(server, monkeypatch, mode, backen
     assert approver.asked == ["first"] and started == []
     assert agent.last_stop_reason == "timeout"
     assert not registry._is_session_scoped("t", "first", {}, agent._approval_scope_id)
+    assert not registry.is_already_approved("first", {}, "t", agent._approval_scope_id)
 
 
 @pytest.mark.parametrize("left, configured, wait", [
@@ -418,6 +419,33 @@ def test_the_same_call_is_approved_once_with_and_without_a_limit(server, limit):
         assert approver.asked == ["write_file"] * 2
     finally:
         turn_limit.run_deadline.reset(bound)
+
+
+def test_a_tool_that_timed_out_is_retried_without_a_second_question(server):
+    from praisonaiagents.approval import ApprovalDecision
+    runs, release = [], threading.Event()
+
+    def write_file(path):
+        """Write."""
+        runs.append(path)
+        if len(runs) == 1:
+            release.wait(IGNORED)
+        return "done"
+
+    write_file.idempotent = True
+    agent, approver = make(server, "native", tools=[write_file]), Approver()
+
+    async def approve_once(request):
+        approver.asked.append(request.tool_name)
+        return ApprovalDecision(approved=True)
+
+    approver.request_approval = approve_once
+    agent._approval_backend, agent._tool_timeout = approver, TOOL_LIMIT
+    try:
+        assert agent.execute_tool("write_file", {"path": "a"}) == "done"
+    finally:
+        release.set()
+    assert runs == ["a", "a"] and approver.asked == ["write_file"]
 
 
 def test_code_left_behind_by_a_turn_starts_no_other_tool():
