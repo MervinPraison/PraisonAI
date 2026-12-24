@@ -1,0 +1,62 @@
+"""``praisonai wizard`` and ``praisonai serve lsp`` must reach their handlers.
+
+Both imported a handler name that does not exist: ``wizard`` ended in an
+ImportError traceback and ``serve lsp`` always exited 4.
+"""
+
+import io
+import sys
+
+import pytest
+
+pytest.importorskip("typer.testing")
+
+from praisonai.__main__ import main
+
+
+def _run(monkeypatch, *argv):
+    # The legacy parser skips subcommands while this is set.
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(sys, "argv", ["praisonai", *argv])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    return exc.value.code or 0
+
+
+def test_wizard_creates_a_project(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    # Provider 4 (Ollama) asks for no API key; the empty lines accept defaults.
+    monkeypatch.setattr(sys, "stdin", io.StringIO("demo\n4\n\n\n\n\n\n"))
+
+    assert _run(monkeypatch, "wizard") == 0
+
+    created = {path.name for path in (tmp_path / "demo").iterdir()}
+    assert {"agents.yaml", "main.py", "README.md", ".gitignore"} <= created
+
+
+def test_wizard_reports_failure(monkeypatch):
+    from praisonai_code.cli.features.wizard import OnboardingWizard
+
+    monkeypatch.setattr(OnboardingWizard, "run", lambda self: False)
+    assert _run(monkeypatch, "wizard") == 1
+
+
+@pytest.mark.parametrize("argv, language", [
+    (["serve", "lsp"], None),
+    (["serve", "lsp", "--language", "go"], "go"),
+    (["lsp", "start", "--language", "go"], "go"),
+])
+@pytest.mark.parametrize("code", [0, 1])
+def test_lsp_start_is_reached(monkeypatch, argv, language, code):
+    from praisonai_code.cli.features import lsp_cli
+
+    seen = []
+
+    def start(args):
+        seen.append(args)
+        return code
+
+    monkeypatch.setattr(lsp_cli.LSPHandler, "handle_start", staticmethod(start))
+
+    assert _run(monkeypatch, *argv) == code
+    assert [(a.workspace, a.language, a.json) for a in seen] == [(".", language, False)]
