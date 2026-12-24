@@ -470,3 +470,12 @@ def test_moving_outside_asks_when_no_rule_covers_it(linked):
     assert pm.check("bash:cd sub && ls").action == ALLOW
     pm.approve(f"external_dir:{linked.outside}/*", True, scope="once")
     assert pm.check(f"bash:cd {linked.outside}/deep && ls").action == ALLOW
+
+
+def test_a_read_keeps_its_one_time_grants_until_its_paths_are_resolved(box):
+    pm = box.manager(("external_dir:*", DENY), workspace=True)
+    pm.approve(f"external_dir:{box.outside}/*", True, scope="once")
+    target = f"write:{box.outside}/a"
+    assert not pm.is_call_denied([target], consume=False)
+    assert not pm.is_call_denied([target])
+    assert pm.is_call_denied([target])

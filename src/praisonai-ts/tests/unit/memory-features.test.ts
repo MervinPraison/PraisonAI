@@ -172,6 +172,22 @@ describe('FileMemory', () => {
     expect(all[0].content).toBe('Message 2');
   });
 
+  test.each(['sequential', 'concurrent'] as const)('maxEntries eviction survives a reload after %s adds', async (mode) => {
+    const memory = createFileMemory({ filePath: testFilePath, maxEntries: 2 });
+    const contents = ['a', 'b', 'c', 'd', 'e'];
+    if (mode === 'concurrent') {
+      await Promise.all(contents.map(content => memory.add(content, 'user')));
+    } else {
+      for (const content of contents) await memory.add(content, 'user');
+    }
+    expect(memory.size).toBe(2);
+    expect((await memory.getAll()).map(e => e.content)).toEqual(['d', 'e']);
+
+    // No limit on the reader: the file itself must hold only the retained entries.
+    const reopened = createFileMemory({ filePath: testFilePath });
+    expect((await reopened.getAll()).map(e => e.content)).toEqual(['d', 'e']);
+  });
+
   test.each([
     { autoCompact: true, compactionThreshold: 1 },
     { autoCompact: false, compactionThreshold: 1 },

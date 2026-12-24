@@ -621,6 +621,36 @@ def test_gateway_new_resets_per_chat_session(fake_ptb, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("sender, permitted", [("7", True), ("55", False)])
+def test_gateway_commands_apply_user_allowed_commands(fake_ptb, monkeypatch, sender, permitted):
+    import praisonai_bot.bots.telegram as tg_mod
+
+    inbound = SimpleNamespace(sender=SimpleNamespace(user_id=sender))
+    monkeypatch.setattr(
+        tg_mod, "process_inbound_telegram_message", AsyncMock(return_value=inbound)
+    )
+    config = BotConfig(metadata={"admin_users": ["7"], "user_allowed_commands": []})
+
+    async def run():
+        bot = TelegramBot(token="123:abc", config=config)
+        bot._session = MagicMock()
+        bot._format_status = lambda: "status"
+        task = await _start(bot)
+        message = MagicMock(chat_id=1, reply_text=AsyncMock())
+        try:
+            for handler in fake_ptb.handlers:
+                if isinstance(handler, CommandHandler) and handler.args[0] in ("new", "status"):
+                    await handler.callback(SimpleNamespace(message=message), None)
+        finally:
+            await _stop(task)
+        return bot, [call.args[0] for call in message.reply_text.call_args_list]
+
+    bot, replies = asyncio.run(run())
+    assert bot._session.reset.called is permitted
+    assert ("status" in replies) is permitted
+    assert sum("not permitted" in r for r in replies) == (0 if permitted else 2)
+
+
 def _routed_shell(monkeypatch, own, shared):
     import praisonai_bot.bots._defaults as defaults
 

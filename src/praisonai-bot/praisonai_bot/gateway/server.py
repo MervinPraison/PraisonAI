@@ -10401,7 +10401,8 @@ class WebSocketGateway:
                     from praisonaiagents.bots.admission import expand_access_groups
 
                     try:
-                        cdef[key] = expand_access_groups(cdef[key], access_groups)
+                        # [""]: the list was written but names nobody.
+                        cdef[key] = expand_access_groups(cdef[key], access_groups) or [""]
                     except ValueError as exc:
                         raise ValueError(
                             f"Gateway config validation failed ({config_path}):\n"
@@ -11077,6 +11078,7 @@ class WebSocketGateway:
             channels_cfg: The ``channels`` section of gateway.yaml.
         """
         from praisonaiagents.bots import BotConfig
+        from praisonai_bot.bots._channel_access import channel_access_kwargs
 
         for channel_name, ch_cfg in channels_cfg.items():
             channel_type = ch_cfg.get("platform", channel_name).lower()
@@ -11119,16 +11121,6 @@ class WebSocketGateway:
                 logger.warning(f"Default agent '{default_agent_id}' not found for channel '{channel_name}', skipping")
                 continue
 
-            # Extract allowlist configuration from channel config  
-            _raw_allowed = ch_cfg.get("allowed_users") or []
-            if isinstance(_raw_allowed, str):
-                # Env-expanded string like "12345,67890"; split on commas.
-                _raw_allowed = [s.strip() for s in _raw_allowed.split(",") if s.strip()]
-
-            _raw_channels = ch_cfg.get("allowed_channels") or []
-            if isinstance(_raw_channels, str):
-                _raw_channels = [s.strip() for s in _raw_channels.split(",") if s.strip()]
-
             # Extract group policy setting
             group_policy = ch_cfg.get("group_policy", "mention_only")
             mention_required = (group_policy == "mention_only")
@@ -11144,23 +11136,11 @@ class WebSocketGateway:
 
             config_kwargs = dict(
                 token=token,
-                allowed_users=list(_raw_allowed),
-                allowed_channels=list(_raw_channels),
                 mention_required=mention_required,
                 group_policy=group_policy,
                 auto_approve_tools=auto_approve_tools,
             )
-
-            # Issue #2855: wire the inbound admission policy from gateway.yaml so
-            # operators can open DMs (``allow``), enable pairing (``pair``), or
-            # keep the secure default (``deny``). Without this, an empty
-            # allowlist silently drops unknown users regardless of YAML.
-            _raw_uup = ch_cfg.get("unknown_user_policy")
-            if isinstance(_raw_uup, str) and _raw_uup.strip():
-                config_kwargs["unknown_user_policy"] = _raw_uup.strip().lower()
-            _raw_owner = ch_cfg.get("owner_user_id")
-            if _raw_owner is not None and str(_raw_owner).strip():
-                config_kwargs["owner_user_id"] = str(_raw_owner).strip()
+            config_kwargs.update(channel_access_kwargs(ch_cfg))
 
             # Issue #5062: bot-to-bot inbound opt-in + loop guard. When a channel
             # accepts bot-authored messages, the core BotLoopGuard auto-breaks a
@@ -12352,12 +12332,16 @@ class WebSocketGateway:
             # dispatches its own turn (Issue #6717).
             await _handle_message(update, context)
 
-        async def _accept_inbound(update: Update):
+        async def _accept_inbound(update: Update, command: str = ""):
             from praisonai_bot.bots.telegram import process_inbound_telegram_message
 
             message = await process_inbound_telegram_message(update, bot)
             if message:
                 self._record_channel_inbound(name)
+                user_id = message.sender.user_id if message.sender else "unknown"
+                if command and not bot._command_policy.can_run(user_id, command):
+                    await update.message.reply_text(f"⛔ You are not permitted to run /{command}")
+                    return None
             return message
 
         async def _handle_message(update: Update, context: Any):
@@ -12640,7 +12624,7 @@ class WebSocketGateway:
         async def handle_status(update: Update, context: Any):
             if not update.message:
                 return
-            if not await _accept_inbound(update):
+            if not await _accept_inbound(update, "status"):
                 return
             await update.message.reply_text(bot._format_status())
 
@@ -12651,7 +12635,7 @@ class WebSocketGateway:
         async def _handle_new(update: Update, context: Any):
             if not update.message:
                 return
-            message = await _accept_inbound(update)
+            message = await _accept_inbound(update, "new")
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -13065,6 +13049,7 @@ class WebSocketGateway:
             ch_cfg: Channel configuration
         """
         from praisonaiagents.bots import BotConfig
+        from praisonai_bot.bots._channel_access import channel_access_kwargs
         
         channel_type = ch_cfg.get("platform", channel_name).lower()
         token = ch_cfg.get("token", "")
@@ -13103,15 +13088,6 @@ class WebSocketGateway:
             logger.warning(f"Default agent '{default_agent_id}' not found for channel '{channel_name}', skipping")
             return
         
-        # Extract configuration (same as in start_channels)
-        _raw_allowed = ch_cfg.get("allowed_users") or []
-        if isinstance(_raw_allowed, str):
-            _raw_allowed = [s.strip() for s in _raw_allowed.split(",") if s.strip()]
-        
-        _raw_channels = ch_cfg.get("allowed_channels") or []
-        if isinstance(_raw_channels, str):
-            _raw_channels = [s.strip() for s in _raw_channels.split(",") if s.strip()]
-        
         group_policy = ch_cfg.get("group_policy", "mention_only")
         mention_required = (group_policy == "mention_only")
         
@@ -13126,21 +13102,11 @@ class WebSocketGateway:
         
         config_kwargs = dict(
             token=token,
-            allowed_users=list(_raw_allowed),
-            allowed_channels=list(_raw_channels),
             mention_required=mention_required,
             group_policy=group_policy,
             auto_approve_tools=auto_approve_tools,
         )
-
-        # Issue #2855: wire the inbound admission policy on hot-reload too, so a
-        # reloaded channel honours the same YAML knobs as start_channels().
-        _raw_uup = ch_cfg.get("unknown_user_policy")
-        if isinstance(_raw_uup, str) and _raw_uup.strip():
-            config_kwargs["unknown_user_policy"] = _raw_uup.strip().lower()
-        _raw_owner = ch_cfg.get("owner_user_id")
-        if _raw_owner is not None and str(_raw_owner).strip():
-            config_kwargs["owner_user_id"] = str(_raw_owner).strip()
+        config_kwargs.update(channel_access_kwargs(ch_cfg))
 
         # Issue #5062: honour bot-to-bot opt-in + loop guard on hot-reload too.
         _apply_bot_loop_config(config_kwargs, ch_cfg)

@@ -3036,7 +3036,7 @@ def launch_browser(
                     
                     # Detailed logging for debugging
                     if debug:
-                        console.print("[dim]   [DEBUG] Bridge server URL: http://localhost:{server_port}/health[/dim]")
+                        console.print(f"[dim]   [DEBUG] Bridge server URL: http://localhost:{server_port}/health[/dim]")
                         console.print("[dim]   [DEBUG] Checking CDP targets for service worker...[/dim]")
                         try:
                             import aiohttp

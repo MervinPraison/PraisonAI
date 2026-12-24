@@ -18,12 +18,12 @@ from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, get_type_hints
 import inspect
 import json
-import logging
+from praisonaiagents._logging import get_logger
 import copy
 
 from .schema import build_parameters_schema
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ToolValidationError(Exception):
@@ -256,13 +256,12 @@ class BaseTool(ABC):
             return {"type": "object", "properties": {}, "required": []}
         
         # Use the new shared helper, skipping only 'self'
-        # Note: the TODO about parsing docstrings for param descriptions
-        # can be addressed in a future enhancement to build_parameters_schema
         return build_parameters_schema(
             sig,
             hints,
             skip={"self"},
-            func_name=self.name
+            func_name=self.name,
+            docstring=inspect.getdoc(self.run),
         )
     
     @abstractmethod
