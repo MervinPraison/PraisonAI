@@ -352,7 +352,7 @@ function parseModel(model: string): [string, string] {
  */
 export const SPEECH_MODELS = {
   openai: {
-    'gpt-audio-1.5': { description: 'Chat model that speaks', voices: ['alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse', 'marin', 'cedar'] },
+    'gpt-audio-1.5': { description: 'Chat model that speaks', voices: ['alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer', 'verse', 'marin', 'cedar'] },
     'tts-1': { description: 'Standard TTS model, turned off on January 6, 2027', voices: ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'] },
     'tts-1-hd': { description: 'High-definition TTS model, turned off on January 6, 2027', voices: ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'] },
   },
