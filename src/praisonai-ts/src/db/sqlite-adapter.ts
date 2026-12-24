@@ -152,6 +152,9 @@ async function loadNodeSqlite(): Promise<SqliteDriver> {
     name: 'node:sqlite',
     open(filename: string): SqliteConnection {
       const handle = new DatabaseSync(filename);
+      // Wait while another process writes, as better-sqlite3 does. The default is
+      // to fail at once, which loses the row.
+      handle.exec('PRAGMA busy_timeout = 5000;');
       return {
         exec: (sql: string) => handle.exec(sql),
         prepare: (sql: string) => {
