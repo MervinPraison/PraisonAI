@@ -10,6 +10,7 @@ import types
 from typing import Any
 
 import pytest
+
 from praisonai.persistence.conversation._sql_base import _SQLConversationStoreBase
 from praisonai.persistence.conversation.base import (
     ConversationMessage,
@@ -41,11 +42,13 @@ class _FakeSQLiteCursor:
         dictionary: bool = False,
         pre_decode_json: bool = False,
         executed: list[str],
+        error_queue: list[Exception] | None = None,
     ):
         self._cur = raw_conn.cursor()
         self._dictionary = dictionary
         self._pre_decode_json = pre_decode_json
         self._executed = executed
+        self._error_queue = error_queue
         self.closed = False
 
     @property
@@ -58,6 +61,8 @@ class _FakeSQLiteCursor:
 
     def execute(self, sql: str, params: Any = ()):
         self._executed.append(sql)
+        if self._error_queue:
+            raise self._error_queue.pop(0)
         sqlite_sql = _translate_mysql_ddl_to_sqlite(sql)
         self._cur.execute(sqlite_sql, tuple(params) if params else ())
 
@@ -93,12 +98,15 @@ class _FakeDBConn:
         allow_dictionary: bool = True,
         pre_decode_json: bool = False,
         executed: list[str],
+        error_queue: list[Exception] | None = None,
     ):
         self._raw = raw_conn
         self._allow_dictionary = allow_dictionary
         self._pre_decode_json = pre_decode_json
         self._executed = executed
+        self._error_queue = error_queue
         self.close_calls = 0
+        self.rollback_calls = 0
 
     def cursor(self, dictionary: bool = False):
         if dictionary and not self._allow_dictionary:
@@ -108,19 +116,27 @@ class _FakeDBConn:
             dictionary=dictionary,
             pre_decode_json=self._pre_decode_json,
             executed=self._executed,
+            error_queue=self._error_queue,
         )
 
     def commit(self) -> None:
         self._raw.commit()
 
     def rollback(self) -> None:
+        self.rollback_calls += 1
         self._raw.rollback()
 
     def close(self) -> None:
         self.close_calls += 1
 
 
-def _install_fake_mysql(monkeypatch, *, pre_decode_json: bool = False):
+def _install_fake_mysql(
+    monkeypatch,
+    *,
+    pre_decode_json: bool = False,
+    error_queue: list[Exception] | None = None,
+    created_conns: list[_FakeDBConn] | None = None,
+):
     raw = sqlite3.connect(":memory:")
     raw.execute("PRAGMA foreign_keys = ON")
     executed: list[str] = []
@@ -137,12 +153,16 @@ def _install_fake_mysql(monkeypatch, *, pre_decode_json: bool = False):
             pool_kwargs.update(kwargs)
 
         def get_connection(self):
-            return _FakeDBConn(
+            conn = _FakeDBConn(
                 raw,
                 allow_dictionary=True,
                 pre_decode_json=pre_decode_json,
                 executed=executed,
+                error_queue=error_queue,
             )
+            if created_conns is not None:
+                created_conns.append(conn)
+            return conn
 
     mysql_pkg = types.ModuleType("mysql")
     connector_mod = types.ModuleType("mysql.connector")
@@ -159,7 +179,12 @@ def _install_fake_mysql(monkeypatch, *, pre_decode_json: bool = False):
     return raw, executed, pool_kwargs
 
 
-def _install_fake_singlestore(monkeypatch):
+def _install_fake_singlestore(
+    monkeypatch,
+    *,
+    error_queue: list[Exception] | None = None,
+    created_conns: list[_FakeDBConn] | None = None,
+):
     raw = sqlite3.connect(":memory:")
     # SingleStore does not enforce FK cascades.
     raw.execute("PRAGMA foreign_keys = OFF")
@@ -174,12 +199,16 @@ def _install_fake_singlestore(monkeypatch):
 
     def connect(*args, **kwargs):
         connect_calls.append((args, kwargs))
-        return _FakeDBConn(
+        conn = _FakeDBConn(
             raw,
             allow_dictionary=False,
             pre_decode_json=False,
             executed=executed,
+            error_queue=error_queue,
         )
+        if created_conns is not None:
+            created_conns.append(conn)
+        return conn
 
     s2_mod = types.ModuleType("singlestoredb")
     s2_mod.OperationalError = OperationalError
@@ -368,6 +397,40 @@ class TestMySQLConversationStoreSQLBase:
             MySQLConversationStore(table_prefix="bad; DROP TABLE x--")
         assert pool_kwargs == {}
 
+    def test_error_recovery_rolls_back_and_releases_pooled_connection(self, monkeypatch):
+        error_queue: list[Exception] = []
+        conns: list[_FakeDBConn] = []
+        _install_fake_mysql(monkeypatch, error_queue=error_queue, created_conns=conns)
+        import mysql.connector
+
+        from praisonai.persistence.conversation.mysql import MySQLConversationStore
+
+        store = MySQLConversationStore()
+        op_err_count_before = len(conns)
+
+        # Transient OperationalError releases the pooled connection without rolling back.
+        error_queue.append(mysql.connector.OperationalError("lost connection"))
+        with pytest.raises(mysql.connector.OperationalError, match="lost connection"):
+            store.get_session("s1")
+        op_conn = conns[-1]
+        assert len(conns) == op_err_count_before + 1
+        assert op_conn.close_calls == 1
+        assert op_conn.rollback_calls == 0
+
+        # Non-connection error rolls back and returns the pooled connection.
+        error_queue.append(RuntimeError("constraint failure"))
+        with pytest.raises(RuntimeError, match="constraint failure"):
+            store.create_session(ConversationSession(session_id="s-bad"))
+        rb_conn = conns[-1]
+        assert rb_conn.rollback_calls == 1
+        assert rb_conn.close_calls == 1
+
+        # Subsequent call acquires a fresh connection from the pool and succeeds.
+        sess = ConversationSession(session_id="s-ok", name="Recovered")
+        store.create_session(sess)
+        loaded = store.get_session("s-ok")
+        assert loaded is not None and loaded.name == "Recovered"
+
 
 class TestSingleStoreConversationStoreSQLBase:
     def test_inherits_sql_base_and_preserves_explicit_cascade_delete(self, monkeypatch):
@@ -420,6 +483,86 @@ class TestSingleStoreConversationStoreSQLBase:
         with pytest.raises(ValueError):
             SingleStoreConversationStore(table_prefix="bad; DROP--")
         assert connect_calls == []
+
+    def test_operational_error_closes_connection_and_next_call_reconnects(
+        self, monkeypatch
+    ):
+        error_queue: list[Exception] = []
+        conns: list[_FakeDBConn] = []
+        _, _, connect_calls = _install_fake_singlestore(
+            monkeypatch, error_queue=error_queue, created_conns=conns
+        )
+        import singlestoredb
+
+        from praisonai.persistence.conversation.singlestore import (
+            SingleStoreConversationStore,
+        )
+
+        store = SingleStoreConversationStore()
+        assert len(connect_calls) == 1
+        first_conn = store._conn
+        assert first_conn is conns[0]
+
+        # OperationalError during an operation closes the broken connection and resets _conn.
+        error_queue.append(singlestoredb.OperationalError("server has gone away"))
+        with pytest.raises(
+            singlestoredb.OperationalError, match="server has gone away"
+        ):
+            store.get_session("s1")
+        assert first_conn.close_calls == 1
+        assert first_conn.rollback_calls == 0
+        assert store._conn is None
+
+        # Next call reconnects transparently and succeeds.
+        sess = ConversationSession(session_id="s1", name="AfterReconnect")
+        store.create_session(sess)
+        assert len(connect_calls) == 2
+        second_conn = store._conn
+        assert second_conn is not None and second_conn is not first_conn
+        loaded = store.get_session("s1")
+        assert loaded is not None and loaded.name == "AfterReconnect"
+
+        # delete_session (SingleStore override) follows the same error recovery path.
+        error_queue.append(singlestoredb.OperationalError("dropped mid-delete"))
+        with pytest.raises(
+            singlestoredb.OperationalError, match="dropped mid-delete"
+        ):
+            store.delete_session("s1")
+        assert second_conn.close_calls == 1
+        assert store._conn is None
+        assert store.delete_session("s1") is True
+        assert len(connect_calls) == 3
+
+    def test_non_connection_error_rolls_back_without_closing_connection(
+        self, monkeypatch
+    ):
+        error_queue: list[Exception] = []
+        _, _, connect_calls = _install_fake_singlestore(
+            monkeypatch, error_queue=error_queue
+        )
+        from praisonai.persistence.conversation.singlestore import (
+            SingleStoreConversationStore,
+        )
+
+        store = SingleStoreConversationStore()
+        conn = store._conn
+        assert conn is not None
+        assert len(connect_calls) == 1
+
+        error_queue.append(RuntimeError("duplicate key"))
+        with pytest.raises(RuntimeError, match="duplicate key"):
+            store.create_session(ConversationSession(session_id="s-err"))
+
+        assert conn.rollback_calls == 1
+        assert conn.close_calls == 0
+        assert store._conn is conn
+
+        # Subsequent operations keep reusing the same live connection without reconnecting.
+        store.create_session(ConversationSession(session_id="s-ok", name="KeptConn"))
+        loaded = store.get_session("s-ok")
+        assert loaded is not None and loaded.name == "KeptConn"
+        assert len(connect_calls) == 1
+        assert store._conn is conn
 
 
 def test_registry_still_routes_mysql_and_singlestore(monkeypatch):
