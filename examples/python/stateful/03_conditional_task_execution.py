@@ -239,7 +239,7 @@ finance_agent = Agent(
     goal="Ensure project stays within budget constraints",
     backstory="A financial expert who makes budget decisions",
     tools=[check_budget_status],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 cost_manager = Agent(
     name="CostManager",
@@ -247,7 +247,7 @@ cost_manager = Agent(
     goal="Reduce costs when budget is tight",
     backstory="A cost optimization specialist",
     tools=[reduce_costs],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 development_agent = Agent(
     name="DevelopmentAgent",
@@ -255,7 +255,7 @@ development_agent = Agent(
     goal="Develop features based on budget availability",
     backstory="A development manager who adapts to budget constraints",
     tools=[continue_development, expand_features],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 performance_agent = Agent(
     name="PerformanceAgent",
@@ -263,7 +263,7 @@ performance_agent = Agent(
     goal="Ensure optimal system performance",
     backstory="A performance engineer",
     tools=[check_performance, optimize_performance, scale_infrastructure, maintain_current_setup],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 report_agent = Agent(
     name="ReportAgent",
@@ -271,7 +271,7 @@ report_agent = Agent(
     goal="Document all decisions and actions taken",
     backstory="A reporting specialist",
     tools=[generate_decision_report],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 # Create conditional tasks
 budget_decision_task = Task(

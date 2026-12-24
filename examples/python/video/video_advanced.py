@@ -1,7 +1,8 @@
 # praisonai: skip=true
+# Needs Google Vertex AI: set GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT.
 from praisonaiagents import VideoAgent
 
-agent = VideoAgent(llm="gemini/veo-3.1-generate-preview")
+agent = VideoAgent(llm="vertex_ai/veo-3.1-generate-001")
 
 # Generate video
 video = agent.generate("A sunset timelapse", seconds="8", size="1920x1080")
@@ -15,4 +16,4 @@ if completed.status == "completed":
 # List all videos
 videos = agent.list()
 
-# Models: openai/sora-2, gemini/veo-3.1-generate-preview, azure/sora-2
+# Models: vertex_ai/veo-3.1-generate-001, openrouter/google/veo-3.1, azure/sora-2

@@ -46,7 +46,7 @@ def example_openai_adapter():
     from praisonaiagents.lite import LiteAgent, create_openai_llm_fn
     
     # Create LLM function using OpenAI SDK directly
-    llm_fn = create_openai_llm_fn(model="gpt-4o-mini")
+    llm_fn = create_openai_llm_fn(model="gpt-6-luna")
     
     agent = LiteAgent(
         name="OpenAIAgent",

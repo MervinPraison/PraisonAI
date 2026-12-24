@@ -5,7 +5,7 @@ from praisonai import Agent, ManagedAgent, LocalManagedConfig
 managed = ManagedAgent(
     provider="local",
     config=LocalManagedConfig(
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         system="You are a helpful math tutor.",
         name="MathTutor",
     ),
@@ -62,7 +62,7 @@ def handle_calculator(tool_name, tool_input):
 custom_managed = ManagedAgent(
     provider="local",
     config=LocalManagedConfig(
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         system="You are an assistant with a calculator tool. Use it for math.",
         name="CalcAgent",
         tools=[
@@ -92,7 +92,7 @@ result = agent.start("Remember: my lucky number is 7", stream=True)
 ids = managed.save_ids()
 print(f"    Saved IDs: {ids}")
 
-resume_managed = ManagedAgent(provider="local", config=LocalManagedConfig(model="gpt-4o-mini"))
+resume_managed = ManagedAgent(provider="local", config=LocalManagedConfig(model="gpt-6-luna"))
 resume_managed.restore_ids(ids)
 resume_agent = Agent(name="resumed", backend=resume_managed)
 result = resume_agent.start("What is my lucky number?", stream=True)
@@ -102,7 +102,7 @@ print(f"    Resumed session: {resume_managed.session_id}")
 print("\n[5] Interrupt demo...")
 int_managed = ManagedAgent(
     provider="local",
-    config=LocalManagedConfig(model="gpt-4o-mini", system="Be helpful.", name="IntAgent"),
+    config=LocalManagedConfig(model="gpt-6-luna", system="Be helpful.", name="IntAgent"),
 )
 int_agent = Agent(name="interruptable", backend=int_managed)
 result = int_agent.start("Count from 1 to 5", stream=True)
