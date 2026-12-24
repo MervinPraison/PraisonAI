@@ -2,8 +2,48 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
-from typing import List, Optional
+import re
+from contextvars import ContextVar
+from typing import Callable, Iterable, List, Optional
+
+# Whether the agent's read rules allow one file. Set for the duration of a read
+# tool call; ``None`` when no rules apply.
+read_filter: ContextVar[Optional[Callable[[str], bool]]] = ContextVar("praisonai_read_filter", default=None)
+
+
+@contextlib.contextmanager
+def read_filter_scope(allowed: Optional[Callable[[str], bool]]):
+    """Apply *allowed* to the files that searches find until the block ends."""
+    token = read_filter.set(allowed)
+    try:
+        yield
+    finally:
+        read_filter.reset(token)
+
+
+def may_read(path: str) -> bool:
+    """Return whether a search may open *path*, a file it found by itself."""
+    allowed = read_filter.get()
+    return allowed is None or allowed(path)
+
+
+def skip_globs(files: Iterable[str]) -> List[str]:
+    """Return a ``!`` glob for each of *files* that :func:`may_read` refuses.
+
+    For search programs that take gitignore-style globs relative to the current
+    directory. *files* is not consumed when no rules apply.
+    """
+    if read_filter.get() is None:
+        return []
+    refused = (os.path.relpath(f).replace(os.sep, "/") for f in files if not may_read(f))
+    return ["!/" + re.sub(r"([\\*?\[\]{}! ])", r"\\\1", f) for f in refused]
+
+
+def with_skipped_note(output: str, skipped: int) -> str:
+    """Add a line to *output* that says how many files were left out, if any."""
+    return f"{output}\n({skipped} file(s) skipped by read rules)" if skipped else output
 
 
 def resolve_path(path: str, root: Optional[str] = None) -> str:

@@ -26,6 +26,8 @@ attribute is found in ``__dict__`` first) and the sandbox's ``getattr`` guard
 therefore keep all state in a closure that is unreachable from any attribute.
 """
 
+import contextvars
+import functools
 import logging
 from typing import Any, Callable, Dict, Iterable, Optional, Protocol, runtime_checkable
 
@@ -200,6 +202,16 @@ def _run_policy_hook(
     return rewritten
 
 
+def _in_own_context(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Run *func* in a copy of the context, so what a hook sets ends with the call."""
+    @functools.wraps(func)
+    def _run(*args: Any, **kwargs: Any) -> Any:
+        return contextvars.copy_context().run(func, *args, **kwargs)
+
+    return _run
+
+
+@_in_own_context
 def _invoke_with_approval(
     name: str,
     tool: Any,

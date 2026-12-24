@@ -3538,6 +3538,7 @@ Summary:"""
         policy_hook = None
         if code_tools and code_execution_mode in _tool_capable:
             from ..permissions import PermissionAction
+            from ..tools.path_safety import read_filter
 
             def policy_hook(name, arguments):
                 if not self._is_bypass_mode():
@@ -3560,6 +3561,7 @@ Summary:"""
                 # ``verdict`` is ``(None, rewritten_args)`` when allowed; hand the
                 # possibly-rewritten args back so the proxy dispatches with them.
                 _, rewritten = verdict
+                read_filter.set(self._read_filter_for(name, rewritten))
                 return None, rewritten
 
         # An unknown code_mode raises out of here rather than silently

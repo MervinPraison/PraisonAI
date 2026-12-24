@@ -835,18 +835,10 @@ class PermissionManager:
             root: Directory the tool resolves relative paths against, when it is
                 not the current directory.
         """
-        from ..tools.path_safety import path_spellings
-
         agent = agent_name or self.agent_name
         prefixes = self._READ_PREFIXES if read_file else ("read:",)
-        files = []
-        used: List[PersistentApproval] = []
-        for path in paths:
-            try:
-                files += [(path, f) for base in dict.fromkeys((root, self.workspace_root, os.getcwd()))
-                          if base for f in path_spellings(path, base)]
-            except (OSError, ValueError):  # not a usable path on this system
-                files.append((path, [path]))
+        files = self._spell_paths(paths, root)
+        used: list = []
         with self._lock:
             if self._rules_unavailable:
                 return PermissionAction.DENY
@@ -868,8 +860,78 @@ class PermissionManager:
                 return PermissionAction.ASK
             return PermissionAction.ALLOW if found - {None} else None
 
-    def _read_action(self, targets, raw, secret, agent, used, call_targets) -> Optional[PermissionAction]:
-        """First matching approval or rule for one file, else the secret default."""
+    def read_filter(
+        self,
+        paths: List[str],
+        agent_name: Optional[str] = None,
+        *,
+        call_targets: tuple = (),
+        root: Optional[str] = None,
+    ) -> Callable[[str], bool]:
+        """Return a check for the files that a permitted search finds by itself.
+
+        It is false for a file that a rule denies or that would need approval,
+        which includes secret files. What permitting the call already settled
+        stays settled: a file in *paths*, an ask rule that covers one of
+        *paths*, and secret files matching a secret-file glob in *paths*.
+        """
+        from ..tools.path_safety import resolve_path
+
+        agent = agent_name or self.agent_name
+        named = {resolve_path(p, base) for p in paths for base in self._read_bases(root)}
+        named = {p for p in named if not os.path.isdir(p)}
+        secret_globs = [os.path.basename(p).lower() for p in paths if is_secret_path(p)]
+
+        def _secret(name: str) -> bool:
+            return is_secret_path(name) and not any(
+                fnmatch.fnmatch(name.lower(), glob) for glob in secret_globs)
+
+        def _decide(path: str, used: list, settled: list) -> set:
+            with self._lock:
+                return {
+                    self._read_action(
+                        ["read:" + f for f in forms], ["read:" + path],
+                        any(map(_secret, {os.path.basename(f.rstrip(os.sep)) for f in forms})),
+                        agent, used, call_targets, settled)
+                    for path, forms in self._spell_paths([path], root)
+                }
+
+        settled: list = []
+        for path in paths:
+            _decide(path, settled, [])
+
+        def _allowed(path: str) -> bool:
+            if named and os.path.realpath(path) in named:
+                return True
+            used: list = []  # a one-time approval is kept for a call that names the file
+            return _decide(path, used, settled) <= {None, PermissionAction.ALLOW} and not used
+
+        return _allowed
+
+    def _read_bases(self, root: Optional[str]) -> List[str]:
+        """Return the directories that a relative path of a read may start from."""
+        return list(dict.fromkeys(str(b) for b in (root, self.workspace_root, os.getcwd()) if b))
+
+    def _spell_paths(self, paths, root) -> list:
+        """Return ``(path, spellings)`` for each file that *paths* lead to."""
+        from ..tools.path_safety import path_spellings
+
+        files = []
+        for path in paths:
+            try:
+                files += [(path, f) for base in self._read_bases(root) for f in path_spellings(path, base)]
+            except (OSError, ValueError):  # not a usable path on this system
+                files.append((path, [path]))
+        return files
+
+    def _read_action(
+        self, targets, raw, secret, agent, used, call_targets, settled=()
+    ) -> Optional[PermissionAction]:
+        """First matching approval or rule for one file, else the secret default.
+
+        One-time approvals and ask rules that decide are added to *used*. Ask
+        rules in *settled* were answered already and allow.
+        """
         def _hit(item, allows, *args):
             # The unresolved text may contain ``..``, so a glob over it can only
             # restrict; an allow needs the resolved form or the literal text.
@@ -895,6 +957,10 @@ class PermissionManager:
             if secret and allows and not self._is_specific_secret_allow(rule):
                 continue
             if _hit(rule, allows):
+                if rule in settled and not secret:
+                    return PermissionAction.ALLOW
+                if rule.action == PermissionAction.ASK:
+                    used.append(rule)
                 return rule.action
         return PermissionAction.ASK if secret else None
 

@@ -1,0 +1,36 @@
+"""The text search behind the ``lsp_*`` tools follows the agent's read rules."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from praisonai_code.cli.features.agent_tools import _run_sync
+from praisonai_code.cli.features.code_intelligence import CodeIntelligenceRouter
+
+path_safety = pytest.importorskip("praisonaiagents.tools.path_safety")
+if not hasattr(path_safety, "read_filter_scope"):
+    pytest.skip("the installed core has no read rules for searches", allow_module_level=True)
+
+
+@pytest.fixture
+def router(tmp_path):
+    for name in ("open.py", "closed.py"):
+        (tmp_path / name).write_text("def target():\n    return target\n")
+    return CodeIntelligenceRouter(SimpleNamespace(config=SimpleNamespace(workspace=str(tmp_path))))
+
+
+@pytest.mark.parametrize("search", [
+    lambda r: r._fallback_find_definition("target"),
+    lambda r: r._fallback_find_references("target"),
+    lambda r: asyncio.to_thread(r._fallback_grep, "target", r.runtime.config.workspace),
+])
+def test_results_leave_out_covered_files(router, search):
+    def files():
+        result = _run_sync(search(router))
+        return str(result if isinstance(result, list) else result.data)
+
+    assert "closed.py" in files()
+    with path_safety.read_filter_scope(lambda path: not path.endswith("closed.py")):
+        shown = files()
+    assert "open.py" in shown and "closed.py" not in shown

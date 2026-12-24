@@ -35,7 +35,7 @@ import logging
 from pathlib import Path
 from typing import List, Optional
 
-from .path_safety import resolve_within_root
+from .path_safety import may_read, read_filter, resolve_within_root, skip_globs, with_skipped_note
 
 logger = logging.getLogger(__name__)
 
@@ -201,7 +201,11 @@ def _python_grep(pattern, root, glob, case_insensitive, max_results):
     lines: List[str] = []
     count = 0
     truncated = False
+    skipped = 0
     for full in _iter_files(root, glob, ignore_matcher):
+        if not may_read(full):
+            skipped += 1
+            continue
         try:
             with open(full, "r", encoding="utf-8", errors="ignore") as fh:
                 for lineno, line in enumerate(fh, start=1):
@@ -218,10 +222,10 @@ def _python_grep(pattern, root, glob, case_insensitive, max_results):
             break
 
     if not lines:
-        return "No matches found."
+        return with_skipped_note("No matches found.", skipped)
     if truncated:
         lines.append(_truncation_hint(max_results, max_results, "matches"))
-    return "\n".join(lines)
+    return with_skipped_note("\n".join(lines), skipped)
 
 
 def _relativize(line: str) -> str:
@@ -294,8 +298,18 @@ def grep(
             argv.append("-i")
         if glob:
             argv += ["--glob", glob]
-        argv += ["--", pattern, safe]
         try:
+            skip = []
+            if read_filter.get() is not None:
+                # Listed first, so the count does not depend on the pattern.
+                listing = subprocess.run(
+                    [rg, "--files", "--null", *(["--glob", glob] if glob else []), "--", safe],
+                    capture_output=True, text=True, timeout=30, check=False)
+                if listing.returncode not in (0, 1):
+                    return _python_grep(pattern, safe, glob, case_insensitive, max_results)
+                skip = skip_globs(listing.stdout.split("\0")[:-1])
+            argv += [arg for item in skip for arg in ("--glob", item)]
+            argv += ["--", pattern, safe]
             proc = subprocess.run(
                 argv, capture_output=True, text=True, timeout=30, check=False)
             # rg exit code 1 == no matches (not an error); >1 == real error.
@@ -303,7 +317,7 @@ def grep(
                 logger.debug("ripgrep failed (%s); falling back to python grep: %s",
                              proc.returncode, proc.stderr.strip())
                 return _python_grep(pattern, safe, glob, case_insensitive, max_results)
-            return _cap_rg_output(proc.stdout, max_results)
+            return with_skipped_note(_cap_rg_output(proc.stdout, max_results), len(skip))
         except (subprocess.SubprocessError, OSError) as exc:
             logger.debug("ripgrep invocation error; falling back: %s", exc)
 

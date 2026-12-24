@@ -176,8 +176,9 @@ class RipgrepBackend:
         context_lines: int = 0
     ) -> List[Dict[str, Any]]:
         """Search using ripgrep subprocess."""
-        if not self.is_available():
-            logger.debug("Ripgrep not available, using Python fallback")
+        from praisonaiagents.tools.path_safety import read_filter
+        if not self.is_available() or read_filter.get() is not None:
+            logger.debug("Ripgrep not available or read rules apply, using Python fallback")
             return self._get_fallback().grep(
                 path, pattern, is_regex, case_sensitive,
                 include_patterns, exclude_patterns, max_results, context_lines

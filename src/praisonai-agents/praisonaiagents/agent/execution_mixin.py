@@ -2464,7 +2464,15 @@ Write the complete compiled report:"""
                 from ..approval import get_approval_registry
                 _approval_scope = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
 
+                from ..tools.path_safety import read_filter_scope
+                _filter_for = getattr(self, "_read_filter_for", None)
+                _read_filter = _filter_for(function_name, arguments) if _filter_for else None
+
                 async def _invoke():
+                    with read_filter_scope(_read_filter):
+                        return await _invoke_in_scope()
+
+                async def _invoke_in_scope():
                     # Set the tool-progress channel and active approval scope BEFORE
                     # dispatch so both propagate into the executor thread via contextvars,
                     # mirroring the sync execute_tool path.

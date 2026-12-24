@@ -16,7 +16,9 @@ import fnmatch
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Set
 from praisonaiagents._logging import get_logger
-from praisonaiagents.tools.path_safety import is_within_root, resolve_inside, resolve_within_root
+from praisonaiagents.tools.path_safety import (
+    is_within_root, may_read, resolve_inside, resolve_within_root, with_skipped_note,
+)
 
 logger = get_logger(__name__)
 
@@ -217,9 +219,13 @@ def grep_search(
                 files_to_search.append(filepath)
     
     # Search files
+    skipped = 0
     for filepath in files_to_search:
         if len(results) >= max_results:
             break
+        if not may_read(filepath):
+            skipped += 1
+            continue
         
         # Skip binary files
         if _is_binary_file(filepath):
@@ -252,6 +258,9 @@ def grep_search(
             logger.debug(f"Error reading {filepath}: {e}")
             continue
     
+    if skipped:  # shaped like a match, for callers that read these keys
+        results.append({"path": "", "absolute_path": "", "line_number": 0,
+                        "content": with_skipped_note("", skipped).strip()})
     return results
 
 def glob_search(

@@ -17,6 +17,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _may_read(path: str) -> bool:
+    """Whether the agent's read rules let a search show lines of *path*."""
+    try:
+        from praisonaiagents.tools.path_safety import may_read
+    except ImportError:  # an older core has no such rules
+        return True
+    return may_read(path)
+
+
 class CodeIntent(Enum):
     """Classification of code-related intents."""
     LIST_SYMBOLS = "list_symbols"
@@ -340,7 +349,7 @@ class CodeIntelligenceRouter:
                     )
                     if result.stdout:
                         for line in result.stdout.strip().split('\n'):
-                            if line:
+                            if line and _may_read(line.split(':', 1)[0]):
                                 parts = line.split(':', 2)
                                 if len(parts) >= 2:
                                     results.append({
@@ -439,7 +448,7 @@ class CodeIntelligenceRouter:
             results = []
             if result.stdout:
                 for line in result.stdout.strip().split('\n'):
-                    if line:
+                    if line and _may_read(line.split(':', 1)[0]):
                         parts = line.split(':', 2)
                         if len(parts) >= 2:
                             results.append({
@@ -633,7 +642,7 @@ class CodeIntelligenceRouter:
         results: List[Dict[str, Any]] = []
         if result.stdout:
             for line in result.stdout.strip().split('\n')[:50]:  # Limit results
-                if line:
+                if line and _may_read(line.split(':', 1)[0]):
                     parts = line.split(':', 2)
                     if len(parts) >= 2:
                         results.append({

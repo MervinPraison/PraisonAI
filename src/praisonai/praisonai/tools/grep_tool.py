@@ -66,6 +66,11 @@ def grep_search(
 
         from .glob_tool import _within_workspace
         from praisonai.security import is_protected
+        try:
+            from praisonaiagents.tools.path_safety import may_read
+        except ImportError:  # an older core has no read rules for searches
+            def may_read(_path):
+                return True
 
         if not _within_workspace(directory):
             result["error"] = "Directory outside workspace"
@@ -92,6 +97,7 @@ def grep_search(
         
         matches = []
         files_searched = 0
+        skipped = 0
         
         # Walk directory
         for root, dirs, files in os.walk(directory):
@@ -121,6 +127,9 @@ def grep_search(
                 # Never read protected files (.env, keys, wallets, SDK internals),
                 # nor a file whose symlink leads out of the workspace
                 if is_protected(filepath) or not _within_workspace(filepath):
+                    continue
+                if not may_read(filepath):
+                    skipped += 1
                     continue
 
                 # Skip large files
@@ -156,6 +165,8 @@ def grep_search(
         result["matches"] = matches
         result["count"] = len(matches)
         result["files_searched"] = files_searched
+        if skipped:
+            result["files_skipped_by_read_rules"] = skipped
         result["success"] = True
         
     except Exception as e:
@@ -271,6 +282,8 @@ def grep_count(
         
         result["total"] = search_result["count"]
         result["by_file"] = by_file
+        if "files_skipped_by_read_rules" in search_result:
+            result["files_skipped_by_read_rules"] = search_result["files_skipped_by_read_rules"]
         result["success"] = True
         
     except Exception as e:

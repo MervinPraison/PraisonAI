@@ -3217,24 +3217,47 @@ class ToolExecutionMixin:
         no rule, saved approval or secret-file default applies. *only* limits
         the check to one of the paths.
         """
-        manager = getattr(self, "_permission_manager", None)
-        resolve = getattr(manager, "resolve_read_action", None)
-        if resolve is None:
+        call = self._read_call("resolve_read_action", function_name, arguments)
+        if call is None:
             return None
-        from ..approval.utils import READ_CONTENT_TOOLS, build_call_target, read_tool_paths
-        paths = read_tool_paths(function_name, arguments)
-        if paths is None:
-            return None
+        from ..approval.utils import READ_CONTENT_TOOLS
+        resolve, paths, context = call
         return resolve(
             paths if only is None else [only], getattr(self, "name", None),
             read_file=function_name.endswith("read_file"),
             contents=function_name in READ_CONTENT_TOOLS,
-            call_targets=(function_name, f"tool:{function_name}",
-                          build_call_target(function_name, arguments)),
-            consume=consume,
-            root=getattr(getattr(self, "_workspace", None), "root", None)
-            or os.environ.get("PRAISONAI_WORKSPACE"),
+            consume=consume, **context,
         )
+
+    def _read_call(self, method, function_name, arguments):
+        """Return a ``PermissionManager`` method, the paths of a read tool call and its context.
+
+        ``None`` without a manager and for tools that do not read files.
+        """
+        method = getattr(getattr(self, "_permission_manager", None), method, None)
+        if method is None:
+            return None
+        from ..approval.utils import build_call_target, read_tool_paths
+        paths = read_tool_paths(function_name, arguments)
+        if paths is None:
+            return None
+        return method, paths, {
+            "call_targets": (function_name, f"tool:{function_name}",
+                             build_call_target(function_name, arguments)),
+            "root": getattr(getattr(self, "_workspace", None), "root", None)
+            or os.environ.get("PRAISONAI_WORKSPACE"),
+        }
+
+    def _read_filter_for(self, function_name, arguments):
+        """Return the check for files that a permitted read tool call finds by itself.
+
+        ``None`` when no rules apply to the call.
+        """
+        call = self._read_call("read_filter", function_name, arguments)
+        if call is None or self._is_bypass_mode():
+            return None
+        build, paths, context = call
+        return build(paths, getattr(self, "name", None), **context)
 
     def _permission_manager_requires_approval(self, function_name, arguments=None, consume=True) -> bool:
         """Return ``True`` when an explicit ``ask`` rule gates *function_name*.
@@ -4331,8 +4354,12 @@ class ToolExecutionMixin:
                 from ..approval import get_approval_registry
                 _approval_scope = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
 
+                from ..tools.path_safety import read_filter_scope
+                _read_filter = self._read_filter_for(function_name, arguments)
+
                 def _invoke_approved(target, kw):
-                    with get_approval_registry().active_scope(_approval_scope):
+                    with get_approval_registry().active_scope(_approval_scope), \
+                            read_filter_scope(_read_filter):
                         return _resolve_result(target(**kw))
 
                 # BaseTool instances (plugin system) - call run() method
