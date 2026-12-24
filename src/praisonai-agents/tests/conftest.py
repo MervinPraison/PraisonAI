@@ -176,6 +176,21 @@ def _no_unmarked_network(request, monkeypatch):
     monkeypatch.setattr(socket.socket, "connect_ex", guarded_connect_ex)
 
 
+@pytest.fixture(autouse=True)
+def _keep_registered_secrets_per_test():
+    """Forget the secrets a test registered, or they mask later tests' output.
+
+    The registry is process-wide: a placeholder key such as ``test`` would turn
+    ``pytest`` into ``py[REDACTED]`` in every log and artifact that follows.
+    """
+    def registry():
+        return getattr(sys.modules.get("praisonaiagents.secrets"), "redaction_values", set())
+
+    before = set(registry())
+    yield
+    registry().intersection_update(before)
+
+
 def clear_warning_registries():
     """Clear every loaded module's ``__warningregistry__``.
 
