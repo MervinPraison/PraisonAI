@@ -2,6 +2,8 @@
  * Background Jobs - Persisted job queue with adapter support
  */
 
+import { timerDelay } from '../../utils/timers';
+
 export type JobStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
 export type JobPriority = 'low' | 'normal' | 'high' | 'critical';
 
@@ -86,81 +88,58 @@ export class MemoryJobStorage implements JobStorageAdapter {
 }
 
 /**
- * File-based job storage adapter
+ * File-based job storage adapter. The file is read again for every call and
+ * changed under a lock, so several processes can share one queue.
  */
 export class FileJobStorage implements JobStorageAdapter {
-  private filePath: string;
-  private jobs: Map<string, Job> = new Map();
-  private initialized: boolean = false;
+  constructor(private readonly filePath: string) {}
 
-  constructor(filePath: string) {
-    this.filePath = filePath;
-  }
-
-  private async init(): Promise<void> {
-    if (this.initialized) return;
-    
-    try {
-      const fs = await import('fs/promises');
-      const content = await fs.readFile(this.filePath, 'utf-8');
-      const data = JSON.parse(content);
-      for (const job of data) {
-        job.createdAt = new Date(job.createdAt);
-        if (job.startedAt) job.startedAt = new Date(job.startedAt);
-        if (job.completedAt) job.completedAt = new Date(job.completedAt);
-        this.jobs.set(job.id, job);
-      }
-    } catch {
-      // File doesn't exist yet
-    }
-    this.initialized = true;
-  }
-
-  private async persist(): Promise<void> {
-    const fs = await import('fs/promises');
-    const data = Array.from(this.jobs.values());
-    await fs.writeFile(this.filePath, JSON.stringify(data, null, 2));
+  private async change(edit: (jobs: Job[]) => void): Promise<void> {
+    const { updateJson } = await import('../runtime/json-file');
+    await updateJson<Job[]>(this.filePath, [], edit);
   }
 
   async save(job: Job): Promise<void> {
-    await this.init();
-    this.jobs.set(job.id, { ...job });
-    await this.persist();
+    await this.change((jobs) => {
+      const index = jobs.findIndex((known) => known.id === job.id);
+      jobs.splice(index < 0 ? jobs.length : index, 1, { ...job });
+    });
   }
 
   async get(id: string): Promise<Job | null> {
-    await this.init();
-    return this.jobs.get(id) || null;
+    return (await this.getAll()).find((job) => job.id === id) ?? null;
   }
 
   async getAll(): Promise<Job[]> {
-    await this.init();
-    return Array.from(this.jobs.values());
+    const { readJson } = await import('../runtime/json-file');
+    return readJson<Job[]>(this.filePath, []).map((job) => ({
+      ...job,
+      createdAt: new Date(job.createdAt),
+      ...(job.startedAt ? { startedAt: new Date(job.startedAt) } : {}),
+      ...(job.completedAt ? { completedAt: new Date(job.completedAt) } : {}),
+    }));
   }
 
   async getByStatus(status: JobStatus): Promise<Job[]> {
-    await this.init();
-    return Array.from(this.jobs.values()).filter(j => j.status === status);
+    return (await this.getAll()).filter((job) => job.status === status);
   }
 
   async update(id: string, updates: Partial<Job>): Promise<void> {
-    await this.init();
-    const job = this.jobs.get(id);
-    if (job) {
-      this.jobs.set(id, { ...job, ...updates });
-      await this.persist();
-    }
+    await this.change((jobs) => {
+      const job = jobs.find((known) => known.id === id);
+      if (job) Object.assign(job, updates);
+    });
   }
 
   async delete(id: string): Promise<void> {
-    await this.init();
-    this.jobs.delete(id);
-    await this.persist();
+    await this.change((jobs) => {
+      const index = jobs.findIndex((job) => job.id === id);
+      if (index >= 0) jobs.splice(index, 1);
+    });
   }
 
   async clear(): Promise<void> {
-    this.jobs.clear();
-    await this.persist();
+    await this.change((jobs) => { jobs.length = 0; });
   }
 }
 
@@ -358,7 +337,7 @@ export class JobQueue {
             status: 'pending',
             error: error.message
           });
-        }, this.config.retryDelay || 1000);
+        }, timerDelay(this.config.retryDelay || 1000));
       } else {
         await this.storage.update(job.id, {
           status: 'failed',

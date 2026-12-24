@@ -875,6 +875,7 @@ def test_a_deadline_held_by_another_callable_counts_as_a_time_limit(kind):
             assert turn_lock._has_time_limit(task, loop._scheduled)
         finally:
             timer.cancel()
+        assert not turn_lock._has_time_limit(task, loop._scheduled)  # a cancelled timer is no limit
 
     asyncio.run(main())
 

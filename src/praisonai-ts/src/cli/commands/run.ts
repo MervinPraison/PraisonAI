@@ -8,6 +8,7 @@ import { printSuccess, printError, outputJson, formatSuccess, formatError } from
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { ERROR_CODES, normalizeError } from '../output/errors';
+import { loadTools } from '../runtime/tools';
 
 export interface RunOptions {
   agent?: string;
@@ -44,19 +45,25 @@ export async function execute(args: string[], options: RunOptions): Promise<void
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
 
   try {
-    // Parse tools if provided
-    const tools: string[] = options.tools ? options.tools.split(',').map(t => t.trim()) : [];
+    const tools = await loadTools(options.tools);
+    if (options.agent) console.error('Note: --agent is not used by this command; the agent "CLI Agent" runs the task.');
 
     // Create agent
     const agent = new Agent({
       name: 'CLI Agent',
       instructions: 'You are a helpful AI assistant.',
       llm: config.model,
+      ...(tools.length > 0 ? { tools } : {}),
       verbose: config.verbose
     });
 
-    // Execute task
-    const result = await agent.start(task);
+    // Execute task. Pretty output shows the answer while it arrives.
+    let shown = false;
+    const show = (token: string) => {
+      shown = true;
+      process.stdout.write(token);
+    };
+    const result = await agent.start(task, undefined, outputFormat === 'pretty' ? show : undefined);
 
     const duration = Date.now() - startTime;
 
@@ -73,11 +80,7 @@ export async function execute(args: string[], options: RunOptions): Promise<void
         }
       ));
     } else {
-      if (typeof result === 'string') {
-        console.log(result);
-      } else {
-        console.log(JSON.stringify(result, null, 2));
-      }
+      console.log(shown ? '' : result);
     }
 
   } catch (error) {

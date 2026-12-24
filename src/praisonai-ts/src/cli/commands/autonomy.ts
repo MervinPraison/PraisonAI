@@ -4,15 +4,15 @@
  */
 
 import { AutonomyManager, createAutonomyManager, MODE_POLICIES, type AutonomyMode } from '../features/autonomy-mode';
+import { cliPath, readJson, writeJson } from '../runtime/local-store';
 import { printPlainHelp } from '../output/help';
 
-let manager: AutonomyManager | null = null;
+const file = () => cliPath('autonomy.json');
 
+/** A manager in the saved mode. */
 function getManager(): AutonomyManager {
-  if (!manager) {
-    manager = createAutonomyManager();
-  }
-  return manager;
+  const { mode } = readJson<{ mode?: AutonomyMode }>(file(), {});
+  return createAutonomyManager(mode && MODE_POLICIES[mode] ? { mode } : {});
 }
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
@@ -64,8 +64,7 @@ async function handleSet(args: string[], isJson: boolean): Promise<void> {
     process.exit(1);
   }
 
-  const mgr = getManager();
-  mgr.setMode(mode);
+  writeJson(file(), { mode });
 
   if (isJson) {
     console.log(JSON.stringify({ success: true, mode }));
@@ -101,18 +100,13 @@ async function handlePolicies(args: string[], isJson: boolean): Promise<void> {
 }
 
 async function handleReset(isJson: boolean): Promise<void> {
-  const mgr = getManager();
-  mgr.clearRemembered();
-  mgr.resetActionCount();
-  mgr.setMode('suggest');
+  writeJson(file(), { mode: 'suggest' });
 
   if (isJson) {
     console.log(JSON.stringify({ success: true, message: 'Autonomy state reset' }));
   } else {
     console.log('✓ Autonomy state reset');
     console.log('  Mode: suggest');
-    console.log('  Remembered decisions: cleared');
-    console.log('  Action count: 0');
   }
 }
 

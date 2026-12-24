@@ -322,6 +322,9 @@ class BotSessionManager:
         self._max_history = max_history
         self._store = store
         self._platform = platform
+        # Receiving channel/account name stamped by the gateway or BotOS so
+        # per-turn ``SessionSource`` preserves account provenance (#7863).
+        self._account: Optional[str] = None
         self._last_active: Dict[str, float] = {}
         self._last_reset: Dict[str, float] = {}  # Track last reset time per user
         # Issue #3804: per-session in-flight turn counter (storage_key -> depth).
@@ -398,6 +401,8 @@ class BotSessionManager:
         # id(controller) -> (controller, raw platform sender id, chat id). One entry
         # per run: two runs of one sender can share a key in ``_active_runs``.
         self._run_origins: Dict[int, Tuple[Any, str, str]] = {}
+        # The last ``cancel_runs_where()`` check: a turn that still waits is dropped too.
+        self._drop_turn: Optional[Callable[[str, str], bool]] = None
         # In-run progress liveness (Issue #2393): wall-clock timestamp of the
         # most recent real run progress (run start, streamed token/draft edit,
         # tool event). Channel health reads this via ``last_run_progress`` so a
@@ -1969,7 +1974,7 @@ class BotSessionManager:
                         for t in targets_data
                     ]
             
-            ctx_token = _set_ctx(
+            _ctx_kwargs = dict(
                 platform=self._platform,
                 chat_id=chat_id,
                 thread_id=thread_id,
@@ -1979,6 +1984,10 @@ class BotSessionManager:
                 origin=origin,
                 reachable_targets=reachable_targets,
             )
+            try:
+                ctx_token = _set_ctx(**_ctx_kwargs, account=self._account or "")
+            except TypeError:
+                ctx_token = _set_ctx(**_ctx_kwargs)
         except Exception:  # pragma: no cover — defensive
             _clear_ctx = None  # type: ignore[assignment]
 
@@ -2014,6 +2023,7 @@ class BotSessionManager:
                         user_id=user_id,
                         thread_id=thread_id,
                         message_id=message_id or None,
+                        account=self._account,
                     )
                 # Issue #6160: bind outbound effects to this turn's liveness.
                 # The run-control InterruptController is created fresh per run
@@ -2171,6 +2181,9 @@ class BotSessionManager:
                                 logger.debug("Failed to release claim on shed: %s", exc)
                         return rejection.message
                     try:
+                        if self._drop_turn and self._drop_turn(str(user_id), str(chat_id)):
+                            logger.info("Dropped a waiting message: its run was cancelled")
+                            raise InterruptedError("Run cancelled")
                         saved_history = agent.chat_history
                         storage_key = self._storage_key(user_id)
                         controller = None
@@ -2396,8 +2409,9 @@ class BotSessionManager:
                             updated_history = agent.chat_history
                         except Exception as exc:
                             # N4: persist the failed inbound message before bubbling.
-                            # Skip DLQ for timeout exceptions to prevent infinite retry loops
-                            if self._dlq is not None and not isinstance(exc, BotRunTimeout):
+                            # Skip DLQ for timeout exceptions to prevent infinite retry loops,
+                            # and for a turn that was stopped: its tools may have run.
+                            if self._dlq is not None and not isinstance(exc, (BotRunTimeout, InterruptedError)):
                                 try:
                                     from ._dlq import enqueue_inbound
 
@@ -2616,6 +2630,12 @@ class BotSessionManager:
                     
             except Exception as e:
                 # Handle any remaining exceptions and ensure claim is released 
+                if journal_key is not None and isinstance(e, InterruptedError):
+                    # A stopped turn may have run its tools: a redelivery must not repeat them.
+                    try:
+                        self._ingress_journal.complete(journal_key)
+                    except Exception as error:
+                        logger.warning("Failed to complete journal entry: %s", error)
                 if claim_ctx is not None:
                     await claim_ctx.__aexit__(type(e), e, e.__traceback__)
                 raise
@@ -3231,11 +3251,14 @@ class BotSessionManager:
     ) -> int:
         """Cancel active runs for which ``should_cancel(sender_id, chat_id)`` holds.
 
+        The check stays in force until the next call: a turn that waits for a
+        lock, a run slot or the debounce window is asked just before it starts.
         The sender is the raw platform id, also when the run is keyed by a
         linked identity or a profile. ``chat()`` raises ``InterruptedError`` for
         such a run, also when its agent still finishes with an answer. Returns
-        how many were cancelled.
+        how many active runs were cancelled.
         """
+        self._drop_turn = should_cancel
         cancelled = 0
         for key, (controller, sender_id, chat_id) in list(self._run_origins.items()):
             if should_cancel(sender_id, chat_id):
@@ -3600,6 +3623,12 @@ def build_session_manager(config, platform: str, *, run_control=None) -> BotSess
     Returns:
         Configured BotSessionManager instance
     """
+    # Every adapter builds its session here, so each start route reports these once.
+    from ._channel_access import warn_if_only_listed_chats, warn_unmatched_ids
+
+    warn_if_only_listed_chats(config, platform)
+    warn_unmatched_ids(config, platform)
+
     # Try to get the default session store. Sessions are durable by default;
     # a genuine store-init failure is recorded as a durability-degraded fact
     # (Issue #4339) — surfaced by ``gateway doctor`` / ``gateway status`` — not

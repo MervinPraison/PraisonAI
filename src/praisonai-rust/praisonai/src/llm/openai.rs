@@ -317,7 +317,7 @@ pub(super) fn wire_schema(schema: &Value) -> Value {
 
 /// Whether `model` is `family` or a variant of it: `o1` covers `o1-mini` and
 /// `o1:free`, but not `o100`.
-fn in_family(model: &str, family: &str) -> bool {
+pub(super) fn in_family(model: &str, family: &str) -> bool {
     model
         .strip_prefix(family)
         .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))

@@ -81,8 +81,11 @@ test("the shipped bundle -- every chunk, engine included -- has no syntax the fl
   // held still for that: at a target with template literals esbuild prints
   // a string containing both quote characters with backticks, which is not
   // syntax in the chunk but a choice in the printer (measured: 12 lines, all
-  // of them strings). The one construct the build keeps above the floor on
-  // purpose, `import()`, is kept here too.
+  // of them strings). Another: at a target without async generators esbuild
+  // wraps every `yield*` in a helper, again on each pass and in plain
+  // generators too, which Chrome 39 parses. So async generators are looked for
+  // by the helper they need. The one construct the build keeps above the floor
+  // on purpose, `import()`, is kept here too.
   //
   // Built here through the same bundle() at the same TARGETS the ship path
   // uses, rather than read from a pre-built dist/: the `check` job runs
@@ -103,11 +106,15 @@ test("the shipped bundle -- every chunk, engine included -- has no syntax the fl
 
   const chunks = readdirSync(outdir).filter((f) => f.endsWith(".js"));
   assert.ok(chunks.length > 1, "a split build writes more than the entry");
-  const print = (code, target) => esbuild.transformSync(code, {
-    target: [target], format: "esm", supported: { "dynamic-import": true, "template-literal": false },
+  const print = (code, target, asyncGenerator = true) => esbuild.transformSync(code, {
+    target: [target], format: "esm",
+    supported: { "dynamic-import": true, "template-literal": false, "async-generator": asyncGenerator },
   }).code;
+  const hasAsyncGenerator = (code) => print(code, target("chrome"), false).includes("__asyncGenerator(");
+  assert.ok(hasAsyncGenerator("async function* a() { yield 1 }"), "the check for async generators works");
   for (const name of chunks) {
     const code = readFileSync(join(outdir, name), "utf8");
+    assert.equal(hasAsyncGenerator(code), false, `${name} has an async generator, which ${target("chrome")} cannot parse`);
     assert.equal(
       print(code, target("chrome")),
       print(code, "esnext"),

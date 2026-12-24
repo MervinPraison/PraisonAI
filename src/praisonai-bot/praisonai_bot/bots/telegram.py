@@ -315,7 +315,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         adapter (Telegram, Slack, Discord) parses ``admin_users`` /
         ``user_allowed_commands`` identically and can't silently diverge.
         """
-        self._command_policy = build_command_access_policy(self.config)
+        self._command_policy = build_command_access_policy(self.config, "telegram")
 
         # Get the global command registry
         self._command_registry = get_command_registry()
@@ -526,7 +526,9 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         # Answer the callback query to stop loading spinner
         await query.answer()
         chat_id = str(query.message.chat_id) if query.message else ""
-        if not is_sender_allowed(self, query.from_user.id, chat_id):
+        if not is_sender_allowed(
+            self, query.from_user.id, chat_id, getattr(query.from_user, "username", None)
+        ):
             logger.debug("Callback dropped: sender not allowed")
             return
 
@@ -1260,7 +1262,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             model_name = parts[1] if len(parts) > 1 else None
             response = handle_model_command(
                 self._session, user_id, model_name, self._agent,
-                trusted_operator=user_id in self._command_policy.admin_users,
+                trusted_operator=self._command_policy.is_admin(user_id),
             )
             await update.message.reply_text(response)
         
@@ -2718,8 +2720,12 @@ async def process_inbound_telegram_message(
         # Issue #2721: transcribe inbound voice notes. If STT is disabled or
         # transcription fails, fall back to a visible placeholder so the turn
         # still reaches the agent instead of being silently dropped.
+        # Only for senders the checks below admit.
         from ._stt import DEFAULT_VOICE_PLACEHOLDER
-        message_text = await bot._transcribe_audio(update) or DEFAULT_VOICE_PLACEHOLDER
+        user, chat = update.message.from_user, update.message.chat
+        if user and is_sender_allowed(bot, user.id, chat.id, user.username):
+            message_text = await bot._transcribe_audio(update)
+        message_text = message_text or DEFAULT_VOICE_PLACEHOLDER
     elif update.message.text:
         message_text = update.message.text
     elif update.message.photo or update.message.document:

@@ -63,16 +63,19 @@ class _DeferredResults:
 
     def __init__(self, append):
         self._append, self._held, self._lock = append, None, threading.Lock()
+        self._calls = None
 
     def __call__(self, message):
         with self._lock:
-            if self._held is None:
+            if self._held is None or (self._calls is not None and message["tool_call_id"] not in self._calls):
                 self._append(message)
             else:
                 self._held.append(message)
 
-    def hold(self):
-        self._held = []
+    def hold(self, calls=None):
+        """Hold results until ``release``: those of the call ids in ``calls``, or all of them."""
+        with self._lock:
+            self._held, self._calls = [], calls
 
     def release(self, store=None):
         """Stop holding; ``store``, or else ``append`` one by one, gets what waited."""

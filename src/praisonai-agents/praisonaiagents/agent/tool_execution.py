@@ -27,6 +27,7 @@ from uuid import uuid4
 from typing import List, Optional, Any, Dict, Union, TYPE_CHECKING
 from ..errors import PraisonAIError, ToolExecutionError
 from ..config.feature_configs import DEFAULT_TOOL_OUTPUT_LIMIT
+from ..utils.turn_limit import run_deadline, time_left, tool_limit
 from ..llm._helpers import tool_parse_error_message  # noqa: F401 - re-exported for chat_mixin
 
 logger = get_logger(__name__)
@@ -145,6 +146,17 @@ _CALLER_ERROR_TYPES = (
 )
 
 
+def leave_turn():
+    """For work that outlives the turn that started it: drop its limit and stops, keep its agent."""
+    from .chat_mixin import _run_stops, _turn_counters
+    run_deadline.set(None)
+    _turn_counters.set(())  # its turns are not a result of whoever started it
+    # A team or parallel step sets its stop when it returns. The runner's own stop stays.
+    _run_stops.set(tuple(s for s in _run_stops.get() if not getattr(s, "ends_with_scope", False)))
+    turn = _active_turn_cancel.get()
+    if turn:
+        _active_turn_cancel.set((turn[0], None))
+
 
 def _raised_retry_verdict(exc):
     """``_praison_retryable`` value for a tool body that raised (D-03).
@@ -160,6 +172,14 @@ def _raised_retry_verdict(exc):
             for c in type(exc).__mro__):
         return True
     return False if isinstance(exc, _CALLER_ERROR_TYPES) else None
+
+
+def _raised_error(exc, message):
+    """The error dict for a tool body that raised ``exc``."""
+    error = {"error": message, "_praison_retryable": _raised_retry_verdict(exc)}
+    if isinstance(exc, InterruptedError):
+        error["interrupted"] = True
+    return error
 
 
 # Worker count for the per-agent tool ThreadPoolExecutor. Used both when the
@@ -1610,6 +1630,22 @@ class ToolExecutionMixin:
         with self._get_turn_tools_lock().sync():
             self._turn_tools_used = []
 
+    def _turn_is_over(self):
+        """Whether the turn running in this context was cancelled or reached its time limit."""
+        current = _active_turn_cancel.get()
+        token = current[1] if current and current[0] is self else None
+        return time_left() == 0 or bool(getattr(token, "is_set", lambda: False)())
+
+    @staticmethod
+    def _tool_not_started(function_name):
+        return {"error": f"Tool '{function_name}' was not started: the turn was stopped."}
+
+    def _wait_in_turn(self, seconds):
+        """Sleep before a tool retry; wake as soon as the turn is over."""
+        end = time.monotonic() + seconds
+        while not self._turn_is_over() and (left := end - time.monotonic()) > 0:
+            time.sleep(min(left, 0.05))
+
     def _turn_tool_count(self):
         """Only this turn's tools prevent replay. Sync and async turns can overlap."""
         current = _active_turn_cancel.get()
@@ -1896,6 +1932,8 @@ class ToolExecutionMixin:
                     logger.warning(f"Loop guard blocked {function_name}: {decision.message}")
                     # Set flag to use blocked result instead of executing tool
                     blocked_result = {"error": f"[loop-guard] {decision.message}", "loop_blocked": True}
+                elif decision.action == GuardAction.HALT and self._turn_is_over():
+                    blocked_result = self._tool_not_started(function_name)
                 elif decision.action == GuardAction.HALT:
                     # Halt execution with exception
                     raise ToolExecutionError(
@@ -1997,9 +2035,12 @@ class ToolExecutionMixin:
 
                 # max_attempts is the total number of tool-body runs.
                 for attempt in range(1, max_attempts + 1):
+                    if self._turn_is_over():
+                        result = self._tool_not_started(function_name)
+                        break
                     try:
                         # P8/G11: Apply tool timeout if configured
-                        tool_timeout = getattr(self, '_tool_timeout', None)
+                        tool_timeout = tool_limit(getattr(self, '_tool_timeout', None))
                         if tool_timeout and tool_timeout > 0:
                             # Guard the sink so a tool that keeps running after a
                             # timeout (future.cancel() cannot stop a started thread)
@@ -2050,7 +2091,9 @@ class ToolExecutionMixin:
                                     # so a pool stuck behind hung workers still fails.
                                     if not started.wait(timeout=tool_timeout):
                                         raise concurrent.futures.TimeoutError()
-                                    result = future.result(timeout=tool_timeout)
+                                    # The turn's limit went on during that wait.
+                                    result = future.result(
+                                        timeout=tool_limit(getattr(self, '_tool_timeout', None)))
                                 except concurrent.futures.TimeoutError:
                                     if _progress_active is not None:
                                         _progress_active.clear()
@@ -2063,6 +2106,10 @@ class ToolExecutionMixin:
                                     # earns an outer retry pass under the single budget.
                                     result = {"error": f"Tool timed out after {tool_timeout}s", "timeout": True, "_outer_timeout": True}
                                     self._retire_tool_executor(executor)
+                                finally:
+                                    # As without a limit, the same call is not asked about again.
+                                    from ..approval import get_approval_registry
+                                    get_approval_registry().adopt_approvals(ctx)
                         else:
                             with tool_progress_channel(_progress_sink), with_injection_context(state):
                                 result = self._execute_tool_with_circuit_breaker(function_name, arguments)
@@ -2179,7 +2226,7 @@ class ToolExecutionMixin:
                             f"Tool {function_name} failed (attempt {attempt}/{max_attempts}): {e}. "
                             f"Retrying in {delay:.2f}s..."
                         )
-                        time.sleep(delay)
+                        self._wait_in_turn(delay)
                         
                     except Exception as e:
                         # Wrap unexpected exceptions in ToolExecutionError
@@ -2202,7 +2249,7 @@ class ToolExecutionMixin:
                             f"Tool {function_name} failed (attempt {attempt}/{max_attempts}): {e}. "
                             f"Retrying in {delay:.2f}s..."
                         )
-                        time.sleep(delay)
+                        self._wait_in_turn(delay)
             
             # A tool can complete successfully without a return value. Capture
             # that before a guardrail or hook can redact a result to None.
@@ -2966,13 +3013,10 @@ class ToolExecutionMixin:
                     cfg_timeout = getattr(self, '_approval_timeout', 0)
 
                     async def _ask_backend_async():
-                        if cfg_timeout is None:
-                            decision = await backend.request_approval(request)
-                        elif cfg_timeout > 0:
-                            from ..approval.registry import _ask_with_timeout
-                            decision = await _ask_with_timeout(backend, request, cfg_timeout)
-                        else:
-                            decision = await backend.request_approval(request)
+                        from ..approval.registry import _ask_with_timeout
+                        # 0 keeps the backend's own default.
+                        decision = await _ask_with_timeout(
+                            backend, request, cfg_timeout if cfg_timeout and cfg_timeout > 0 else None)
                         return _remember(decision)
 
                     return _ask_backend_async()
@@ -3837,6 +3881,8 @@ class ToolExecutionMixin:
         
         # Retry loop with exponential backoff
         for attempt in range(retry_policy.max_attempts):
+            if self._turn_is_over():
+                return self._tool_not_started(function_name)
             try:
                 result = self._execute_tool_with_circuit_breaker_impl(function_name, arguments)
                 
@@ -3873,7 +3919,7 @@ class ToolExecutionMixin:
                     self._emit_retry_hook(function_name, attempt + 1, delay_ms, result.get("error", "Unknown error"), retry_policy.max_attempts, error_type)
                     
                     # Wait before retry
-                    time.sleep(delay_ms / 1000.0)
+                    self._wait_in_turn(delay_ms / 1000.0)
                     continue
                 else:
                     # Success - return result
@@ -3896,7 +3942,7 @@ class ToolExecutionMixin:
                 self._emit_retry_hook(function_name, attempt + 1, delay_ms, str(e), retry_policy.max_attempts, error_type)
                 
                 # Wait before retry
-                time.sleep(delay_ms / 1000.0)
+                self._wait_in_turn(delay_ms / 1000.0)
                 continue
                 
             except Exception as e:
@@ -3924,7 +3970,7 @@ class ToolExecutionMixin:
                 self._emit_retry_hook(function_name, attempt + 1, delay_ms, str(e), retry_policy.max_attempts, error_type)
                 
                 # Wait before retry
-                time.sleep(delay_ms / 1000.0)
+                self._wait_in_turn(delay_ms / 1000.0)
                 continue
         
         # Should never reach here due to loop logic, but safety fallback
@@ -4430,7 +4476,7 @@ class ToolExecutionMixin:
         except Exception as e:
             # Reported like any other raised tool error, as on the async path.
             logger.error(f"Error executing tool {function_name}: {e}")
-            return {"error": str(e), "_praison_retryable": _raised_retry_verdict(e)}
+            return _raised_error(e, str(e))
         if found:
             return self._normalize_mcp_result(result)
 
@@ -4560,10 +4606,7 @@ class ToolExecutionMixin:
                 # an error dict of its own. Programming errors are terminal;
                 # everything else may be retried. Private key: never leaks to the
                 # model and cannot collide with a tool's own "retryable" field.
-                return {
-                    "error": error_msg,
-                    "_praison_retryable": _raised_retry_verdict(e),
-                }
+                return _raised_error(e, error_msg)
 
         # Unresolved: return a corrective, model-readable message so the model can
         # retry with a valid name instead of repeating the same mistake.
@@ -5355,6 +5398,12 @@ class ToolExecutionMixin:
         Returns:
             String error type for retry policy checking
         """
+        # A turn that was stopped inside the tool may have run tools of its own, and
+        # its limit is spent, although its message says "timeout".
+        if isinstance(exception, InterruptedError) or (
+                isinstance(error_dict, dict) and error_dict.get("interrupted") is True):
+            return "interrupted"
+
         # Check error dict first
         if error_dict and isinstance(error_dict, dict):
             error_msg = str(error_dict.get("error") or "").lower()

@@ -3,16 +3,16 @@
  * Token usage and cost tracking
  */
 
-import { CostTracker, createCostTracker, MODEL_PRICING, formatCost } from '../features/cost-tracker';
+import { CostTracker, createCostTracker, MODEL_PRICING, formatCost, type SessionStats } from '../features/cost-tracker';
+import { cliPath, readJson, updateJson } from '../runtime/local-store';
 import { printPlainHelp } from '../output/help';
 import { FALLBACK_DEFAULT_MODEL } from '../../llm/default-model';
 
-let tracker: CostTracker | null = null;
+const file = () => cliPath('cost.json');
 
-function getTracker(): CostTracker {
-  if (!tracker) {
-    tracker = createCostTracker();
-  }
+function trackerFrom(saved: { stats?: SessionStats }): CostTracker {
+  const tracker = createCostTracker();
+  if (saved.stats) tracker.fromJSON(saved.stats);
   return tracker;
 }
 
@@ -40,7 +40,7 @@ export async function execute(args: string[], options: Record<string, unknown>):
 }
 
 async function handleSummary(isJson: boolean): Promise<void> {
-  const t = getTracker();
+  const t = trackerFrom(readJson(file(), {}));
   const stats = t.getStats();
   const breakdown = t.getBreakdownByModel();
 
@@ -68,8 +68,12 @@ async function handleAdd(args: string[], options: Record<string, unknown>, isJso
     process.exit(1);
   }
 
-  const t = getTracker();
-  const request = t.addUsage(model, inputTokens, outputTokens);
+  const request = await updateJson<{ stats?: SessionStats }, ReturnType<CostTracker['addUsage']>>(file(), {}, (saved) => {
+    const t = trackerFrom(saved);
+    const added = t.addUsage(model, inputTokens, outputTokens);
+    saved.stats = t.toJSON();
+    return added;
+  });
 
   if (isJson) {
     console.log(JSON.stringify({ success: true, request }, null, 2));
@@ -82,8 +86,7 @@ async function handleAdd(args: string[], options: Record<string, unknown>, isJso
 }
 
 async function handleReset(isJson: boolean): Promise<void> {
-  const t = getTracker();
-  t.reset();
+  await updateJson<{ stats?: SessionStats }>(file(), {}, (saved) => { delete saved.stats; });
 
   if (isJson) {
     console.log(JSON.stringify({ success: true, message: 'Cost tracker reset' }));
@@ -132,9 +135,9 @@ function showHelp(isJson: boolean): void {
     },
     examples: [
       'praisonai-ts cost summary',
-      'praisonai-ts cost add gpt-4o 1000 500',
+      'praisonai-ts cost add gpt-6-luna 1000 500',
       'praisonai-ts cost pricing',
-      'praisonai-ts cost pricing gpt-4o',
+      'praisonai-ts cost pricing gpt-6-luna',
       'praisonai-ts cost reset'
     ]
   };

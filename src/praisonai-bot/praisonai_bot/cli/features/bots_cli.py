@@ -140,7 +140,7 @@ class BotCapabilities:
     # Audio (TTS/STT)
     tts: bool = False  # Enable TTS tool
     tts_voice: str = "alloy"  # TTS voice
-    tts_model: Optional[str] = None  # TTS model (default: openai/tts-1)
+    tts_model: Optional[str] = None  # TTS model (default: openai/gpt-audio-1.5)
     auto_tts: bool = False  # Auto-convert responses to speech
     stt: bool = False  # Enable STT tool
     stt_model: Optional[str] = None  # STT model (default: openai/gpt-transcribe)
@@ -386,7 +386,7 @@ class BotHandler:
                 allowed_groups=None,  # Could be extracted from allowlist
                 respond_to_all=not (
                     channel.allowed_users or channel.allowlist or channel.blocklist
-                    or channel.unknown_user_policy == "deny"
+                    or channel.unknown_user_policy in ("deny", "pair")
                 ),
             )
         elif platform == "email":
@@ -825,7 +825,8 @@ class BotHandler:
         
         if mode == "web":
             self._print_startup_info("WhatsApp (Web mode)", capabilities)
-            if respond_to_all:
+            chats = bot.config.allowed_channels
+            if respond_to_all and not chats:
                 print("Filtering: responding to ALL messages")
             elif allowed_numbers or allowed_groups:
                 parts = []
@@ -834,8 +835,11 @@ class BotHandler:
                 if allowed_groups:
                     parts.append(f"groups: {', '.join(allowed_groups)}")
                 print(f"Filtering: self + {' + '.join(parts)}")
-            elif bot.config.metadata.get("deny_unknown_users"):
+            elif (bot.config.metadata.get("deny_unknown_users")
+                  or bot.config.unknown_user_policy == "pair"):
                 print("Filtering: self + the owner and paired users")
+            elif chats:
+                print(f"Filtering: self + everyone in chats: {', '.join(chats)}")
             else:
                 print("Filtering: self-only (message yourself to interact)")
         else:
@@ -1460,7 +1464,7 @@ def _add_capability_args(parser) -> None:
     # Audio (TTS/STT)
     parser.add_argument("--tts", action="store_true", help="Enable TTS tool for text-to-speech")
     parser.add_argument("--tts-voice", default="alloy", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)")
-    parser.add_argument("--tts-model", help="TTS model (default: openai/tts-1)")
+    parser.add_argument("--tts-model", help="TTS model (default: openai/gpt-audio-1.5)")
     parser.add_argument("--auto-tts", action="store_true", help="Auto-convert all responses to speech")
     parser.add_argument("--stt", action="store_true", help="Enable STT tool for speech-to-text")
     parser.add_argument("--stt-model", help="STT model (default: openai/gpt-transcribe)")

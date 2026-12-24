@@ -1046,10 +1046,18 @@ impl BoundHandoff {
 
     /// What the target is asked.
     async fn prompt(&self, source: &Agent, task: &str, chain: &HandoffChain) -> Result<String> {
-        let history = match self.handoff.config.context_policy {
+        let mut history = match self.handoff.config.context_policy {
             ContextPolicy::None => Vec::new(),
             _ => source.history().await?,
         };
+        // The target sees neither reasoning nor the notes of a provider. They
+        // can be long, and would leave less room for what it can read.
+        for message in &mut history {
+            message.reasoning_content = None;
+            for call in message.tool_calls.iter_mut().flatten() {
+                call.extra_content = None;
+            }
+        }
         let messages = history
             .iter()
             .map(serde_json::to_value)
@@ -1565,6 +1573,45 @@ pub(crate) mod tests {
         );
         let data = seen.lock().unwrap().take().unwrap();
         assert_eq!(data.handoff_chain, ["triage"]);
+    }
+
+    #[tokio::test]
+    async fn reasoning_and_notes_leave_the_history_its_room() {
+        let llm = mock(&["done"]);
+        let mut call = ToolCall::new("c1", "find_order", "{}");
+        call.extra_content = Some(json!({"praisonai_note": "x".repeat(40_000)}));
+        let mut asks = Message::assistant("");
+        asks.tool_calls = Some(vec![call]);
+        let mut says = Message::assistant("Found it");
+        says.reasoning_content = Some("x".repeat(40_000));
+        let mut memory = Memory::default_memory();
+        for message in [
+            Message::user("I am customer 5"),
+            asks,
+            Message::tool("c1", "order 7"),
+            says,
+            Message::user("Refund it"),
+        ] {
+            memory.store(message).await.unwrap();
+        }
+        let source = Agent::new().name("triage").with_memory(memory);
+        let source = source.llm_provider(mock(&[])).build().unwrap();
+        let full = HandoffConfig::new().context_policy(ContextPolicy::Full);
+        let handoff = Handoff::new("billing").config(full);
+        let handoff = handoff.bind(agent("billing", &llm)).unwrap();
+        handoff.execute(&source, "task").await.unwrap();
+        let prompt = last_prompt(&llm);
+        let parts = [
+            "customer 5",
+            "find_order",
+            "order 7",
+            "Found it",
+            "Refund it",
+        ];
+        for part in parts {
+            assert!(prompt.contains(part), "{part}: {prompt}");
+        }
+        assert!(!prompt.contains("xxx"));
     }
 
     #[tokio::test]

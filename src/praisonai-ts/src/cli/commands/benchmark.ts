@@ -13,6 +13,7 @@ import { outputJson, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { ERROR_CODES } from '../output/errors';
 import { FALLBACK_DEFAULT_MODEL } from '../../llm/default-model';
+import { nodeRequire } from '../../utils/node-require';
 
 export interface BenchmarkOptions {
   verbose?: boolean;
@@ -313,77 +314,31 @@ async function embeddingBenchmark(args: string[], options: BenchmarkOptions, out
 
 // Measurement functions
 
-async function measureCoreImportTime(iterations: number): Promise<BenchmarkResult> {
+/** Time to import `entry` in a new process: in this one most of it is loaded already. */
+async function measureImport(name: string, entry: string | undefined, iterations: number): Promise<BenchmarkResult> {
+  const { execFileSync } = await import('child_process');
+  const script = 'const t = performance.now(); require(process.argv[1]); console.log(performance.now() - t)';
   const times: number[] = [];
-  
-  for (let i = 0; i < iterations; i++) {
-    // Clear require cache for accurate measurement
-    const cacheKeys = Object.keys(require.cache).filter(k => 
-      k.includes('praisonai-ts') && !k.includes('node_modules')
-    );
-    cacheKeys.forEach(k => delete require.cache[k]);
-    
-    const start = performance.now();
-    // Import just the Agent class
-    await import('../../agent/simple');
-    const end = performance.now();
-    times.push(end - start);
+  for (let i = 0; entry && i < iterations; i++) {
+    times.push(Number(execFileSync(process.execPath, ['-e', script, entry], { encoding: 'utf8' })));
   }
-  
-  const stats = calculateStats(times);
-  return {
-    name: 'Core Import (Agent)',
-    iterations,
-    ...stats,
-    unit: 'ms',
-  };
+  return { name, iterations: times.length, ...calculateStats(times), unit: 'ms' };
 }
 
+const measureImportTime = (iterations: number) =>
+  measureImport('Full Import', nodeRequire().resolve('praisonai'), iterations);
+const measureCoreImportTime = (iterations: number) =>
+  measureImport('Core Import (Agent)', nodeRequire().resolve('praisonai/core'), iterations);
+
+/** Zero runs when `ai` is not installed. */
 async function measureAISDKImportTime(iterations: number): Promise<BenchmarkResult> {
-  const times: number[] = [];
-  
-  for (let i = 0; i < iterations; i++) {
-    // Clear AI SDK from cache
-    const cacheKeys = Object.keys(require.cache).filter(k => k.includes('ai'));
-    cacheKeys.forEach(k => delete require.cache[k]);
-    
-    const start = performance.now();
-    try {
-      await import('ai');
-    } catch {
-      // AI SDK not installed
-    }
-    const end = performance.now();
-    times.push(end - start);
+  let entry: string | undefined;
+  try {
+    entry = nodeRequire().resolve('ai');
+  } catch {
+    // AI SDK not installed
   }
-  
-  const stats = calculateStats(times);
-  return {
-    name: 'AI SDK Import',
-    iterations,
-    ...stats,
-    unit: 'ms',
-  };
-}
-
-async function measureImportTime(iterations: number): Promise<BenchmarkResult> {
-  const times: number[] = [];
-  
-  for (let i = 0; i < iterations; i++) {
-    const start = performance.now();
-    // Import the main module
-    await import('../../index');
-    const end = performance.now();
-    times.push(end - start);
-  }
-  
-  const stats = calculateStats(times);
-  return {
-    name: 'Full Import',
-    iterations,
-    ...stats,
-    unit: 'ms',
-  };
+  return measureImport(entry ? 'AI SDK Import' : 'AI SDK Import (not installed)', entry, iterations);
 }
 
 async function measureMemory(iterations: number): Promise<BenchmarkResult> {

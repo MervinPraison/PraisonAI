@@ -198,7 +198,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
         # Per-command authorization, shared with Telegram/Discord so privileged
         # commands (e.g. /learn) can be restricted consistently across channels.
-        self._command_policy = build_command_access_policy(self.config)
+        self._command_policy = build_command_access_policy(self.config, "slack")
         
         # Use helper to build session manager
         from ._session import build_session_manager
@@ -550,6 +550,10 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     return
                 if not self._slack_bot_turn_allowed(event):
                     return
+            elif _subtype == "message_changed" or not event.get("user"):
+                # An edit or a thread update names no sender and has no text of
+                # its own, so it is not a turn (as on Telegram and Discord).
+                return
             
             bot_message = self._convert_event_to_message(event)
 
@@ -560,7 +564,10 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 self._is_audio_file(f) for f in (event.get("files") or [])
             )
             if inbound_was_voice and not (bot_message.content or "").strip():
-                transcript = await self._transcribe_audio(event)
+                # Only for senders the checks below admit.
+                transcript = is_sender_allowed(
+                    self, event.get("user") or bot_author, event.get("channel")
+                ) and await self._transcribe_audio(event)
                 if transcript:
                     bot_message.content = transcript
                 else:
@@ -587,7 +594,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 if not user_allowed:
                     return
 
-            if _subtype != "message_changed" and event.get("user") and not bot_author:
+            if not bot_author:
                 self._slack_note_human_once(event)
             
             # Use the (possibly redacted) content from the inbound gate rather
@@ -636,7 +643,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 model_name = parts[1] if len(parts) > 1 else None
                 response = handle_model_command(
                     self._session, user_id, model_name, self._agent,
-                    trusted_operator=user_id in self._command_policy.admin_users,
+                    trusted_operator=self._command_policy.is_admin(user_id),
                 )
                 await say(text=response, thread_ts=event.get("ts"))
                 return

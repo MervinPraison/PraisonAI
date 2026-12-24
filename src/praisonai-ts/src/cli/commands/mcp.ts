@@ -2,10 +2,11 @@
  * MCP command - Model Context Protocol management
  */
 
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { cliPath, readJson, updateJson } from '../runtime/local-store';
+import { isRunning, runInForeground, stopRunning } from '../runtime/foreground';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
 
 export interface MCPOptions {
   verbose?: boolean;
@@ -13,16 +14,20 @@ export interface MCPOptions {
   json?: boolean;
 }
 
-// MCP server registry (in-memory for now)
 interface MCPServer {
   name: string;
   command: string;
   args?: string[];
-  env?: Record<string, string>;
-  status: 'stopped' | 'running';
 }
 
-const mcpServers: Map<string, MCPServer> = new Map();
+type Registry = Record<string, Omit<MCPServer, 'name'>>;
+const registryFile = () => cliPath('mcp.json');
+const emptyRegistry = (): Registry => Object.create(null);
+
+function findServer(name: string): MCPServer | undefined {
+  const registry = readJson(registryFile(), emptyRegistry());
+  return Object.prototype.hasOwnProperty.call(registry, name) ? { name, ...registry[name] } : undefined;
+}
 
 export async function execute(args: string[], options: MCPOptions): Promise<void> {
   const action = args[0] || 'list';
@@ -57,8 +62,9 @@ export async function execute(args: string[], options: MCPOptions): Promise<void
 }
 
 async function listServers(outputFormat: string): Promise<void> {
-  const servers = Array.from(mcpServers.values());
-  
+  const servers = Object.entries(readJson(registryFile(), emptyRegistry())).map(([name, server]) =>
+    ({ name, ...server, status: isRunning(name) ? 'running' : 'stopped' }));
+
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
       servers,
@@ -87,23 +93,21 @@ async function addServer(args: string[], outputFormat: string): Promise<void> {
   const serverArgs = args.slice(2);
 
   if (!name || !command) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide server name and command'));
-    } else {
-      await pretty.error('Please provide server name and command');
-      await pretty.dim('Usage: praisonai-ts mcp add <name> <command> [args...]');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    await exitMissingArg(outputFormat, 'Please provide server name and command: praisonai-ts mcp add <name> <command> [args...]');
   }
 
   const server: MCPServer = {
     name,
     command,
-    args: serverArgs.length > 0 ? serverArgs : undefined,
-    status: 'stopped'
+    args: serverArgs.length > 0 ? serverArgs : undefined
   };
 
-  mcpServers.set(name, server);
+  await updateJson(registryFile(), emptyRegistry(), (registry) => {
+    // Not an assignment: a server may be called __proto__.
+    Object.defineProperty(registry, name, {
+      value: { command, args: server.args }, enumerable: true, configurable: true, writable: true,
+    });
+  });
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({ added: true, server }));
@@ -116,80 +120,49 @@ async function addServer(args: string[], outputFormat: string): Promise<void> {
 async function removeServer(args: string[], outputFormat: string): Promise<void> {
   const name = args[0];
   if (!name) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide server name'));
-    } else {
-      await pretty.error('Please provide server name');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide server name');
   }
 
-  const removed = mcpServers.delete(name);
+  const removed = findServer(name) !== undefined && await updateJson(registryFile(), emptyRegistry(), (registry) => {
+    const known = Object.prototype.hasOwnProperty.call(registry, name);
+    delete registry[name];
+    return known;
+  });
+  if (!removed) return exitWithError(outputFormat, `Server not found: ${name}`);
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({ removed, name }));
   } else {
-    if (removed) {
-      await pretty.success(`MCP server removed: ${name}`);
-    } else {
-      await pretty.warn(`Server not found: ${name}`);
-    }
+    await pretty.success(`MCP server removed: ${name}`);
   }
 }
 
 async function startServer(args: string[], outputFormat: string): Promise<void> {
   const name = args[0];
   if (!name) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide server name'));
-    } else {
-      await pretty.error('Please provide server name');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide server name');
   }
 
-  const server = mcpServers.get(name);
-  if (!server) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, `Server not found: ${name}`));
-    } else {
-      await pretty.error(`Server not found: ${name}`);
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
-  }
+  const server = findServer(name);
+  if (!server) return exitWithError(outputFormat, `Server not found: ${name}`);
 
-  // Mark as running (actual process management would be more complex)
-  server.status = 'running';
-
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess({ started: true, server }));
-  } else {
-    await pretty.success(`MCP server started: ${name}`);
-  }
+  // The server speaks MCP on stdin and stdout, so what is said here goes to stderr.
+  process.exitCode = await runInForeground(name, server.command, server.args ?? [], () => {
+    if (outputFormat === 'json') console.error(JSON.stringify(formatSuccess({ started: true, server })));
+    else console.error(`MCP server running: ${name} (Ctrl+C or "praisonai-ts mcp stop ${name}" ends it).\nVariables such as API keys are passed on when PRAISONAI_SHELL_ENV_ALLOWLIST names them.`);
+  });
 }
 
 async function stopServer(args: string[], outputFormat: string): Promise<void> {
   const name = args[0];
   if (!name) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide server name'));
-    } else {
-      await pretty.error('Please provide server name');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide server name');
   }
 
-  const server = mcpServers.get(name);
-  if (!server) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, `Server not found: ${name}`));
-    } else {
-      await pretty.error(`Server not found: ${name}`);
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
-  }
+  const server = findServer(name);
+  if (!server) return exitWithError(outputFormat, `Server not found: ${name}`);
 
-  server.status = 'stopped';
+  if (!(await stopRunning(name))) return exitWithError(outputFormat, `Server is not running: ${name}`);
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({ stopped: true, server }));
@@ -206,7 +179,7 @@ async function showHelp(outputFormat: string): Promise<void> {
       { name: 'list', description: 'List registered MCP servers' },
       { name: 'add <name> <cmd> [args]', description: 'Add an MCP server' },
       { name: 'remove <name>', description: 'Remove an MCP server' },
-      { name: 'start <name>', description: 'Start an MCP server' },
+      { name: 'start <name>', description: 'Run an MCP server here until it is stopped' },
       { name: 'stop <name>', description: 'Stop an MCP server' },
       { name: 'help', description: 'Show this help' }
     ]

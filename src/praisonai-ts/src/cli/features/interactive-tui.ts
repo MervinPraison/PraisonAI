@@ -11,7 +11,8 @@ export interface TUIConfig {
   welcomeMessage?: string;
   historyFile?: string;
   maxHistorySize?: number;
-  onMessage?: (message: string) => Promise<string>;
+  /** Answers a message. Return '' when the answer is already on the screen. Ctrl+C aborts the signal. */
+  onMessage?: (message: string, signal: AbortSignal) => Promise<string>;
   onExit?: () => void;
 }
 
@@ -29,8 +30,12 @@ export class InteractiveTUI {
   private state: TUIState;
   private slashHandler: SlashCommandHandler;
   private costTracker: CostTracker;
-  private readline: any;
   private rl: any;
+  /** Lines that arrived and are not handled yet: input can be faster than the answers. */
+  private lines: string[] = [];
+  private inputEnded = false;
+  private wake: () => void = () => undefined;
+  private answering?: AbortController;
 
   constructor(config: TUIConfig = {}) {
     this.config = {
@@ -61,18 +66,28 @@ export class InteractiveTUI {
   async start(): Promise<void> {
     if (this.state.running) return;
 
-    // Lazy load readline
-    this.readline = await import('readline');
-    this.rl = this.readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
-      terminal: true
-    });
-
     this.state.running = true;
 
     // Load history if available
     await this.loadHistory();
+
+    // Lazy load readline
+    const readline = await import('readline');
+    this.rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stdout,
+      terminal: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+      history: [...this.state.history].reverse(),
+      prompt: this.config.prompt
+    });
+    this.lines = [];
+    this.inputEnded = false;
+    this.rl.on('line', (line: string) => { this.lines.push(line); this.wake(); });
+    this.rl.on('close', () => { this.inputEnded = true; this.wake(); });
+    this.rl.on('SIGINT', () => {
+      if (this.answering) this.answering.abort();
+      else this.rl.close();
+    });
 
     // Show welcome message
     if (this.config.welcomeMessage) {
@@ -116,7 +131,9 @@ export class InteractiveTUI {
 
       // Handle slash commands
       if (isSlashCommand(trimmed)) {
-        const result = await this.slashHandler.handle(trimmed);
+        const result = await this.slashHandler.handle(trimmed)
+          .catch((error: Error) => ({ success: false, message: `Error: ${error.message}`, shouldExit: false }));
+        if (!result.success && result.message) this.output(result.message);
         if (result.shouldExit) {
           this.stop();
           break;
@@ -126,11 +143,15 @@ export class InteractiveTUI {
 
       // Handle regular message
       if (this.config.onMessage) {
+        this.answering = new AbortController();
+        const { signal } = this.answering;
         try {
-          const response = await this.config.onMessage(trimmed);
-          this.output(response);
+          const response = await this.config.onMessage(trimmed, signal);
+          if (response) this.output(response);
         } catch (error: any) {
-          this.output(`Error: ${error.message}`);
+          this.output(signal.aborted ? '\n(stopped)' : `Error: ${error.message}`);
+        } finally {
+          this.answering = undefined;
         }
       } else {
         this.output('No message handler configured. Use /help for available commands.');
@@ -141,22 +162,13 @@ export class InteractiveTUI {
   /**
    * Prompt for input
    */
-  private prompt(): Promise<string | null> {
-    return new Promise((resolve) => {
-      if (!this.state.running || !this.rl) {
-        resolve(null);
-        return;
-      }
-
-      this.rl.question(this.config.prompt, (answer: string) => {
-        resolve(answer);
-      });
-
-      // Handle Ctrl+C
-      this.rl.once('close', () => {
-        resolve(null);
-      });
-    });
+  private async prompt(): Promise<string | null> {
+    if (this.lines.length === 0 && !this.inputEnded) {
+      const arrived = new Promise<void>((resolve) => { this.wake = resolve; });
+      if (this.rl.terminal) this.rl.prompt();
+      await arrived;
+    }
+    return this.lines.shift() ?? null;
   }
 
   /**
@@ -199,7 +211,7 @@ export class InteractiveTUI {
 
     try {
       const fs = await import('fs/promises');
-      await fs.writeFile(this.config.historyFile, this.state.history.join('\n'));
+      await fs.writeFile(this.config.historyFile, this.state.history.join('\n'), { mode: 0o600 });
     } catch {
       // Ignore save errors
     }
@@ -217,6 +229,11 @@ export class InteractiveTUI {
    */
   getCostTracker(): CostTracker {
     return this.costTracker;
+  }
+
+  /** What the slash commands see and change. */
+  getContext(): SlashCommandContext {
+    return this.slashHandler.getContext();
   }
 
   /**
@@ -324,7 +341,7 @@ export class HistoryManager {
     
     try {
       const fs = await import('fs/promises');
-      await fs.writeFile(this.filePath, this.history.join('\n'));
+      await fs.writeFile(this.filePath, this.history.join('\n'), { mode: 0o600 });
     } catch {
       // Ignore save errors
     }

@@ -235,6 +235,7 @@ class OpenAIAdapter:
             # stream consumers get no deltas, tool calls or reasoning.
             stream_callback=kwargs.get('stream_callback'),
             emit_events=kwargs.get('emit_events', False),
+            **({'raise_when_cancelled': True} if kwargs.get('cancel_token') is not None else {}),
             **{k: v for k, v in kwargs.items() if k not in {
                 'max_tokens', 'execute_tool_fn', 'console', 'display_fn',
                 'reasoning_steps', 'verbose', 'max_iterations',
