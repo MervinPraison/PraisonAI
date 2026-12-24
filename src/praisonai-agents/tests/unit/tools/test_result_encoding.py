@@ -28,6 +28,12 @@ class Point:
     y: int
 
 
+@dataclass
+class Account:
+    name: str
+    token: str = dataclasses.field(default="t0k", repr=False)
+
+
 class Color(Enum):
     RED = "red"
 
@@ -66,10 +72,18 @@ class TestSerializeToolResult:
         expected = json.dumps({"tags": ["a", "b"], "data": str(b"x\xff"), "c": "red"})
         assert serialize_tool_result({"tags": {"b", "a"}, "data": b"x\xff", "c": Color.RED}) == expected
 
-    def test_non_ascii_keeps_prior_json_escaping(self):
-        # The pre-change json.dumps default escaped non-ASCII; a serialisable
-        # result must keep the same JSON bytes (review).
-        assert serialize_tool_result({"word": "\u00e9"}) == '{"word": "\\u00e9"}'
+    def test_text_in_any_language_is_not_escaped(self):
+        assert serialize_tool_result({"\u0b9a\u0bca\u0bb2\u0bcd": "\u4f60\u597d \U0001f600"}) == (
+            '{"\u0b9a\u0bca\u0bb2\u0bcd": "\u4f60\u597d \U0001f600"}'
+        )
+        value = {("\u00e9", 1): 1}  # the text fallback too
+        assert serialize_tool_result(value) == '{"result": "%s"}' % value
+
+    def test_only_a_lone_surrogate_is_escaped(self):
+        # It cannot be sent as UTF-8; the text around it stays readable.
+        text = serialize_tool_result({"file": "\u00e9\udcff.txt"})
+        assert text == '{"file": "\u00e9\\udcff.txt"}'
+        assert json.loads(text) == {"file": "\u00e9\udcff.txt"}
 
     def test_nested_dataclass_omits_unset_fields(self):
         @dataclass
@@ -191,10 +205,14 @@ WHEN = datetime.date(2026, 1, 2)
 VALUES = {
     "none": (None, EMPTY_TOOL_RESULT),
     "text": ("plain", '"plain"'),
+    "tamil": ("\u0bb5\u0ba3\u0b95\u0bcd\u0b95\u0bae\u0bcd", '"\u0bb5\u0ba3\u0b95\u0bcd\u0b95\u0bae\u0bcd"'),
+    "surrogate": ("\u00e9\ud800", '"\u00e9\\ud800"'),
     "dict": ({"ok": True}, '{"ok": true}'),
     "date_leaf": ({"at": WHEN}, '{"at": "2026-01-02"}'),
     "model": (Order(name="a", when=WHEN), '{"name": "a", "when": "2026-01-02"}'),
     "dataclass": (Point(1, 2), '{"x": 1, "y": 2}'),
+    "hidden_field": (Account("a"), '{"name": "a"}'),
+    "hidden_field_nested": ([Account("a")], '[{"name": "a"}]'),
     "models": ([Order(name="a", when=WHEN)], '[{"name": "a", "when": "2026-01-02"}]'),
     "tuple_key": ({("k", 1): "v"}, json.dumps({"result": str({("k", 1): "v"})})),
 }
@@ -219,6 +237,20 @@ def test_every_path_sends_the_same_content(stub, route, mode, value, expected):
         list(agent.iter_stream("go"))
     sent = [m["content"] for r in REQUESTS for m in r["messages"] if m.get("role") == "tool"]
     assert sent and sent[-1] == expected
+
+
+def test_image_in_a_content_field_hidden_from_repr_still_reaches_the_model(stub):
+    @dataclass
+    class Shot:
+        title: str
+        content: list = dataclasses.field(repr=False)
+
+    def fetch():
+        """Take a screenshot."""
+        return Shot("home", [{"type": "image", "url": "https://example.com/a.png"}])
+
+    Agent(name="m", instructions="hi", tools=[fetch], llm="gpt-4o-mini", output="silent").chat("go")
+    assert "https://example.com/a.png" in json.dumps(REQUESTS[-1]["messages"])
 
 
 def test_async_execution_returns_the_raw_value_like_sync(stub):

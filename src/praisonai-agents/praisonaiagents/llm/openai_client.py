@@ -242,8 +242,10 @@ def _encode_structured_tool_result(value: Any) -> Any:
                 value = value.model_copy(update={"content": [_json_media_part(p) for p in content]})
             return value.model_dump(mode="json")
         return _dump_media_model(value)
+    # A ``content`` list is the media channel: sent even when hidden from repr.
     result = {field.name: getattr(value, field.name) for field in fields(value)
-              if hasattr(value, field.name)}
+              if hasattr(value, field.name)
+              and (field.repr or field.name == "content" and isinstance(content, list))}
     if isinstance(result.get("content"), list):
         result = {**result, "content": [_json_media_part(p) for p in result["content"]]}
     return result
@@ -383,10 +385,10 @@ def _serialize_tool_result(value: Any) -> str:
     # Only the top-level result gets a separate media follow-up.
     if isinstance(value, _loaded_base_model()) or (is_dataclass(value) and not isinstance(value, type)):
         value = _encode_structured_tool_result(value)
-    from ..tools.result_encoding import encode_leaf
+    from ..tools.result_encoding import dump_tool_json
     # Raises when JSON cannot hold the value: the loops then keep the original
     # for its media parts and send the serializer's ``{"result": ...}`` text.
-    return json.dumps(value, default=encode_leaf)
+    return dump_tool_json(value)
 
 def _with_media_metadata(value: Any, serialized: str) -> Any:
     """Keep sibling fields and non-media entries alongside recognized parts."""
@@ -410,7 +412,7 @@ def _with_media_metadata(value: Any, serialized: str) -> Any:
         metadata[key] = remaining
     if not metadata:
         return SimpleNamespace(content=parts)
-    return SimpleNamespace(content=[{"type": "text", "text": json.dumps(metadata)}, *parts])
+    return SimpleNamespace(content=[{"type": "text", "text": _serialize_tool_result(metadata)}, *parts])
 
 
 def _get_rich_console():
@@ -3058,9 +3060,9 @@ class OpenAIClient:
                         _serialized_ok = False
                         if not _has_multimodal_tool_content(tool_result):
                             tool_result = {"result": str(tool_result)}
-                            results_str = json.dumps(tool_result)
+                            results_str = _serialize_tool_result(tool_result)
                         else:
-                            results_str = json.dumps({"result": str(tool_result)})
+                            results_str = _serialize_tool_result({"result": str(tool_result)})
                     
                     # Trigger single structured callback with result, timing, and status
                     _output_preview = f"{results_str[:200]}{'...' if len(results_str) > 200 else ''}"
@@ -3358,9 +3360,9 @@ class OpenAIClient:
                             _serialized_ok = False
                             if not _has_multimodal_tool_content(tool_result):
                                 tool_result = {"result": str(tool_result)}
-                                results_str = json.dumps(tool_result)
+                                results_str = _serialize_tool_result(tool_result)
                             else:
-                                results_str = json.dumps({"result": str(tool_result)})
+                                results_str = _serialize_tool_result({"result": str(tool_result)})
                         
                         # Trigger single structured callback with result, timing, and status
                         _output_preview = f"{results_str[:200]}{'...' if len(results_str) > 200 else ''}"

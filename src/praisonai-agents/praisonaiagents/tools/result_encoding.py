@@ -21,7 +21,9 @@ def encode_leaf(value: Any) -> Any:
         return model_dump(mode="json")
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         # Not ``asdict``: it raises on ``init=False`` fields that were never set.
-        return {f.name: getattr(value, f.name) for f in dataclasses.fields(value) if hasattr(value, f.name)}
+        # ``repr=False`` marks a field its author keeps out of text output.
+        return {f.name: getattr(value, f.name) for f in dataclasses.fields(value)
+                if f.repr and hasattr(value, f.name)}
     if isinstance(value, (datetime.date, datetime.time)):
         return value.isoformat()
     if isinstance(value, (set, frozenset)):
@@ -29,6 +31,15 @@ def encode_leaf(value: Any) -> Any:
     if isinstance(value, enum.Enum):
         return value.value
     return str(value)
+
+
+def dump_tool_json(value: Any) -> str:
+    """JSON text for ``value``, with text in any language kept as written."""
+    text = json.dumps(value, default=encode_leaf, ensure_ascii=False)
+    if text.isascii():
+        return text
+    # A lone surrogate cannot be sent as UTF-8; only that character is escaped.
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def serialize_tool_result(result: Any) -> str:
@@ -41,6 +52,6 @@ def serialize_tool_result(result: Any) -> str:
     if result is None:
         return EMPTY_TOOL_RESULT
     try:
-        return json.dumps(result, default=encode_leaf)
+        return dump_tool_json(result)
     except (TypeError, ValueError, RecursionError):
-        return json.dumps({"result": str(result)})
+        return dump_tool_json({"result": str(result)})
