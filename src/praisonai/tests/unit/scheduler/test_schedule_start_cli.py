@@ -52,6 +52,17 @@ def test_start_with_task_is_visible_to_other_commands(commands, monkeypatch):
     assert stopped == [os.getpid()]
 
 
+def test_a_zero_budget_reaches_the_daemon(commands):
+    assert _invoke("start", "news", "Check AI news", "--max-cost", "0").exit_code == 0
+    assert commands[0][-2:] == ["--max-cost", "0.0"]
+
+
+@pytest.mark.parametrize("option", ["--max-retries=0", "--max-retries=-1", "--max-cost=-1"])
+def test_limits_that_make_no_sense_are_refused(commands, option):
+    assert _invoke("start", "news", "Check AI news", option).exit_code == 2
+    assert commands == []
+
+
 def test_start_with_recipe_is_visible_to_other_commands(commands, monkeypatch):
     from praisonai.recipe import bridge
 

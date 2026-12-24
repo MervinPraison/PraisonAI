@@ -247,8 +247,8 @@ def schedule_start(
     daemon: bool = typer.Option(True, "--daemon/--no-daemon", help="Run as daemon"),
     name: Optional[str] = typer.Option(None, "--name", "-n", help="Job name"),
     timeout: Optional[int] = typer.Option(None, "--timeout", help="Max seconds per run"),
-    max_cost: Optional[float] = typer.Option(None, "--max-cost", help="Total budget in USD"),
-    max_retries: Optional[int] = typer.Option(None, "--max-retries", help="Retry attempts per run (default 3)"),
+    max_cost: Optional[float] = typer.Option(None, "--max-cost", min=0, help="Total budget in USD"),
+    max_retries: Optional[int] = typer.Option(None, "--max-retries", min=1, help="Attempts per run (default 3)"),
 ):
     """Start scheduled agent execution.
 
