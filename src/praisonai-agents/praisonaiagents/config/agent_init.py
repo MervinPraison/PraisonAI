@@ -729,7 +729,9 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
     ``is_interactive()`` and ``default_deny()`` are the agent's own hooks, called
     only on the paths that need them.
     """
-    from ..approval.protocols import ApprovalConfig
+    # The package first, not one of its modules: a thread that holds a module's import lock
+    # while another one imports the package makes both wait for each other.
+    from ..approval import PERMISSION_PRESETS, ApprovalConfig
     perm_deny = frozenset()  # Permission tier deny set (empty = no denials)
     # Optional Claude-Code-parity PermissionMode (bypass/plan/dont_ask/…).
     # None = normal rule flow. Consulted at tool-call approval time.
@@ -742,7 +744,6 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
         # Deny-set presets are matched first so their exact behaviour is
         # unchanged; anything else falls through to the canonical
         # PermissionMode resolver, so all spellings share one model.
-        from ..approval.registry import PERMISSION_PRESETS
         # Normalise -/_ too so "read-only" hits the deny-set preset instead
         # of falling through to PermissionMode.resolve (which returns None
         # for deny-set names), which would silently produce an EMPTY deny
@@ -783,7 +784,6 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
         _safety_env = (_raw_safety_env or "").strip().lower()
         _bypass_safety = _safety_env in ("off", "full", "none", "0", "false")
         if not _bypass_safety:
-            from ..approval.registry import PERMISSION_PRESETS
             _resolved_safety_env = _safety_env or "default"
             _preset_deny = PERMISSION_PRESETS.get(_resolved_safety_env)
             if _preset_deny is None and _safety_env:

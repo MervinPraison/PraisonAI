@@ -248,8 +248,8 @@ _LAZY_IMPORTS = {
     'GuardrailRetry': ('praisonaiagents.guardrails', 'GuardrailRetry'),
     
     # Approval (agent-centric approval backends)
-    'AutoApproveBackend': ('praisonaiagents.approval.backends', 'AutoApproveBackend'),
-    'ConsoleBackend': ('praisonaiagents.approval.backends', 'ConsoleBackend'),
+    'AutoApproveBackend': ('praisonaiagents.approval', 'AutoApproveBackend'),
+    'ConsoleBackend': ('praisonaiagents.approval', 'ConsoleBackend'),
     
     # Flow display
     'FlowDisplay': ('praisonaiagents.flow_display', 'FlowDisplay'),

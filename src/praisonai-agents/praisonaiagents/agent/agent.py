@@ -170,7 +170,7 @@ from ..config.agent_init import (
 #   provider registry validated loudly at use time).
 def _approval_preset_names():
     """Accepted approval= strings: deny-set presets + PermissionMode aliases."""
-    from ..approval.registry import PERMISSION_PRESETS
+    from ..approval import PERMISSION_PRESETS  # the package first: see resolve_agent_approval
     from ..permissions.rules import _MODE_ALIASES
     # "true"/"false" are legacy stringified bools accepted by the branch below.
     return set(PERMISSION_PRESETS) | set(_MODE_ALIASES) | {"true", "false"}
