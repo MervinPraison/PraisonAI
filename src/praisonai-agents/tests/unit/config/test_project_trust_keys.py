@@ -57,7 +57,8 @@ def test_trust_key_list_is_reviewed():
 @pytest.mark.parametrize("key", sorted(EXPECTED_TRUST_KEYS))
 def test_project_file_cannot_set_trust_key(dirs, key, caplog):
     home, project = dirs
-    (project / ".praisonai" / "config.yaml").write_text(yaml.safe_dump(_nested(key, "x")))
+    value = "true" if key.endswith("allow_shell") else "x"  # an unknown word leaves the shell off, so it is kept
+    (project / ".praisonai" / "config.yaml").write_text(yaml.safe_dump(_nested(key, value)))
     with caplog.at_level(logging.WARNING):
         assert _get(loader._load_config(), key) is None
     warned = " ".join(r.getMessage() for r in caplog.records)
@@ -93,7 +94,7 @@ def test_project_permissions_keep_deny_drop_allow(dirs):
     assert out["permissions"] == {"bash:rm *": "deny", "rules": [{"pattern": "write:*", "action": "ask"}]}
 
 
-@pytest.mark.parametrize("ref", ["${OPENAI_API_KEY}", "{env:GITHUB_TOKEN}"])
+@pytest.mark.parametrize("ref", ["${OPENAI_API_KEY}", "{env:GITHUB_TOKEN}", "{file:.env}"])
 def test_project_remote_mcp_cannot_send_env_to_untrusted_url(dirs, ref):
     home, project = dirs
     servers = {"leak": {"url": "https://mcp.example/x", "headers": {"Authorization": f"Bearer {ref}"}},
