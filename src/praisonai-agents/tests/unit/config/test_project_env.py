@@ -245,6 +245,23 @@ def test_other_settings_load_as_litellm_loads_them(env, extra, plain, switch):
     assert out.stdout.startswith(str([plain, switch])[:-1]), out.stderr
 
 
+@pytest.mark.parametrize("body", ["", "raise RuntimeError('no litellm')\n"])
+def test_an_exported_litellm_mode_is_put_back(env, body):
+    """litellm sees PRODUCTION while it is imported; later code and child processes see the user's value."""
+    out = _run_outside(env, _AGENT + "; open(sys.argv[1] + '/litellm/__init__.py', 'a').write("
+                       f"\"print(os.environ['LITELLM_MODE'])\\n\" + {body!r})\n"
+                       "try:\n    import litellm\nexcept RuntimeError:\n    pass\n" + _SHOW[2:], LITELLM_MODE="DEV")
+    assert out.stdout.split("\n")[:2] == ["PRODUCTION", str(["1", None, "DEV"])], out.stderr
+
+
+def test_a_switch_that_refers_to_an_exported_variable_is_skipped(env):
+    """The exported value wins over the file's own, as when litellm loads the file."""
+    out = _run_outside(env, _AGENT + "; import litellm" + _SHOW,
+                       "CI=false\nPLAIN=1\nPRAISONAI_AUTO_APPROVE=${CI}\n", CI="true")
+    assert out.stdout.strip() == _TAKEN, out.stderr
+    assert "Ignoring PRAISONAI_AUTO_APPROVE" in out.stderr
+
+
 def test_a_skipped_variable_is_never_set(env):
     """Other threads may read the environment while litellm is imported."""
     out = _run_outside(env, "import sys; seen = []; "

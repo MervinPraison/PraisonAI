@@ -128,9 +128,13 @@ class _LitellmImport:
         run = spec.loader.exec_module
 
         def exec_module(module: Any) -> None:
-            if module.__name__ == name:  # a zip file has one loader for all its modules
-                _load_for_litellm(spec.origin)
-            run(module)
+            # A zip file has one loader for all its modules.
+            exported = _load_for_litellm(spec.origin) if module.__name__ == name else None
+            try:
+                run(module)
+            finally:
+                if exported is not None:
+                    os.environ["LITELLM_MODE"] = exported
 
         try:
             spec.loader.exec_module = exec_module
@@ -139,34 +143,38 @@ class _LitellmImport:
         return spec
 
 
-def _load_for_litellm(origin: str) -> None:
+def _load_for_litellm(origin: str) -> Optional[str]:
     """Load the ``.env`` that litellm (at ``origin``) is about to load, without its operator-only variables.
 
     Those are never set, not even briefly, as other threads may be running. A
     file without them is left to litellm. Mirrors ``dotenv.load_dotenv()`` as
-    litellm calls it, which it does only in its default DEV mode.
+    litellm calls it, which it does only in its default DEV mode. Returns the
+    ``LITELLM_MODE`` to put back once litellm has run, if the user had set one.
     """
-    if os.environ.get("LITELLM_MODE", "DEV") != "DEV":
-        return
+    exported = os.environ.get("LITELLM_MODE")
+    if exported not in (None, "DEV"):
+        return None
     try:
         from dotenv import main as dotenv
         if getattr(dotenv, "_load_dotenv_disabled", bool)():  # PYTHON_DOTENV_DISABLED, in newer versions
-            return
+            return None
         # find_dotenv() looks at the file of its caller, so call it as code of litellm's file.
         path = eval(compile("find_dotenv()", origin, "eval"), {"find_dotenv": dotenv.find_dotenv})
         override = os.environ.get("LITELLM_DEV_ENV_HOT_RELOAD") == "True"
         values = dotenv.DotEnv(path, encoding="utf-8", override=override).dict() if path else {}
     except (ImportError, OSError, ValueError):
-        return  # litellm meets the same error
+        return None  # litellm meets the same error
     new = {n: v for n, v in values.items() if v is not None and (override or n not in os.environ)}
     # Windows stores every name in upper case.
     skipped = sorted(n for n, v in new.items() if is_operator_only(n.upper() if os.name == "nt" else n, v))
     if skipped and is_user_source(path):
         skipped = []
     if not path or (not skipped and os.path.isfile(path)):  # a named pipe can be read only once
-        return
+        return None
     os.environ.update((n, v) for n, v in new.items() if n not in skipped)
-    if os.environ.get("LITELLM_MODE", "DEV") == "DEV":
-        os.environ["LITELLM_MODE"] = "PRODUCTION"  # litellm must not read the file again
     if skipped:
         _ignored(path, skipped)
+    if os.environ.get("LITELLM_MODE", "DEV") != "DEV":  # set by the file
+        return None
+    os.environ["LITELLM_MODE"] = "PRODUCTION"  # litellm must not read the file again
+    return exported
