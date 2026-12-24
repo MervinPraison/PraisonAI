@@ -177,7 +177,7 @@ only HTTP/2 need this too.
 ## Other models, failover and tests
 
 The model name picks the API. `.model("anthropic/claude-opus-5-6")` uses
-Anthropic's with `ANTHROPIC_API_KEY`, `.model("gemini/gemini-3.5-flash")` uses
+Anthropic's with `ANTHROPIC_API_KEY`, `.model("gemini/gemini-3.8-flash")` uses
 Google's with `GOOGLE_API_KEY` or `GEMINI_API_KEY`, and any other name uses
 OpenAI's. With a base URL set, also by `OPENAI_BASE_URL`, every model is asked
 for at that OpenAI-compatible server.

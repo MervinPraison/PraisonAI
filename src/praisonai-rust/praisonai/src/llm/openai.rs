@@ -64,6 +64,8 @@ pub(super) const NO_STREAMING: Fallback = Fallback {
         "to stream this model",
         "'stream' does not support",
         "does not support streaming",
+        "doesn't support streaming",
+        "in streaming mode",
         "streaming is not supported",
         "Streaming is not supported",
     ],
