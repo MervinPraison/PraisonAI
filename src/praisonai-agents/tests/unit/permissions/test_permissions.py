@@ -1204,6 +1204,14 @@ class TestShellDenyTildeExpansion:
 class TestSubclassedManager:
     """Subclasses with the 4.9 method signatures keep deciding; an error never permits."""
 
+    @pytest.fixture(autouse=True)
+    def _own_home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+
+    class Forwarding(PermissionManager):
+        def resolve_tool_action(self, tool_name, agent_name=None):
+            return super().resolve_tool_action(tool_name, agent_name)
+
     CALLS = {
         "read_file": {"path": "a.txt"},
         "send_mail": {"to": "x"},
@@ -1286,22 +1294,19 @@ class TestSubclassedManager:
     @pytest.mark.parametrize("is_async", [False, True])
     @pytest.mark.parametrize("legacy", [False, True])
     def test_one_time_approval_covers_one_read(self, tmp_path, monkeypatch, legacy, is_async):
-        class Audited(PermissionManager):
-            def resolve_tool_action(self, tool_name, agent_name=None):
-                return super().resolve_tool_action(tool_name, agent_name)
-
         monkeypatch.chdir(tmp_path)
         monkeypatch.setitem(self.CALLS, "read_file", {"path": ".env"})
-        manager = (Audited if legacy else PermissionManager)(storage_dir=str(tmp_path / "perm"))
+        manager = (self.Forwarding if legacy else PermissionManager)(storage_dir=str(tmp_path / "perm"))
         manager.load_rules_from_config({"read:*": "ask"})
         manager.approve("tool:read_file", True, scope="once")
         assert self._run(manager, "read_file", is_async) == "RAN"
         assert self._run(manager, "read_file", is_async).get("approval_denied") is True
 
     @pytest.mark.parametrize("is_async", [False, True])
-    def test_one_time_approval_lifts_a_deny_rule_without_asking(self, tmp_path, monkeypatch, is_async):
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_one_time_approval_lifts_a_deny_rule_without_asking(self, tmp_path, monkeypatch, legacy, is_async):
         monkeypatch.chdir(tmp_path)
-        manager = PermissionManager(storage_dir=str(tmp_path / "perm"))
+        manager = (self.Forwarding if legacy else PermissionManager)(storage_dir=str(tmp_path / "perm"))
         manager.load_rules_from_config({"send_mail": "deny"})
         manager.approve("send_mail", True, scope="once")
         assert self._run(manager, "send_mail", is_async) == "RAN"

@@ -38,6 +38,7 @@ def test_failed_step_not_checkpointed_and_rerun_on_resume(tmp_path, monkeypatch)
 
     ck = json.loads((tmp_path / ".praisonai" / "checkpoints" / "run1.json").read_text())
     assert ck["completed_steps"] == 1
+    assert "charge_output" not in ck["variables"]  # a should_run check may look for it
 
     outage["on"] = False
     calls.clear()

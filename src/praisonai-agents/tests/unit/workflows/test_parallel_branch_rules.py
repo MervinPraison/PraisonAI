@@ -304,9 +304,13 @@ def test_placeholders_in_the_users_text_are_kept(make_steps, text):
     assert agent.prompts == [text]
 
 
-def test_placeholders_in_the_users_text_are_kept_after_a_failed_step():
-    after = _Agent("after")
-    Workflow(steps=[parallel([_raises(), _Agent("good")]),
+@pytest.mark.parametrize("no_answer", [False, True])
+def test_placeholders_in_the_users_text_are_kept_after_a_failed_step(no_answer):
+    after, bad = _Agent("after"), _raises()
+    if no_answer:
+        bad = _Agent("bad")
+        bad.chat = lambda prompt, **kw: None
+    Workflow(steps=[parallel([bad, _Agent("good")]),
               Task(name="t", agent=after, action="[{{bad_output}}] {{input}}")]).run("Say {{bad_output}}")
     assert after.prompts[0].startswith("[] Say {{bad_output}}")
 
@@ -324,28 +328,26 @@ def test_a_branch_is_prompted_the_same_whenever_its_sibling_fails(fails_first):
 
     def bad(ctx):
         if not fails_first:
-            prompted.wait(5)
+            assert prompted.wait(5)
         raise RuntimeError("boom")
 
     def gate(ctx):
         if fails_first:
-            failed.wait(5)
+            assert failed.wait(5)
         return "go"
 
-    flow = Workflow(steps=[parallel([
+    class Flow(Workflow):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if (name, value) == ("status", "failed"):
+                failed.set()
+
+    flow = Flow(steps=[parallel([
         Task(name="bad", handler=bad, max_retries=0, on_error="continue"),
         route({"default": [gate, Task(name="r", agent=reader, action="[{{bad_output}}] {{previous_output}}"),
                            lambda ctx: prompted.set()]}),
     ])])
 
-    class Statuses(dict):
-        def __setitem__(self, name, status):
-            super().__setitem__(name, status)
-            if (name, status) == ("bad", "failed"):
-                # The run's own status is set right after this.
-                threading.Timer(0.1, failed.set).start()
-
-    flow.step_statuses = Statuses()
     flow.run("INPUT")
     assert reader.prompts == ["[{{bad_output}}] go"]
 

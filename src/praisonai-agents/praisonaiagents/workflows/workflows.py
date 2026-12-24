@@ -4119,6 +4119,10 @@ CONCISE SUMMARY:"""
     ) -> str:
         """Render a step's prompt; without a template the prompt is the input."""
         text = self._blank_missing(template, all_variables, previous_output) if template else task_input
+        if any(v is None for v in all_variables.values()):
+            # Nor is missing output put into the text of another value.
+            missing = self._missing_outputs(all_variables)
+            all_variables = {k: v for k, v in all_variables.items() if v is not None or k not in missing}
         rendered = _substitute_action_variables(text, all_variables, previous_output, task_input, **options)
         if template and text != template and not rendered.strip():
             return _NO_EARLIER_OUTPUT  # providers reject an empty message
@@ -6848,8 +6852,9 @@ class WorkflowManager:
         # Update variables with step output
         if output and step_success:
             self._update_variables_with_output(step, output, all_variables, results)
-        else:
+        elif step_success or step.on_error != "stop":
             # A later prompt may name this step's output: fill what is not set yet.
+            # After "stop" there is none, and the step runs again on resume.
             missing: Dict[str, Any] = {}
             self._update_variables_with_output(step, "", missing, results)
             for name, value in missing.items():

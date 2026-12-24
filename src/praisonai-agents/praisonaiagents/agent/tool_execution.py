@@ -3354,17 +3354,19 @@ class ToolExecutionMixin:
             return False
         try:
             from ..permissions import PermissionAction, PermissionManager
-            asking = [PermissionAction.ASK]
-            if getattr(type(self._permission_manager), "resolve_tool_action", None) \
-                    is not PermissionManager.resolve_tool_action:
-                asking.append(PermissionAction.DENY)
             # For a read, the check of its paths below uses up one-time approvals.
             is_read = arguments is not None and self._read_call(
                 "resolve_read_action", function_name, arguments) is not None
-            if self._permission_manager_tool_action(
-                function_name, consume=not is_read
-            ) in asking:
+            action = self._permission_manager_tool_action(function_name, consume=not is_read)
+            if action == PermissionAction.ASK:
                 return True
+            if action == PermissionAction.DENY:
+                # A deny from the rules was lifted by a one-time approval.
+                manager = self._permission_manager
+                if not isinstance(manager, PermissionManager) or PermissionManager.resolve_tool_action(
+                    manager, function_name, getattr(self, "name", None), consume=False
+                ) != PermissionAction.DENY:
+                    return True
             return is_read and self._permission_manager_read_action(
                 function_name, arguments, consume=consume
             ) == PermissionAction.ASK
