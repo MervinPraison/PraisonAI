@@ -106,6 +106,23 @@ def test_storage_round_trip_keeps_step_details(tmp_path):
     assert loaded.to_markdown() == plan.to_markdown()
 
 
+def test_storage_round_trip_keeps_multi_line_step_descriptions(tmp_path):
+    storage = PlanStorage(base_path=str(tmp_path))
+    plan = Plan(name="N", steps=[
+        PlanStep(
+            id="a", description="Do A\n1. sub detail\n\n  - Agent: nobody\n## Steps\n2. more",
+            agent="Dev",
+        ),
+        PlanStep(id="b", description="Do B", dependencies=["a"]),
+    ])
+    storage.save_plan(plan)
+
+    loaded = storage.load_plan(plan.id)
+
+    assert loaded.steps == plan.steps
+    assert [s.id for s in loaded.get_next_steps()] == ["a"]
+
+
 def test_from_markdown_without_step_ids_does_not_block_steps():
     # Files saved before step IDs were written name IDs no loaded step has.
     loaded = Plan.from_markdown(

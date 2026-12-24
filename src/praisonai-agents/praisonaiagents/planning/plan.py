@@ -211,7 +211,9 @@ class Plan:
         
         for i, step in enumerate(self.steps, 1):
             icon = status_icons.get(step.status, "⬜")
-            lines.append(f"{i}. {icon} {step.description}")
+            # Indent continuation lines so a "1." in them is not read as a step.
+            description = "\n   ".join(step.description.strip().splitlines())
+            lines.append(f"{i}. {icon} {description}")
             
             lines.append(f"   - ID: {step.id}")
             if step.agent:
@@ -258,6 +260,7 @@ class Plan:
 
         # Extract steps from markdown
         steps = []
+        details = []  # the lines below each step
         has_ids = False
         # Pattern to capture status icon and description
         # (the skipped icon is two code points: U+23ED plus U+FE0F)
@@ -281,20 +284,30 @@ class Plan:
                     description=match.group(2).strip(),
                     status=icon_to_status.get(icon, "pending"),
                 ))
-                continue
+                details.append([])
+            elif steps:
+                details[-1].append(line)
 
-            detail = re.match(r'^\s+-\s*(ID|Agent|Tools|Depends on):\s*(.+?)\s*$', line)
-            if not detail or not steps:
-                continue
-            key, value = detail.groups()
-            if key == "ID":
-                steps[-1].id = value
+        for step, lines in zip(steps, details):
+            # Whatever to_markdown wrote above the ID continues the description.
+            id_at = next((i for i, line in enumerate(lines) if line.startswith("   - ID: ")), None)
+            if id_at is not None:
+                step.id = lines[id_at][len("   - ID: "):].strip()
                 has_ids = True
-            elif key == "Agent":
-                steps[-1].agent = value
-            else:
-                names = [name.strip() for name in value.split(",") if name.strip()]
-                setattr(steps[-1], "tools" if key == "Tools" else "dependencies", names)
+                more = [re.sub(r'^ {1,3}', '', line) for line in lines[:id_at]]
+                step.description = "\n".join([step.description, *more])
+                lines = lines[id_at + 1:]
+
+            for line in lines:
+                detail = re.match(r'^\s+-\s*(Agent|Tools|Depends on):\s*(.+?)\s*$', line)
+                if not detail:
+                    continue
+                key, value = detail.groups()
+                if key == "Agent":
+                    step.agent = value
+                else:
+                    names = [name.strip() for name in value.split(",") if name.strip()]
+                    setattr(step, "tools" if key == "Tools" else "dependencies", names)
 
         if not has_ids:
             # Plans saved without step IDs name dependencies that no longer
