@@ -64,6 +64,7 @@ def test_missing_option_is_named(monkeypatch, capsys, agent, argv, missing):
     (["show"], 1, "process-local"),
     ([], 2, "Missing command"),
     (["--url", URL, "stats"], 2, "cannot be combined"),
+    (["--url", URL, "--goal", "--auto-analyze"], 2, "requires an argument"),
 ])
 def test_subcommands_do_not_start_the_agent(monkeypatch, capsys, agent, argv, code, expected):
     assert _run(monkeypatch, *argv) == code

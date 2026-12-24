@@ -43,6 +43,11 @@ def context_callback(
     if not requested:
         ctx.fail("Missing command.")
 
+    for name, value in (("--url", url), ("--goal", goal)):
+        # ``--goal --auto-analyze``: Click takes the next option as the value.
+        if value is not None and value.startswith("--"):
+            ctx.fail(f"Option '{name}' requires an argument.")
+
     from praisonai_code._wrapper_bridge import run_wrapper_command
 
     # The legacy ``context`` command implements this and reports a missing option.
