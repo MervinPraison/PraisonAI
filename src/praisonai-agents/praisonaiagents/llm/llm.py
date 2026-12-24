@@ -2723,21 +2723,6 @@ Respond with ONLY a valid JSON tool call in this format:
 
         record_ollama_tool_result(tool_result_mapping, function_name, tool_result)
 
-    @staticmethod
-    def _has_multimodal_content(value: Any) -> bool:
-        """Return True when a tool result carries structured multimodal parts."""
-        if value is None:
-            return False
-        if getattr(value, "is_multimodal", False):
-            return True
-        content = getattr(value, "content", None)
-        if isinstance(content, list) and content:
-            return any(
-                isinstance(p, dict) and p.get("type") in ("image", "image_url", "file", "resource")
-                for p in content
-            )
-        return False
-
     def _try_append_multimodal_tool_result(
         self,
         messages: List[Dict[str, Any]],
@@ -4170,15 +4155,6 @@ Respond with ONLY a valid JSON tool call in this format:
                                     # background result is re-injected, not lost.
                                     self._register_deferred_if_any(tool_result_obj)
                                     tool_result = tool_result_obj.result
-                                    # Guard against non-JSON-serializable results
-                                    # (datetime, set, bytes, custom objects) so a
-                                    # serialization failure doesn't abort the run.
-                                    if tool_result is not None:
-                                        try:
-                                            json.dumps(tool_result)
-                                        except (TypeError, ValueError):
-                                            logger.warning(f"Result of '{tool_result_obj.function_name}' not JSON serializable, converting to string")
-                                            tool_result = {"result": str(tool_result)}
                                 tool_results.append(tool_result)
                                 accumulated_tool_results.append(tool_result)
 
@@ -4189,7 +4165,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                     display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
                                     _get_display_functions()['display_tool_call'](display_message, console=self.console)
 
-                                result_str = json.dumps(tool_result) if tool_result else "empty"
+                                from ..tools.result_encoding import serialize_tool_result
+                                result_str = serialize_tool_result(tool_result) if tool_result else "empty"
                                 _get_display_functions()['execute_sync_callback'](
                                     'tool_call',
                                     message=f"Calling function: {tool_call_obj.function_name}",
@@ -4945,17 +4922,6 @@ Respond with ONLY a valid JSON tool call in this format:
                                 logger.warning(f"Tool '{function_name}' failed: {tool_error}")
                                 tool_result = {"error": str(tool_error)}
                             tool_call_count += 1  # Increment tool call counter for guardrails
-                            # Guard against non-JSON-serializable results (datetime,
-                            # set, bytes, custom objects) so a serialization failure
-                            # doesn't abort the run downstream. Preserve multimodal
-                            # ToolResult objects intact so _try_append_multimodal_tool_result
-                            # can emit their image/file parts to the model.
-                            if tool_result is not None and not self._has_multimodal_content(tool_result):
-                                try:
-                                    json.dumps(tool_result)
-                                except (TypeError, ValueError):
-                                    logger.warning(f"Result of '{function_name}' not JSON serializable, converting to string")
-                                    tool_result = {"result": str(tool_result)}
                             logger.debug("[TOOL_EXEC_DEBUG] Tool execution result: %s (call #%s)", tool_result, tool_call_count)
                             tool_results.append(tool_result)  # Store the result
                             accumulated_tool_results.append(tool_result)  # Accumulate across iterations

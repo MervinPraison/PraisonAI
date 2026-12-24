@@ -23,7 +23,6 @@ import threading
 from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, NoReturn, TYPE_CHECKING
 from dataclasses import dataclass, fields, is_dataclass
 from types import SimpleNamespace
-from datetime import date, time as datetime_time
 import inspect
 from urllib.parse import urlsplit
 from pathlib import Path
@@ -231,12 +230,9 @@ from ..agent.tool_execution import (
     try_append_multimodal_tool_result as _try_append_multimodal_tool_result,
 )
 
-def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
-    if isinstance(value, (date, datetime_time)):
-        return value.isoformat()
-    if not isinstance(value, _loaded_base_model()) and not (is_dataclass(value) and not isinstance(value, type)):
-        raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
-    content = getattr(value, "content", None) if media else None
+def _encode_structured_tool_result(value: Any) -> Any:
+    """Dump a top-level model or dataclass, turning binary images into data URIs."""
+    content = getattr(value, "content", None)
     if isinstance(value, _loaded_base_model()):
         if not isinstance(content, list) or not any(_is_binary_image(p) for p in content):
             return value.model_dump(mode="json")
@@ -248,7 +244,7 @@ def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
         return _dump_media_model(value)
     result = {field.name: getattr(value, field.name) for field in fields(value)
               if hasattr(value, field.name)}
-    if media and isinstance(result.get("content"), list):
+    if isinstance(result.get("content"), list):
         result = {**result, "content": [_json_media_part(p) for p in result["content"]]}
     return result
 
@@ -385,9 +381,12 @@ def _has_multimodal_tool_content(value: Any) -> bool:
 
 def _serialize_tool_result(value: Any) -> str:
     # Only the top-level result gets a separate media follow-up.
-    if isinstance(value, _loaded_base_model()) or is_dataclass(value):
-        value = _encode_structured_tool_result(value, media=True)
-    return json.dumps(value, default=_encode_structured_tool_result)
+    if isinstance(value, _loaded_base_model()) or (is_dataclass(value) and not isinstance(value, type)):
+        value = _encode_structured_tool_result(value)
+    from ..tools.result_encoding import encode_leaf
+    # Raises when JSON cannot hold the value: the loops then keep the original
+    # for its media parts and send the serializer's ``{"result": ...}`` text.
+    return json.dumps(value, default=encode_leaf)
 
 def _with_media_metadata(value: Any, serialized: str) -> Any:
     """Keep sibling fields and non-media entries alongside recognized parts."""
@@ -3055,7 +3054,7 @@ class OpenAIClient:
                             _serialize_tool_result(tool_result)
                             if tool_result is not None else "Function returned an empty output"
                         )
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, RecursionError):
                         _serialized_ok = False
                         if not _has_multimodal_tool_content(tool_result):
                             tool_result = {"result": str(tool_result)}
@@ -3355,7 +3354,7 @@ class OpenAIClient:
                                 _serialize_tool_result(tool_result)
                                 if tool_result is not None else "Function returned an empty output"
                             )
-                        except (TypeError, ValueError):
+                        except (TypeError, ValueError, RecursionError):
                             _serialized_ok = False
                             if not _has_multimodal_tool_content(tool_result):
                                 tool_result = {"result": str(tool_result)}

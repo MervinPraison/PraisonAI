@@ -40,15 +40,6 @@ def _json_safe(value: Any) -> Any:
         return json.loads(json.dumps(value, default=str))
 
 
-def _tool_result_content(result: Any) -> str:
-    if result is None:
-        return "Function returned an empty output"
-    try:
-        return json.dumps(result)
-    except (TypeError, ValueError):
-        return json.dumps({"result": str(result)})
-
-
 def _accepts_idempotency_key(execute_tool_fn: Callable, *, allow_kwargs: bool = True) -> bool:
     """Return whether an executor accepts an idempotency key as a keyword."""
     try:
@@ -272,11 +263,12 @@ class DurableRunContext:
             if str(tool_call_id) in existing_ids:
                 continue
             messages.append(_json_safe(message))
+            from ..tools.result_encoding import serialize_tool_result
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": str(tool_call_id),
-                    "content": _tool_result_content(result.get("result")),
+                    "content": serialize_tool_result(result.get("result")),
                 }
             )
             existing_ids.add(str(tool_call_id))

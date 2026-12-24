@@ -6,7 +6,6 @@ and server endpoints. Extracted from agent.py for maintainability.
 """
 
 import time
-import json
 import logging
 import inspect
 import os
@@ -2867,21 +2866,9 @@ Write the complete compiled report:"""
                         return _swap_in_model_facing(
                             result, {"override": _model_facing_override, "annotations": _model_facing_annotations})
 
-                # Ensure result is JSON serializable
+                # Raw, as on the sync path: each loop encodes it once for the model.
                 logger.debug("Raw result from tool: %s", result)
-                if result is None:
-                    return {"result": None}
-                from ..tools.call_executor import DeferredToolResult
-                if isinstance(result, DeferredToolResult):
-                    return result  # the loop registers it; as on the sync path (F-12)
-                if _normalize_multimodal_result(result) is not None:
-                    return result  # the message builder reads its parts
-                try:
-                    json.dumps(result)  # Test serialization
-                    return result
-                except TypeError:
-                    logger.warning(f"Result not JSON serializable, converting to string: {result}")
-                    return {"result": str(result)}
+                return result
 
             except Exception as e:
                 logger.error(f"Error executing {function_name}: {str(e)}", exc_info=True)
