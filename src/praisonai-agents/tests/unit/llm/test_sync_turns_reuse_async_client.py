@@ -82,14 +82,15 @@ def test_ten_sync_chats_build_one_async_client(stub, built):
 @needs_runner
 def test_threads_that_share_the_client_build_one_async_client_each(stub, built):
     turn, answers = threading.Barrier(2, timeout=30), []
+    # Built one after another: two first agents at once can collide in the lazy imports.
+    agents = [Agent(name="c", instructions="hi", llm="gpt-4o-mini", output="silent") for _ in range(2)]
 
-    def work():
-        agent = Agent(name="c", instructions="hi", llm="gpt-4o-mini", output="silent")
+    def work(agent):
         for i in range(5):
             turn.wait()
             answers.append(agent.chat(f"hi {i}"))
 
-    threads = [threading.Thread(target=work) for _ in range(2)]
+    threads = [threading.Thread(target=work, args=(agent,)) for agent in agents]
     for t in threads:
         t.start()
     for t in threads:
