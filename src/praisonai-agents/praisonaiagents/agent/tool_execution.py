@@ -27,7 +27,7 @@ from uuid import uuid4
 from typing import List, Optional, Any, Dict, Union, TYPE_CHECKING
 from ..errors import PraisonAIError, ToolExecutionError
 from ..config.feature_configs import DEFAULT_TOOL_OUTPUT_LIMIT
-from ..utils.turn_limit import time_left, tool_limit
+from ..utils.turn_limit import run_deadline, time_left, tool_limit
 from ..llm._helpers import tool_parse_error_message  # noqa: F401 - re-exported for chat_mixin
 
 logger = get_logger(__name__)
@@ -145,6 +145,13 @@ _CALLER_ERROR_TYPES = (
     FileNotFoundError, FileExistsError, IsADirectoryError, NotADirectoryError, PermissionError,
 )
 
+
+def leave_turn():
+    """For work that outlives the turn that started it: drop its limit and cancel token, keep its agent."""
+    run_deadline.set(None)
+    turn = _active_turn_cancel.get()
+    if turn:
+        _active_turn_cancel.set((turn[0], None))
 
 
 def _raised_retry_verdict(exc):
@@ -2075,7 +2082,9 @@ class ToolExecutionMixin:
                                     # so a pool stuck behind hung workers still fails.
                                     if not started.wait(timeout=tool_timeout):
                                         raise concurrent.futures.TimeoutError()
-                                    result = future.result(timeout=tool_timeout)
+                                    # The turn's limit went on during that wait.
+                                    result = future.result(
+                                        timeout=tool_limit(getattr(self, '_tool_timeout', None)))
                                 except concurrent.futures.TimeoutError:
                                     if _progress_active is not None:
                                         _progress_active.clear()

@@ -13,7 +13,6 @@ from datetime import datetime
 
 from .task import BackgroundTask, TaskStatus, _new_task_id
 from .config import BackgroundConfig
-from ..utils.turn_limit import run_deadline
 
 logger = get_logger(__name__)
 
@@ -210,7 +209,8 @@ class BackgroundRunner:
         async def execute():
             nonlocal execution_started
             execution_started = True
-            run_deadline.set(None)  # it outlives the turn that submitted it
+            from ..agent.tool_execution import leave_turn
+            leave_turn()  # it outlives the turn that submitted it
             # The semaphore acquisition is inside the ``try`` so cancellation
             # while queued (waiting for a slot) still routes through the
             # ``CancelledError`` handler and fires ``on_complete`` — matching

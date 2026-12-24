@@ -5294,8 +5294,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # Execute sub-agent asynchronously using asyncio.create_task
         async def _aexecute_sub_agent():
-            from ..utils.turn_limit import run_deadline
-            run_deadline.set(None)  # it outlives the turn that spawned it
+            from ..agent.tool_execution import leave_turn
+            leave_turn()  # it outlives the turn that spawned it
             try:
                 # Use agent's async start method
                 result = await agent.astart(str(task))

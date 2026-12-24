@@ -6888,11 +6888,11 @@ class WorkflowManager:
             if step_agent:
                 if planning and hasattr(step_agent, 'start'):
                     def agent_executor(prompt, agent=step_agent):
-                        return agent.start(prompt)
+                        return _step_chat(agent, prompt, _method="start")
                     step_executor = agent_executor
                 else:
                     def agent_executor(prompt, agent=step_agent):
-                        return agent.chat(prompt)
+                        return _step_chat(agent, prompt)
                     step_executor = agent_executor
         
         if step_executor is None:
@@ -6913,6 +6913,9 @@ class WorkflowManager:
             try:
                 output = step_executor(action)
                 step_success = True
+            except InterruptedError as e:  # out of time or cancelled: its tools may have run
+                error = str(e)
+                break
             except Exception as e:
                 error = str(e)
                 retries += 1
@@ -7092,16 +7095,18 @@ class WorkflowManager:
             if step_agent:
                 # Prefer a genuinely async chat method when available
                 if hasattr(step_agent, 'achat') and asyncio.iscoroutinefunction(getattr(step_agent, 'achat', None)):
+                    from ..agent.chat_mixin import _achat_or_raise_if_cut
+
                     async def async_agent_executor(prompt, agent=step_agent):
-                        return await agent.achat(prompt)
+                        return await _achat_or_raise_if_cut(agent, prompt)
                     step_executor = async_agent_executor
                 elif planning and hasattr(step_agent, 'start'):
                     def agent_executor(prompt, agent=step_agent):
-                        return agent.start(prompt)
+                        return _step_chat(agent, prompt, _method="start")
                     step_executor = agent_executor
                 else:
                     def agent_executor(prompt, agent=step_agent):
-                        return agent.chat(prompt)
+                        return _step_chat(agent, prompt)
                     step_executor = agent_executor
 
         if step_executor is None:
@@ -7127,6 +7132,9 @@ class WorkflowManager:
                     if asyncio.iscoroutine(output):
                         output = await output
                 step_success = True
+            except InterruptedError as e:  # out of time or cancelled: its tools may have run
+                error = str(e)
+                break
             except Exception as e:
                 error = str(e)
                 retries += 1

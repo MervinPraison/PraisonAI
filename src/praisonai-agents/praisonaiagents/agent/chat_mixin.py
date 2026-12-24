@@ -100,10 +100,16 @@ def _raise_if_cut(turns, agent, reply):
     return reply
 
 
-def _chat_or_raise_if_cut(agent, *args, **kwargs):
+def _chat_or_raise_if_cut(agent, *args, _method="chat", **kwargs):
     """``agent.chat(...)``, but a turn cut by its time limit raises on every route."""
     with _record_turns() as turns:
-        return _raise_if_cut(turns, agent, agent.chat(*args, **kwargs))
+        return _raise_if_cut(turns, agent, getattr(agent, _method)(*args, **kwargs))
+
+
+async def _achat_or_raise_if_cut(agent, *args, **kwargs):
+    """Async twin of :func:`_chat_or_raise_if_cut`."""
+    with _record_turns() as turns:
+        return _raise_if_cut(turns, agent, await agent.achat(*args, **kwargs))
 
 
 # Agent whose streamed turn already records agent_start/agent_end, set while its

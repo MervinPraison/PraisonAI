@@ -812,7 +812,8 @@ class Handoff:
         # A running target cannot be killed. It keeps its slot and history
         # lock until it exits; only queued work is prevented from starting.
         worker.join(remaining())
-        if worker.is_alive() or remaining() == 0.0:
+        # An answer that is there counts, even if this thread woke up late.
+        if "response" not in outcome and (worker.is_alive() or remaining() == 0.0):
             raise timeout_error()
         if "error" in outcome:
             raise outcome["error"]
