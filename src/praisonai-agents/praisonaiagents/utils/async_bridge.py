@@ -233,6 +233,28 @@ class CallerThread:
         return job.result()
 
 
+def close_with_loop(close):
+    """Have the running loop await ``close()`` when it shuts down, as ``asyncio.run`` and
+    ``Runner.close`` do. Lasts as long as the returned async generator is kept.
+    """
+    async def closer():
+        try:
+            yield
+        finally:
+            await close()
+
+    generator, finalizer = closer(), sys.get_asyncgen_hooks().finalizer
+    # Collected instead (its thread ended without closing the loop): there is no loop left to close it on.
+    sys.set_asyncgen_hooks(finalizer=lambda _generator: None)
+    try:
+        generator.__anext__().send(None)  # runs to the yield, which registers it with the loop
+    except StopIteration:
+        pass
+    finally:
+        sys.set_asyncgen_hooks(finalizer=finalizer)
+    return generator
+
+
 def _sync_caller_alone() -> bool:
     """True inside :func:`run_coroutine_on_thread_loop` while the calling coroutine is
     the loop's only task, i.e. one sync caller waiting for one result."""
