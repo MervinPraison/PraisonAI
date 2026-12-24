@@ -148,8 +148,9 @@ _CALLER_ERROR_TYPES = (
 
 def leave_turn():
     """For work that outlives the turn that started it: drop its limit and stops, keep its agent."""
-    from .chat_mixin import _run_stops
+    from .chat_mixin import _run_stops, _turn_counters
     run_deadline.set(None)
+    _turn_counters.set(())  # its turns are not a result of whoever started it
     # A team or parallel step sets its stop when it returns. The runner's own stop stays.
     _run_stops.set(tuple(s for s in _run_stops.get() if not getattr(s, "ends_with_scope", False)))
     turn = _active_turn_cancel.get()

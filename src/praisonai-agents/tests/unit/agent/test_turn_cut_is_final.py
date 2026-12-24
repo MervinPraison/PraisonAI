@@ -262,6 +262,54 @@ def test_background_work_goes_on_after_the_team_that_submitted_it_returned(serve
     assert (task.error, task.result) == (None, "late")
 
 
+def test_the_turn_of_a_background_job_is_not_its_submitters(server):
+    """A team reads its member's last turn; a job of that member is not the member's answer."""
+    from praisonaiagents.agent import chat_mixin
+    from praisonaiagents.background import BackgroundRunner
+    agent = make(server, "native")
+
+    async def main():
+        with chat_mixin._record_turns() as turns:
+            turn = chat_mixin._enter_turn(agent, None)
+            try:
+                task = await BackgroundRunner().submit_agent(agent, "a job")
+                await task._future
+            finally:
+                chat_mixin._exit_turn(agent, turn)
+        return task.result, len(turns)
+
+    assert asyncio.run(main()) == ("late", 1)
+
+
+@routes
+def test_a_member_out_of_time_after_its_background_job_ended_fails_only_its_task(server, script, route):
+    from praisonaiagents import AgentTeam, Task
+    from praisonaiagents.background import BackgroundRunner
+    helper, jobs = make(server, route), []
+
+    async def delegate():
+        """Hand a job to the background and see it end."""
+        task = await BackgroundRunner().submit_agent(helper, "a job")
+        await task._future
+        jobs.append(task.result)
+        return "started"
+
+    member, last = make(server, route, tools=[delegate]), make(server, route)
+    member.max_execution_time = TOOL_LIMIT * 2
+
+    def decide(tools, results):
+        if results:
+            server.release.wait(TOOL_LIMIT * 4)
+        return ("done", None) if results or "delegate" not in tools else (None, "delegate")
+
+    script(decide)
+    first = Task(name="a", description="go", agent=member, on_error="continue")
+    second = Task(name="b", description="next", agent=last)
+    asyncio.run(AgentTeam(agents=[member, last], tasks=[first, second], output="silent").astart())
+    assert jobs == ["done"]
+    assert (first.status, second.status) == ("failed", "completed")
+
+
 @pytest.mark.parametrize("steering", [None, "be brief"])
 def test_start_in_a_terminal_runs_a_cut_turn_once(server, monkeypatch, steering):
     """The animated status line once took a failed turn for a failed steering check."""
