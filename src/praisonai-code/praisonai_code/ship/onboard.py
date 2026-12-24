@@ -502,7 +502,7 @@ def format_readiness(report: ReadinessReport) -> str:
             matched_model = _PROVIDER_MODEL_MAP[secret_var]
             step = f"gh variable set OPENSHIP_MODEL --body {shlex.quote(matched_model)}"
             if report.workflow_model_retiring:
-                step += "   # gpt-4o-mini stops on Jan 14, 2027; skip if this variable names another model"
+                step += "   # gpt-4o-mini stops on Jan 14, 2027; skip if this repository or organization variable names another model"
             next_steps.append(step)
     if not report.ui_installed:
         next_steps.append('pip install "praisonai-code[ui]" && praisonai-code ship ui')

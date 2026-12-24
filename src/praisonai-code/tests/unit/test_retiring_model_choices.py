@@ -158,7 +158,7 @@ def test_ship_check_moves_an_earlier_workflow_off_the_retiring_default(tmp_path,
     advice = "gh variable set OPENSHIP_MODEL --body gpt-6-luna"
     text = onboard.format_readiness(report)
     assert (advice in text) is advised
-    assert ("skip if this variable names another model" in text) is advised
+    assert ("skip if this repository or organization variable names another model" in text) is advised
     assert workflow.read_text(encoding="utf-8") == content
 
     with patch.object(Path, "read_text", side_effect=PermissionError):

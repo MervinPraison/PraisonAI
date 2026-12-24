@@ -1039,7 +1039,9 @@ class CDPBrowserAgent:
         
         # Skip verification if LLM doesn't support vision
         model_lower = self.model.lower()
-        if not any(m in model_lower for m in ("gpt-4", "gpt-5", "gpt-6", "gemini", "claude", "vision")):
+        if _image_model(self.model) != self.model or not any(
+            m in model_lower for m in ("gpt-4", "gpt-5", "gpt-6", "gemini", "claude", "vision")
+        ):
             return {"success": True, "confidence": 0.5, "reason": "Vision not supported by model"}
         
         try:
@@ -1064,9 +1066,8 @@ Respond in this exact JSON format:
 {{"success": true/false, "confidence": 0.0-1.0, "reason": "brief explanation"}}"""
 
             from ._model_utils import completion_limit_kwargs
-            model = _image_model(self.model)
             response = completion(
-                model=model,
+                model=self.model,
                 messages=[
                     {
                         "role": "user",
@@ -1083,7 +1084,7 @@ Respond in this exact JSON format:
                         ],
                     }
                 ],
-                **completion_limit_kwargs(model, 200),
+                **completion_limit_kwargs(self.model, 200),
             )
             
             import json
