@@ -3349,7 +3349,7 @@ class ChatMixin:
             *self._extract_llm_usage(response, model=model), model=model)
 
     def _loop_usage_kwargs(self, *, sync_rate_limit=False, model=None):
-        """OpenAI-client route: agent hooks for the tool loop (usage F-07, retries, limiter, steering).
+        """OpenAI-client route: agent hooks for the tool loop (usage F-07, stop reason, retries, limiter, steering).
 
         The loop makes one billed request per tool round; the agent records the
         final response itself, so the loop reports only the calls before it.
@@ -3358,7 +3358,8 @@ class ChatMixin:
         if getattr(self, "_using_custom_llm", False):
             return {}
         model = model or self.llm
-        kwargs = {"usage_callback": self._reply_counter(model), "_followup_backoff": self._wait_for_followup}
+        kwargs = {"usage_callback": self._reply_counter(model), "_followup_backoff": self._wait_for_followup,
+                  "_on_stop_reason": partial(setattr, self, "_last_stop_reason")}
         if getattr(self, "_message_steering", None) is not None:
             kwargs["steering_drain"] = self._drain_steering_messages
 
@@ -7664,8 +7665,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Check if OpenAI client is available
                     if self._openai_client is None:
                         raise ValueError("OpenAI client is not initialized. Please provide OPENAI_API_KEY or use a custom LLM provider.")
-                    # The stream runs its own loop; drop what chat() left on the client.
-                    self._openai_client._last_stop_reason = "completed"
                     
                     # Format tools for OpenAI and let hooks/plugins inspect
                     # or rewrite the advertised definitions, exactly as the

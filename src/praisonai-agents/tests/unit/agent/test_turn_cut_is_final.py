@@ -82,6 +82,7 @@ def test_a_tool_whose_agent_ran_out_of_time_is_not_run_again(server, script, rou
     assert answer == "done"
     assert len(charged) == 1
     assert "timeout" in seen[0]
+    assert (source.last_stop_reason, target.last_stop_reason) == ("completed", "timeout")
 
 
 @routes

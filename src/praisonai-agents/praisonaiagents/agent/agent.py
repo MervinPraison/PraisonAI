@@ -3440,32 +3440,19 @@ Summary:"""
         LLM ``finish_reason``/refusal signal, ``"timeout"`` (the turn passed
         ``ExecutionConfig.max_execution_time`` or the ``run_autonomous``
         deadline), ``"planning_failed"`` (a planned turn failed), or ``"error"``. Lets CLI/CI callers
-        branch on the terminal reason instead of parsing a magic string. Reads
-        from whichever backend (OpenAI-native or LiteLLM) executed the last turn.
+        branch on the terminal reason instead of parsing a magic string.
         """
-        # OpenAI-native path records the finish-reason classification directly on
-        # the agent (see ``_extract_llm_response_content``); prefer it so a
-        # provider block/refusal isn't masked by a backend default of "completed".
+        # The OpenAI-native routes record their reason on the agent: agents share
+        # the client, whose own field may describe another agent's turn. Prefer it
+        # so a provider block/refusal isn't masked by a backend default of "completed".
         own = getattr(self, '_last_stop_reason', None)
         # Prefer a specific agent-owned provider block/refusal/truncation before
         # any backend fallback so a stale backend reason (e.g. ``max_steps``)
         # cannot mask the OpenAI-native classification recorded for this turn.
         if own and own != "completed":
             return own
-        # Read from the already-instantiated backends only. ``__openai_client``
-        # is the raw (name-mangled) attribute, never the lazy ``_openai_client``
-        # property, so this never triggers OpenAI client creation for
-        # LiteLLM-only agents.
-        for backend in (getattr(self, 'llm_instance', None),
-                        getattr(self, '_Agent__openai_client', None)):
-            if backend is None:
-                continue
-            reason = getattr(backend, '_last_stop_reason', None)
-            if reason and reason != "completed":
-                return reason
-        if own:
-            return own
-        return "completed"
+        reason = getattr(getattr(self, 'llm_instance', None), '_last_stop_reason', None)
+        return reason or own or "completed"
 
     @property
     def agent_id(self) -> str:
