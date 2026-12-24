@@ -3,6 +3,7 @@ import { isSchemaObject, toJsonSchema as convertSchema, toToolParameters } from 
 import { OpenAIService } from '../llm/openai';
 import { timerDelay } from '../utils/timers';
 import { Logger } from '../utils/logger';
+import { logErrorOnce } from '../utils/log-once';
 import type { ChatCompletionTool } from 'openai/resources/chat/completions';
 import type { DbAdapter, DbMessage, DbRun } from '../db/types';
 import type { LLMProvider } from '../llm/providers/types';
@@ -3626,7 +3627,7 @@ export class Agent {
       // A user-initiated abort is not a failure: distinguish 'cancelled'
       // from 'error' so a Stop button and a genuine crash aren't conflated.
       this.lastStopReason = turn.stopReason ??= abortSignal?.aborted ? 'cancelled' : 'error';
-      await Logger.error('Error in agent execution', error);
+      await logErrorOnce('Error in agent execution', error);
       throw error;
     }
   }
@@ -3813,7 +3814,7 @@ export class Agent {
       if (!options?.errorsAsNull) throw error;
       if (isTerminalChatError(error, signal ?? this.signal)) throw error;
       // Python calls display_error here; the failure must stay audible.
-      await Logger.error(`Error in LLM chat: ${error instanceof Error ? error.message : String(error)}`, error);
+      await logErrorOnce('Error in LLM chat', error);
       return null;
     }
   }

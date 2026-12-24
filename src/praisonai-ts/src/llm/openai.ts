@@ -1,6 +1,7 @@
 import OpenAI from 'openai';
 import { buildOpenAIClientOptions, resolveOpenAIApiKey, getEnv } from './openaiClientOptions';
 import { Logger } from '../utils/logger';
+import { logErrorOnce } from '../utils/log-once';
 import { checkModelRequest } from '../model-harness/guard';
 import { cancelledOr, tokenLimitError, untilFinished } from './answer-outcome';
 import type { ChatCompletionTool, ChatCompletionToolChoiceOption, ChatCompletionMessageParam, ChatCompletionReasoningEffort } from 'openai/resources/chat/completions';
@@ -463,8 +464,9 @@ export class OpenAIService {
             return response;
         } catch (error) {
             await Logger.stopSpinner(false);
-            await Logger.error('Error generating text', error);
-            throw cancelledOr(error, signal);
+            const failure = cancelledOr(error, signal);
+            await logErrorOnce('Error generating text', failure);
+            throw failure;
         }
     }
 
@@ -520,8 +522,9 @@ export class OpenAIService {
             return result;
         } catch (error) {
             await Logger.stopSpinner(false);
-            await Logger.error('Error generating chat response', error);
-            throw cancelledOr(error, signal);
+            const failure = cancelledOr(error, signal);
+            await logErrorOnce('Error generating chat response', failure);
+            throw failure;
         }
     }
 
@@ -621,8 +624,9 @@ export class OpenAIService {
 
             await Logger.debug('Stream completed successfully');
         } catch (error) {
-            await Logger.error('Error in text stream', error);
-            throw cancelledOr(error, signal);
+            const failure = cancelledOr(error, signal);
+            await logErrorOnce('Error in text stream', failure);
+            throw failure;
         }
     }
 
@@ -682,8 +686,9 @@ export class OpenAIService {
             await Logger.debug('Chat stream completed');
             return fullResponse;
         } catch (error) {
-            await Logger.error('Error in chat stream', error);
-            throw cancelledOr(error, signal);
+            const failure = cancelledOr(error, signal);
+            await logErrorOnce('Error in chat stream', failure);
+            throw failure;
         }
     }
 
@@ -804,8 +809,9 @@ export class OpenAIService {
             await Logger.debug('Chat stream with tools completed');
             return result;
         } catch (error) {
-            await Logger.error('Error in chat stream with tools', error);
-            throw cancelledOr(error, signal);
+            const failure = cancelledOr(error, signal);
+            await logErrorOnce('Error in chat stream with tools', failure);
+            throw failure;
         }
     }
 
@@ -859,7 +865,7 @@ export class OpenAIService {
             return response;
         } catch (error) {
             await Logger.stopSpinner(false);
-            await Logger.error('Error in chat completion', error);
+            await logErrorOnce('Error in chat completion', error);
             throw error;
         }
     }
