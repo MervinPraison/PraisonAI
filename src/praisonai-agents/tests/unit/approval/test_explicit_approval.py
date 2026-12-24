@@ -122,15 +122,23 @@ def test_plan_approval_needs_an_explicit_answer(answer, approved, is_async):
     ({"approved": "false"}, "failed"), ({}, "failed"),
 ])
 def test_workflow_manager_answer_is_read_explicitly(verdict, status, monkeypatch):
-    from praisonaiagents import Workflow
-    from praisonaiagents.llm import LLM
+    from praisonaiagents import Workflow, llm
 
-    monkeypatch.setattr(
-        LLM, "get_response",
-        lambda self, *args, **kwargs: json.dumps({**verdict, "reason": "checked"}))
+    reviewed = []
+
+    class Manager:
+        def __init__(self, model, verbose):
+            self.model = model
+
+        def get_response(self, *, prompt, system_prompt, output_json):
+            reviewed.append(self.model)
+            return json.dumps({**verdict, "reason": "checked"})
+
+    monkeypatch.setattr(llm, "LLM", Manager)
     workflow = Workflow(
         steps=[lambda context: "draft"], process="hierarchical", manager_llm="gpt-4o-mini")
     assert workflow.run("go")["status"] == status
+    assert reviewed == ["gpt-4o-mini"]
 
 
 class _UnclearBackend:
