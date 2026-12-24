@@ -314,6 +314,10 @@ def _stage_tool_turns(turns, messages, start, skipped_ids):
         turns.extend(results)
 
 
+# Claude models that think within a token budget. Newer ones think adaptively.
+_BUDGET_THINKING_CLAUDE = re.compile(r"claude-(?:3|(?:opus|sonnet|haiku)-4(?![-.][7-9]))")
+
+
 def _bind_tool_turns(response, turns):
     captured = _captured_tool_turns.get()
     if captured is not None:
@@ -3436,6 +3440,25 @@ Respond with ONLY a valid JSON tool call in this format:
                         count += 1
         return count
 
+    def _request_history(self, chat_history, options):
+        """Return the earlier turns to send with a request.
+
+        LiteLLM turns a Claude thinking budget off when a past tool call has no
+        thinking block, so such a request leaves the past tool exchanges out.
+        """
+        if not chat_history or not _BUDGET_THINKING_CLAUDE.search(self.model or ""):
+            return chat_history
+        thinking = options.get("thinking") or self.extra_settings.get("thinking")
+        if not thinking:
+            from ..thinking.effort import resolve_reasoning_params
+            effort = options.get("reasoning_effort", self.reasoning_effort)
+            thinking = resolve_reasoning_params(effort, self.model).get("thinking")
+        if (thinking or {}).get("type") != "enabled":
+            return chat_history
+        past = {call.get("id") for msg in chat_history for call in msg.get("tool_calls") or ()}
+        return [msg for msg in chat_history
+                if not msg.get("tool_calls") and (msg.get("role") != "tool" or msg.get("tool_call_id") not in past)]
+
     def _mark_history_prefix(
         self, messages: list, history_start: int, cache_control: dict, preserve_recent: int = 2
     ) -> None:
@@ -3452,6 +3475,9 @@ Respond with ONLY a valid JSON tool call in this format:
         if history_len <= preserve_recent:
             return
         boundary_index = len(messages) - preserve_recent - 1
+        # A stored tool call has no text to carry the marker.
+        while boundary_index > history_start and not messages[boundary_index].get("content"):
+            boundary_index -= 1
         if boundary_index <= history_start - 1:
             return
         # Respect the provider 4-breakpoint budget, accounting for any markers
@@ -3940,7 +3966,7 @@ Respond with ONLY a valid JSON tool call in this format:
             messages, original_prompt = self._build_messages(
                 prompt=prompt,
                 system_prompt=system_prompt,
-                chat_history=chat_history,
+                chat_history=self._request_history(chat_history, kwargs),
                 output_json=output_json,
                 output_pydantic=output_pydantic,
                 tools=formatted_tools,
@@ -5588,7 +5614,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             messages, original_prompt = self._build_messages(
                 prompt=prompt,
                 system_prompt=system_prompt,
-                chat_history=chat_history,
+                chat_history=self._request_history(chat_history, kwargs),
                 output_json=output_json,
                 output_pydantic=output_pydantic,
                 tools=formatted_tools,
@@ -6555,7 +6581,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             messages, original_prompt = self._build_messages(
                 prompt=prompt,
                 system_prompt=system_prompt,
-                chat_history=chat_history,
+                chat_history=self._request_history(chat_history, kwargs),
                 output_json=output_json,
                 output_pydantic=output_pydantic,
                 tools=formatted_tools,

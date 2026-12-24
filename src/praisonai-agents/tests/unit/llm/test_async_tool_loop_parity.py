@@ -167,7 +167,7 @@ async def test_chat_and_achat_two_tool_chain_parity(monkeypatch, tmp_path, strea
         assert async_recorder["streams"] and not any(async_recorder["streams"])
 
 
-def _agent_with_history(monkeypatch, tmp_path, responses=None, a_results=None, **options):
+def _agent_with_history(monkeypatch, tmp_path, responses=None, a_results=None, model="anthropic/claude-x", **options):
     from praisonaiagents.session import DefaultSessionStore
 
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
@@ -185,7 +185,7 @@ def _agent_with_history(monkeypatch, tmp_path, responses=None, a_results=None, *
         return 11
 
     agent = Agent(
-        name="test", model="anthropic/claude-x", tools=[step_a, step_b],
+        name="test", model=model, tools=[step_a, step_b],
         output="silent", api_key="test-key", **options,
     )
     agent._session_store = DefaultSessionStore(session_dir=str(tmp_path))
@@ -467,3 +467,50 @@ def test_empty_stream_after_a_tool_leaves_no_unanswered_prompt(monkeypatch, tmp_
     assert _collect(agent.iter_stream("Read A")) == ""
     assert executed == ["a"]
     assert agent.chat_history == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["chat", "achat", "iter_stream"])
+@pytest.mark.parametrize(("model", "thinking", "resent"), [
+    ("anthropic/claude-sonnet-4-5", {"reasoning_effort": "medium"}, False),
+    ("bedrock/us.anthropic.claude-3-7-sonnet-20250219-v1:0", {"reasoning_effort": "low"}, False),
+    ("anthropic/claude-sonnet-4-5", {}, True),
+    ("anthropic/claude-opus-4-7", {"reasoning_effort": "medium"}, True),
+    ("anthropic/claude-sonnet-5-6", {"reasoning_effort": "medium"}, True),
+])
+async def test_past_tool_calls_do_not_turn_a_thinking_budget_off(
+    monkeypatch, tmp_path, entry, model, thinking, resent,
+):
+    """LiteLLM drops the budget from a request whose last tool call has no thinking block."""
+    from litellm.utils import last_assistant_with_tool_calls_has_no_thinking_blocks
+
+    replies = iter([("", [_tool_call("step_a", "call_a")]), ("Done", []), ("Again", [])])
+    agent, requests, _ = _agent_with_history(monkeypatch, tmp_path, replies, model=model, **thinking)
+    for prompt in ("Read A", "And now?"):
+        if entry == "iter_stream":
+            _collect(agent.iter_stream(prompt))
+        elif entry == "achat":
+            await agent.achat(prompt, stream=False)
+        else:
+            agent.chat(prompt, stream=False)
+
+    assert len(requests) == 3
+    assert last_assistant_with_tool_calls_has_no_thinking_blocks(requests[2]) is resent
+    assert [m["role"] for m in requests[2] if m["role"] != "system"] == (
+        ["user", "assistant", "tool", "assistant", "user"] if resent else ["user", "assistant", "user"])
+    assert [m["role"] for m in agent._session_store.get_chat_history("tool-history")][:4] == [
+        "user", "assistant", "tool", "assistant"]
+
+
+def test_cache_breakpoint_skips_a_stored_tool_call(monkeypatch, tmp_path):
+    from praisonaiagents.config import CachingConfig
+
+    replies = iter([("", [_tool_call("step_a", "call_a")]), ("Done", []), ("Again", [])])
+    agent, requests, _ = _agent_with_history(
+        monkeypatch, tmp_path, replies, model="anthropic/claude-sonnet-4-5",
+        caching=CachingConfig(prompt_caching=True),
+    )
+    agent.chat("Read A", stream=False)
+    agent.chat("And now?", stream=False)
+    marked = [m for m in requests[2] if m["role"] != "system" and "cache_control" in str(m["content"])]
+    assert [(m["role"], m["content"][0]["text"]) for m in marked] == [("user", "Read A")]
