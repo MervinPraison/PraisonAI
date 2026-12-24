@@ -1,4 +1,6 @@
 /** The suite checks itself: the list matches real cases, and nothing gets out. */
+// First: it turns off the automatic fake of the openai package.
+import { isExpectFailure, LeftLocalhost } from './support';
 import { readdirSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -13,6 +15,17 @@ const source = readdirSync(__dirname)
 test('every known failure names one real case', () => {
   expect(knownFailures.filter((name) => source.split(`'${name}'`).length !== 2)).toEqual([]);
   expect(new Set(knownFailures).size).toBe(knownFailures.length);
+});
+
+test('a known failure may fail on an expect, never on a socket that left 127.0.0.1', () => {
+  let failed: unknown;
+  try {
+    expect(1).toBe(2);
+  } catch (error) {
+    failed = error;
+  }
+  expect(isExpectFailure(failed)).toBe(true);
+  expect(isExpectFailure(new LeftLocalhost('example.com:443'))).toBe(false);
 });
 
 test('no socket leaves 127.0.0.1', async () => {

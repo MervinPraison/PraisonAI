@@ -126,10 +126,10 @@ async function runCase(run: (context: CaseContext) => Promise<void>): Promise<Er
 }
 
 /** The socket was refused before it opened; the case still fails, whatever else it saw. */
-class LeftLocalhost extends Error {}
+export class LeftLocalhost extends Error {}
 
-const isExpectFailure = (error: any) =>
-  error instanceof LeftLocalhost ||
+/** What a known failure may fail on. `LeftLocalhost` is not here: leaving the machine is never expected. */
+export const isExpectFailure = (error: any) =>
   error?.matcherResult !== undefined ||
   error?.constructor?.name === 'JestAssertionError';
 
