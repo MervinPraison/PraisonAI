@@ -48,10 +48,12 @@ def _names(definitions):
 def _stub_model(monkeypatch, agent):
     """The model calls read_notes once if it is offered; returns the offered names."""
     offered = []
+    agent.sent_tools = sent = []
 
     def reply(**kwargs):
         names = _names(kwargs.get("tools"))
         offered.append(names)
+        sent.extend(kwargs.get("tools") or [])
         message = {"role": "assistant", "content": "done"}
         if "read_notes" in names and len(offered) == 1:
             message = {"role": "assistant", "content": "", "tool_calls": [{
@@ -85,6 +87,18 @@ async def test_server_in_list_is_offered_and_called(monkeypatch, agent, path):
     assert result == "done"
     call = agent.tools[0].runner.call_tool.call_args
     assert call.args[:2] == ("read_notes", {"topic": "tea"})
+    assert len(agent.sent_tools) == 4  # two tools in each of the two requests
+    assert all(set(definition) == {"type", "function"} for definition in agent.sent_tools)
+
+
+def test_private_markers_are_not_sent_and_stay_on_the_definition(agent):
+    marked = {"type": "function", "function": {"name": "f", "parameters": SCHEMA},
+              "__praisonai_deferrable__": True, "__praisonai_other__": 1}
+    hosted = {"type": "web_search", "__praisonai_other__": 1}
+    for tools in ([marked, hosted], [[marked, hosted]]):
+        sent = agent.llm_instance._format_tools_for_litellm(tools)
+        assert [set(definition) for definition in sent] == [{"type", "function"}, {"type"}]
+    assert marked["__praisonai_deferrable__"] is True
 
 
 def test_tools_the_server_adds_later_are_offered(agent):
