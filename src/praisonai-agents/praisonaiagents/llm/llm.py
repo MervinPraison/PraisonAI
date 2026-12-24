@@ -3246,8 +3246,16 @@ Respond with ONLY a valid JSON tool call in this format:
                 
         return False, None, iteration_count
 
+    def _failed_with_turn(self, result):
+        """Whether a tool reports an error once its turn is over: it was left behind or never started."""
+        if not (isinstance(result, dict) and result.get("error")):
+            return False
+        token = self._bound_cancel_token()
+        return token is not None and getattr(token, "is_set", lambda: False)()
+
     def _track_tool_result(self, skipped_ids, tool_result):
-        if getattr(tool_result, "error_kind", None) in ("cancelled", "capacity", "timeout"):
+        if getattr(tool_result, "error_kind", None) in ("cancelled", "capacity", "timeout") or (
+                self._failed_with_turn(getattr(tool_result, "result", None))):
             skipped_ids.add(tool_result.tool_call_id)
         elif getattr(tool_result, "deferred", None) is not None:
             skipped_ids.add(tool_result.tool_call_id)
@@ -3311,6 +3319,8 @@ Respond with ONLY a valid JSON tool call in this format:
         value passes through unchanged.
         """
         if type(result).__name__ != "DeferredToolResult":  # no import on the hot path
+            if self._failed_with_turn(result):
+                skipped_ids.add(tool_call_id)
             return result
         from types import SimpleNamespace
         self._track_tool_result(skipped_ids, SimpleNamespace(
@@ -5099,7 +5109,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                 raise
                             except Exception as tool_error:
                                 logger.warning(f"Tool '{function_name}' failed: {tool_error}")
-                                tool_result = {"error": str(tool_error)}
+                                tool_result = self._unwrap_deferred_result(
+                                    skipped_ids, {"error": str(tool_error)}, function_name, tool_call_id)
                             tool_call_count += 1  # Increment tool call counter for guardrails
                             # Guard against non-JSON-serializable results (datetime,
                             # set, bytes, custom objects) so a serialization failure
@@ -6427,7 +6438,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 tool_result = executed.result
                             else:
                                 tool_result = dispatch_tool(function_name, arguments, tool_call_id)
-                                if isinstance(tool_result, DeferredToolResult):
+                                if isinstance(tool_result, DeferredToolResult) or self._failed_with_turn(tool_result):
                                     skipped_ids.add(tool_call_id)
                             if is_ollama and _ollama_tool_result_is_successful(tool_result):
                                 self._record_ollama_tool_result(
