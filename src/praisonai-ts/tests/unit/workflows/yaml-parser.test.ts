@@ -272,4 +272,52 @@ steps:
     expect(errors.length).toBe(0);
     expect(workflow.stepCount).toBe(1);
   });
+
+  // The first step always outputs a long string, so these also check that
+  // `input` means the workflow's input and not the previous step's output.
+  it.each([
+    ['draft', 'completed', 'published'],
+    ['', 'skipped', undefined],
+  ])('should evaluate step conditions on the workflow input %p', async (input, status, published) => {
+    const definition = parseYAMLWorkflow(`
+name: conditional
+steps:
+  - name: research
+    type: tool
+    tool: search
+  - name: check
+    type: condition
+    condition: input.length > 0
+  - name: publish
+    type: agent
+    agent: writer
+    condition: input.length > 0
+`);
+    const { workflow } = createWorkflowFromYAML(
+      definition,
+      { writer: { chat: async () => 'published' } },
+      { search: () => 'search results' }
+    );
+
+    const { results, output } = await workflow.run(input);
+
+    expect(results.map(r => r.status)).toEqual(['completed', status, status]);
+    expect(output).toBe(published);
+  });
+
+  it('should not let a variable named input replace the workflow input', async () => {
+    const definition = parseYAMLWorkflow(`
+name: shadowed
+steps:
+  - name: publish
+    type: agent
+    agent: writer
+    condition: input.length > 0
+`);
+    const { workflow } = createWorkflowFromYAML(definition, { writer: { chat: async () => 'published' } }, {});
+
+    const { output } = await workflow.run('draft', { variables: { input: '' } });
+
+    expect(output).toBe('published');
+  });
 });
