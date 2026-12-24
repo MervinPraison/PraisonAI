@@ -3,6 +3,7 @@
  */
 
 import { BaseProvider } from './base';
+import { convertContent } from './image-parts';
 import type {
   ProviderConfig,
   GenerateTextOptions,
@@ -48,7 +49,7 @@ const STREAM_ERROR_STATUS: Record<string, number> = {
 
 interface AnthropicMessage {
   role: 'user' | 'assistant';
-  content: string | Array<{ type: string; text?: string; tool_use_id?: string; content?: string }>;
+  content: string | Array<{ type: string; text?: string; tool_use_id?: string; content?: string; source?: any }>;
 }
 
 interface AnthropicTool {
@@ -370,7 +371,14 @@ export class AnthropicProvider extends BaseProvider {
       } else {
         result.push({
           role: msg.role as 'user' | 'assistant',
-          content: msg.content || '',
+          content: Array.isArray(msg.content)
+            ? convertContent<any>(msg.content, (text) => ({ type: 'text', text }), (image) => ({
+                type: 'image',
+                source: 'url' in image
+                  ? { type: 'url', url: image.url }
+                  : { type: 'base64', media_type: image.mediaType, data: image.data },
+              }))
+            : msg.content || '',
         });
       }
     }

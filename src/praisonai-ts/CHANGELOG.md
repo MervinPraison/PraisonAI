@@ -55,9 +55,10 @@ upgrade.
   `ollama/llama3.2` work with a local server.
 - Google models accept `GOOGLE_API_KEY` or `GEMINI_API_KEY` with the AI SDK too.
 - `allowModelRequests(false)` blocks every model call, including embeddings,
-  images and audio.
+  images and audio. Mock model objects still answer.
 - Image analysis, video frames, transcription and speech reach the model and
-  return real results.
+  return real results. Claude and Gemini get pictures in their own format, also
+  without the `ai` package.
 - `generateText` with tools, the agent loop, the route handler and the dev tools
   work with current versions of the `ai` package.
 - `embed()`, `embedding()` and `embeddings()` from `praisonai` return vectors.

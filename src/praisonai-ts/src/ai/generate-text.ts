@@ -7,7 +7,7 @@
 
 import type { Message } from './types';
 import { requireAISDK } from './load-ai-sdk';
-import { checkModelRequest } from '../model-harness/guard';
+import { checkModelObject, checkModelRequest } from '../model-harness/guard';
 import { withDevTools } from './devtools';
 import {
   fromSDKResult,
@@ -242,6 +242,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
   const model = typeof options.model === 'string' 
     ? await resolveModel(options.model)
     : options.model;
+  if (typeof options.model !== 'string') checkModelObject(model);
 
   const result = await sdk.generateText({
     model: withDevTools(model, sdk),
@@ -304,6 +305,7 @@ export async function streamText(options: StreamTextOptions): Promise<StreamText
   const model = typeof options.model === 'string' 
     ? await resolveModel(options.model)
     : options.model;
+  if (typeof options.model !== 'string') checkModelObject(model);
 
   const result = sdk.streamText({
     model: withDevTools(model, sdk),

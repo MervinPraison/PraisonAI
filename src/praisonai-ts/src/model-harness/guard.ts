@@ -90,3 +90,13 @@ export function checkModelRequest(model?: string): void {
   if (modelRequestsAllowed()) return;
   throw new ModelRequestBlocked(model, describeCallSite());
 }
+
+/**
+ * The same check for an AI SDK model object. A mock passes: the ones from
+ * `ai/test` report the provider `mock-provider`, and a hand-written one may
+ * leave `provider` out or start it with mock, fake, test or scripted.
+ */
+export function checkModelObject(model: { provider?: string; modelId?: string }): void {
+  if (!model?.provider || /^(mock|fake|test|scripted)/i.test(model.provider)) return;
+  checkModelRequest(`${model.provider}/${model.modelId ?? 'unknown'}`);
+}

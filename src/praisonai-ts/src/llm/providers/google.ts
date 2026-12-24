@@ -3,6 +3,7 @@
  */
 
 import { BaseProvider } from './base';
+import { convertContent } from './image-parts';
 import type {
   ProviderConfig,
   GenerateTextOptions,
@@ -25,7 +26,7 @@ const BLOCKED_REASONS = new Set(['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITE
 
 interface GeminiContent {
   role: 'user' | 'model';
-  parts: Array<{ text?: string; thought?: boolean; functionCall?: any; functionResponse?: any; thoughtSignature?: string }>;
+  parts: Array<{ text?: string; thought?: boolean; functionCall?: any; functionResponse?: any; thoughtSignature?: string; inlineData?: any; fileData?: any }>;
 }
 
 interface GeminiUsageMetadata {
@@ -305,7 +306,9 @@ export class GoogleProvider extends BaseProvider {
       } else {
         result.push({
           role,
-          parts: [{ text: msg.content || '' }],
+          parts: convertContent<GeminiContent['parts'][number]>(msg.content, (text) => ({ text }), (image) => 'url' in image
+            ? { fileData: { mimeType: image.mediaType, fileUri: image.url } }
+            : { inlineData: { mimeType: image.mediaType, data: image.data } }),
         });
       }
     }

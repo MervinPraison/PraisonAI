@@ -115,7 +115,18 @@ describe('allowModelRequests(false)', () => {
     expect(request).not.toHaveBeenCalled();
   });
 
-  it('leaves a model object alone, since tests pass scripted ones', async () => {
+  it.each<[string, (options: any) => Promise<unknown>]>([
+    ['generateText', generateText],
+    ['streamText', streamText],
+  ])('blocks %s with a model object from a provider package', async (_name, call) => {
+    const { createOpenAI } = await import('@ai-sdk/openai');
+    const model: any = createOpenAI({ apiKey: 'test', baseURL: origin }).chat('gpt-x');
+    allowModelRequests(false);
+    await expect(call({ model, prompt: 'hi', maxRetries: 0 })).rejects.toBeInstanceOf(ModelRequestBlocked);
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it('leaves a mock model object alone, since tests pass scripted ones', async () => {
     const model: any = new MockLanguageModelV3({
       doGenerate: async () => ({
         content: [{ type: 'text', text: 'scripted' }],
