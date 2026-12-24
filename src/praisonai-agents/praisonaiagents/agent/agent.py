@@ -5943,7 +5943,9 @@ Answer:"""
     def _knowledge_scope(self) -> Dict[str, Any]:
         """Return the ``user_id``/``agent_id`` filter for knowledge reads and writes.
 
-        - A ``Knowledge`` instance passed in is shared by all agents of a user.
+        - A ``Knowledge`` instance passed in is shared by all agents of a user,
+          except that an agent with entries under its own ``agent_id`` there
+          reads just those.
         - ``knowledge=[...]`` sources belong to the agent. They are kept under a
           key derived from its name and source list, which is stable across
           restarts (``self.agent_id`` is new for every ``Agent``).
@@ -5959,9 +5961,25 @@ Answer:"""
             source_ids = sorted(Agent._knowledge_source_id(s) for s in self._knowledge_sources)
             key = json.dumps([self.name, source_ids])
             partition = f"kb-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:32]}"
+        if not partition and self.knowledge is not None:
+            own = {**scope, "agent_id": self.agent_id}
+            if Agent._knowledge_items(self.knowledge, own, limit=1):
+                return own
         if partition:
             scope["agent_id"] = partition
         return scope
+
+    @staticmethod
+    def _knowledge_items(knowledge: Any, scope: Dict[str, Any], limit: int) -> list:
+        """List the entries of ``knowledge`` in ``scope``; empty when it cannot."""
+        try:
+            found = knowledge.memory.get_all(**scope, limit=limit)
+        except Exception as e:
+            logger.debug("Could not list stored knowledge: %s", e)
+            return []
+        # Adapters return a SearchResult, a {"results": [...]} dict or a plain list.
+        items = found.get("results") if isinstance(found, dict) else getattr(found, "results", found)
+        return items if isinstance(items, list) else []
 
     @staticmethod
     def _knowledge_source_id(knowledge_item: Any) -> str:
@@ -6017,14 +6035,7 @@ Answer:"""
     def _stored_knowledge_rows(self, scope: Dict[str, Any]) -> Dict[str, List[tuple]]:
         """``{source id: [(row id, source hash), ...]}`` for the rows in ``scope``."""
         rows: Dict[str, List[tuple]] = {}
-        try:
-            found = self.knowledge.memory.get_all(**scope, limit=1_000_000)
-        except Exception as e:
-            logger.debug("Could not list stored knowledge, indexing again: %s", e)
-            return rows
-        # Adapters return a SearchResult, a {"results": [...]} dict or a plain list.
-        items = found.get("results") if isinstance(found, dict) else getattr(found, "results", found)
-        for item in items or []:
+        for item in Agent._knowledge_items(self.knowledge, scope, limit=1_000_000):
             get = item.get if isinstance(item, dict) else lambda key, _item=item: getattr(_item, key, None)
             metadata = get("metadata") or {}
             source_id = metadata.get("knowledge_source")

@@ -231,6 +231,22 @@ def test_shared_instance_works_when_the_agent_has_no_user_id(db_path):
     assert "nine" in _context(agent, "office")
 
 
+def test_agents_with_their_own_entries_in_a_shared_instance_stay_apart(db_path):
+    kb = Knowledge(config={"vector_store": {"provider": "sqlite", "config": {"db_path": str(db_path)}}})
+    hr, support, other = (
+        Agent(name=name, instructions="x", knowledge=kb, output="silent") for name in ("HR", "Support", "Other")
+    )
+    kb.store("The salary band is nine.", user_id=hr.user_id, agent_id=hr.agent_id)
+    kb.store("The salary faq is public.", user_id=support.user_id, agent_id=support.agent_id)
+
+    for use_rag in (False, True):
+        assert "band" in _context(hr, "salary", use_rag)
+        assert "faq" in _context(support, "salary", use_rag)
+        assert "band" not in _context(support, "salary", use_rag)
+        assert "band" in _context(other, "salary", use_rag)
+    assert "band" not in support.retrieve("salary").context
+
+
 def test_partly_indexed_file_is_indexed_again(db_path, tmp_path, monkeypatch):
     doc = tmp_path / "guide.md"
     doc.write_text("\n\n".join(f"Section {i} covers topic number {i} in detail." for i in range(40)))
