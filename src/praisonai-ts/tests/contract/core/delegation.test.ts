@@ -38,7 +38,9 @@ contractCase('A handoff obeys its time limit', async ({ serve, agent }) => {
   );
   const handoff = new sdk.Handoff({ agent: agent(server, specialist), timeoutSeconds: 0.05 } as any);
   const result = await outcome(agent(server, { handoffs: [handoff] }).chat('hello'));
+  expect(result.status).not.toBe('waiting');
   expect(result.value ?? '').not.toContain('late answer');
+  expect(mentions([result.value, result.error], 'timed out')).toBe(true);
 });
 
 contractCase('A handoff calls its callbacks', async ({ serve, agent }) => {
@@ -59,7 +61,7 @@ contractCase('Agents that hand off in a circle are stopped', async ({ serve, age
   const second: any = agent(server, { name: 'Second' });
   const first = agent(server, { name: 'First', handoffs: [second] });
   second.attachHandoffs([first]);
-  await outcome(first.chat('hello'));
+  expect((await outcome(first.chat('hello'))).status).not.toBe('waiting');
   expect(server.requests.length).toBeLessThan(limit);
 });
 
