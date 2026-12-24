@@ -94,6 +94,29 @@ def test_deny_rule_may_use_any_spelling(tmp_path, workspace, pattern, path):
     assert denied(run(agent, {"filepath": path.format(ws=workspace)}))
 
 
+@pytest.mark.parametrize("pattern", ["read:{alias}/main.py", "read:{alias}/*", "read:~/main.py"])
+def test_restricting_rule_may_name_a_symlinked_directory(tmp_path, workspace, monkeypatch, pattern):
+    alias = tmp_path / "alias"
+    alias.symlink_to(workspace)
+    monkeypatch.setenv("HOME", str(alias))
+    agent = make(tmp_path, {pattern.format(alias=alias): "deny"})
+    assert denied(run(agent, {"filepath": "main.py"}))
+
+
+@pytest.mark.parametrize("from_env", [False, True])
+def test_paths_are_resolved_in_the_tool_workspace(tmp_path, workspace, monkeypatch, from_env):
+    from types import SimpleNamespace
+
+    monkeypatch.chdir(tmp_path)
+    agent = make(tmp_path, {f"read:{workspace}/main.py": "deny"}, named("read_file", "filepath"))
+    if from_env:
+        monkeypatch.setenv("PRAISONAI_WORKSPACE", str(workspace))
+    else:
+        agent._workspace = SimpleNamespace(root=workspace)
+    assert denied(run(agent, {"filepath": "main.py"}))
+    assert run(agent, {"filepath": "link.txt"}).get("approval_denied")
+
+
 @pytest.mark.parametrize("key", ["filepath", "filepath=", " FilePath ", "FILEPATH"])
 def test_argument_names_are_read_as_dispatch_reads_them(tmp_path, key):
     assert denied(run(make(tmp_path, {"read:*.env": "deny"}), {key: ".env"}))
@@ -114,6 +137,7 @@ def test_all_path_arguments_are_checked(tmp_path):
     ("grep_search", {"pattern": "V", "directory": ".", "include": "*.env"}),
     ("grep_search", {"pattern": "V", "search_path": ".env"}),
     ("search_files", {"directory": ".env", "pattern": "V"}),
+    ("search_files", {"directory": ".", "pattern": "V", "file_pattern": "*.env"}),
     ("ast_grep_search", {"pattern": "V", "lang": "python", "path": ".env"}),
     ("ast_grep_scan", {"path": ".env"}),
     ("get_file_info", {"filepath": ".env"}),
@@ -225,6 +249,13 @@ def test_one_time_approval_is_used_once(tmp_path):
     assert manager.resolve_read_action([".env"]) == PermissionAction.ASK
 
 
+def test_one_time_approval_covers_a_symlink_and_its_destination(tmp_path):
+    manager = PermissionManager(storage_dir=str(tmp_path / "perm"))
+    manager.approve("read:link.txt", True)
+    assert manager.resolve_read_action(["link.txt"]) == PermissionAction.ALLOW
+    assert manager.resolve_read_action(["link.txt"]) == PermissionAction.ASK
+
+
 def test_session_grant_covers_the_path_only(tmp_path):
     backend = Backend(approved=True, scope="session")
     agent = make(tmp_path, {"bash:git *": "allow"}, backend=backend)
@@ -272,6 +303,14 @@ def test_code_mode_applies_rules_to_positional_and_keyword_calls(tmp_path, monke
     assert call_from_code(approving, monkeypatch, *args, **kwargs) == "VALUE"
     assert call_from_code(approving, monkeypatch, "main.py") == "VALUE"
     assert len(approving._approval_backend.requests) == 1
+
+
+def test_code_mode_uses_a_one_time_approval_once(tmp_path, monkeypatch):
+    agent = make(tmp_path, {})
+    agent._permission_manager.approve("read:.env", True)
+    assert call_from_code(agent, monkeypatch, ".env") == "VALUE"
+    with pytest.raises(PermissionError):
+        call_from_code(agent, monkeypatch, ".env")
 
 
 def test_agent_without_rules_never_resolves_paths(monkeypatch):

@@ -8,6 +8,7 @@ with doom loop detection.
 import fnmatch
 import json
 import re
+from dataclasses import replace
 from praisonaiagents._logging import get_logger
 import os
 import threading
@@ -814,6 +815,7 @@ class PermissionManager:
         contents: bool = True,
         call_targets: tuple = (),
         consume: bool = True,
+        root: Optional[str] = None,
     ) -> Optional[PermissionAction]:
         """Return the action that approvals, rules and the secret default give a read.
 
@@ -830,16 +832,19 @@ class PermissionManager:
             call_targets: Tool-name targets of the call. A saved approval for one
                 answers an ask, and rules matching one are left to the caller.
             consume: Whether a matching one-time approval is used up.
+            root: Directory the tool resolves relative paths against, when it is
+                not the current directory.
         """
         from ..tools.path_safety import path_spellings
 
         agent = agent_name or self.agent_name
         prefixes = self._READ_PREFIXES if read_file else ("read:",)
         files = []
+        used: List[PersistentApproval] = []
         for path in paths:
             try:
-                files += [(path, f) for root in dict.fromkeys((self.workspace_root, os.getcwd()))
-                          if root for f in path_spellings(path, root)]
+                files += [(path, f) for base in dict.fromkeys((root, self.workspace_root, os.getcwd()))
+                          if base for f in path_spellings(path, base)]
             except (OSError, ValueError):  # not a usable path on this system
                 files.append((path, [path]))
         with self._lock:
@@ -848,10 +853,13 @@ class PermissionManager:
             found = {
                 self._read_action(
                     [p + f for p in prefixes for f in forms], [p + path for p in prefixes],
-                    contents and any(is_secret_path(f) for f in forms), agent, consume, call_targets,
+                    contents and any(is_secret_path(f) for f in forms), agent, used, call_targets,
                 )
                 for path, forms in files
             }
+            # Dropped only now: one approval covers every spelling of this call.
+            if consume or PermissionAction.DENY in found:
+                self._approvals = [a for a in self._approvals if a not in used]
             if PermissionAction.DENY in found:
                 return PermissionAction.DENY
             if PermissionAction.ASK in found and not any(
@@ -860,18 +868,21 @@ class PermissionManager:
                 return PermissionAction.ASK
             return PermissionAction.ALLOW if found - {None} else None
 
-    def _read_action(self, targets, raw, secret, agent, consume, call_targets) -> Optional[PermissionAction]:
+    def _read_action(self, targets, raw, secret, agent, used, call_targets) -> Optional[PermissionAction]:
         """First matching approval or rule for one file, else the secret default."""
         def _hit(item, allows, *args):
             # The unresolved text may contain ``..``, so a glob over it can only
             # restrict; an allow needs the resolved form or the literal text.
-            return any(item.matches(t, *args) for t in targets) or any(
-                item.matches(t, *args) for t in raw if not allows or item.pattern == t)
+            if any(item.matches(t, *args) for t in targets) or any(
+                    item.matches(t, *args) for t in raw if not allows or item.pattern == t):
+                return True
+            resolved = item if allows else self._resolve_rule_directory(item)
+            return resolved is not item and any(resolved.matches(t, *args) for t in targets)
 
-        for approval in list(self._approvals):
+        for approval in self._approvals:
             if _hit(approval, approval.approved, agent):
-                if approval.scope == "once" and (consume or not approval.approved):
-                    self._approvals.remove(approval)
+                if approval.scope == "once":
+                    used.append(approval)
                 return PermissionAction.ALLOW if approval.approved else PermissionAction.DENY
         for rule in self._rules:
             if rule.agent_name and agent and rule.agent_name != agent:
@@ -886,6 +897,21 @@ class PermissionManager:
             if _hit(rule, allows):
                 return rule.action
         return PermissionAction.ASK if secret else None
+
+    @staticmethod
+    def _resolve_rule_directory(item):
+        """Return *item* with symlinks resolved in the directory its pattern starts with.
+
+        Only absolute and ``~`` patterns change; the part from the first
+        wildcard on is kept as written.
+        """
+        prefix, sep, path = item.pattern.partition(":")
+        path = os.path.expanduser(path)
+        if getattr(item, "is_regex", False) or not os.path.isabs(path):
+            return item
+        directory = os.path.dirname(re.split(r"[*?\[]", path, maxsplit=1)[0])
+        return replace(
+            item, pattern=prefix + sep + os.path.realpath(directory) + path[len(directory):])
 
     def check_path_boundary(
         self, path: str, agent_name: Optional[str] = None

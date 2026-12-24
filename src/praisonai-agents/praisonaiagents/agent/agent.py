@@ -3545,9 +3545,7 @@ Summary:"""
                     if isinstance(deny, dict):
                         return deny.get("error", "denied by permission policy"), arguments
                     # A read that needs approval asks here too, as on the direct path.
-                    if self._permission_manager_read_action(
-                        name, arguments, consume=False
-                    ) == PermissionAction.ASK:
+                    if self._permission_manager_read_action(name, arguments) == PermissionAction.ASK:
                         decision = self._resolve_approval_decision(name, arguments)
                         if decision.approved is not True:
                             return decision.reason or "approval denied", arguments

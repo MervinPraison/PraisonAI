@@ -142,7 +142,7 @@ def read_tool_paths(
     if isinstance(skill, str):
         paths = [os.path.join(skill, p) for p in paths]
     if tool_name in READ_CONTENT_TOOLS:  # ``grep(path=".", glob="*.env")``
-        for key in ("glob", "include"):
+        for key in ("glob", "include", "file_pattern"):
             name = args.get(key)
             if isinstance(name, str) and name and not name.startswith("!"):
                 paths += [os.path.join(p, name) for p in paths]

@@ -3231,6 +3231,8 @@ class ToolExecutionMixin:
             call_targets=(function_name, f"tool:{function_name}",
                           build_call_target(function_name, arguments)),
             consume=consume,
+            root=getattr(getattr(self, "_workspace", None), "root", None)
+            or os.environ.get("PRAISONAI_WORKSPACE"),
         )
 
     def _permission_manager_requires_approval(self, function_name, arguments=None, consume=True) -> bool:
