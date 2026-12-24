@@ -10,29 +10,85 @@ import { supportsRunScope, withRunScope } from '../agent/run-scope';
 import { DEFAULT_MAX_PARALLEL_WORKERS } from './patterns';
 import type { WorkflowContext } from './index';
 
-/** The conversation each agent has had inside one fork. */
-const conversations = new WeakMap<WorkflowContext, Map<object, any[]>>();
+/** The conversations agents have inside one iteration or branch. */
+interface Fork {
+  histories: Map<object, any[]>;
+  /** The agents that siblings use too. The others carry on with the conversation outside this fork. Default: every agent. */
+  shared?: ReadonlySet<object>;
+  parent?: Fork;
+}
+
+/** Keyed by the fork's context, or by the options that hand a fork to a nested flow. */
+const forks = new WeakMap<object, Fork>();
+const agentsOfTasks = new WeakMap<object, object>();
 
 /**
- * One agent turn of a step. Inside a fork the agent continues that fork's
- * conversation, so items running at the same time do not read each other
- * (Python: `Agent._fork_history`).
+ * One agent turn of a step. An agent that several items or branches use at the
+ * same time continues its fork's conversation, so they do not read each other
+ * (Python: `Agent._fork_history`). The turn is still saved with the agent's session.
  */
-export async function chatInScope(agent: any, prompt: string, context: WorkflowContext): Promise<any> {
-  const forked = conversations.get(context);
-  if (!forked || !supportsRunScope(agent)) return agent.chat(prompt);
-  let history = forked.get(agent);
-  if (!history) forked.set(agent, (history = agent.getHistory() as any[]));
-  const response = await agent.chat(prompt, undefined, undefined, withRunScope(undefined, { history: [...history] }));
+export async function chatInScope(agent: any, prompt: string, context?: WorkflowContext): Promise<any> {
+  let fork = context && forks.get(context);
+  while (fork?.shared && !fork.shared.has(agent)) fork = fork.parent;
+  if (!fork || !supportsRunScope(agent)) return agent.chat(prompt);
+
+  let history = fork.histories.get(agent);
+  if (!history) {
+    let outer = fork.parent;
+    while (outer && !outer.histories.has(agent)) outer = outer.parent;
+    if (!outer) await agent.initDbSession();
+    history = [...(outer?.histories.get(agent) ?? agent.getHistory())];
+    fork.histories.set(agent, history);
+  }
+  const response = await agent.chat(prompt, undefined, undefined, withRunScope(undefined, { history: [...history], branch: true }));
   history.push({ role: 'user', content: prompt }, { role: 'assistant', content: response });
   return response;
+}
+
+/** Note which agent a step made by `AgentFlow.agent()` runs, for {@link sharedAgents}. */
+export function noteStepAgent(step: object, agent: object): void {
+  agentsOfTasks.set(step, agent);
+}
+
+/** Every agent a step runs on, including inside nested patterns (Python: `_step_agents`). */
+function stepAgents(step: any, found = new Set<object>(), seen = new Set<object>()): Set<object> {
+  if (!step || typeof step !== 'object' || seen.has(step)) return found;
+  seen.add(step);
+  if (typeof step.chat === 'function') return found.add(step);
+  const agent = agentsOfTasks.get(step);
+  if (agent) return found.add(agent);
+  const children = Array.isArray(step) ? step : [
+    step.step, step.steps, step.thenSteps, step.elseSteps, step.default, step.workflow, ...Object.values(step.routes ?? {}),
+  ];
+  for (const child of children) stepAgents(child, found, seen);
+  return found;
+}
+
+/** The agents that more than one of `branches` runs on. */
+export function sharedAgents(branches: readonly unknown[]): Set<object> {
+  const used = new Set<object>();
+  const shared = new Set<object>();
+  for (const branch of branches) {
+    const agents = stepAgents(branch);
+    for (const agent of agents) if (used.has(agent)) shared.add(agent);
+    for (const agent of agents) used.add(agent);
+  }
+  return shared;
+}
+
+/** Let what runs on `to` continue the conversations of `from`. */
+export function shareFork(from: object, to: object): void {
+  const fork = forks.get(from);
+  if (fork) forks.set(to, fork);
 }
 
 /**
  * A context of its own for one iteration or branch. The copy is one level deep:
  * an object or list stored in the context stays the same object in every copy.
+ *
+ * @param shared - the agents that need a conversation of their own in here. Default: every agent.
  */
-export function forkContext(parent: WorkflowContext): WorkflowContext {
+export function forkContext(parent: WorkflowContext, shared?: ReadonlySet<object>): WorkflowContext {
   const stepResults = new Map(parent.stepResults);
   const metadata = { ...parent.metadata };
   const fork: WorkflowContext = {
@@ -42,8 +98,7 @@ export function forkContext(parent: WorkflowContext): WorkflowContext {
     get: <T = any>(stepName: string) => stepResults.get(stepName)?.output as T | undefined,
     set: (key: string, value: any) => { metadata[key] = value; },
   };
-  const inherited = [...(conversations.get(parent) ?? [])];
-  conversations.set(fork, new Map(inherited.map(([agent, history]) => [agent, [...history]])));
+  forks.set(fork, { histories: new Map(), shared, parent: forks.get(parent) });
   return fork;
 }
 

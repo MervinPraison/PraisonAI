@@ -2707,7 +2707,8 @@ export class Agent {
     onEvent: ((event: AgentEvent) => void) | undefined,
     options?: AgentChatOptions,
   ): Promise<string> {
-    if (runScopeOf(options)) return this.runTurn(prompt, previousResult, onToken, signal, onEvent, options);
+    const scope = runScopeOf(options);
+    if (scope && !scope.branch) return this.runTurn(prompt, previousResult, onToken, signal, onEvent, options);
     await this.initDbSession();
     const persist = this.dbAdapter !== undefined && this.autoPersist;
     if (persist) await this.persistMessage('user', prompt);
@@ -2716,7 +2717,7 @@ export class Agent {
     // user message goes into history only AFTER the call — pushing it first
     // sent every prompt to the model twice.
     const response = await this.runTurn(prompt, previousResult, onToken, signal, onEvent, options);
-    this.messages.push({ role: 'user', content: prompt }, { role: 'assistant', content: response });
+    if (!scope) this.messages.push({ role: 'user', content: prompt }, { role: 'assistant', content: response });
 
     if (persist) await this.persistMessage('assistant', response);
     return response;
@@ -3844,7 +3845,8 @@ export class Agent {
     options?: AgentChatCallOptions,
   ): Promise<string> {
     // Not this agent's conversation: its cached answers do not apply either.
-    if (runScopeOf(options)) return this.runTurn(prompt, previousResult, undefined, signal, undefined, options);
+    const scope = runScopeOf(options);
+    if (scope && !scope.branch) return this.runTurn(prompt, previousResult, undefined, signal, undefined, options);
     // Lazy init: restore history on first chat (like Python SDK)
     await this.initDbSession();
     

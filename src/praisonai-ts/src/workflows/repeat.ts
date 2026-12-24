@@ -31,6 +31,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { chatInScope } from './loop-scope';
 import type { WorkflowContext } from './index';
 import { timerDelay } from '../utils/timers';
 
@@ -120,7 +121,7 @@ export class Repeat<TStep = any> {
 
         // If step has a chat method (Agent-like)
         if (this.step && typeof (this.step as any).chat === 'function') {
-            return await (this.step as any).chat(prompt);
+            return await chatInScope(this.step, prompt, context);
         }
 
         // If step has an execute method (Task-like)

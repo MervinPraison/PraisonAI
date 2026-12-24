@@ -25,7 +25,7 @@ type EventListener = (...args: any[]) => void;
  * the Node `events` builtin and remains bundleable for browser/webview targets.
  */
 class SimpleEventEmitter {
-  private listeners = new Map<string, EventListener[]>();
+  protected listeners = new Map<string, EventListener[]>();
 
   on(event: string, listener: EventListener): this {
     const existing = this.listeners.get(event);
@@ -201,6 +201,12 @@ export class ApprovalManager extends SimpleEventEmitter {
   constructor(options?: { defaultTimeout?: number }) {
     super();
     this.defaultTimeout = options?.defaultTimeout ?? 5 * 60 * 1000; // 5 minutes
+  }
+
+  /** @internal False when nothing is set up to answer, so a request would only wait for its timeout. */
+  get canAnswer(): boolean {
+    return this.handlers.length + this.autoApprovePatterns.length + this.autoDenyPatterns.length > 0
+      || this.listeners.has('approval-request');
   }
 
   /**

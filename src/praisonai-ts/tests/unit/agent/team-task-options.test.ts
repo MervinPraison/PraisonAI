@@ -9,6 +9,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { Agent, AgentTeam, Task, type TeamTask } from '../../../src/index';
+import { ApprovalManager, getApprovalManager, setApprovalManager } from '../../../src/ai/tool-approval';
 import { Logger } from '../../../src/utils/logger';
 
 let server: TeamModelServer;
@@ -120,6 +121,15 @@ describe('guardrails', () => {
     expect(server.seen[2].all).toContain('it does not rhyme');
   });
 
+  it("asks the judge of a written rule at the agent's own endpoint", async () => {
+    answer = (request) => (request.all.includes('Must rhyme') ? '{"score": 1, "passed": true}' : 'draft');
+    process.env.OPENAI_BASE_URL = 'http://127.0.0.1:9/v1';
+    const own = new Agent({ name: 'W', instructions: 'W', llm: 'gpt-4o-mini', baseURL: server.url, apiKey: 'own', verbose: false, stream: false });
+    const team = new AgentTeam({ tasks: [{ description: 'Write.', agent: own, guardrails: 'Must rhyme', maxRetries: 1 }], ...quiet });
+    expect(await team.start()).toEqual(['draft']);
+    expect(server.seen.map((request) => request.model)).toEqual(['gpt-4o-mini', 'gpt-4o-mini']);
+  });
+
   it('stops the run after a task that never passed, unless a later task opted in', async () => {
     const build = (over: object) => new AgentTeam({
       tasks: [
@@ -157,6 +167,75 @@ describe('guardrails', () => {
       process, ...quiet,
     });
     expect(await team.start()).toEqual(['good']);
+  });
+});
+
+describe('humanInput', () => {
+  const manager = getApprovalManager();
+  afterEach(() => setApprovalManager(manager));
+  const review = (verdict: (output: string) => boolean, asked: string[] = []) => {
+    const person = new ApprovalManager();
+    person.onApprovalRequest(async (request) => {
+      const { output } = request.input as { output: string };
+      asked.push(`${request.reason} ${output}`);
+      return verdict(output);
+    });
+    setApprovalManager(person);
+    return asked;
+  };
+  const team = (over: object = {}) => new AgentTeam({
+    tasks: [
+      { name: 'reply', description: 'Draft.', agent: agent('W'), humanInput: true, humanReviewPrompt: 'Send?', ...over },
+      { name: 'send', description: 'Send.', agent: agent('S') },
+    ],
+    ...quiet,
+  });
+
+  it('the next task runs only after a person accepted the answer', async () => {
+    const asked = review((output) => output !== 'answer1');
+    expect(await team().start()).toEqual(['answer2', 'answer3']);
+    expect(asked).toEqual(['Send? answer1', 'Send? answer2']);
+    expect(prompts()[1]).toContain('a reviewer rejected this output');
+  });
+
+  it('an answer nobody accepts ends the run', async () => {
+    review(() => false);
+    expect(await team({ maxRetries: 2 }).start()).toEqual(['', '']);
+    expect(prompts().every((prompt) => prompt.startsWith('Draft.'))).toBe(true);
+    expect(String(errors.mock.calls[0][0])).toContain('its reviewer rejected all 2 answers');
+  });
+
+  it('is asked for every item a task loops over', async () => {
+    const asked = review(() => true);
+    await new AgentTeam({
+      tasks: [{ name: 'r', description: 'Draft {{who}}.', agent: agent('W'), humanInput: true, loopOver: 'people', loopVar: 'who' }],
+      variables: { people: ['ada', 'bob'] }, ...quiet,
+    }).start();
+    expect(asked.map((line) => line.split(' ').pop())).toEqual(['answer1', 'answer2']);
+  });
+
+  it('is refused, not left waiting, when nobody can answer', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    setApprovalManager(new ApprovalManager());
+    expect(await team({ maxRetries: 1 }).start()).toEqual(['', '']);
+  });
+
+  it('a person sees only answers the guardrail accepted', async () => {
+    const asked = review(() => true);
+    await team({ guardrails: (o: { raw: string }) => (o.raw === 'answer1' ? [false, 'no'] : [true, 'checked']) }).start();
+    expect(asked).toEqual(['Send? checked']);
+  });
+});
+
+describe('shouldRun', () => {
+  it('a task that says no is not sent to the model, and the run goes on', async () => {
+    let wanted = false;
+    const skipped: TeamTask = new Task({ name: 'a', description: 'A.', agent: agent('A'), shouldRun: () => wanted });
+    const team = new AgentTeam({ tasks: [skipped, { description: 'B.', agent: agent('B') }], ...quiet });
+    expect(await team.start()).toEqual(['', 'answer1']);
+    expect(skipped.status).toBe('completed');
+    wanted = true;
+    expect(await team.start()).toEqual(['answer2', 'answer3']);
   });
 });
 

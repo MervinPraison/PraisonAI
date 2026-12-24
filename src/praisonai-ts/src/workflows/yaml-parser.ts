@@ -6,6 +6,7 @@
 import { AgentFlow, Task, TaskConfig, type WorkflowContext } from './index';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 import * as path from 'path';
+import { chatInScope, noteStepAgent } from './loop-scope';
 
 export interface YAMLWorkflowDefinition {
   name: string;
@@ -164,9 +165,9 @@ function createStepConfig(
         errors.push(`Step ${name}: agent '${agent}' not found`);
         return null;
       }
-      execute = async (input: any) => {
+      execute = async (input: any, context: WorkflowContext) => {
         if (typeof agentInstance.chat === 'function') {
-          return agentInstance.chat(typeof input === 'string' ? input : JSON.stringify(input));
+          return chatInScope(agentInstance, typeof input === 'string' ? input : JSON.stringify(input), context);
         }
         return agentInstance(input);
       };
@@ -988,19 +989,21 @@ export class YAMLWorkflowParser {
     const outputVariable: string | undefined = stepData.output_variable ?? undefined;
     const outputFile: string | undefined = stepData.output_file ?? undefined;
 
-    return new Task({
+    const task = new Task({
       name: stepData.name ?? agent.name ?? agentId,
       execute: async (input: any, context: WorkflowContext) => {
         const prompt = action
           ? substituteWorkflowVariables(action, context.metadata, input, context.input)
           : typeof input === 'string' ? input : JSON.stringify(input);
-        return agent.chat(prompt);
+        return chatInScope(agent, prompt, context);
       },
       onError: skipOnFailure ? 'skip' : (maxRetries && maxRetries > 0 ? 'retry' : 'fail'),
       maxRetries,
       execution: retryDelay !== undefined ? { retryDelay } : undefined,
       output: outputVariable || outputFile ? { outputVariable, outputFile } : undefined,
     });
+    noteStepAgent(task, agent);
+    return task;
   }
 
   private requireAgent(agentId: string): AgentLikeStep {

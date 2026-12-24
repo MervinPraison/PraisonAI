@@ -28,13 +28,29 @@ function readVerdict(value: unknown): [boolean, unknown] {
     return [false, 'Guardrail validation error: a guardrail must return [passed, valueOrReason]'];
 }
 
+/** The model that judges a written rule: a name, or the agent's own way to ask its model. */
+export interface GuardrailJudge {
+    model?: string;
+    complete?: (prompt: string) => Promise<string>;
+}
+
+/** Ask with the agent's own model client, so its key and endpoint apply to the judge too. */
+export function judgeOf(agent: any): GuardrailJudge {
+    return {
+        model: agent?.getModel?.(),
+        complete: typeof agent?.completeOnce === 'function'
+            ? (prompt) => agent.completeOnce([{ role: 'user', content: prompt }])
+            : undefined,
+    };
+}
+
 /**
  * Judge `output` with the task's guardrail.
  *
  * @param judge - the model for a string guardrail. Without it a string cannot
  *   be judged and passes, which only happens when a caller runs it by hand.
  */
-export async function runTaskGuardrail(task: Task, output: TaskOutput, judge?: { model?: string }): Promise<[boolean, unknown]> {
+export async function runTaskGuardrail(task: Task, output: TaskOutput, judge?: GuardrailJudge): Promise<[boolean, unknown]> {
     const { guardrail } = task;
     if (typeof guardrail === 'function') {
         try {
@@ -48,7 +64,7 @@ export async function runTaskGuardrail(task: Task, output: TaskOutput, judge?: {
     }
     if (typeof guardrail !== 'string' || !judge) return [true, output];
     const { LLMGuardrail } = await import('../../guardrails/llm-guardrail');
-    const result = await new LLMGuardrail({ name: task.name ?? 'task', criteria: guardrail, llm: judge.model }).check(output.raw);
+    const result = await new LLMGuardrail({ name: task.name ?? 'task', criteria: guardrail, llm: judge.model, complete: judge.complete }).check(output.raw);
     return result.status === 'passed' ? [true, output] : [false, result.reasoning || result.message || REJECTED];
 }
 
@@ -58,13 +74,35 @@ export interface CheckedOutput {
     rejection?: string;
 }
 
+/** True when a task's answer has to be accepted before it counts. */
+export function needsCheck(task: Task): boolean {
+    return task.guardrail !== undefined || task.humanInput;
+}
+
+/**
+ * Run the task's guardrail, then ask a person when the task has `humanInput`
+ * (Python: `_apply_human_review`, which only sees answers that passed the guardrail).
+ * The shared approval manager asks; when nothing answers there, the terminal does.
+ */
+export async function checkTaskOutput(task: Task, output: TaskOutput, judge: GuardrailJudge): Promise<CheckedOutput> {
+    const checked = await applyGuardrail(task, output, judge);
+    if (checked.rejection !== undefined || !task.humanInput) return checked;
+    const [{ reviewTaskOutput }, { getApprovalManager }, { createDefaultApprovalManager }] = await Promise.all([
+        import('../task-review'), import('../../ai/tool-approval'), import('../features/approval-gate'),
+    ]);
+    const shared = getApprovalManager();
+    const approvalManager = shared.canAnswer === false ? createDefaultApprovalManager() : shared;
+    const { approved, reason } = await reviewTaskOutput(task, checked.output.raw, { approvalManager });
+    return approved ? checked : { output: checked.output, rejection: reason ?? REJECTED };
+}
+
 /**
  * Run the task's guardrail and apply a replacement it returned. A replacement
  * for a task that asked for structured output has to parse too.
  */
-export async function checkTaskOutput(task: Task, output: TaskOutput, model?: string): Promise<CheckedOutput> {
+async function applyGuardrail(task: Task, output: TaskOutput, judge: GuardrailJudge): Promise<CheckedOutput> {
     const original = output.raw;
-    const [ok, payload] = await task.runGuardrail(output, { model });
+    const [ok, payload] = await task.runGuardrail(output, judge);
     if (!ok) return { output, rejection: String(payload) };
 
     if (typeof payload === 'string') output.raw = payload;
