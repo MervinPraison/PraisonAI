@@ -206,7 +206,9 @@ impl<W: Wire> Driver<W> {
         loop {
             let failure = match send(body.clone()).await {
                 Err(LlmFailure {
-                    code: Some(code), ..
+                    code: Some(code),
+                    no_retry: false,
+                    ..
                 }) if may_send_again
                     && W::SENT_ONCE_MORE.contains(&code.as_str())
                     && !deadline.left().is_zero() =>

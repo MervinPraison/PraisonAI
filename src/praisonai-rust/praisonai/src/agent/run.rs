@@ -170,7 +170,8 @@ impl Engine {
             }
             if let Err(problem) = schema.validate(answer, false) {
                 let shown = self.shown_problem(schema, answer, &problem);
-                if retries >= self.controls.output_guardrails.max_retries() {
+                let is_last = output.lock().iterations >= self.config.max_iterations;
+                if is_last || retries >= self.controls.output_guardrails.max_retries() {
                     return Err(self.invalid_output(shown, answer, output));
                 }
                 output.lock().guardrail_failures.push(shown);

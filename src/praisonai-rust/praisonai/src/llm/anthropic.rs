@@ -68,7 +68,7 @@ const MAX_TOKENS_STREAMED: u32 = 64_000;
 const MAX_TOKENS_WHOLE: u32 = 21_333;
 
 /// The key of ours in [`ToolCall::extra_content`].
-const EXTRA: &str = "anthropic";
+pub(super) const EXTRA: &str = "anthropic";
 
 /// The `stop_reason` of a reply that does not match the schema, which is rare.
 const SCHEMA_FAILED: &str = "schema_enforcement_failed";
@@ -258,12 +258,18 @@ fn tool_result(message: &Message) -> Value {
     result
 }
 
-/// Other providers' IDs can have characters that this API refuses.
+/// Other providers' IDs can have characters that this API refuses. Their codes
+/// are sent instead, so that different IDs stay different.
 fn wire_id(id: &str) -> String {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
-    id.chars()
-        .map(|c| if allowed(c) { c } else { '_' })
-        .collect()
+    let mut wire = String::with_capacity(id.len());
+    for c in id.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+            wire.push(c);
+        } else {
+            wire.push_str(&format!("_{:x}_", u32::from(c)));
+        }
+    }
+    wire
 }
 
 fn tool_use(call: &ToolCall) -> Result<Value, LlmFailure> {
@@ -417,10 +423,16 @@ struct Block {
 
 impl Block {
     fn new(index: Option<u64>, data: &Value) -> Self {
-        let input = data["input"].as_object().filter(|input| !input.is_empty());
+        // A stream starts with `{}`, and the input follows. Anything that is not
+        // an object is kept, so that the agent refuses the call.
+        let input = match &data["input"] {
+            Value::Null => String::new(),
+            Value::Object(input) if input.is_empty() => String::new(),
+            input => input.to_string(),
+        };
         Self {
             index,
-            input: input.map_or_else(String::new, |_| data["input"].to_string()),
+            input,
             data: data.clone(),
         }
     }
@@ -989,9 +1001,9 @@ mod tests {
         let expected = json!([
             {"role": "user", "content": [text("one"), text("two")]},
             {"role": "assistant", "content":
-                [call("a_1", "f", json!({"x": 1})), call("b", "g", json!({}))]},
+                [call("a_2e_1", "f", json!({"x": 1})), call("b", "g", json!({}))]},
             {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "a_1", "content": "ok"},
+                {"type": "tool_result", "tool_use_id": "a_2e_1", "content": "ok"},
                 {"type": "tool_result", "tool_use_id": "b"},
                 text("and"),
             ]},
@@ -1367,6 +1379,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn input_that_is_not_an_object_stays_visible() {
+        for (input, arguments) in [
+            (json!([1]), "[1]"),
+            (json!("x"), "\"x\""),
+            (json!({}), "{}"),
+            (json!(null), "{}"),
+        ] {
+            let body = reply(json!([call("a", "f", input)]), "tool_use");
+            let reply = Messages::read(body.to_string().as_bytes(), false).unwrap();
+            assert_eq!(reply.tool_calls[0].arguments(), arguments);
+        }
+    }
+
     #[tokio::test]
     async fn a_reply_that_misses_the_schema_is_asked_for_once_more() {
         let misses = || Answered::json(reply(json!([text("{")]), SCHEMA_FAILED));
@@ -1376,6 +1402,12 @@ mod tests {
         assert_eq!(chat(config(&server.base_url)).await.unwrap().content, "ok");
         let requests = server.requests();
         assert_eq!(requests[0].body, requests[1].body);
+
+        let body = reply(json!([text("{")]), SCHEMA_FAILED).to_string();
+        let gateway_says_no = Answered::new("200 OK", "x-should-retry: false\r\n", &body);
+        let server = TestServer::start([gateway_says_no, ok()]).await;
+        assert!(chat(config(&server.base_url)).await.is_err());
+        assert_eq!(server.requests().len(), 1);
 
         for (retries, attempts) in [(2, 2), (0, 1)] {
             let server = TestServer::start([misses(), misses(), ok()]).await;

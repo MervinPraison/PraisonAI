@@ -307,6 +307,20 @@ impl Wire for ChatCompletions {
                     call.remove("extra_content");
                 }
             }
+        } else {
+            // A gateway may have sent it, but not what our Claude provider noted.
+            for message in body["messages"].as_array_mut().into_iter().flatten() {
+                let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
+                for call in calls.into_iter().flatten().filter_map(Value::as_object_mut) {
+                    let extra = call.get_mut("extra_content").and_then(Value::as_object_mut);
+                    let noted = extra.is_some_and(|extra| {
+                        extra.remove(super::anthropic::EXTRA).is_some() && extra.is_empty()
+                    });
+                    if noted {
+                        call.remove("extra_content");
+                    }
+                }
+            }
         }
         Ok(body)
     }
@@ -1110,6 +1124,24 @@ mod tests {
             "https://generativelanguage.googleapis.com/v1beta/openai"
         ));
         assert!(!sent("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn thinking_of_claude_does_not_go_to_gateways() {
+        let google = json!({"google": {"thought_signature": "sig"}});
+        let claude = json!({"anthropic": {"content": [{"type": "thinking"}]}});
+        let mut both = google.clone();
+        both["anthropic"] = claude["anthropic"].clone();
+        for (extra, expected) in [(claude, None), (both, Some(&google))] {
+            let mut call = super::super::ToolCall::new("a", "f", "{}");
+            call.extra_content = Some(extra);
+            let mut asked = Message::assistant("");
+            asked.tool_calls = Some(vec![call]);
+            let config = LlmConfig::new("m").base_url("http://gateway.local/v1");
+            let body = prepare(config, &[asked]).body;
+            let call = &body["messages"][0]["tool_calls"][0];
+            assert_eq!(call.get("extra_content"), expected);
+        }
     }
 
     fn strict_schema() -> Value {

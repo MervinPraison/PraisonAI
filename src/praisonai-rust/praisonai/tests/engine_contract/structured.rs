@@ -185,6 +185,12 @@ async fn when_the_retries_are_used_up_the_error_holds_the_run() {
         assert_eq!(server.request_count(), 4);
         assert!(agent.history().await.unwrap().is_empty());
     }
+    // Without an iteration left there is no retry either.
+    let server = Server::script([Reply::text(BAD)]);
+    let agent = structured(&server).max_iterations(1).build().unwrap();
+    let (problem, run) = invalid(agent.execute("go").await);
+    assert!(problem.contains("/people"), "{problem}");
+    assert_eq!((run.content.as_str(), run.iterations), (BAD, 1));
     // Three by default.
     let server = Server::answering(|_| Reply::text("no"));
     let agent = structured(&server).build().unwrap();

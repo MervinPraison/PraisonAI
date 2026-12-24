@@ -127,6 +127,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         output::note(error.to_string()).await;
         return Ok(ExitCode::from(2));
     }
+    if output_schema.is_some() && command.is_none() && prompt.is_empty() {
+        let message = "--output-schema needs a prompt";
+        let error = Cli::command().error(ErrorKind::MissingRequiredArgument, message);
+        output::note(error.to_string()).await;
+        return Ok(ExitCode::from(2));
+    }
     match command {
         Some(Commands::Jobs {
             base_url,

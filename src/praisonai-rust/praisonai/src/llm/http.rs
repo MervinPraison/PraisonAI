@@ -151,13 +151,27 @@ impl Service {
         explicit: Option<&str>,
         env: impl Fn(&str) -> Option<String>,
     ) -> String {
-        let url = explicit
-            .map(str::to_string)
-            .into_iter()
+        let url = self.configured_url_with(explicit, env);
+        let url = url.unwrap_or_else(|| self.default_base_url.to_string());
+        url.trim().trim_end_matches('/').to_string()
+    }
+
+    /// Whether a base URL is set, in code or in the environment, even if it is
+    /// the default one.
+    pub fn has_base_url(&self, explicit: Option<&str>) -> bool {
+        let env = |name: &str| std::env::var(name).ok();
+        self.configured_url_with(explicit, env).is_some()
+    }
+
+    fn configured_url_with(
+        &self,
+        explicit: Option<&str>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        let explicit = explicit.map(str::to_string).into_iter();
+        explicit
             .chain(self.base_url_env.iter().filter_map(|name| env(name)))
             .find(|url| !url.trim().is_empty())
-            .unwrap_or_else(|| self.default_base_url.to_string());
-        url.trim().trim_end_matches('/').to_string()
     }
 
     /// The API key: the explicit one, also if it is blank (no key), else the one
@@ -357,6 +371,13 @@ mod tests {
         assert_eq!(from(None, env), "http://env.local/v1");
         assert_eq!(from(Some("  "), Some("")), DEFAULT_BASE_URL);
         assert_eq!(from(None, None), DEFAULT_BASE_URL);
+
+        let is_set = |env: Option<&'static str>| {
+            let url = OPENAI.configured_url_with(None, |_| env.map(str::to_string));
+            url.is_some()
+        };
+        assert!(is_set(Some(DEFAULT_BASE_URL)));
+        assert!(!is_set(Some(" ")) && !is_set(None));
     }
 
     #[test]

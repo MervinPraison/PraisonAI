@@ -62,6 +62,8 @@ impl OutputSchema {
 
     /// Say what is wrong with an answer, in words for the model.
     ///
+    /// Numbers are compared as they are read, as `f64` if they have a fraction:
+    /// whoever reads the answer as JSON gets the same rounded number.
     /// The words contain no part of the answer but names of properties, and with
     /// `hide_names` only names that are in the schema.
     pub(crate) fn validate(

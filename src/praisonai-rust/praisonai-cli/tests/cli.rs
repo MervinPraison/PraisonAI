@@ -291,6 +291,7 @@ async fn an_output_schema_gives_json_or_nothing_on_stdout() {
             2,
             "single prompt",
         ),
+        (&["--output-schema", file.path()], 2, "needs a prompt"),
     ] {
         let output = model.run(args).await;
         assert_eq!(

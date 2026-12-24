@@ -149,7 +149,8 @@ fn convert(root: &Value, schema: &Value, at: &str) -> Result<Value, LlmFailure> 
                 let parts = value.as_array().map_or(&[][..], Vec::as_slice);
                 let exclusive = parts.iter().enumerate().all(|(i, part)| {
                     let others = &parts[i + 1..];
-                    others.iter().all(|other| exclude(root, part, other))
+                    let excludes = |other| exclude(root, part, other, &mut HashSet::new());
+                    others.iter().all(excludes)
                 });
                 if !exclusive || fields.contains_key("anyOf") {
                     return error("oneOf is not supported. Use anyOf if several may match");
@@ -244,7 +245,7 @@ fn check_combined(root: &Value, schema: &Value, at: &str) -> Result<(), LlmFailu
     let parts = parts.into_iter().flatten().chain(referenced(root, schema));
     let groups = std::iter::once(own).chain(parts.map(|part| {
         let mut found = Vec::new();
-        find_objects(root, part, &mut found);
+        find_objects(root, part, &mut HashSet::new(), &mut found);
         found
     }));
     let groups: Vec<_> = groups.filter(|objects| !objects.is_empty()).collect();
@@ -254,16 +255,24 @@ fn check_combined(root: &Value, schema: &Value, at: &str) -> Result<(), LlmFailu
     Ok(())
 }
 
-/// All objects that `schema` can stand for. Ends, because references are not
-/// circular.
-fn find_objects<'a>(root: &'a Value, schema: &'a Value, found: &mut Vec<&'a Value>) {
+/// All objects that `schema` can stand for. Each part is visited once, however
+/// many references lead to it.
+fn find_objects<'a>(
+    root: &'a Value,
+    schema: &'a Value,
+    seen: &mut HashSet<*const Value>,
+    found: &mut Vec<&'a Value>,
+) {
+    if !seen.insert(schema) {
+        return;
+    }
     if is_object(schema) {
         found.push(schema);
     }
     let choices = ["anyOf", "allOf", "oneOf"].into_iter();
     let choices = choices.filter_map(|name| schema.get(name)?.as_array());
     for part in choices.flatten().chain(referenced(root, schema)) {
-        find_objects(root, part, found);
+        find_objects(root, part, seen, found);
     }
 }
 
@@ -298,8 +307,19 @@ fn types(schema: &Value) -> Vec<&str> {
 }
 
 /// Whether it is certain that no value matches both schemas.
-fn exclude(root: &Value, a: &Value, b: &Value) -> bool {
+///
+/// `seen` has the pairs that were looked at. They need no second look: one pair
+/// that excludes each other settles it for all that lead to it.
+fn exclude(
+    root: &Value,
+    a: &Value,
+    b: &Value,
+    seen: &mut HashSet<(*const Value, *const Value)>,
+) -> bool {
     let (a, b) = (target(root, a), target(root, b));
+    if !seen.insert((a, b)) {
+        return false;
+    }
     if let (Some(a), Some(b)) = (values(a), values(b)) {
         let same = |a: &Value, b: &Value| match (a.as_f64(), b.as_f64()) {
             (Some(a), Some(b)) => a == b,
@@ -322,7 +342,6 @@ fn exclude(root: &Value, a: &Value, b: &Value) -> bool {
         let keys = schema.get("required").and_then(Value::as_array);
         keys.is_some_and(|keys| keys.iter().any(|k| k == key))
     };
-    let properties = |schema: &'_ Value| schema.get("properties")?.as_object().cloned();
     let (Some(in_a), Some(in_b)) = (properties(a), properties(b)) else {
         return false;
     };
@@ -332,8 +351,12 @@ fn exclude(root: &Value, a: &Value, b: &Value) -> bool {
             let b_value = in_b
                 .get(key)
                 .filter(|_| required(a, key) && required(b, key));
-            b_value.is_some_and(|b_value| exclude(root, a_value, b_value))
+            b_value.is_some_and(|b_value| exclude(root, a_value, b_value, seen))
         })
+}
+
+fn properties(schema: &Value) -> Option<&Map<String, Value>> {
+    schema.get("properties")?.as_object()
 }
 
 /// The only values that a schema allows, if it lists them.
@@ -417,6 +440,32 @@ mod tests {
                             "additionalProperties": false}},
         });
         assert_eq!(for_claude(&schema).unwrap(), schema);
+    }
+
+    /// Each level refers twice to the next: 2^64 ways through few definitions.
+    #[test]
+    fn shared_references_are_followed_once() {
+        let levels = |name: &str, level: &dyn Fn(Value) -> Value| {
+            let mut defs = Map::new();
+            defs.insert(format!("{name}0"), json!({"type": "string"}));
+            for n in 1..=64 {
+                let below = json!({"$ref": format!("#/$defs/{name}{}", n - 1)});
+                defs.insert(format!("{name}{n}"), level(below));
+            }
+            defs
+        };
+        let choices = levels("S", &|below| json!({"anyOf": [below, below]}));
+        let schema = json!({"allOf": [{"$ref": "#/$defs/S64"}], "$defs": choices});
+        assert!(for_claude(&schema).is_ok());
+
+        let pair = |below: Value| {
+            json!({"type": "object", "properties": {"l": below, "r": below},
+                   "required": ["l", "r"], "additionalProperties": false})
+        };
+        let mut defs = levels("A", &pair);
+        defs.extend(levels("B", &pair));
+        let either = json!([{"$ref": "#/$defs/A64"}, {"$ref": "#/$defs/B64"}]);
+        refuses(json!({"oneOf": either, "$defs": defs}), "#/oneOf");
     }
 
     #[test]

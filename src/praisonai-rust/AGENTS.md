@@ -205,7 +205,7 @@ Rules of the loop:
 - A tool that is unknown, gets unusable arguments, fails, times out or panics is reported to the model; the run goes on.
 - History changes only when a run succeeds, and then by the whole turn. Dropping the future cancels the run.
 - More than `max_iterations` model calls (default 10) is `Error::MaxIterations`, which holds what was done.
-- With an output schema, answers are checked here even if the provider enforces it. A wrong one goes back to the model without running tools again; after `max_retries` of the output guardrails, or if it was cut off, the run fails with `Error::InvalidOutput`. Order: schema, guardrails, `AfterAgent` hooks, and the schema again if they changed the answer.
+- With an output schema, answers are checked here even if the provider enforces it. A wrong one goes back to the model, and calls that already ran are not repeated (the model can still ask for new ones, under the same controls); after `max_retries` of the output guardrails, on the last iteration, or if it was cut off, the run fails with `Error::InvalidOutput`. Order: schema, guardrails, `AfterAgent` hooks, and the schema again if they changed the answer.
 
 ### 4.2 AgentBuilder
 

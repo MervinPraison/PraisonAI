@@ -143,6 +143,7 @@ impl FailoverProvider {
     /// With a base URL, a profile is for an OpenAI-compatible server. Without
     /// one, `openai`, `anthropic` and `gemini` (or `google`) use their own APIs.
     /// Any other provider needs a base URL, so that its key is not sent to OpenAI.
+    /// `OPENAI_BASE_URL` is for `openai` profiles only, for the same reason.
     pub fn from_profiles(manager: FailoverManager, base: LlmConfig) -> Result<Self> {
         let mut named: Vec<(String, Arc<dyn LlmProvider>)> = Vec::new();
         for profile in manager.list_profiles() {
@@ -441,10 +442,18 @@ impl LlmProvider for FailoverProvider {
         })))
     }
 
-    /// Whether all providers do: any of them may have to answer.
+    /// Whether all providers do that are not disabled: any of them may have to
+    /// answer.
     fn supports_output_schema(&self, request: &LlmRequest<'_>) -> bool {
+        let is_disabled = |name: &str| {
+            let manager = lock(&self.manager);
+            let profile = manager.get_profile(name);
+            profile.is_some_and(|profile| profile.status == ProviderStatus::Disabled)
+        };
         let mut providers = self.providers.iter();
-        providers.all(|(_, provider)| provider.supports_output_schema(request))
+        providers.all(|(name, provider)| {
+            is_disabled(name) || provider.supports_output_schema(request)
+        })
     }
 
     /// The model of the first provider, whichever one answers.
@@ -877,5 +886,17 @@ mod tests {
         ));
         assert!(mixed.respond_events(request).await.is_err());
         assert_eq!((server.requests().len(), mock.requests().len()), (4, 0));
+
+        // A disabled provider never answers, so it does not matter.
+        let mut manager = FailoverManager::new(config());
+        let mut unused = AuthProfile::new("claude", "anthropic", "k").model("claude-opus-5-6");
+        unused.status = ProviderStatus::Disabled;
+        manager.add_profile(unused);
+        let used = AuthProfile::new("gpt", "openai", "k");
+        manager.add_profile(used.base_url(&server.base_url));
+        let pool = FailoverProvider::from_profiles(manager, LlmConfig::new("m")).unwrap();
+        let schema = json!({"type": "object", "properties": {"n": {"minimum": 1}}});
+        let schema = OutputSchema::new("any", schema);
+        assert!(pool.supports_output_schema(&request.with_output(&schema)));
     }
 }

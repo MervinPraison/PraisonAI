@@ -215,6 +215,10 @@ impl Wire for GenerateContent {
                 reply.apply(whole)?;
             }
         }
+        if !reply.is_done() {
+            let why = "the reply has no finishReason, so it may be only a part";
+            return Err(invalid(why));
+        }
         reply.complete()
     }
 }
@@ -737,6 +741,17 @@ mod tests {
         json!({"candidates": [{
             "content": {"role": "model", "parts": parts}, "finishReason": reason, "index": 0,
         }]})
+    }
+
+    #[test]
+    fn a_reply_without_a_finish_reason_runs_no_calls() {
+        let part = json!({"functionCall": {"name": "pay", "args": {}}});
+        let chunk = json!({"candidates": [{"content": {"role": "model", "parts": [part]}}]});
+        for body in [chunk.clone(), json!([chunk])] {
+            let failure = GenerateContent::read(body.to_string().as_bytes(), false).unwrap_err();
+            assert_eq!(failure.kind, LlmErrorKind::InvalidResponse);
+            assert!(failure.message.contains("finishReason"), "{failure:?}");
+        }
     }
 
     fn call(id: &str, name: &str, extra_content: Option<Value>) -> ToolCall {

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::http::{resolve_base_url, DEFAULT_BASE_URL};
+use super::http::OPENAI;
 use super::{AnthropicProvider, GeminiProvider, LlmConfig, LlmProvider, OpenAiProvider};
 
 /// The provider for `config`, as an [`Agent`](crate::Agent) picks it.
@@ -15,7 +15,7 @@ use super::{AnthropicProvider, GeminiProvider, LlmConfig, LlmProvider, OpenAiPro
 /// An explicit `api_key` goes to the vendor that the prefix names, whoever
 /// issued it: change both together.
 pub fn provider_for(config: LlmConfig) -> Arc<dyn LlmProvider> {
-    let has_server = has_base_url(&config) || resolve_base_url(None) != DEFAULT_BASE_URL;
+    let has_server = OPENAI.has_base_url(config.base_url.as_deref());
     route(config, has_server)
 }
 
