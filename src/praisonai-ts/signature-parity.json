@@ -1818,7 +1818,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5043",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5044",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [

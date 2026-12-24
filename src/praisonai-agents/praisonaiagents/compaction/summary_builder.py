@@ -28,9 +28,10 @@ from .config import SUMMARY_TEMPLATE
 
 # Match file/path-like tokens so they can be surfaced verbatim in the
 # "Relevant Files / Paths" section (absolute/relative paths and dotted module
-# names with a recognisable extension).
+# names with a recognisable extension). Relative paths start only at the first
+# character of a token, so a long token is read once.
 _PATH_RE = re.compile(
-    r"(?:/[^\s'\"`]+|(?:[\w.-]+/)+[\w.-]+|[\w./-]+\.[A-Za-z0-9]{1,6})"
+    r"(?:/[^\s'\"`]+|(?<![\w./-])(?:(?:[\w.-]+/)+[\w.-]+|[\w./-]+\.[A-Za-z0-9]{1,6}))"
 )
 
 _MAX_ITEMS = 12
@@ -142,9 +143,7 @@ class DefaultSummaryBuilder:
 
             # Harvest file/path tokens verbatim from every turn.
             if body:
-                for match in _PATH_RE.findall(body):
-                    if match not in files:
-                        files.append(match)
+                files.extend(_PATH_RE.findall(body))
 
         # The most recent user turn (if different) is what's in progress.
         latest = ""
@@ -175,8 +174,4 @@ class DefaultSummaryBuilder:
         if not items:
             return "(none)"
         # De-duplicate while preserving order, then cap.
-        seen: List[str] = []
-        for item in items:
-            if item not in seen:
-                seen.append(item)
-        return "\n".join(f"- {item}" for item in seen[:_MAX_ITEMS])
+        return "\n".join(f"- {item}" for item in list(dict.fromkeys(items))[:_MAX_ITEMS])
