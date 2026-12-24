@@ -587,8 +587,12 @@ class CallbackBackend:
             # An ``async def`` callback returns a coroutine, which is always truthy.
             # Await it so the callback's own answer decides; deny if it cannot finish.
             from .utils import run_coroutine_safely
+
+            async def await_answer(answer):
+                return await answer
+
             try:
-                result = run_coroutine_safely(result, timeout=timeout)
+                result = run_coroutine_safely(await_answer(result), timeout=timeout)
             except Exception as e:  # noqa: BLE001 — fail closed
                 logger.debug("Async approval callback failed: %s", e)
                 return ApprovalDecision(approved=False, reason="Approval callback failed")

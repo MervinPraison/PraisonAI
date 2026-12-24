@@ -397,7 +397,7 @@ class SafeEditPipeline:
         An async approval_callback runs on a separate event loop while this call
         blocks. From async code, call it with asyncio.to_thread, so that the
         caller's own loop stays free while the callback waits.
-        
+
         Args:
             file_path: Path to file
             new_content: New content

@@ -141,6 +141,10 @@ def test_gateway_resolve_requires_explicit_approval(monkeypatch, tmp_path, reque
     assert granted.approved is True and granted.allow_always is True
     assert granted.scope_to_args is False
 
-    _, unclear = _resolve_over_http(
-        monkeypatch, tmp_path, {"approved": True, "allow_always": True, "scope_to_args": "maybe"})
-    assert unclear.scope_to_args is True  # never widened by a value we cannot read
+    for scope_value in ("maybe", None, [], {}):
+        status, unclear = _resolve_over_http(
+            monkeypatch, tmp_path,
+            {"approved": True, "allow_always": True, "scope_to_args": scope_value},
+        )
+        assert status == 200
+        assert unclear.scope_to_args is True

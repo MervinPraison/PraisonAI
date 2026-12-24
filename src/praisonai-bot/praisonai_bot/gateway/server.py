@@ -2664,7 +2664,7 @@ class WebSocketGateway:
                 allow_always=approved and explicit_approval(body.get("allow_always", False)),
                 scope_to_agent=explicit_flag(body.get("scope_to_agent", True), True),
                 # An unrecognised value keeps the grant narrow.
-                scope_to_args=explicit_flag(body.get("scope_to_args") or False, True),
+                scope_to_args=explicit_flag(body.get("scope_to_args", False), True),
                 resolver=_resolve_operator_identity(request),
             )
 

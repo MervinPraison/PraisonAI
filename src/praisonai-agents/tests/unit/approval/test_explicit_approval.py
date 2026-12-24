@@ -55,6 +55,21 @@ def test_callback_backend_awaits_async_answer(answer):
     assert backend.request_approval_sync(request).approved is answer
 
 
+@pytest.mark.parametrize("timeout", [None, 1.0])
+def test_callback_backend_awaits_custom_approval_answer(timeout):
+    class ApprovalAnswer:
+        def __await__(self):
+            async def decide():
+                return True
+
+            return decide().__await__()
+
+    backend = CallbackBackend(lambda *args: ApprovalAnswer())
+    request = ApprovalRequest(tool_name="review", arguments={}, risk_level="high")
+
+    assert backend.request_approval_sync(request, timeout=timeout).approved is True
+
+
 @pytest.mark.parametrize("is_async", [False, True])
 def test_registry_needs_explicit_approval_from_custom_decision_object(is_async, monkeypatch):
     """A backend may return its own decision object, which is never coerced."""
