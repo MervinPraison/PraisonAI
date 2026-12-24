@@ -264,6 +264,24 @@ describe('humanInput', () => {
     expect(String(errors.mock.calls[0][0])).toContain('nobody can review it');
   });
 
+  it('does not wait on rules that are about other tools', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const rules = new ApprovalManager({ defaultTimeout: 50 });
+    rules.addAutoApprove('read_file');
+    rules.addAutoDeny('delete_file');
+    setApprovalManager(rules);
+    expect(await team().start()).toEqual(['', '']);
+    expect(prompts()).toHaveLength(1);
+    expect(String(errors.mock.calls[0][0])).toContain('nobody can review it');
+  });
+
+  it('a rule about the task itself still answers', async () => {
+    const rules = new ApprovalManager({ defaultTimeout: 50 });
+    rules.addAutoApprove('task_output:reply');
+    setApprovalManager(rules);
+    expect(await team().start()).toEqual(['answer1', 'answer2']);
+  });
+
   it('a person sees only answers the guardrail accepted', async () => {
     const asked = review(() => true);
     await team({ guardrails: (o: { raw: string }) => (o.raw === 'answer1' ? [false, 'no'] : [true, 'checked']) }).start();

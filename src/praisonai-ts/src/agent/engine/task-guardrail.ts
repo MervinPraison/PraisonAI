@@ -91,14 +91,17 @@ export function needsCheck(task: Task): boolean {
 export async function checkTaskOutput(task: Task, output: TaskOutput, judge: GuardrailJudge): Promise<CheckedOutput> {
     const checked = await applyGuardrail(task, output, judge);
     if (checked.rejection !== undefined || !task.humanInput) return checked;
-    const [{ reviewTaskOutput }, { getApprovalManager }, { createDefaultApprovalManager }] = await Promise.all([
-        import('../task-review'), import('../../ai/tool-approval'), import('../features/approval-gate'),
+    const [{ reviewTaskOutput }, { createCLIApprovalPrompt }] = await Promise.all([
+        import('../task-review'), import('../../ai/tool-approval'),
     ]);
-    const shared = getApprovalManager();
-    const approvalManager = shared.canAnswer === false ? createDefaultApprovalManager() : shared;
-    const { approved, reason } = await reviewTaskOutput(task, checked.output.raw, { approvalManager });
+    let nobody = false;
+    const { approved, reason } = await reviewTaskOutput(task, checked.output.raw, {
+        fallback: (request, context) => {
+            nobody = !process.stdin?.isTTY;
+            return createCLIApprovalPrompt()(request, context);
+        },
+    });
     if (approved) return checked;
-    const nobody = shared.canAnswer === false && !process.stdin?.isTTY;
     return {
         output: checked.output,
         rejection: nobody ? 'nobody can review it: set an approval backend, or run in a terminal' : reason ?? REJECTED,
