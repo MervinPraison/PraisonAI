@@ -153,29 +153,19 @@ class RAG:
     def _resolve_retrieval_overrides(
         self, kwargs: Optional[Dict[str, Any]] = None
     ) -> tuple:
-        """Split ``top_k``/``rerank`` out of ``kwargs`` (avoid duplicate args)."""
+        """Split ``top_k``/``rerank`` out of ``kwargs`` (avoid duplicate args).
+
+        ``rerank`` stays ``None`` when omitted, so the backend keeps its own default.
+        """
         kw = dict(kwargs or {})
         top_k = kw.pop("top_k", None)
         rerank = kw.pop("rerank", None)
         eff_top_k = self.config.top_k if top_k is None else top_k
-        eff_rerank = self.config.rerank if rerank is None else rerank
-        return eff_top_k, eff_rerank, kw
+        return eff_top_k, rerank, kw
 
-    def _backend_rerank_configured(self) -> bool:
-        cfg = getattr(self.knowledge, "config", None)
-        backend = cfg.get("reranker") if isinstance(cfg, dict) else None
-        return bool(isinstance(backend, dict) and backend.get("provider"))
-
-    def _search_limit(self, want: int, rerank: Optional[bool]) -> Optional[int]:
-        """``limit`` for ``Knowledge.search`` — ``None`` = store/backend default."""
-        use_rerank = self.config.rerank if rerank is None else rerank
-        if not use_rerank:
-            return want
-        if self.reranker:
-            return want * 4
-        if self._backend_rerank_configured():
-            return None
-        return want
+    def _search_limit(self, want: int, rerank: Optional[bool]) -> int:
+        """``limit`` for ``Knowledge.search``: a wider pool when it is reranked."""
+        return want * 4 if self._reranked(rerank) else want
 
     def _retrieve(
         self,
@@ -211,7 +201,7 @@ class RAG:
 
         want = self.config.top_k if top_k is None else top_k
         candidates = self._search_limit(want, rerank)
-        if candidates is not None and search_kwargs.get("limit") is None:
+        if search_kwargs.get("limit") is None:
             search_kwargs["limit"] = candidates
 
         search_call = dict(
@@ -242,19 +232,19 @@ class RAG:
                     filtered.append(r)
             results = filtered
         
-        pool = candidates if candidates is not None else len(results)
-        return results[:pool]
+        return results[:candidates]
     
-    def _reranked(self, rerank: bool) -> bool:
-        """Whether a reranker actually ran: the local one, or a backend
-        reranker configured on the knowledge (e.g. mem0 with rerank_model)."""
-        if not rerank:
-            return False
-        if self.reranker:
+    def _reranked(self, rerank: Optional[bool]) -> bool:
+        """Whether a reranker runs for the caller's ``rerank`` (``None`` if
+        omitted): the local one, or a backend reranker configured on the
+        knowledge (e.g. mem0 with rerank_model), which has its own default."""
+        if self.reranker and (self.config.rerank if rerank is None else rerank):
             return True
         cfg = getattr(self.knowledge, "config", None)
         backend = cfg.get("reranker") if isinstance(cfg, dict) else None
-        return bool(isinstance(backend, dict) and backend.get("default_rerank") and backend.get("provider"))
+        if not isinstance(backend, dict) or not backend.get("provider"):
+            return False
+        return bool(backend.get("default_rerank") if rerank is None else rerank)
 
     def _rerank(
         self,
@@ -422,7 +412,6 @@ class RAG:
         # aretrieve() runs this in an executor, so concurrent calls on one RAG
         # would otherwise see (and permanently "restore") each other's values.
         eff_top_k = self.config.top_k if top_k is None else top_k
-        eff_rerank = self.config.rerank if rerank is None else rerank
         
         extra = dict(kwargs)
         extra.pop("top_k", None)
@@ -436,12 +425,12 @@ class RAG:
             run_id=run_id,
             filters=filters,
             top_k=eff_top_k,
-            rerank=eff_rerank,
+            rerank=rerank,
             **extra,
         )
         
         # 2. Rerank (optional)
-        results = self._rerank(query, results, rerank=eff_rerank, top_k=eff_top_k)
+        results = self._rerank(query, results, rerank=rerank, top_k=eff_top_k)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -460,7 +449,7 @@ class RAG:
                 "num_results": len(results),
                 "num_citations": len(citations),
                 "retrieval_strategy": self.config.retrieval_strategy.value,
-                "reranked": self._reranked(eff_rerank),
+                "reranked": self._reranked(rerank),
                 "top_k": eff_top_k,
             },
         )
@@ -519,7 +508,7 @@ class RAG:
             RAGResult with answer and citations
         """
         start_time = time.time()
-        eff_top_k, eff_rerank, llm_kwargs = self._resolve_retrieval_overrides(kwargs)
+        eff_top_k, rerank, llm_kwargs = self._resolve_retrieval_overrides(kwargs)
 
         # 1. Retrieve
         results = self._retrieve(
@@ -528,12 +517,12 @@ class RAG:
             agent_id=agent_id,
             run_id=run_id,
             top_k=eff_top_k,
-            rerank=eff_rerank,
+            rerank=rerank,
             **llm_kwargs,
         )
         
         # 2. Rerank (optional)
-        results = self._rerank(question, results, rerank=eff_rerank, top_k=eff_top_k)
+        results = self._rerank(question, results, rerank=rerank, top_k=eff_top_k)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -561,7 +550,7 @@ class RAG:
                 "num_results": len(results),
                 "num_citations": len(citations),
                 "retrieval_strategy": self.config.retrieval_strategy.value,
-                "reranked": self._reranked(self.config.rerank),
+                "reranked": self._reranked(rerank),
             },
         )
     
@@ -612,7 +601,7 @@ class RAG:
         Yields:
             Response tokens
         """
-        eff_top_k, eff_rerank, llm_kwargs = self._resolve_retrieval_overrides(kwargs)
+        eff_top_k, rerank, llm_kwargs = self._resolve_retrieval_overrides(kwargs)
 
         # 1. Retrieve
         results = self._retrieve(
@@ -621,12 +610,12 @@ class RAG:
             agent_id=agent_id,
             run_id=run_id,
             top_k=eff_top_k,
-            rerank=eff_rerank,
+            rerank=rerank,
             **llm_kwargs,
         )
         
         # 2. Rerank
-        results = self._rerank(question, results, rerank=eff_rerank, top_k=eff_top_k)
+        results = self._rerank(question, results, rerank=rerank, top_k=eff_top_k)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -680,7 +669,7 @@ class RAG:
         """
         import asyncio
 
-        eff_top_k, eff_rerank, llm_kwargs = self._resolve_retrieval_overrides(kwargs)
+        eff_top_k, rerank, llm_kwargs = self._resolve_retrieval_overrides(kwargs)
 
         def _retrieve_rerank():
             rows = self._retrieve(
@@ -689,11 +678,11 @@ class RAG:
                 agent_id=agent_id,
                 run_id=run_id,
                 top_k=eff_top_k,
-                rerank=eff_rerank,
+                rerank=rerank,
                 **llm_kwargs,
             )
             return self._rerank(
-                question, rows, rerank=eff_rerank, top_k=eff_top_k
+                question, rows, rerank=rerank, top_k=eff_top_k
             )
 
         results = await asyncio.to_thread(_retrieve_rerank)
@@ -746,7 +735,7 @@ class RAG:
         
         Useful for retrieval-only workflows.
         """
-        eff_top_k, eff_rerank, search_kwargs = self._resolve_retrieval_overrides(kwargs)
+        eff_top_k, rerank, search_kwargs = self._resolve_retrieval_overrides(kwargs)
 
         results = self._retrieve(
             query=question,
@@ -754,8 +743,8 @@ class RAG:
             agent_id=agent_id,
             run_id=run_id,
             top_k=eff_top_k,
-            rerank=eff_rerank,
+            rerank=rerank,
             **search_kwargs,
         )
-        results = self._rerank(question, results, rerank=eff_rerank, top_k=eff_top_k)
+        results = self._rerank(question, results, rerank=rerank, top_k=eff_top_k)
         return self._format_citations(results)

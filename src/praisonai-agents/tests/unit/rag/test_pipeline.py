@@ -2,6 +2,8 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 
 class TestDefaultCitationFormatter:
     """Tests for DefaultCitationFormatter."""
@@ -224,7 +226,41 @@ class TestRAGPipeline:
         rag._retrieve("q", rerank=False)
         assert mock_knowledge.search.call_args.kwargs.get("rerank") is False
 
-    def test_backend_rerank_does_not_cap_limit_to_top_k(self):
+    @staticmethod
+    def _backend_rerank_rag(default_rerank, llm=None):
+        from praisonaiagents.rag.pipeline import RAG
+        from praisonaiagents.rag.models import RAGConfig
+
+        knowledge = MagicMock()
+        knowledge.search.return_value = [
+            {"text": f"r{i}", "score": 0.9, "metadata": {}} for i in range(40)
+        ]
+        knowledge.config = {
+            "reranker": {"provider": "cohere", "default_rerank": default_rerank},
+        }
+        return RAG(knowledge=knowledge, config=RAGConfig(top_k=5), llm=llm), knowledge
+
+    @pytest.mark.parametrize("method", ["query", "retrieve", "get_citations", "stream"])
+    def test_omitted_rerank_keeps_the_backend_default(self, method):
+        rag, knowledge = self._backend_rerank_rag(True, llm=MagicMock())
+        result = getattr(rag, method)("q")
+        if method == "stream":
+            list(result)
+        assert "rerank" not in knowledge.search.call_args.kwargs
+        assert knowledge.search.call_args.kwargs["limit"] == 20
+        if method in ("query", "retrieve"):
+            assert result.metadata["reranked"] is True
+            assert result.metadata["num_results"] == 5
+
+    @pytest.mark.parametrize("method", ["query", "retrieve"])
+    @pytest.mark.parametrize("rerank", [True, False])
+    def test_metadata_follows_a_per_call_rerank(self, method, rerank):
+        rag, knowledge = self._backend_rerank_rag(not rerank, llm=MagicMock())
+        result = getattr(rag, method)("q", rerank=rerank)
+        assert knowledge.search.call_args.kwargs["rerank"] is rerank
+        assert result.metadata["reranked"] is rerank
+
+    def test_backend_rerank_requests_a_wider_pool(self):
         from praisonaiagents.rag.pipeline import RAG
         from praisonaiagents.rag.models import RAGConfig
 
@@ -236,7 +272,7 @@ class TestRAGPipeline:
 
         rag = RAG(knowledge=mock_knowledge, config=RAGConfig(top_k=5, rerank=True))
         rag._retrieve("q", top_k=5, rerank=True)
-        assert "limit" not in mock_knowledge.search.call_args.kwargs
+        assert mock_knowledge.search.call_args.kwargs["limit"] == 20
     
     def test_rag_build_prompt(self):
         """Test RAG prompt building."""

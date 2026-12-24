@@ -18,7 +18,7 @@ def test_rag_top_k_over_sqlite_store_default(tmp_path: Path, top_k: int, expecte
         {
             "vector_store": {
                 "provider": "sqlite",
-                "config": {"path": str(db)},
+                "config": {"db_path": str(db)},
             }
         }
     )
@@ -32,3 +32,4 @@ def test_rag_top_k_over_sqlite_store_default(tmp_path: Path, top_k: int, expecte
 
     assert pack.metadata["top_k"] == top_k
     assert pack.metadata["num_results"] == expected
+    assert db.exists()
