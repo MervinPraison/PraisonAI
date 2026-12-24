@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import inspect
 import json
@@ -603,6 +604,16 @@ async def abegin_durable_run(agent: Any, prompt: str):
 
 def end_durable_run(token) -> None:
     if token is not None:
+        _active_durable_run.reset(token)
+
+
+@contextlib.contextmanager
+def bind_durable_run(context: DurableRunContext):
+    """Make ``context`` the active run within this block."""
+    token = _active_durable_run.set(context)
+    try:
+        yield
+    finally:
         _active_durable_run.reset(token)
 
 

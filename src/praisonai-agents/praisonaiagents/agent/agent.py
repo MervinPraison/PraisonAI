@@ -33,6 +33,7 @@ from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
 from ..goal.loop import GoalLoopMixin
+from ..llm.error_classifier import is_hook_failure
 from ..llm.model_providers import DEFAULT_MODEL
 
 # Module-level logger for thread safety errors and debugging
@@ -6201,27 +6202,34 @@ Answer:"""
             # build a coroutine object (never running its body), which then
             # crashes GuardrailResult.from_tuple and is misreported as a
             # validation failure.
-            if asyncio.iscoroutinefunction(self._guardrail_fn):
-                from ..utils.async_bridge import run_coroutine_from_any_context
-                result = run_coroutine_from_any_context(self._guardrail_fn(task_output))
-            else:
-                result = self._guardrail_fn(task_output)
+            with self._bind_model_middleware() as model_hooks:
+                if asyncio.iscoroutinefunction(self._guardrail_fn):
+                    from ..utils.async_bridge import run_coroutine_from_any_context
+                    result = run_coroutine_from_any_context(self._guardrail_fn(task_output))
+                else:
+                    result = self._guardrail_fn(task_output)
 
             # Convert the result to a GuardrailResult (mirroring Task._process_guardrail)
-            if isinstance(result, GuardrailResult):
-                return result
-            return GuardrailResult.from_tuple(result)
+            if not isinstance(result, GuardrailResult):
+                result = GuardrailResult.from_tuple(result)
+            if not result.success and model_hooks is not None and model_hooks.failures:
+                raise model_hooks.failures[0]  # another answer would fail the same way
+            return result
 
         except GuardrailRetry as e:
             # Deliberate rejection with a message meant for the model. Keep the
             # author's wording verbatim - it is fed back into the conversation
             # by _apply_guardrail_with_retry - rather than wrapping it as an
             # internal validation *error*.
+            if is_hook_failure(e):
+                raise
             logger.warning(f"Agent {self.name}: Guardrail asked for a retry: {e.feedback}")
             return GuardrailResult(success=False, result=None, error=e.feedback)
 
         except Exception as e:
             logger.error(f"Agent {self.name}: Error in guardrail validation: {e}")
+            if is_hook_failure(e):
+                raise
             # On error, return failure
             return GuardrailResult(
                 success=False,
@@ -6248,7 +6256,8 @@ Answer:"""
         if getattr(fn, "_praison_output_only", False):
             return True, prompt, None
         try:
-            is_valid, result = fn.validate_input(prompt, agent_name=self.name)
+            with self._bind_model_middleware():
+                is_valid, result = fn.validate_input(prompt, agent_name=self.name)
             if is_valid:
                 return True, (result if isinstance(result, str) else prompt), None
             return False, None, (result if isinstance(result, str) else "Input blocked by guardrail")

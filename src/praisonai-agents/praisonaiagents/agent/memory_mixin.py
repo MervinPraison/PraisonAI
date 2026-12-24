@@ -8,7 +8,7 @@ for maintainability.
 
 import os
 import inspect
-import logging
+from praisonaiagents._logging import get_logger
 import threading
 import contextvars
 from typing import Any, Awaitable, Callable, Optional, Dict
@@ -100,7 +100,7 @@ def _exchange_spans(history: list) -> list:
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 
@@ -1232,11 +1232,12 @@ class MemoryMixin:
                     recent_messages = self.chat_history[-2:] if len(self.chat_history) >= 2 else self.chat_history
                     if recent_messages:
                         # Use same extraction as AGENTIC, but don't auto-store
-                        result = learn_manager.process_conversation(
-                            messages=recent_messages,
-                            llm=getattr(self._learn_config, 'llm', None) or self.llm,
-                            extract_only=True,
-                        )
+                        with self._bind_model_middleware():
+                            result = learn_manager.process_conversation(
+                                messages=recent_messages,
+                                llm=getattr(self._learn_config, 'llm', None) or self.llm,
+                                extract_only=True,
+                            )
                         # Move extracted items to pending queue
                         if result:
                             for p in result.get("persona", []):
@@ -1269,10 +1270,11 @@ class MemoryMixin:
             # Process recent conversation (last 2 messages: user + assistant)
             recent_messages = self.chat_history[-2:] if len(self.chat_history) >= 2 else self.chat_history
             if recent_messages:
-                learn_manager.process_conversation(
-                    messages=recent_messages,
-                    llm=getattr(self._learn_config, 'llm', None) or self.llm,
-                )
+                with self._bind_model_middleware():
+                    learn_manager.process_conversation(
+                        messages=recent_messages,
+                        llm=getattr(self._learn_config, 'llm', None) or self.llm,
+                    )
         except Exception as e:
             logger.warning("Auto-learning extraction failed for agent %s: %s", getattr(self, "name", None), e)
 

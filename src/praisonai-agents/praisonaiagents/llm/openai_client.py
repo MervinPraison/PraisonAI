@@ -8,7 +8,6 @@ supporting both synchronous and asynchronous operations.
 import os
 import sys as _sys
 import base64
-import logging
 import mimetypes
 import re
 from praisonaiagents._logging import get_logger
@@ -24,17 +23,19 @@ from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Ca
 from dataclasses import dataclass, fields, is_dataclass
 from types import SimpleNamespace
 import inspect
+from functools import partial
 from urllib.parse import urlsplit
 from pathlib import Path
 
 from .._lazy import LazyModule as _LazyModule, create_lazy_getattr as _create_lazy_getattr
-from ..errors import ToolExecutionError
+from ..errors import BudgetExceededError, ToolExecutionError
 from ..secrets import redact_outbound
 from ..model_harness.guard import check_model_request
 from ..tools.call_executor import _durable_iteration_kwargs
+from .error_classifier import is_hook_failure
 from .model_providers import DEFAULT_MODEL
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # pydantic loads on first use: a plain text task never needs it, and it is a
 # large share of that task's first answer.
@@ -2571,9 +2572,9 @@ class OpenAIClient:
         async loop runs sync tools in a worker thread with the caller's context.
         Arguments and return value are unchanged.
         """
-        from ..utils.async_bridge import run_coroutine_on_thread_loop
+        from ._model_middleware import run_sync_turn
 
-        return run_coroutine_on_thread_loop(
+        return run_sync_turn(
             self.achat_completion_with_tools(
                 messages, model=model, temperature=temperature, tools=tools,
                 execute_tool_fn=execute_tool_fn, stream=stream, console=console,
@@ -2581,7 +2582,7 @@ class OpenAIClient:
                 max_iterations=max_iterations, stream_callback=stream_callback,
                 emit_events=emit_events, agent_name=agent_name, **kwargs,
             ),
-            timeout=None,  # the sync loop never had a deadline
+            kwargs.get("_model_middleware"),
         )
     
     async def achat_completion_with_tools(
@@ -2646,7 +2647,9 @@ class OpenAIClient:
         rate_limiter = kwargs.pop("rate_limiter", None)
         use_sync_rate_limiter = kwargs.pop("_use_sync_rate_limiter", False)
         followup_backoff = kwargs.pop("_followup_backoff", None)
-
+        # Agent(hooks=[...]) model middleware runs around each request of the loop.
+        model_middleware = kwargs.pop("_model_middleware", None)
+        stream_request, create_request = self.process_stream_response_async, self.acreate_completion
         def _wrap_followup(create):
             # Only retry opening the request. Never replay tools or a partial stream.
             async def send(**params):
@@ -2705,6 +2708,20 @@ class OpenAIClient:
                     _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
 
             kwargs["_before_request"] = _before_request
+
+        if model_middleware is not None:
+            def _unless_cancelled(create):
+                """A hook may cancel the turn after the loop's own check."""
+                async def send(**params):
+                    if _is_cancelled():
+                        self._last_stop_reason = "cancelled"
+                        reason = getattr(cancel_token, "reason", None) or "cancelled"
+                        _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
+                    return await create(**params)
+                return send
+
+            stream_request = partial(model_middleware.acompletion, _unless_cancelled(stream_request))
+            create_request = partial(model_middleware.acompletion, _unless_cancelled(create_request))
 
         def _inject_steering(msgs) -> None:
             inject_steering(msgs, steering_drain)
@@ -2767,7 +2784,7 @@ class OpenAIClient:
             if stream:
                 # Process as streaming response with formatted tools
                 try:
-                    final_response = await self.process_stream_response_async(
+                    final_response = await stream_request(
                         messages=messages,
                         model=model,
                         temperature=temperature,
@@ -2792,7 +2809,7 @@ class OpenAIClient:
                     try:
                         Live = _get_rich_live()
                         with Live(display_fn("", start_time), console=console, refresh_per_second=4, transient=True) as live:
-                            response_stream = await self.acreate_completion(
+                            response_stream = await create_request(
                                 messages=messages,
                                 model=model,
                                 temperature=temperature,
@@ -2824,12 +2841,13 @@ class OpenAIClient:
                     except Exception as e:
                         # The agent retries a failed request itself. Fall back only for a
                         # display fault, a broken stream or a server that rejects streaming.
-                        if (followup_backoff and response_stream is None and isinstance(e, _get_openai().APIError)
+                        if is_hook_failure(e) or isinstance(e, BudgetExceededError) or (
+                                followup_backoff and response_stream is None and isinstance(e, _get_openai().APIError)
                                 and getattr(e, "status_code", None) not in (400, 404, 405, 406, 415, 422, 501)):
                             raise
                         self.logger.error(f"Error in Live display for async non-streaming: {redact_outbound(str(e))}")
                         # Fallback to regular completion without display
-                        final_response = await self.acreate_completion(
+                        final_response = await create_request(
                             messages=messages,
                             model=model,
                             temperature=temperature,
@@ -2838,7 +2856,7 @@ class OpenAIClient:
                             **kwargs
                         )
                 else:
-                    final_response = await self.acreate_completion(
+                    final_response = await create_request(
                         messages=messages,
                         model=model,
                         temperature=temperature,
