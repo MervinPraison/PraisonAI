@@ -8310,7 +8310,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     attempt += 1
                             if _model_middleware is not None:
                                 provider_stream = _model_middleware.tee(provider_stream)
-                            _finish = _last = None
+                            _finish = _last = _refusal = None
                             for followup_chunk in provider_stream:
                                 _last = followup_chunk
                                 if getattr(followup_chunk, "usage", None):
@@ -8320,6 +8320,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 if getattr(followup_chunk.choices[0], "finish_reason", None):
                                     _finish = followup_chunk
                                 _fdelta = followup_chunk.choices[0].delta
+                                _refusal = _refusal or getattr(_fdelta, "refusal", None)
                                 reasoning = getattr(_fdelta, "reasoning_content", None)
                                 if isinstance(reasoning, str) and reasoning:
                                     followup_reasoning.append(reasoning)
@@ -8404,6 +8405,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 response_text = followup_text
                                 response_reasoning = followup_reasoning
                                 continue
+                            from .run_outcome import classify_finish_reason
+                            if not followup_text and _tool_round >= _max_tool_rounds and not classify_finish_reason(
+                                    _finish and _finish.choices[0].finish_reason, _refusal):
+                                # Steps spent and still no answer: say so, as chat() does.
+                                from ..llm.llm import LLM
+                                followup_text = active_stream["text"] = LLM.STEP_LIMIT_FALLBACK_MESSAGE
+                                _yielded_text = True
+                                yield followup_text
                             if followup_text:
                                 if _calls_skipped or _tool_round >= _max_tool_rounds:
                                     self._last_stop_reason = "max_steps"
