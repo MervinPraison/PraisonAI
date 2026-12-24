@@ -92,7 +92,7 @@ export class TextReader implements Reader {
  * Fenced code blocks (``` or ~~~), also inside lists and blockquotes. The closing
  * fence is at least as long as the opening one; an unclosed block runs to the end.
  */
-const FENCED_CODE = /^(?:[ \t>]|[-*+][ \t]|\d+[.)][ \t])*(`{3,}|~{3,})[^`\n]*\n[\s\S]*?(?:^[ \t>]*\1[`~]*[ \t]*$|$(?![\s\S]))/gm;
+const FENCED_CODE = /^(?:[ \t>]|[-*+][ \t]|\d+[.)][ \t])*(([`~])\2{2,})[^`\n]*\n[\s\S]*?(?:^[ \t>]*\1\2*[ \t]*$|$(?![\s\S]))/gm;
 
 /**
  * MarkdownReader - Markdown files
@@ -109,6 +109,7 @@ export class MarkdownReader implements Reader {
     }
 
     parse(content: string, source?: string): ParsedDocument {
+        content = content.replace(/^\uFEFF/, ''); // A byte order mark would hide a first-line fence or title
         // Blank out code but keep its line breaks, so prose keeps its line numbers.
         const prose = content.replace(FENCED_CODE, block => block.replace(/[^\n]+/g, ''));
         const title = this.extractTitle(prose) ?? source?.split('/').pop() ?? 'Untitled';

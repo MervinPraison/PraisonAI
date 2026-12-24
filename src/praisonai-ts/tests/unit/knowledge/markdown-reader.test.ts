@@ -37,6 +37,9 @@ describe('MarkdownReader fenced code', () => {
     ['longer fence around a shorter one', ['````md', '```', '# code', '```', '# code', '````']],
     ['fence in a list item', ['- ```sh', '  # code', '# code', '  ```']],
     ['numbered step', ['1. Install:', '   ```sh', '# code', '   ```']],
+    ['other marker after the fence', ['```', '```~', '# code', '```']],
+    ['longer closing fence', ['~~~', '# code', '~~~~~']],
+    ['byte order mark', ['\uFEFF```sh', '# code', '```']],
     ['Windows line endings', ['```sh\r', '# code\r', '```\r']],
   ])('ends the block at its own closing fence: %s', (_, block) => {
     const doc = parse(...block, '# After', 'Text.');
