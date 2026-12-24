@@ -582,6 +582,13 @@ def _with_additional_context(result: Any, context: str) -> Any:
     if isinstance(result, DeferredToolResult):
         return dataclasses.replace(result, note=f"{result.note}\n\n{context}")
     if multimodal:
+        from copy import copy
+        from ..tools.base import ToolResult
+
+        if isinstance(result, ToolResult):
+            with_context = copy(result)
+            with_context.content = [*result.content, {"type": "text", "text": context}]
+            return with_context
         logger.debug("AFTER_TOOL additional_context cannot be added to a %s", type(result).__name__)
         return result
     return {"value": result, "_additional_context": context}

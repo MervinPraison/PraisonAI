@@ -85,6 +85,25 @@ def test_hook_context_keeps_the_type_of_a_special_result(mode, value):
 
 
 @both
+def test_after_tool_context_is_added_to_a_copy_of_tool_result_parts(mode):
+    image = {"type": "image", "data": "aGk=", "mime": "image/png"}
+    value = ToolResult(output="shot", content=[image])
+
+    def lookup():
+        """Look something up."""
+        return value
+
+    agent = _agent(lookup)
+    _on(agent, HookEvent.AFTER_TOOL, lambda data: HookResult(additional_context="note"))
+    result = _call(agent, mode)
+
+    assert isinstance(result, ToolResult)
+    assert result.content == [image, {"type": "text", "text": "note"}]
+    assert result.output == value.output
+    assert value.content == [image]
+
+
+@both
 def test_a_tool_result_with_an_image_keeps_its_parts(mode):
     value = ToolResult(output="shot", content=[{"type": "image", "data": "aGk=", "mime": "image/png"}])
 
