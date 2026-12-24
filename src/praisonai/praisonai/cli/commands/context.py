@@ -45,7 +45,7 @@ def context_callback(
 
     for name, value in (("--url", url), ("--goal", goal)):
         # ``--goal --auto-analyze``: Click takes the next option as the value.
-        if value is not None and value.startswith("--"):
+        if value and value.split("=")[0] in ("--url", "--goal", "--auto-analyze"):
             ctx.fail(f"Option '{name}' requires an argument.")
 
     from praisonai_code._wrapper_bridge import run_wrapper_command

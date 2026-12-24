@@ -43,6 +43,11 @@ def test_url_and_goal_run_the_context_agent(monkeypatch, capsys, agent, extra, a
     assert "THE PRP" in capsys.readouterr().out
 
 
+def test_goal_may_start_with_dashes(monkeypatch, agent):
+    assert _run(monkeypatch, "--url", URL, "--goal=--dry-run should skip writes") == 0
+    agent.return_value.start.assert_called_once_with(f"{URL} --dry-run should skip writes")
+
+
 def test_agent_failure_exits_non_zero(monkeypatch, agent):
     agent.return_value.start.side_effect = RuntimeError("boom")
     assert _run(monkeypatch, "--url", URL, "--goal", "add auth") == 1
@@ -65,6 +70,7 @@ def test_missing_option_is_named(monkeypatch, capsys, agent, argv, missing):
     ([], 2, "Missing command"),
     (["--url", URL, "stats"], 2, "cannot be combined"),
     (["--url", URL, "--goal", "--auto-analyze"], 2, "requires an argument"),
+    (["--url", "--goal=add tests"], 2, "requires an argument"),
 ])
 def test_subcommands_do_not_start_the_agent(monkeypatch, capsys, agent, argv, code, expected):
     assert _run(monkeypatch, *argv) == code
