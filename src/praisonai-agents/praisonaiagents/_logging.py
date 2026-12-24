@@ -302,19 +302,29 @@ class _ExtraDataAdapter(logging.LoggerAdapter):
 
 
 def _masked_exc_info(exc_info: tuple) -> Optional[tuple]:
-    """The same exception type and traceback with a masked message, or None.
+    """The same exception with masked messages, chained errors included, or None.
 
-    The stand-in carries the message only: no attributes and no chained errors.
+    The stand-ins carry a message and a traceback only, no other attributes.
     """
     from .secrets import redact_outbound
 
+    copies: Dict[int, BaseException] = {}
+
+    def copy(error: Optional[BaseException]) -> Optional[BaseException]:
+        if error is None or id(error) in copies:
+            return copies.get(id(error))
+        message = redact_outbound(str(error))
+        masked = copies[id(error)] = type(error).__new__(type(error), message)
+        masked.args = (message,)
+        masked.__cause__, masked.__context__ = copy(error.__cause__), copy(error.__context__)
+        masked.__suppress_context__ = error.__suppress_context__
+        return masked.with_traceback(error.__traceback__)
+
     kind, error, tb = exc_info
     try:
-        message = redact_outbound(str(error))
-        masked = kind.__new__(kind, message)
-        masked.args = (message,)
-        text = logging.Formatter().formatException((kind, masked, tb))
-        return (kind, masked, tb) if str(masked) == message and redact_outbound(text) == text else None
+        masked = (kind, copy(error), tb)
+        write = logging.Formatter().formatException
+        return masked if write(masked) == redact_outbound(write(exc_info)) else None
     except Exception:  # a type that cannot be built from a message alone
         return None
 

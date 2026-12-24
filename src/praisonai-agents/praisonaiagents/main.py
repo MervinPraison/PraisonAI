@@ -508,7 +508,8 @@ def display_error(message: str, console=None):
         console = Console()
     from .secrets import redact_outbound
     # Provider errors can echo the API key (e.g. a 401 body); never render it.
-    message = redact_outbound(_clean_display_content(str(message)))
+    # Mask before cleaning, which can cut a long message inside the key.
+    message = _clean_display_content(redact_outbound(str(message)))
 
     # Execute synchronous callbacks
     execute_sync_callback('error', message=message)
@@ -712,7 +713,7 @@ async def adisplay_error(message: str, console=None):
     if console is None:
         console = Console()
     from .secrets import redact_outbound
-    message = redact_outbound(_clean_display_content(str(message)))  # as display_error
+    message = _clean_display_content(redact_outbound(str(message)))  # as display_error
     
     # Execute callbacks
     await execute_callback('error', message=message)

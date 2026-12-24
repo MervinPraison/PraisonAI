@@ -111,10 +111,43 @@ def test_masked_record_keeps_exception_type_and_traceback(error, message, caplog
     record = _log_error(error, caplog)
     kind, masked, tb = record.exc_info
     assert (kind, str(masked), tb) == (type(error), message, error.__traceback__)
-    assert masked.__cause__ is None and str(error) == original
+    assert str(masked.__cause__) == "inner [REDACTED]" and str(error) == original
+    assert KEY in str(error.__cause__)
     for formatter in (logging.Formatter(), StructuredFormatter()):
         out = formatter.format(record)
         assert "ValueError: inner [REDACTED]" in out and message in out and KEY not in out
+
+
+def test_debug_console_shows_the_chained_error(caplog):
+    from rich.console import Console
+    from rich.logging import RichHandler
+
+    out = io.StringIO()
+    RichHandler(rich_tracebacks=True, console=Console(file=out, width=200)).emit(
+        _log_error(RuntimeError("outer"), caplog))
+    assert "ValueError: inner [REDACTED]" in out.getvalue() and "RuntimeError: outer" in out.getvalue()
+    assert KEY not in out.getvalue()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("on_error", ["continue", "stop"])
+@pytest.mark.parametrize("retryable", [False, True])
+def test_failed_workflow_step_is_masked_on_the_console(nested, on_error, retryable, capsys, monkeypatch):
+    from praisonaiagents import AgentFlow, Task
+    from praisonaiagents.workflows import loop, workflows
+
+    def fail(context):
+        error = RuntimeError(f"401 {KEY}")
+        error.is_retryable = retryable
+        raise error
+
+    monkeypatch.setattr(workflows.time, "sleep", lambda seconds: None)
+    step = Task(name="s", handler=fail, on_error=on_error, max_retries=1)
+    flow = AgentFlow(steps=[loop(step, over="items") if nested else step], output="verbose", variables={"items": [1]})
+    result = flow.start("go")
+    printed = capsys.readouterr().out
+    assert "401 [REDACTED]" in printed and KEY not in printed
+    assert KEY in str(result)  # callers still get the original error
 
 
 def test_exception_that_needs_more_than_a_message_is_logged_as_text(caplog):
@@ -161,6 +194,20 @@ def test_display_error_masks_credentials(is_async):
     assert "401 [REDACTED]" in out.getvalue()
     assert KEY not in out.getvalue()
     assert main.error_logs[-1] == "401 [REDACTED]"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_display_error_masks_before_it_shortens(is_async, monkeypatch):
+    from rich.console import Console
+
+    value = "A1" * 16
+    monkeypatch.setattr("praisonaiagents.secrets._redaction_values", {value})
+    message, console = "x " * 9984 + "y" + value, Console(file=io.StringIO())
+    if is_async:
+        asyncio.run(main.adisplay_error(message, console=console))
+    else:
+        main.display_error(message, console=console)
+    assert main.error_logs[-1].endswith("y[REDACTED]")
 
 
 @pytest.mark.parametrize("is_async", [False, True])

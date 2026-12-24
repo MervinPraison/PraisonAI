@@ -41,6 +41,7 @@ from .workflow_configs import (
 )
 from ..task.task import Task
 from ..llm.model_providers import default_auxiliary_model
+from ..secrets import redact_outbound
 
 logger = get_logger(__name__)
 
@@ -2510,7 +2511,6 @@ class AgentFlow:
                     if not is_retryable:
                         # Non-retryable error - break out of retry loop immediately
                         if verbose:
-                            from ..secrets import redact_outbound
                             print(f"❌ {step.name} failed with non-retryable error: {redact_outbound(str(e))}")
                         break
                     
@@ -2659,7 +2659,8 @@ class AgentFlow:
                     logger.warning("Could not cache workflow step '%s'", step.name)
             
             if verbose:
-                print(f"✅ {step.name}: {str(output)}")
+                shown = redact_outbound(str(output)) if step_failed else str(output)
+                print(f"✅ {step.name}: {shown}")
             
             # Handle early stop
             if stop:
@@ -3747,7 +3748,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 self.status = "failed"
             if getattr(normalized, 'on_error', 'stop') == 'stop':
                 if verbose:
-                    print(f"🛑 Step '{normalized.name}' failed (on_error='stop'): {step_error}")
+                    print(f"🛑 Step '{normalized.name}' failed (on_error='stop'): {redact_outbound(str(step_error))}")
                 return {
                     "step": normalized.name,
                     "output": output if output is not None or produced_nothing else previous_output,
@@ -3760,7 +3761,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             # on_error == "continue": the run is still marked failed above, but we
             # keep going. Do not pass the exception text on as real output.
             if verbose:
-                print(f"⚠️ Step '{normalized.name}' failed (on_error='continue'): {step_error}")
+                print(f"⚠️ Step '{normalized.name}' failed (on_error='continue'): {redact_outbound(str(step_error))}")
             return {
                 "step": normalized.name,
                 "output": output,
@@ -3800,7 +3801,6 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         """
         backoff_seconds = 2 ** (retry_count - 1)
         if verbose:
-            from ..secrets import redact_outbound
             print(f"🔄 {step.name} failed (attempt {retry_count}/{max_retries}), retrying in {backoff_seconds}s: {redact_outbound(str(error))}")
         time.sleep(backoff_seconds)
 
