@@ -1006,7 +1006,7 @@ class MemoryMixin:
         store = getattr(self, "_session_store", None)
         session_id = getattr(self, "_session_id", None)
         self._partial_persist_last = 0.0
-        if store is None or session_id is None:
+        if store is None or session_id is None or self._is_ephemeral():
             return
         discard = getattr(store, "discard_partial_assistant_message", None)
         if discard is None:
@@ -1206,6 +1206,19 @@ class MemoryMixin:
             logger.debug(f"Memory turn persistence scheduling failed: {e}")
             _do_store()
 
+    def _recent_learning_messages(self):
+        if not getattr(self, "_using_custom_llm", False) or self._get_durable_run_context() is not None:
+            return self.chat_history[-2:]
+        # Learn from the user and final answer, skipping intermediate tool traffic.
+        recent = []
+        for message in reversed(self.chat_history):
+            if message.get("role") == "tool" or message.get("tool_calls"):
+                continue
+            recent.append(message)
+            if len(recent) == 2:
+                break
+        return recent[::-1]
+
     def _process_auto_learning(self):
         """Process auto-learning extraction after agent response.
         
@@ -1229,7 +1242,7 @@ class MemoryMixin:
                 learn_manager = self._memory_instance.learn
             if learn_manager:
                 try:
-                    recent_messages = self.chat_history[-2:] if len(self.chat_history) >= 2 else self.chat_history
+                    recent_messages = self._recent_learning_messages()
                     if recent_messages:
                         # Use same extraction as AGENTIC, but don't auto-store
                         result = learn_manager.process_conversation(
@@ -1267,7 +1280,7 @@ class MemoryMixin:
         
         try:
             # Process recent conversation (last 2 messages: user + assistant)
-            recent_messages = self.chat_history[-2:] if len(self.chat_history) >= 2 else self.chat_history
+            recent_messages = self._recent_learning_messages()
             if recent_messages:
                 learn_manager.process_conversation(
                     messages=recent_messages,
