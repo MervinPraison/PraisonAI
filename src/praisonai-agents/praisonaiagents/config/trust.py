@@ -72,7 +72,12 @@ _warned: set = set()
 def is_user_source(source: Any) -> bool:
     """True when ``source`` is a file in a user config dir (or one level below it)."""
     from ..paths import get_data_dir
-    roots = [p.resolve() for p in (get_data_dir(), Path.home() / ".praisonai", Path.home() / ".praison")]
+    roots = []
+    for root in (get_data_dir, lambda: Path.home() / ".praisonai", lambda: Path.home() / ".praison"):
+        try:
+            roots.append(root().resolve())
+        except (OSError, RuntimeError):  # a user without a home folder
+            pass
     try:
         path = Path(source).expanduser().resolve()
     except (OSError, RuntimeError, TypeError):

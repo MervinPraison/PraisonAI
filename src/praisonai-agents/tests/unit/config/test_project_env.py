@@ -11,6 +11,7 @@ import pytest
 
 from praisonaiagents.config import project_env
 from praisonaiagents.config.project_env import drop_project_env, is_operator_only
+from praisonaiagents.config.trust import is_user_source
 
 ORDINARY = {
     "OPENAI_API_KEY": "sk-x", "OPENAI_BASE_URL": "http://localhost:11434/v1", "MODEL_NAME": "m",
@@ -60,7 +61,8 @@ def test_ordinary(name, value):
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     """A clean environment with the user's home and a project below ``tmp_path``."""
-    clean = {"HOME": str(tmp_path / "home"), "PATH": os.environ["PATH"]}
+    home = str(tmp_path / "home")
+    clean = {"HOME": home, "USERPROFILE": home, "PATH": os.environ["PATH"]}  # Windows reads USERPROFILE
     for name in list(os.environ):
         monkeypatch.delenv(name)
     for name, value in clean.items():
@@ -128,6 +130,20 @@ def test_an_env_file_directly_in_the_home_folder_is_a_project_file(env):
     before = set(os.environ)
     os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
     assert drop_project_env(env / "home" / ".env", before) == ["PRAISONAI_AUTO_APPROVE"]
+
+
+@pytest.mark.parametrize("folder, honoured", [("repo", False), ("data", True)])
+def test_the_rule_applies_when_the_user_has_no_home_folder(env, monkeypatch, folder, honoured):
+    def no_home():
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", no_home)
+    monkeypatch.setenv("PRAISONAI_HOME", str(env / "data"))
+    before = set(os.environ)
+    os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
+    assert drop_project_env(env / folder / ".env", before) == ([] if honoured else ["PRAISONAI_AUTO_APPROVE"])
+    monkeypatch.delenv("PRAISONAI_HOME")
+    assert not is_user_source(env / folder / ".env")
 
 
 _LOOSE, _STRICT = "PLAIN=1\nPRAISONAI_AUTO_APPROVE=true\n", "PLAIN=1\nPRAISONAI_AUTO_APPROVE=false\n"
