@@ -7638,9 +7638,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     active_stream = {"text": "", "after_tools": False}
                     
                     _stream_usage = None
-                    _chunks = []
+                    # Only what check_stream_end needs: keeping every chunk of a long
+                    # answer costs memory and garbage collections.
+                    _finish = _last = None
                     for chunk in provider_stream:
-                        _chunks.append(chunk)
+                        _last = chunk
                         if getattr(chunk, "usage", None):
                             _stream_usage = chunk
                         # Azure opens with a content-filter chunk and usage
@@ -7648,6 +7650,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # loop below does (F-10).
                         if not chunk.choices:
                             continue
+                        if getattr(chunk.choices[0], "finish_reason", None):
+                            _finish = chunk
                         delta = chunk.choices[0].delta
                         reasoning = getattr(delta, "reasoning_content", None)
                         if isinstance(reasoning, str) and reasoning:
@@ -7695,7 +7699,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             for tool_call_delta in delta.tool_calls:
                                 stream_tool_calls.add(tool_call_delta)
                     
-                    check_stream_end(_chunks, self._openai_client)
+                    check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
                     _stream_prompt_tokens = _stream_completion_tokens = 0
                     _stream_cost = None
                     _stream_budget_error = None
@@ -8054,13 +8058,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     attempt += 1
                             if _model_middleware is not None:
                                 provider_stream = _model_middleware.tee(provider_stream)
-                            _chunks = []
+                            _finish = _last = None
                             for followup_chunk in provider_stream:
-                                _chunks.append(followup_chunk)
+                                _last = followup_chunk
                                 if getattr(followup_chunk, "usage", None):
                                     _followup_usage = followup_chunk
                                 if not followup_chunk.choices:
                                     continue
+                                if getattr(followup_chunk.choices[0], "finish_reason", None):
+                                    _finish = followup_chunk
                                 _fdelta = followup_chunk.choices[0].delta
                                 reasoning = getattr(_fdelta, "reasoning_content", None)
                                 if isinstance(reasoning, str) and reasoning:
@@ -8095,7 +8101,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     self._persist_assistant_delta(followup_text)
                                     _yielded_text = True
                                     yield piece
-                            check_stream_end(_chunks, self._openai_client)
+                            check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
                             _followup_prompt_tokens = _followup_completion_tokens = 0
                             _followup_cost = None
                             _followup_budget_error = None
