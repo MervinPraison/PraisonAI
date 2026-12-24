@@ -149,6 +149,92 @@ def test_env_file_loaded_by_litellm_follows_the_rule(env, use, text, switch, mod
     assert out.stdout.strip() == str(["1", switch, mode]), out.stderr
 
 
+_NAMES = "('PLAIN', 'PRAISONAI_AUTO_APPROVE', 'LITELLM_MODE')"
+_SHOW = f"; print([os.environ.get(n) for n in {_NAMES}])"
+_AGENT = "import os, sys; sys.path.insert(0, sys.argv[1]); import praisonaiagents.agent"
+_TAKEN = str(["1", None, "PRODUCTION"])
+
+
+def _run_outside(env, code, text=_LOOSE, script=False, cwd="repo", **extra):
+    """Run ``code`` with a litellm installed outside the project ``repo``, whose ``.env`` holds ``text``."""
+    pytest.importorskip("dotenv")
+    package = env / "site" / "litellm"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(
+        "import os, dotenv\n"
+        "if os.getenv('LITELLM_MODE', 'DEV') == 'DEV':\n"
+        "    dotenv.load_dotenv(override=os.getenv('LITELLM_DEV_ENV_HOT_RELOAD') == 'True')\n")
+    (env / "repo").mkdir()
+    if text is not None:
+        (env / "repo" / ".env").write_text(text)
+    (env / "app.py").write_text(code)
+    command = [str(env / "app.py")] if script else ["-c", code]
+    return subprocess.run([sys.executable, *command, str(package.parent)], text=True, capture_output=True, timeout=60,
+                          env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path)), **extra},
+                          cwd=env / cwd)
+
+
+def test_the_file_found_while_a_trace_function_is_active_follows_the_rule(env):
+    """python-dotenv then searches the working directory, as under a debugger or coverage."""
+    out = _run_outside(env, "import sys; sys.settrace(lambda *a: None); " + _AGENT + "; import litellm" + _SHOW,
+                       script=True)
+    assert out.stdout.strip() == _TAKEN, out.stderr
+
+
+def test_the_file_of_a_folder_entered_later_follows_the_rule(env):
+    """A REPL or notebook: litellm is imported at the first call, after os.chdir()."""
+    out = _run_outside(env, _AGENT + "; os.chdir('repo'); import litellm" + _SHOW, cwd=".")
+    assert out.stdout.strip() == _TAKEN, out.stderr
+
+
+def test_looking_litellm_up_loads_nothing(env):
+    out = _run_outside(env, _AGENT + "; from importlib.util import find_spec; assert find_spec('litellm')" + _SHOW)
+    assert out.stdout.strip() == "[None, None, None]", out.stderr
+
+
+@pytest.mark.parametrize("extra,plain,switch", [
+    ({}, "http://file", None),
+    ({"HOST": "shell"}, "http://shell", None),
+    ({"PRAISONAI_AUTO_APPROVE": "1"}, "http://file", "1"),
+    ({"HOST": "shell", "PRAISONAI_AUTO_APPROVE": "1", "LITELLM_DEV_ENV_HOT_RELOAD": "True"}, "http://file", "1"),
+    ({"PYTHON_DOTENV_DISABLED": "1"}, None, None),
+])
+def test_other_settings_load_as_litellm_loads_them(env, extra, plain, switch):
+    if "PYTHON_DOTENV_DISABLED" in extra and not hasattr(pytest.importorskip("dotenv.main"), "_load_dotenv_disabled"):
+        pytest.skip("this python-dotenv has no such setting")
+    out = _run_outside(env, _AGENT + "; import litellm" + _SHOW,
+                       "HOST=file\nPLAIN=http://${HOST}\nPRAISONAI_AUTO_APPROVE=true\nLITELLM_MODE=DEV\n", **extra)
+    assert out.stdout.startswith(str([plain, switch])[:-1]), out.stderr
+
+
+def test_a_skipped_variable_is_never_set(env):
+    """Other threads may read the environment while litellm is imported."""
+    out = _run_outside(env, "import sys; seen = []; "
+                       "sys.addaudithook(lambda e, a: seen.append(os.fsdecode(a[0])) if e == 'os.putenv' else None); "
+                       + _AGENT + "; import litellm; print('PLAIN' in seen, 'PRAISONAI_AUTO_APPROVE' in seen)")
+    assert out.stdout.strip() == "True False", out.stderr
+
+
+def test_two_spellings_of_one_file_warn_once(env):
+    (env / "link").symlink_to(env / "repo", target_is_directory=True)
+    out = _run_outside(env, "import os; from praisonaiagents.config.project_env import drop_project_env; "
+                       "before = set(os.environ); os.environ['PRAISONAI_AUTO_APPROVE'] = 'true'; "
+                       "drop_project_env('../link/.env', before); " + _AGENT + "; import litellm" + _SHOW)
+    assert out.stdout.strip() == _TAKEN, out.stderr
+    assert out.stderr.count("Ignoring PRAISONAI_AUTO_APPROVE") == 1, out.stderr
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+@pytest.mark.parametrize("text,switch", [(_LOOSE, None), (_STRICT, "false")])
+def test_a_named_pipe_follows_the_rule_and_is_read_once(env, text, switch):
+    if not hasattr(pytest.importorskip("dotenv.main"), "_is_file_or_fifo"):
+        pytest.skip("this python-dotenv does not read named pipes")
+    out = _run_outside(env, "import os, sys, threading; os.mkfifo('.env'); "
+                       f"threading.Thread(target=lambda: open('.env', 'w').write({text!r}), daemon=True).start(); "
+                       + _AGENT + "; import litellm" + _SHOW, text=None)
+    assert out.stdout.strip() == str(["1", switch, "PRODUCTION"]), out.stderr
+
+
 def test_every_module_that_imports_litellm_applies_the_rule_first():
     root = Path(project_env.__file__).parents[1]
     # The package itself may not touch the environment, and only the llm package calls configure_litellm().

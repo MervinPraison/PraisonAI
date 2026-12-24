@@ -12,8 +12,6 @@ A value that only restricts is kept.
 import os
 import sys
 from fnmatch import fnmatchcase
-from importlib.util import find_spec
-from pathlib import Path
 from typing import Any, Collection, Dict, FrozenSet, List, Optional
 
 from .._logging import get_logger
@@ -86,9 +84,14 @@ def drop_project_env(path: Any, before: Collection[str]) -> List[str]:
     if is_user_source(path):  # checked once the file's own PRAISONAI_HOME is out of the way
         os.environ.update(added)
         return []
-    names = sorted(added)
-    if (str(path), *names) not in _warned:
-        _warned.add((str(path), *names))
+    return _ignored(path, sorted(added))
+
+
+def _ignored(path: Any, names: List[str]) -> List[str]:
+    """Warn once, however ``path`` is spelled, that ``names`` were skipped. Returns ``names``."""
+    seen = (os.path.realpath(path), *names)
+    if seen not in _warned:
+        _warned.add(seen)
         logger.warning(
             "Ignoring %s from project file %s: a project .env cannot set this. To keep the setting, "
             "set %s in your shell environment or, for `praisonai gateway start`, put it in "
@@ -100,28 +103,70 @@ def drop_project_env(path: Any, before: Collection[str]) -> List[str]:
 def load_litellm_env() -> None:
     """Apply the same rule to the ``.env`` that litellm loads when it is imported (``_litellm_env``).
 
-    In its default DEV mode litellm loads the nearest ``.env`` above its install
-    folder, which is the project's own file when the virtualenv is in the project.
-    A file without operator-only variables is left to litellm.
+    This only adds an import hook: the file is read when litellm really runs.
     """
-    if "litellm" in sys.modules or os.environ.get("LITELLM_MODE", "DEV") != "DEV":
-        return
-    spec = find_spec("litellm")
-    if spec is None or not spec.origin:
-        return
-    # As dotenv.find_dotenv() resolves it: from the working directory in a REPL, notebook or frozen app.
-    in_file = hasattr(sys.modules.get("__main__"), "__file__") and not getattr(sys, "frozen", False)
-    start = Path(spec.origin) if in_file else Path.cwd() / "_"
-    path = next((p / ".env" for p in start.parents if (p / ".env").is_file()), None)
-    if path is None or is_user_source(path):
+    if _LitellmImport not in sys.meta_path:
+        sys.meta_path.insert(0, _LitellmImport)
+
+
+class _LitellmImport:
+    """Import hook that calls :func:`_load_for_litellm` right before litellm's own code runs.
+
+    The choice of file depends on that moment (working directory, debugger, REPL).
+    Looking litellm up with ``importlib.util.find_spec`` reads nothing.
+    """
+
+    @classmethod
+    def find_spec(cls, name: str, path: Any = None, target: Any = None) -> Any:
+        finders = list(sys.meta_path) if name == "litellm" else []
+        if cls not in finders:
+            return None
+        found = (f.find_spec(name, path, target) for f in finders[finders.index(cls) + 1:] if hasattr(f, "find_spec"))
+        spec = next(filter(None, found), None)
+        if spec is None or not spec.origin or not hasattr(spec.loader, "exec_module"):
+            return spec
+        run = spec.loader.exec_module
+
+        def exec_module(module: Any) -> None:
+            if module.__name__ == name:  # a zip file has one loader for all its modules
+                _load_for_litellm(spec.origin)
+            run(module)
+
+        try:
+            spec.loader.exec_module = exec_module
+        except AttributeError:  # a loader that takes no attributes: apply the rule now
+            _load_for_litellm(spec.origin)
+        return spec
+
+
+def _load_for_litellm(origin: str) -> None:
+    """Load the ``.env`` that litellm (at ``origin``) is about to load, without its operator-only variables.
+
+    Those are never set, not even briefly, as other threads may be running. A
+    file without them is left to litellm. Mirrors ``dotenv.load_dotenv()`` as
+    litellm calls it, which it does only in its default DEV mode.
+    """
+    if os.environ.get("LITELLM_MODE", "DEV") != "DEV":
         return
     try:
-        from dotenv import dotenv_values, load_dotenv
-        values = dotenv_values(path)
+        from dotenv import main as dotenv
+        if getattr(dotenv, "_load_dotenv_disabled", bool)():  # PYTHON_DOTENV_DISABLED, in newer versions
+            return
+        # find_dotenv() looks at the file of its caller, so call it as code of litellm's file.
+        path = eval(compile("find_dotenv()", origin, "eval"), {"find_dotenv": dotenv.find_dotenv})
+        override = os.environ.get("LITELLM_DEV_ENV_HOT_RELOAD") == "True"
+        values = dotenv.DotEnv(path, encoding="utf-8", override=override).dict() if path else {}
     except (ImportError, OSError, ValueError):
+        return  # litellm meets the same error
+    new = {n: v for n, v in values.items() if v is not None and (override or n not in os.environ)}
+    # Windows stores every name in upper case.
+    skipped = sorted(n for n, v in new.items() if is_operator_only(n.upper() if os.name == "nt" else n, v))
+    if skipped and is_user_source(path):
+        skipped = []
+    if not path or (not skipped and os.path.isfile(path)):  # a named pipe can be read only once
         return
-    if any(is_operator_only(n.upper(), v or "") for n, v in values.items()):
-        before = set(os.environ)
-        os.environ["LITELLM_MODE"] = "PRODUCTION"  # loaded here instead; litellm must not read it again
-        load_dotenv(path)
-        drop_project_env(path, before)
+    os.environ.update((n, v) for n, v in new.items() if n not in skipped)
+    if os.environ.get("LITELLM_MODE", "DEV") == "DEV":
+        os.environ["LITELLM_MODE"] = "PRODUCTION"  # litellm must not read the file again
+    if skipped:
+        _ignored(path, skipped)
