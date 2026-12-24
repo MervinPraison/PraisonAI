@@ -1129,9 +1129,10 @@ mod tests {
     #[test]
     fn thinking_of_claude_does_not_go_to_gateways() {
         let google = json!({"google": {"thought_signature": "sig"}});
-        let claude = json!({"anthropic": {"content": [{"type": "thinking"}]}});
+        let ours = super::super::anthropic::EXTRA;
+        let claude = json!({ours: {"content": [{"type": "thinking"}]}});
         let mut both = google.clone();
-        both["anthropic"] = claude["anthropic"].clone();
+        both[ours] = claude[ours].clone();
         for (extra, expected) in [(claude, None), (both, Some(&google))] {
             let mut call = super::super::ToolCall::new("a", "f", "{}");
             call.extra_content = Some(extra);

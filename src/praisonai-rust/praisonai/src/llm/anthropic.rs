@@ -67,8 +67,9 @@ const MAX_TOKENS_STREAMED: u32 = 64_000;
 /// writing, which is also our default timeout.
 const MAX_TOKENS_WHOLE: u32 = 21_333;
 
-/// The key of ours in [`ToolCall::extra_content`].
-pub(super) const EXTRA: &str = "anthropic";
+/// The key of ours in [`ToolCall::extra_content`]. A gateway has other names for
+/// what it wants back.
+pub(super) const EXTRA: &str = "praisonai_anthropic";
 
 /// The `stop_reason` of a reply that does not match the schema, which is rare.
 const SCHEMA_FAILED: &str = "schema_enforcement_failed";
@@ -1063,7 +1064,7 @@ mod tests {
         ] {
             let mut message = Message::assistant("é");
             let mut asks = ToolCall::new("c", "f", "{}");
-            asks.extra_content = Some(json!({"anthropic": {"content": noted}}));
+            asks.extra_content = Some(json!({EXTRA: {"content": noted}}));
             message.tool_calls = Some(vec![asks]);
             let sent = turns(&[Message::user("Hi"), message]);
             let expected = json!([text("é"), call("c", "f", json!({}))]);
@@ -1351,10 +1352,10 @@ mod tests {
     fn forgetting_thinking_leaves_the_state_of_others() {
         let mut message = Message::assistant("");
         let mut both = ToolCall::new("a", "f", "{}");
-        both.extra_content = Some(json!({"anthropic": {"content": []},
+        both.extra_content = Some(json!({EXTRA: {"content": []},
             "google": {"thought_signature": "s"}}));
         let mut ours = ToolCall::new("b", "f", "{}");
-        ours.extra_content = Some(json!({"anthropic": {"content": []}}));
+        ours.extra_content = Some(json!({EXTRA: {"content": []}}));
         message.tool_calls = Some(vec![both, ours]);
         forget_thinking(&mut message);
         let calls = message.tool_calls.unwrap();
