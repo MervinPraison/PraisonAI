@@ -32,7 +32,7 @@ const mockLlm = {
   instances: [] as Array<{ model: string; opts: any }>,
 };
 
-jest.mock('../../../src/llm/openai', () => ({
+jest.mock('../../../src/llm/openai-service', () => ({
   OpenAIService: jest.fn().mockImplementation((model: string, opts: any) => {
     mockLlm.instances.push({ model, opts });
     const next = (queue: any[], fallback: any) => {

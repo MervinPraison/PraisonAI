@@ -27,7 +27,7 @@ const mockLlm = {
   textQueue: [] as any[],
 };
 
-jest.mock('../../../../src/llm/openai', () => ({
+jest.mock('../../../../src/llm/openai-service', () => ({
   OpenAIService: jest.fn().mockImplementation((model: string, opts: any) => {
     mockLlm.calls.push({ method: 'construct', args: [model, opts] });
     const next = (queue: any[], fallback: any) => {

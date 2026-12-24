@@ -22,7 +22,7 @@
 import type OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 import { buildOpenAIClientOptions, resolveOpenAIApiKey } from './openaiClientOptions';
-import { openaiSamplingParams, openaiTokenLimitParam } from './openai';
+import { openaiSamplingParams, openaiTokenLimitParam } from './openai-service';
 import { checkModelRequest } from '../model-harness/guard';
 import { untilFinished } from './answer-outcome';
 import { OpenAIFetchClient, type ChatClient } from './openai-fetch';

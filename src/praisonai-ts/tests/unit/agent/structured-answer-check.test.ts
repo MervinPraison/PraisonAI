@@ -53,6 +53,23 @@ describe('an answer that must fit a schema', () => {
   });
 });
 
+describe('a schema for a single string', () => {
+  const word = { type: 'string', minLength: 3 };
+
+  it.each(['123', 'true', 'null', 'see [1]', '{"a":1}', 'Paris'])('takes %s when the provider has decoded it', async (text) => {
+    expect(await checkAnswer(word, text, true)).toEqual({ text });
+    const a = new Agent({ instructions: 'Help.', llm: 'anthropic/claude-sonnet-4-5', verbose: false, stream: false, outputSchema: word } as any);
+    jest.spyOn(a as any, 'getBackend').mockResolvedValue({ generateObject: async () => ({ object: text }) } as any);
+    expect(await a.chat('one word')).toBe(text);
+  });
+
+  it('still refuses what the model itself wrote as another type, and what is too short', async () => {
+    expect(await checkAnswer(word, '123')).toHaveProperty('problem');
+    expect(await checkAnswer(word, '12', true)).toHaveProperty('problem');
+    expect(await checkAnswer(city, 'Paris', true)).toHaveProperty('problem');
+  });
+});
+
 describe('on Claude and Gemini, whose built-in clients do not check the answer', () => {
   const providers = ['anthropic/claude-sonnet-4-5', 'google/gemini-2.5-flash'];
   const list = z.array(z.object({ n: z.number() }));

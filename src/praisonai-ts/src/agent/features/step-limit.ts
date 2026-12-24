@@ -4,6 +4,7 @@
  * `LLM._finalise_on_limit`), and the run ends with the reason `max_steps`.
  */
 import type { StopReason } from '../simple';
+import { stopReasonFor } from '../finish-reason';
 import { Logger } from '../../utils/logger';
 
 type ToolChoice = 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
@@ -72,17 +73,25 @@ export function roundToolChoice<T extends ToolChoice | undefined>(choice: T, rou
   return round > 1 && choice && choice !== 'none' ? 'auto' : choice;
 }
 
-/** The answer of a run that was ended early: the last text the model wrote. */
+/**
+ * The answer of a run that was ended early: the last text the model wrote. A
+ * final answer that was itself cut off says so, rather than `max_steps`.
+ */
 export function answerAtLimit(
   agent: string,
   maxRounds: number,
   answer: string,
+  finishReason: string | undefined,
   messages: ReadonlyArray<{ role: string; content?: unknown }>,
   turn: { stopReason: StopReason | null },
 ): string {
   turn.stopReason = 'max_steps';
   void Logger.warn(`Agent ${agent} may not call more tools in this run (maxIterations ${maxRounds}); it answers with what it has.`);
-  if (answer.trim()) return answer;
+  if (answer.trim()) {
+    const reason = stopReasonFor(finishReason, answer);
+    if (reason !== 'completed') turn.stopReason = reason;
+    return answer;
+  }
   for (let i = messages.length - 1; i >= 0 && messages[i].role !== 'user'; i--) {
     const { role, content } = messages[i];
     if (role === 'assistant' && typeof content === 'string' && content.trim()) return content;

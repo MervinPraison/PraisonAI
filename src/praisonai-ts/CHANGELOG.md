@@ -152,7 +152,8 @@ answers and limits you can rely on. Read
   order than `tool_call`: pair them by `callId`.
 - Reaching `maxIterations` used to throw. Check
   `agent.lastStopReason === 'max_steps'` instead. It still throws when there is no
-  text at all.
+  text at all. If that last answer was itself cut off, the reason is
+  `length_truncated`.
 - A tool that polls should wait inside the tool, or return something that changes:
   the 8th equal result in a row ends the round.
 - A forced `toolChoice` applies to the first round only. Calls over

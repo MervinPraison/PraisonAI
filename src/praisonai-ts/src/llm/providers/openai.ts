@@ -11,7 +11,7 @@ import {
   isUnverifiedStreamError,
   openCountedStream,
   warnUnverifiedStreamFallback,
-} from '../openai';
+} from '../openai-service';
 import { isSchemaObject, jsonSchemaOf } from '../../schema/to-json-schema';
 import { BaseProvider } from './base';
 import { toOpenAIContent } from './image-parts';

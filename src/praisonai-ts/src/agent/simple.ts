@@ -2,7 +2,7 @@ import { stopReasonFor } from './finish-reason';
 import { cancelledOr, cutObjectError, invalidOutputError } from '../llm/answer-outcome';
 import { isSchemaObject, jsonSchemaOf, looksLikeJsonSchema } from '../schema/to-json-schema';
 import { functionTool, normalizeTools, parseToolArguments, type AgentTools } from '../tools/agent-tools';
-import { OpenAIService } from '../llm/openai';
+import { OpenAIService } from '../llm/openai-service';
 import { isTransientError, requestedDelayMs, wait } from '../llm/retry';
 import { timerDelay } from '../utils/timers';
 import { Logger } from '../utils/logger';
@@ -779,6 +779,8 @@ interface PreparedTurn {
   answerSchema?: Record<string, any>;
   /** The provider has checked the answer already. */
   answerFits?: boolean;
+  /** The provider has read the answer as JSON and found a string. */
+  answerDecoded?: boolean;
   toolChoice?: 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
   seed?: number;
   /**
@@ -2873,11 +2875,12 @@ export class Agent {
       const { object } = await backend.generateObject({ messages, schema, temperature, signal });
       // The AI SDK checks a schema object itself, and gives the parsed value: that need not fit the schema again.
       turn.answerFits = this._backendSource === 'ai-sdk' && isSchemaObject(schema);
-      return typeof object === 'string' ? object : JSON.stringify(object) ?? '';
+      turn.answerDecoded = typeof object === 'string';
+      return turn.answerDecoded ? object : JSON.stringify(object) ?? '';
     } catch (error) {
       const { code, partialText } = error as { code?: string; partialText?: string };
       if (code !== 'INVALID_OUTPUT' || partialText === undefined) throw error;
-      turn.answerFits = false;
+      turn.answerFits = turn.answerDecoded = false;
       return partialText;
     }
   }
@@ -2885,7 +2888,7 @@ export class Agent {
   /** A structured answer that fits its schema. One that does not goes back to the model like a rejected guardrail. */
   private async fitAnswer(turn: PreparedTurn, answer: string): Promise<string> {
     answerCheck ??= await import('../schema/check-answer');
-    const checked = await answerCheck.checkAnswer(turn.answerSchema, answer);
+    const checked = await answerCheck.checkAnswer(turn.answerSchema, answer, turn.answerDecoded);
     if ('text' in checked) return checked.text;
     if (turn.stopReason === 'length_truncated') throw cutObjectError(answer);
     throw Object.assign(new GuardrailRetry(checked.problem), { cause: invalidOutputError(checked.problem, answer) });
@@ -3510,10 +3513,11 @@ export class Agent {
                 // Without the draft just added: Claude refuses a structured
                 // request that ends with an assistant message.
                 finalResponse = await this.askForObject(backend, messages.slice(0, -1), turn, abortSignal);
+                finishReason = undefined; // the draft's, which is not the answer
               } else {
                 finalResponse = result.text || '';
               }
-              if (wrapUp) finalResponse = answerAtLimit(this.name, maxIterations, finalResponse, messages, turn);
+              if (wrapUp) finalResponse = answerAtLimit(this.name, maxIterations, finalResponse, finishReason, messages, turn);
               continueConversation = false;
             }
           }
@@ -3624,7 +3628,7 @@ export class Agent {
             finishReason = response.finishReason;
             continueConversation = false;
           }
-          if (wrapUp) finalResponse = answerAtLimit(this.name, maxIterations, finalResponse, messages, turn);
+          if (wrapUp) finalResponse = answerAtLimit(this.name, maxIterations, finalResponse, finishReason, messages, turn);
         }
       } else if (streaming && !outputSchema) {
         // Use streaming with full conversation history (OpenAI, no tools)

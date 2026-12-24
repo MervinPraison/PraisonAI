@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { DEFAULT_OPENAI_SERVICE_MODEL, OpenAIService } from '../llm/openai';
+import { DEFAULT_OPENAI_SERVICE_MODEL, OpenAIService } from '../llm/openai-service';
 import { Logger } from '../utils/logger';
 import { randomUUID } from '../utils/uuid';
 import { notYetHonoured, unhonouredFor } from '../utils/parity-notice';

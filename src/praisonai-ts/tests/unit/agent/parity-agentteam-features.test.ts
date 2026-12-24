@@ -30,7 +30,7 @@ const answer = (model: string, prompt: string): string => {
 
 const lastMessage = (messages: any[]): string => messages[messages.length - 1]?.content ?? '';
 
-jest.mock('../../../src/llm/openai', () => ({
+jest.mock('../../../src/llm/openai-service', () => ({
   OpenAIService: jest.fn().mockImplementation((model: string) => ({
     model,
     generateText: jest.fn(async (prompt: string) => answer(model, prompt)),

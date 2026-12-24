@@ -11,17 +11,23 @@ export type CheckedAnswer = { text: string } | { problem: string };
 /**
  * The answer as JSON text that fits `schema`, or what is wrong with it. JSON
  * inside a code fence or a sentence counts, as in Python, and is taken out.
+ * `decoded` says that the provider read the JSON already and found a string.
  */
-export async function checkAnswer(schema: any, answer: string): Promise<CheckedAnswer> {
+export async function checkAnswer(schema: any, answer: string, decoded = false): Promise<CheckedAnswer> {
   const found = jsonIn(answer);
   if (found) {
     const outcome = await check(schema, found.value, readJsonForm, limits);
-    return 'issues' in outcome ? { problem: describeIssues(outcome.issues) } : { text: found.text };
+    if (!('issues' in outcome)) return { text: found.text };
+    // A string without its quotes can look like other JSON: `123`, `true`, `see [1]`.
+    return decoded && await fitsAsString(schema, answer) ? { text: answer } : { problem: describeIssues(outcome.issues) };
   }
   if (!answer.trim()) return { problem: 'it is empty' };
-  // The AI SDK gives a schema for a single string back without its quotes.
-  return 'issues' in await check(schema, answer, readJsonForm, limits) ? { problem: 'it is not valid JSON' } : { text: answer };
+  return await fitsAsString(schema, answer) ? { text: answer } : { problem: 'it is not valid JSON' };
 }
+
+/** The AI SDK gives a schema for a single string back without its quotes. */
+const fitsAsString = async (schema: any, answer: string): Promise<boolean> =>
+  !('issues' in await check(schema, answer, readJsonForm, limits));
 
 /** An answer is held to the limits of a plain JSON Schema too. Others, such as `format`, are left alone. */
 const limits: Limits = (schema, value, refuse) => {

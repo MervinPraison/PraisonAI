@@ -168,12 +168,12 @@ test("a small bundle is within budget", async () => {
 
 test("a chunk behind an import() is charged to the LAZY budget, not the shell", async () => {
   // Over the shell budget, under the lazy one, reached only through import():
-  // this must PASS. It is the whole point of splitting -- the engine is far
+  // this must PASS. It is the whole point of splitting -- the engine may be
   // larger than the shell is allowed to be, and that is fine because nobody
   // pays for it before first paint. One budget could not say this.
   const { runSplit } = await fixture({
     "main.js": "export const load = () => import('./big.js');\n",
-    "big.js": blob(SHELL_BUDGET_BYTES + 100 * 1024),
+    "big.js": blob((SHELL_BUDGET_BYTES + LAZY_BUDGET_BYTES) / 2),
   });
   const report = await runSplit();
   assert.ok(report.shellBytes < SHELL_BUDGET_BYTES, `shell is ${report.shellBytes}`);

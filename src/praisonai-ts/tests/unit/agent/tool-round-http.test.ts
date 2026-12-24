@@ -229,6 +229,16 @@ describe('running out of steps', () => {
       expect(JSON.stringify(agent.getHistory())).not.toContain('step limit');
     });
 
+  it.each(PATHS.flatMap(([path, llm]) => [[path, llm, true], [path, llm, false]] as const))(
+    'says when that last answer was cut off (%s, %s, stream: %s)', async (_, llm, stream) => {
+      const agent = agentWith({ llm, stream, tools: [look], maxIterations: 1 }, (request, index) => {
+        const reply = (eager as any)(request, index);
+        return reply.tools ? reply : { ...reply, finish: 'length' };
+      });
+      expect(await agent.chat('go')).toBe('best so far');
+      expect(agent.lastStopReason).toBe('length_truncated');
+    });
+
   it('leaves a run that finishes on its last step as it was', async () => {
     const agent = agentWith({ tools: [look], maxIterations: 2 }, [{ tools: [{ name: 'look', args: {} }] }, { text: 'done' }]);
     expect(await agent.chat('go')).toBe('done');

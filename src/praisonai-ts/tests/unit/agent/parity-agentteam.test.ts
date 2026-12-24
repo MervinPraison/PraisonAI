@@ -13,7 +13,7 @@ const mockLlm = {
   calls: [] as Array<{ method: string; model: string; args: any[] }>,
 };
 
-jest.mock('../../../src/llm/openai', () => ({
+jest.mock('../../../src/llm/openai-service', () => ({
   OpenAIService: jest.fn().mockImplementation((model: string) => ({
     model,
     generateText: jest.fn(async (...args: any[]) => {
