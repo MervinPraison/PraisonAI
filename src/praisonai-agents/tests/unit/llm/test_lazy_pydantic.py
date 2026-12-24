@@ -145,11 +145,13 @@ def test_lazy_names_resolve_while_another_thread_holds_the_lazy_import_lock(tmp_
         import importlib, threading
         from praisonaiagents._lazy import _cache_lock
         module = importlib.import_module("praisonaiagents.{module}")
-        thread = threading.Thread(target=getattr, args=(module, {name!r}), daemon=True)
+        found = []
+        thread = threading.Thread(target=lambda: found.append(getattr(module, {name!r})), daemon=True)
         with _cache_lock:
             thread.start()
             thread.join(30)
-            print("deadlock" if thread.is_alive() else "resolved")
+            alive = thread.is_alive()
+        print("deadlock" if alive else "resolved" if [c.__name__ for c in found] == [{name!r}] else "failed")
     """) == "resolved"
 
 
