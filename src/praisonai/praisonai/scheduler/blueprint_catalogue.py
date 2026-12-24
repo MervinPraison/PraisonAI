@@ -32,6 +32,14 @@ from praisonaiagents.scheduler.blueprint_defs import Blueprint, BlueprintSlot
 
 logger = logging.getLogger(__name__)
 
+
+def _json_scalar(value: Any) -> Any:
+    """*value* as JSON can carry it; YAML turns a bare ``2026-01-01`` into a date."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
 # ── Built-in blueprints ─────────────────────────────────────────────────────
 
 
@@ -278,9 +286,27 @@ class BlueprintCatalogue:
     # -- form / UI surface ---------------------------------------------------
 
     def form_schema(self, name: str) -> Optional[Dict[str, Any]]:
-        """Return the render-ready form schema for *name*, or ``None``."""
+        """The slots of blueprint *name* as a JSON-ready form, or ``None``."""
         bp = self.get_blueprint(name)
-        return bp.form_schema() if bp is not None else None
+        if bp is None:
+            return None
+        return {
+            "name": bp.name,
+            "description": bp.description,
+            "category": bp.category,
+            "fields": [
+                {
+                    "name": s.name,
+                    "label": s.label or s.name,
+                    "type": s.type,
+                    "default": _json_scalar(s.default),
+                    "required": s.required and s.default is None,
+                    "choices": None if s.choices is None else [_json_scalar(c) for c in s.choices],
+                    "description": s.description,
+                }
+                for s in bp.slots
+            ],
+        }
 
     # -- slot resolution -----------------------------------------------------
 

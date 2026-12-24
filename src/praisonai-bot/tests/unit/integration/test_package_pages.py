@@ -194,9 +194,12 @@ def test_automations_page_renders_a_form_per_blueprint():
 
 
 def _schema(*fields):
+    from praisonai.scheduler.blueprint_catalogue import BlueprintCatalogue
     from praisonaiagents.scheduler.blueprint_defs import Blueprint, BlueprintSlot
 
-    return Blueprint(name="x", slots=[BlueprintSlot(**f) for f in fields]).form_schema()
+    catalogue = BlueprintCatalogue()
+    catalogue.register_blueprint(Blueprint(name="x", slots=[BlueprintSlot(**f) for f in fields]))
+    return catalogue.form_schema("x")
 
 
 def test_automations_int_field_without_a_default_starts_empty():

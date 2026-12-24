@@ -17,7 +17,6 @@ Usage::
         prompt_template="Provide a briefing. Focus: {focus}",
         schedule_template="cron:{minute} {hour} * * {weekdays_expression}",
     )
-    schema = bp.form_schema()      # render-ready form/UI schema
 """
 
 from __future__ import annotations
@@ -60,13 +59,6 @@ class BlueprintSlot:
     """Help text explaining what this slot controls."""
 
 
-def _json_scalar(value: Any) -> Any:
-    """*value* as JSON can carry it; YAML turns a bare ``2026-01-01`` into a date."""
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    return str(value)
-
-
 # ── Blueprint definition ─────────────────────────────────────────────────────
 
 
@@ -75,9 +67,9 @@ class Blueprint:
     """A parameterized automation template.
 
     Blueprints are named templates with fillable slots.  They carry
-    enough metadata for CLI, YAML, Python, and dashboard/form surfaces
-    to present a consistent authoring experience.  The catalogue layer
-    resolves slots, materializes prompts, and produces concrete schedule
+    enough metadata for CLI, YAML, and Python surfaces to present a
+    consistent authoring experience.  The catalogue layer resolves
+    slots, materializes prompts, and produces concrete schedule
     expressions.
 
     This is a protocol-level dataclass — no execution logic here.
@@ -119,35 +111,6 @@ class Blueprint:
 
     builtin: bool = True
     """True for the built-in catalogue; False for user-provided YAML blueprints."""
-
-    def form_schema(self) -> Dict[str, Any]:
-        """Render-ready form schema derived from this blueprint's slots.
-
-        The returned dict is JSON-serialisable and ordered by the blueprint's
-        slot order.  Every surface (CLI, dashboard, Python) can render the
-        same form and submit values back through the catalogue's existing
-        ``resolve_slots`` / ``materialize_*`` path.
-        """
-        return {
-            "name": self.name,
-            "description": self.description,
-            "category": self.category,
-            "fields": [
-                {
-                    "name": s.name,
-                    "label": s.label or s.name,
-                    "type": s.type,
-                    "default": _json_scalar(s.default),
-                    "required": s.required and s.default is None,
-                    "choices": (
-                        [_json_scalar(c) for c in s.choices]
-                        if s.choices is not None else None
-                    ),
-                    "description": s.description,
-                }
-                for s in self.slots
-            ],
-        }
 
 
 # ── Store protocol ───────────────────────────────────────────────────────────

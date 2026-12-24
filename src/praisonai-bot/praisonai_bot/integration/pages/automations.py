@@ -1,9 +1,9 @@
 """Optional L3 page — automation blueprint forms.
 
 Lists the blueprint catalogue and renders each blueprint's slots as an aiui
-form derived from ``Blueprint.form_schema()``.  Submitting a form calls the
-existing blueprint resolve/materialise/create path, so there is no second
-job engine or validation path.
+form derived from ``BlueprintCatalogue.form_schema()``.  Submitting a form
+calls the existing blueprint resolve/materialise/create path, so there is no
+second job engine or validation path.
 """
 
 from __future__ import annotations
