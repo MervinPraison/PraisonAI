@@ -440,15 +440,3 @@ def test_auto_approve_lifts_a_default_denial_only_for_a_rule_about_the_tool(rule
     monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", "true")
     agent = Agent(name="a", instructions="i", approval=ApprovalConfig(backend=Refuses(), permissions=rules))
     assert agent._resolve_approval_decision(*STATUS).approved is runs
-
-
-def test_spelled_out_defaults_are_the_approved_call():
-    """A helper that passes a tool's defaults on does not need a second approval."""
-    from praisonaiagents.approval import _bind_call_args
-
-    def tool(command, cwd=None, timeout=30, background=False):
-        """Example."""
-
-    assert _bind_call_args(tool, ("ls",), {"cwd": None, "timeout": 30}) == {"command": "ls"}
-    assert _bind_call_args(tool, ("ls",), {"timeout": 31, "background": 0}) == {
-        "command": "ls", "timeout": 31, "background": 0}

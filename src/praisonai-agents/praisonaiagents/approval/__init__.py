@@ -110,8 +110,9 @@ def is_already_approved(
     arguments: Optional[Dict] = None,
     agent_name: Optional[str] = None,
     scope_id: Optional[str] = None,
+    defaults: Optional[Dict] = None,
 ) -> bool:
-    return get_approval_registry().is_already_approved(tool_name, arguments, agent_name, scope_id)
+    return get_approval_registry().is_already_approved(tool_name, arguments, agent_name, scope_id, defaults)
 
 def is_yaml_approved(tool_name: str) -> bool:
     return get_approval_registry().is_yaml_approved(tool_name)
@@ -200,14 +201,21 @@ def _bind_call_args(func: Callable, args: tuple, kwargs: Dict) -> Dict:
         first_param = next(iter(sig.parameters), None)
         if first_param in ("self", "cls"):
             result.pop(first_param, None)
-        # A helper may spell out the defaults: that is still the approved call.
-        defaults = {n: p.default for n, p in sig.parameters.items()}
-        return {n: v for n, v in result.items() if type(v) is not type(defaults[n]) or v != defaults[n]}
+        return result
     except (TypeError, ValueError):
         merged = dict(kwargs)
         if args:
             merged["__args__"] = args
         return merged
+
+
+def _call_defaults(func: Callable) -> Dict:
+    """The arguments *func* fills in when a call leaves them out."""
+    try:
+        params = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return {}
+    return {p.name: p.default for p in params if p.default is not p.empty}
 
 
 def require_approval(risk_level: RiskLevel = "high"):
@@ -226,7 +234,7 @@ def require_approval(risk_level: RiskLevel = "high"):
             # (e.g. read_file("/etc/passwd")) would all collapse to the same
             # empty-argument key, letting one approval unlock any later value.
             approval_args = _bind_call_args(func, args, kwargs)
-            if is_already_approved(tool_name, approval_args):
+            if is_already_approved(tool_name, approval_args, defaults=_call_defaults(func)):
                 return func(*args, **kwargs)
             if is_yaml_approved(tool_name):
                 mark_approved(tool_name, approval_args)
@@ -260,7 +268,7 @@ def require_approval(risk_level: RiskLevel = "high"):
         @wraps(func)
         async def async_wrapper(*args, **kwargs):
             approval_args = _bind_call_args(func, args, kwargs)
-            if is_already_approved(tool_name, approval_args):
+            if is_already_approved(tool_name, approval_args, defaults=_call_defaults(func)):
                 return await func(*args, **kwargs)
             if is_yaml_approved(tool_name):
                 mark_approved(tool_name, approval_args)

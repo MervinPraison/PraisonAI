@@ -165,6 +165,12 @@ def _accepts_timeout(backend) -> bool:
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _hash_each(arguments: Optional[Dict]) -> Dict[str, str]:
+    """The identity hash of every single argument, to compare calls argument by argument."""
+    from .utils import hash_tool_args
+    return {name: hash_tool_args({name: value}) for name, value in (arguments or {}).items()}
+
+
 async def _ask_with_timeout(backend: ApprovalProtocol, request: ApprovalRequest, timeout):
     """Bound the console worker too. Cancelling its future cannot stop a blocking read.
 
@@ -256,9 +262,10 @@ class ApprovalRegistry:
         self._session_scoped_targets: Set[tuple[Optional[str], str]] = set()
 
         # Context variables (per-coroutine / per-thread)
-        # Per-context approval cache: an insertion-ordered ``{cache_key: scope}``
-        # mapping, replaced (never mutated) on every write. ``None`` = empty.
-        self._approved_context: contextvars.ContextVar[Optional[Dict[str, str]]] = contextvars.ContextVar(
+        # Per-context approval cache: an insertion-ordered ``{cache_key: (scope,
+        # {argument: hash})}`` mapping, replaced (never mutated) on every write.
+        # ``None`` = empty.
+        self._approved_context: contextvars.ContextVar[Optional[Dict[str, tuple]]] = contextvars.ContextVar(
             "approved_context", default=None
         )
         self._active_scope: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
@@ -484,13 +491,13 @@ class ApprovalRegistry:
         if key in current and not dead:
             return
         if isinstance(current, dict):
-            fresh = {k: s for k, s in current.items() if s not in dead} if dead else dict(current)
+            fresh = {k: v for k, v in current.items() if v[0] not in dead} if dead else dict(current)
         else:  # tolerate a plain set written by older code or tests
             # Keys are "{scope}:{tool}:{hash}" and scope ids themselves contain
             # a colon ("{name}:{uuid}"), so strip the last two fields.
-            fresh = {k: k.rsplit(":", 2)[0] for k in current}
+            fresh = {k: (k.rsplit(":", 2)[0], None) for k in current}
         fresh.pop(key, None)
-        fresh[key] = scope
+        fresh[key] = (scope, _hash_each(arguments))
         overflow = len(fresh) - self._MAX_CONTEXT_APPROVALS
         if overflow > 0:
             for old in list(fresh)[:overflow]:
@@ -534,14 +541,33 @@ class ApprovalRegistry:
         arguments: Optional[Dict] = None,
         agent_name: Optional[str] = None,
         scope_id: Optional[str] = None,
+        defaults: Optional[Dict] = None,
     ) -> bool:
+        """Return whether this exact call was approved in this context.
+
+        *defaults* are those of the function about to run. With them, leaving an
+        argument out and passing its default are the same call.
+        """
         if scope_id is None and agent_name is None:
             scope_id = self._active_scope.get(None)
         # Honour an explicit mark_approved() from the agent approval path even
         # for critical tools (e.g. execute_command after AutoApproveBackend).
-        if self._approval_cache_key(tool_name, arguments or {}, agent_name, scope_id) in (self._approved_context.get(None) or ()):
+        key = self._approval_cache_key(tool_name, arguments or {}, agent_name, scope_id)
+        approved = self._approved_context.get(None) or ()
+        if key in approved:
             return True
-        return False
+        if not defaults or not isinstance(approved, dict):
+            return False
+        call = _hash_each(arguments)
+        if "unhashable" in call.values():  # says nothing about the value
+            return False
+        implied = {item for item in _hash_each(defaults).items() if item[1] != "unhashable"}
+        tool = key.rpartition(":")[0]
+        return any(
+            hashes is not None and k.rpartition(":")[0] == tool
+            and hashes.items() - implied == call.items() - implied
+            for k, (_, hashes) in approved.items()
+        )
 
     def _is_session_scoped(
         self,
@@ -725,7 +751,7 @@ class ApprovalRegistry:
         try:
             approved = self._approved_context.get(None)
             if isinstance(approved, dict) and approved:
-                remaining = {k: s for k, s in approved.items() if s != scope_id}
+                remaining = {k: v for k, v in approved.items() if v[0] != scope_id}
                 if len(remaining) != len(approved):
                     self._approved_context.set(remaining)
             elif approved:  # a plain set written by older code or tests
