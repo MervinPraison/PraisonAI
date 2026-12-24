@@ -94,7 +94,8 @@ for (const [name, { llm }] of [
   contractCase(name, async ({ serve, agent }) => {
     const server = await serve(() => ({ ...cutAnswer, cutWith: 'end' }));
     const a = agent(server, { llm });
-    await outcome(a.chat('go'));
+    const { status } = await outcome(a.chat('go'));
+    expect(status).toBe('rejected');
     expect(a.lastStopReason).not.toBe('completed');
   });
 }
@@ -105,8 +106,9 @@ contractCase('A stream cut inside tool arguments does not run the tool', async (
     index === 0 ? { tools: [pay], cutInToolArgs: true, cutWith: 'end' } : { text: 'ok' },
   );
   let paid = 0;
-  await outcome(agent(server, { tools: [function pay(to: string, amount: string) { paid++; return to + amount; }] }).chat('go'));
-  expect(paid).toBe(0);
+  const pays = function pay(to: string, amount: string) { paid++; return to + amount; };
+  const { status } = await outcome(agent(server, { tools: [pays] }).chat('go'));
+  expect({ status, paid }).toEqual({ status: 'rejected', paid: 0 });
 });
 
 for (const [name, finish] of [
@@ -117,7 +119,8 @@ for (const [name, finish] of [
     for (const { path, llm } of PATHS) {
       const server = await serve((_, index) => (index === 0 ? { text: 'The first half', finish } : { text: 'and the rest' }));
       const a = agent(server, { llm });
-      await outcome(a.chat('go'));
+      const { status } = await outcome(a.chat('go'));
+      expect({ path, status }).not.toEqual({ path, status: 'waiting' });
       const continued = finish === 'length' && server.requests.length > 1;
       expect({ path, looksComplete: a.lastStopReason === 'completed' && !continued }).toEqual({ path, looksComplete: false });
     }

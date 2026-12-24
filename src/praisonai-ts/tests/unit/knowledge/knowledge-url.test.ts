@@ -63,6 +63,9 @@ describe('knowledge from a URL', () => {
     const [item] = knowledge.getAll().results;
     expect(item.text).toContain('Office hours are nine to five.');
     expect(item.metadata).toMatchObject({ source_type: 'url', source: `${origin}/moved` });
+    // The test server is on IPv4 only, and some machines give ::1 first for this name.
+    (dns.lookup as unknown as jest.Mock).mockImplementationOnce(((_h: string, _o: any, cb: any) =>
+      cb(null, [{ address: '127.0.0.1', family: 4 }])) as any);
     expect((await safeFetchText(origin.replace('127.0.0.1', 'localhost'))).status).toBe(200);
     for (const packed of ['gzip', 'deflate', 'raw']) {
       expect((await safeFetchText(`${origin}/${packed}`)).text).toBe('packed café');

@@ -3,7 +3,7 @@
  * the form the docs use, and not only as `praisonai/<folder>/index`.
  *
  * The check builds a stand-in for the installed package: the real package.json
- * over empty files laid out exactly as the build lays them out. Node's own
+ * over tiny files laid out exactly as the build lays them out. Node's own
  * resolver (ESM and CommonJS) and TypeScript's resolver then answer, so no
  * build is needed and a folder added later is covered on the day it is added.
  */
@@ -47,9 +47,14 @@ describe('folder imports', () => {
     const pkg = path.join(app, 'node_modules', 'praisonai');
     dist = path.join(pkg, 'dist');
     for (const m of modules) {
-      for (const file of [`${m}.js`, `${m}.d.ts`, `esm/${m}.js`]) {
+      // Each file exports its own address, so an import shows which one it got.
+      for (const [file, code] of [
+        [`${m}.js`, `module.exports = require('url').pathToFileURL(__filename).href;`],
+        [`${m}.d.ts`, 'export {};'],
+        [`esm/${m}.js`, 'export default import.meta.url;'],
+      ]) {
         fs.mkdirSync(path.dirname(path.join(dist, file)), { recursive: true });
-        fs.writeFileSync(path.join(dist, file), file.endsWith('.d.ts') ? 'export {};' : '');
+        fs.writeFileSync(path.join(dist, file), code);
       }
     }
     fs.writeFileSync(path.join(dist, 'esm', 'package.json'), '{"type":"module"}');
@@ -84,10 +89,8 @@ describe('folder imports', () => {
        const out = {};
        for (const s of JSON.parse(process.argv[2])) {
          try {
-           const url = import.meta.resolve('praisonai/' + s);
-           await import(url);
-           out[s] = fileURLToPath(url);
-         } catch (e) { out[s] = e.code; }
+           out[s] = fileURLToPath((await import('praisonai/' + s)).default);
+         } catch (e) { out[s] = e.code ?? String(e); }
        }
        console.log(JSON.stringify(out));`
     );

@@ -48,6 +48,16 @@ test('OpenAI: JSON, SSE, tool calls, usage and recorded requests', async () => {
   expect(server.aborted).toBe(0);
 });
 
+test('streamed text keeps every space and line break', async () => {
+  for (const text of ['  hello \n\n there \n', '\n one', ' \n ', 'word', '']) {
+    await start(() => ({ text }));
+    const streamed = await collect(await client().chat.completions.create({ ...ask, stream: true }));
+    expect(streamed.text).toBe(text);
+    expect((await client().chat.completions.create(ask)).choices[0].message.content).toBe(text);
+    await server.close();
+  }
+});
+
 test('errors, resets, cuts and an empty script reach the client', async () => {
   await start([
     { status: 429, error: { code: 'insufficient_quota', message: 'no credit' }, headers: { 'x-a': 'b' } },
