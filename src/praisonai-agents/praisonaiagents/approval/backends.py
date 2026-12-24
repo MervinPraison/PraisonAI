@@ -47,12 +47,30 @@ def _stdin_is_terminal() -> bool:
     return _is_terminal(sys.stdin)
 
 
+class _TerminalForThisThread:
+    """Stdout that is *terminal* for the thread that asks and *captured* for the rest.
+
+    A prompt can outlive its turn. Other threads keep their own output meanwhile,
+    and whoever still holds this object afterwards writes to *captured*.
+    """
+
+    def __init__(self, terminal: Any, captured: Any):
+        import io
+        self._terminal = terminal
+        self._captured = io.StringIO() if captured is None else captured
+        self._asking: Optional[int] = threading.get_ident()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._terminal if threading.get_ident() == self._asking else self._captured, name)
+
+
 @contextlib.contextmanager
 def prompt_on_terminal():
     """Print on the terminal inside this block, even while stdout is captured.
 
-    A person whose answer is read from a terminal has to see the question. Does
-    nothing without a terminal to read from or to print to.
+    A person whose answer is read from a terminal has to see the question. Only
+    this thread prints there. Does nothing without a terminal to read from or to
+    print to.
     """
     import sys
     captured = sys.stdout
@@ -62,11 +80,12 @@ def prompt_on_terminal():
     if terminal is None:
         yield
         return
-    sys.stdout = terminal
+    sys.stdout = visible = _TerminalForThisThread(terminal, captured)
     try:
         yield
     finally:
-        if sys.stdout is terminal:
+        visible._asking = None
+        if sys.stdout is visible:  # else the capture ended while the prompt was open
             sys.stdout = captured
 
 

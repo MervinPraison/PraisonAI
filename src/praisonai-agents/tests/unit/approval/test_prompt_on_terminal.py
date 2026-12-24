@@ -1,7 +1,9 @@
 """An approval prompt is printed where the person who answers can see it."""
 
+import contextlib
 import io
 import sys
+import threading
 
 import pytest
 
@@ -38,3 +40,65 @@ def test_a_missing_stream_is_left_alone(monkeypatch):
         monkeypatch.setattr(sys, name, None)
     with prompt_on_terminal():
         assert sys.stdout is None
+
+
+def _on_a_terminal(monkeypatch):
+    real, captured = _Stream(True), _Stream(False)
+    monkeypatch.setattr(sys, "stdin", _Stream(True))
+    monkeypatch.setattr(sys, "stdout", real)
+    monkeypatch.setattr(sys, "__stdout__", real)
+    return real, captured
+
+
+def _open_prompt(answer):
+    shown = threading.Event()
+
+    def ask():
+        with prompt_on_terminal():
+            print("allow?")
+            shown.set()
+            answer.wait(10)
+            print("thanks")
+
+    thread = threading.Thread(target=ask)
+    thread.start()
+    assert shown.wait(10)
+    return thread
+
+
+def test_an_answer_after_the_capture_ended_leaves_stdout_alone(monkeypatch):
+    real, captured = _on_a_terminal(monkeypatch)
+    answer = threading.Event()
+    with contextlib.redirect_stdout(captured):
+        thread = _open_prompt(answer)
+    answer.set()
+    thread.join(10)
+    assert sys.stdout is real
+    print("later output")
+    assert real.getvalue() == "allow?\nthanks\nlater output\n" and captured.getvalue() == ""
+
+
+def test_only_the_prompt_leaves_the_capture(monkeypatch):
+    real, captured = _on_a_terminal(monkeypatch)
+    answer, inner = threading.Event(), _Stream(False)
+    with contextlib.redirect_stdout(captured):
+        thread = _open_prompt(answer)
+        print("program output")
+        with contextlib.redirect_stdout(inner):
+            answer.set()
+            thread.join(10)
+        print("more output")
+    assert sys.stdout is real
+    assert real.getvalue() == "allow?\n"  # the inner capture took the rest
+    assert captured.getvalue() == "program output\nmore output\n"
+
+
+def test_a_program_without_stdout_can_print_while_a_prompt_is_open(monkeypatch):
+    real, _ = _on_a_terminal(monkeypatch)
+    monkeypatch.setattr(sys, "stdout", None)
+    answer = threading.Event()
+    thread = _open_prompt(answer)
+    print("nowhere to go")
+    answer.set()
+    thread.join(10)
+    assert sys.stdout is None and real.getvalue() == "allow?\nthanks\n"
