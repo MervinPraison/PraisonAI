@@ -1,0 +1,240 @@
+/**
+ * What a Task asks for in a team run: its guardrail with retries, the context it
+ * chose, and its output file. Over a real local HTTP server.
+ */
+process.env.PRAISONAI_PARITY_SILENT = '1';
+
+import { startTeamModelServer, type SeenRequest, type TeamModelServer } from './team-model-server';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { Agent, AgentTeam, Task, type TeamTask } from '../../../src/index';
+import { Logger } from '../../../src/utils/logger';
+
+let server: TeamModelServer;
+let savedEnv: NodeJS.ProcessEnv;
+let folder: string;
+let answer: (request: SeenRequest, index: number) => string;
+let errors: jest.SpyInstance;
+
+beforeEach(async () => {
+  savedEnv = { ...process.env };
+  answer = (_request, index) => `answer${index + 1}`;
+  server = await startTeamModelServer((request, index) => answer(request, index));
+  folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'team-options-')));
+  process.env.OPENAI_BASE_URL = server.url;
+  process.env.OPENAI_API_KEY = 'dummy';
+  process.env.PRAISONAI_PROJECT_ROOT = folder;
+  errors = jest.spyOn(Logger, 'error').mockResolvedValue(undefined);
+  jest.spyOn(Logger, 'warn').mockResolvedValue(undefined);
+});
+
+afterEach(async () => {
+  process.env = savedEnv;
+  jest.restoreAllMocks();
+  fs.rmSync(folder, { recursive: true, force: true });
+  await server.close();
+});
+
+const agent = (name: string) => new Agent({ name, instructions: name, llm: 'gpt-4o-mini', verbose: false, stream: false });
+const quiet = { verbose: false } as const;
+/** The manager of a hierarchical run: hands out the tasks in order. */
+const isManager = (request: SeenRequest) => request.system.includes('Decide the order of tasks');
+const manager = () => {
+  let next = 0;
+  return () => JSON.stringify({ task_id: next++, agent_name: '', action: 'execute' });
+};
+const prompts = () => server.seen.map((request) => request.prompt);
+
+describe('guardrails', () => {
+  it('retries a rejected answer with the reason and the rejected answer, three times in all', async () => {
+    const seenByCheck: string[] = [];
+    const task: TeamTask = new Task({
+      name: 'write', description: 'Write a line.', agent: agent('W'),
+      guardrails: (output: { raw: string }) => { seenByCheck.push(output.raw); return [false, 'too bland']; },
+    });
+    const results = await new AgentTeam({ tasks: [task], ...quiet }).start();
+
+    expect(seenByCheck).toEqual(['answer1', 'answer2', 'answer3']);
+    expect(server.seen).toHaveLength(3);
+    expect(prompts()[0]).not.toContain('too bland');
+    expect(prompts()[1]).toContain('Previous attempt failed validation with reason: too bland');
+    expect(prompts()[1]).toContain('Rejected output: answer1');
+    expect(prompts()[2]).toContain('Rejected output: answer2');
+    expect(results).toEqual(['']);
+    expect(task.status).toBe('failed');
+    expect(task.result).toBeNull();
+    expect(errors.mock.calls.flat().join(' ')).toContain('too bland');
+  });
+
+  it('keeps the first accepted answer, and passes only that on', async () => {
+    const seenDone: string[] = [];
+    const team = new AgentTeam({
+      tasks: [
+        { description: 'Write.', agent: agent('W'), guardrails: (o: { raw: string }) => (o.raw === 'answer2' ? true : [false, 'not two']), onTaskComplete: (o: { raw: string }) => { seenDone.push(o.raw); } },
+        { description: 'Edit.', agent: agent('E') },
+      ],
+      ...quiet,
+    });
+    expect(await team.start()).toEqual(['answer2', 'answer3']);
+    expect(seenDone).toEqual(['answer2']);
+    expect(prompts()[2]).toContain('answer2');
+    expect(prompts()[2]).not.toContain('answer1');
+  });
+
+  it('uses a replacement answer', async () => {
+    const task: TeamTask = new Task({ description: 'Write.', agent: agent('W'), guardrails: (o: { raw: string }) => [true, o.raw.toUpperCase()] });
+    expect(await new AgentTeam({ tasks: [task], ...quiet }).start()).toEqual(['ANSWER1']);
+    expect(task.result).toMatchObject({ raw: 'ANSWER1' });
+  });
+
+  it('a check that throws rejects the answer', async () => {
+    let calls = 0;
+    const team = new AgentTeam({
+      tasks: [{ description: 'Write.', agent: agent('W'), guardrails: () => { if (++calls === 1) throw new Error('no title'); return [true, null]; } }],
+      ...quiet,
+    });
+    expect(await team.start()).toEqual(['answer2']);
+    expect(prompts()[1]).toContain('no title');
+  });
+
+  it("maxRetries is the task's own limit, and 0 throws", async () => {
+    const checked = (maxRetries: number) => new AgentTeam({
+      tasks: [{ name: 't', description: 'Write.', agent: agent('W'), maxRetries, guardrails: () => [false, 'no'] }], ...quiet,
+    });
+    await checked(2).start();
+    expect(server.seen).toHaveLength(2);
+    await expect(checked(0).start()).rejects.toThrow(/guardrail rejected the answer.*no/);
+    expect(server.seen).toHaveLength(3);
+  });
+
+  it('a string is a rule that a model judges', async () => {
+    let verdicts = 0;
+    answer = (request) => {
+      if (!request.all.includes('Must rhyme')) return `draft ${request.all.includes('failed validation') ? 2 : 1}`;
+      return ++verdicts === 1 ? '{"score": 0.1, "passed": false, "reasoning": "it does not rhyme"}' : '{"score": 0.9, "passed": true, "reasoning": "fine"}';
+    };
+    const team = new AgentTeam({ tasks: [{ description: 'Write.', agent: agent('W'), guardrails: 'Must rhyme' }], ...quiet });
+    expect(await team.start()).toEqual(['draft 2']);
+    expect(verdicts).toBe(2);
+    expect(server.seen[2].all).toContain('it does not rhyme');
+  });
+
+  it('stops the run after a task that never passed, unless a later task opted in', async () => {
+    const build = (over: object) => new AgentTeam({
+      tasks: [
+        { name: 'a', description: 'A.', agent: agent('A'), guardrails: () => [false, 'no'], ...over },
+        { name: 'b', description: 'B.', agent: agent('B') },
+      ],
+      ...quiet,
+    });
+    expect(await build({}).start()).toEqual(['', '']);
+    expect(prompts().some((p) => p.startsWith('B.'))).toBe(false);
+    const results = await build({ onError: 'continue' }).start();
+    expect(results[0]).toBe('');
+    expect(results[1]).toMatch(/^answer/);
+    expect(prompts().pop()).toMatch(/^B\./);
+    expect(prompts().pop()).not.toContain('input');
+  });
+
+  it('a second run starts again', async () => {
+    let allow = false;
+    const team = new AgentTeam({ tasks: [{ description: 'A.', agent: agent('A'), guardrails: () => (allow ? true : [false, 'no']) }], ...quiet });
+    expect(await team.start()).toEqual(['']);
+    allow = true;
+    expect(await team.start()).toEqual(['answer4']);
+    expect(prompts()[3]).not.toContain('failed validation');
+  });
+
+  it.each(['parallel', 'hierarchical'] as const)('works when the process is %s', async (process) => {
+    const decide = manager();
+    answer = (request) => {
+      if (isManager(request)) return decide();
+      return request.all.includes('Previous attempt failed') ? 'good' : 'bad';
+    };
+    const team = new AgentTeam({
+      tasks: [{ description: 'Write.', agent: agent('W'), guardrails: (o: { raw: string }) => (o.raw === 'good' ? true : [false, 'be good']) }],
+      process, ...quiet,
+    });
+    expect(await team.start()).toEqual(['good']);
+  });
+});
+
+describe('chosen context', () => {
+  it.each(['sequential', 'parallel', 'hierarchical'] as const)('%s: the third task gets the first answer and not the second', async (process) => {
+    const decide = manager();
+    answer = (request) => {
+      if (isManager(request)) return decide();
+      const own = ['FIRST', 'SECOND', 'THIRD'].find((name) => request.system.includes(name));
+      return `text-of-${own}`;
+    };
+    const first: TeamTask = new Task({ name: 'one', description: 'Do one.', agent: agent('FIRST') });
+    const second: TeamTask = new Task({ name: 'two', description: 'Do two.', agent: agent('SECOND') });
+    const third: TeamTask = new Task({ name: 'three', description: 'Do three.', agent: agent('THIRD'), context: [first] });
+    const team = new AgentTeam({ tasks: [first, second, third], process, ...quiet });
+    expect(await team.start()).toEqual(['text-of-FIRST', 'text-of-SECOND', 'text-of-THIRD']);
+    const sent = server.seen.filter((request) => !isManager(request) && request.system.includes('THIRD'));
+    expect(sent).toHaveLength(1);
+    expect(sent[0].all).toContain('text-of-FIRST');
+    expect(sent[0].all).not.toContain('text-of-SECOND');
+  });
+
+  it('runs a task after the ones it depends on, whatever the list order', async () => {
+    const first: TeamTask = new Task({ name: 'one', description: 'Do one.', agent: agent('A') });
+    const last: TeamTask = new Task({ name: 'last', description: 'Do last.', agent: agent('B'), context: [first] });
+    expect(await new AgentTeam({ tasks: [last, first], ...quiet }).start()).toEqual(['answer2', 'answer1']);
+    expect(prompts()[0]).toMatch(/^Do one\./);
+    expect(prompts()[1]).toContain('answer1');
+  });
+
+  it('without a choice a task still gets the previous answer', async () => {
+    await new AgentTeam({ tasks: [{ description: 'A.', agent: agent('A') }, { description: 'B.', agent: agent('B') }], ...quiet }).start();
+    expect(prompts()[1]).toContain('answer1');
+  });
+});
+
+describe('outputFile', () => {
+  const save = (over: object) => {
+    const task: TeamTask = new Task({ description: 'Write.', agent: agent('W'), ...over });
+    const team = new AgentTeam({ tasks: [task], ...quiet });
+    return { task, run: () => team.start() };
+  };
+
+  it('is on disk after the run, and a later run replaces it', async () => {
+    const { run } = save({ outputFile: 'out.md' });
+    await run();
+    expect(fs.readFileSync(path.join(folder, 'out.md'), 'utf8')).toBe('answer1');
+    await run();
+    expect(fs.readFileSync(path.join(folder, 'out.md'), 'utf8')).toBe('answer2');
+  });
+
+  it('makes the folder only when asked, and a missing folder does not fail the task', async () => {
+    const without = save({ outputFile: 'new/out.md' });
+    expect(await without.run()).toEqual(['answer1']);
+    expect(without.task.status).toBe('completed');
+    expect(without.task.nonFatalErrors.join()).toContain('could not save outputFile');
+    await save({ outputFile: 'new/{{name}}.md', variables: { name: 'kai' }, createDirectory: true }).run();
+    expect(fs.readFileSync(path.join(folder, 'new/kai.md'), 'utf8')).toBe('answer2');
+  });
+
+  it('stays inside the project folder', async () => {
+    const outside = path.join(os.tmpdir(), `team-outside-${process.pid}.md`);
+    const { task, run } = save({ outputFile: outside });
+    await run();
+    expect(fs.existsSync(outside)).toBe(false);
+    expect(task.nonFatalErrors.join()).toContain('outside the project folder');
+  });
+
+  it('writes no file for a rejected answer', async () => {
+    await save({ outputFile: 'out.md', guardrails: () => [false, 'no'] }).run();
+    expect(fs.existsSync(path.join(folder, 'out.md'))).toBe(false);
+  });
+});
+
+it('debug lines name the task, not its settings', () => {
+  const debug = jest.spyOn(Logger, 'debug').mockResolvedValue(undefined);
+  const task: TeamTask = new Task({ name: 'named', description: 'A.', variables: { token: 'value-to-keep-out' } });
+  expect(task.name).toBe('named');
+  expect(debug.mock.calls.length).toBeGreaterThan(0);
+  expect(JSON.stringify(debug.mock.calls)).not.toContain('value-to-keep-out');
+});

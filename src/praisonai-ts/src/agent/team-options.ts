@@ -113,6 +113,22 @@ export function resolveTeamExecution(value: unknown): TeamExecutionSettings {
   return resolved;
 }
 
+/**
+ * How many times a task may be tried.
+ *
+ * Python parity: `_task_retry_limit`. A task's own `maxRetries` wins (0 still
+ * means one try). A checked task (`guardrails`) otherwise gets three, unless the
+ * team's `execution` asked for another number.
+ */
+export function taskAttemptLimit(task: Task | undefined, execution: unknown, teamLimit: number): number {
+  if (task && (task.hasOwnRetryLimit || task.maxRetries !== 3)) return Math.max(1, task.maxRetries);
+  if (task?.guardrail === undefined) return Math.max(1, teamLimit);
+  const overrides = Array.isArray(execution) ? execution[1] : execution;
+  const asked = !!overrides && typeof overrides === 'object'
+    && numberField(overrides as Record<string, unknown>, 'maxRetries', 'max_retries') !== undefined;
+  return asked || teamLimit !== DEFAULT_EXECUTION.maxRetries ? teamLimit : 3;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // hooks
 // ─────────────────────────────────────────────────────────────────────────────
