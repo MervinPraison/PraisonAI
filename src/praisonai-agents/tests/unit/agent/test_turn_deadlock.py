@@ -1145,6 +1145,17 @@ def test_a_stream_whose_cleanup_raises_frees_its_agent():
 def test_a_stream_that_ends_on_another_thread_leaves_no_mark_where_it_began():
     """The first thread then ran a turn of the same agent without its lock."""
     a, inside, end, log = Bot("a"), threading.Event(), threading.Event(), []
+    lock, waits = turn_lock._thread_lock(a), threading.Event()
+
+    class Watched:
+        acquire, release, __exit__ = lock.acquire, lock.release, lock.__exit__
+
+        def __enter__(self):
+            if lock.locked():
+                waits.set()
+            return lock.__enter__()
+
+    a._turn_lock = Watched()
     stream = a.stream(None, None)
     began_in = contextvars.copy_context()
     began_in.run(next, stream)
@@ -1158,7 +1169,7 @@ def test_a_stream_that_ends_on_another_thread_leaves_no_mark_where_it_began():
     other = _start(lambda: a.chat(busy))
     assert inside.wait(LIMIT)
     second = _start(lambda: began_in.run(a.chat, lambda: log.append("second begins")))
-    _pause()  # the second turn waits for its lock
+    assert waits.wait(LIMIT)  # the second turn waits for its lock
     end.set()
     other(), second()
     assert log == ["other ends", "second begins"]
@@ -1191,3 +1202,45 @@ def test_a_stream_closed_inside_another_turn_is_a_wait_of_that_turn():
     assert c_busy.wait(LIMIT)
     _start(lambda: b.chat(stream.close))()
     assert c_turn() == ["b"]
+
+
+def test_a_streams_cleanup_can_call_its_own_agent_in_another_context():
+    class Cleans(Bot):
+        @turn_lock.serial_stream_turn
+        def stream(self):
+            try:
+                yield 1
+            finally:
+                said.append(self.chat())
+
+    said, stream = [], Cleans("a").stream()
+    contextvars.copy_context().run(next, stream)
+    stream.close()
+    assert said == ["a"]
+
+
+def test_closing_an_older_stream_keeps_the_mark_of_the_running_turn():
+    """The turn then waited for itself at its next nested call."""
+    a = Bot("a")
+    stream = a.stream(None, None)
+    contextvars.copy_context().run(next, stream)
+
+    async def tool():
+        stream.close()
+        return await a.achat()
+
+    assert _run_async(lambda: a.achat(tool)) == "a"
+
+
+def test_a_stream_closed_as_a_turn_starts_to_wait_leaves_that_wait_known():
+    """The garbage collector can close it there."""
+    a, b, old = Bot("a"), Bot("b"), Bot("old")
+    stream = old.stream(None, None)
+    next(stream)
+
+    def waits_for_b():
+        with turn_lock._waiting(b, turn_lock._thread_lock(b)) as turn:
+            stream.close()
+            return turn.wants is b._turn_lock
+
+    assert a.chat(waits_for_b)

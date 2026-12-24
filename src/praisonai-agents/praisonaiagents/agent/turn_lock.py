@@ -154,6 +154,7 @@ def _waiting(agent, lock):
     if turn is None:
         yield None
         return
+    before = turn.wants  # not None: a stream is collected, and closed, as this turn starts to wait
     # Declare, then look: no cycle is missed. The guard only keeps two calls from both
     # being refused, so it has a limit: a stream collected inside it may hold it up.
     guarded = _graph_guard.acquire(timeout=1)
@@ -162,7 +163,7 @@ def _waiting(agent, lock):
         while owner is not None and owner is not turn:
             owner = _owners.get(owner.wants)
         if owner is turn:
-            turn.wants = None
+            turn.wants = before
             raise AgentTurnDeadlockError(
                 f"Agent {getattr(agent, 'name', None)!r} is busy with a turn that is waiting for "
                 "this one, so this call could never finish. Continue without it."
@@ -173,7 +174,7 @@ def _waiting(agent, lock):
     try:
         yield turn
     finally:
-        turn.wants = None
+        turn.wants = before
 
 
 @contextmanager
@@ -292,6 +293,11 @@ def serial_stream_turn(method):
                     turn = _owners[lock] = _Turn()
 
         def advance(call, *values):
+            # Mark on every step: a stream may resume or close in a fresh context
+            # (thread pool), where a nested chat() would wait on itself.
+            held = _held.get()
+            if not held.get(id(self)):
+                _held.set({**held, id(self): mark})
             if _turn.get() is None:
                 return step(call, *values)
             with _waiting(self, lock):  # inside another turn, which waits for this step
@@ -304,11 +310,6 @@ def serial_stream_turn(method):
             _owners[lock] = turn
             sent = None
             while True:
-                # Mark on every step: a stream may resume in a fresh context
-                # (thread pool), where a nested chat() would wait on itself.
-                held = _held.get()
-                if not held.get(id(self)):
-                    _held.set({**held, id(self): mark})
                 try:
                     chunk = advance(gen.send, sent)
                 except StopIteration as stop:
@@ -322,7 +323,7 @@ def serial_stream_turn(method):
                 _owners.pop(lock, None)
                 # Not reset(token): streams can end out of order, and a token
                 # restore would drop or revive another agent's mark.
-                _held.set({k: v for k, v in _held.get().items() if k != id(self)})
+                _held.set({k: v for k, v in _held.get().items() if v is not mark})
                 lock.release()
 
     return wrapper
