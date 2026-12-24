@@ -994,8 +994,8 @@ export class Agent {
   private dbInitialized: boolean = false;
   /** The restore in flight, so turns that start together restore once. */
   private _dbRestore?: Promise<void>;
-  /** When the saved session could not be read. The next turn tries again. */
-  private _restoreFailedAt?: number;
+  /** Set once the saved session could not be read, so the next turn tries again: ids of the rows saved since. */
+  private _savedUnrestored?: Set<string>;
   private historyLimit: number;
   private autoRestore: boolean;
   private autoPersist: boolean;
@@ -2229,14 +2229,13 @@ export class Agent {
    */
   private initDbSession(): Promise<void> {
     return (this._dbRestore ??= this.restoreDbSession().then(() => {
-      if (this._restoreFailedAt !== undefined) this._dbRestore = undefined;
+      if (this._savedUnrestored) this._dbRestore = undefined;
     }));
   }
 
   private async restoreDbSession(): Promise<void> {
     if (this.dbInitialized || !this.dbAdapter || !this.autoRestore) return;
-    const failedAt = this._restoreFailedAt;
-    const startedAt = Date.now();
+    const saved = this._savedUnrestored;
     
     try {
       // Restore previous messages from DB
@@ -2244,18 +2243,18 @@ export class Agent {
       // dbInitialized: setHistory() was called while the rows were being read.
       if (history.length > 0 && !this.dbInitialized) {
         // Turns taken since a failed read are in memory, and may be saved as well.
-        const earlier = failedAt === undefined ? history : history.filter(m => !(m.createdAt >= failedAt));
-        const since = failedAt === undefined ? [] : this.messages;
+        const earlier = saved ? history.filter(m => !saved.has(m.id)) : history;
+        const since = saved ? this.messages : [];
         this.messages = [...earlier.map(m => ({ role: m.role, content: m.content })), ...since];
         Logger.debug(`Restored ${history.length} messages from session ${this.sessionId}`);
       }
     } catch (error) {
       Logger.warn('Failed to initialize DB session, the next turn tries again:', error);
-      this._restoreFailedAt ??= startedAt;
+      this._savedUnrestored ??= new Set();
       return;
     }
     
-    this._restoreFailedAt = undefined;
+    this._savedUnrestored = undefined;
     this.dbInitialized = true;
   }
 
@@ -3986,6 +3985,7 @@ export class Agent {
         content,
         createdAt
       };
+      this._savedUnrestored?.add(message.id);
       await this.dbAdapter.saveMessage(message);
     } catch (error) {
       await Logger.warn('Failed to persist message:', error);

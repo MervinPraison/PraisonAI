@@ -61,7 +61,7 @@ export function forkAgent(template: any, sessionId?: string): any {
     // A bound session loads its saved messages on the first turn; a one-off has none.
     fork.dbInitialized = sessionId === undefined;
     fork._dbRestore = undefined;
-    fork._restoreFailedAt = undefined;
+    fork._savedUnrestored = undefined;
 
     registerScopedAgent(fork);
     shareTurnSeed(fork, template);

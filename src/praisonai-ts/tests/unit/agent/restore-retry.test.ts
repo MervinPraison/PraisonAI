@@ -2,8 +2,8 @@ import { Agent } from '../../../src/index';
 
 function setUp(failures: number) {
   const rows: any[] = [
-    { sessionId: 's', role: 'user', content: 'old', createdAt: 1 },
-    { sessionId: 's', role: 'assistant', content: 're: old', createdAt: 2 },
+    { id: '1', sessionId: 's', role: 'user', content: 'old', createdAt: 1 },
+    { id: '2', sessionId: 's', role: 'assistant', content: 're: old', createdAt: 2 },
   ];
   const state = { failures, saving: true };
   const db: any = {
@@ -12,7 +12,7 @@ function setUp(failures: number) {
   };
   const agent = new Agent({ name: 'a', instructions: 'h', llm: 'gpt-4o-mini', apiKey: 'd', db, sessionId: 's', verbose: false } as any);
   (agent as any).runTurn = async (prompt: string) => `re: ${prompt}`;
-  return { agent, state, texts: () => agent.getHistory().map((m) => m.content) };
+  return { agent, rows, state, texts: () => agent.getHistory().map((m) => m.content) };
 }
 
 describe('a saved chat that cannot be read at first', () => {
@@ -28,6 +28,15 @@ describe('a saved chat that cannot be read at first', () => {
     state.saving = true;
     await agent.chat('two');
     expect(texts()).toEqual(['old', 're: old', 'one', 're: one', 'two', 're: two']);
+  });
+
+  it('keeps what another agent saved to it in the meantime', async () => {
+    const { agent, rows, state, texts } = setUp(Infinity);
+    await agent.chat('one');
+    rows.push({ id: 'other', sessionId: 's', role: 'user', content: 'from another process', createdAt: Date.now() + 1 });
+    state.failures = 0;
+    await agent.chat('two');
+    expect(texts()).toEqual(['old', 're: old', 'from another process', 'one', 're: one', 'two', 're: two']);
   });
 
   it('is loaded in the same turn after one short failure', async () => {

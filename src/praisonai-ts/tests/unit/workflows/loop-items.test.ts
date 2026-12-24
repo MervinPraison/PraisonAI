@@ -58,10 +58,11 @@ describe('a parallel loop in a flow', () => {
   });
 
   it('a variable or result deleted in a branch or item is gone afterwards', async () => {
-    const remove = async (_: unknown, ctx: WorkflowContext) => { delete ctx.metadata.flag; ctx.stepResults.delete('first'); };
+    const remove = async (_: unknown, ctx: WorkflowContext) => { delete ctx.metadata.flag; delete ctx.metadata.constructor; ctx.stepResults.delete('first'); };
     const run = async (step: Loop | Parallel) => {
       const { context } = await new AgentFlow('flow').step('first', async () => 1).addStep(step)
-        .run('go', { variables: { flag: true, other: 1, items } });
+        .run('go', { variables: { flag: true, constructor: true, other: 1, items } });
+      expect(Object.keys(context.metadata).includes('constructor')).toBe(context.stepResults.has('first'));
       return [context.metadata.flag, context.metadata.other, context.stepResults.has('first')];
     };
     const nothing = async () => 'nothing';

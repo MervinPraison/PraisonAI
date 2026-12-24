@@ -141,7 +141,7 @@ export function mergeForks(
       outer?.written.add(key);
     }
     for (const key of Object.keys(metadata)) {
-      if (!own.includes(key) && !(key in fork.metadata)) delete parent.metadata[key];
+      if (!own.includes(key) && !Object.prototype.hasOwnProperty.call(fork.metadata, key)) delete parent.metadata[key];
     }
     for (const [name, result] of fork.stepResults) {
       if (result !== stepResults.get(name)) parent.stepResults.set(name, result);
