@@ -54,18 +54,19 @@ _EVERY_UNITS = {
     "day": 86400, "days": 86400, "week": 604800, "weeks": 604800,
 }
 _EVERY_INTERVAL_RE = re.compile(
-    r"^every\s+(?:(\d+)\s*)?("
+    # (?a:...) keeps the unit match ASCII: "\u017fecs" must not fold onto "secs".
+    r"^every\s+(?:(\d+)\s*)?((?a:"
     + "|".join(sorted(_EVERY_UNITS, key=len, reverse=True))
-    + r")$",
-    re.IGNORECASE | re.ASCII,
+    + r"))$",
+    re.IGNORECASE,
 )
 # Relative one-shot: "in 20 minutes", "in 5 mins", "in 2 days" -- same units
 # as the "every ..." form.
 _RELATIVE_RE = re.compile(
-    r"^in\s+(\d+)\s*("
+    r"^in\s+(\d+)\s*((?a:"
     + "|".join(sorted(_EVERY_UNITS, key=len, reverse=True))
-    + r")$",
-    re.IGNORECASE | re.ASCII,
+    + r"))$",
+    re.IGNORECASE,
 )
 
 

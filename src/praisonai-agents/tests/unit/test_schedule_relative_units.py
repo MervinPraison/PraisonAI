@@ -21,6 +21,8 @@ from praisonaiagents.scheduler.parser import parse_schedule
         ("in 2 days", 172800),
         ("in 1 week", 604800),
         ("in 3 Weeks", 3 * 604800),
+        ("in 5\u00a0minutes", 300),
+        ("in \u0665 minutes", 300),
     ],
 )
 def test_relative_one_shot_units(expr, seconds):
