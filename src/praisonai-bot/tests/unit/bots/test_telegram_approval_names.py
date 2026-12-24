@@ -18,9 +18,9 @@ def shown(text):
     while text:
         if text[0] == "\\" and text[1:2] in ("_", "*", "`", "["):
             plain, text = plain + text[1], text[2:]
-        elif text[0] in "_*`":
+        elif text[0] in "_*`[":
             mark = "```" if text.startswith("```") else text[0]
-            inside, end, text = text[len(mark):].partition(mark)
+            inside, end, text = text[len(mark):].partition("]" if mark == "[" else mark)
             if not end:
                 return None
             plain += inside
@@ -49,7 +49,7 @@ class Telegram(TelegramApproval):
         return {"ok": True, "result": message}
 
 
-@pytest.mark.parametrize("agent", ["research_agent", "my_research_agent", "5* agent [v2]"])
+@pytest.mark.parametrize("agent", ["research_agent", "my_research_agent", "5* `beta` [v2]"])
 def test_names_with_markdown_characters(agent):
     telegram = Telegram()
     request = ApprovalRequest("execute_command", {"command": "ls"}, "critical", agent_name=agent)
