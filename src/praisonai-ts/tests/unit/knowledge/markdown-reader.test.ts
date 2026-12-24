@@ -1,0 +1,108 @@
+import { MarkdownReader } from '../../../src/knowledge/readers';
+
+describe('MarkdownReader fenced code', () => {
+  const parse = (...lines: string[]) => new MarkdownReader().parse(lines.join('\n'), 'docs/guide.md');
+
+  it('does not read code as the title, headers, links or plain text', () => {
+    const doc = parse(
+      'Intro.',
+      '',
+      '```bash',
+      '# install deps',
+      'npm install # [x](http://in-code)',
+      '```',
+      '',
+      '# Real *Title*',
+      '',
+      'Run `npm test`, see [docs](http://docs).',
+    );
+
+    expect(doc.title).toBe('Real *Title*');
+    expect(doc.metadata.headers).toEqual(['Real *Title*']);
+    expect(doc.metadata.links).toEqual(['http://docs']);
+    expect(doc.content.split(/\n+/)).toEqual(['Intro.', 'Real Title', 'Run npm test, see docs.']);
+    // Sections still carry the original code.
+    expect(doc.sections).toEqual([
+      { content: 'Intro.\n\n```bash\n# install deps\nnpm install # [x](http://in-code)\n```' },
+      { title: 'Real *Title*', level: 1, content: 'Run `npm test`, see [docs](http://docs).' },
+    ]);
+  });
+
+  it('uses the file name when the only "# " line is a code comment', () => {
+    expect(parse('```bash', '# install deps', '```').title).toBe('guide.md');
+  });
+
+  it.each([
+    ['tilde fence', ['~~~sh', '# code', '~~~']],
+    ['longer fence around a shorter one', ['````md', '```', '# code', '```', '# code', '````']],
+    ['fence in a list item', ['- ```sh', '  # code', '# code', '  ```']],
+    ['numbered step', ['1. Install:', '   ```sh', '# code', '   ```']],
+    ['other marker after the fence', ['```', '```~', '# code', '```']],
+    ['longer closing fence', ['~~~', '# code', '~~~~~']],
+    ['indented literal closing fence inside a root block', ['```sh', '    ```', '# code', '   ```']],
+    ['byte order mark', ['\uFEFF```sh', '# code', '```']],
+    ['Windows line endings', ['```sh\r', '# code\r', '```\r']],
+  ])('ends the block at its own closing fence: %s', (_, block) => {
+    const doc = parse(...block, '# After', 'Text.');
+
+    expect(doc.metadata.headers).toEqual(['After']);
+    expect(doc.content).toMatch(/After\nText\.$/);
+    expect(doc.content).not.toContain('code');
+  });
+
+  it('treats an unclosed fence as code to the end of the document', () => {
+    const doc = parse('# Title', '', '```sh', '# code');
+
+    expect(doc.metadata.headers).toEqual(['Title']);
+    expect(doc.content).toBe('Title');
+  });
+
+  it('does not read an indented literal fence as an unclosed block', () => {
+    const doc = parse('    ```', '', '# Title', 'Text.');
+
+    expect(doc.title).toBe('Title');
+    expect(doc.content).toMatch(/Title\nText\.$/);
+  });
+
+  it.each([
+    ['at the end', []],
+    ['before more text', ['', '# After', '```sh', '# code', '```']],
+  ])('ends an unclosed quoted fence with its blockquote: %s', (_, rest) => {
+    const doc = parse('# Title', '> ```sh', '> echo "[code](http://in-code)"', ...rest);
+
+    expect(doc.metadata.headers).toEqual(rest.length ? ['Title', 'After'] : ['Title']);
+    expect(doc.metadata.links).toEqual([]);
+    expect(doc.content).not.toContain('code');
+  });
+
+  it('ends a quoted fence at its closing fence', () => {
+    const doc = parse('> ```sh', '> # code', '> ```', '> See [docs](http://docs).');
+
+    expect(doc.metadata.links).toEqual(['http://docs']);
+    expect(doc.content).not.toContain('code');
+  });
+
+  it.each([
+    ['tab before the closing fence', ['> ```sh', '> # code', '>\t```']],
+    ['unclosed fence in a nested quote', ['> > ```sh', '> > # code', '>']],
+    ['nested quote marker indented by four spaces', ['>    > ```sh', '>    > # code', '']],
+    ['closed fence in a nested quote', ['> > ```sh', '> > # code', '> > ```']],
+    ['quoted fence inside a longer block', ['~~~', '> ```', '# code', '~~~']],
+    ['quoted fence line as code', ['```', '> ```', '# code', '```']],
+  ])('keeps the quoted text after the block: %s', (_, block) => {
+    const doc = parse(...block, '> See [docs](http://docs).');
+
+    expect(doc.metadata.headers).toEqual([]);
+    expect(doc.metadata.links).toEqual(['http://docs']);
+    expect(doc.content).toMatch(/See docs\.$/);
+    expect(doc.content).not.toContain('code');
+  });
+
+  it('does not close a fence on a shorter one', () => {
+    expect(parse('~~~~', '~~~', '# code').metadata.headers).toEqual([]);
+  });
+
+  it('keeps triple-backtick inline code as text', () => {
+    expect(parse('```inline``` code', '# Title').metadata.headers).toEqual(['Title']);
+  });
+});

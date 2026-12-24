@@ -157,7 +157,7 @@ _REASONING_END_RE = r"(?i)</(?:think|thinking|reasoning)>"
 
 # Matches an opening/closing ``<arguments>`` tag (any case, with optional
 # whitespace/slash) so attacker-supplied values cannot forge the trust boundary.
-_ARGUMENTS_TAG_RE = r"(?i)<\s*/?\s*arguments\s*>"
+_ARGUMENTS_TAG_RE = r"(?i)<\s*(?:/\s*)?arguments\s*>"
 
 
 def _neutralise_delimiters(value: str) -> str:

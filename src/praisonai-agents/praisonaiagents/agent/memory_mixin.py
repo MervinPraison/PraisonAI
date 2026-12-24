@@ -8,7 +8,7 @@ for maintainability.
 
 import os
 import inspect
-import logging
+from praisonaiagents._logging import get_logger
 import threading
 import contextvars
 from typing import Any, Awaitable, Callable, Optional, Dict
@@ -100,7 +100,7 @@ def _exchange_spans(history: list) -> list:
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 
@@ -1125,7 +1125,8 @@ class MemoryMixin:
                     self._auto_memory_instance = AutoMemory(
                         self._memory_instance,
                         enabled=True,
-                        verbose=1 if getattr(self, 'verbose', False) else 0
+                        verbose=1 if getattr(self, 'verbose', False) else 0,
+                        metadata=self._turn_memory_metadata(),
                     )
             self._auto_memory_instance.process_interaction(
                 user_message=str(user_message),
@@ -1133,6 +1134,13 @@ class MemoryMixin:
             )
         except Exception as e:
             logger.warning("Auto-memory extraction failed for agent %s: %s", getattr(self, "name", None), e)
+
+    def _turn_memory_metadata(self) -> dict:
+        """Agent, user and session of records written after a turn, as recall filters them."""
+        return _memory_write_metadata(
+            getattr(self, "_memory_config", None),
+            {"agent_id": getattr(self, "agent_id", getattr(self, "name", None))},
+        )
 
     def _persist_memory_turn(self, user_message: str, assistant_response: str):
         """Persist a raw conversation turn to the memory store.
@@ -1163,10 +1171,7 @@ class MemoryMixin:
         if long_store is None and short_store is None:
             return
         text = f"User: {user_message}\nAssistant: {assistant_response}"
-        metadata = _memory_write_metadata(
-            getattr(self, "_memory_config", None),
-            {"agent_id": getattr(self, "agent_id", getattr(self, "name", None))},
-        )
+        metadata = self._turn_memory_metadata()
 
         def _do_store():
             # Write each tier under its own guard. The two tiers are independent
@@ -1227,11 +1232,12 @@ class MemoryMixin:
                     recent_messages = self.chat_history[-2:] if len(self.chat_history) >= 2 else self.chat_history
                     if recent_messages:
                         # Use same extraction as AGENTIC, but don't auto-store
-                        result = learn_manager.process_conversation(
-                            messages=recent_messages,
-                            llm=getattr(self._learn_config, 'llm', None) or self.llm,
-                            extract_only=True,
-                        )
+                        with self._bind_model_middleware():
+                            result = learn_manager.process_conversation(
+                                messages=recent_messages,
+                                llm=getattr(self._learn_config, 'llm', None) or self.llm,
+                                extract_only=True,
+                            )
                         # Move extracted items to pending queue
                         if result:
                             for p in result.get("persona", []):
@@ -1264,10 +1270,11 @@ class MemoryMixin:
             # Process recent conversation (last 2 messages: user + assistant)
             recent_messages = self.chat_history[-2:] if len(self.chat_history) >= 2 else self.chat_history
             if recent_messages:
-                learn_manager.process_conversation(
-                    messages=recent_messages,
-                    llm=getattr(self._learn_config, 'llm', None) or self.llm,
-                )
+                with self._bind_model_middleware():
+                    learn_manager.process_conversation(
+                        messages=recent_messages,
+                        llm=getattr(self._learn_config, 'llm', None) or self.llm,
+                    )
         except Exception as e:
             logger.warning("Auto-learning extraction failed for agent %s: %s", getattr(self, "name", None), e)
 

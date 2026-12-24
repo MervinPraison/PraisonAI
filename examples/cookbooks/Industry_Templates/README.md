@@ -149,6 +149,8 @@ resource_checker = IndustryAgentPattern.create_resource_checker(
 Combine agents from different templates or create new ones:
 
 ```python
+from typing import Dict
+
 from praisonaiagents import Agent, tool
 
 # Define custom tools

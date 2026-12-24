@@ -356,6 +356,7 @@ class HierarchicalSessionStore(DefaultSessionStore):
         *,
         error_label: str = "modify session",
         apply_retention: bool = True,
+        touch: bool = True,
     ) -> bool:
         """Locked read-modify-write preserving extended session fields."""
         filepath = self._get_session_path(session_id)
@@ -369,7 +370,8 @@ class HierarchicalSessionStore(DefaultSessionStore):
             if mutator(session) is False:
                 return False
             self._invalidate_legacy_snapshots(session, before)
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            if touch:
+                session.updated_at = datetime.now(timezone.utc).isoformat()
             if apply_retention:
                 self._enforce_window(session)
             if not self._atomic_write_json(filepath, self._session_to_storage(session)):

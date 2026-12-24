@@ -26,7 +26,7 @@ use tracing::Instrument;
 use super::controls::{self, Controls};
 use super::events::{AgentEvent, Emitter, Progress, RunOutput, ToolCallRecord};
 use super::{as_tool, AgentConfig};
-use crate::context::drop_incomplete_tool_turns;
+use crate::context::complete_tool_turns;
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
 use crate::guardrails::GuardrailVerdict;
 use crate::hooks::{HookEvent, HookInput, IS_REASONING};
@@ -347,9 +347,11 @@ impl Engine {
 
         // Everything that is sent. The part from `turn` on is stored at the end,
         // except `drafts`: rejected answers and what was said about them.
-        let mut messages = vec![Message::system(self.instructions.clone())];
         let history = self.memory.read().await.history().await?;
-        messages.extend(drop_incomplete_tool_turns(&history));
+        // With room for the prompt and the answer.
+        let mut messages = Vec::with_capacity(history.len() + 3);
+        messages.push(Message::system(self.instructions.clone()));
+        messages.extend(complete_tool_turns(history));
         let turn = messages.len();
         messages.push(Message::user(prompt));
         let mut drafts = Vec::new();
@@ -658,7 +660,7 @@ impl Engine {
     /// A run cancelled while it waits for its turn to write stores nothing, so
     /// what is cleared afterwards stays cleared. Once writing has begun, all of
     /// it is stored. Only a memory backend that fails halfway can leave part of a
-    /// turn; [`drop_incomplete_tool_turns`] keeps that from breaking later runs.
+    /// turn; [`complete_tool_turns`] keeps that from breaking later runs.
     pub(super) async fn commit(&self, turn: Vec<Message>) -> Result<()> {
         let mut memory = Arc::clone(&self.memory).write_owned().await;
         let mut storing = Box::pin(async move { memory.store_turn(turn).await });

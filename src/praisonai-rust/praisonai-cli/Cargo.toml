@@ -34,11 +34,7 @@ serde_yaml = { workspace = true }
 anyhow = { workspace = true }
 
 # Logging
-tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-
-[dev-dependencies]
-tokio-test = { workspace = true }
 
 [features]
 default = []

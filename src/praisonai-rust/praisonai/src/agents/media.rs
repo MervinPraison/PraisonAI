@@ -118,7 +118,7 @@ impl Endpoint {
             .extend(path);
         let sent = async {
             let client =
-                llm::http_client(llm::DEFAULT_CONNECT_TIMEOUT).map_err(llm::transport_failure)?;
+                llm::http_client(llm::DEFAULT_CONNECT_TIMEOUT, true).map_err(llm::transport_failure)?;
             let mut request = client.post(url).timeout(self.timeout);
             if let Some(key) = &self.key {
                 llm::warn_if_unencrypted(&self.base);

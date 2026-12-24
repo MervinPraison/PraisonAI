@@ -208,9 +208,11 @@ def strip_reasoning_tags(text: str) -> str:
     """
     if not text:
         return text
-    cleaned = _REASONING_TAG_RE.sub("", text)
-    cleaned = _REASONING_OPEN_RE.sub("", cleaned)
-    return cleaned
+    try:
+        from praisonaiagents.utils.text_spans import remove_tag_spans
+    except ImportError:  # Compatible with older standalone Core releases.
+        return _REASONING_OPEN_RE.sub("", _REASONING_TAG_RE.sub("", text))
+    return remove_tag_spans(text, r"(?:think|reasoning)\b", drop_unclosed=True)
 
 
 class StreamingMode(Enum):
