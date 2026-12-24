@@ -266,7 +266,10 @@ class BotOutboundMessenger:
                 if orig_key == target_key:
                     return True
         try:
-            return bool(self._router.directory.has_channel(platform, str(channel_id)))
+            return any(
+                self._router.directory.has_channel(name, str(channel_id))
+                for name in self._router._directory_names(target_plat, target_acct)
+            )
         except Exception as e:  # pragma: no cover — defensive, fail closed
             logger.warning("BotOutboundMessenger: attestation check failed: %s", e)
             return False

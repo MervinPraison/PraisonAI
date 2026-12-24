@@ -848,6 +848,39 @@ class TestReviewRegressionFixes:
         assert "rename one" in caplog.text
 
     @pytest.mark.asyncio
+    async def test_home_saved_under_the_channel_name_is_attested_for_that_bot_only(self):
+        from praisonai_bot.bots._outbound_messenger import BotOutboundMessenger
+
+        work = _AccountBot("telegram", "work")
+        router = DeliveryRouter(_ChannelBotOS({"work": work, "tg": _AccountBot("telegram", "tg")}))
+        router.directory.set_home_channel("work", "77")
+        messenger = BotOutboundMessenger(router)
+        for spelling in ("work", "telegram/work", "telegram/work:77"):
+            assert (await messenger.send(spelling, spelling)).ok is True
+        assert [sent[0] for sent in work.sends] == ["77"] * 3
+
+        # Another platform's channel of that name is not this account.
+        other = _AccountBot("telegram", "other")
+        router = DeliveryRouter(_ChannelBotOS({"work": _AccountBot("discord", "d"), "telegram/work": other}))
+        router.directory.set_home_channel("work", "77")
+        messenger = BotOutboundMessenger(router)
+        assert (await messenger.send("telegram/work", "x")).ok is False
+        assert (await messenger.send("telegram/work:77", "x")).ok is False
+        assert other.sends == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("entry", ["telegram", "telegram/work", "work"])
+    async def test_private_detail_applies_when_addressed_by_channel_name(self, entry):
+        bot = _AccountBot("telegram", "work")
+        bot._channel_name = "work"
+        router = DeliveryRouter(_ChannelBotOS({"work": bot}), notifications={
+            "defaults": {"categories": ["agent_finished"], "detail": "detailed"},
+            "recipients": {f"{entry}:123": {"categories": ["agent_finished"], "detail": "private"}},
+        })
+        assert await router.deliver("work:123", "secret text", category="agent_finished") is True
+        assert "secret text" not in bot.sends[-1][1]
+
+    @pytest.mark.asyncio
     async def test_channel_named_after_its_platform_keeps_the_plain_address(self):
         from praisonai_bot.bots._outbound_messenger import BotOutboundMessenger
 

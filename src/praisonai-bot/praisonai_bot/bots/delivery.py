@@ -624,6 +624,18 @@ class DeliveryRouter:
                 return self._botos.get_bot(f"{platform}/{account}")
         return self._botos.get_bot(platform)
 
+    def _directory_names(self, platform: str, account: Optional[str]) -> List[str]:
+        """Names the channel directory may hold this account's chats under.
+
+        The plain channel name counts only when it is the same bot: another
+        platform may have a channel of that name.
+        """
+        names = [_format_route_key(platform, account)]
+        bot = self._lookup_bot(platform, account) if account else None
+        if bot is not None and self._lookup_bot(account) is bot:
+            names.append(account)
+        return names
+
     def adapter_for(self, source: SessionSource) -> Optional[Any]:
         """Return the exact bot/adapter that received ``source`` (Issue #7863)."""
         platform, parsed_account = _split_platform_account(source.platform)
@@ -822,10 +834,9 @@ class DeliveryRouter:
             if account:
                 # Named account must NOT fall back to the bare-platform home,
                 # which may belong to a sibling account on the same platform.
-                home_channel = (
-                    self.directory.get_home_channel(f"{platform_key}/{account}")
-                    or self.directory.get_home_channel(account)
-                )
+                home_channel = next(filter(None, map(
+                    self.directory.get_home_channel, self._directory_names(platform_key, account),
+                )), None)
             else:
                 home_channel = self.directory.get_home_channel(platform_key)
             if home_channel:
@@ -981,8 +992,13 @@ class DeliveryRouter:
                 # An account-specific entry wins; otherwise the chat's plain
                 # ``platform:chat`` entry applies whichever account sends.
                 if isinstance(recipients, dict) and recipient_key not in recipients:
+                    # ``platform`` may be a channel name (``work:<chat>``).
                     channel_name = getattr(bot, "_channel_name", None)
-                    for fallback_scope in (route_key, channel_name, platform):
+                    bot_platform = str(getattr(bot, "platform", None) or platform).lower()
+                    for fallback_scope in (
+                        route_key, _format_route_key(bot_platform, channel_name),
+                        channel_name, bot_platform,
+                    ):
                         fallback_key = f"{fallback_scope}:{channel_id}"
                         if fallback_key != recipient_key and fallback_key in recipients:
                             recipient_key = fallback_key
