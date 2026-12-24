@@ -374,6 +374,26 @@ def test_limit_holds_while_an_approval_is_open(server, monkeypatch, mode, backen
     assert not registry._is_session_scoped("t", "first", {}, agent._approval_scope_id)
 
 
+@pytest.mark.parametrize("left, configured, wait", [
+    (5, None, 5), (3600, None, 300), (3600, 600, 600), (None, 600, 600)])
+def test_a_console_question_is_read_no_longer_than_the_turn(monkeypatch, left, configured, wait):
+    """asyncio.run() waits for the thread that reads the answer."""
+    from praisonaiagents.approval import ApprovalDecision, ConsoleBackend, registry
+    waits = []
+
+    def ask(self, request, timeout=None):
+        waits.append(timeout)
+        return ApprovalDecision(approved=False)
+
+    monkeypatch.setattr(ConsoleBackend, "request_approval_sync", ask)
+    bound = turn_limit.run_deadline.set(left and time.monotonic() + left)
+    try:
+        asyncio.run(registry._ask_with_timeout(ConsoleBackend(), None, configured))
+    finally:
+        turn_limit.run_deadline.reset(bound)
+    assert waits == [pytest.approx(wait, abs=1)]
+
+
 @pytest.mark.parametrize("limit", [None, 30])
 def test_the_same_call_is_approved_once_with_and_without_a_limit(server, limit):
     from praisonaiagents.approval import ApprovalDecision

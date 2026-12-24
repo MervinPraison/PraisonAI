@@ -170,10 +170,12 @@ async def _ask_with_timeout(backend: ApprovalProtocol, request: ApprovalRequest,
 
     A positive *timeout* is the configured one; the time left in the turn bounds every wait.
     """
-    from .backends import ConsoleBackend
+    from .backends import _OFF_TERMINAL_WAIT_SECONDS, ConsoleBackend
     limit = tool_limit(timeout)
-    if type(backend) is ConsoleBackend and timeout is not None:
-        pending = asyncio.to_thread(backend.request_approval_sync, request, timeout=limit)
+    if type(backend) is ConsoleBackend and limit is not None:
+        # Without a configured timeout the console keeps its own, unless the turn ends sooner.
+        wait = limit if timeout is not None else min(limit, _OFF_TERMINAL_WAIT_SECONDS)
+        pending = asyncio.to_thread(backend.request_approval_sync, request, timeout=wait)
     else:
         pending = backend.request_approval(request)
     return await asyncio.wait_for(pending, timeout=limit)
