@@ -422,9 +422,15 @@ def create_subagent_tool(
 
                 ctx = get_session_context()
                 use_ctx = not chat_id or chat_id == ctx.chat_id
+                # The turn's account belongs to the turn's platform only; a
+                # different one (or ``platform/account``) names its own.
+                same_platform = (
+                    not platform or platform.lower() == ctx.platform.lower()
+                )
                 origin = {
                     "deliver": deliver,
                     "platform": platform or (ctx.platform if use_ctx else ""),
+                    "account": ctx.account if use_ctx and same_platform else "",
                     "chat_id": chat_id or ctx.chat_id,
                     "thread_id": thread_id or (ctx.thread_id if use_ctx else ""),
                     "session_id": session_id,
