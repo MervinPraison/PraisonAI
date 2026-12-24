@@ -243,7 +243,37 @@ class TestRetryPolicyFromDict:
         assert RetryPolicy.from_dict({}) == RetryPolicy()
 
     def test_mistakes_are_reported(self):
-        with pytest.raises(TypeError, match="max_retries"):
-            RetryPolicy.from_dict({"max_retries": 5})
         with pytest.raises(ValueError, match="max_attempts"):
             RetryPolicy.from_dict({"max_attempts": 0})
+
+    @staticmethod
+    def _build(place, policy):
+        """The policy that ``place`` keeps when it is given ``policy``."""
+        from praisonaiagents import Agent, tool
+        from praisonaiagents.config.feature_configs import ToolConfig
+
+        if place == "ToolConfig":
+            return ToolConfig(retry_policy=policy).retry_policy
+        if place == "ToolConfig.from_dict":
+            return ToolConfig.from_dict({"retry_policy": policy}).retry_policy
+        if place == "Agent":
+            agent = Agent(name="a", tool_config={"retry_policy": policy})
+        else:
+            @tool(retry_policy=policy)
+            def look_up(topic: str) -> str:
+                """Look up."""
+                return topic
+            agent = Agent(name="a", tools=[look_up])
+        try:
+            return agent._effective_tool_retry_policy("look_up")
+        finally:
+            agent.close()
+
+    @pytest.mark.parametrize("place", ["ToolConfig", "ToolConfig.from_dict", "Agent", "@tool"])
+    def test_every_place_takes_a_dict_and_reports_a_wrong_key(self, place):
+        assert self._build(place, {"max_attempts": 5, "retry_on": ["timeout"]}) == RetryPolicy(
+            max_attempts=5, retry_on={"timeout"})
+        policy = RetryPolicy(max_attempts=4)
+        assert self._build(place, policy) is policy
+        with pytest.raises(TypeError, match=r"Unknown keys for retry_policy: \['delay'\].*initial_delay_ms"):
+            self._build(place, {"delay": 2})

@@ -45,8 +45,12 @@ class RetryPolicy:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RetryPolicy":
         """Create RetryPolicy from dictionary; an unknown key raises TypeError."""
+        valid = list(cls.__dataclass_fields__)
+        unknown = [key for key in data if key not in valid]
+        if unknown:
+            raise TypeError(f"Unknown keys for retry_policy: {unknown}. Valid keys: {valid}.")
         policy = dict(data)
-        if "retry_on" in policy:  # YAML and JSON have lists, not sets
+        if "retry_on" in policy:  # a list or a single name also works
             errors = policy["retry_on"]
             policy["retry_on"] = {errors} if isinstance(errors, str) else set(errors)
         return cls(**policy)
