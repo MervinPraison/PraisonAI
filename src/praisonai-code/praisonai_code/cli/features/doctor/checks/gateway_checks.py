@@ -147,6 +147,9 @@ def check_gateway_security(config: DoctorConfig) -> CheckResult:
     try:
         load_and_validate_gateway_yaml = _bots_config_schema().load_and_validate_gateway_yaml
         validated_config = load_and_validate_gateway_yaml(config_path)
+        from praisonai_code._bot_bridge import optional_bot_attr
+
+        pairing_note = optional_bot_attr("praisonai_bot.bots._channel_access", "pairing_note")
         
         security_issues = []
         warnings = []
@@ -166,6 +169,11 @@ def check_gateway_security(config: DoctorConfig) -> CheckResult:
                         "- DMs from unknown users are dropped"
                     )
                 
+            # ``pair`` on a channel that cannot run the pairing exchange.
+            platform = str(getattr(channel, "platform", None) or channel_name).lower()
+            if pairing_note and (note := pairing_note(channel, platform)):
+                warnings.append(f"{channel_name}: {note}")
+
             # Check for overly permissive group policies (WARNING)
             if channel.group_policy == "respond_all":
                 warnings.append(

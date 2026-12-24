@@ -220,7 +220,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         from ._session import build_session_manager
         self._session_mgr = build_session_manager(
             self.config,
-            platform="whatsapp"
+            platform="whatsapp",
+            opened=self._mode == "web" and bool(
+                respond_to_all or self._allowed_numbers or self._allowed_groups),
         )
         self._message_handlers: List[Callable] = []
         self._runner: Any = None

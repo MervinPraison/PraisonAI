@@ -11277,7 +11277,8 @@ class WebSocketGateway:
             # old "accepts messages from everyone" text was misleading.
             if not config.allowed_users:
                 self._warn_empty_allowlist(
-                    channel_name, config.unknown_user_policy, bool(config.allowed_channels))
+                    channel_name, config.unknown_user_policy, bool(config.allowed_channels),
+                    channel_type)
 
             try:
                 bot = self._create_bot(channel_type, token, default_agent, config, ch_cfg)
@@ -11406,7 +11407,8 @@ class WebSocketGateway:
 
     @staticmethod
     def _warn_empty_allowlist(
-        channel_name: str, unknown_user_policy: str, listed_chats_only: bool = False
+        channel_name: str, unknown_user_policy: str, listed_chats_only: bool = False,
+        channel_type: str = "",
     ) -> None:
         """Emit an accurate startup warning for an empty ``allowed_users``.
 
@@ -11415,7 +11417,11 @@ class WebSocketGateway:
         DROPS inbound DMs from unpaired/unknown users. The warning now reflects
         the effective policy so operators aren't left debugging a "broken" bot.
         """
+        from praisonai_bot.bots._channel_access import lacks_pairing
+
         policy = (unknown_user_policy or "deny").lower()
+        if policy == "pair" and lacks_pairing(channel_type):
+            return  # the adapter reports who is answered (``pairing_note``)
         if policy == "allow":
             logger.warning(
                 "Channel %r has no allowed_users and unknown_user_policy=allow "
@@ -11433,10 +11439,11 @@ class WebSocketGateway:
             logger.warning(
                 "Channel %r has no allowed_users and unknown_user_policy=deny "
                 "— inbound messages from unpaired users will be SILENTLY DROPPED. "
-                "Set allowed_users, configure pairing (unknown_user_policy: pair), "
-                "or open DMs (unknown_user_policy: allow). "
+                "Set allowed_users, %sor open DMs (unknown_user_policy: allow). "
                 "Re-run `praisonai onboard` to configure.",
                 channel_name,
+                "" if lacks_pairing(channel_type)
+                else "configure pairing (unknown_user_policy: pair), ",
             )
 
     def _enable_stt(self, bot: Any, config: Any) -> None:
@@ -13383,7 +13390,8 @@ class WebSocketGateway:
         # Warn if no allowlist is configured (Issue #2855: deny-aware message).
         if not config.allowed_users:
             self._warn_empty_allowlist(
-                channel_name, config.unknown_user_policy, bool(config.allowed_channels))
+                channel_name, config.unknown_user_policy, bool(config.allowed_channels),
+                channel_type)
         
         # Create the bot using the same pattern as start_channels
         try:

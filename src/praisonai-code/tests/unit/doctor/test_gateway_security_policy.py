@@ -12,7 +12,7 @@ from praisonai_code.cli.features.doctor.models import CheckStatus, DoctorConfig
 from praisonai_code.cli.features.doctor.checks import gateway_checks
 
 
-def _run(monkeypatch, tmp_path, policy):
+def _run(monkeypatch, tmp_path, policy, name="telegram", **settings):
     (tmp_path / "gateway.yaml").write_text("channels: {}\n")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "x")
@@ -25,9 +25,10 @@ def _run(monkeypatch, tmp_path, policy):
         allowed_users=[], allowlist=[], blocklist=[],
         unknown_user_policy=policy, group_policy="mention_only", token="t",
     )
+    vars(channel).update(settings)
     schema = SimpleNamespace(
         load_and_validate_gateway_yaml=lambda path: SimpleNamespace(
-            channels={"telegram": channel}
+            channels={name: channel}
         )
     )
     monkeypatch.setattr(gateway_checks, "_bots_config_schema", lambda: schema)
@@ -50,4 +51,20 @@ def test_deny_policy_does_not_claim_everyone(monkeypatch, tmp_path, policy):
 
 def test_pair_policy_passes(monkeypatch, tmp_path):
     result = _run(monkeypatch, tmp_path, "pair")
+    assert result.status == CheckStatus.PASS
+
+
+@pytest.mark.parametrize("name, settings", [
+    ("signal", {}), ("email", {}), ("support", {"platform": "WhatsApp", "blocklist": ["1"]}),
+])
+def test_pair_without_pairing_support_names_the_missing_user_list(monkeypatch, tmp_path, name, settings):
+    result = _run(monkeypatch, tmp_path, "pair", name, **settings)
+    assert result.status == CheckStatus.WARN
+    assert f"{name}: unknown_user_policy is pair" in result.details
+    assert "list them in allowed_users" in result.details
+
+
+@pytest.mark.parametrize("key", ["allowed_users", "allowlist"])
+def test_pair_with_a_user_list_passes(monkeypatch, tmp_path, key):
+    result = _run(monkeypatch, tmp_path, "pair", "signal", **{key: ["+1 555-0001"]})
     assert result.status == CheckStatus.PASS
