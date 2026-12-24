@@ -12,8 +12,9 @@ import threading
 
 import pytest
 
+from praisonaiagents.config.feature_configs import ExecutionConfig
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
-    REQUESTS, STATE, _agent, _cells, _drift, _tool_outputs, _turn, stub,
+    REQUESTS, STATE, USAGE_IN, USAGE_OUT, _agent, _cells, _drift, _tool_outputs, _turn, stub,
 )
 
 LITELLM = ("litellm_chat", "litellm_responses")
@@ -29,6 +30,56 @@ def _counting_lookup(calls):
         calls.append(query)
         return "found it"
     return lookup
+
+
+# --- limits -------------------------------------------------------------------
+
+@pytest.mark.parametrize("rounds,batch,least", [
+    # Whether an oversized reply runs in part or not at all is not settled, so only the cap is.
+    pytest.param(1, 5, 0, id="one-reply"), pytest.param(5, 1, 2, id="across-replies")])
+@pytest.mark.parametrize("mode,route", _cells())
+def test_tool_calls_stop_at_the_turn_cap(stub, mode, route, rounds, batch, least):
+    """``max_tool_calls_per_turn`` bounds the turn, in one reply or over several."""
+    STATE.update(tool_rounds=rounds, tool_batch=batch)
+    calls = []
+    agent = _agent(route, stub, tools=[_counting_lookup(calls)],
+                   execution=ExecutionConfig(max_tool_calls_per_turn=2))
+    _turn(agent, mode)
+    assert least <= len(calls) <= 2
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_tool_rounds_stop_at_max_steps(stub, mode, route):
+    """``max_steps`` bounds the tool rounds. What the caller gets back then is not settled here."""
+    STATE["tool_rounds"] = 5
+    calls = []
+    agent = _agent(route, stub, tools=[_counting_lookup(calls)], execution=ExecutionConfig(max_steps=2))
+    _turn(agent, mode)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_stop_reason_says_max_steps_and_only_for_that_turn(stub, mode, route):
+    agent = _agent(route, stub, tools=[_counting_lookup([])], execution=ExecutionConfig(max_steps=2))
+    for before in ("chat", mode):  # chat() and the stream keep their reason in different places
+        STATE["tool_rounds"] = 5
+        _turn(agent, before)
+        assert agent.last_stop_reason == "max_steps"
+        STATE["tool_rounds"] = 0
+        agent.clear_history()
+        assert _turn(agent, mode) == "hello"
+        assert agent.last_stop_reason == "completed"
+        agent.clear_history()
+
+
+@pytest.mark.parametrize("limit", [{"max_steps": 2}, {"max_tool_calls_per_turn": 2}], ids=["steps", "tools"])
+@pytest.mark.parametrize("mode,route", _cells())
+def test_every_request_at_a_limit_is_billed_once(stub, mode, route, limit):
+    STATE["tool_rounds"] = 5
+    agent = _agent(route, stub, tools=[_counting_lookup([])], execution=ExecutionConfig(**limit))
+    _turn(agent, mode)
+    assert (agent._total_tokens_in, agent._total_tokens_out) == (
+        USAGE_IN * len(REQUESTS), USAGE_OUT * len(REQUESTS))
 
 
 # --- gates around a tool call ---------------------------------------------------
@@ -131,6 +182,95 @@ def test_output_guardrail_rewrites_or_warns_on_stream(stub, mode, route, caplog)
     assert (result, warned) == (("hello", True) if mode == "stream" else ("HELLO", False))
 
 
+# --- live control -----------------------------------------------------------------
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_steering_during_a_tool_reaches_the_next_request(stub, mode, route):
+    def lookup(query: str) -> str:
+        """Look something up (while the user steers)."""
+        agent.steer("focus on cost")
+        return "found it"
+
+    agent = _agent(route, stub, tools=[lookup], message_steering=True)
+    assert _turn(agent, mode) == "hello"
+    assert "focus on cost" in str(REQUESTS[1][1])
+
+
+@pytest.mark.parametrize("mode,route,reject_stream", [
+    ("chat", "litellm_chat", False), ("achat", "litellm_chat", False),
+    ("chat", "litellm_responses", False), ("achat", "litellm_responses", False),
+    ("stream", "litellm_chat", False), ("stream", "litellm_chat", True),
+    ("stream", "litellm_responses", False), ("stream", "openai_client", False),
+])
+def test_steering_during_the_last_tool_reaches_the_final_answer(stub, mode, route, reject_stream):
+    STATE.update(reject_stream=reject_stream, tool_rounds=5)
+
+    def lookup(query: str) -> str:
+        """Look something up (while the user steers)."""
+        agent.steer("focus on cost")
+        return "found it"
+
+    agent = _agent(route, stub, tools=[lookup], message_steering=True, execution=ExecutionConfig(max_steps=1))
+    _turn(agent, mode)
+    assert "tools" not in REQUESTS[-1][1] and "focus on cost" in str(REQUESTS[-1][1])
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_tool_choice_does_not_stop_the_closing_request(monkeypatch, asynchronous):
+    from praisonaiagents.llm import LLM
+    llm, sent = LLM(model="gpt-4o-mini"), []
+
+    def reply(**params):
+        sent.append(params)
+        return {"choices": [{"message": {"content": "closing answer"}}]}
+
+    async def areply(**params):
+        return reply(**params)
+
+    monkeypatch.setattr(llm, "_completion_with_retry", reply)
+    monkeypatch.setattr(llm, "_acompletion_with_retry", areply)
+    messages = [{"role": "user", "content": "go"}]
+    if asynchronous:
+        text = asyncio.run(llm._finalise_on_limit_async(messages, "", tool_choice="auto"))
+    else:
+        text = llm._finalise_on_limit(messages, "", tool_choice="auto")
+    assert text == "closing answer" and not {"tools", "tool_choice"} & set(sent[0])
+
+
+# --- display callbacks --------------------------------------------------------------
+
+@pytest.fixture
+def display_events(monkeypatch):
+    from praisonaiagents import main
+    events = []
+    for kind in ("llm_start", "tool_call"):
+        monkeypatch.setitem(main.sync_display_callbacks, kind,
+                            lambda _kind=kind, **kwargs: events.append((_kind, kwargs)))
+    return events
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_llm_start_callback_fires_for_every_request(stub, mode, route, display_events):
+    assert _turn(_agent(route, stub, tools=[_counting_lookup([])]), mode) == "hello"
+    assert [k for k, _ in display_events].count("llm_start") == len(REQUESTS) == 2
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_tool_call_callback_fires_once_per_tool(stub, mode, route, display_events):
+    STATE["tool_rounds"] = 3
+    assert _turn(_agent(route, stub, tools=[_counting_lookup([])]), mode) == "hello"
+    calls = [(kw.get("agent_name"), kw.get("tool_name")) for k, kw in display_events if k == "tool_call"]
+    assert calls == [("c", "lookup")] * 3
+
+
+@pytest.mark.parametrize("mode,route", _on_litellm("chat", "achat"))
+def test_verbose_output_does_not_fire_the_tool_call_callback_again(stub, mode, route, display_events):
+    agent = _agent(route, stub, tools=[_counting_lookup([])])
+    agent.verbose = agent.llm_instance.verbose = True
+    assert _turn(agent, mode) == "hello"
+    assert [kw.get("tool_name") for k, kw in display_events if k == "tool_call"] == ["lookup"]
+
+
 # --- retrieval ------------------------------------------------------------------------
 
 class _Knowledge:
@@ -197,7 +337,8 @@ def test_retrieval_without_a_chosen_policy_always_searches(stub, mode, route, gi
 
 
 @pytest.mark.parametrize("mode,route", _cells())
-@pytest.mark.parametrize("user,searched", [(None, True), ("alice", False)], ids=["default-user", "chosen-user"])
+@pytest.mark.parametrize("user,searched", [(None, True), ("alice", False), ("praison", False)],
+                         ids=["default-user", "chosen-user", "chosen-default-name"])
 def test_knowledge_store_without_user_scope(stub, mode, route, user, searched):
     """Only a user id somebody chose must be honoured by the store."""
     class AgentScoped(_Knowledge):
@@ -210,6 +351,39 @@ def test_knowledge_store_without_user_scope(stub, mode, route, user, searched):
     assert _ask(agent, mode, "where is the office?") == "hello"
     assert bool(knowledge.queries) == searched
     assert ("the office is in Leeds" in str(REQUESTS[0][1])) == searched
+
+
+def test_a_team_takes_an_agent_that_is_not_the_chat_agent():
+    from praisonaiagents import AgentTeam, DeepResearchAgent, Task
+
+    class Member:
+        """A custom agent that takes no other attributes."""
+        __slots__ = ("name", "user_id")
+
+        def __init__(self):
+            self.name = "custom"
+
+    for agent in (DeepResearchAgent(api_key="sk-local-fake"), Member()):
+        AgentTeam(agents=[agent], tasks=[Task(description="answer", agent=agent)])
+        assert agent.user_id == "praison"
+
+
+@pytest.mark.parametrize("team_user", [None, "bob"])
+@pytest.mark.parametrize("user,searched", [(None, True), ("alice", False), ("praison", False)])
+def test_a_team_keeps_the_user_scope_that_an_agent_or_the_team_asked_for(stub, user, searched, team_user):
+    from praisonaiagents import AgentTeam, Task
+
+    class AgentScoped(_Knowledge):
+        def search(self, query, agent_id=None):
+            return super().search(query, agent_id=agent_id)
+
+    knowledge = AgentScoped()
+    agent = _agent("openai_client", stub, knowledge=knowledge, **({"memory": {"user_id": user}} if user else {}))
+    AgentTeam(agents=[agent], tasks=[Task(description="answer", agent=agent)],
+              **({"memory": {"user_id": team_user}} if team_user else {}))
+    assert agent.user_id == (team_user or "praison")
+    assert _ask(agent, "chat", "where is the office?") == "hello"
+    assert bool(knowledge.queries) == (searched and not team_user)
 
 
 @pytest.mark.parametrize("mode,route", _cells())
