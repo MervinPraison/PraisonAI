@@ -14,6 +14,7 @@ import type {
   ObservabilityToolConfig
 } from '../../types';
 import { MemoryObservabilityAdapter } from '../memory';
+import { optionalImport } from '../../../utils/optional-import';
 
 // Type stub for langfuse (optional dependency)
 type LangfuseClient = {
@@ -52,13 +53,13 @@ export class LangfuseObservabilityAdapter implements ObservabilityAdapter {
   
   constructor(config?: ObservabilityToolConfig) {
     this.config = config || { name: 'langfuse' };
-    this.memory = new MemoryObservabilityAdapter();
+    this.memory = new MemoryObservabilityAdapter({ maxTraces: 100 });
   }
   
   async initialize(): Promise<void> {
     try {
       // Dynamic import for optional dependency
-      const langfuseModule = await import('langfuse' as string);
+      const langfuseModule = await optionalImport<any>('langfuse', () => import('langfuse' as string));
       const Langfuse = langfuseModule.Langfuse || langfuseModule.default;
       this.client = new Langfuse({
         secretKey: this.config.apiKey || process.env.LANGFUSE_SECRET_KEY,
@@ -114,6 +115,7 @@ export class LangfuseObservabilityAdapter implements ObservabilityAdapter {
   endTrace(traceId: string, status?: SpanStatus): void {
     this.memory.endTrace(traceId, status);
     // Langfuse traces auto-complete
+    this.traces.delete(traceId);
   }
   
   startSpan(
@@ -145,7 +147,12 @@ export class LangfuseObservabilityAdapter implements ObservabilityAdapter {
       setAttributes(attributes: Record<string, unknown>): void {
         const span = self.spans.get(memoryCtx.spanId);
         if (span) {
-          span.update({ metadata: attributes });
+          const { input, output, ...metadata } = attributes;
+          span.update({
+            ...(input !== undefined ? { input } : {}),
+            ...(output !== undefined ? { output } : {}),
+            ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+          });
         }
       },
       setProviderMetadata(metadata: ProviderMetadata): void {
@@ -161,6 +168,7 @@ export class LangfuseObservabilityAdapter implements ObservabilityAdapter {
             metadata: {
               provider: metadata.provider,
               latencyMs: metadata.latencyMs,
+              finishReason: metadata.finishReason,
               retryCount: metadata.retryCount,
             }
           });
@@ -185,9 +193,10 @@ export class LangfuseObservabilityAdapter implements ObservabilityAdapter {
     const span = this.spans.get(spanId);
     if (span) {
       span.end({
-        level: status === 'failed' ? 'ERROR' : undefined,
+        level: status === 'failed' ? 'ERROR' : status === 'cancelled' ? 'WARNING' : undefined,
         metadata: attributes,
       });
+      this.spans.delete(spanId);
     }
   }
   
@@ -215,6 +224,8 @@ export class LangfuseObservabilityAdapter implements ObservabilityAdapter {
   async flush(): Promise<void> {
     if (this.client) {
       await this.client.flushAsync();
+      // The client sends a full batch by itself, and `flushAsync()` does not wait for one that is under way.
+      await Promise.all(Object.values(this.client.pendingIngestionPromises ?? {}));
       return;
     }
     // No client means nothing was ever sent. Resolving quietly here would

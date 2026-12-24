@@ -35,13 +35,14 @@ export {
   createSmartRetrievalConfig,
 } from './retrieval-config';
 
+import { createContextPack, createRAGConfig, createRAGResult } from './models';
+
 // RAG class (placeholder for full implementation)
 export class RAG {
   private config: import('./models').RAGConfig;
   private knowledge: any;
 
   constructor(options: { knowledge?: any; config?: Partial<import('./models').RAGConfig> } = {}) {
-    const { createRAGConfig } = require('./models');
     this.config = createRAGConfig(options.config);
     this.knowledge = options.knowledge;
   }
@@ -50,8 +51,6 @@ export class RAG {
    * Query the RAG pipeline.
    */
   async query(question: string): Promise<import('./models').RAGResult> {
-    const { createRAGResult } = require('./models');
-    
     // If no knowledge base, return empty result
     if (!this.knowledge) {
       return createRAGResult({
@@ -91,8 +90,6 @@ export class RAG {
    * Retrieve context without generating an answer.
    */
   async retrieve(question: string): Promise<import('./models').ContextPack> {
-    const { createContextPack } = require('./models');
-    
     if (!this.knowledge) {
       return createContextPack({ query: question });
     }

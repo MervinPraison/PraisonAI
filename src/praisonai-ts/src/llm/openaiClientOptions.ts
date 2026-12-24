@@ -34,6 +34,11 @@ export function getEnv(name: string): string | undefined {
     : undefined;
 }
 
+/** Whether `baseURL` is OpenAI's own API, regional addresses included. */
+export function isOpenAIHost(baseURL: string | undefined): boolean {
+  return /^https?:\/\/(?:[\w-]+\.)?api\.openai\.com(?:[:/]|$)/i.test(baseURL ?? '');
+}
+
 /** Key sent to a custom base URL when none is configured (same as Python). */
 const LOCAL_SERVER_API_KEY_PLACEHOLDER = 'not-needed';
 

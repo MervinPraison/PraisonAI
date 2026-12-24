@@ -22,6 +22,8 @@ export type {
   AgentGuardrailInput, AgentHooksInput, AgentWebConfig, AgentTeamProcess, AgentTeamStartOptions,
   AgentTeamStartDictOptions, AgentTeamStartOptionsInput,
 } from './simple';
+export type { AgentTeamRunOptions, AgentTeamStartResultOptions, AgentTeamStreamOptions } from './team';
+export type { TeamEvent, TeamEventSource, TeamResult, TeamTaskResult, TeamRunError } from './team-run';
 
 // AudioAgent - Speech synthesis and transcription
 export { AudioAgent, createAudioAgent } from './audio';

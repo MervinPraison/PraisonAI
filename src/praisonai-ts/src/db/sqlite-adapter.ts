@@ -69,6 +69,7 @@ import type {
   DbTrace,
   DbSpan,
 } from './types';
+import { optionalImport } from '../utils/optional-import';
 
 /** Schema version stored in `praisonai_meta`. Mirrors Python's SCHEMA_VERSION. */
 export const SQLITE_SCHEMA_VERSION = '1.0';
@@ -91,10 +92,13 @@ export interface SqliteConnection {
   close(): void;
 }
 
+/** Receives each SQL statement as it is used. */
+export type SqlLog = (sql: unknown) => void;
+
 /** A driver is a name plus a way to open a file. */
 export interface SqliteDriver {
   name: string;
-  open(filename: string): SqliteConnection;
+  open(filename: string, log?: SqlLog): SqliteConnection;
 }
 
 export type SqliteDriverName = 'better-sqlite3' | 'node';
@@ -123,15 +127,15 @@ export interface SqliteDbAdapterOptions {
  */
 async function loadBetterSqlite3(): Promise<SqliteDriver> {
   // @ts-ignore -- optional native dependency, ships no bundled type declarations
-  const mod: any = await import('better-sqlite3');
+  const mod: any = await optionalImport('better-sqlite3', () => import('better-sqlite3'));
   const Database = mod?.default ?? mod;
   if (typeof Database !== 'function') {
     throw new Error('better-sqlite3 did not export a Database constructor');
   }
   return {
     name: 'better-sqlite3',
-    open(filename: string): SqliteConnection {
-      const handle = new Database(filename);
+    open(filename: string, log?: SqlLog): SqliteConnection {
+      const handle = new Database(filename, log && { verbose: log });
       return {
         exec: (sql: string) => handle.exec(sql),
         prepare: (sql: string) => handle.prepare(sql) as SqliteStatement,
@@ -150,11 +154,19 @@ async function loadNodeSqlite(): Promise<SqliteDriver> {
   }
   return {
     name: 'node:sqlite',
-    open(filename: string): SqliteConnection {
+    open(filename: string, log?: SqlLog): SqliteConnection {
       const handle = new DatabaseSync(filename);
+      // Wait while another process writes, as better-sqlite3 does. The default is
+      // to fail at once, which loses the row.
+      handle.exec('PRAGMA busy_timeout = 5000;');
+      let open = true;
       return {
-        exec: (sql: string) => handle.exec(sql),
+        exec: (sql: string) => {
+          log?.(sql);
+          handle.exec(sql);
+        },
         prepare: (sql: string) => {
+          log?.(sql);
           const stmt = handle.prepare(sql);
           return {
             run: (...params: SqliteParam[]) => stmt.run(...params),
@@ -164,7 +176,11 @@ async function loadNodeSqlite(): Promise<SqliteDriver> {
             all: (...params: SqliteParam[]) => stmt.all(...params) as any[],
           };
         },
-        close: () => handle.close(),
+        // Closing again throws here, and does nothing in better-sqlite3.
+        close: () => {
+          if (open) handle.close();
+          open = false;
+        },
       };
     },
   };
@@ -211,7 +227,7 @@ function unavailableError(
         '`npm rebuild better-sqlite3` under the Node version you run with.',
     );
   }
-  if (/Cannot find module|MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND|ERR_UNKNOWN_BUILTIN_MODULE/i.test(joined)) {
+  if (/is not installed|Cannot find module|MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND|ERR_UNKNOWN_BUILTIN_MODULE/i.test(joined)) {
     hints.push(
       'Install the driver (`npm install better-sqlite3`), or run Node >= 22.5 so the ' +
         'built-in `node:sqlite` can be used.',
@@ -239,10 +255,11 @@ function unavailableError(
  * surfaces at `new Database(...)`, so a loader that stopped at `import` would
  * hand back a driver that throws on first use.
  */
-async function openWithAnyDriver(
+export async function openWithAnyDriver(
   filename: string,
   preference?: SqliteDriverName,
   customLoader?: () => Promise<SqliteDriver>,
+  log?: SqlLog,
 ): Promise<{ driver: SqliteDriver; connection: SqliteConnection }> {
   const loaders: Array<{ name: string; load: () => Promise<SqliteDriver> }> = customLoader
     ? [{ name: 'custom', load: customLoader }]
@@ -263,7 +280,7 @@ async function openWithAnyDriver(
   for (const candidate of candidates) {
     try {
       const driver = await candidate.load();
-      const connection = driver.open(filename);
+      const connection = driver.open(filename, log);
       return { driver, connection };
     } catch (error) {
       failures.push({ driver: candidate.name, error });

@@ -322,6 +322,9 @@ class BotSessionManager:
         self._max_history = max_history
         self._store = store
         self._platform = platform
+        # Receiving channel/account name stamped by the gateway or BotOS so
+        # per-turn ``SessionSource`` preserves account provenance (#7863).
+        self._account: Optional[str] = None
         self._last_active: Dict[str, float] = {}
         self._last_reset: Dict[str, float] = {}  # Track last reset time per user
         # Issue #3804: per-session in-flight turn counter (storage_key -> depth).
@@ -1971,7 +1974,7 @@ class BotSessionManager:
                         for t in targets_data
                     ]
             
-            ctx_token = _set_ctx(
+            _ctx_kwargs = dict(
                 platform=self._platform,
                 chat_id=chat_id,
                 thread_id=thread_id,
@@ -1981,6 +1984,10 @@ class BotSessionManager:
                 origin=origin,
                 reachable_targets=reachable_targets,
             )
+            try:
+                ctx_token = _set_ctx(**_ctx_kwargs, account=self._account or "")
+            except TypeError:
+                ctx_token = _set_ctx(**_ctx_kwargs)
         except Exception:  # pragma: no cover — defensive
             _clear_ctx = None  # type: ignore[assignment]
 
@@ -2016,6 +2023,7 @@ class BotSessionManager:
                         user_id=user_id,
                         thread_id=thread_id,
                         message_id=message_id or None,
+                        account=self._account,
                     )
                 # Issue #6160: bind outbound effects to this turn's liveness.
                 # The run-control InterruptController is created fresh per run
@@ -2401,8 +2409,9 @@ class BotSessionManager:
                             updated_history = agent.chat_history
                         except Exception as exc:
                             # N4: persist the failed inbound message before bubbling.
-                            # Skip DLQ for timeout exceptions to prevent infinite retry loops
-                            if self._dlq is not None and not isinstance(exc, BotRunTimeout):
+                            # Skip DLQ for timeout exceptions to prevent infinite retry loops,
+                            # and for a turn that was stopped: its tools may have run.
+                            if self._dlq is not None and not isinstance(exc, (BotRunTimeout, InterruptedError)):
                                 try:
                                     from ._dlq import enqueue_inbound
 
@@ -2621,6 +2630,12 @@ class BotSessionManager:
                     
             except Exception as e:
                 # Handle any remaining exceptions and ensure claim is released 
+                if journal_key is not None and isinstance(e, InterruptedError):
+                    # A stopped turn may have run its tools: a redelivery must not repeat them.
+                    try:
+                        self._ingress_journal.complete(journal_key)
+                    except Exception as error:
+                        logger.warning("Failed to complete journal entry: %s", error)
                 if claim_ctx is not None:
                     await claim_ctx.__aexit__(type(e), e, e.__traceback__)
                 raise

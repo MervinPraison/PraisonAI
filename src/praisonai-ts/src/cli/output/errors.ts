@@ -107,3 +107,19 @@ export async function handleCommandError(outputFormat: string, error: unknown): 
   }
   process.exit(EXIT_CODES.RUNTIME_ERROR);
 }
+
+/** Report a problem the command found itself, in the chosen output format, and exit. */
+export async function exitWithError(
+  outputFormat: string,
+  message: string,
+  { code = ERROR_CODES.UNKNOWN, exitCode = EXIT_CODES.RUNTIME_ERROR }: { code?: ErrorCode; exitCode?: number } = {}
+): Promise<never> {
+  if (outputFormat === 'json') outputJson(formatError(code, message));
+  else await pretty.error(message);
+  process.exit(exitCode);
+}
+
+/** `exitWithError` for an argument that was left out. */
+export function exitMissingArg(outputFormat: string, message: string): Promise<never> {
+  return exitWithError(outputFormat, message, { code: ERROR_CODES.MISSING_ARG, exitCode: EXIT_CODES.INVALID_ARGUMENTS });
+}

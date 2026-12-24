@@ -8,12 +8,21 @@
  * backend from praisonai-sandbox (Docker, Sandlock, E2B, ...).
  *
  * Mode names are kept for compatibility and describe what is filtered:
- * - `basic`: deny-listed commands, paths and shell patterns.
- * - `strict`: as basic, no shell, and a minimal environment.
+ * - `basic` (default): deny-listed commands, paths and shell patterns; the
+ *   command runs through `sh`.
+ * - `strict`: the same filter and no shell, so `*`, `~` and shell built-ins are
+ *   not available.
  * - `network-isolated`: as basic, plus network-tool names refused and proxy
  *   variables pointed at a dead port. The process still has network access.
  * - `disabled`: nothing runs.
+ *
+ * Every mode passes only basic host variables (PATH, HOME, locale, ...) to the
+ * command. Pass others with `env`, or name them in
+ * `PRAISONAI_SHELL_ENV_ALLOWLIST`.
  */
+
+import { posix } from 'path';
+import { buildChildEnv } from '../../utils/child-env';
 
 export type SandboxMode = 'disabled' | 'basic' | 'strict' | 'network-isolated';
 
@@ -80,8 +89,8 @@ export const DEFAULT_BLOCKED_PATHS = [
   '/proc'
 ];
 
-/** Shell metacharacters that enable command chaining or substitution */
-export const SHELL_METACHAR_PATTERN = /[;|&`><]|\$\([^)]*\)|\$\{/;
+/** Shell metacharacters that enable command chaining, substitution or variables */
+export const SHELL_METACHAR_PATTERN = /[;|&`><$\r\n]/;
 
 /** Commands that typically require network access */
 export const NETWORK_COMMANDS = [
@@ -101,10 +110,36 @@ export function containsShellMetacharacters(command: string): boolean {
   return SHELL_METACHAR_PATTERN.test(command);
 }
 
+/** Split a command into words as `sh` does: quotes and backslashes are resolved, nothing is expanded. */
 function parseCommandParts(command: string): { cmd: string; args: string[] } {
-  const parts = command.trim().match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? [];
-  const unquoted = parts.map((part) => part.replace(/^["']|["']$/g, ''));
-  return { cmd: unquoted[0] ?? '', args: unquoted.slice(1) };
+  // A backslash outside quotes is part of the path on Windows.
+  const word = process.platform === 'win32' ? /(?:[^\s"']|"[^"]*"|'[^']*')+/g : /(?:\\.|[^\s"'\\]|"(?:\\.|[^"\\])*"|'[^']*')+/g;
+  const part = process.platform === 'win32' ? /"([^"]*)"|'([^']*)'/g : /"((?:\\.|[^"\\])*)"|'([^']*)'|\\(.)/g;
+  const words = (command.match(word) ?? []).map((text) =>
+    text.replace(part, (_, double?: string, single?: string, escaped?: string) =>
+      double !== undefined ? double.replace(/\\(["\\])/g, '$1') : single ?? escaped ?? ''));
+  return { cmd: words[0] ?? '', args: words.slice(1) };
+}
+
+function expandHome(word: string): string {
+  return word.replace(/^~(?=\/|$)/, process.env.HOME || '~');
+}
+
+/**
+ * Where each word of the command would point as a path: quotes and backslashes
+ * removed, `~` expanded, `//`, `.` and `..` resolved, in lower case. Words count
+ * whole, as a path can contain spaces, and in pieces, as an argument can be a
+ * command itself.
+ */
+function commandPaths(command: string, words: string[], cwd: string): string[] {
+  const whole = words.flatMap((word) => [word, ...word.split('=')]);
+  const pieces = command.replace(/["'\\]/g, '').split(/[\s=]+/);
+  return [...whole, ...pieces]
+    .map((word) => posix.resolve(cwd, expandHome(word.replace(/^-[^/~]*/, ''))).toLowerCase());
+}
+
+function isWithin(target: string, folder: string): boolean {
+  return target === folder || target.startsWith(folder.endsWith('/') ? folder : `${folder}/`);
 }
 
 /**
@@ -116,12 +151,14 @@ export class CommandValidator {
   private blockedPaths: string[];
   private allowedCommands?: string[];
   private networkIsolated: boolean;
+  private cwd: string;
 
   constructor(config: Partial<SandboxConfig> = {}) {
     this.blockedCommands = config.blockedCommands || DEFAULT_BLOCKED_COMMANDS;
     this.blockedPaths = config.blockedPaths || DEFAULT_BLOCKED_PATHS;
     this.allowedCommands = config.allowedCommands;
     this.networkIsolated = config.mode === 'network-isolated';
+    this.cwd = config.cwd || process.cwd();
   }
 
   /**
@@ -137,8 +174,9 @@ export class CommandValidator {
       return { valid: false, reason: 'Shell metacharacters are not allowed' };
     }
 
-    const { cmd } = parseCommandParts(trimmed);
-    const normalized = trimmed.toLowerCase();
+    const { cmd, args } = parseCommandParts(trimmed);
+    // As written, and as the command receives it: without quotes, backslashes and extra spaces.
+    const texts = [trimmed, [cmd, ...args].join(' ')].map((text) => text.toLowerCase());
 
     // Check allowlist first if specified
     if (this.allowedCommands) {
@@ -154,15 +192,22 @@ export class CommandValidator {
 
     // Check blocked commands
     for (const blocked of this.blockedCommands) {
-      if (normalized.includes(blocked.toLowerCase())) {
+      if (texts.some((text) => text.includes(blocked.toLowerCase()))) {
         return { valid: false, reason: `Blocked command pattern: ${blocked}` };
       }
     }
 
-    // Check blocked paths
+    // Check blocked paths, both as written and as the system would resolve them.
+    // A working directory below a blocked path was chosen by the caller, so
+    // relative paths there stay usable.
+    const paths = commandPaths(trimmed, [cmd, ...args], this.cwd);
+    const cwd = this.cwd.toLowerCase();
     for (const blockedPath of this.blockedPaths) {
-      const expandedPath = blockedPath.replace('~', process.env.HOME || '');
-      if (normalized.includes(expandedPath.toLowerCase())) {
+      const expandedPath = expandHome(blockedPath).toLowerCase();
+      if (
+        texts.some((text) => text.includes(expandedPath)) ||
+        (!isWithin(cwd, expandedPath) && paths.some((target) => isWithin(target, expandedPath)))
+      ) {
         return { valid: false, reason: `Blocked path: ${blockedPath}` };
       }
     }
@@ -326,40 +371,22 @@ export class SandboxExecutor {
    * Build environment variables based on the filter mode
    */
   private buildEnv(): Record<string, string> {
-    const baseEnv = { ...process.env, ...this.config.env };
+    const env = buildChildEnv(this.config.env);
+    if (this.config.mode !== 'network-isolated') return env;
 
-    switch (this.config.mode) {
-      case 'strict':
-        // Minimal environment
-        return {
-          PATH: '/usr/local/bin:/usr/bin:/bin',
-          HOME: process.env.HOME || '',
-          USER: process.env.USER || '',
-          SHELL: '/bin/sh',
-          TERM: 'dumb',
-          ...this.config.env
-        };
-
-      case 'network-isolated':
-        // Proxy env vars alone do not block network; also reject network commands in validator.
-        // Strip common proxy/network env vars as a defence-in-depth measure.
-        for (const key of NETWORK_ENV_VARS) {
-          delete baseEnv[key];
-        }
-        return {
-          ...baseEnv,
-          http_proxy: 'http://localhost:0',
-          https_proxy: 'http://localhost:0',
-          HTTP_PROXY: 'http://localhost:0',
-          HTTPS_PROXY: 'http://localhost:0',
-          no_proxy: '',
-          NO_PROXY: '',
-        };
-
-      case 'basic':
-      default:
-        return baseEnv as Record<string, string>;
+    // Proxy env vars alone do not block network; the validator also rejects network commands.
+    for (const key of NETWORK_ENV_VARS) {
+      delete env[key];
     }
+    return {
+      ...env,
+      http_proxy: 'http://localhost:0',
+      https_proxy: 'http://localhost:0',
+      HTTP_PROXY: 'http://localhost:0',
+      HTTPS_PROXY: 'http://localhost:0',
+      no_proxy: '',
+      NO_PROXY: '',
+    };
   }
 
   /**

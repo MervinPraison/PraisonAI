@@ -13,6 +13,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { timerDelay } from '../utils/timers';
 
 /**
  * Session state
@@ -258,7 +259,7 @@ export class MCPSession {
             if (this.state === 'active') {
                 this.suspend();
             }
-        }, this.timeout);
+        }, timerDelay(this.timeout));
     }
 
     /**

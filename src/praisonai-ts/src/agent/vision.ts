@@ -6,6 +6,8 @@
  */
 
 import { Agent } from './simple';
+import { toImageUrl } from './features/media-input';
+import { notYetHonoured } from '../utils/parity-notice';
 
 // ============================================================================
 // Configuration Types
@@ -81,7 +83,7 @@ const DEFAULT_VISION_CONFIG: Required<VisionConfig> = {
  * ```typescript
  * import { VisionAgent } from 'praisonai';
  * 
- * const agent = new VisionAgent({ llm: 'gpt-4o' });
+ * const agent = new VisionAgent({ llm: 'gpt-6-luna' });
  * 
  * // Analyze an image
  * const result = await agent.analyze('https://example.com/image.jpg');
@@ -92,7 +94,7 @@ const DEFAULT_VISION_CONFIG: Required<VisionConfig> = {
  * ```
  */
 export class VisionAgent {
-  static readonly DEFAULT_MODEL = 'gpt-4o';
+  static readonly DEFAULT_MODEL = 'gpt-6-luna';
 
   readonly name: string;
   private readonly llm: string;
@@ -112,6 +114,9 @@ export class VisionAgent {
       this.visionConfig = { ...DEFAULT_VISION_CONFIG };
     } else {
       this.visionConfig = { ...DEFAULT_VISION_CONFIG, ...config.vision };
+      if (this.visionConfig.detail !== 'auto') {
+        notYetHonoured('VisionAgent', 'vision.detail', 'ImageAgent.analyze({ imageUrl, detail }) sends it.');
+      }
     }
 
     // Create underlying agent
@@ -141,18 +146,21 @@ Provide detailed and accurate descriptions.`;
     }
   }
 
+  /** Send the picture itself with the prompt, not just its address. */
+  private async look(prompt: string, imageUrl: string): Promise<string> {
+    return this.agent.chat(prompt, undefined, undefined, { attachments: [await toImageUrl(imageUrl)] });
+  }
+
   /**
    * Analyze an image and return a detailed description.
    * 
-   * @param imageUrl - URL of the image to analyze
+   * @param imageUrl - URL, data URI or file path of the image to analyze
    * @returns VisionResult with description and detected elements
    */
   async analyze(imageUrl: string): Promise<VisionResult> {
     this.log(`Analyzing image: ${imageUrl}`);
 
-    const response = await this.agent.chat(
-      `Analyze this image in detail: ${imageUrl}`
-    );
+    const response = await this.look('Analyze this image in detail.', imageUrl);
 
     return {
       description: response,
@@ -170,9 +178,7 @@ Provide detailed and accurate descriptions.`;
   async ask(question: string, imageUrl: string): Promise<string> {
     this.log(`Asking about image: ${question}`);
 
-    const response = await this.agent.chat(
-      `Looking at this image (${imageUrl}), ${question}`
-    );
+    const response = await this.look(question, imageUrl);
 
     return response;
   }
@@ -195,8 +201,9 @@ Provide detailed and accurate descriptions.`;
    * @returns List of detected objects
    */
   async detectObjects(imageUrl: string): Promise<string[]> {
-    const response = await this.agent.chat(
-      `List all objects you can identify in this image (${imageUrl}). Return as a comma-separated list.`
+    const response = await this.look(
+      'List all objects you can identify in this image. Return as a comma-separated list.',
+      imageUrl
     );
 
     return response.split(',').map(s => s.trim()).filter(Boolean);
@@ -209,9 +216,7 @@ Provide detailed and accurate descriptions.`;
    * @returns Extracted text
    */
   async extractText(imageUrl: string): Promise<string> {
-    const response = await this.agent.chat(
-      `Extract and return all visible text from this image (${imageUrl}).`
-    );
+    const response = await this.look('Extract and return all visible text from this image.', imageUrl);
 
     return response;
   }

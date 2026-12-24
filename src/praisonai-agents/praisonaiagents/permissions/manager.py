@@ -50,25 +50,35 @@ def is_secret_path(path: "str | os.PathLike[str]") -> bool:
 _PATH_PREFIX_RE = re.compile(r"-{0,2}[\w-]+=|-[A-Za-z](?=/)")
 
 
+def _expand_home(path: str, home: Optional[str]) -> str:
+    if home is None:
+        return os.path.expanduser(path)
+    if path != "~" and not path.startswith("~/"):
+        return path
+    return (path[1:] or "/") if home == "/" else home + path[1:]
+
+
 def _resolve_shell_words(
-    words: List[str], env: Dict[str, str], base: Optional[str] = None
+    words: List[str], env: Dict[str, str], base: Optional[str] = None, home: Optional[str] = None
 ) -> List[str]:
     """Spell the words of a command the way ``execute_command`` resolves them."""
-    resolved = [_resolve_shell_word(w, env, base) for w in words]
+    resolved = [_resolve_shell_word(w, env, base, home) for w in words]
     # ``./tool`` is a local file, while ``tool`` is looked up on PATH.
     if resolved and "/" in words[0] and "/" not in resolved[0]:
         resolved[0] = f"./{resolved[0]}"
     return resolved
 
 
-def _resolve_shell_word(word: str, env: Dict[str, str], base: Optional[str] = None) -> str:
+def _resolve_shell_word(
+    word: str, env: Dict[str, str], base: Optional[str] = None, home: Optional[str] = None
+) -> str:
     """Expand variables and ``~``, then collapse ``//``, ``/./`` and ``/../``.
 
     A trailing slash is kept. URLs and quoted sentences are left alone. With
     *base*, a path is instead made absolute from there and symlinked folders
     are followed first, as the OS does for ``link/..``.
     """
-    prefix, path, is_path = _split_shell_word(word, env)
+    prefix, path, is_path = _split_shell_word(word, env, home)
     if is_path:
         clean = posixpath.normpath(path) if base is None else _follow_folders(path, base)
         if clean.startswith("//"):  # normpath keeps exactly two leading slashes
@@ -79,14 +89,66 @@ def _resolve_shell_word(word: str, env: Dict[str, str], base: Optional[str] = No
     return prefix + path
 
 
-def _split_shell_word(word: str, env: Dict[str, str]) -> "tuple[str, str, bool]":
-    """Return the flag prefix and expanded rest of *word*, and if that is a path."""
-    from ..tools.shell_tools import _expand_arg
+def _respell(
+    pattern: str, env: Dict[str, str], base: Optional[str] = None, home: Optional[str] = None
+) -> str:
+    """Spell a rule's pattern the way the words of a command are resolved."""
+    from ..tools.shell_tools import _expandvars
 
-    word = _expand_arg(word, env)
+    kind, colon, rest = pattern.partition(":")
+    words, globs = [], []
+    for word in rest.split(" "):
+        # Resolve only the folders before the first wildcard, so that
+        # ``./*`` never turns into a match-everything ``*``.
+        word = _expand_home(_expandvars(word, env), home)
+        glob = _GLOB_RE.search(word)
+        cut = word.rfind("/", 0, glob.start()) + 1 if glob else len(word)
+        words.append(word[:cut])
+        globs.append(word[cut:])
+    resolved = _resolve_shell_words(words, env, base, home)
+    return kind + colon + " ".join(w + g for w, g in zip(resolved, globs))
+
+
+_GLOB_RE = re.compile(r"[*?[]")
+_NAMED_HOME_RE = re.compile(r"~(?![/ ]|$)")  # ``~user``: a user may be added at any time
+
+
+def _has_any(text: str, *parts: str) -> bool:
+    return any(p in text for p in parts)
+
+
+@lru_cache(maxsize=4096)
+def _respell_cached(pattern: str, home: str, env: tuple) -> str:
+    """:func:`_respell` from no directory: only *home* and *env* can change it."""
+    return _respell(pattern, dict(env), None, home)
+
+
+@lru_cache(maxsize=64)
+def _first_texts(patterns: "tuple[str, ...]", home: str, env: tuple) -> "tuple[str, ...]":
+    """Return the texts before the first wildcard, as written and as respelled.
+
+    A target that starts with none of them matches none of *patterns*.
+    """
+    if any(_NAMED_HOME_RE.search(p) for p in patterns):
+        return ("",)
+    spellings = {
+        s for p in patterns
+        for s in (p, _respell_cached(p, home, env if _has_any(p, "$", "%") else ()))
+    }
+    # A derived approval for ``git status *`` covers ``git status`` too.
+    return tuple({
+        os.path.normcase(_GLOB_RE.split(s, maxsplit=1)[0].rstrip(" ")) for s in spellings
+    })
+
+
+def _split_shell_word(word: str, env: Dict[str, str], home: Optional[str] = None) -> "tuple[str, str, bool]":
+    """Return the flag prefix and expanded rest of *word*, and if that is a path."""
+    from ..tools.shell_tools import _expandvars
+
+    word = _expand_home(_expandvars(word, env), home)
     match = _PATH_PREFIX_RE.match(word)
     prefix = match.group() if match else ""
-    path = os.path.expanduser(word[len(prefix):])
+    path = _expand_home(word[len(prefix):], home)
     is_text = " " in path and not path.startswith(("/", "./", "../"))
     return prefix, path, "/" in path and "://" not in path and not is_text
 
@@ -888,16 +950,16 @@ class PermissionManager:
         denials += [a.pattern for a in self._approvals if not a.approved]
         # A word without these is not a path, so it can only match a rule that
         # loses its own slash (``./x``) or is spelled with a variable.
-        has_paths = re.search(r"[/~$%]", command) or any(re.search(r"\./|[$%]", p) for p in denials)
+        has_paths = re.search(r"[/~$%]", command) or _has_any("\n".join(denials), "./", "$", "%")
         if self.workspace_root is None and not (denials and has_paths):
             return None, None
-        from ..tools.shell_tools import _build_subprocess_env, _expand_arg, _expandvars
+        from ..tools.shell_tools import _build_subprocess_env, _expandvars
         from .command_parser import has_unresolvable_expansion, parse_command
 
         cwd, call_env = getattr(self._call, "run", (None, {}))
         rule_env: Dict[str, str] = {}
-        if re.search(r"[$%~]|\.\.|\bcd\b|pushd", command) or any(
-            re.search(r"[$%]", e.pattern) for e in [*rules, *self._approvals]
+        if re.search(r"[$%~]|\.\.|\bcd\b|pushd", command) or _has_any(
+            "\n".join([e.pattern for e in [*rules, *self._approvals]]), "$", "%"
         ):  # reading the environment is slow, and nothing else needs it
             rule_env = _build_subprocess_env()
         env = {**rule_env, **call_env}
@@ -913,30 +975,38 @@ class PermissionManager:
         # variable hides them from _check_shell_command.
         check_boundary = self.workspace_root is not None and has_unresolvable_expansion(command)
 
-        @lru_cache(maxsize=None)
-        def respell(pattern: str, root: Optional[str]) -> str:
-            kind, colon, rest = pattern.partition(":")
-            words, globs = [], []
-            for word in rest.split(" "):
-                # Resolve only the folders before the first wildcard, so that
-                # ``./*`` never turns into a match-everything ``*``.
-                word = _expand_arg(word, rule_env)
-                glob = re.search(r"[*?[]", word)
-                cut = word.rfind("/", 0, glob.start()) + 1 if glob else len(word)
-                words.append(word[:cut])
-                globs.append(word[cut:])
-            resolved = _resolve_shell_words(words, rule_env, root)
-            return kind + colon + " ".join(w + g for w, g in zip(resolved, globs))
+        def respell(pattern: str, base: Optional[str]) -> str:
+            if base is not None or home is None or _NAMED_HOME_RE.search(pattern):
+                return _respell(pattern, rule_env, base)
+            return _respell_cached(pattern, home, rule_vars if _has_any(pattern, "$", "%") else ())
+
+        respelled: Dict[tuple, list] = {}  # an entry and a directory: its other spellings
 
         def matches(entry: Any, base: Optional[str], *args: Any) -> bool:
             if entry.matches(*args):
                 return True
             if getattr(entry, "is_regex", False) or not re.search(r"[/~$%]", entry.pattern):
                 return False
-            spellings = {respell(entry.pattern, root) for root in (None, base)}
-            return any(replace(entry, pattern=p).matches(*args) for p in spellings if p != entry.pattern)
+            key = (id(entry), base)
+            if key not in respelled:
+                spellings = {respell(entry.pattern, root) for root in {None, base}}
+                respelled[key] = [replace(entry, pattern=p) for p in spellings if p != entry.pattern]
+            return any(e.matches(*args) for e in respelled[key])
+
+        def denies(entry: Any) -> bool:
+            if isinstance(entry, PermissionRule):
+                return entry.action == PermissionAction.DENY
+            return not entry.approved
+
+        def glob_of(entry: Any) -> str:
+            # "" for a regex, or a class whose ``matches`` may be its own.
+            is_glob = type(entry) in (PermissionRule, PersistentApproval) and not getattr(entry, "is_regex", False)
+            return entry.pattern if is_glob else ""
 
         def denied(target: str, written: str, base: Optional[str]) -> Optional[PermissionResult]:
+            if base is None and not os.path.normcase(target).startswith(deny_texts):
+                return None  # no deny can match
+
             # Same precedence as _check_flat: approvals unless the user denies, then rules.
             def applies(rule: PermissionRule) -> bool:
                 return matches(rule, base, target)
@@ -947,8 +1017,7 @@ class PermissionManager:
                 args = (target,) if is_rule else (target, agent)
                 if not matches(entry, base, *args):
                     continue
-                denies = entry.action == PermissionAction.DENY if is_rule else not entry.approved
-                if not denies or (target == written and entry.matches(*args)):
+                if not denies(entry) or (target == written and entry.matches(*args)):
                     return None  # allowed, or already decided as written
                 if not is_rule and entry.scope == "once":
                     self._approvals.remove(entry)
@@ -966,6 +1035,21 @@ class PermissionManager:
             return None
 
         with self._lock:
+            entries = [*self._approvals, *rules]
+            patterns = "\n".join([e.pattern for e in entries])
+            # Only what the rules name: the caches must not keep other values.
+            named = patterns.upper() if _has_any(patterns, "$", "%") else ""
+            rule_vars = tuple([(k, v) for k, v in rule_env.items() if named and k.upper() in named])
+            home: Optional[str] = os.path.expanduser("~")
+            deny_texts: "tuple[str, ...]" = ("",)
+            if (
+                "\0" in patterns  # not a path, so the checks below refuse it
+                or _has_any(home, "$", "%", "~")
+                or any(re.search(r"[$%]|~(?!/)", v) for _, v in rule_vars)
+            ):
+                home = None  # keep nothing: these expand further
+            else:
+                deny_texts = _first_texts(tuple([glob_of(e) for e in entries if denies(e)]), home, rule_vars)
             if self.workspace_root is not None:
                 for ext in self._moved_outside(run):
                     if (res := denied(ext, "", None)) is not None:
@@ -1267,7 +1351,7 @@ class PermissionManager:
                     return self.is_denied(target, agent_name)
             except Exception as e:  # noqa: BLE001
                 logger.warning("Permission check failed for '%s': %s", target, e)
-                return isinstance(e, TypeError)  # the policy itself is broken
+                return True  # no answer must not read as permission
 
         with self._lock:
             start = list(self._approvals)
@@ -1289,12 +1373,12 @@ class PermissionManager:
             ]
             return denied
 
-    def _preview(self, target: str, agent_name: Optional[str] = None) -> PermissionResult:
-        """:meth:`check` that keeps a one-time approval for the call itself."""
+    def _preview(self, target: str, agent_name: Optional[str] = None, decide: Optional[Callable] = None) -> Any:
+        """:meth:`check`, or *decide*, that keeps a one-time approval for the call itself."""
         with self._lock:
             approvals = list(self._approvals)
-            result = self.check(target, agent_name)
-            if result.action != PermissionAction.DENY:
+            result = (decide or self.check)(target, agent_name)
+            if getattr(result, "action", result) != PermissionAction.DENY:
                 self._approvals = approvals
             return result
 
@@ -1342,10 +1426,11 @@ class PermissionManager:
             try:
                 with self._set_aside(aside):
                     result = (self.check if consume else self._preview)(target, agent_name)
-            except TypeError as e:  # the policy itself cannot be evaluated
-                logger.warning("Permission check failed for '%s': %s. Denying it.", target, e)
-                return True
             except Exception as e:  # noqa: BLE001
+                # The policy itself cannot be evaluated, or a call is waiting to run.
+                if isinstance(e, TypeError) or hasattr(self._call, "run"):
+                    logger.warning("Permission check failed for '%s': %s. Denying it.", target, e)
+                    return True
                 logger.warning(
                     "Permission check failed for tool '%s' (target '%s'): %s. "
                     "Not hiding the tool.", tool_name, target, e,
@@ -1377,6 +1462,7 @@ class PermissionManager:
         disagree. With ``consume=False`` a one-time approval is not used up.
         *call_target* (``bash:<command>``, ``read:``) lets a rule on the arguments
         come before a catch-all; the paths of a read are left to the caller.
+        A target that cannot be checked counts as ``ASK``.
         """
         if not tool_name:
             return None
@@ -1395,18 +1481,19 @@ class PermissionManager:
             try:
                 with self._set_aside(aside):
                     result = (self.check if consume else self._preview)(target, agent_name)
+                # Only honour an *explicit* match: a matched rule or a persistent
+                # approval. The bare "no matching rule" ASK default has no rule.
+                if result.action == PermissionAction.ASK and result.rule is None:
+                    continue
+                action = result.action
             except Exception as e:  # noqa: BLE001
-                logger.debug(
-                    "Permission resolve failed for tool '%s' (target '%s'): %s",
-                    tool_name, target, e,
+                logger.warning(
+                    "Permission check failed for tool '%s' (target '%s'): %s. "
+                    "Asking for approval.", tool_name, target, e,
                 )
-                continue
-            # Only honour an *explicit* match: a matched rule or a persistent
-            # approval. The bare "no matching rule" ASK default has no rule.
-            if result.action == PermissionAction.ASK and result.rule is None:
-                continue
-            if best is None or priority[result.action] > priority[best]:
-                best = result.action
+                action = PermissionAction.ASK
+            if best is None or priority[action] > priority[best]:
+                best = action
         if aside and by_args and not call_target.startswith("read:"):
             with self._set_aside(self._defaults(tool_name, agent, False)):
                 result = self._preview(call_target, agent_name)

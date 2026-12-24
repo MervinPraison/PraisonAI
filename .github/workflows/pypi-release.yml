@@ -723,6 +723,36 @@ jobs:
             sleep "$INTERVAL"
           done
 
+      # The small packages use what this praisonaiagents release adds, so an
+      # upgrade of one of them must not keep an older core. The wrapper gets
+      # the same minimum from bump_and_release.py.
+      - name: Raise the praisonaiagents minimum of the small packages
+        if: inputs.dry_run != true
+        env:
+          AGENTS_VERSION: ${{ steps.versions.outputs.agents_version }}
+          FLAGS: ${{ toJSON(steps.flags.outputs) }}
+        run: |
+          set -euo pipefail
+          python <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+          minimum = os.environ["AGENTS_VERSION"]
+          flags = json.loads(os.environ["FLAGS"])
+          for name in ("code", "bot", "train", "browser", "mcp", "sandbox", "deploy"):
+              if flags.get(f"skip_{name}") == "true":
+                  continue
+              pyproject = Path(f"src/praisonai-{name}/pyproject.toml")
+              content, count = re.subn(
+                  r'"praisonaiagents>=[0-9.]+"', f'"praisonaiagents>={minimum}"',
+                  pyproject.read_text(), count=1,
+              )
+              if not count:
+                  raise SystemExit(f"No praisonaiagents minimum in {pyproject}")
+              pyproject.write_text(content)
+          PY
+
       - name: Publish praisonai-code
         if: >-
           inputs.dry_run != true &&

@@ -6,6 +6,7 @@
  */
 
 import type { AttributionContext, AISDKBackendConfig } from './types';
+import { timerDelay } from '../../../utils/timers';
 
 /**
  * Middleware interface for AI SDK language models
@@ -161,7 +162,8 @@ export function createTimeoutMiddleware(timeoutMs: number): AISDKMiddleware {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => {
         controller.abort(new Error(`Request timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      }, timerDelay(timeoutMs));
+      timeoutId.unref?.();
       
       // Store timeout ID for cleanup (attached to signal)
       (controller.signal as any).__timeoutId = timeoutId;

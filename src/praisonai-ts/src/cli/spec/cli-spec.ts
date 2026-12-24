@@ -25,6 +25,8 @@ export interface CommandFlag {
 
 export interface Subcommand {
   description: string;
+  /** After this many arguments the rest belongs to another program, dashes included. */
+  literalFrom?: number;
   args?: CommandArg[];
   flags?: CommandFlag[];
 }
@@ -43,7 +45,7 @@ export const COMMANDS: Record<string, Command> = {
       { name: 'prompt', type: 'string', required: true, position: 0 }
     ],
     flags: [
-      { name: 'model', short: 'm', type: 'string', description: 'Model to use (e.g., openai/gpt-4o-mini)' },
+      { name: 'model', short: 'm', type: 'string', description: 'Model to use (e.g., openai/gpt-6-luna)' },
       { name: 'stream', short: 's', type: 'boolean', default: false, description: 'Enable streaming output' },
       { name: 'session', type: 'string', description: 'Session ID for conversation continuity' }
     ]
@@ -101,8 +103,9 @@ export const COMMANDS: Record<string, Command> = {
         ]
       },
       reliability: {
-        description: 'Run reliability check',
+        description: 'Check that the model calls the expected tools',
         flags: [
+          { name: 'input', type: 'string', required: true, description: 'The question that should make the model call the tools' },
           { name: 'expected-tools', type: 'string', description: 'Comma-separated expected tool calls' }
         ]
       }
@@ -147,8 +150,16 @@ export const COMMANDS: Record<string, Command> = {
         args: [
           { name: 'name', type: 'string', required: true, position: 0 }
         ]
-      }
-    }
+      },
+      doctor: { description: 'Check packages and environment variables of the tools' },
+      example: { description: 'Show a usage example', args: [{ name: 'name', type: 'string', required: true, position: 0 }] },
+      add: { description: 'Save a tool from a file or an npm package', args: [{ name: 'source', type: 'string', required: true, position: 0 }] },
+      test: { description: 'Test a tool', args: [{ name: 'name', type: 'string', required: true, position: 0 }] }
+    },
+    flags: [
+      { name: 'tag', type: 'string', description: 'Show only tools with this tag' },
+      { name: 'live', type: 'boolean', description: 'Call the real service in a test' }
+    ]
   },
   memory: {
     description: 'Manage agent memory',
@@ -157,7 +168,10 @@ export const COMMANDS: Record<string, Command> = {
       add: { description: 'Add a new memory', args: [{ name: 'content', type: 'string', required: true, position: 0 }] },
       search: { description: 'Search memories', args: [{ name: 'query', type: 'string', required: true, position: 0 }] },
       clear: { description: 'Clear all memories' }
-    }
+    },
+    flags: [
+      { name: 'user-id', type: 'string', description: 'Whose memories to use' }
+    ]
   },
   session: {
     description: 'Manage agent sessions',
@@ -190,9 +204,16 @@ export const COMMANDS: Record<string, Command> = {
     description: 'Model Context Protocol management',
     subcommands: {
       list: { description: 'List registered MCP servers' },
-      add: { description: 'Add an MCP server', args: [{ name: 'name', type: 'string', required: true, position: 0 }] },
+      add: {
+        description: 'Add an MCP server',
+        literalFrom: 2,
+        args: [
+          { name: 'name', type: 'string', required: true, position: 0 },
+          { name: 'command', type: 'string', required: true, position: 1 }
+        ]
+      },
       remove: { description: 'Remove an MCP server', args: [{ name: 'name', type: 'string', required: true, position: 0 }] },
-      start: { description: 'Start an MCP server', args: [{ name: 'name', type: 'string', required: true, position: 0 }] },
+      start: { description: 'Run an MCP server here until it is stopped', args: [{ name: 'name', type: 'string', required: true, position: 0 }] },
       stop: { description: 'Stop an MCP server', args: [{ name: 'name', type: 'string', required: true, position: 0 }] }
     }
   },
@@ -264,7 +285,8 @@ export const COMMANDS: Record<string, Command> = {
     description: 'Task planning and todo management',
     subcommands: {
       create: { description: 'Create a new plan', args: [{ name: 'name', type: 'string', required: true, position: 0 }] },
-      todo: { description: 'Manage todo items' }
+      todo: { description: 'Manage todo items' },
+      list: { description: 'List saved plans' }
     }
   },
   'query-rewrite': {
@@ -291,10 +313,21 @@ export const COMMANDS: Record<string, Command> = {
     description: 'Manage conversation context',
     subcommands: {
       chat: { description: 'Chat with context management', args: [{ name: 'message', type: 'string', required: true, position: 0 }] },
-      summarize: { description: 'Summarize context', args: [{ name: 'text', type: 'string', required: true, position: 0 }] }
+      summarize: { description: 'Summarize context', args: [{ name: 'text', type: 'string', required: true, position: 0 }] },
+      create: { description: 'Start a new saved context' },
+      add: { description: 'Add content', args: [{ name: 'content', type: 'string', required: true, position: 0 }] },
+      stats: { description: 'Show items and tokens' },
+      budget: { description: 'Show or set the token budget' },
+      optimize: { description: 'Remove or shorten items to fit the budget' },
+      build: { description: 'Print the context' },
+      clear: { description: 'Remove every item' }
     },
     flags: [
-      { name: 'max-messages', type: 'integer', description: 'Maximum messages in context' }
+      { name: 'max-messages', type: 'integer', description: 'Maximum messages in context' },
+      { name: 'budget', type: 'integer', description: 'Token budget' },
+      { name: 'priority', type: 'string', description: 'Priority of added content, from 0 to 1' },
+      { name: 'target', type: 'integer', description: 'Tokens to keep when optimizing' },
+      { name: 'strategy', type: 'string', description: 'Optimization strategy' }
     ]
   },
   handoff: {
@@ -307,21 +340,32 @@ export const COMMANDS: Record<string, Command> = {
     description: 'Vector store management',
     subcommands: {
       info: { description: 'Show vector store information' },
-      providers: { description: 'List available vector store providers' }
+      providers: { description: 'List available vector store providers' },
+      add: { description: 'Add a text', args: [{ name: 'text', type: 'string', required: true, position: 0 }] },
+      search: { description: 'Search the saved texts', args: [{ name: 'query', type: 'string', required: true, position: 0 }] },
+      list: { description: 'List the saved texts' },
+      stats: { description: 'Show how many texts are saved' },
+      clear: { description: 'Remove every saved text' }
     }
   },
   observability: {
     description: 'Monitoring and tracing',
     subcommands: {
       info: { description: 'Show observability information' },
-      providers: { description: 'List available observability providers' }
+      providers: { description: 'List available observability providers' },
+      list: { description: 'List available providers' },
+      doctor: { description: 'Check configured providers' },
+      test: { description: 'Test a provider' }
     }
   },
   voice: {
     description: 'Text-to-speech and speech-to-text',
     subcommands: {
       info: { description: 'Show voice feature information' },
-      providers: { description: 'List available voice providers' }
+      providers: { description: 'List available voice providers' },
+      speak: { description: 'Turn text into speech', args: [{ name: 'text', type: 'string', required: true, position: 0 }] },
+      transcribe: { description: 'Turn a recording into text', args: [{ name: 'file', type: 'string', required: true, position: 0 }] },
+      voices: { description: 'List voices' }
     }
   },
   reranker: {
@@ -341,14 +385,25 @@ export const COMMANDS: Record<string, Command> = {
     description: 'Caching management',
     subcommands: {
       info: { description: 'Show cache information' },
-      providers: { description: 'List available cache providers' }
-    }
+      providers: { description: 'List available cache providers' },
+      set: { description: 'Cache a value', args: [{ name: 'key', type: 'string', required: true, position: 0 }, { name: 'value', type: 'string', required: true, position: 1 }] },
+      get: { description: 'Get a cached value', args: [{ name: 'key', type: 'string', required: true, position: 0 }] },
+      delete: { description: 'Delete a cached entry', args: [{ name: 'key', type: 'string', required: true, position: 0 }] },
+      list: { description: 'List all cached entries' },
+      stats: { description: 'Show cache statistics' },
+      clear: { description: 'Clear all cache entries' }
+    },
+    flags: [
+      { name: 'ttl', type: 'integer', description: 'Seconds to keep the entry' }
+    ]
   },
   db: {
     description: 'Database adapter management',
     subcommands: {
       info: { description: 'Show database adapter information' },
-      adapters: { description: 'List available database adapters' }
+      adapters: { description: 'List available database adapters' },
+      connect: { description: 'Connect to a database', args: [{ name: 'url', type: 'string', required: true, position: 0 }] },
+      test: { description: 'Test a database connection', args: [{ name: 'url', type: 'string', required: true, position: 0 }] }
     }
   },
   scheduler: {
@@ -356,6 +411,7 @@ export const COMMANDS: Record<string, Command> = {
     subcommands: {
       create: { description: 'Create a scheduled task', args: [{ name: 'name', type: 'string', required: true, position: 0 }] },
       list: { description: 'List all scheduled tasks' },
+      start: { description: 'Run the saved tasks when they are due' },
       run: { description: 'Run a task immediately', args: [{ name: 'id', type: 'string', required: true, position: 0 }] },
       remove: { description: 'Remove a scheduled task', args: [{ name: 'id', type: 'string', required: true, position: 0 }] },
       enable: { description: 'Enable a task', args: [{ name: 'id', type: 'string', required: true, position: 0 }] },
@@ -364,7 +420,9 @@ export const COMMANDS: Record<string, Command> = {
     },
     flags: [
       { name: 'cron', type: 'string', description: 'Cron expression' },
-      { name: 'interval', type: 'integer', description: 'Interval in seconds' }
+      { name: 'timezone', type: 'string', description: 'Time zone of the cron expression, such as Europe/London' },
+      { name: 'interval', type: 'integer', description: 'Interval in seconds' },
+      { name: 'once', type: 'boolean', description: 'With start: run what is due now, then end' }
     ]
   },
   jobs: {
@@ -652,11 +710,11 @@ export interface ConfigSchema {
 }
 
 export function validateCommand(command: string): command is keyof typeof COMMANDS {
-  return command in COMMANDS;
+  return Object.prototype.hasOwnProperty.call(COMMANDS, command);
 }
 
 export function getCommandSpec(command: string): Command | undefined {
-  return COMMANDS[command];
+  return validateCommand(command) ? COMMANDS[command] : undefined;
 }
 
 export function getAllFlags(command: string): CommandFlag[] {

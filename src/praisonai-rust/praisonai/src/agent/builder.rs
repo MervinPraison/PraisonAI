@@ -131,7 +131,7 @@ impl AgentBuilder {
         self
     }
 
-    /// Use this LLM provider instead of the built-in OpenAI-compatible one.
+    /// Use this LLM provider instead of the one that [`provider_for`] picks.
     ///
     /// The provider brings its own model and connection settings, so
     /// `model`, `api_key`, `base_url` and the sampling options are not used.
