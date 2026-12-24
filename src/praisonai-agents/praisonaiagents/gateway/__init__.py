@@ -132,6 +132,7 @@ _LAZY_IMPORTS = {
     "WallClockGapThawPolicy": ("praisonaiagents.gateway.protocols", "WallClockGapThawPolicy"),
     # Gateway graceful-drain on shutdown (Issue #2375)
     "DrainDecision": ("praisonaiagents.gateway.protocols", "DrainDecision"),
+    "DrainNotice": ("praisonaiagents.gateway.protocols", "DrainNotice"),
     "GatewayDrainPolicyProtocol": ("praisonaiagents.gateway.protocols", "GatewayDrainPolicyProtocol"),
     "DrainTimeoutPolicy": ("praisonaiagents.gateway.protocols", "DrainTimeoutPolicy"),
     # Gateway inbound admission control (Issue #2454)
@@ -506,6 +507,7 @@ __all__ = [
     "ThawPolicyProtocol",
     "WallClockGapThawPolicy",
     "DrainDecision",
+    "DrainNotice",
     "GatewayDrainPolicyProtocol",
     "DrainTimeoutPolicy",
     # Gateway inbound admission control (Issue #2454)
