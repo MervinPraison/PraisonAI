@@ -451,7 +451,7 @@ def test_typer_yaml_path_forwards_output_mode(monkeypatch):
     )
     monkeypatch.setattr(main_module, "PraisonAI", FakePraisonAI)
     monkeypatch.setattr(run_module, "get_output_controller", lambda: output)
-    monkeypatch.setattr(run_module, "_record_session_usage", lambda *args: None)
+    monkeypatch.setattr(run_module, "_record_session_usage", lambda *args, **kwargs: None)
 
     run_module._run_from_file(
         "workflow.yaml",

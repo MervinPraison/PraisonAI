@@ -363,6 +363,7 @@ class _BaseAgentScheduler:
     # never a plain success.
     _delivered_count: int = 0
     _undelivered_count: int = 0
+    _agent_cost_counted: float = 0.0
 
     @property
     def _delivery_lock(self):
@@ -571,6 +572,19 @@ class _BaseAgentScheduler:
             )
         except Exception as e:
             logger.error(f"Scheduler delivery setup error: {e}")
+
+    def _run_cost(self, result: Any = None) -> Tuple[float, int, int, str]:
+        """Return (cost, input_tokens, output_tokens, model) since the last call.
+
+        An ``Agent`` answers with plain text and keeps what it spent, retries
+        included, in ``total_cost``. Anything else reports usage on ``result``.
+        """
+        cost, in_tok, out_tok, model = _compute_run_cost(result)
+        total = getattr(self.agent, "total_cost", None)
+        if isinstance(total, (int, float)):
+            cost = max(0.0, total - self._agent_cost_counted)
+            self._agent_cost_counted = total
+        return cost, in_tok, out_tok, model
 
     def _budget_exceeded(self) -> bool:
         """Return True when the accumulated cost has reached ``max_cost``.

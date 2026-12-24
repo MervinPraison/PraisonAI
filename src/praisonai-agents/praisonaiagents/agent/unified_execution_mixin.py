@@ -36,11 +36,11 @@ Design principles:
 - Async-safe: handles event loop management correctly
 """
 
-import logging
+from praisonaiagents._logging import get_logger
 import warnings
 from typing import List, Optional, Any, Dict, Union
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _DEPRECATION_MESSAGE = (
     "UnifiedExecutionMixin is unused and scheduled for removal (Issue #2644); "

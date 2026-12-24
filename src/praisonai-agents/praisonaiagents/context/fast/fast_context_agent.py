@@ -186,6 +186,9 @@ class FastContextAgent:
         
         # Convert to FastContextResult format
         for match in grep_results:
+            if not match["path"]:  # says how many files were left out
+                result.note = match["content"]
+                continue
             file_match = FileMatch(
                 path=match["path"],
                 relevance_score=1.0,
@@ -333,6 +336,9 @@ Be efficient - use parallel tool calls to explore multiple paths at once."""
                             if tool_call.function.name == "grep_search":
                                 if isinstance(tool_result, list):
                                     for match in tool_result:
+                                        if not match.get("path"):  # says how many files were left out
+                                            result.note = match.get("content", "")
+                                            continue
                                         file_match = FileMatch(
                                             path=match.get("path", ""),
                                             relevance_score=1.0,

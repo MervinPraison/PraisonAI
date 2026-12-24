@@ -13,7 +13,7 @@ import difflib
 from typing import List, Optional, Tuple
 from ..approval import require_approval
 from . import _file_locks
-from .path_safety import is_within_root
+from .path_safety import is_within_root, may_read
 
 logger = logging.getLogger(__name__)
 
@@ -1586,12 +1586,16 @@ class EditTools:
                 return json.dumps({"error": f"Directory not found: {directory}"})
             
             results = []
+            skipped = 0
             search_pattern = os.path.join(safe_dir, "**", file_pattern)
             
             for filepath in glob.glob(search_pattern, recursive=True):
                 # realpath first: the glob result may hold "link/.." segments
-                filepath = os.path.realpath(filepath)
+                found, filepath = filepath, os.path.realpath(filepath)
                 if os.path.isfile(filepath) and is_within_root(filepath, safe_dir):
+                    if not may_read(found):
+                        skipped += 1
+                        continue
                     try:
                         with open(filepath, 'r', encoding='utf-8') as f:
                             lines = f.readlines()
@@ -1621,7 +1625,8 @@ class EditTools:
                 "directory": directory,
                 "results": results,
                 "total_files": len(results),
-                "total_matches": sum(len(r["matches"]) for r in results)
+                "total_matches": sum(len(r["matches"]) for r in results),
+                **({"files_skipped_by_read_rules": skipped} if skipped else {}),
             }, indent=2)
             
         except Exception as e:

@@ -8,7 +8,7 @@ for maintainability.
 
 import os
 import inspect
-import logging
+from praisonaiagents._logging import get_logger
 import threading
 import contextvars
 from typing import Any, Awaitable, Callable, Optional, Dict
@@ -100,7 +100,7 @@ def _exchange_spans(history: list) -> list:
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 
@@ -220,11 +220,6 @@ class MemoryMixin:
                 if message.get("role") == "user" and message.get("content") == content:
                     del self.chat_history[i]
                     return
-
-    def _get_chat_history_length(self):
-        """Thread-safe method to get chat history length."""
-        with self._history_lock:
-            return len(self.chat_history)
 
     def _truncate_chat_history(self, length):
         """Thread-safe method to truncate chat history to specified length.

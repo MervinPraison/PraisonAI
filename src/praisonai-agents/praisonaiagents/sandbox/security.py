@@ -28,7 +28,7 @@ class SecurityWarning:
 # Dangerous patterns to detect in code
 DANGEROUS_PATTERNS = [
     # System/OS access
-    (r"import\s+os\s*;?\s*os\.system", "Direct system command execution via os.system", "high"),
+    (r"import\s+os\s*(?:;\s*)?os\.system", "Direct system command execution via os.system", "high"),
     (r"subprocess\.call.*shell\s*=\s*True", "Shell injection risk with subprocess", "high"),
     (r"subprocess\.run.*shell\s*=\s*True", "Shell injection risk with subprocess", "high"),
     (r"subprocess\.Popen.*shell\s*=\s*True", "Shell injection risk with subprocess", "high"),
@@ -73,7 +73,8 @@ DANGEROUS_PATTERNS = [
     
     # Memory/performance
     (r"while\s+True:", "Infinite loop (potential DoS)", "medium"),
-    (r"for.*in.*range\s*\(\s*[0-9]{6,}", "Large range iteration", "low"),
+    # First "for", then first "in" after it: each is found once per line.
+    (r"^(?=(.*?for))\1(?=(.*?in))\2.*range\s*\(\s*[0-9]{6,}", "Large range iteration", "low"),
     (r"list\s*\(\s*range\s*\(\s*[0-9]{6,}", "Large list creation", "low"),
     (r"\*\s*[0-9]{6,}", "Large data multiplication", "low"),
 ]
