@@ -34,10 +34,6 @@ waivers:
     reason: TypeScript computes it across three branches -- the given value, else role/goal/backstory
       joined, else a fallback sentence -- so the extractor reports no single default rather than guessing.
       Python's None resolves the same way in its body.
-  Agent.__init__.model:
-    owner: praisonai-ts
-    reason: 'Both SDKs resolve the same default model when the caller omits it.
-      OPENAI_MODEL_NAME precedes PRAISONAI_MODEL, followed by the same provider credential scan and fallback.'
   Agent.__init__.name:
     owner: praisonai-ts
     reason: TS generates `Agent_<random>`; Python leaves `name` None for an instruction-only agent and
@@ -81,7 +77,7 @@ waivers:
       is the correct reading.
   GoalEngineer.__init__.model:
     owner: praisonai-ts
-    reason: 'A real divergence, of the same shape already waived for Agent.__init__.model: TypeScript
+    reason: 'A real divergence: TypeScript
       calls resolveDefaultModel() eagerly while Python leaves model None and resolves it later. The other
       four GoalEngineer options genuinely agree -- maxCriteria 5, threshold 8.0, autoDecompose true, verbose
       false on both sides -- they are only ''unknown'' because the constructor forwards non-null options
