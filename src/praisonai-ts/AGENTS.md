@@ -447,7 +447,7 @@ console.log(agent.getBackendSource()); // 'ai-sdk' | 'native'
 ### 7.1 Memory Types
 
 ```typescript
-import { Memory, FileMemory, AutoMemory } from 'praisonai';
+import { Agent, Memory, FileMemory, AutoMemory, createLLMSummarizer } from 'praisonai';
 
 // Basic memory
 const memory = new Memory({ maxEntries: 500 });
@@ -455,8 +455,10 @@ const memory = new Memory({ maxEntries: 500 });
 // Kept in a file, one JSON object per line
 const fileMemory = new FileMemory({ filePath: './memory.jsonl' });
 
-// Summarises and stores what its policies select
-const autoMemory = new AutoMemory({ summaryThreshold: 50 });
+// Stores what its policies select; with a summarizer it also shortens long
+// messages, and the older half of its entries once there are 50
+const writer = new Agent({ instructions: 'You summarise conversations.' });
+const autoMemory = new AutoMemory({ summaryThreshold: 50, summarizer: createLLMSummarizer(writer) });
 ```
 
 ### 7.2 Memory with Agent
