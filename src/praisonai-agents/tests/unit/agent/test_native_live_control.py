@@ -284,6 +284,25 @@ def test_streamed_turn_ends_when_the_server_ignores_the_cap(stub):
     assert len(REQUESTS) == 4  # the first request and one per allowed round
 
 
+def test_an_interrupt_inside_a_streamed_tool_leaves_a_valid_history(stub):
+    STATE["tool_batch"] = 3
+    calls = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        calls.append(query)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return "found it"
+
+    agent = _agent(ROUTE, stub, tools=[lookup])
+    with pytest.raises(KeyboardInterrupt):
+        _turn(agent, "stream")
+    asked = [c["id"] for m in agent.chat_history for c in m.get("tool_calls") or ()]
+    assert asked == [m["tool_call_id"] for m in agent.chat_history if m["role"] == "tool"]
+    assert _turn(agent, "stream", "next") == "hello"
+
+
 # --- display callbacks ----------------------------------------------------------------
 
 @modes

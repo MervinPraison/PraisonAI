@@ -8159,6 +8159,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # A cancel or a budget stop is not a streaming failure: no fallback request.
                     self._rollback_chat_history_to(chat_history_length)
                     raise
+                except KeyboardInterrupt:
+                    # Ctrl-C inside a tool: its round has calls without a reply, which
+                    # a provider would refuse in every later turn.
+                    if _tools_ran:
+                        self._rollback_chat_history_to(chat_history_length)
+                    raise
                 except Exception as e:
                     if _open_llm_call is not None:
                         _trace, _started = _open_llm_call
