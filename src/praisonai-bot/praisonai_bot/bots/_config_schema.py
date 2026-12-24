@@ -672,6 +672,14 @@ class ChannelConfigSchema(BaseModel):
             return [item.strip() for item in v.split(",") if item.strip()]
         return v
 
+    @field_validator("admin_users", "user_allowed_commands", mode="before")
+    @classmethod
+    def join_list(cls, v):
+        """Accept a YAML list or an unquoted number, not just a comma string."""
+        from ._channel_access import split_ids
+
+        return ",".join(split_ids(v)) if isinstance(v, (list, int)) else v
+
     @field_validator("token", "app_token", "verify_token", mode="before")
     @classmethod
     def resolve_secret_ref(cls, v):
@@ -1435,6 +1443,16 @@ class GatewayConfigSchema(BaseModel):
                     f"Supported platforms: {', '.join(sorted(valid_platforms))}"
                 )
                 
+        # Expand ``group:<name>`` for loaders that did not (``bot start``). Core
+        # is only touched when groups are used, so older releases keep loading.
+        for name, channel in self.channels.items():
+            for key in ("allowed_users", "allowlist", "blocklist"):
+                ids = getattr(channel, key)
+                if any(i.startswith("group:") for i in ids):
+                    from praisonaiagents.bots.admission import expand_access_groups
+
+                    setattr(channel, key, expand_access_groups(ids, self.access_groups))
+
         # Set platform if not explicitly set
         for name, channel in self.channels.items():
             if not channel.platform:

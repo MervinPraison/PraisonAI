@@ -149,6 +149,11 @@ class RelayAdapter:
         transport. Manually-registered ``on_message`` handlers still fire so
         application-level hooks keep working.
         """
+        from ._channel_access import is_sender_blocked
+
+        if is_sender_blocked(self._config, getattr(message, "sender_id", ""), self._platform):
+            logger.debug("Relayed message dropped: sender is on the channel blocklist")
+            return
         if self._agent is not None:
             await self._route_to_agent(message)
 

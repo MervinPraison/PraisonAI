@@ -685,8 +685,8 @@ def build_command_access_policy(config: Any) -> CommandAccessPolicy:
 
     Shared by all adapters (Telegram, Slack, Discord) so per-command
     authorization is expressed consistently across channels. Reads the optional
-    ``admin_users`` and ``user_allowed_commands`` attributes (comma-separated
-    strings) from ``config``; when neither is set the policy is permissive,
+    ``admin_users`` and ``user_allowed_commands`` settings (a list or a
+    comma-separated string) from ``config`` or its ``metadata``; when neither is set the policy is permissive,
     preserving legacy behaviour.
 
     Args:
@@ -695,19 +695,16 @@ def build_command_access_policy(config: Any) -> CommandAccessPolicy:
     Returns:
         A configured CommandAccessPolicy.
     """
-    admin_users: Set[str] = set()
-    admin_raw = getattr(config, "admin_users", None)
-    if admin_raw:
-        admin_users = {u.strip() for u in str(admin_raw).split(",") if u.strip()}
+    from ._channel_access import access_setting, split_ids
+
+    admin_users = set(split_ids(access_setting(config, "admin_users")))
 
     user_allowed_commands: Optional[Set[str]] = None
-    allowed_raw = getattr(config, "user_allowed_commands", None)
+    allowed_raw = access_setting(config, "user_allowed_commands")
     if allowed_raw is not None:
         # An explicitly empty string is a deliberate "allow no extra commands"
         # allow-list (still configured), distinct from None (unset/permissive).
-        user_allowed_commands = {
-            c.strip() for c in str(allowed_raw).split(",") if c.strip()
-        }
+        user_allowed_commands = set(split_ids(allowed_raw))
 
     return CommandAccessPolicy(
         admin_users=admin_users,

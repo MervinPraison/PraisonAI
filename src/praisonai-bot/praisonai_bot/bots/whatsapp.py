@@ -47,12 +47,14 @@ from praisonaiagents.bots import (
     MessageType,
 )
 
+from ._channel_access import is_sender_blocked
 from ._commands import format_status, format_help, handle_stop_command
 from ._failure import failure_reply_text
 from ._session import BotSessionManager
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
+from ._unknown_user import is_sender_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -199,12 +201,11 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._respond_to_all = respond_to_all
         self._allowed_numbers: set[str] = set()
         self._allowed_groups: set[str] = set()
-        if allowed_numbers:
-            for n in allowed_numbers:
-                # Normalise: strip +, keep digits only
-                digits = "".join(c for c in n if c.isdigit())
-                if digits:
-                    self._allowed_numbers.add(digits)
+        for n in [*(allowed_numbers or []), *self.config.allowed_users]:
+            # Normalise: strip +, keep digits only
+            digits = "".join(c for c in str(n) if c.isdigit())
+            if digits:
+                self._allowed_numbers.add(digits)
         if allowed_groups:
             for g in allowed_groups:
                 self._allowed_groups.add(g.strip())
@@ -780,6 +781,15 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         sender_id = msg.get("from", "")
         msg_id = msg.get("id", "")
         timestamp = msg.get("timestamp", "")
+
+        # Before any media download. A channel with no allowed_users admits
+        # everyone, as before; an unset ``${VAR}`` placeholder is no number.
+        limited = any(c.isdigit() for u in self.config.allowed_users for c in str(u))
+        if is_sender_blocked(self.config, sender_id, "whatsapp") or (
+            limited and not is_sender_allowed(self, sender_id, sender_id)
+        ):
+            logger.warning("Dropped WhatsApp message from %s: sender not allowed", sender_id)
+            return
 
         # Build sender
         sender = BotUser(

@@ -12,6 +12,8 @@ from praisonaiagents.bots import BotMessage
 from praisonaiagents.bots.pairing_types import PairingReply, UnknownUserPolicy
 from praisonai_bot.gateway.pairing import PairingStore
 
+from ._channel_access import is_listed, is_sender_blocked
+
 logger = logging.getLogger(__name__)
 
 
@@ -59,11 +61,13 @@ def is_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:
     ``allowed_users``, an existing pairing, ``unknown_user_policy="allow"``)
     without starting a pairing flow, so an interactive callback never reaches
     further than a message from the same user. The configured owner is always
-    allowed: pairing-approval buttons are sent to the owner's DM.
+    allowed: pairing-approval buttons are sent to the owner's DM. A user on the
+    channel ``blocklist`` never is.
     """
     config = adapter.config
     uid = str(user_id or "")
-    if not uid:
+    platform = getattr(adapter, "platform", "")
+    if not uid or is_sender_blocked(config, uid, platform):
         return False
     owner = getattr(config, "owner_user_id", None)
     if owner and uid == str(owner):
@@ -72,9 +76,11 @@ def is_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:
         return False
     if config.is_explicitly_allowed(uid):
         return True
+    if platform in ("whatsapp", "signal") and is_listed(uid, config.allowed_users, platform):
+        return True
     store = getattr(getattr(adapter, "_bot_context", None), "pairing_store", None)
     store = store or getattr(adapter, "_pairing_store", None) or PairingStore()
-    if store.is_paired(uid, getattr(adapter, "platform", "")):
+    if store.is_paired(uid, platform):
         return True
     return getattr(config, "unknown_user_policy", "deny") == "allow"
 

@@ -595,6 +595,15 @@ class MessageHookMixin:
             else content
         )
         result: Dict[str, Any] = {"content": content, "drop": False}
+        # Every adapter passes inbound messages through here, so the channel
+        # blocklist is applied once, before hooks, pairing and commands.
+        from ._channel_access import is_sender_blocked
+
+        sender_id = getattr(getattr(message, 'sender', None), 'user_id', '')
+        if is_sender_blocked(getattr(self, 'config', None), sender_id, getattr(self, 'platform', '')):
+            logger.debug("Message dropped: sender is on the channel blocklist")
+            result["drop"] = True
+            return result
         runner = self._get_hook_runner()
         if runner is None:
             return result

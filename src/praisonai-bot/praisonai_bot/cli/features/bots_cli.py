@@ -22,6 +22,7 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
+from praisonai_bot.bots._channel_access import ACCESS_KEYS, channel_access_kwargs
 from praisonai_bot.bots._streaming import StreamingConfig
 
 logger = logging.getLogger(__name__)
@@ -158,6 +159,8 @@ class BotCapabilities:
     # gateway path already reads.
     unknown_user_policy: Optional[str] = None
     owner_user_id: Optional[str] = None  # Owner user ID for pairing approvals
+    # The channel's access settings, keyed as in the YAML (allowed_users, ...).
+    access: Dict[str, Any] = field(default_factory=dict)
 
     # Bot-to-bot inbound opt-in + loop guard (Issue #5062). Default-off keeps
     # today's "drop bot-authored messages" behaviour; wired from bot.yaml so
@@ -327,6 +330,7 @@ class BotHandler:
             silence_token=channel.silence_token,
             unknown_user_policy=getattr(channel, "unknown_user_policy", None),
             owner_user_id=getattr(channel, "owner_user_id", None),
+            access={k: v for k in ACCESS_KEYS if (v := getattr(channel, k, None)) not in (None, [])},
             allow_bots=bool(getattr(channel, "allow_bots", False)),
             bot_loop_protection=getattr(channel, "bot_loop_protection", None),
         )
@@ -375,7 +379,7 @@ class BotHandler:
                 agent_config_dict=agent_config_dict,
                 mode=channel.whatsapp_mode if hasattr(channel, 'whatsapp_mode') and channel.whatsapp_mode else "cloud",
                 creds_dir=channel.creds_dir if hasattr(channel, 'creds_dir') else None,
-                allowed_numbers=channel.allowed_users if channel.allowed_users else None,
+                allowed_numbers=[*channel.allowed_users, *channel.allowlist] or None,
                 allowed_groups=None,  # Could be extracted from allowlist
                 respond_to_all=not bool(channel.allowed_users or channel.allowlist or channel.blocklist),
             )
@@ -502,6 +506,10 @@ class BotHandler:
                 if key in kwargs or value in (None, ""):
                     continue
                 kwargs[key] = value
+
+        if capabilities:
+            # ``Bot`` builds the adapter's config from these.
+            kwargs = {**capabilities.access, **kwargs}
 
         agent = self._load_agent(
             agent_file, capabilities, agent_config_dict=agent_config_dict
@@ -806,6 +814,7 @@ class BotHandler:
             allowed_numbers=allowed_numbers,
             allowed_groups=allowed_groups,
             respond_to_all=respond_to_all,
+            config=self._policy_config(token, capabilities),
         )
         
         if mode == "web":
@@ -937,6 +946,7 @@ class BotHandler:
             email_address=email_address or None,
             imap_server=imap_server or None,
             smtp_server=smtp_server or None,
+            config=self._policy_config(token, capabilities),
         )
         
         self._print_startup_info("Email (IMAP/SMTP)", capabilities)
@@ -990,6 +1000,7 @@ class BotHandler:
             agent=agent,
             inbox_id=inbox_id,
             domain=domain,
+            config=self._policy_config(token, capabilities),
         )
         
         self._print_startup_info("AgentMail", capabilities)
@@ -1009,9 +1020,9 @@ class BotHandler:
         the same way the gateway path already does. Omitted keys keep
         BotConfig's own defaults.
         """
-        kwargs: Dict[str, Any] = {}
         if not capabilities:
-            return kwargs
+            return {}
+        kwargs = channel_access_kwargs(capabilities.access)
         policy = capabilities.unknown_user_policy
         if isinstance(policy, str) and policy.strip():
             kwargs["unknown_user_policy"] = policy.strip().lower()
@@ -1025,6 +1036,14 @@ class BotHandler:
         if isinstance(capabilities.bot_loop_protection, dict):
             kwargs["bot_loop_protection"] = dict(capabilities.bot_loop_protection)
         return kwargs
+
+    @classmethod
+    def _policy_config(cls, token: Optional[str], capabilities: Optional[BotCapabilities]) -> Any:
+        """A ``BotConfig`` with the admission policy, or None when nothing sets one."""
+        from praisonaiagents.bots import BotConfig
+
+        kwargs = cls._policy_kwargs(capabilities)
+        return BotConfig(token=token or "", **kwargs) if kwargs else None
 
     def _get_agent_kwargs(self, capabilities: Optional[BotCapabilities]) -> Dict[str, Any]:
         """Extract Agent constructor kwargs from BotCapabilities (DRY).

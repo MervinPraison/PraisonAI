@@ -44,6 +44,7 @@ from praisonaiagents.bots import (
 )
 from praisonaiagents.bots.protocols import ChannelField, PlatformCapabilities
 
+from ._channel_access import is_sender_blocked, split_ids
 from ._commands import format_status, format_help, handle_stop_command
 from ._failure import failure_reply_text
 from ._rate_limit import RateLimiter
@@ -126,7 +127,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
         # DM allowlist (normalised to digits so "+1 555" and "1555" match).
         self._allowed_users: set[str] = set()
-        for u in allowed_users or []:
+        for u in [*split_ids(allowed_users), *self.config.allowed_users]:
             digits = "".join(c for c in u if c.isdigit())
             if digits:
                 self._allowed_users.add(digits)
@@ -390,6 +391,11 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         group_id = group_info.get("groupId") or ""
         is_group = bool(group_id)
         chat_id = group_id if is_group else source
+
+        ids = (source, envelope.get("sourceNumber"), envelope.get("sourceUuid"))
+        if any(is_sender_blocked(self.config, i, "signal") for i in ids):
+            logger.debug("Signal: sender %s is on the blocklist", source)
+            return
 
         # DM allowlist (groups pass through — group membership is the gate there).
         if self._allowed_users and not is_group:
