@@ -40,7 +40,7 @@ class _Turn:
 
 
 _turn = contextvars.ContextVar("praisonai_agent_turn", default=None)
-# lock -> the _Turn running under it (none while a stream is paused). Weak, so that a task
+# lock -> the _Turn running under it (a paused stream's waits for nothing). Weak, so that a task
 # nobody holds can still be collected, which frees its lock.
 _owners = weakref.WeakValueDictionary()
 _graph_guard = threading.RLock()
@@ -268,26 +268,48 @@ def serial_stream_turn(method):
         held = _held.get()
         if id(self) in held:
             return (yield from method(self, *args, **kwargs))
-        run_id = uuid4().hex
+        run_id, turn = uuid4().hex, _Turn()  # one turn, in no place while the stream is paused
         lock = _thread_lock(self)
+
+        def step(call, *values):
+            """Run ``call`` as this turn. Plain code: it runs for every chunk."""
+            nonlocal turn
+            place = turn.place = _place()
+            ids = _turn_ids.get()
+            token, ids_token = _turn.set(turn), _turn_ids.set({**ids, id(self): run_id})
+            try:
+                return call(*values)
+            finally:
+                _turn_ids.reset(ids_token)
+                _turn.reset(token)
+                if turn.place is not place:  # a worker is left behind: not our wait
+                    turn = _owners[lock] = _Turn()
+                turn.place = None
+
         with _waiting(self, lock):
             lock.acquire()
         gen = method(self, *args, **kwargs)
         try:
+            _owners[lock] = turn
             sent = None
             while True:
                 # Mark on every step: a stream may resume in a fresh context
                 # (thread pool), where a nested chat() would wait on itself.
-                _held.set(_held.get() | {id(self)})
+                held = _held.get()
+                if id(self) not in held:
+                    _held.set(held | {id(self)})
                 try:
-                    with _waiting(self, lock), _running(lock), _bind_turn_id(self, run_id):
-                        chunk = gen.send(sent)
+                    if _turn.get() is None:
+                        chunk = step(gen.send, sent)
+                    else:  # inside another turn, which waits for this step
+                        with _waiting(self, lock):
+                            chunk = step(gen.send, sent)
                 except StopIteration as stop:
                     return stop.value
                 sent = yield chunk
         finally:
-            with _running(lock), _bind_turn_id(self, run_id):
-                gen.close()
+            step(gen.close)
+            _owners.pop(lock, None)
             # Not reset(token): streams can end out of order, and a token
             # restore would drop or revive another agent's mark.
             _held.set(_held.get() - {id(self)})

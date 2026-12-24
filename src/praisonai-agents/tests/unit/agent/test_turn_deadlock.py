@@ -1024,3 +1024,44 @@ def test_an_unrelated_callable_timer_does_not_break_nested_turns():
             timer.cancel()
 
     asyncio.run(main())
+
+
+def test_a_worker_that_a_stream_step_left_behind_is_not_a_wait_of_the_stream():
+    """The wait for the worker was interrupted, so the stream can go on and end while b waits for it."""
+    a, b, b_busy, b_calls = Bot("a"), Bot("b"), threading.Event(), threading.Event()
+    left = []
+
+    def leave_a_worker():
+        work = turn_lock.awaited(b.chat)
+        context = contextvars.copy_context()
+        left.append(_start(lambda: context.run(work)))
+        return "left"
+
+    def b_calls_a():
+        b_busy.set()
+        assert b_calls.wait(LIMIT)
+        return a.chat()
+
+    b_turn = _start(lambda: b.chat(b_calls_a))
+    assert b_busy.wait(LIMIT)
+    stream = a.stream(leave_a_worker, None)
+    assert next(stream) == "left"
+    _pause()  # the worker waits for b
+    b_calls.set()
+    _pause()  # b waits for a
+    assert list(stream) == ["a"]
+    assert b_turn() == ["a"]
+    assert left[0]() == ["b"]
+
+
+def test_a_stream_is_one_turn_and_looks_for_a_cycle_only_inside_another(monkeypatch):
+    """Both cost more than the rest of a chunk, so they must not run for every one."""
+    a, b, calls = Bot("a"), Bot("b"), []
+    for name in ("_Turn", "_blocked_turn"):
+        original = getattr(turn_lock, name)
+        monkeypatch.setattr(turn_lock, name, lambda *args, name=name, f=original: calls.append(name) or f(*args))
+    assert len(list(a.stream(*[None] * 10))) == 10
+    assert calls == ["_Turn", "_blocked_turn"]
+    calls.clear()
+    b.chat(lambda: list(a.stream(None, None)))
+    assert calls.count("_blocked_turn") > 3  # for b, for a, and for each step of a
