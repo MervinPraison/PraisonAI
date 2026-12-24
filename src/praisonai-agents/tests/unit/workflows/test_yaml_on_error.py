@@ -273,6 +273,7 @@ def test_repeat_starts_from_the_input_again_after_a_failed_iteration(monkeypatch
     "{loop: {over: items}, agent: worker",
     "{loop: {over: items}, step: worker",
     "{loop: {over: items, step: worker}",
+    "{loop: {over: items}, step: {agent: worker}",
 ])
 def test_loop_and_repeat_steps_keep_their_retry_budget(monkeypatch, step):
     calls = []
@@ -285,3 +286,8 @@ def test_loop_and_repeat_steps_keep_their_retry_budget(monkeypatch, step):
     monkeypatch.setattr(Workflow, "_retry_backoff", staticmethod(lambda *args: None))
     _run(_parse(f"  - {step}, max_retries: 0, on_error: continue}}\n"))
     assert len(calls) == (2 if "repeat" in step else 3)
+
+
+def test_a_nested_step_keeps_its_own_retry_budget():
+    workflow = _parse("  - {loop: {over: items}, step: {agent: worker, max_retries: 1}, max_retries: 5}\n")
+    assert workflow.steps[0].step.max_retries == 1

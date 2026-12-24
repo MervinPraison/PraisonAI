@@ -1277,9 +1277,11 @@ class YAMLWorkflowParser:
             if isinstance(step_def, dict) and 'agent' in step_def:
                 agent_id = step_def['agent']
                 if agent_id in self._agents:
-                    agent_or_step = self._parse_agent_step(
-                        {"on_error": step_data.get("on_error"), **step_def}
-                    )
+                    agent_or_step = self._parse_agent_step({
+                        "on_error": step_data.get("on_error"),
+                        "max_retries": step_data.get("max_retries"),
+                        **step_def,
+                    })
             elif isinstance(step_def, str):
                 # step: agent_name shorthand
                 if step_def in self._agents:
