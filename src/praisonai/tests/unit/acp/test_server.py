@@ -89,6 +89,18 @@ class TestACPServer:
             "execute_command", "internet_search",
         }
 
+    def test_instructions_require_assumption_recheck_and_consistent_final_answer(self, monkeypatch):
+        server = ACPServer(config=ACPConfig(read_only=True))
+        monkeypatch.setattr(server, "_load_workspace_tools", lambda _workspace: [])
+
+        instructions = server._get_agent().instructions
+
+        assert "re-check the assumption" in instructions
+        assert "name the missing evidence" in instructions
+        assert "say what changed and why" in instructions
+        assert "one consistent set of numbers" in instructions
+        assert "omit superseded counts" in instructions
+
     def test_permission_flags_control_write_shell_and_network_tools(self, monkeypatch):
         config = ACPConfig(
             read_only=False,

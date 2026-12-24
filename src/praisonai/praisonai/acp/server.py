@@ -45,7 +45,17 @@ _TEST_GUIDANCE = (
 
 _EVIDENCE_GUIDANCE = (
     "Base conclusions on the files, logs and tool output: never invent an "
-    "event they do not show, and label anything unproven as an assumption."
+    "event they do not show, and label anything unproven as an assumption. "
+    "When a conclusion conflicts with the evidence, re-check the assumption "
+    "behind it before explaining the conflict away, and name the missing "
+    "evidence."
+)
+
+_REVISION_GUIDANCE = (
+    "When a follow-up changes something you said earlier, say what changed and "
+    "why. In the final reply, give each count and conclusion once, with one "
+    "consistent set of numbers, and omit superseded counts and scratch "
+    "self-corrections."
 )
 
 
@@ -56,7 +66,12 @@ def _build_agent_instructions(config: ACPConfig) -> str:
     unsaved code or unrun tests as if it had saved or executed them when the
     corresponding tools were filtered out by read-only mode.
     """
-    parts = [_DEFAULT_AGENT_INSTRUCTIONS, _TEST_GUIDANCE, _EVIDENCE_GUIDANCE]
+    parts = [
+        _DEFAULT_AGENT_INSTRUCTIONS,
+        _TEST_GUIDANCE,
+        _EVIDENCE_GUIDANCE,
+        _REVISION_GUIDANCE,
+    ]
     if not config.can_write():
         parts.append(
             "File writes are disabled in this session, so you cannot save or "
