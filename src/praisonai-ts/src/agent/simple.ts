@@ -138,6 +138,29 @@ export function writeTokenToStdout(token: string): void {
   }
 }
 
+/**
+ * Earlier messages as they are sent again. Tool context is kept, so a restored
+ * tool-calling conversation replays intact: `tool_calls` (their message may have
+ * no content), the `tool_call_id` of each result, and its `name`, which the AI
+ * SDK path needs. An answer without any text is left out: Anthropic refuses the
+ * whole request over one, and then every later turn would fail.
+ */
+function replayedMessages(history: readonly any[]): any[] {
+  const replayed: any[] = [];
+  for (const msg of history) {
+    if (!msg.role) continue;
+    if (!msg.tool_calls) {
+      if (msg.content == null) continue;
+      if (msg.role === 'assistant' && typeof msg.content === 'string' && !/\S/.test(msg.content)) continue;
+    }
+    const replay: any = { role: msg.role, content: msg.content };
+    if (msg.tool_calls) replay.tool_calls = msg.tool_calls;
+    if (msg.tool_call_id) replay.tool_call_id = msg.tool_call_id;
+    if (msg.name) replay.name = msg.name;
+    replayed.push(replay);
+  }
+  return replayed;
+}
 
 /**
  * Terminal reason for the most recent agent run, mirroring Python's
@@ -2946,14 +2969,12 @@ export class Agent {
     const config = this._reflectionConfig;
     if (!config) return response;
 
-    const messages: Array<{ role: string; content: any; [key: string]: unknown }> =
-      this.systemMessages(turn.extraSystem) as Array<{ role: string; content: any }>;
-    for (const msg of turn.scope?.history ?? this.messages) {
-      if (!msg.role || (msg.content == null && !msg.tool_calls)) continue;
-      messages.push({ role: msg.role, content: msg.content });
-    }
-    messages.push({ role: 'user', content: turn.promptContent });
-    messages.push({ role: 'assistant', content: response });
+    const messages: Array<{ role: string; content: any; [key: string]: unknown }> = [
+      ...this.systemMessages(turn.extraSystem),
+      ...replayedMessages(turn.scope?.history ?? this.messages),
+      { role: 'user', content: turn.promptContent },
+      { role: 'assistant', content: response },
+    ];
 
     const result = await runReflectionLoop({
       response,
@@ -3358,24 +3379,8 @@ export class Agent {
       }
 
       // Initialize messages array with system prompt and conversation history
-      const messages: Array<any> = [...this.systemMessages(turn.extraSystem)];
-      
-      // Add conversation history (excluding the current prompt which will be added below).
-      // Preserve tool context so a restored tool-calling conversation replays
-      // intact: an assistant turn that only called tools has null content but
-      // still carries tool_calls, and its paired tool result carries tool_call_id.
-      for (const msg of history) {
-        if (!msg.role) continue;
-        if (msg.content == null && !msg.tool_calls) continue;
-        const replay: any = { role: msg.role, content: msg.content };
-        if (msg.tool_calls) replay.tool_calls = msg.tool_calls;
-        if (msg.tool_call_id) replay.tool_call_id = msg.tool_call_id;
-        // Carry the tool name so a restored tool result keeps a non-empty
-        // toolName on the AI SDK path (toAISDKPrompt reads msg.name).
-        if (msg.name) replay.name = msg.name;
-        messages.push(replay);
-      }
-      
+      const messages: Array<any> = [...this.systemMessages(turn.extraSystem), ...replayedMessages(history)];
+
       // Add current user prompt. `promptContent` is the plain prompt unless the
       // call carried attachments, in which case it is the multimodal array.
       messages.push({ role: 'user', content: turn.promptContent });

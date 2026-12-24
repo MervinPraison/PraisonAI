@@ -51,6 +51,14 @@ describe('conversation memory', () => {
     new Agent({ name: 'A', instructions: 'sys', llm: 'gpt-4o-mini', apiKey: 'k', baseURL: server.url, verbose: false, ...config });
 
   describe.each(Object.entries(ENTRY_POINTS))('%s()', (_name, turn) => {
+    it('does not send an earlier empty answer, which some providers refuse', async () => {
+      const a = agent();
+      a.setHistory([{ role: 'user', content: 'one' }, { role: 'assistant', content: '' }]);
+      await turn(a, 'two');
+      expect(talk(server.requests[0])).toEqual(['user: one', 'user: two']);
+      expect(a.getHistory()).toHaveLength(4);
+    });
+
     it.each([true, false])('sends and keeps the earlier turns (stream: %s)', async (stream) => {
       const a = agent({ stream });
       expect(await turn(a, 'one')).toBe('re one');
@@ -74,6 +82,21 @@ describe('conversation memory', () => {
         'user: one', 'assistant: re one', 'user: two', 'assistant: re two', 'user: three',
       ]);
     });
+  });
+
+  it('gives reflection the earlier tool calls together with their results', async () => {
+    const a = agent({ reflection: true });
+    const call = { id: 'c1', type: 'function', function: { name: 'look', arguments: '{}' } };
+    a.setHistory([
+      { role: 'user', content: 'one' },
+      { role: 'assistant', content: null, tool_calls: [call] },
+      { role: 'tool', content: 'seen', tool_call_id: 'c1', name: 'look' },
+      { role: 'assistant', content: 'done' },
+    ]);
+    await a.chat('two');
+    const critique = server.requests[1].messages;
+    expect(critique.find((m: any) => m.tool_calls)?.tool_calls).toEqual([call]);
+    expect(critique.find((m: any) => m.role === 'tool')).toMatchObject({ tool_call_id: 'c1', content: 'seen' });
   });
 
   it('shares one conversation between the entry points', async () => {
