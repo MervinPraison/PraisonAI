@@ -11,7 +11,7 @@ from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from pydantic import BaseModel, Field, RootModel, computed_field
+from pydantic import BaseModel, Field, PrivateAttr, RootModel, computed_field, model_serializer
 
 from praisonaiagents import Agent, BaseTool
 from praisonaiagents.tools.result_encoding import EMPTY_TOOL_RESULT, serialize_tool_result
@@ -38,6 +38,45 @@ class Login(BaseModel):
     user: str = "u"
     token: str = Field(default="t0k", repr=False)
     account: Account = Field(default_factory=lambda: Account("a"))
+
+
+@dataclass
+class Badge:
+    name: str = "a"
+    token: str = "t0k"
+
+    def __repr__(self):
+        return f"Badge({self.name})"
+
+
+@dataclass
+class Label:
+    name: str = "a"
+    token: str = "t0k"
+
+    def __str__(self):
+        return f"Label {self.name}"
+
+
+class BadgeModel(BaseModel):
+    name: str = "a"
+    token: str = "t0k"
+
+    def __repr__(self):
+        return f"BadgeModel({self.name})"
+
+
+class LabelModel(BaseModel):
+    name: str = "a"
+    token: str = "t0k"
+
+    def __str__(self):
+        return f"LabelModel {self.name}"
+
+
+class Holder(BaseModel):
+    name: str = "h"
+    item: object = None
 
 
 class Color(Enum):
@@ -131,19 +170,88 @@ class TestSerializeToolResult:
             "by_name": {"x": login}, "pair": [1, {"name": "b"}], "logins": [login],
             "untyped": login, "owner": {"name": "c"}}]
 
-    def test_a_set_with_hidden_fields_is_sent_as_text(self):
-        # Pydantic cannot leave a field out of a set's items.
+    def test_a_set_leaves_hidden_fields_out_and_excluded_fields_stay_out(self):
         @dataclass(frozen=True)
         class Key:
             name: str = "k"
             token: str = dataclasses.field(default="t0k", repr=False)
 
         class Ring(BaseModel):
-            keys: set[Key]
+            name: str = "r"
+            keys: set[Key] = {Key()}
+            spare: set[Key] = Field(default={Key()}, exclude=True)
+            code: str = Field(default="c0de", exclude=True)
 
-        value = Ring(keys={Key()})
-        assert json.loads(serialize_tool_result(value)) == {"result": str(value)}
-        assert "t0k" not in str(value)
+        assert json.loads(serialize_tool_result([Ring()])) == [{"name": "r", "keys": [{"name": "k"}]}]
+
+    def test_dict_keys_beside_hidden_fields_are_written_as_pydantic_does(self):
+        class Days(BaseModel):
+            by_day: dict[datetime.date, list[Account]]
+            code: str = Field(default="c0de", exclude=True)
+
+        value = Days(by_day={datetime.date(2026, 1, 2): [Account("a")]})
+        assert serialize_tool_result(value) == '{"by_day": {"2026-01-02": [{"name": "a"}]}}'
+
+    def test_computed_fields_are_read_once(self):
+        class Table(BaseModel):
+            hidden: str = Field(default="t0k", repr=False)
+            _source: object = PrivateAttr(default_factory=lambda: iter([1, 2]))
+
+            @computed_field
+            @property
+            def rows(self) -> list:
+                return list(self._source)
+
+        class Page(BaseModel):
+            table: Table = Field(default_factory=Table)
+
+        assert json.loads(serialize_tool_result(Table())) == {"rows": [1, 2]}
+        assert json.loads(serialize_tool_result(Page())) == {"table": {"rows": [1, 2]}}
+
+    @pytest.mark.parametrize("mode", ["plain", "wrap", "text"])
+    def test_a_model_serializer_does_not_bring_hidden_fields_back(self, mode):
+        class Card(BaseModel):
+            name: str = "a"
+            number: str = "1234"
+            token: str = Field(default="t0k", repr=False)
+            code: str = Field(default="c0de", exclude=True)
+            login: Login = Login()
+
+            if mode == "wrap":
+                @model_serializer(mode="wrap")
+                def dump(self, handler):
+                    return {**handler(self), "number": "***", "key": self.token}
+            else:
+                @model_serializer
+                def dump(self):
+                    if mode == "text":
+                        return f"{self.name} {self.token}"
+                    return {"name": self.name, "number": "***", "token": self.token, "login": self.login}
+
+        login = {"user": "u", "account": {"name": "a"}}
+        number = "1234" if mode == "text" else "***"  # no dict to pick the shown fields from
+        assert json.loads(serialize_tool_result([Card()])) == [{"name": "a", "number": number, "login": login}]
+
+    def test_serializers_without_hidden_fields_are_used_as_written(self):
+        class Price(BaseModel):
+            amount: int = 5
+
+            @model_serializer
+            def dump(self):
+                return {"text": f"{self.amount} USD"}
+
+        assert serialize_tool_result(Price()) == '{"text": "5 USD"}'
+
+    def test_other_objects_inside_a_result_read_as_python_prints_them(self):
+        class Handle:
+            def __str__(self):
+                return "raw"
+
+            def __repr__(self):
+                return "Handle(***)"
+
+        assert serialize_tool_result([Handle()]) == '["Handle(***)"]'
+        assert serialize_tool_result(Handle()) == '"raw"'
 
     def test_unencodable_value_falls_back_to_text(self):
         # A dict with tuple keys cannot be JSON-encoded; the text fallback
@@ -261,6 +369,12 @@ VALUES = {
     "hidden_field_nested": ([Account("a")], '[{"name": "a"}]'),
     "hidden_field_in_model": (Login(), '{"user": "u", "account": {"name": "a"}}'),
     "models": ([Order(name="a", when=WHEN)], '[{"name": "a", "when": "2026-01-02"}]'),
+    # A class that writes its own text is sent as that text, wherever it is.
+    "own_repr": (Badge(), '"Badge(a)"'),
+    "own_str": (Label(), '"Label a"'),
+    "own_repr_model": (BadgeModel(), '"BadgeModel(a)"'),
+    "own_str_model": (LabelModel(), '"LabelModel a"'),
+    "own_text_nested": (Holder(item=[Badge(), LabelModel()]), '{"name": "h", "item": ["Badge(a)", "LabelModel a"]}'),
     "tuple_key": ({("k", 1): "v"}, json.dumps({"result": str({("k", 1): "v"})})),
 }
 
@@ -381,6 +495,24 @@ def test_image_in_a_model_is_sent_without_its_hidden_fields(stub, image, sent):
     Agent(name="m", instructions="hi", tools=[fetch], llm="gpt-4o-mini", output="silent").chat("go")
     messages = json.dumps(REQUESTS[-1]["messages"])
     assert sent in messages and "home" in messages
+    assert "t0k" not in messages
+
+
+def test_image_in_a_class_with_its_own_text(stub):
+    class Shot(BaseModel):
+        token: str = "t0k"
+        content: list
+
+        def __str__(self):
+            return "Shot of home"
+
+    def fetch():
+        """Take a screenshot."""
+        return Shot(content=[{"type": "image", "data": b"\x89PNG", "mime_type": "image/png"}])
+
+    Agent(name="m", instructions="hi", tools=[fetch], llm="gpt-4o-mini", output="silent").chat("go")
+    messages = json.dumps(REQUESTS[-1]["messages"])
+    assert "data:image/png;base64," in messages and "Shot of home" in messages
     assert "t0k" not in messages
 
 

@@ -272,32 +272,44 @@ from ..agent.tool_execution import (
     try_append_multimodal_tool_result as _try_append_multimodal_tool_result,
 )
 
-def _encode_structured_tool_result(value: Any) -> Any:
-    """Dump a top-level model or dataclass, turning binary images into data URIs."""
-    content = getattr(value, "content", None)
-    if isinstance(value, _loaded_base_model()):
-        from ..tools.result_encoding import encode_leaf, hidden_fields
-        if not isinstance(content, list):
-            return encode_leaf(value)
-        hidden = hidden_fields(value)
-        if hidden and hidden.get("content") is True:
-            # The media channel: sent even when hidden from repr.
-            hidden["content"] = hidden_fields(content) or {}
-        if not any(_is_binary_image(p) for p in content):
-            return value.model_dump(mode="json", exclude=hidden)
-        model_type = type(value)
-        if "content" not in model_type.model_fields and not model_type.__pydantic_decorators__.model_serializers:
-            if value.model_extra and "content" in value.model_extra:
-                value = value.model_copy(update={"content": [_json_media_part(p) for p in content]})
-            return value.model_dump(mode="json", exclude=hidden)
-        return _dump_media_model(value, hidden)
-    # A ``content`` list is the media channel here too.
-    result = {field.name: getattr(value, field.name) for field in fields(value)
-              if hasattr(value, field.name)
-              and (field.repr or field.name == "content" and isinstance(content, list))}
-    if isinstance(result.get("content"), list):
-        result = {**result, "content": [_json_media_part(p) for p in result["content"]]}
-    return result
+def _dump_media_result(value: Any, content: list) -> Any:
+    """Dump a whole model or dataclass, with its binary images as data URIs."""
+    if not isinstance(value, _loaded_base_model()):
+        result = {field.name: getattr(value, field.name) for field in fields(value)
+                  if hasattr(value, field.name)}
+        return {**result, "content": [_json_media_part(p) for p in content]}
+    if not any(_is_binary_image(p) for p in content):
+        return value.model_dump(mode="json")
+    model_type = type(value)
+    if "content" not in model_type.model_fields and not model_type.__pydantic_decorators__.model_serializers:
+        if value.model_extra and "content" in value.model_extra:
+            value = value.model_copy(update={"content": [_json_media_part(p) for p in content]})
+        return value.model_dump(mode="json")
+    return _dump_media_model(value)
+
+
+def _encode_media_result(value: Any) -> Any:
+    """A top-level model or dataclass whose ``content`` list holds media."""
+    from ..tools.result_encoding import encode_leaf, hides_fields, own_text
+    content = value.content
+    if not hides_fields(value):
+        return _dump_media_result(value, content)
+    text = own_text(value, top=True)
+    if text is not None:
+        shown = {"text": text}
+    elif isinstance(value, _loaded_base_model()):
+        shown = encode_leaf(value.model_copy(update={"content": []}))
+    else:
+        shown = encode_leaf(value)
+    # ``content`` is the media channel: sent even when hidden from repr.
+    data = _dump_media_result(value, content)
+    if not isinstance(shown, dict) or not isinstance(data, dict):
+        return shown
+    key = _media_content_key(type(value), data)
+    shown.pop("content", None)
+    if key in data:
+        shown[key] = [_json_media_part(p) for p in content] if hides_fields(content) else data[key]
+    return shown
 
 
 def _contains_image_parts(parts: Any) -> bool:
@@ -324,7 +336,7 @@ def _media_content_key(model_type: type, serialized: dict) -> str:
     return "content"
 
 
-def _dump_media_model(value: '_pydantic.BaseModel', exclude: Any = None) -> Any:
+def _dump_media_model(value: '_pydantic.BaseModel') -> Any:
     from pydantic_core import core_schema
 
     model_type = type(value)
@@ -400,7 +412,7 @@ def _dump_media_model(value: '_pydantic.BaseModel', exclude: Any = None) -> Any:
 
     # Match model_dump() on Pydantic versions that predate serialize_by_alias.
     by_alias = None if "serialize_by_alias" in _pydantic.ConfigDict.__annotations__ else False
-    return MediaResult.__pydantic_serializer__.to_python(value, mode="json", by_alias=by_alias, exclude=exclude)
+    return MediaResult.__pydantic_serializer__.to_python(value, mode="json", by_alias=by_alias)
 
 
 def _is_binary_image(part):
@@ -432,8 +444,9 @@ def _has_multimodal_tool_content(value: Any) -> bool:
 
 def _serialize_tool_result(value: Any) -> str:
     # Only the top-level result gets a separate media follow-up.
-    if isinstance(value, _loaded_base_model()) or (is_dataclass(value) and not isinstance(value, type)):
-        value = _encode_structured_tool_result(value)
+    if ((isinstance(value, _loaded_base_model()) or (is_dataclass(value) and not isinstance(value, type)))
+            and isinstance(getattr(value, "content", None), list) and _has_multimodal_tool_content(value)):
+        value = _encode_media_result(value)
     from ..tools.result_encoding import dump_tool_json
     # Raises when JSON cannot hold the value: the loops then keep the original
     # for its media parts and send the serializer's ``{"result": ...}`` text.
