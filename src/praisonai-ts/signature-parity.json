@@ -20,7 +20,7 @@
           "default": null,
           "default_kind": "literal",
           "gap": {
-            "detail": "default differs: python=null typescript=``Agent_${Math.random().toString(36).substr(2, 9)}`` (TS `name`)",
+            "detail": "default differs: python=null typescript=`this._generatedName = `Agent_${Math.random().toString(36).substr(2, 9)}`` (TS `name`)",
             "kind": "default"
           },
           "kind": "positional",
@@ -29,7 +29,7 @@
           "required": false,
           "ts": {
             "canonical": "name",
-            "default": "`Agent_${Math.random().toString(36).substr(2, 9)}`",
+            "default": "this._generatedName = `Agent_${Math.random().toString(36).substr(2, 9)}`",
             "default_kind": "expr",
             "kind": "property",
             "name": "name",
@@ -1353,7 +1353,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:1130",
+        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:1133",
         "location": "src/praisonai-ts/src/agent/simple.ts:190",
         "options_parameters": [
           "config"
@@ -1845,7 +1845,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:3815",
+        "location": "src/praisonai-ts/src/agent/simple.ts:3832",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2104,7 +2104,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2681",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2692",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2910,7 +2910,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/team.ts:1262",
+        "location": "src/praisonai-ts/src/agent/team.ts:1265",
         "options_interfaces": [
           "options: AgentTeamStartOptions"
         ],
@@ -3944,8 +3944,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/handoff.ts:736",
-        "location": "src/praisonai-ts/src/agent/handoff.ts:518",
+        "ctor_location": "src/praisonai-ts/src/agent/handoff.ts:741",
+        "location": "src/praisonai-ts/src/agent/handoff.ts:523",
         "options_parameters": [
           "config"
         ]
