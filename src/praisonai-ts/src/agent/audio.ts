@@ -28,6 +28,7 @@
  * ```
  */
 
+import { checkModelRequest } from '../model-harness/guard';
 import { randomUUID } from '../utils/uuid';
 
 /**
@@ -113,7 +114,7 @@ export interface SpeakOptions {
 export interface TranscribeOptions {
     /** Language hint for transcription */
     language?: string;
-    /** Include word-level timestamps */
+    /** Include word-level timestamps, or fail if the provider returns none (OpenAI: uses whisper-1) */
     timestamps?: boolean;
     /** Return detailed segments */
     segments?: boolean;
@@ -147,13 +148,32 @@ export interface TranscribeResult {
     segments?: Array<{ text: string; start: number; end: number }>;
 }
 
+/** What each provider needs to be told before it returns word times. Deepgram always does. */
+const WORD_TIME_OPTIONS: Partial<Record<AudioProvider, Record<string, unknown>>> = {
+    openai: { timestampGranularities: ['word', 'segment'] },
+    groq: { responseFormat: 'verbose_json', timestampGranularities: ['word', 'segment'] },
+};
+
+/** Word times from the provider's own answer: most AI SDK versions do not pass them on. */
+function readWordTimes(result: any, provider: AudioProvider): TranscribeResult['words'] {
+    const body = result.responses?.[0]?.body;
+    const words = body?.words ?? body?.results?.channels?.[0]?.alternatives?.[0]?.words; // the latter: Deepgram
+    if (!Array.isArray(words)) {
+        throw new Error(
+            `No word timestamps came back from '${provider}'. Update ai and @ai-sdk/${provider}, ` +
+            'or call transcribe() without `timestamps`.'
+        );
+    }
+    return words.map(({ word, start, end }) => ({ word, start, end }));
+}
+
 /**
  * AudioAgent - Speech synthesis and transcription
  */
 export class AudioAgent {
     readonly id: string;
     readonly name: string;
-    private config: Required<Omit<AudioAgentConfig, 'name'>>;
+    private config: Required<Omit<AudioAgentConfig, 'name' | 'language'>> & { language?: string };
 
     constructor(config: AudioAgentConfig = {}) {
         this.id = randomUUID();
@@ -164,7 +184,8 @@ export class AudioAgent {
             model: config.model ?? this.getDefaultModel(config.provider ?? 'openai'),
             format: config.format ?? 'mp3',
             speed: config.speed ?? 1.0,
-            language: config.language ?? 'en',
+            // No default: a wrong hint makes speech in other languages come out wrong.
+            language: config.language,
             verbose: config.verbose ?? false,
         };
     }
@@ -206,14 +227,18 @@ export class AudioAgent {
         const voice = options?.voice ?? this.config.voice;
         const model = options?.model ?? this.config.model;
         const speed = options?.speed ?? this.config.speed;
+        const format = options?.format ?? this.config.format;
 
         if (this.config.verbose) {
             console.log(`[AudioAgent] Speaking with ${this.config.provider}/${model}, voice: ${voice}`);
         }
+        checkModelRequest(`${this.config.provider}/${model}`);
 
         try {
             // Lazy import AI SDK
-            const { experimental_generateSpeech: generateSpeech } = await import('ai');
+            const sdk: any = await import(/* turbopackOptional: true */ 'ai');
+            // ai 7 dropped the prefix
+            const generateSpeech = sdk.generateSpeech ?? sdk.experimental_generateSpeech;
 
             // Get provider-specific speech model
             const speechModel = await this.getSpeechModel(model, voice);
@@ -222,27 +247,22 @@ export class AudioAgent {
                 model: speechModel,
                 text,
                 voice,
-                // Note: speed is provider-specific, may not be supported by all
+                outputFormat: format,
+                // Not every provider supports speed, so 1x is left out.
+                ...(speed !== 1 ? { speed } : {}),
             });
 
-            // Handle both Buffer and audio file object types
-            const audioData = result.audio instanceof Buffer
-                ? result.audio
-                : ((result.audio as any).arrayBuffer
-                    ? await (result.audio as any).arrayBuffer()
-                    : result.audio);
-
+            const { uint8Array: bytes } = result.audio;
             return {
-                audio: audioData as Buffer,
-                format: this.config.format,
-                duration: (result as any).duration, // If available
+                audio: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+                format,
+                duration: result.duration, // If available
             };
         } catch (error: any) {
             // Check for common issues
             if (error.message?.includes('Cannot find module')) {
-                throw new Error(
-                    `AI SDK not installed. Run: npm install ai @ai-sdk/${this.config.provider}`
-                );
+                const { getInstallHint } = await import('../llm/providers/ai-sdk/provider-map');
+                throw new Error(`AI SDK not installed. ${getInstallHint(this.config.provider)}`);
             }
             throw error;
         }
@@ -254,17 +274,17 @@ export class AudioAgent {
     private async getSpeechModel(model: string, voice: string): Promise<any> {
         switch (this.config.provider) {
             case 'openai': {
-                const { openai } = await import('@ai-sdk/openai');
+                const { openai } = await import(/* turbopackOptional: true */ '@ai-sdk/openai');
                 return openai.speech(model);
             }
             case 'elevenlabs': {
                 // @ts-ignore - optional dependency
-                const elevenlabsModule = await import('@ai-sdk/elevenlabs').catch(() => null);
+                const elevenlabsModule = await import(/* turbopackOptional: true */ '@ai-sdk/elevenlabs').catch(() => null);
                 if (!elevenlabsModule) throw new Error('Install @ai-sdk/elevenlabs for ElevenLabs support');
                 return elevenlabsModule.elevenlabs.speech(model);
             }
             case 'google': {
-                const { google } = await import('@ai-sdk/google');
+                const { google } = await import(/* turbopackOptional: true */ '@ai-sdk/google');
                 return (google as any).speech?.(model) ?? google(model);
             }
             default:
@@ -300,48 +320,58 @@ export class AudioAgent {
         if (this.config.verbose) {
             console.log(`[AudioAgent] Transcribing with ${this.config.provider}`);
         }
+        checkModelRequest(`${this.config.provider} transcription`);
 
         try {
             // Lazy import AI SDK
-            const { experimental_transcribe: transcribe } = await import('ai');
+            const sdk: any = await import(/* turbopackOptional: true */ 'ai');
+            // ai 7 dropped the prefix
+            const transcribe = sdk.transcribe ?? sdk.experimental_transcribe;
 
             // Convert input to appropriate format
             const audio = await this.prepareAudioInput(audioInput);
 
             // Get provider-specific transcription model
-            const transcriptionModel = await this.getTranscriptionModel();
+            const transcriptionModel = await this.getTranscriptionModel(options?.timestamps);
+            const providerOptions = {
+                ...(language ? { language } : {}),
+                ...(options?.timestamps ? WORD_TIME_OPTIONS[this.config.provider] : {}),
+            };
 
             const result = await transcribe({
                 model: transcriptionModel,
                 audio,
-                // language, // If supported by provider
+                ...(Object.keys(providerOptions).length > 0
+                    ? { providerOptions: { [this.config.provider]: providerOptions } }
+                    : {}),
             });
 
             return {
                 text: result.text,
-                language: (result as any).language,
-                duration: (result as any).duration,
-                words: options?.timestamps ? (result as any).words : undefined,
-                segments: options?.segments ? (result as any).segments : undefined,
+                language: result.language,
+                duration: result.durationInSeconds,
+                words: options?.timestamps ? readWordTimes(result, this.config.provider) : undefined,
+                segments: options?.segments
+                    ? result.segments?.map((s: any) => ({ text: s.text, start: s.startSecond, end: s.endSecond }))
+                    : undefined,
             };
         } catch (error: any) {
             if (error.message?.includes('Cannot find module')) {
-                throw new Error(
-                    `AI SDK not installed. Run: npm install ai @ai-sdk/${this.config.provider}`
-                );
+                const { getInstallHint } = await import('../llm/providers/ai-sdk/provider-map');
+                throw new Error(`AI SDK not installed. ${getInstallHint(this.config.provider)}`);
             }
             throw error;
         }
     }
 
     /**
-     * Prepare audio input for transcription
+     * Prepare audio input for transcription: the bytes, or a URL the AI SDK downloads
      */
-    private async prepareAudioInput(input: string | Buffer | ArrayBuffer): Promise<any> {
+    private async prepareAudioInput(input: string | Buffer | ArrayBuffer): Promise<Uint8Array | ArrayBuffer | URL> {
         if (typeof input === 'string') {
             // Check if it's a URL
             if (input.startsWith('http://') || input.startsWith('https://')) {
-                return { type: 'url', url: input };
+                return new URL(input);
             }
 
             // Assume it's a file path - load with fs
@@ -350,32 +380,31 @@ export class AudioAgent {
                 throw new Error('File loading requires Node.js fs module');
             }
 
-            const buffer = fs.readFileSync(input);
-            return { type: 'buffer', data: buffer };
+            return fs.readFileSync(input);
         }
 
-        // Already a buffer
-        return { type: 'buffer', data: input };
+        return input;
     }
 
     /**
      * Get provider-specific transcription model
      */
-    private async getTranscriptionModel(): Promise<any> {
+    private async getTranscriptionModel(wordTimes = false): Promise<any> {
         switch (this.config.provider) {
             case 'openai': {
-                const { openai } = await import('@ai-sdk/openai');
-                return openai.transcription('gpt-transcribe');
+                const { openai } = await import(/* turbopackOptional: true */ '@ai-sdk/openai');
+                // whisper-1 is OpenAI's only model with word times.
+                return openai.transcription(wordTimes ? 'whisper-1' : 'gpt-transcribe');
             }
             case 'groq': {
                 // @ts-ignore - optional dependency
-                const groqModule = await import('@ai-sdk/groq').catch(() => null);
+                const groqModule = await import(/* turbopackOptional: true */ '@ai-sdk/groq').catch(() => null);
                 if (!groqModule) throw new Error('Install @ai-sdk/groq for Groq support');
                 return (groqModule.groq as any).transcription?.('whisper-large-v3') ?? groqModule.groq('whisper-large-v3');
             }
             case 'deepgram': {
                 // @ts-ignore - optional dependency
-                const deepgramModule = await import('@ai-sdk/deepgram').catch(() => null);
+                const deepgramModule = await import(/* turbopackOptional: true */ '@ai-sdk/deepgram').catch(() => null);
                 if (!deepgramModule) throw new Error('Install @ai-sdk/deepgram for Deepgram support');
                 return (deepgramModule.deepgram as any).transcription?.('nova-2') ?? deepgramModule.deepgram('nova-2');
             }

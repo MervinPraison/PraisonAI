@@ -56,6 +56,8 @@ export const MODEL_ALIASES: Record<string, string> = {
   'text-embedding-3-small': 'openai/text-embedding-3-small',
   'text-embedding-3-large': 'openai/text-embedding-3-large',
   'text-embedding-004': 'google/text-embedding-004',
+  'gemini-embedding-001': 'google/gemini-embedding-001',
+  'gemini-embedding-2': 'google/gemini-embedding-2',
   
   // Image models
   'dall-e-3': 'openai/dall-e-3',
@@ -149,9 +151,9 @@ export async function getModel(model: ModelId): Promise<any> {
         return providerModule.openai(config.modelId);
     }
   } catch (error: any) {
+    const { getInstallHint } = await import('../llm/providers/ai-sdk/provider-map');
     throw new Error(
-      `Failed to load provider '${config.provider}': ${error.message}. ` +
-      `Install with: npm install @ai-sdk/${config.provider}`
+      `Failed to load provider '${config.provider}': ${error.message}. ${getInstallHint(config.provider)}`
     );
   }
 }

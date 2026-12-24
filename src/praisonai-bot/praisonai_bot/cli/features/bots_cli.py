@@ -386,7 +386,7 @@ class BotHandler:
                 allowed_groups=None,  # Could be extracted from allowlist
                 respond_to_all=not (
                     channel.allowed_users or channel.allowlist or channel.blocklist
-                    or channel.unknown_user_policy == "deny"
+                    or channel.unknown_user_policy in ("deny", "pair")
                 ),
             )
         elif platform == "email":
@@ -825,7 +825,8 @@ class BotHandler:
         
         if mode == "web":
             self._print_startup_info("WhatsApp (Web mode)", capabilities)
-            if respond_to_all:
+            chats = bot.config.allowed_channels
+            if respond_to_all and not chats:
                 print("Filtering: responding to ALL messages")
             elif allowed_numbers or allowed_groups:
                 parts = []
@@ -834,8 +835,11 @@ class BotHandler:
                 if allowed_groups:
                     parts.append(f"groups: {', '.join(allowed_groups)}")
                 print(f"Filtering: self + {' + '.join(parts)}")
-            elif bot.config.metadata.get("deny_unknown_users"):
+            elif (bot.config.metadata.get("deny_unknown_users")
+                  or bot.config.unknown_user_policy == "pair"):
                 print("Filtering: self + the owner and paired users")
+            elif chats:
+                print(f"Filtering: self + everyone in chats: {', '.join(chats)}")
             else:
                 print("Filtering: self-only (message yourself to interact)")
         else:

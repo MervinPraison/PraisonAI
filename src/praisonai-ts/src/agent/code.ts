@@ -7,6 +7,7 @@
 import { Agent, SimpleAgentConfig } from './simple';
 import { buildChildEnv } from '../utils/child-env';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import { timerDelay } from '../utils/timers';
 
 // ============================================================================
 // Configuration Types
@@ -485,7 +486,7 @@ export function createSubprocessExecutor(
       const timer = setTimeout(() => {
         timedOut = true;
         killTree('SIGKILL');
-      }, context.timeout * 1000);
+      }, timerDelay(context.timeout * 1000));
 
       child.stdout?.on('data', (chunk) => {
         stdout = capped(stdout, String(chunk));

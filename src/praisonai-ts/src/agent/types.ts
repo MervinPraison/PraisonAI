@@ -33,6 +33,8 @@ import {
 } from './engine/task-memory';
 import { buildKnowledgeContext, resolveTaskCache, resolveTaskHooks } from './engine/task-features';
 import type { ResponseCache, TaskHooks } from './engine/types';
+import { runTaskGuardrail, type GuardrailJudge } from './engine/task-guardrail';
+import { isTeamTask, registerTaskClass } from './team-tasks';
 
 /**
  * Result of running a task. Mirrors Python `praisonaiagents.output.models.TaskOutput`.
@@ -84,11 +86,18 @@ export interface TaskCallbackMetadata {
 export type TaskCallback = (output: TaskOutput, metadata?: TaskCallbackMetadata) => unknown | Promise<unknown>;
 
 /**
+ * What a guardrail function answers: `[passed, replacementOrReason]`, or just
+ * whether it passed. (Any list is allowed by the type because TypeScript reads
+ * `return [false, 'too short']` as `(string | boolean)[]`.)
+ */
+export type TaskGuardrailVerdict = [boolean, unknown] | readonly unknown[] | boolean;
+
+/**
  * A guardrail: either a validator returning `[ok, payload]` (sync or async)
  * or a natural-language description evaluated by an LLM (engine-level).
  */
 export type TaskGuardrail =
-    | ((output: TaskOutput) => [boolean, unknown] | Promise<[boolean, unknown]>)
+    | ((output: TaskOutput) => TaskGuardrailVerdict | Promise<TaskGuardrailVerdict>)
     | string;
 
 /** Flow control applied when a task fails. */
@@ -119,6 +128,8 @@ export interface TaskConfig {
     description?: string;
     /** Python parity: expected_output (Optional[str], default None → "Complete the task successfully"). */
     expected_output?: string;
+    /** The same as `expected_output`, which wins when both are given. */
+    expectedOutput?: string;
     /** Python parity: agent (Optional[Agent], default None). */
     agent?: any;  // Using any to avoid circular dependency
     /** TS alias for Python `context` / `depends_on`: the tasks whose results feed this one. */
@@ -253,7 +264,7 @@ export interface TaskConfig {
 const ENGINE_LEVEL_OPTIONS = unhonouredFor('Task.__init__') as ReadonlyArray<keyof TaskConfig>;
 
 function isTask(value: unknown): value is Task {
-    return value instanceof Task;
+    return value instanceof Task || isTeamTask(value);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -324,6 +335,8 @@ export class Task {
     guardrails?: TaskGuardrail;
     /** Python parity: max_retries (int, default 3). */
     maxRetries: number;
+    /** False while `maxRetries` is only the default, so the team's own limit applies. */
+    hasOwnRetryLimit: boolean;
     /** Python parity: retry_count (int, default 0). */
     retryCount: number;
     /** Python parity: agent_config (Optional[Dict[str, Any]], default None). */
@@ -400,7 +413,7 @@ export class Task {
         this.description = description ?? '';
         this.action = config.action ?? description;
         this.name = config.name;
-        this.expected_output = config.expected_output ?? 'Complete the task successfully';
+        this.expected_output = config.expected_output ?? config.expectedOutput ?? 'Complete the task successfully';
         this.agent = config.agent || null;
 
         // context / dependsOn are the Python entry points; dependencies is the TS one.
@@ -439,6 +452,7 @@ export class Task {
         this.guardrail = config.guardrails ?? config.guardrail;
         this.guardrails = this.guardrail;
         this.maxRetries = config.maxRetries ?? 3;
+        this.hasOwnRetryLimit = config.maxRetries !== undefined;
         this.retryCount = config.retryCount ?? 0;
         this.agentConfig = config.agentConfig;
         this.variables = config.variables ?? {};
@@ -498,11 +512,8 @@ export class Task {
         if (config.taskType !== undefined && config.taskType !== 'task' && config.taskType !== 'decision') {
             notYetHonoured('Task', 'taskType');
         }
-        if (typeof this.guardrail === 'string') {
-            notYetHonoured('Task', 'guardrails', 'String guardrails need an LLM judge; callable guardrails run via runGuardrail().');
-        }
 
-        Logger.debug(`Task created: ${this.name ?? this.id}`, { config });
+        Logger.debug(`Task created: ${this.name ?? this.id}`);
     }
 
     /**
@@ -518,7 +529,10 @@ export class Task {
         const qualityCheck = exec.qualityCheck ?? exec.quality_check;
         if (typeof qualityCheck === 'boolean' && config.qualityCheck === undefined) this.qualityCheck = qualityCheck;
         const maxRetries = exec.maxRetries ?? exec.max_retries;
-        if (typeof maxRetries === 'number' && config.maxRetries === undefined) this.maxRetries = maxRetries;
+        if (typeof maxRetries === 'number' && config.maxRetries === undefined) {
+            this.maxRetries = maxRetries;
+            this.hasOwnRetryLimit = true;
+        }
         if (typeof exec.rerun === 'boolean' && config.rerun === undefined) this.rerun = exec.rerun;
         const onError = exec.onError ?? exec.on_error;
         if (typeof onError === 'string') this.onError = onError as TaskOnError;
@@ -814,13 +828,16 @@ export class Task {
     }
 
     /**
-     * Run a callable guardrail against `output`. Returns `[ok, payload]`;
-     * a failing result is remembered in `validationFeedback` for the retry
-     * prompt. String guardrails (LLM-judged) and absent guardrails pass.
+     * Run the guardrail against `output`. Returns `[ok, payload]`: a
+     * replacement answer (or nothing) when it passes, the reason when it does
+     * not. The reason is remembered in `validationFeedback` for the retry
+     * prompt. A check that throws rejects the output, as in Python.
+     *
+     * A team calls this for you after every answer. A string guardrail is
+     * judged by a model, so it needs `judge`; without it, it passes.
      */
-    async runGuardrail(output: TaskOutput): Promise<[boolean, unknown]> {
-        if (typeof this.guardrail !== 'function') return [true, output];
-        const [ok, payload] = await this.guardrail(output);
+    async runGuardrail(output: TaskOutput, judge?: GuardrailJudge): Promise<[boolean, unknown]> {
+        const [ok, payload] = await runTaskGuardrail(this, output, judge);
         this.validationFeedback = ok ? undefined : payload;
         return [ok, payload];
     }
@@ -900,6 +917,9 @@ export class Task {
     }
 }
 
+// AgentTeam builds a Task from a plain task object without importing this file.
+registerTaskClass(Task);
+
 export interface TaskAgentConfig {
     name: string;
     role: string;
@@ -929,14 +949,11 @@ export class Agent {
         this.llm = new OpenAIService(config.llm || undefined);
         this.markdown = config.markdown || true;
         this.result = '';
-        Logger.debug(`Agent created: ${this.name}`, { config });
+        Logger.debug(`Agent created: ${this.name}`);
     }
 
     async execute(task: Task, dependencyResults?: any[]): Promise<any> {
-        Logger.debug(`Agent ${this.name} executing task: ${task.name}`, {
-            task,
-            dependencyResults
-        });
+        Logger.debug(`Agent ${this.name} executing task: ${task.name}`, { dependencyResults });
 
         const systemPrompt = `You are ${this.name}, a ${this.role}.
 Your goal is to ${this.goal}.
@@ -1025,7 +1042,7 @@ export class TaskAgentTeam {
         this.verbose = config.verbose || false;
         this.process = config.process || 'sequential';
         this.manager_llm = config.manager_llm || DEFAULT_OPENAI_SERVICE_MODEL;
-        Logger.debug('TaskAgentTeam initialized', { config });
+        Logger.debug('TaskAgentTeam initialized', { agents: this.agents.length, tasks: this.tasks.length, process: this.process });
     }
 
     async start(): Promise<any[]> {

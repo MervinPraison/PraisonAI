@@ -10,6 +10,7 @@
  */
 
 import type { ToolMiddleware, ToolExecutionContext, ToolLogger } from './types';
+import { timerDelay } from '../../utils/timers';
 
 /**
  * Create a logging middleware
@@ -43,13 +44,14 @@ export function createTimeoutMiddleware(defaultTimeoutMs: number = 30000): ToolM
   return async (input, context, next) => {
     const timeoutMs = context.limits?.timeoutMs || defaultTimeoutMs;
     
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<never>((_, reject) => {
-      setTimeout(() => {
+      timer = setTimeout(() => {
         reject(new Error(`Tool execution timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      }, timerDelay(timeoutMs));
     });
 
-    return Promise.race([next(), timeoutPromise]);
+    return Promise.race([next(), timeoutPromise]).finally(() => clearTimeout(timer));
   };
 }
 
@@ -157,7 +159,7 @@ export function createRetryMiddleware(
         
         if (attempt < maxRetries) {
           const delay = baseDelayMs * Math.pow(2, attempt);
-          await new Promise(resolve => setTimeout(resolve, delay));
+          await new Promise(resolve => setTimeout(resolve, timerDelay(delay)));
         }
       }
     }
