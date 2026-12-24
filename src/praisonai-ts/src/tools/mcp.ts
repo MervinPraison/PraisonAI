@@ -6,6 +6,20 @@ import { createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools } from 
 
 export type TransportType = 'auto' | 'sse' | 'http-streaming';
 
+/**
+ * Tools from a remote MCP server, for use by an agent.
+ *
+ * Addresses ending in `/sse` use the older SSE transport and all others
+ * streamable HTTP, unless `transport` says otherwise. Call `initialize()` to
+ * connect and load the tools, and `close()` when done.
+ *
+ * @example
+ * ```typescript
+ * const mcp = new MCP('https://example.com/mcp');
+ * await mcp.initialize();
+ * const agent = new Agent({ instructions: 'Use the tools.', tools: [...mcp] });
+ * ```
+ */
 export class MCP implements Iterable<MCPTool> {
   tools: MCPTool[] = [];
   private client: Client | null = null;
