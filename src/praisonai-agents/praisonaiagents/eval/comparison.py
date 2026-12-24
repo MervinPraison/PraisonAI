@@ -63,10 +63,13 @@ def _parse_winner(value: str, agent_a_name: str, agent_b_name: str) -> str:
     # longer name before one it starts with. The labels and "tie" keep their meaning.
     for name in sorted(names, key=len, reverse=True):
         reserved = not name or _WINNER_RE.fullmatch(name) or _TIE_RE.fullmatch(name)
-        if len(names) == 2 and not reserved and re.match(
+        named = len(names) == 2 and not reserved and re.match(
             rf"_*{re.escape(name)}_*(?:\s*(?:$|\()|[,:;]\s|\s+[–—-]\s)", text
-        ):
-            return names[name]
+        )
+        if named:
+            # "Concise, tied with Detailed" is still a tie; "both" there is prose.
+            remark = _NOT_TIE_RE.sub("", text[named.end():])
+            return "tie" if re.search(r"\btied?\b(?!-)", remark) else names[name]
         text = text.replace(f"({name})", "")
     text = _NOT_TIE_RE.sub("", text).strip("_ ")
     if _TIE_RE.search(text):

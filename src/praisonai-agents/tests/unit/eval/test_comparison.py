@@ -174,6 +174,8 @@ class TestComparisonParsing:
         (("Tie", "detailed"), "Tie", "tie"),
         (("concise", "detailed"), "A, not both", "agent_a"),
         (("concise", "detailed"), "Agent B - not a tie", "agent_b"),
+        (("concise", "detailed"), "Concise, tied with Detailed", "tie"),
+        (("concise", "detailed"), "Concise (not tied, both were clear)", "agent_a"),
         (("concise", "detailed"), "_Output B_", "agent_b"),
     ])
     def test_winner_with_names_and_remarks(self, names, text, expected):
