@@ -16,7 +16,7 @@ import type {
   ToolCall,
 } from './types';
 import { getEnv } from '../openaiClientOptions';
-import { checkModelRequest } from '../../model-harness/guard';
+import { cutObjectError, readStreamChunk, untilFinished } from '../answer-outcome';
 
 const CLAUDE_NO_SAMPLING_RE = /^claude-(?:(?:sonnet|opus)-)?5(?:$|[.-])/i;
 
@@ -31,6 +31,19 @@ function bareAnthropicModel(model: string): string {
 export function anthropicRejectsSamplingParams(model: string): boolean {
   return CLAUDE_NO_SAMPLING_RE.test(bareAnthropicModel(model));
 }
+
+/** HTTP status for an error sent inside a stream, so it reads like any other API error. */
+const STREAM_ERROR_STATUS: Record<string, number> = {
+  invalid_request_error: 400,
+  authentication_error: 401,
+  permission_error: 403,
+  not_found_error: 404,
+  request_too_large: 413,
+  rate_limit_error: 429,
+  api_error: 500,
+  timeout_error: 504,
+  overloaded_error: 529,
+};
 
 interface AnthropicMessage {
   role: 'user' | 'assistant';
@@ -82,10 +95,7 @@ export class AnthropicProvider extends BaseProvider {
       });
 
       if (!response.ok) {
-        const error = await response.json().catch(() => ({}));
-        throw Object.assign(new Error(error.error?.message || `Anthropic API error: ${response.status}`), {
-          status: response.status,
-        });
+        throw await this.apiError(response);
       }
 
       const data = await response.json();
@@ -119,39 +129,41 @@ export class AnthropicProvider extends BaseProvider {
         finishReason: this.mapStopReason(data.stop_reason),
         raw: data,
       };
-    });
+    }, undefined, options.signal);
   }
 
   async streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>> {
     const self = this;
     const { systemPrompt, messages } = this.extractSystemPrompt(options.messages);
     
-    return {
+    return untilFinished<StreamChunk>({
       async *[Symbol.asyncIterator]() {
-        checkModelRequest(self.modelId);
-        const response = await fetch(`${self.baseUrl}/v1/messages`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': self.apiKey,
-            'anthropic-version': '2023-06-01',
-          },
-          body: JSON.stringify({
-            model: self.modelId,
-            max_tokens: options.maxTokens || 4096,
-            system: systemPrompt,
-            messages: self.formatMessages(messages),
-            ...self.samplingParams(options),
-            tools: options.tools ? self.formatTools(options.tools) : undefined,
-            stream: true,
-          }),
-          signal: options.signal,
-        });
+        // Nothing has reached the caller yet, so a failed open can be retried.
+        const response = await self.withRetry(async () => {
+          const response = await fetch(`${self.baseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-api-key': self.apiKey,
+              'anthropic-version': '2023-06-01',
+            },
+            body: JSON.stringify({
+              model: self.modelId,
+              max_tokens: options.maxTokens || 4096,
+              system: systemPrompt,
+              messages: self.formatMessages(messages),
+              ...self.samplingParams(options),
+              tools: options.tools ? self.formatTools(options.tools) : undefined,
+              stream: true,
+            }),
+            signal: options.signal,
+          });
 
-        if (!response.ok) {
-          const error = await response.json().catch(() => ({}));
-          throw new Error(error.error?.message || `Anthropic API error: ${response.status}`);
-        }
+          if (!response.ok) {
+            throw await self.apiError(response);
+          }
+          return response;
+        }, undefined, options.signal);
 
         const reader = response.body?.getReader();
         if (!reader) throw new Error('No response body');
@@ -180,7 +192,12 @@ export class AnthropicProvider extends BaseProvider {
             try {
               const event = JSON.parse(data);
               
-              if (event.type === 'message_start') {
+              if (event.type === 'error') {
+                throw Object.assign(new Error(event.error?.message || 'Anthropic API error'), {
+                  status: STREAM_ERROR_STATUS[event.error?.type],
+                  type: event.error?.type,
+                });
+              } else if (event.type === 'message_start') {
                 inputTokens = event.message?.usage?.input_tokens ?? 0;
                 outputTokens = event.message?.usage?.output_tokens;
               } else if (event.type === 'content_block_delta') {
@@ -229,11 +246,12 @@ export class AnthropicProvider extends BaseProvider {
               }
             } catch (e) {
               // Skip malformed JSON
+              if (!(e instanceof SyntaxError)) throw e;
             }
           }
         }
       },
-    };
+    }, readStreamChunk, options.signal);
   }
 
   async generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
@@ -261,8 +279,7 @@ export class AnthropicProvider extends BaseProvider {
       });
 
       if (!response.ok) {
-        const error = await response.json().catch(() => ({}));
-        throw new Error(error.error?.message || `Anthropic API error: ${response.status}`);
+        throw await this.apiError(response);
       }
 
       const data = await response.json();
@@ -273,6 +290,8 @@ export class AnthropicProvider extends BaseProvider {
           text += block.text;
         }
       }
+
+      if (this.mapStopReason(data.stop_reason) === 'length') throw cutObjectError(text);
 
       // Extract JSON from response
       const jsonMatch = text.match(/\{[\s\S]*\}/);
@@ -296,6 +315,13 @@ export class AnthropicProvider extends BaseProvider {
         },
         raw: data,
       };
+    }, undefined, options.signal);
+  }
+
+  private async apiError(response: Response): Promise<Error> {
+    const error = await response.json().catch(() => ({}));
+    return Object.assign(new Error(error.error?.message || `Anthropic API error: ${response.status}`), {
+      status: response.status,
     });
   }
 

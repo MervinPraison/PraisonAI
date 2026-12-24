@@ -31,6 +31,13 @@ import { parseModelString, createAISDKProvider, validateProviderApiKey, getMissi
 import { toAISDKPrompt, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage } from './adapter';
 import { getAISDKVersion } from './version';
 import { checkModelRequest } from '../../../model-harness/guard';
+import {
+  cutObjectError,
+  incompleteAnswerError,
+  isDroppedConnection,
+  ModelAnswerError,
+  withPartialText,
+} from '../../answer-outcome';
 import { createStandardMiddleware, createAttributionMiddleware, composeMiddleware, type AISDKMiddleware } from './middleware';
 
 /**
@@ -268,7 +275,7 @@ export class AISDKBackend implements LLMProvider {
       // Caller cancellation is terminal — never spend a retry (and its
       // backoff) on an already-aborted request.
       if (options.signal?.aborted) {
-        throw new AISDKError('Request cancelled by caller', 'CANCELLED', false, options.signal.reason);
+        throw cancelledError(options.signal.reason);
       }
       try {
         // Create abort controller for timeout
@@ -284,6 +291,7 @@ export class AISDKBackend implements LLMProvider {
           const result = await ai.generateText(callOptions as any);
           
           clearTimeout(timeoutId);
+          if (result.finishReason === 'error') throw failedAnswerError(result.text);
           
           return fromAISDKResult({
             text: result.text,
@@ -306,7 +314,7 @@ export class AISDKBackend implements LLMProvider {
         // If the caller aborted, stop immediately (don't misclassify as a
         // retryable timeout).
         if (options.signal?.aborted) {
-          throw new AISDKError('Request cancelled by caller', 'CANCELLED', false, error);
+          throw cancelledError(error);
         }
         
         const classifiedError = classifyError(error);
@@ -364,6 +372,9 @@ export class AISDKBackend implements LLMProvider {
       callOptions.experimental_telemetry = this.config.telemetry;
     }
     
+    // The error is thrown from the stream below, so the SDK need not print it.
+    callOptions.onError = () => {};
+    
     // Create abort controller for timeout
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
@@ -380,25 +391,31 @@ export class AISDKBackend implements LLMProvider {
     // Return async iterable
     return {
       async *[Symbol.asyncIterator](): AsyncGenerator<StreamChunk, void, unknown> {
+        let accumulatedText = '';
         try {
           const result = await ai.streamText(callOptions as any);
           
-          let accumulatedText = '';
-          const toolCalls: Map<string, { id: string; name: string; args: string }> = new Map();
-          
-          for await (const chunk of result.textStream) {
-            // AI SDK streamText returns text chunks directly
-            if (typeof chunk === 'string') {
-              accumulatedText += chunk;
+          // The text stream drops errors; only the full stream carries them.
+          let finish: { finishReason?: string } | undefined;
+          for await (const part of readTextAndErrors(result)) {
+            if (part.text) {
+              accumulatedText += part.text;
               
               if (onToken) {
-                onToken(chunk);
+                onToken(part.text);
               }
               
               yield {
-                text: chunk
+                text: part.text
               };
             }
+            if (part.finish) finish = part.finish;
+          }
+          if (finish?.finishReason === 'error') throw failedAnswerError(accumulatedText);
+          // On an abort the AI SDK ends its stream quietly.
+          if (!finish || saysUnfinished(finish)) {
+            if (merged.signal.aborted) throw merged.signal.reason;
+            throw incompleteAnswerError(accumulatedText);
           }
           
           // Get final result for usage and tool calls
@@ -433,11 +450,11 @@ export class AISDKBackend implements LLMProvider {
           // In AI SDK v5+ these are promises on the stream result.
           yield {
             usage: toPraisonUsage(await finalResult.usage),
-            finishReason: await finalResult.finishReason
+            finishReason: mapFinishReasonToProvider(await finalResult.finishReason)
           };
           
         } catch (error) {
-          throw classifyError(error);
+          throw streamFailure(error, accumulatedText, options.signal, controller.signal);
         } finally {
           clearTimeout(timeoutId);
           merged.cleanup();
@@ -497,6 +514,10 @@ export class AISDKBackend implements LLMProvider {
         raw: result
       };
     } catch (error) {
+      if (options.signal?.aborted) throw cancelledError(error);
+      // NoObjectGeneratedError says why the model stopped, and holds its text.
+      const stopped = error as { finishReason?: string; text?: string } | null;
+      if (stopped?.finishReason === 'length') throw cutObjectError(stopped.text ?? '');
       throw classifyError(error);
     } finally {
       clearTimeout(timeoutId);
@@ -531,6 +552,63 @@ export function createAISDKBackend(
   return new AISDKBackend(modelString, config);
 }
 
+const cancelledError = (cause: unknown): AISDKError =>
+  new AISDKError('Request cancelled by caller', 'CANCELLED', false, cause);
+
+const failedAnswerError = (partialText = ''): AISDKError =>
+  withPartialText(
+    new AISDKError('The model stopped with an error before completing its answer', 'PROVIDER_ERROR', false),
+    partialText
+  );
+
+/** The text, errors and end of an AI SDK stream, across ai 4 (`textDelta`) to 7 (`text`). */
+async function* readTextAndErrors(
+  result: any
+): AsyncGenerator<{ text?: string; finish?: { finishReason?: string } }, void, undefined> {
+  if (!result.fullStream) {
+    for await (const text of result.textStream) yield { text };
+    yield { finish: { finishReason: await result.finishReason } };
+    return;
+  }
+  for await (const part of result.fullStream) {
+    if (part.type === 'text-delta') yield { text: part.text ?? part.textDelta };
+    else if (part.type === 'error') throw part.error;
+    else if (part.type === 'finish') yield { finish: part };
+  }
+}
+
+/**
+ * Whether a finish means that the provider never gave a reason, as when the
+ * connection closed early. ai 4 and 5 say `unknown`, ai 6 says `other` with
+ * no raw reason, and ai 7 says `interrupted`.
+ */
+function saysUnfinished(finish: { finishReason?: string; rawFinishReason?: string }): boolean {
+  return finish.finishReason === 'unknown' || finish.finishReason === 'interrupted'
+    || (finish.finishReason === 'other' && 'rawFinishReason' in finish && finish.rawFinishReason === undefined);
+}
+
+/** The error a stream ends with; it keeps the text that had already arrived. */
+function streamFailure(
+  error: unknown,
+  partialText: string,
+  callerSignal: AbortSignal | undefined,
+  timeoutSignal: AbortSignal
+): Error {
+  if (callerSignal?.aborted) return withPartialText(cancelledError(error), partialText);
+  if (timeoutSignal.aborted) {
+    return withPartialText(new AISDKError('Request timed out', 'TIMEOUT', true, error), partialText);
+  }
+  if (error instanceof ModelAnswerError) return error;
+  if (partialText && isDroppedConnection(error)) return incompleteAnswerError(partialText, error);
+  return withPartialText(classifyError(error), partialText);
+}
+
+/** The message of an error, including the plain objects providers send in a stream. */
+function errorMessage(error: any): string {
+  const message = error?.message ?? error?.error?.message;
+  return typeof message === 'string' ? message : String(error);
+}
+
 /**
  * Classify an error into an AISDKError
  */
@@ -539,7 +617,7 @@ function classifyError(error: unknown): AISDKError {
     return error;
   }
   
-  const message = error instanceof Error ? error.message : String(error);
+  const message = errorMessage(error);
   const lowerMessage = message.toLowerCase();
   
   // Check for timeout/abort
@@ -634,7 +712,7 @@ function classifyError(error: unknown): AISDKError {
   // Check for server errors (retryable)
   if (lowerMessage.includes('500') || lowerMessage.includes('502') ||
       lowerMessage.includes('503') || lowerMessage.includes('504') ||
-      lowerMessage.includes('server error')) {
+      lowerMessage.includes('server error') || lowerMessage.includes('overloaded')) {
     return new AISDKError(
       `Server error: ${message}`,
       'PROVIDER_ERROR',
