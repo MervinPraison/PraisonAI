@@ -7711,8 +7711,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _max_tool_calls = self._resolve_max_tool_calls()
                         _tool_call_count = 0
                         _calls_skipped = False
+
+                        def _add_to_round(message):
+                            # Stored once the round is complete: a tool may run another turn of this
+                            # agent, and a call without its reply is not a valid history.
+                            _round_messages.append(message)
+                            _own_messages.append(message)
+
                         while True:
                             _tool_round += 1
+                            _round_messages = []
                             # Drop any partial record for this turn before writing
                             # the authoritative tool-call assistant turn below so the
                             # store never keeps a stale partial (Issue #5407).
@@ -7723,7 +7731,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # text we just discarded (Issue #5407).
                             active_stream["after_tools"] = True
                             active_stream["text"] = ""
-                            # Add assistant message with tool calls to chat history
+                            # Add assistant message with tool calls to the round
                             assistant_message = {"role": "assistant", "content": response_text}
                             if response_reasoning:
                                 assistant_message["reasoning_content"] = "".join(response_reasoning)
@@ -7736,7 +7744,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     } for tc in tool_calls_data if tc['id']
                                 ]
                             _round_open = True
-                            _record_own(assistant_message)
+                            _add_to_round(assistant_message)
                             # Persist the assistant tool-call turn so resume replays
                             # it (Issue #3089).
                             self._persist_message(
@@ -7786,7 +7794,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                                 tool_call['function']['name'],
                                                 tool_call['id'],
                                             )
-                                            _record_own(_err_msg)
+                                            _add_to_round(_err_msg)
                                             self._persist_message(
                                                 "tool",
                                                 _err_msg["content"],
@@ -7860,10 +7868,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             tool_content = str(tool_result)
                                         if _pair:
                                             _tool_msg, _followup_msg = _pair
-                                            _record_own(_tool_msg)
+                                            _add_to_round(_tool_msg)
                                             _deferred_media_followups.append(_followup_msg)
                                         else:
-                                            _record_own({
+                                            _add_to_round({
                                                 "role": "tool",
                                                 "tool_call_id": tool_call['id'],
                                                 "content": tool_content
@@ -7879,7 +7887,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     except Exception as tool_error:
                                         logger.error(f"Tool execution error in streaming: {tool_error}")
                                         # Add error result to chat history
-                                        _record_own({
+                                        _add_to_round({
                                             "role": "tool", 
                                             "tool_call_id": tool_call['id'],
                                             "content": f"Error: {str(tool_error)}"
@@ -7894,12 +7902,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 _calls_skipped = True
                                 _limit_msg = tool_limit_message(
                                     tool_call['function']['name'], tool_call['id'], _max_tool_calls)
-                                _record_own(_limit_msg)
+                                _add_to_round(_limit_msg)
                                 self._persist_message("tool", _limit_msg["content"], tool_call_id=tool_call['id'])
 
                             # Flush deferred media follow-ups after all tool replies.
                             for _m in _deferred_media_followups:
-                                _record_own(_m)
+                                _add_to_round(_m)
+                            self._append_to_chat_history(*_round_messages)
                             _round_open = False
 
                             # Ask the model for the answer now that the tools have

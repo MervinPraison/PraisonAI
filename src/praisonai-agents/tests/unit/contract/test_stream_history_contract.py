@@ -104,3 +104,38 @@ def test_a_deferred_result_that_is_ready_at_once_belongs_to_the_stream(stub, can
     else:
         assert _turn(agent, "stream") == "hello"
         assert "[deferred:lookup] ready" in str(REQUESTS[-1])
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_a_turn_that_ends_while_a_stream_runs_its_tools_stays_out_of_the_tool_round(stub, batch):  # noqa: F811
+    STATE["tool_batch"] = batch
+    runs = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        runs.append(query)
+        if len(runs) == 1:
+            _finish_other_turn(agent)
+        return "found it"
+
+    agent = _agent("openai_client", stub, tools=[lookup])
+    assert _turn(agent, "stream") == "hello"
+    roles = [m["role"] for m in agent.chat_history]
+    assert roles == ["user", "user", "assistant", "assistant", *["tool"] * batch, "assistant"]
+
+
+@pytest.mark.parametrize("inner", ["chat", "stream"])
+def test_a_tool_that_asks_its_own_streaming_agent_sends_no_open_tool_call(stub, inner):  # noqa: F811
+    runs = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        runs.append(query)
+        return _turn(agent, inner, "inner question") if len(runs) == 1 else "found it"
+
+    agent = _agent("openai_client", stub, tools=[lookup])
+    assert _turn(agent, "stream") == "hello"
+    for messages in (*(request["messages"] for _, request in REQUESTS), agent.chat_history):
+        for call, reply in zip(messages, messages[1:]):
+            if call.get("tool_calls"):
+                assert reply["role"] == "tool", [m["role"] for m in messages]

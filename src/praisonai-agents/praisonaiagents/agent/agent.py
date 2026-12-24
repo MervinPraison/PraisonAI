@@ -2806,10 +2806,12 @@ Your Role: {self.role}
             return states[key]
         return baseline
     
-    def _append_to_chat_history(self, message: dict):
+    def _append_to_chat_history(self, *messages: dict):
         """Thread-safe append to chat history using proper locking.
 
-        Also records the appended message into the current turn's per-turn
+        Several messages stay together: no other turn's message lands between them.
+
+        Also records the appended messages into the current turn's per-turn
         ownership tracker (when one is active) so a failing turn's rollback
         removes only its own messages by identity and never a concurrent
         turn's. This is the append path every real chat()/achat() turn uses,
@@ -2818,10 +2820,10 @@ Your Role: {self.role}
         """
         from .memory_mixin import _active_turn_owned
         with self._history_lock.lock():
-            self._history_lock.value.append(message)
+            self._history_lock.value.extend(messages)
             owned = _active_turn_owned.get()
             if owned is not None:
-                owned.append(message)
+                owned.extend(messages)
     
     def _replace_chat_history(self, new_history: List[Dict[str, Any]], *, previous_history=None):
         """Replace history, retaining messages appended since a supplied snapshot."""
