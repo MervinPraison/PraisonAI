@@ -3100,13 +3100,6 @@ export class Agent {
 
     // Attachments are ephemeral: the multimodal content is sent, the plain
     // text is what history, memory and the context manager keep.
-    if (opts.attachments !== undefined && opts.attachments.length > 0 && this._useAISDKBackend) {
-      notYetHonoured(
-        'Agent.chat',
-        'attachments',
-        'They are only carried on the OpenAI-compatible path; the AI SDK transport sends text only.'
-      );
-    }
     const promptContent = await buildMultimodalPrompt(prompt, opts.attachments, {
       onWarning: (message) => { void Logger.warn(`Agent ${this.name}: ${message}`); },
     });

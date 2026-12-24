@@ -25,7 +25,10 @@ export interface AISDKSystemMessage {
 
 export interface AISDKUserMessage {
   role: 'user';
-  content: Array<{ type: 'text'; text: string }>;
+  content: Array<
+    | { type: 'text'; text: string }
+    | { type: 'image'; image: string; providerOptions?: Record<string, Record<string, unknown>> }
+  >;
 }
 
 export interface AISDKAssistantMessage {
@@ -53,6 +56,18 @@ export type AISDKMessage =
   | AISDKAssistantMessage 
   | AISDKToolMessage;
 
+/** Text, or the text and pictures of a turn with attachments (OpenAI's part format). */
+function toAISDKUserContent(content: unknown): AISDKUserMessage['content'] {
+  if (!Array.isArray(content)) return [{ type: 'text', text: (content as string) || '' }];
+  return content.map(part => part?.type === 'image_url'
+    ? {
+        type: 'image',
+        image: part.image_url.url,
+        ...(part.image_url.detail ? { providerOptions: { openai: { imageDetail: part.image_url.detail } } } : {}),
+      }
+    : part);
+}
+
 /**
  * Convert praisonai-ts messages to AI SDK prompt format
  */
@@ -68,7 +83,7 @@ export function toAISDKPrompt(messages: Message[]): AISDKMessage[] {
       case 'user':
         return {
           role: 'user' as const,
-          content: [{ type: 'text' as const, text: msg.content || '' }]
+          content: toAISDKUserContent(msg.content)
         };
         
       case 'assistant':
