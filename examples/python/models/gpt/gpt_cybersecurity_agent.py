@@ -5,7 +5,7 @@ agent = Agent(
                 "Help users understand security concepts, analyze security threats, "
                 "and provide guidance on security best practices, risk assessment, "
                 "and security architecture design.",
-    model="openai/gpt-4o-mini"
+    model="openai/gpt-6-luna"
 )
 
 response = agent.start("Hello! I'm your cybersecurity assistant. "

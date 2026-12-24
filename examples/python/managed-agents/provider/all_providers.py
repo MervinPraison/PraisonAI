@@ -22,7 +22,7 @@ async def test_provider(name, compute, extra_provision_kwargs=None):
     managed = LocalAgent(
         compute=compute,
         config=LocalAgentConfig(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             system="You are a helpful assistant. Be concise.",
             name=f"{name}Agent",
         ),

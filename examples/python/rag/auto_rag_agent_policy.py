@@ -39,7 +39,7 @@ agent = Agent(
     instructions="You are a customer service assistant.",
     knowledge=[sample_doc],
     memory={"user_id": "policy_user"},
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6-luna",
     output="minimal",
 )
 

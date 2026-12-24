@@ -16,7 +16,7 @@ datasets:
 
 agents:
   - import_path: examples.terminal_bench.praisonai_external_agent:PraisonAIExternalAgent
-    model_name: openai/gpt-4o-mini
+    model_name: openai/gpt-6-luna
     env:
       OPENAI_API_KEY: "${OPENAI_API_KEY}"
 
