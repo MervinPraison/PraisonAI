@@ -149,9 +149,11 @@ class HierarchicalSummarizer:
         files = self._collect_files(corpus_path)
         result.total_files = len(files)
         
-        # Forget this corpus's earlier build, so deleted files do not linger
-        for path in list(self._corpus_nodes(corpus_path)):
-            del self._hierarchy[path]
+        # Forget this corpus's earlier build, so deleted files do not linger. Keep
+        # nested corpora marked as loaded, or their old snapshot would be read back.
+        for path, node in self._corpus_nodes(corpus_path).items():
+            if node.level < 3:
+                del self._hierarchy[path]
         
         # Build file-level summaries (Level 1)
         for filepath in files:

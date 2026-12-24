@@ -75,3 +75,17 @@ def test_nested_corpus_and_trailing_separator(summarizer, corpora):
 
     assert _query(summarizer, docs + os.sep) == _files(docs)
     assert _query(summarizer, sub) == [os.path.join(sub, "page.md")]
+
+
+def test_parent_rebuild_is_not_undone_by_a_nested_snapshot(summarizer, tmp_path):
+    page = tmp_path / "docs" / "guide" / "intro" / "page.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("alpha")
+    guide = str(tmp_path / "docs" / "guide")
+    summarizer.build_hierarchy(guide)
+
+    page.write_text("beta")
+    summarizer.build_hierarchy(str(tmp_path / "docs"), force=True)
+
+    assert _query(summarizer, guide) == []
+    assert [r["path"] for r in summarizer.query_hierarchy("beta", guide)] == [str(page)]
