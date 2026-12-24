@@ -8,7 +8,6 @@ supporting both synchronous and asynchronous operations.
 import os
 import sys as _sys
 import base64
-import logging
 import mimetypes
 import re
 from praisonaiagents._logging import get_logger
@@ -37,7 +36,7 @@ from ..tools.call_executor import _durable_iteration_kwargs
 from .error_classifier import is_hook_failure
 from .model_providers import DEFAULT_MODEL
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # pydantic loads on first use: a plain text task never needs it, and it is a
 # large share of that task's first answer.

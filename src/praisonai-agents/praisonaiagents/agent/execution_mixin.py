@@ -7,7 +7,7 @@ and server endpoints. Extracted from agent.py for maintainability.
 
 import time
 import json
-import logging
+from praisonaiagents._logging import get_logger
 import inspect
 from functools import partial
 import os
@@ -26,7 +26,7 @@ from .turn_lock import _loop_lock, serial_aturn
 from ..hooks.middleware import work_clock, work_clock_paused
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 _PLANNING_FAILED = "planning_failed"
 _planned_turn_block = contextvars.ContextVar("praisonai_planned_turn_block", default=None)
 
