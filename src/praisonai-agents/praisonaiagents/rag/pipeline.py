@@ -157,6 +157,7 @@ class RAG:
         agent_id: Optional[str] = None,
         run_id: Optional[str] = None,
         top_k: Optional[int] = None,
+        rerank: Optional[bool] = None,
         **kwargs,
     ) -> List[Dict[str, Any]]:
         """
@@ -172,27 +173,37 @@ class RAG:
             List of search results
         """
         # top_k is per call and never written back to the shared config
+        want = self.config.top_k if top_k is None else top_k
         return search_knowledge(
             self.knowledge,
             query,
-            top_k=self.config.top_k if top_k is None else top_k,
+            # Fetch a wider pool when it is reranked; _search cuts it to top_k.
+            top_k=want * 4 if self._reranked(rerank) else want,
             min_score=self.config.min_score,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
+            rerank=rerank,
             **kwargs,
         )
     
-    def _reranked(self, rerank: bool) -> bool:
-        """Whether a reranker actually ran: the local one, or a backend
-        reranker configured on the knowledge (e.g. mem0 with rerank_model)."""
-        if not rerank:
-            return False
-        if self.reranker:
+    def _search(self, query: str, top_k: Optional[int] = None, rerank: Optional[bool] = None, **kwargs) -> List[Any]:
+        """Retrieve, then rerank; ``top_k`` and ``rerank`` apply to this call only."""
+        results = self._retrieve(query=query, top_k=top_k, rerank=rerank, **kwargs)
+        results = self._rerank(query, results, rerank=rerank)
+        return results[:self.config.top_k if top_k is None else top_k]
+    
+    def _reranked(self, rerank: Optional[bool]) -> bool:
+        """Whether a reranker runs for the caller's ``rerank`` (``None`` if
+        omitted): the local one, or a backend reranker configured on the
+        knowledge (e.g. mem0 with rerank_model), which has its own default."""
+        if self.reranker and (self.config.rerank if rerank is None else rerank):
             return True
         cfg = getattr(self.knowledge, "config", None)
         backend = cfg.get("reranker") if isinstance(cfg, dict) else None
-        return bool(isinstance(backend, dict) and backend.get("default_rerank") and backend.get("provider"))
+        if not isinstance(backend, dict) or not backend.get("provider"):
+            return False
+        return bool(backend.get("default_rerank") if rerank is None else rerank)
 
     def _rerank(
         self,
@@ -357,21 +368,18 @@ class RAG:
         # aretrieve() runs this in an executor, so concurrent calls on one RAG
         # would otherwise see (and permanently "restore") each other's values.
         eff_top_k = self.config.top_k if top_k is None else top_k
-        eff_rerank = self.config.rerank if rerank is None else rerank
         
-        # 1. Retrieve
-        results = self._retrieve(
+        # 1-2. Retrieve, then rerank (optional)
+        results = self._search(
             query=query,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
             filters=filters,
             top_k=eff_top_k,
+            rerank=rerank,
             **kwargs,
         )
-        
-        # 2. Rerank (optional)
-        results = self._rerank(query, results, rerank=eff_rerank)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -390,7 +398,7 @@ class RAG:
                 "num_results": len(results),
                 "num_citations": len(citations),
                 "retrieval_strategy": self.config.retrieval_strategy.value,
-                "reranked": self._reranked(eff_rerank),
+                "reranked": self._reranked(rerank),
                 "top_k": eff_top_k,
             },
         )
@@ -450,17 +458,14 @@ class RAG:
         """
         start_time = time.time()
         
-        # 1. Retrieve
-        results = self._retrieve(
+        # 1-2. Retrieve, then rerank (optional)
+        results = self._search(
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
             **kwargs,
         )
-        
-        # 2. Rerank (optional)
-        results = self._rerank(question, results)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -488,7 +493,7 @@ class RAG:
                 "num_results": len(results),
                 "num_citations": len(citations),
                 "retrieval_strategy": self.config.retrieval_strategy.value,
-                "reranked": self._reranked(self.config.rerank),
+                "reranked": self._reranked(kwargs.get("rerank")),
             },
         )
     
@@ -539,17 +544,16 @@ class RAG:
         Yields:
             Response tokens
         """
-        # 1. Retrieve
-        results = self._retrieve(
+        # 1-2. Retrieve, then rerank (optional)
+        results = self._search(
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
             **kwargs,
         )
-        
-        # 2. Rerank
-        results = self._rerank(question, results)
+        for option in ("top_k", "rerank"):  # for the search, not for the model
+            kwargs.pop(option, None)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -603,18 +607,17 @@ class RAG:
         """
         import asyncio
         
-        # 1. Retrieve (embedding + vector search are blocking)
+        # 1-2. Retrieve, then rerank (embedding + vector search are blocking)
         results = await asyncio.to_thread(
-            self._retrieve,
+            self._search,
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
             **kwargs,
         )
-        
-        # 2. Rerank
-        results = await asyncio.to_thread(self._rerank, question, results)
+        for option in ("top_k", "rerank"):  # for the search, not for the model
+            kwargs.pop(option, None)
         
         # 3. Build context
         context, used_results = self._build_context(results)
@@ -664,12 +667,11 @@ class RAG:
         
         Useful for retrieval-only workflows.
         """
-        results = self._retrieve(
+        results = self._search(
             query=question,
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
             **kwargs,
         )
-        results = self._rerank(question, results)
         return self._format_citations(results)
