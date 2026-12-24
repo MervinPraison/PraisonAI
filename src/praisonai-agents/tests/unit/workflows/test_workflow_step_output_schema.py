@@ -7,7 +7,7 @@ import pytest
 from pydantic import BaseModel
 
 from praisonaiagents import Agent
-from praisonaiagents.workflows import Workflow, Task, include, parallel
+from praisonaiagents.workflows import Workflow, Task, include, loop, parallel
 
 
 class _Report(BaseModel):
@@ -117,3 +117,60 @@ class TestWorkflowStepOutputSchema:
             Workflow(steps=[task]).start("go")
 
         assert json.loads((tmp_path / "report.json").read_text()) == {"title": "summary", "score": 7}
+
+
+_RECORDS = [{"name": "AI"}, {"name": "ML"}, {"name": "NLP"}]
+_NESTED = {"meta": {"lang": "en"}, "title": "T", "tags": ["x", "y"]}
+
+
+class TestJsonInsideProse:
+    """A JSON reply wrapped in prose must be parsed whole, not cut to a fragment."""
+
+    @pytest.mark.parametrize(
+        "reply, expected",
+        [
+            (f"Here are the topics:\n{json.dumps(_RECORDS)}\nDone.", _RECORDS),
+            (f"Result: {json.dumps(_NESTED)}", _NESTED),
+            ('Result: {"text": "a } b", "n": 1}', {"text": "a } b", "n": 1}),
+            ('See [1] and {topic}: {"a": 1}', {"a": 1}),
+            ('Tags: ["x", "y"].', ["x", "y"]),
+            ('Result: {"items": [{"a": 1}, {"a": 2}]}', [{"a": 1}, {"a": 2}]),
+        ],
+    )
+    def test_step_output_is_complete(self, reply, expected):
+        step = Task(
+            name="s1", agent=Agent(name="w", instructions="w"), action="w",
+            output_json={"type": "object"},
+        )
+        with patch.object(Agent, "chat", return_value=reply):
+            result = Workflow(steps=[step]).start("go")
+        assert result["output"] == expected
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            'Cut off: [{"a": 1}, {"b": 2}, {"c"',
+            'Broken: {"a": {"b": 1}, "tags": ["x", "y"],}',
+            "No JSON here [see note]",
+            pytest.param("Deep: " + "[" * 100_000, id="deeply-nested"),
+        ],
+    )
+    def test_malformed_json_is_not_reduced_to_a_fragment(self, reply):
+        from praisonaiagents.workflows.workflows import _parse_json_output
+
+        assert _parse_json_output(reply) == reply
+
+    def test_loop_runs_over_every_record(self):
+        seen = []
+
+        def collect(ctx):
+            seen.append(ctx.variables["item"])
+            return "ok"
+
+        find = Task(
+            name="find", agent=Agent(name="w", instructions="w"), action="w",
+            output_json={"type": "array"}, output_variable="found",
+        )
+        with patch.object(Agent, "chat", return_value=f"Topics: {json.dumps(_RECORDS)}"):
+            Workflow(steps=[find, loop(collect, over="found")]).start("go")
+        assert seen == _RECORDS

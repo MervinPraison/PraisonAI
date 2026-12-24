@@ -325,6 +325,33 @@ def _step_output_text(step: Any, output: Any) -> str:
     return json.dumps(output, ensure_ascii=False, default=str)
 
 
+def _find_embedded_json(text: str) -> Any:
+    """Return the first complete JSON value holding an object in ``text``.
+
+    Falls back to the first non-empty plain list, so a citation such as ``[1]``
+    does not win over the real payload. Malformed JSON is skipped as a whole
+    rather than searched for inner fragments.
+    """
+    decoder = json.JSONDecoder()
+    first_list = None
+    bracket = re.compile(r"[{\[]")
+    match = bracket.search(text)
+    while match:
+        start = match.start()
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError as e:
+            end = max(e.pos, start + 1)
+        except RecursionError:
+            break
+        else:
+            if value and (isinstance(value, dict) or any(isinstance(v, dict) for v in value)):
+                return value
+            first_list = first_list or value or None
+        match = bracket.search(text, end)
+    return first_list
+
+
 def _parse_json_output(output: Any, step_name: str = "step") -> Any:
     """
     Parse JSON from LLM output if it's a string.
@@ -365,17 +392,9 @@ def _parse_json_output(output: Any, step_name: str = "step") -> Any:
             pass
     
     # Try finding JSON object/array in text
-    # Look for {...} or [...]
-    for pattern in [r'(\{[^}]+\})', r'(\[[^\]]+\])']:
-        match = re.search(pattern, output)
-        if match:
-            try:
-                parsed = json.loads(match.group(1))
-                if isinstance(parsed, dict):
-                    parsed = _extract_from_schema_echo(parsed)
-                return parsed
-            except json.JSONDecodeError:
-                continue
+    embedded = _find_embedded_json(output)
+    if embedded is not None:
+        return _extract_from_schema_echo(embedded) if isinstance(embedded, dict) else embedded
     
     # Return original if can't parse
     logger.debug(f"Could not parse JSON from step '{step_name}' output")
