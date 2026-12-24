@@ -423,7 +423,7 @@ pub struct FailoverManager {
     pub config: FailoverConfig,
     /// Registered profiles
     profiles: Vec<AuthProfile>,
-    /// Successes so far, for taking turns
+    /// Turns so far: successes, and requests that no other profile could answer
     current_index: usize,
     /// Failover callbacks. Shared, so that they can be called without a lock.
     callbacks: Vec<SharedCallback>,
@@ -555,10 +555,15 @@ impl FailoverManager {
 
     /// Mark a profile as successful.
     pub fn mark_success(&mut self, profile_name: &str) {
-        self.current_index = self.current_index.wrapping_add(1);
+        self.end_turn();
         if let Some(profile) = self.get_profile_mut(profile_name) {
             profile.recover();
         }
+    }
+
+    /// With `rotate_on_success`, the next request goes to the next profile.
+    fn end_turn(&mut self) {
+        self.current_index = self.current_index.wrapping_add(1);
     }
 
     /// Register a callback for failover events.

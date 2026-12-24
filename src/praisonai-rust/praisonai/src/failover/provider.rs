@@ -254,6 +254,8 @@ impl FailoverProvider {
                     Err(error) => error,
                 };
                 if !is_worth_switching(&error) {
+                    // Or one that refuses would keep its turn for good.
+                    lock(&self.manager).end_turn();
                     return Err(all_failed(failed, name, error));
                 }
                 note_failure(&self.manager, &name, &error);
@@ -446,7 +448,8 @@ impl LlmProvider for FailoverProvider {
         Ok(Box::pin(events.inspect(move |event| match event {
             Ok(LlmEvent::Completed(_)) => note_success(&manager, &name, started),
             Err(error) if is_worth_switching(error) => note_failure(&manager, &name, error),
-            _ => {}
+            Err(_) => lock(&manager).end_turn(),
+            Ok(_) => {}
         })))
     }
 
@@ -838,6 +841,15 @@ mod tests {
         off.status = ProviderStatus::Disabled;
         assert!(build(off).is_err());
         assert!(build(AuthProfile::new("a", "OpenAI", "k")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_ends_the_turn() {
+        let (pool, mocks) = pool(2, one_pass().rotate_on_success(true));
+        mocks[0].add_error(failure(ContentFilter));
+        assert!(ask(&pool).await.is_err());
+        ask(&pool).await.unwrap();
+        assert_eq!(calls(&mocks), [1, 1]);
     }
 
     #[test]

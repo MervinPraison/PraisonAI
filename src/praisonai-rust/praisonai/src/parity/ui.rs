@@ -459,8 +459,12 @@ impl AGUIEvent {
     pub fn with(mut self, field: impl Into<String>, value: impl Into<serde_json::Value>) -> Self {
         let (field, value) = (field.into(), value.into());
         // It has a field of its own, and JSON must not hold a name twice.
-        if let ("runId", Some(run_id)) = (field.as_str(), value.as_str()) {
-            self.run_id = Some(run_id.to_string());
+        if field == "runId" {
+            self.run_id = match value {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(run_id) => Some(run_id),
+                other => Some(other.to_string()),
+            };
             return self;
         }
         let mut fields = match self.data.take() {
