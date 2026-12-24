@@ -524,6 +524,8 @@ def accumulate_session_usage(
     session_id: str,
     model: Optional[str] = None,
     project_path: Optional[str] = None,
+    *,
+    agent_saves_totals: bool = True,
 ) -> Dict[str, Any]:
     """Accumulate the global token collector's usage into a session record.
 
@@ -533,6 +535,9 @@ def accumulate_session_usage(
     ``usage`` metadata so cumulative ``cost``/``tokens`` survive resume
     (Issue #2421). Also mirrors flat ``total_tokens``/``cost`` fields that
     ``list_sessions`` already surfaces.
+
+    Pass ``agent_saves_totals=False`` when the run's agents do not write their
+    own totals to this session, as in YAML runs: earlier totals are then real.
 
     Best-effort: any failure leaves the session untouched and returns the
     current (possibly unchanged) totals.
@@ -585,7 +590,11 @@ def accumulate_session_usage(
     has_usage_record = any(
         current[key] for key in ("input_tokens", "output_tokens", "requests")
     )
-    if not has_usage_record and current["total_tokens"] <= run_total:
+    if (
+        agent_saves_totals
+        and not has_usage_record
+        and current["total_tokens"] <= run_total
+    ):
         delta_cost = max(delta_cost, current["cost"])
         current = _empty_usage()
 
@@ -864,6 +873,8 @@ def _title_saved_session(session_dir: str, session_id: str, llm_model: str) -> N
     """Entry point of the background process."""
     from praisonaiagents.session.store import DefaultSessionStore
 
+    if not os.path.isdir(session_dir):
+        return  # removed meanwhile; opening the store would create it again
     store = DefaultSessionStore(session_dir=session_dir)
     user_msg, assistant_msg = _first_exchange(store.get_chat_history(session_id))
     if user_msg and assistant_msg:
@@ -882,18 +893,26 @@ def _save_generated_title(store, session_id: str, title: str) -> bool:
         current = (metadata or {}).get("title")
         return isinstance(current, str) and bool(current.strip())
 
+    if not store.session_exists(session_id):
+        return False
     modify = getattr(store, "_modify_session_locked", None)
     if callable(modify):
         def _apply(session):
-            # A deleted session loads as an empty one.
+            # A session deleted just now loads as an empty one.
             if not session.messages or _is_named(session.metadata):
                 return False
             session.metadata["title"] = title
 
-        return bool(modify(session_id, _apply, error_label="save generated title"))
+        # Naming a session is not using it: keep its place in ``--continue``
+        # order, and leave trimming its history to the store that owns it.
+        try:
+            return bool(modify(
+                session_id, _apply, error_label="save generated title",
+                apply_retention=False, touch=False,
+            ))
+        except TypeError:
+            pass  # a store from an older praisonaiagents, without these options
 
-    if not store.session_exists(session_id):
-        return False
     if _is_named(getattr(store.get_session(session_id), "metadata", None)):
         return False
     return bool(store.rename_session(session_id, title))

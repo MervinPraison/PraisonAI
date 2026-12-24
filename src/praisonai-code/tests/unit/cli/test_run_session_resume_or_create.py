@@ -168,13 +168,18 @@ def test_yaml_fork_uses_only_an_existing_session(env, monkeypatch, tmp_path, exi
     monkeypatch.setattr(
         HierarchicalSessionStore, "fork_session", lambda self, sid: forks.append(sid) or "child"
     )
-    monkeypatch.setattr(run_cmd, "_record_session_usage", lambda *args: None)
+    recorded = []
+    monkeypatch.setattr(
+        run_cmd, "_record_session_usage", lambda *args, **kwargs: recorded.append(kwargs)
+    )
     result = CliRunner().invoke(run_cmd.app, ["--no-checkpoint", "--fork", str(agents)])
 
     if exists:
         assert result.exit_code == 0, result.output
         assert forks == ["job"]
         assert executed == ["child"]
+        # YAML agents never write their own totals to the session.
+        assert recorded == [{"agent_saves_totals": False}]
     else:
         assert result.exit_code != 0, result.output
         assert "Session not found: job" in result.output

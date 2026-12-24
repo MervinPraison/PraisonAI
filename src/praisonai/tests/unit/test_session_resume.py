@@ -217,6 +217,18 @@ def test_accumulate_keeps_earlier_flat_totals(temp_project_store, reset_collecto
     assert usage["cost"] == pytest.approx(0.5 + price, abs=2e-6)
 
 
+def test_accumulate_adds_a_yaml_run_to_earlier_flat_totals(temp_project_store, reset_collector):
+    """YAML agents write no totals, so a small earlier one is not this run."""
+    from praisonai.cli.state.project_sessions import accumulate_session_usage
+
+    temp_project_store.add_user_message("u7", "hi")
+    temp_project_store.update_session_metadata("u7", total_tokens=100, cost=0.5)
+    _track(1000, 10)
+    usage = accumulate_session_usage("u7", model="gpt-4o-mini", agent_saves_totals=False)
+    assert usage["total_tokens"] == 1110
+    assert usage["cost"] > 0.5
+
+
 def test_rehydrate_restores_usage(temp_project_store, reset_collector):
     from praisonai.cli.session.resume import rehydrate_session
     from praisonai.cli.state.project_sessions import accumulate_session_usage

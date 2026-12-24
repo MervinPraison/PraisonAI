@@ -154,7 +154,7 @@ def test_run_command_invokes_auto_title(project, monkeypatch):
 
     monkeypatch.setattr(
         project_sessions, "accumulate_session_usage",
-        lambda session_id, model=None: {"total_tokens": 0},
+        lambda session_id, model=None, **k: {"total_tokens": 0},
     )
     monkeypatch.setattr(
         project_sessions, "maybe_auto_title_session",
@@ -311,3 +311,165 @@ def test_detached_python_keeps_relative_pythonpath_entries(tmp_path, monkeypatch
     assert seen["env"]["PYTHONPATH"].split(os.pathsep) == [
         str(tmp_path / "src"), str(tmp_path / "lib")
     ]
+
+
+def _capture_spawn(monkeypatch):
+    from praisonai_code.cli.utils import detached
+
+    calls = []
+    monkeypatch.setattr(
+        detached, "spawn_detached_python",
+        lambda code, *args, **kwargs: calls.append(args) or True,
+    )
+    return calls
+
+
+def test_run_command_titles_in_the_background(project, monkeypatch):
+    from praisonai_code.cli.commands import run as run_cmd
+
+    calls = _capture_spawn(monkeypatch)
+    _store("sess-run", ["hi", "hello"])
+    run_cmd._record_session_usage("sess-run", "gpt-4o-mini", None, suppress_info=True)
+    assert [args[1] for args in calls] == ["sess-run"]
+
+
+def test_background_title_uses_the_small_model_and_an_absolute_folder(project, monkeypatch):
+    from pathlib import Path
+    from praisonai_code.cli.state import project_sessions
+    from praisonaiagents.config import loader
+    import praisonaiagents.session.title as title_mod
+
+    monkeypatch.setattr("praisonaiagents.paths.get_sessions_dir", lambda: Path("rel"))
+    monkeypatch.setattr(loader, "get_small_model", lambda **k: "small")
+    calls = _capture_spawn(monkeypatch)
+    _store("sess-small", ["hi", "hello"])
+    project_sessions.maybe_auto_title_session("sess-small", background=True)
+    ((session_dir, session_id, model),) = calls
+    assert os.path.isabs(session_dir) and model == "small"
+
+    seen = {}
+
+    async def _fake(*a, **k):
+        seen.update(k)
+        return "T"
+
+    monkeypatch.setattr(title_mod, "generate_title_async", _fake)
+    project_sessions._title_saved_session(session_dir, session_id, model)
+    assert seen["llm_model"] == "small"
+
+
+def test_background_title_does_not_apply_its_own_retention(project, monkeypatch):
+    from praisonai_code.cli.state import project_sessions
+    from praisonaiagents.session.store import DefaultSessionStore
+    import praisonaiagents.session.title as title_mod
+
+    async def _fake(*a, **k):
+        return "T"
+
+    monkeypatch.setattr(title_mod, "generate_title_async", _fake)
+    folder = str(project / "kept")
+    store = DefaultSessionStore(session_dir=folder, retention="keep_all")
+    store.set_chat_history("s", [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(130)
+    ])
+    project_sessions._title_saved_session(folder, "s", "")
+    fresh = DefaultSessionStore(session_dir=folder, retention="keep_all").get_session("s")
+    assert fresh.metadata["title"] == "T" and len(fresh.messages) == 130
+
+
+def test_background_title_keeps_the_last_used_session_last(project, monkeypatch):
+    """``--continue`` must not jump to a session only because its name landed."""
+    from praisonai_code.cli.state import project_sessions
+    import praisonaiagents.session.title as title_mod
+
+    async def _fake(*a, **k):
+        return "T"
+
+    monkeypatch.setattr(title_mod, "generate_title_async", _fake)
+    store = _store("sess-a", ["hi", "hello"])
+    _store("sess-b", ["hi", "hello"])
+    project_sessions._title_saved_session(str(store.session_dir), "sess-a", "")
+
+    fresh = project_sessions.get_project_session_store()
+    assert fresh.get_session("sess-a").metadata["title"] == "T"
+    last = project_sessions.find_last_session()
+    assert (last if isinstance(last, str) else last["session_id"]) == "sess-b"
+
+
+def test_title_is_saved_by_a_store_without_the_newer_options(project, monkeypatch):
+    from praisonai_code.cli.state import project_sessions
+
+    store = _store("sess-old", ["hi", "hello"])
+    real = store._modify_session_locked
+
+    def _old(session_id, mutator, *, error_label="", apply_retention=True):
+        return real(session_id, mutator, error_label=error_label)
+
+    monkeypatch.setattr(store, "_modify_session_locked", _old)
+    assert project_sessions._save_generated_title(store, "sess-old", "T")
+    assert store.get_session("sess-old").metadata["title"] == "T"
+
+
+def test_background_title_does_not_bring_back_a_removed_folder(project):
+    from praisonai_code.cli.state import project_sessions
+
+    gone = project / "gone"
+    project_sessions._title_saved_session(str(gone), "s", "")
+    assert not gone.exists()
+
+
+def test_detached_python_ignores_a_dotenv_the_caller_never_read(tmp_path):
+    """litellm would load the first ``.env`` above the session folder."""
+    pytest.importorskip("litellm")
+    from praisonai_code.cli.utils.detached import spawn_detached_python
+
+    (tmp_path / ".env").write_text("PRAISON_TEST_STRAY=1\n")
+    folder = tmp_path / "sessions"
+    folder.mkdir()
+    out = tmp_path / "out"
+    assert spawn_detached_python(
+        "import os, litellm; p = sys.argv[1]; "
+        "open(p + '.tmp', 'w').write(str(os.environ.get('PRAISON_TEST_STRAY'))); "
+        "os.replace(p + '.tmp', p)",
+        str(out), cwd=str(folder),
+    )
+    assert _wait_for(out) == "None"
+
+
+@pytest.mark.parametrize("name", ["json", "linecache"])
+def test_detached_python_does_not_import_from_the_working_directory(tmp_path, name):
+    """Python 3.13 imports ``linecache`` before the first line of ``-c`` runs."""
+    from praisonai_code.cli.utils.detached import spawn_detached_python
+
+    planted = tmp_path / "planted"
+    (tmp_path / f"{name}.py").write_text(f"open({str(planted)!r}, 'w').close()\n")
+    out = tmp_path / "out"
+    assert spawn_detached_python(
+        f"import os, {name}; p = sys.argv[1]; "
+        "open(p + '.tmp', 'w').write('done'); os.replace(p + '.tmp', p)",
+        str(out), cwd=str(tmp_path),
+    )
+    assert _wait_for(out) == "done"
+    assert not planted.exists()
+
+
+def test_detached_python_reports_a_failed_start(monkeypatch):
+    from praisonai_code.cli.utils import detached
+
+    def _fail(*a, **k):
+        raise OSError("no processes left")
+
+    monkeypatch.setattr(detached.subprocess, "Popen", _fail)
+    assert detached.spawn_detached_python("pass") is False
+    monkeypatch.setattr(detached.sys, "executable", "")
+    assert detached.spawn_detached_python("pass") is False
+
+
+def _wait_for(path, seconds=60):
+    import time
+
+    deadline = time.monotonic() + seconds
+    while not path.exists():
+        assert time.monotonic() < deadline, f"{path} was not written"
+        time.sleep(0.05)
+    return path.read_text()

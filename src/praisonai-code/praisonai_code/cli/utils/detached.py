@@ -6,7 +6,9 @@ import sys
 from typing import Optional
 
 # ``python -c`` puts the working directory first on sys.path, where a user's
-# own ``json.py`` would shadow the standard library.
+# own ``json.py`` would shadow the standard library. ``-P`` stops that before
+# Python's own start-up imports; 3.10 lacks it and drops the entry instead.
+_SAFE_PATH = ["-P"] if sys.version_info >= (3, 11) else []
 _DROP_CWD = "import sys; sys.path[:1] == [''] and sys.path.pop(0); "
 
 
@@ -24,10 +26,13 @@ def spawn_detached_python(code: str, *args: str, cwd: Optional[str] = None) -> b
     if os.name == "posix":
         kwargs["start_new_session"] = True
     else:  # pragma: no cover - Windows-only detach flags
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-            subprocess, "DETACHED_PROCESS", 0
-        )
+        # Not with DETACHED_PROCESS: Windows then ignores this flag, and a venv's
+        # python.exe launcher would open a console window for the real Python.
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     env = dict(os.environ)
+    # Otherwise litellm loads the first ``.env`` above ``cwd``, which the
+    # caller never read and which can point its API key at another server.
+    env["LITELLM_MODE"] = "PRODUCTION"
     if cwd and env.get("PYTHONPATH"):
         # Relative entries would point into ``cwd`` instead of this directory.
         env["PYTHONPATH"] = os.pathsep.join(
@@ -36,7 +41,7 @@ def spawn_detached_python(code: str, *args: str, cwd: Optional[str] = None) -> b
         )
     try:
         subprocess.Popen(
-            [sys.executable, "-c", _DROP_CWD + code, *args],
+            [sys.executable, *_SAFE_PATH, "-c", _DROP_CWD + code, *args],
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,

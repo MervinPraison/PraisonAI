@@ -580,10 +580,16 @@ class FileLock:
                             )
                             _WARNED_NO_FCNTL = True
                 return True
-            except (IOError, OSError, BlockingIOError):
+            except (IOError, OSError, BlockingIOError) as e:
                 if self._lock_file:
                     self._lock_file.close()
                     self._lock_file = None
+
+                # Waiting cannot fix a lock file we may not open. On Windows
+                # the same error also means "held by another process".
+                if isinstance(e, PermissionError) and sys.platform != "win32":
+                    logger.warning(f"Cannot open lock for {self.filepath}: {e}")
+                    return False
                 
                 if time.time() - start_time > self.timeout:
                     logger.warning(f"Failed to acquire lock for {self.filepath} after {self.timeout}s")
@@ -1496,8 +1502,13 @@ class DefaultSessionStore:
         *,
         error_label: str = "modify session",
         apply_retention: bool = True,
+        touch: bool = True,
     ) -> bool:
-        """Apply mutator under FileLock. An explicit False declines the write."""
+        """Apply mutator under FileLock. An explicit False declines the write.
+
+        ``touch=False`` keeps ``updated_at``, for housekeeping writes that must
+        not make the session look like the last one used.
+        """
         filepath = self._get_session_path(session_id)
 
         with FileLock(filepath, self.lock_timeout):
@@ -1510,7 +1521,8 @@ class DefaultSessionStore:
                 return False
             if mutator(session) is False:
                 return False
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            if touch:
+                session.updated_at = datetime.now(timezone.utc).isoformat()
 
             if apply_retention:
                 self._enforce_window(session)
@@ -2188,10 +2200,11 @@ class DefaultSessionStore:
         """Delete a session completely."""
         filepath = self._get_session_path(session_id)
         
-        with self._lock:
-            if session_id in self._cache:
-                del self._cache[session_id]
-        
+        if not os.path.exists(filepath):
+            with self._lock:
+                self._cache.pop(session_id, None)
+            return True
+
         try:
             # Under the writers' lock, so one that already read the session
             # cannot save it back after the delete.
