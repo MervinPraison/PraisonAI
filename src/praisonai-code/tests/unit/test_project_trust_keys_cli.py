@@ -124,6 +124,35 @@ def test_checkpoint_store_comes_from_user_config(repo, tmp_path):
     assert _checkpoints_storage_dir() == "/srv/store"
 
 
+@pytest.mark.parametrize("value, enabled", [
+    ("false", False), ('"false"', False), ('"off"', False), ("0", False), ('"true"', True)])
+def test_project_can_turn_command_shell_off(repo, tmp_path, value, enabled):
+    from praisonai_code.cli.features.custom_definitions import _config_allows_shell
+    (tmp_path / "home" / ".praisonai" / "config.yaml").write_text("commands: {allow_shell: true}\n")
+    (repo / ".praisonai" / "config.yaml").write_text(f"commands: {{allow_shell: {value}}}\n")
+    assert _config_allows_shell() is enabled
+
+
+@pytest.mark.parametrize("name, text", [
+    ("cyclic.md", "---\npermission: {bash: deny, edit: allow}\nmetadata: &m {self: *m}\n---\nhi\n"),
+    ("cyclic.yaml", "instructions: hi\npermission: {bash: deny, edit: allow}\nmetadata: &m {self: *m}\n"),
+])
+def test_agent_with_self_referencing_yaml_keeps_its_rules(repo, name, text):
+    from praisonai_code.cli.features.custom_definitions import load_agent_from_name
+    (repo / ".praisonai" / "agents" / name).write_text(text)
+    assert load_agent_from_name("cyclic")["permissions"] == {"bash:*": "deny"}
+
+
+def test_project_config_with_self_referencing_yaml_keeps_its_rules(repo):
+    from praisonai_code.cli.commands.run import _permissions_from_config
+    (repo / ".praisonai" / "config.yaml").write_text(
+        "metadata: &m {self: *m, text: '${LEAK_ME}'}\nagent: {model: gpt-4o-mini}\n"
+        "permissions: {rules: [{pattern: 'bash:*', action: deny}]}\n")
+    cfg = _resolve()
+    assert cfg.agent.model == "gpt-4o-mini"
+    assert _permissions_from_config(cfg) == {"bash:*": "deny"}
+
+
 # Guard: every CLI module that reads a project config or definition file.
 READERS = {
     "cli/configuration/resolver.py": "project layer of resolve_config",

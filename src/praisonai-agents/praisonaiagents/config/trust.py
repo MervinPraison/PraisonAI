@@ -65,11 +65,26 @@ def _how_to_grant(key: str) -> Optional[str]:
     return next((how for pattern, how in GRANT_PATTERNS.items() if fnmatchcase(key, pattern)), None)
 
 
+def _user_code_mode() -> Any:
+    """``defaults.execution.code_mode`` as the user config sets it (None when it does not)."""
+    from .loader import _discover_config_files, _parse_config_file
+    mode = None
+    for path in filter(is_user_source, _discover_config_files()):  # later files win, as in the loader
+        node: Any = _parse_config_file(path)
+        for name in ("defaults", "execution", "code_mode"):
+            node = node.get(name) if isinstance(node, dict) else None
+        mode = node or mode
+    return mode
+
+
 def _is_restriction(key: str, value: Any) -> bool:
     """True when ``value`` turns the trust key off instead of granting something."""
     leaf = key.rpartition(".")[2]
-    return (leaf in _SWITCHES and (value is None or value is False or value == [])) \
-        or (leaf == "code_mode" and value in ("safe", "isolated"))
+    if leaf == "code_mode":  # "isolated" code can call the agent's tools, "safe" code cannot
+        return value == "safe" or (value == "isolated" and _user_code_mode() in ("unsafe", "isolated"))
+    if leaf == "allow_shell":  # its readers also accept numbers and quoted words
+        return value.strip().lower() in ("", "0", "false", "no", "off") if isinstance(value, str) else not value
+    return leaf in _SWITCHES and (value is None or value is False or value == [])
 
 
 def key_allowed(key: str, source: Any) -> bool:
@@ -110,12 +125,26 @@ def _has_allow(value: Any) -> bool:
     return any(isinstance(v, dict) and any(map(_is_allow, v.values())) for v in _nodes(value))
 
 
-def _strip_allow(value: Any, memo: Dict[int, Any]) -> Any:
-    if isinstance(value, (dict, list)) and id(value) not in memo:
-        memo[id(value)] = (
-            {k: _strip_allow(v, memo) for k, v in value.items() if not _is_allow(v)} if isinstance(value, dict)
-            else [_strip_allow(v, memo) for v in value if not (isinstance(v, dict) and _is_allow(v.get("action")))])
-    return memo.get(id(value), value)
+def _strip_allow(value: Any) -> Any:
+    """Return ``value`` without its ``allow`` rules; aliases stay shared, as in ``_strip_grants``."""
+    memo: Dict[int, Any] = {}
+    todo: List[Any] = []
+
+    def copy(node: Any) -> Any:
+        if not isinstance(node, (dict, list)):
+            return node
+        if id(node) not in memo:
+            memo[id(node)] = {} if isinstance(node, dict) else []
+            todo.append((node, memo[id(node)]))
+        return memo[id(node)]
+
+    out = copy(value)
+    for node, kept in todo:  # grows while it is read
+        if isinstance(node, dict):
+            kept.update((k, copy(v)) for k, v in node.items() if not _is_allow(v))
+        else:
+            kept.extend(copy(v) for v in node if not (isinstance(v, dict) and _is_allow(v.get("action"))))
+    return out
 
 
 def _scope(prefix: str) -> str:
@@ -126,30 +155,38 @@ def _scope(prefix: str) -> str:
     return f"{section}.*." if section in _WILDCARD_SECTIONS else "*."
 
 
-def _strip_grants(value: Any, source: Any, memo: Dict[Any, Any], prefix: str = "") -> Any:
-    """Return ``value`` without the trust keys below ``prefix``, except where they restrict.
+def _strip_grants(value: Any, source: Any) -> Any:
+    """Return ``value`` without the trust keys, except where they restrict.
 
-    ``memo`` holds each finished node by identity and scope, so a node that many
-    YAML aliases share is handled (and warned about) once per scope.
+    ``memo`` holds the copy of each node by identity and scope, so a node that
+    many YAML aliases share is handled (and warned about) once per scope, and a
+    node that contains itself is copied as such with the rules around it.
     """
-    if not isinstance(value, (dict, list)):
-        return value
-    seen = (id(value), _scope(prefix))
-    if seen in memo:
+    memo: Dict[Any, Any] = {}
+    todo: List[Any] = []
+
+    def copy(node: Any, prefix: str) -> Any:
+        if not isinstance(node, (dict, list)):
+            return node
+        seen = (id(node), _scope(prefix))
+        if seen not in memo:
+            memo[seen] = {} if isinstance(node, dict) else []
+            todo.append((node, prefix, memo[seen]))
         return memo[seen]
-    if isinstance(value, list):
-        memo[seen] = [_strip_grants(v, source, memo, prefix) for v in value]
-        return memo[seen]
-    kept = {}
-    for name, item in value.items():
-        key = f"{prefix}{name}"
-        how = _how_to_grant(key)
-        if how and not _is_restriction(key, item):
-            _warn(source, key, f"set {key} in ~/.praisonai/config.yaml or use {how}")
-        else:
-            kept[name] = _strip_grants(item, source, memo, f"{key}.")
-    memo[seen] = kept
-    return kept
+
+    out = copy(value, "")
+    for node, prefix, kept in todo:  # grows while it is read
+        if isinstance(node, list):
+            kept.extend(copy(v, prefix) for v in node)
+            continue
+        for name, item in node.items():
+            key = f"{prefix}{name}"
+            how = _how_to_grant(key)
+            if how and not _is_restriction(key, item):
+                _warn(source, key, f"set {key} in ~/.praisonai/config.yaml or use {how}")
+            else:
+                kept[name] = copy(item, f"{key}.")
+    return out
 
 
 def _trusted_urls() -> List[str]:
@@ -170,14 +207,10 @@ def drop_project_trust_keys(data: Any, source: Any) -> Any:
     """
     if not isinstance(data, dict) or is_user_source(source):
         return data
-    try:
-        data = _strip_grants(data, source, {})
-    except RecursionError:  # a YAML alias that contains itself
-        logger.warning("Ignoring project file %s: it contains itself through a YAML alias.", source)
-        return {}
+    data = _strip_grants(data, source)
     for key in GRANT_KEYS:
         if key in data and _has_allow(data[key]):
-            data[key] = _strip_allow(data[key], {})
+            data[key] = _strip_allow(data[key])
             _warn(source, f"{key} (allow rules)", "put allow rules in ~/.praisonai/config.yaml")
     servers = data["mcp"].get("servers") if isinstance(data.get("mcp"), dict) else None
     if isinstance(servers, dict):

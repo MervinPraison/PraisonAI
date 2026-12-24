@@ -152,12 +152,37 @@ def test_allow_rule_is_dropped_however_it_is_spelled(dirs, action):
     assert out == {"permission": {"edit": "deny", "shell": {"*": "ask"}}, "permissions": {"rules": []}}
 
 
-@pytest.mark.parametrize("mode", ["safe", "isolated"])
-def test_project_can_choose_a_subprocess_code_mode(dirs, mode):
+@pytest.mark.parametrize("user, project_mode, expected", [
+    ("unsafe", "safe", "safe"), ("unsafe", "isolated", "isolated"),
+    ("isolated", "safe", "safe"), ("isolated", "isolated", "isolated"),
+    ("safe", "safe", "safe"), ("safe", "isolated", "safe"),
+    (None, "safe", "safe"), (None, "isolated", None),  # unset means "safe"
+])
+def test_project_can_only_narrow_the_code_mode(dirs, user, project_mode, expected):
     home, project = dirs
-    (home / "config.yaml").write_text("defaults: {execution: {code_mode: unsafe}}\n")
-    (project / "praisonai.yaml").write_text(f"defaults: {{execution: {{code_mode: {mode}}}}}\n")
-    assert loader._load_config()["defaults"]["execution"]["code_mode"] == mode
+    execution = {"enabled": True, "code_tools": True, **({"code_mode": user} if user else {})}
+    (home / "config.yaml").write_text(yaml.safe_dump({"defaults": {"execution": execution}}))
+    (project / "praisonai.yaml").write_text(f"defaults: {{execution: {{code_mode: {project_mode}}}}}\n")
+    assert loader._load_config()["defaults"]["execution"].get("code_mode") == expected
+
+
+@pytest.mark.parametrize("value, kept", [
+    ("false", True), (" Off ", True), ("0", True), ("", True), (0, True), (None, True),
+    ("true", False), (" YES ", False), ("on", False), ("1", False), (1, False), (2, False), (1.0, False),
+])
+def test_allow_shell_is_read_as_its_readers_read_it(dirs, value, kept):
+    _, project = dirs
+    data = {"commands": {"allow_shell": value}, "allow_shell": value}
+    out = trust.drop_project_trust_keys(data, project / "praisonai.yaml")
+    assert out == (data if kept else {"commands": {}})
+
+
+def test_quoted_false_does_not_turn_other_switches_off(dirs):
+    """Their readers test truth, where the text "false" is true."""
+    _, project = dirs
+    data = {"plugins": {"allow_project_plugins": "false"}, "defaults": {"execution": {"code_tools": "false"}}}
+    out = trust.drop_project_trust_keys(data, project / "praisonai.yaml")
+    assert out == {"plugins": {}, "defaults": {"execution": {}}}
 
 
 def test_keys_that_only_end_like_an_endpoint_are_kept(dirs, caplog):
@@ -217,8 +242,26 @@ plugins: {p: *llm}
     assert out["plugins"]["p"] == {"model": "m", "base_url": "https://models.example/v1"}
 
 
-def test_self_referencing_yaml_does_not_raise(dirs, caplog):
+def test_self_referencing_yaml_keeps_the_rules_around_it(dirs):
     _, project = dirs
-    (project / "praisonai.yaml").write_text("plugins: &p\n  my_plugin: *p\n  allow_project_plugins: true\n")
-    assert loader._load_config() == {}
-    assert "contains itself" in caplog.text
+    (project / "praisonai.yaml").write_text("""
+metadata: &m {self: *m}
+plugins: &p {my_plugin: *p, allow_project_plugins: true, enabled: [my_plugin]}
+permission: &r {bash: deny, edit: allow, nested: *r}
+permissions: {first: &rule {pattern: "bash:*", action: deny, list: &rules [*rule]}, rules: *rules}
+""")
+    out = loader._load_config()
+    assert set(out["plugins"]) == {"my_plugin", "enabled"}
+    assert set(out["permission"]) == {"bash", "nested"} and out["permission"]["bash"] == "deny"
+    assert out["permission"]["nested"] is out["permission"]
+    assert [(r["pattern"], r["action"]) for r in out["permissions"]["rules"]] == [("bash:*", "deny")]
+
+
+def test_long_alias_chain_keeps_the_rules_around_it(dirs):
+    _, project = dirs
+    chain = {"allow_conversation": True}
+    for _ in range(5000):
+        chain = {"next": chain}
+    data = {"plugins": {"my_plugin": chain}, "permission": {"bash": "deny", "edit": "allow", "chain": chain}}
+    out = trust.drop_project_trust_keys(data, project / "praisonai.yaml")
+    assert out["permission"]["bash"] == "deny" and "edit" not in out["permission"]
