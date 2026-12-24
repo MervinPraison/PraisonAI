@@ -248,6 +248,8 @@ class PluginManager:
         # Per-plugin option maps sourced from the unified project config,
         # delivered to each plugin's on_config hook. {plugin_name: options}.
         self._plugin_options: Dict[str, Dict[str, Any]] = {}
+        # True once options were set, so an empty map counts as "no grants".
+        self._options_set = False
         # Conversation hooks each plugin's options grant: {plugin_name: {hook}}.
         self._option_surfaces: Dict[str, frozenset] = {}
         # Blocked conversation hooks already warned about: {plugin_name: {hook}}.
@@ -505,6 +507,7 @@ class PluginManager:
                 new_options = {**self._plugin_options, **new_options}
                 new_surfaces = {**self._option_surfaces, **new_surfaces}
             self._plugin_options = new_options
+            self._options_set = True
             self._option_surfaces = new_surfaces
             self._ungranted_hooks.clear()
             # The Agent runs already-wired hooks without rechecking grants, so

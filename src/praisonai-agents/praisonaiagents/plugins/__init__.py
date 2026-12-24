@@ -389,9 +389,9 @@ def get_plugin_registry() -> list:
                     return True
         return False
 
-    # Before enable() runs the manager holds no options, so read saved grants.
+    # Until options are set on the manager, read the saved grants.
     saved_surfaces: dict = {}
-    if not _plugins_enabled and not manager._plugin_options:
+    if not _plugins_enabled and not manager._options_set:
         try:
             from ..config.loader import get_plugin_options
 

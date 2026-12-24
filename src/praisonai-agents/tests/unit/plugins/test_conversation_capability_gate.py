@@ -405,7 +405,12 @@ def test_plugin_registry_lists_saved_grants_before_enable(config_dirs, monkeypat
     assert listed()["granted_surfaces"] == ["after_llm"]
     assert listed()["conversation_granted"] is False
 
+    # Grants revoked at runtime are not listed again from the saved config.
+    manager.set_plugin_options({})
+    assert listed()["granted_surfaces"] == []
+
     # Once plugins are enabled, the live grants are the truth.
+    manager._options_set = False
     monkeypatch.setattr(plugins, "_plugins_enabled", True)
     assert listed()["granted_surfaces"] == []
 
