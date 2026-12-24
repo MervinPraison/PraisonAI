@@ -16,6 +16,18 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+# Microsoft Entra's shared endpoints publish a fixed issuer that differs from
+# the requested URL. Exact pairs only; every other issuer must match itself.
+# "{tenantid}" is a literal placeholder, never a wildcard: a token verifier must
+# replace it with the token's GUID `tid` and then compare `iss` exactly. See
+# https://learn.microsoft.com/entra/identity-platform/access-tokens#validate-the-issuer
+_ENTRA = "https://login.microsoftonline.com"
+_PUBLISHED_ISSUERS = {
+    f"{_ENTRA}/common/v2.0": f"{_ENTRA}/{{tenantid}}/v2.0",
+    f"{_ENTRA}/organizations/v2.0": f"{_ENTRA}/{{tenantid}}/v2.0",
+    f"{_ENTRA}/consumers/v2.0": f"{_ENTRA}/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+}
+
 
 @dataclass
 class OIDCConfig:
@@ -114,7 +126,11 @@ class OIDCDiscovery:
             force_refresh: Force cache refresh
             
         Returns:
-            OIDCConfig instance
+            OIDCConfig instance. For Microsoft Entra's multi-tenant endpoints
+            its issuer keeps the literal "{tenantid}" placeholder.
+
+        Raises:
+            ValueError: If the document names a different issuer
         """
         # Check cache
         if not force_refresh and issuer in self._cache:
@@ -145,8 +161,9 @@ class OIDCDiscovery:
             data = response.json()
             
             # Validate issuer matches
-            if str(data.get("issuer") or "").rstrip("/") != issuer.rstrip("/"):
-                raise ValueError(f"Issuer mismatch: expected {issuer}, got {data.get('issuer')}")
+            expected = _PUBLISHED_ISSUERS.get(issuer.rstrip("/"), issuer.rstrip("/"))
+            if str(data.get("issuer") or "").rstrip("/") != expected:
+                raise ValueError(f"Issuer mismatch: expected {expected}, got {data.get('issuer')}")
             
             return OIDCConfig.from_dict(data)
     
