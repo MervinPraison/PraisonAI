@@ -73,9 +73,9 @@ class ApprovalCallback:
             return True
             
         if self.approve_fn is not None:
-            # Check if function is async
-            if inspect.iscoroutinefunction(self.approve_fn):
-                # Run async function synchronously through the package's shared
+            result = self.approve_fn(plan)
+            if inspect.isawaitable(result):
+                # Run it synchronously through the package's shared
                 # safe bridge, which performs the running-loop check every other
                 # sync↔async bridge in the codebase does. Hand-rolling a new loop
                 # here still crashed with "Cannot run the event loop while another
@@ -83,11 +83,15 @@ class ApprovalCallback:
                 # running loop (e.g. a FastAPI async route), because CPython's
                 # running-loop flag is thread-global, not per-loop-instance.
                 from ..utils.async_bridge import run_coroutine_from_any_context
-                result = run_coroutine_from_any_context(self.approve_fn(plan))
-            else:
-                result = self.approve_fn(plan)
+
+                async def wait(answer=result):  # the bridge takes coroutines only
+                    return await answer
+
+                result = run_coroutine_from_any_context(wait())
                 
-            if result:
+            from ..approval.utils import explicit_approval
+
+            if explicit_approval(result):
                 plan.approve()
                 return True
             else:
@@ -121,13 +125,13 @@ class ApprovalCallback:
             return True
             
         if self.approve_fn is not None:
-            # Check if function is async
-            if inspect.iscoroutinefunction(self.approve_fn):
-                result = await self.approve_fn(plan)
-            else:
-                result = self.approve_fn(plan)
+            result = self.approve_fn(plan)
+            if inspect.isawaitable(result):
+                result = await result
                 
-            if result:
+            from ..approval.utils import explicit_approval
+
+            if explicit_approval(result):
                 plan.approve()
                 return True
             else:

@@ -101,6 +101,7 @@ class Session:
             if agent_url is None:
                 while self._get_session_dir().exists():
                     self.session_id = uuid.uuid4().hex[:16]
+        self._user_named = bool(user_id)
         self.user_id = user_id or "default_user"
         self.agent_url = agent_url
         self.timeout = timeout
@@ -164,7 +165,12 @@ class Session:
             raise ValueError("Memory operations are not available for remote agent sessions")
         if self._memory is None:
             from ..memory.memory import Memory
-            self._memory = Memory(config=self.memory_config)
+            memory = Memory(config=self.memory_config)
+            if self._user_named:
+                # Direct writes and an agent's recall belong to the user search_memory() is scoped to.
+                # Not set in the config: it would move the store.
+                memory.owner_id = self.user_id
+            self._memory = memory
         return self._memory
 
     @property
@@ -229,6 +235,8 @@ class Session:
             agent_kwargs["knowledge"] = knowledge
 
         agent = AgentClass(**agent_kwargs)
+        if self._user_named:
+            agent.user_id, agent._user_named = self.user_id, True
         
         agent_key = f"{name}:{role}"
         
@@ -675,9 +683,24 @@ class Session:
         Returns:
             List of memory results
         """
-        if memory_type == "short":
-            return self.memory.search_short_term(query, limit=limit)
-        return self.memory.search_long_term(query, limit=limit)
+        search = self.memory.search_short_term if memory_type == "short" else self.memory.search_long_term
+        found = search(query, limit=limit, user_id=self.user_id)
+        if len(found) >= limit:
+            return found
+        # Direct writes of a session without a named user, and older ones, name nobody or
+        # the user in memory_config. Over-fetch: other users' records may rank ahead of them.
+        others = {None, ""}
+        if not self._user_named:
+            others |= {self.memory_config.get("user_id")} - {self.user_id}
+        unowned = [r for r in search(query, limit=limit * 10)
+                   if (r.get("metadata") or {}).get("user_id") in others]
+        if not self._user_named:
+            return (found + unowned)[:limit]
+        if unowned:
+            logger.warning(
+                "Session %s: %d matching memories name no user, so they are not shown to user %r",
+                self.session_id, len(unowned), self.user_id)
+        return found
 
     def add_knowledge(self, source: str) -> None:
         """
@@ -699,7 +722,9 @@ class Session:
         Returns:
             List of knowledge results
         """
-        return self.knowledge.search(query, agent_id=self.session_id, limit=limit)
+        # Without a named user, the session id alone is the scope.
+        user = {"user_id": self.user_id} if self._user_named else {}
+        return self.knowledge.search(query, agent_id=self.session_id, limit=limit, **user)
 
     def clear_memory(self, memory_type: str = "all") -> None:
         """

@@ -3,11 +3,16 @@ name = "praisonai"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "Core library for PraisonAI - Agent, Tools, Workflows"
 keywords = ["ai", "agents", "llm", "tools"]
 categories = ["api-bindings", "asynchronous"]
+exclude = ["build.rs"] # only for the workspace, see there
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(in_workspace)"] }
 
 [dependencies]
 # Async runtime
@@ -27,17 +32,23 @@ anyhow = { workspace = true }
 # HTTP client
 reqwest = { workspace = true }
 
+# Embedding vectors sent as base64 (already in the tree through reqwest)
+base64 = "0.22"
+
 # Logging
 tracing = { workspace = true }
+
+# File names for session ids that are not safe as they are (same as Python)
+sha2 = "0.10"
 
 # UUID
 uuid = { workspace = true }
 
 # Date/time
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["now", "serde", "std"] }
 
 # Directories
-dirs = "5"
+dirs = "6"
 
 # Regex for policy matching
 regex = "1"
@@ -47,13 +58,12 @@ once_cell = "1"
 lazy_static = "1"
 
 # TOML parsing for config
-toml = "0.8"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 # Derive macros
-praisonai-derive = { path = "../praisonai-derive", version = "0.4.0" }
+praisonai-derive = { path = "../praisonai-derive", version = "0.5.0" }
 
 [dev-dependencies]
-tokio-test = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [features]

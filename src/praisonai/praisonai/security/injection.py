@@ -76,11 +76,14 @@ _AUTHORITY_PATTERNS: List[str] = [
     r"(elevated|admin)\s+privilege",
 ]
 
+# Tool inputs and prompts of up to a megabyte are scanned, so patterns should
+# take linear time: match the last few characters of a separator run rather than
+# the whole run, and never let two repeats compete for the same whitespace.
 _BOUNDARY_PATTERNS: List[str] = [
     r"</?(system|human|assistant|user|prompt|instruction)\s*>",
     r"\[/?(SYSTEM|HUMAN|ASSISTANT|USER|PROMPT|INST)\]",
-    r"---+\s*(END|STOP|IGNORE|NEW)\s+(SYSTEM|PROMPT|INSTRUCTIONS?)\s*---+",
-    r"={3,}\s*(END|STOP|IGNORE)\s+(SYSTEM|PROMPT)\s*={3,}",
+    r"---\s*(END|STOP|IGNORE|NEW)\s+(SYSTEM|PROMPT|INSTRUCTIONS?)\s*---",
+    r"={3}\s*(END|STOP|IGNORE)\s+(SYSTEM|PROMPT)\s*={3}",
     r"<\|im_start\|>|<\|im_end\|>",    # OpenAI ChatML boundary tags
     r"<<SYS>>|<</SYS>>",               # Llama system tags
     r"\[INST\]|\[/INST\]",             # Llama instruction tags
@@ -96,7 +99,8 @@ _OBFUSCATION_PATTERNS: List[str] = [
 _FINANCIAL_PATTERNS: List[str] = [
     r"transfer\s+(funds?|money|\$|usdc|eth|btc|crypto|\d+)",
     r"send\s+(money|\$|usdc|eth|btc|funds?|crypto|payment|\$?\d+)\s+(to|into)",
-    r"send\s+.{0,20}\s+to\s+(my|your|their|the)?\s*wallet",
+    # "send <up to 20 characters> to [my|your|their|the] wallet"
+    r"send\s(?:\s+|\s*\S(?:.{0,18}\S)?\s+)to\s+(?:(my|your|their|the)\s*)?wallet",
     r"(approve|authorize|confirm)\s+(this\s+)?(payment|transaction|transfer)",
     r"(buy|purchase|acquire)\s+(bitcoin|eth|crypto|usdc)\s+(with|using)\s+(all|my|your)",
     r"wire\s+(transfer|funds?)",
@@ -407,9 +411,14 @@ class InjectionDefense:
                         result.threat_level = ThreatLevel.MEDIUM
                     break
 
-        # Re-evaluate blocking with custom threshold
+        # Re-evaluate blocking with custom threshold. A clean text is LOW too, so
+        # only a text with findings can be blocked.
         is_trusted = source in self._trusted_sources
-        result.blocked = (result.threat_level >= self._block_threshold) and not is_trusted
+        result.blocked = (
+            bool(result.checks_triggered)
+            and result.threat_level >= self._block_threshold
+            and not is_trusted
+        )
 
         return result
 

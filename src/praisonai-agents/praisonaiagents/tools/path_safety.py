@@ -64,6 +64,62 @@ def with_skipped_note(output: str, skipped: int, partial: bool = False) -> str:
     least = "at least " if partial else ""
     return f"{output}\n({least}{skipped} file(s) skipped by read rules)" if skipped else output
 
+# Whether the agent's read rules allow one file. Set for the duration of a read
+# tool call; ``None`` when no rules apply.
+read_filter: ContextVar[Optional[Callable[[str], bool]]] = ContextVar("praisonai_read_filter", default=None)
+
+
+@contextlib.contextmanager
+def read_filter_scope(allowed: Optional[Callable[[str], bool]]):
+    """Apply *allowed* to the files that searches find until the block ends."""
+    token = read_filter.set(allowed)
+    try:
+        yield
+    finally:
+        read_filter.reset(token)
+
+
+def may_read(path: str) -> bool:
+    """Return whether a search may open *path*, a file it found by itself."""
+    allowed = read_filter.get()
+    return allowed is None or allowed(path)
+
+
+def skip_globs(files: Iterable[str], root: str) -> Tuple[List[str], int]:
+    """Return ``!`` globs for the *files* under *root* that :func:`may_read` refuses, and their number.
+
+    For search programs that take gitignore-style globs relative to the current
+    directory. A folder without any other of *files* gets one glob, which keeps
+    the command line short. *files* is not consumed when no rules apply.
+    """
+    if read_filter.get() is None:
+        return [], 0
+    refused = []
+    kept = {root, os.path.dirname(root)}  # folders that hold a readable file
+    for file in files:
+        if not may_read(file):
+            refused.append(file)
+            continue
+        while (file := os.path.dirname(file)) not in kept:
+            kept.add(file)
+
+    def _top(path: str) -> str:
+        while (parent := os.path.dirname(path)) not in kept:
+            path = parent
+        return os.path.relpath(path).replace(os.sep, "/")
+
+    return ["!/" + re.sub(r"([\\*?\[\]{}! ])", r"\\\1", path)
+            for path in dict.fromkeys(map(_top, refused))], len(refused)
+
+
+def with_skipped_note(output: str, skipped: int, partial: bool = False) -> str:
+    """Add a line to *output* that says how many files were left out, if any.
+
+    Pass *partial* when the search ended before it had checked every file.
+    """
+    least = "at least " if partial else ""
+    return f"{output}\n({least}{skipped} file(s) skipped by read rules)" if skipped else output
+
 
 def resolve_path(path: str, root: Optional[str] = None, *, expand: bool = True) -> str:
     """Fully resolve *path* against *root* (real, absolute, ``..``-collapsed).

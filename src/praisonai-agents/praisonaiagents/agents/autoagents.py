@@ -10,7 +10,6 @@ from ..agent.agent import Agent
 from ..llm.model_providers import DEFAULT_MODEL
 from ..task.task import Task
 from typing import List, Any, Optional, Dict, Tuple, Union
-import logging
 from praisonaiagents._logging import get_logger
 import os
 from pydantic import BaseModel, ConfigDict
@@ -18,7 +17,7 @@ from ..main import display_instruction, display_tool_call, display_interaction
 import json
 import sys
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def __getattr__(name):

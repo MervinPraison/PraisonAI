@@ -22,6 +22,7 @@ export class FileMemory {
   private filePath: string;
   private entries: Map<string, FileMemoryEntry> = new Map();
   private maxEntries: number;
+  private saveEvictions: boolean;
   private embeddingProvider?: EmbeddingProvider;
   private compactionThreshold: number;
   private autoCompact: boolean;
@@ -33,6 +34,8 @@ export class FileMemory {
   constructor(config: FileMemoryConfig) {
     this.filePath = config.filePath;
     this.maxEntries = config.maxEntries ?? 10000;
+    // The default limit only hides entries: never delete from the file unasked.
+    this.saveEvictions = config.maxEntries !== undefined;
     if (this.maxEntries < 0) {
       throw new RangeError('maxEntries must be non-negative');
     }
@@ -128,8 +131,15 @@ export class FileMemory {
     }
 
     this.entries.set(id, entry);
-    await this.appendEntry(entry);
-    this.enforceLimit();
+    const evicted = this.evictOldest();
+    try {
+      await this.appendEntries([entry, ...evicted.map(({ id }) => ({ id, deleted: true }) as FileMemoryEntry)]);
+    } catch (error) {
+      // Nothing was saved: drop the new entry and leave the evictions for the next add()
+      this.entries.delete(id);
+      for (const old of evicted) old.deleted = false;
+      throw error;
+    }
 
     return entry;
   }
@@ -198,7 +208,7 @@ export class FileMemory {
     if (!entry || entry.deleted) return false;
 
     entry.deleted = true;
-    await this.appendEntry({ id, deleted: true } as FileMemoryEntry);
+    await this.appendEntries([{ id, deleted: true } as FileMemoryEntry]);
 
     return true;
   }
@@ -275,14 +285,16 @@ export class FileMemory {
       .join('\n');
   }
 
-  private async appendEntry(entry: FileMemoryEntry): Promise<void> {
+  private async appendEntries(entries: FileMemoryEntry[]): Promise<void> {
+    // Entries can be hidden while they wait in the queue; that is not to be saved
+    const lines = entries.map(e => JSON.stringify(e) + '\n').join('');
     // Queue writes to ensure order
     const write = this.writeQueue.then(async () => {
       const fs = await import('fs/promises');
       // A failed append may have left an unfinished JSONL line.
       const separator = this.appendNeedsSeparator ? '\n' : '';
       this.appendNeedsSeparator = true;
-      await fs.appendFile(this.filePath, separator + JSON.stringify(entry) + '\n');
+      await fs.appendFile(this.filePath, separator + lines);
       this.appendNeedsSeparator = false;
     });
     // Report this write's error to its caller without blocking later writes.
@@ -329,14 +341,17 @@ export class FileMemory {
     return `fmem_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
   }
 
-  private enforceLimit(): void {
+  /** Drop the oldest entries above the limit; returns those whose deletion is to be saved. */
+  private evictOldest(): FileMemoryEntry[] {
     const active = Array.from(this.entries.values()).filter(e => !e.deleted);
-    while (active.length > this.maxEntries) {
-      const oldest = active.shift();
-      if (oldest) {
-        oldest.deleted = true;
-      }
+    const evicted = active.slice(0, Math.max(0, Math.ceil(active.length - this.maxEntries)));
+    if (this.saveEvictions) {
+      for (const entry of evicted) entry.deleted = true;
+      return evicted;
     }
+    // Only hidden: a `deleted` flag would be saved by an update() that is still running
+    for (const { id } of evicted) this.entries.delete(id);
+    return [];
   }
 
   // ============================================================================
@@ -379,7 +394,7 @@ export class FileMemory {
       existing.embedding = await this.embeddingProvider.embed(content);
     }
 
-    await this.appendEntry(existing);
+    await this.appendEntries([existing]);
     return existing;
   }
 

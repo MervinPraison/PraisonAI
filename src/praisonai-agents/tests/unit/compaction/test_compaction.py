@@ -1039,5 +1039,122 @@ class TestToolPairPreservation:
         assert not self._has_orphan_tool(compacted)
 
 
+class TestPreserveSystemFalse:
+    """preserve_system=False: system messages are ordinary messages.
+
+    Regression: SLIDING dropped system messages unconditionally (even the
+    newest message), while SUMMARIZE/PRUNE kept them verbatim outside the
+    preserve_recent window. TRUNCATE and preview_older_slice already treat
+    them as ordinary turns.
+    """
+
+    def _old_system_conversation(self):
+        return [
+            {"role": "system", "content": "OLD-SYSTEM " + "x" * 400},
+            {"role": "user", "content": "first question " + "y" * 200},
+            {"role": "assistant", "content": "first answer " + "z" * 200},
+            {"role": "user", "content": "latest question"},
+        ]
+
+    def _compactor(self, strategy, **kwargs):
+        return ContextCompactor(
+            max_tokens=50, target_tokens=40, strategy=strategy,
+            preserve_system=False, preserve_recent=1, **kwargs,
+        )
+
+    @pytest.mark.parametrize("strategy", [
+        CompactionStrategy.SLIDING, CompactionStrategy.SMART,
+    ])
+    def test_sliding_keeps_newest_system_message(self, strategy):
+        messages = [
+            {"role": "user", "content": "old " + "y" * 400},
+            {"role": "assistant", "content": "reply " + "z" * 400},
+            {"role": "system", "content": "NEWEST-SYSTEM"},
+        ]
+        compacted, _ = self._compactor(strategy).compact(messages)
+        assert compacted == [{"role": "system", "content": "NEWEST-SYSTEM"}]
+
+    def test_summarize_does_not_keep_old_system_verbatim(self):
+        compacted, _ = self._compactor(
+            CompactionStrategy.SUMMARIZE
+        ).compact(self._old_system_conversation())
+        contents = [m["content"] for m in compacted]
+        assert not any(c.startswith("OLD-SYSTEM") for c in contents)
+        assert contents[-1] == "latest question"
+
+    def test_prune_does_not_hoist_system_message(self):
+        messages = [
+            {"role": "user", "content": "first " + "y" * 400},
+            {"role": "system", "content": "MID-SYSTEM"},
+            {"role": "user", "content": "latest question"},
+        ]
+        compacted, _ = self._compactor(CompactionStrategy.PRUNE).compact(messages)
+        assert [m["role"] for m in compacted] == ["user", "system", "user"]
+
+    @pytest.mark.parametrize("strategy", [
+        CompactionStrategy.SUMMARIZE, CompactionStrategy.LLM_SUMMARIZE,
+    ])
+    def test_repeated_passes_keep_facts_from_earlier_summaries(self, strategy):
+        compactor = self._compactor(strategy)
+        messages = []
+        for turn in range(4):
+            messages = messages + [
+                {"role": "user", "content": f"FACT-{turn}-{i} " + "y" * 200}
+                for i in range(4)
+            ] + [{"role": "user", "content": f"question {turn}"}]
+            messages, _ = compactor.compact(messages)
+            text = "\n".join(m["content"] for m in messages)
+            for i in range(4):
+                assert f"FACT-0-{i}" in text
+
+    @pytest.mark.parametrize("strategy", [
+        CompactionStrategy.SUMMARIZE, CompactionStrategy.LLM_SUMMARIZE,
+        CompactionStrategy.SLIDING, CompactionStrategy.PRUNE,
+    ])
+    @pytest.mark.parametrize("prefix", [None, ""])
+    @pytest.mark.parametrize("use_async", [False, True])
+    def test_summary_restored_from_a_session_is_kept(self, strategy, prefix, use_async):
+        """A session stores only role and text, so the ``_compacted`` tag is gone."""
+        def compactor(chosen):
+            result = self._compactor(chosen)
+            if prefix is not None:
+                result.config.compaction_prefix = prefix
+            return result
+
+        first = compactor(CompactionStrategy.LLM_SUMMARIZE)
+        turns = [{"role": "user", "content": f"FACT-{i} " + "y" * 200} for i in range(3)]
+        messages = turns + [{"role": "user", "content": "question"}]
+        if use_async:  # no LLM function: the "no LLM function" fallback summary
+            compacted = asyncio.run(first._llm_summarize_async(messages))
+        else:
+            compacted, _ = first.compact(messages)
+        summary = next(m for m in compacted if m.get("_compacted"))
+        restored = {"role": "system", "content": summary["content"]}
+        later = [{"role": "user", "content": "new " + "z" * 200}, {"role": "user", "content": "next"}]
+
+        kept, _ = compactor(strategy).compact([restored] + later)
+        assert restored in kept
+        assert kept[-1] == later[-1]
+
+    def test_preview_covers_turns_dropped_behind_a_kept_summary(self):
+        summary = {"role": "system", "content": "[Previous conversation summary]\nuser: FACT"}
+        dropped = {"role": "user", "content": "old " + "y" * 400}
+        latest = {"role": "user", "content": "latest question"}
+        messages = [summary, dropped, latest]
+        compactor = self._compactor(CompactionStrategy.SLIDING)
+        assert compactor.preview_older_slice(messages) == [dropped]
+        compacted, _ = compactor.compact(messages)
+        assert compacted == [summary, latest]
+
+    def test_preserve_system_true_still_keeps_system(self):
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.SUMMARIZE,
+            preserve_system=True, preserve_recent=1,
+        )
+        compacted, _ = compactor.compact(self._old_system_conversation())
+        assert compacted[0]["content"].startswith("OLD-SYSTEM")
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -26,7 +26,7 @@ from contextlib import suppress
 from urllib.parse import urljoin, urlsplit
 
 from .._logging import get_logger
-from ..utils.async_bridge import _sync_caller_alone
+from ..utils.async_bridge import _sync_caller_alone, close_with_loop
 from .protocols import LLMTransportError
 
 logger = get_logger(__name__)
@@ -191,6 +191,16 @@ def _parse_proxy_env():
     return proxies, rules, None
 
 
+def _discard(session):
+    """Mark a session of a loop that will not run again closed (its sockets die with the loop)."""
+    connector = session.connector
+    if connector is not None and not connector.closed:
+        try:
+            connector._close()
+        except Exception:  # noqa: BLE001 - best effort on a dead loop
+            logger.debug("Could not close a fast-path session", exc_info=True)
+
+
 class FastTransport:
     """:class:`LLMTransportProtocol` on ``http.client`` (sync) and aiohttp (async)."""
 
@@ -201,10 +211,10 @@ class FastTransport:
         self._ssl = {}  # (SSL_CERT_FILE, SSL_CERT_DIR) -> context
         self._ssl_lock = threading.Lock()
         self._proxy_cache = (None, None)
-        self._sessions = {}  # event loop -> (aiohttp session, closing generator)
+        self._sessions = {}  # event loop -> (aiohttp session, closing generator, thread, process)
 
-    def __del__(self):
-        for session, _ in list(getattr(self, "_sessions", {}).values()):
+    def __del__(self, _discard=_discard):  # module names may be gone when the interpreter exits
+        for session, *_ in list(getattr(self, "_sessions", {}).values()):
             _discard(session)
 
     def _ssl_context(self):
@@ -231,7 +241,8 @@ class FastTransport:
 
     def _proxies(self):
         """``(proxies by scheme, no-proxy rules, unsupported reason)`` from the environment, cached."""
-        key = tuple(sorted((k, v) for k, v in os.environ.items() if k.lower().endswith("_proxy"))) \
+        # Runs on every request: read only the matching values, as os.environ decodes each one it returns.
+        key = tuple(sorted((k, os.environ.get(k)) for k in os.environ if k[-6:].lower() == "_proxy")) \
             + ("REQUEST_METHOD" in os.environ,)
         cached_key, value = self._proxy_cache
         if cached_key != key:
@@ -359,9 +370,11 @@ class FastTransport:
             conn._create_connection = dial  # a later reconnect dials normally
         return conn
 
-    def _send_once(self, method, url, headers, body, timeout, inflight=None, conn=None, sock=None, deadline=None):
+    def _send_once(self, method, url, headers, body, timeout, key=None, inflight=None, conn=None, sock=None,
+                   deadline=None):
         parts = urlsplit(url)
-        key = self._route_key(parts)
+        if key is None:
+            key = self._route_key(parts)
         connect_timeout, read_timeout = timeout
         if deadline is not None:  # TLS and a CONNECT tunnel get what is left of the connect timeout
             connect_timeout = max(deadline - time.monotonic(), 0.001)
@@ -457,8 +470,7 @@ class FastTransport:
         for info in infos:
             families.setdefault(info[0], []).append(info)
         queue = [info for group in itertools.zip_longest(*families.values()) for info in group if info]
-        running, winner = set(), None
-        error = LLMTransportError("connect", f"no address for {host}")
+        running, winner, errors = set(), None, []
         try:
             while (queue or running) and winner is None and left() > 0:
                 if queue:
@@ -474,7 +486,7 @@ class FastTransport:
                         else:
                             task.result().close()
                     elif isinstance(task.exception(), OSError):
-                        error = LLMTransportError("connect", str(task.exception()))
+                        errors.append(task.exception())
                     else:
                         raise task.exception()
         except BaseException:
@@ -500,7 +512,13 @@ class FastTransport:
             return winner
         if running or left() <= 0:
             raise LLMTransportError("connect_timeout", f"connecting to {host} timed out")
-        raise error
+        if not errors:
+            raise LLMTransportError("connect", f"no address for {host}")
+        if len(errors) == 1:
+            raise LLMTransportError("connect", str(errors[0])) from errors[0]
+        # As anyio reports it to the SDK: the error classifier has to see every attempt, since a
+        # refused connection is final only when no address answered.
+        raise LLMTransportError("connect", "All connection attempts failed") from _exception_group(errors)
 
     async def _asend_threaded_once(self, method, url, headers, body, timeout):
         parts = urlsplit(url)
@@ -517,7 +535,7 @@ class FastTransport:
             raise LLMTransportError("connect", str(e)) from e
         try:
             return await asyncio.to_thread(
-                self._send_once, method, url, headers, body, timeout, inflight, conn, sock, deadline)
+                self._send_once, method, url, headers, body, timeout, key, inflight, conn, sock, deadline)
         except asyncio.CancelledError:
             # Close alone does not interrupt a blocking read in the worker thread.
             if not inflight.cancel():  # the worker never started: nobody else will close these
@@ -577,38 +595,22 @@ class FastTransport:
             entry = self._sessions.get(loop)
             if entry is not None and not entry[0].closed:
                 return entry[0]
-            for other in [lp for lp in self._sessions if lp.is_closed()]:
+            # An ended thread may leave its loop open. After a fork the parent's threads only look ended.
+            for other in [lp for lp, (_, _, thread, pid) in self._sessions.items() if lp.is_closed()
+                          or (pid == os.getpid() and not thread.is_alive() and not lp.is_running())]:
                 _discard(self._sessions.pop(other)[0])
         connector = aiohttp.TCPConnector(limit=1000, limit_per_host=0, keepalive_timeout=_KEEPALIVE_EXPIRY)
         session = aiohttp.ClientSession(connector=connector, trust_env=False, auto_decompress=False,
                                         headers=_BASE_HEADERS,
                                         cookie_jar=aiohttp.DummyCookieJar())  # shared by clients: keep no cookies
-        closer = _close_on_shutdown(session)
-        await closer.__anext__()  # registers with the loop's async-generator shutdown
+        closer = close_with_loop(session.close)
         with self._lock:
             entry = self._sessions.get(loop)
             if entry is None or entry[0].closed:
-                self._sessions[loop] = (session, closer)
+                self._sessions[loop] = (session, closer, threading.current_thread(), os.getpid())
                 return session
         await closer.aclose()  # another first call on this loop stored its session meanwhile
         return entry[0]
-
-
-async def _close_on_shutdown(session):
-    try:
-        yield
-    finally:
-        await session.close()
-
-
-def _discard(session):
-    """Mark a session of a closed loop closed (its sockets die with the loop)."""
-    connector = session.connector
-    if connector is not None and not connector.closed:
-        try:
-            connector._close()
-        except Exception:  # noqa: BLE001 - best effort on a dead loop
-            logger.debug("Could not close a fast-path session", exc_info=True)
 
 
 class _Inflight:
@@ -664,6 +666,16 @@ def _reusable(conn):
     except (OSError, ValueError):
         return False
     return not readable
+
+
+def _exception_group(errors):
+    """Keep individual address failures available to the retry classifier."""
+    message = "multiple connection attempts failed"
+    if sys.version_info >= (3, 11):
+        return ExceptionGroup(message, errors)
+    group = LLMTransportError("connect", message)
+    group.exceptions = tuple(errors)
+    return group
 
 
 def _aiohttp_error(aiohttp, e):

@@ -18,38 +18,45 @@
 //! - `false`: Feature disabled (zero overhead)
 //! - `true`: Feature enabled with safe defaults
 //! - `Config`: Custom configuration
+//!
+//! These types hold settings; they do nothing by themselves. Of the ones here
+//! only [`MemoryConfig`] is read by the crate, through
+//! [`Memory`](crate::Memory). For the other features give `AgentBuilder` the
+//! working part, such as a [`GuardrailChain`](crate::GuardrailChain).
 
+use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+// Every config struct has `#[serde(default)]` on the struct, not on fields: a
+// missing field then takes its value from `Default`, so a config is the same
+// whether it comes from `new()`, `Default` or a file. The aliases are the names
+// that `presets` uses, so that a resolved preset can be read as its config.
+
+fn require(condition: bool, message: &str) -> Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Error::config(message))
+    }
+}
+
 /// Memory configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MemoryConfig {
     /// Enable short-term memory (conversation history)
-    #[serde(default = "default_true")]
     pub use_short_term: bool,
 
     /// Enable long-term memory (persistent storage)
-    #[serde(default)]
     pub use_long_term: bool,
 
     /// Memory provider (e.g., "memory", "chroma", "sqlite")
-    #[serde(default = "default_memory_provider")]
+    #[serde(alias = "backend")]
     pub provider: String,
 
     /// Maximum number of messages to keep in short-term memory
-    #[serde(default = "default_max_messages")]
     pub max_messages: usize,
-}
-
-fn default_true() -> bool {
-    true
-}
-fn default_memory_provider() -> String {
-    "memory".to_string()
-}
-fn default_max_messages() -> usize {
-    100
 }
 
 impl Default for MemoryConfig {
@@ -90,9 +97,9 @@ impl MemoryConfig {
 
 /// Hooks configuration for before/after tool execution
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HooksConfig {
     /// Enable hooks
-    #[serde(default)]
     pub enabled: bool,
 }
 
@@ -111,24 +118,19 @@ impl HooksConfig {
 
 /// Output configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OutputConfig {
     /// Output mode: "silent", "verbose", "json"
-    #[serde(default = "default_output_mode")]
     pub mode: String,
 
     /// Output file path (optional)
-    #[serde(default)]
     pub file: Option<String>,
-}
-
-fn default_output_mode() -> String {
-    "verbose".to_string()
 }
 
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
-            mode: default_output_mode(),
+            mode: "verbose".to_string(),
             file: None,
         }
     }
@@ -167,32 +169,24 @@ impl OutputConfig {
 
 /// Execution configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ExecutionConfig {
     /// Maximum number of iterations
-    #[serde(default = "default_max_iterations")]
+    #[serde(alias = "max_iter")]
     pub max_iterations: usize,
 
     /// Timeout in seconds
-    #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
 
     /// Enable streaming output
-    #[serde(default = "default_true")]
     pub stream: bool,
-}
-
-fn default_max_iterations() -> usize {
-    10
-}
-fn default_timeout() -> u64 {
-    300
 }
 
 impl Default for ExecutionConfig {
     fn default() -> Self {
         Self {
-            max_iterations: default_max_iterations(),
-            timeout_secs: default_timeout(),
+            max_iterations: 10,
+            timeout_secs: 300,
             stream: true,
         }
     }
@@ -214,6 +208,18 @@ impl ExecutionConfig {
     pub fn timeout(mut self, secs: u64) -> Self {
         self.timeout_secs = secs;
         self
+    }
+
+    /// Check that the values allow a run
+    pub fn validate(&self) -> Result<()> {
+        require(
+            self.max_iterations > 0,
+            "execution.max_iterations must be above 0",
+        )?;
+        require(
+            self.timeout_secs > 0,
+            "execution.timeout_secs must be above 0",
+        )
     }
 
     /// Disable streaming
@@ -278,31 +284,35 @@ impl GuardrailResult {
 }
 
 /// Configuration for guardrails and safety validation
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GuardrailConfig {
     /// Enable guardrails
-    #[serde(default)]
     pub enabled: bool,
 
     /// LLM-based validation prompt
-    #[serde(default)]
     pub llm_validator: Option<String>,
 
     /// Maximum retries on failure
-    #[serde(default = "default_guardrail_retries")]
     pub max_retries: usize,
 
     /// Action on failure
-    #[serde(default)]
     pub on_fail: GuardrailAction,
 
     /// Policy strings (e.g., ["policy:strict", "pii:redact"])
-    #[serde(default)]
     pub policies: Vec<String>,
 }
 
-fn default_guardrail_retries() -> usize {
-    3
+impl Default for GuardrailConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            llm_validator: None,
+            max_retries: 3,
+            on_fail: GuardrailAction::default(),
+            policies: Vec::new(),
+        }
+    }
 }
 
 impl GuardrailConfig {
@@ -364,63 +374,55 @@ pub enum ChunkingStrategy {
 }
 
 /// Configuration for RAG and knowledge retrieval
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KnowledgeConfig {
     /// Knowledge sources (files, directories, URLs)
-    #[serde(default)]
     pub sources: Vec<String>,
 
     /// Embedder model
-    #[serde(default = "default_embedder")]
     pub embedder: String,
 
     /// Chunking strategy
-    #[serde(default)]
     pub chunking_strategy: ChunkingStrategy,
 
     /// Chunk size in characters
-    #[serde(default = "default_chunk_size")]
     pub chunk_size: usize,
 
     /// Chunk overlap in characters
-    #[serde(default = "default_chunk_overlap")]
     pub chunk_overlap: usize,
 
     /// Number of results to retrieve
-    #[serde(default = "default_retrieval_k")]
     pub retrieval_k: usize,
 
     /// Retrieval threshold (0.0 - 1.0)
-    #[serde(default)]
     pub retrieval_threshold: f32,
 
     /// Enable reranking
-    #[serde(default)]
     pub rerank: bool,
 
     /// Rerank model
-    #[serde(default)]
     pub rerank_model: Option<String>,
 
     /// Auto-retrieve context
-    #[serde(default = "default_true")]
     pub auto_retrieve: bool,
 }
 
-fn default_embedder() -> String {
-    "openai".to_string()
-}
-
-fn default_chunk_size() -> usize {
-    1000
-}
-
-fn default_chunk_overlap() -> usize {
-    200
-}
-
-fn default_retrieval_k() -> usize {
-    5
+impl Default for KnowledgeConfig {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            embedder: "openai".to_string(),
+            chunking_strategy: ChunkingStrategy::default(),
+            chunk_size: 1000,
+            chunk_overlap: 200,
+            retrieval_k: 5,
+            retrieval_threshold: 0.0,
+            rerank: false,
+            rerank_model: None,
+            auto_retrieve: true,
+        }
+    }
 }
 
 impl KnowledgeConfig {
@@ -453,10 +455,37 @@ impl KnowledgeConfig {
         self
     }
 
-    /// Set chunk size
+    /// Set chunk size. An overlap that no longer fits is reduced to a fifth of
+    /// the chunk, the same share as the default.
     pub fn chunk_size(mut self, size: usize) -> Self {
         self.chunk_size = size;
+        if self.chunk_overlap >= size {
+            self.chunk_overlap = size / 5;
+        }
         self
+    }
+
+    /// Set chunk overlap
+    pub fn chunk_overlap(mut self, overlap: usize) -> Self {
+        self.chunk_overlap = overlap;
+        self
+    }
+
+    /// Check that the values make sense together
+    pub fn validate(&self) -> Result<()> {
+        require(self.chunk_size > 0, "knowledge.chunk_size must be above 0")?;
+        require(
+            self.chunk_overlap < self.chunk_size,
+            "knowledge.chunk_overlap must be smaller than chunk_size",
+        )?;
+        require(
+            self.retrieval_k > 0,
+            "knowledge.retrieval_k must be above 0",
+        )?;
+        require(
+            (0.0..=1.0).contains(&self.retrieval_threshold),
+            "knowledge.retrieval_threshold must be between 0.0 and 1.0",
+        )
     }
 
     /// Set retrieval k
@@ -485,25 +514,21 @@ impl KnowledgeConfig {
 
 /// Configuration for planning mode
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlanningConfig {
     /// Enable planning
-    #[serde(default)]
     pub enabled: bool,
 
     /// Planning LLM (if different from main)
-    #[serde(default)]
     pub llm: Option<String>,
 
     /// Enable reasoning during planning
-    #[serde(default)]
     pub reasoning: bool,
 
     /// Auto-approve plans without user confirmation
-    #[serde(default)]
     pub auto_approve: bool,
 
     /// Read-only mode (only read operations allowed)
-    #[serde(default)]
     pub read_only: bool,
 }
 
@@ -551,34 +576,22 @@ impl PlanningConfig {
 
 /// Configuration for self-reflection
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ReflectionConfig {
     /// Enable reflection
-    #[serde(default)]
     pub enabled: bool,
 
     /// Minimum iterations
-    #[serde(default = "default_min_iterations")]
     pub min_iterations: usize,
 
     /// Maximum iterations
-    #[serde(default = "default_max_reflect_iterations")]
     pub max_iterations: usize,
 
     /// Reflection LLM (if different from main)
-    #[serde(default)]
     pub llm: Option<String>,
 
     /// Custom reflection prompt
-    #[serde(default)]
     pub prompt: Option<String>,
-}
-
-fn default_min_iterations() -> usize {
-    1
-}
-
-fn default_max_reflect_iterations() -> usize {
-    3
 }
 
 impl Default for ReflectionConfig {
@@ -619,6 +632,18 @@ impl ReflectionConfig {
         self
     }
 
+    /// Check that the values make sense together
+    pub fn validate(&self) -> Result<()> {
+        require(
+            self.min_iterations <= self.max_iterations,
+            "reflection.min_iterations must not exceed max_iterations",
+        )?;
+        require(
+            !self.enabled || self.max_iterations > 0,
+            "reflection.max_iterations must be above 0 when reflection is enabled",
+        )
+    }
+
     /// Set reflection LLM
     pub fn llm(mut self, llm: impl Into<String>) -> Self {
         self.llm = Some(llm.into());
@@ -640,17 +665,15 @@ impl ReflectionConfig {
 
 /// Configuration for caching behavior
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CachingConfig {
     /// Enable response caching
-    #[serde(default = "default_true")]
     pub enabled: bool,
 
     /// Enable prompt caching (provider-specific)
-    #[serde(default)]
     pub prompt_caching: bool,
 
     /// Cache TTL in seconds
-    #[serde(default)]
     pub ttl_secs: Option<u64>,
 }
 
@@ -712,26 +735,20 @@ pub enum WebSearchProvider {
 
 /// Configuration for web search and fetch capabilities
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WebConfig {
     /// Enable web search
-    #[serde(default = "default_true")]
     pub search: bool,
 
     /// Enable web fetch (retrieve full page content)
-    #[serde(default = "default_true")]
     pub fetch: bool,
 
     /// Search provider
-    #[serde(default)]
+    #[serde(alias = "provider")]
     pub search_provider: WebSearchProvider,
 
     /// Maximum search results
-    #[serde(default = "default_max_results")]
     pub max_results: usize,
-}
-
-fn default_max_results() -> usize {
-    5
 }
 
 impl Default for WebConfig {
@@ -794,27 +811,35 @@ pub enum AutonomyLevel {
 }
 
 /// Configuration for agent autonomy
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AutonomyConfig {
     /// Autonomy level
-    #[serde(default)]
     pub level: AutonomyLevel,
 
     /// Require approval for destructive actions
-    #[serde(default = "default_true")]
     pub require_approval: bool,
 
     /// Maximum autonomous actions before pause
-    #[serde(default)]
     pub max_actions: Option<usize>,
 
     /// Allowed tools for autonomous execution
-    #[serde(default)]
     pub allowed_tools: Vec<String>,
 
     /// Blocked tools (never run autonomously)
-    #[serde(default)]
     pub blocked_tools: Vec<String>,
+}
+
+impl Default for AutonomyConfig {
+    fn default() -> Self {
+        Self {
+            level: AutonomyLevel::default(),
+            require_approval: true,
+            max_actions: None,
+            allowed_tools: Vec::new(),
+            blocked_tools: Vec::new(),
+        }
+    }
 }
 
 impl AutonomyConfig {
@@ -867,17 +892,15 @@ impl AutonomyConfig {
 
 /// Configuration for agent skills
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SkillsConfig {
     /// Direct skill paths
-    #[serde(default)]
     pub paths: Vec<String>,
 
     /// Directories to scan for skills
-    #[serde(default)]
     pub dirs: Vec<String>,
 
     /// Auto-discover from default locations
-    #[serde(default)]
     pub auto_discover: bool,
 }
 
@@ -912,21 +935,18 @@ impl SkillsConfig {
 
 /// Configuration for prompt templates
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TemplateConfig {
     /// System template
-    #[serde(default)]
     pub system: Option<String>,
 
     /// Prompt template
-    #[serde(default)]
     pub prompt: Option<String>,
 
     /// Response template
-    #[serde(default)]
     pub response: Option<String>,
 
     /// Use system prompt
-    #[serde(default = "default_true")]
     pub use_system_prompt: bool,
 }
 
@@ -978,50 +998,47 @@ impl TemplateConfig {
 
 /// Configuration for multi-agent hooks
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MultiAgentHooksConfig {
     /// Enable task start callback
-    #[serde(default)]
     pub on_task_start: bool,
 
     /// Enable task complete callback
-    #[serde(default)]
     pub on_task_complete: bool,
 
     /// Enable completion checker
-    #[serde(default)]
     pub completion_checker: bool,
 }
 
 /// Configuration for multi-agent output
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MultiAgentOutputConfig {
     /// Verbosity level (0=silent, 1=minimal, 2+=verbose)
-    #[serde(default)]
     pub verbose: u8,
 
     /// Enable streaming output
-    #[serde(default = "default_true")]
     pub stream: bool,
+}
+
+impl Default for MultiAgentOutputConfig {
+    fn default() -> Self {
+        Self {
+            verbose: 0,
+            stream: true,
+        }
+    }
 }
 
 /// Configuration for multi-agent execution
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MultiAgentExecutionConfig {
     /// Maximum iterations per task
-    #[serde(default = "default_multi_agent_iter")]
     pub max_iter: usize,
 
     /// Maximum retries on failure
-    #[serde(default = "default_multi_agent_retries")]
     pub max_retries: usize,
-}
-
-fn default_multi_agent_iter() -> usize {
-    10
-}
-
-fn default_multi_agent_retries() -> usize {
-    5
 }
 
 impl Default for MultiAgentExecutionConfig {
@@ -1035,29 +1052,26 @@ impl Default for MultiAgentExecutionConfig {
 
 /// Configuration for multi-agent planning
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MultiAgentPlanningConfig {
     /// Planning LLM model
-    #[serde(default)]
     pub llm: Option<String>,
 
     /// Auto-approve generated plans
-    #[serde(default)]
     pub auto_approve: bool,
 
     /// Enable reasoning in planning
-    #[serde(default)]
     pub reasoning: bool,
 }
 
 /// Configuration for multi-agent memory
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MultiAgentMemoryConfig {
     /// User identification
-    #[serde(default)]
     pub user_id: Option<String>,
 
     /// Memory provider config
-    #[serde(default)]
     pub config: HashMap<String, serde_json::Value>,
 }
 
@@ -1240,5 +1254,96 @@ mod tests {
         let config = OutputConfig::new().silent().file("output.txt");
         assert_eq!(config.mode, "silent");
         assert_eq!(config.file, Some("output.txt".to_string()));
+    }
+
+    /// The same values must come from `new()`, `Default` and an empty document.
+    fn assert_one_default<T>(new: T)
+    where
+        T: Default + Serialize + serde::de::DeserializeOwned,
+    {
+        let name = std::any::type_name::<T>();
+        let default = serde_json::to_value(T::default()).unwrap();
+        assert_eq!(serde_json::to_value(new).unwrap(), default, "{name}: new()");
+        let parsed: T = serde_json::from_str("{}").unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            default,
+            "{name}: {{}}"
+        );
+    }
+
+    #[test]
+    fn every_config_has_one_set_of_defaults() {
+        use crate::context::{ContextConfig, FastContextConfig};
+        use crate::thinking::{ThinkingBudget, ThinkingConfig};
+
+        assert_one_default(MemoryConfig::new());
+        assert_one_default(HooksConfig::new());
+        assert_one_default(OutputConfig::new());
+        assert_one_default(ExecutionConfig::new());
+        assert_one_default(GuardrailConfig::new());
+        assert_one_default(KnowledgeConfig::new());
+        assert_one_default(PlanningConfig::new());
+        assert_one_default(ReflectionConfig::new());
+        assert_one_default(CachingConfig::new());
+        assert_one_default(WebConfig::new());
+        assert_one_default(AutonomyConfig::new());
+        assert_one_default(SkillsConfig::new());
+        assert_one_default(TemplateConfig::new());
+        assert_one_default(MultiAgentHooksConfig::default());
+        assert_one_default(MultiAgentOutputConfig::default());
+        assert_one_default(MultiAgentExecutionConfig::default());
+        assert_one_default(MultiAgentPlanningConfig::default());
+        assert_one_default(MultiAgentMemoryConfig::default());
+        assert_one_default(ContextConfig::new());
+        assert_one_default(FastContextConfig::new());
+        assert_one_default(ThinkingBudget::new().build());
+        assert_one_default(ThinkingConfig::default());
+    }
+
+    #[test]
+    fn defaults_are_safe_and_usable() {
+        let autonomy = AutonomyConfig::new();
+        assert!(autonomy.require_approval);
+        assert_eq!(autonomy.level, AutonomyLevel::Suggest);
+        assert!(!PlanningConfig::new().auto_approve);
+        assert_eq!(GuardrailConfig::new().max_retries, 3);
+        KnowledgeConfig::new().validate().unwrap();
+        ExecutionConfig::new().validate().unwrap();
+        ReflectionConfig::new().validate().unwrap();
+    }
+
+    #[test]
+    fn small_chunks_keep_a_valid_overlap() {
+        let config = KnowledgeConfig::new().chunk_size(100);
+        assert_eq!(config.chunk_overlap, 20);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn impossible_values_are_rejected() {
+        let nan = KnowledgeConfig {
+            retrieval_threshold: f32::NAN,
+            ..KnowledgeConfig::new()
+        };
+        assert!(nan.validate().is_err());
+        assert!(KnowledgeConfig::new().chunk_size(0).validate().is_err());
+        assert!(KnowledgeConfig::new()
+            .chunk_overlap(1000)
+            .validate()
+            .is_err());
+        assert!(ExecutionConfig::new().max_iterations(0).validate().is_err());
+        assert!(ReflectionConfig::new()
+            .min_iterations(9)
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn unknown_enum_values_are_errors_that_list_the_valid_ones() {
+        let err = serde_json::from_str::<AutonomyConfig>(r#"{"level":"yolo"}"#).unwrap_err();
+        assert!(err.to_string().contains("suggest"), "{err}");
+        assert!(serde_json::from_str::<GuardrailConfig>(r#"{"on_fail":"ignore"}"#).is_err());
+        assert!(serde_json::from_str::<KnowledgeConfig>(r#"{"chunk_size":-1}"#).is_err());
     }
 }

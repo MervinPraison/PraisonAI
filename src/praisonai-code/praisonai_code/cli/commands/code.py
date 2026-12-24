@@ -162,6 +162,8 @@ def code_main(
     profile_deep: bool = typer.Option(False, "--profile-deep", help="Enable deep profiling (cProfile stats, higher overhead)"),
     print_mode: bool = typer.Option(False, "--print", "-p", help="Headless one-shot: emit a clean machine-readable result (no decorations/profiling) and exit with a status-reflecting code"),
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Output format for -p/--print: json (default) or text"),
+    workspace_instructions: bool = typer.Option(False, "--workspace-instructions", help="Opt-in: add workspace facts (date, working directory, platform) to the system prompt. Env fallback: PRAISON_WORKSPACE_INSTRUCTIONS"),
+    git_status: bool = typer.Option(False, "--git-status", help="Opt-in: include Git branch/dirty state in workspace instructions; implies --workspace-instructions. Env fallback: PRAISON_GIT_STATUS"),
     pure: bool = typer.Option(False, "--pure", "--no-plugins", help="Skip discovery/loading of external plugins for this run only (equivalent to PRAISONAI_NO_PLUGINS=1); persisted enable/disable state is unchanged"),
 ):
     """
@@ -206,7 +208,7 @@ def code_main(
     # Resolve --append-system-prompt (literal text or @file) and export it so
     # every downstream agent-construction path appends it to the system prompt.
     from praisonai_code.cli.utils.append_prompt import apply_append_system_prompt
-    apply_append_system_prompt(append_system_prompt)
+    resolved_append_prompt = apply_append_system_prompt(append_system_prompt)
 
     # --file/-f attachments are documented in this command's own examples
     # (`praisonai code "Fix the bug" --file main.py`) but never reached the
@@ -290,6 +292,14 @@ def code_main(
     if revert is not None:
         _revert_workspace(revert, workspace or os.getcwd(), verbose)
         return
+
+    # Opt-in workspace facts, built after the workspace is selected so they
+    # describe the directory this session works in.
+    from praisonai_code.integration.workspace_facts import scope_workspace_prompt
+    scope_workspace_prompt(
+        ctx, resolved_append_prompt, workspace_instructions, git_status,
+        cwd=os.environ.get("PRAISONAI_WORKSPACE"),
+    )
 
     # --checkpoints opts the session into turn-aware auto-checkpointing,
     # surfaced to the interactive loop via the env override the session
@@ -844,7 +854,7 @@ def _run_print_code(
 
             accumulate_session_usage(resolved_session, model=model)
             # Auto-title from first exchange when unnamed (Issue #5141).
-            maybe_auto_title_session(resolved_session)
+            maybe_auto_title_session(resolved_session, background=True)
         except Exception:
             pass
 

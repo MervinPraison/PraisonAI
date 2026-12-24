@@ -431,12 +431,9 @@ class MentionsParser:
             # Try to extract text from HTML
             if '<html' in content.lower():
                 # Simple HTML text extraction
-                import re
-                # Remove scripts and styles
-                content = re.sub(r'<script[^>]*>.*?</script>', '', content, flags=re.DOTALL | re.IGNORECASE)
-                content = re.sub(r'<style[^>]*>.*?</style>', '', content, flags=re.DOTALL | re.IGNORECASE)
-                # Remove tags
-                content = re.sub(r'<[^>]+>', ' ', content)
+                from praisonaiagents.utils.text_spans import remove_tag_spans, remove_tags
+                content = remove_tag_spans(content, "script")
+                content = remove_tags(remove_tag_spans(content, "style"))
                 # Clean whitespace
                 content = ' '.join(content.split())
             

@@ -50,6 +50,7 @@ def test_streaming_tool_call_is_executed_before_follow_up(monkeypatch):
                 SimpleNamespace(
                     error=None,
                     function_name="lookup",
+                    arguments={},
                     result="ok",
                     tool_call_id="call-1",
                     is_ollama=False,
@@ -200,6 +201,7 @@ def test_streaming_cancel_skips_follow_up_completion(monkeypatch):
                 SimpleNamespace(
                     error="cancelled",
                     function_name="lookup",
+                    arguments={},
                     result={"error": "cancelled"},
                     tool_call_id="call-1",
                     is_ollama=False,

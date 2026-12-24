@@ -27,6 +27,10 @@ class PolicyRule:
     name: Optional[str] = None
     priority: int = 0  # Higher priority rules are evaluated first
     
+    def __post_init__(self):
+        # Accept "deny" as well as PolicyAction.DENY; an unknown action raises.
+        self.action = PolicyAction(self.action)
+    
     def matches(self, resource: str, context: Dict[str, Any]) -> bool:
         """
         Check if this rule matches the given resource and context.
@@ -105,7 +109,16 @@ class Policy:
     description: Optional[str] = None
     enabled: bool = True
     priority: int = 0  # Higher priority policies are evaluated first
-    
+
+    def __post_init__(self):
+        # Rules are evaluated in list order, so keep the list sorted by
+        # priority (descending) however the policy was built. add_rule()
+        # already re-sorts; without this, rules passed to the constructor
+        # were evaluated in the order given and a high-priority deny listed
+        # after a low-priority allow never fired. sorted() copies, so the
+        # caller's list is not mutated; equal priorities keep their order.
+        self.rules = sorted(self.rules, key=lambda r: r.priority, reverse=True)
+
     def add_rule(self, rule: PolicyRule):
         """Add a rule to this policy."""
         self.rules.append(rule)
@@ -166,8 +179,7 @@ class Policy:
                 name=rule_data.get("name"),
                 priority=rule_data.get("priority", 0)
             ))
-        rules.sort(key=lambda r: r.priority, reverse=True)  # as add_rule does
-        
+        # Priority ordering is applied by Policy.__post_init__.
         return cls(
             name=data["name"],
             rules=rules,

@@ -93,6 +93,13 @@ def _build_provider_defaults() -> tuple:
 _PROVIDER_DEFAULTS = _build_provider_defaults()
 
 
+def _first_configured_provider() -> tuple[str, str] | None:
+    return next(
+        ((key_var, model) for key_var, model in _PROVIDER_DEFAULTS if os.environ.get(key_var)),
+        None,
+    )
+
+
 def _load_model_catalogue():
     """Load model catalogue for optional validation."""
     try:
@@ -150,19 +157,17 @@ def default_model_for_available_provider(
     """
     catalogue = _load_model_catalogue() if validate else None
 
-    for key_var, model in _PROVIDER_DEFAULTS:
-        if not os.environ.get(key_var):
-            continue
-        model = _best_available_for_key(key_var, model)
-        if catalogue is not None:
-            bare = model.split("/", 1)[-1]
-            try:
-                catalogue.validate_model(bare)
-            except Exception:
-                pass
-        return model
-
-    return _DEFAULT_MODEL
+    configured = _first_configured_provider()
+    if configured is None:
+        return _DEFAULT_MODEL
+    model = _best_available_for_key(*configured)
+    if catalogue is not None:
+        bare = model.split("/", 1)[-1]
+        try:
+            catalogue.validate_model(bare)
+        except Exception:
+            pass
+    return model
 
 
 def has_provider_credential() -> bool:

@@ -1,6 +1,6 @@
 # Feature Parity Tracker
 
-> **Version:** 1.7.6 | **Last Updated:** 2026-12-14
+> **Version:** 1.7.6 | **Last Updated:** 2026-12-23
 > **Source of Truth:** Python SDK (praisonaiagents)
 
 > [!IMPORTANT]
@@ -609,10 +609,10 @@ from praisonaiagents import AuthProfile, FailoverConfig, FailoverManager, Provid
 </details>
 
 <details>
-<summary><strong>main</strong> (13 exports)</summary>
+<summary><strong>main</strong> (12 exports)</summary>
 
 ```python
-from praisonaiagents import ReflectionOutput, TaskOutput, async_display_callbacks, clean_triple_backticks, display_error, display_generating, display_instruction, display_interaction, display_self_reflection, display_tool_call...
+from praisonaiagents import TaskOutput, async_display_callbacks, clean_triple_backticks, display_error, display_generating, display_instruction, display_interaction, display_self_reflection, display_tool_call, error_logs...
 ```
 
 </details>
@@ -636,7 +636,7 @@ from praisonaiagents import Memory
 </details>
 
 <details>
-<summary><strong>other</strong> (127 exports)</summary>
+<summary><strong>other</strong> (128 exports)</summary>
 
 ```python
 from praisonaiagents import AGGRESSIVE_POLICY, AgentMessageEvent, AgentRunOutcome, AgentRuntimeProtocol, Agents, AsyncLearnProtocol, AutoMemory, AutonomyConfig, BALANCED_POLICY, BackendNotAvailableError...

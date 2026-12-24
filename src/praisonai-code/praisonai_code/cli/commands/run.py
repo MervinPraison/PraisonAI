@@ -1584,6 +1584,8 @@ def run_main(
     approve_all_tools: bool = typer.Option(False, "--approve-all-tools", help="Require approval for ALL tool calls, not just dangerous tools"),
     approval_timeout: Optional[str] = typer.Option(None, "--approval-timeout", help="Seconds to wait for approval. Use 'none' for indefinite wait"),
     no_rules: bool = typer.Option(False, "--no-rules", help="Disable auto-injection of project instruction files"),
+    workspace_instructions: bool = typer.Option(False, "--workspace-instructions", help="Opt-in: add workspace facts (date, working directory, platform) to the system prompt. Env fallback: PRAISON_WORKSPACE_INSTRUCTIONS"),
+    git_status: bool = typer.Option(False, "--git-status", help="Opt-in: include Git branch/dirty state in workspace instructions; implies --workspace-instructions. Env fallback: PRAISON_GIT_STATUS"),
     pure: bool = typer.Option(False, "--pure", "--no-plugins", help="Skip discovery/loading of external plugins for this run only (equivalent to PRAISONAI_NO_PLUGINS=1); persisted enable/disable state is unchanged"),
     instructions: Optional[List[str]] = typer.Option(None, "--instructions", help="Extra instruction/context source (file path, glob, or http(s):// URL) to load alongside AGENTS.md/CLAUDE.md. Repeatable; merges on top of config-declared 'instructions'."),
     # Permission flags for CI-safe declarative policies
@@ -1742,6 +1744,24 @@ def run_main(
     from ..utils.append_prompt import apply_append_system_prompt
     resolved_append_prompt = apply_append_system_prompt(append_system_prompt)
 
+    from praisonai_code.integration.workspace_facts import scope_workspace_prompt
+
+    def workspace_prompt():
+        return scope_workspace_prompt(ctx, resolved_append_prompt, workspace_instructions, git_status)
+
+    # With isolation the effective directory is known only inside the worktree.
+    if not worktree:
+        merged_append_prompt = workspace_prompt()
+        # The warm runtime cannot receive the block, so --attach would run
+        # in-process and publish no events.
+        if attach and merged_append_prompt != resolved_append_prompt:
+            get_output_controller().print_error(
+                "--attach cannot be combined with --workspace-instructions or --git-status "
+                "(or PRAISON_WORKSPACE_INSTRUCTIONS / PRAISON_GIT_STATUS)"
+            )
+            raise typer.Exit(1)
+        resolved_append_prompt = merged_append_prompt
+
     # Merge config-declared instruction sources (layered global→project) with
     # repeatable ``--instructions`` flags so both the prompt and profiled run
     # paths load the same extra guidance alongside AGENTS.md/CLAUDE.md.
@@ -1827,9 +1847,11 @@ def run_main(
                 raise typer.Exit(1)
 
     is_yaml_target = bool(target and _is_yaml_file(target))
+    declared_session = None
     if is_yaml_target and not (agent or command):
         from ..state.yaml_run_session import apply_yaml_session_defaults
 
+        explicit_session = session is not None or continue_session
         try:
             session, create_session = apply_yaml_session_defaults(
                 target,
@@ -1838,7 +1860,10 @@ def run_main(
                 cli_continue=continue_session,
                 cli_fork=fork,
                 cli_no_save=no_save,
+                cli_framework=framework,
             )
+            if not explicit_session:
+                declared_session = session
         except ValueError as exc:
             if _yaml_json_stdout(output_mode, output):
                 typer.echo(str(exc), err=True)
@@ -2226,6 +2251,9 @@ def run_main(
     # Check if target is a file or prompt (case-insensitive extension, shared
     # with the stdin-ingestion gate above so both decisions stay consistent).
     is_file = is_yaml_target
+    # A session named by the file (not by --session/--continue) is reused by each
+    # run, so the team restore must leave the tasks that are due again to run.
+    reuse_declared = bool(declared_session) and not fork and not no_save
 
     # Only the direct-prompt path forwards to the warm runtime, so reject
     # --attach on file execution rather than letting it run with no observable
@@ -2270,6 +2298,7 @@ def run_main(
                 continue_session=continue_session,
                 session=session,
                 create_session=create_session,
+                declared_session=reuse_declared,
                 fork=fork,
                 no_save=no_save,
                 approval=approval,
@@ -2311,6 +2340,8 @@ def run_main(
     if is_file:
         def run_yaml(file_path, **kwargs):
             with _worktree_isolation(worktree, target, keep=keep):
+                if worktree:
+                    workspace_prompt()
                 file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
                 _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
                 return _run_from_file(file_path, permissions_config=file_permissions, **kwargs)
@@ -2331,6 +2362,7 @@ def run_main(
             continue_session=continue_session,
             session=session,
             create_session=create_session,
+            declared_session=reuse_declared,
             fork=fork,
             no_save=no_save,
             approval=approval,
@@ -2340,6 +2372,8 @@ def run_main(
         return
 
     with _worktree_isolation(worktree, target, keep=keep):
+        if worktree:
+            resolved_append_prompt = workspace_prompt()
         # Run as prompt
         permissions_config = _parse_permissions(allow, deny, permissions, permission_default)
         mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
@@ -2463,6 +2497,7 @@ def _run_from_file(
     permissions_config: Optional[dict] = None,
     *,
     create_session: bool = False,
+    declared_session: bool = False,
 ):
     """Run agents from a YAML file."""
     output = get_output_controller()
@@ -2566,6 +2601,7 @@ def _run_from_file(
             args = Args()
             args.auto_save = auto_save_name
             args.resume_session = session_id
+            args.declared_session = declared_session
             args.cli_project_sessions = bool(session_id or auto_save_name)
             args.output = output_mode
             args.max_tokens = max_tokens
@@ -2584,7 +2620,9 @@ def _run_from_file(
         # Run
         result = praison.run()
         
-        _record_session_usage(session_id or auto_save_name, model, output)
+        _record_session_usage(
+            session_id or auto_save_name, model, output, agent_saves_totals=False
+        )
         if not _run_succeeded(result):
             _report_run_failure(output)
         output.emit_result(
@@ -2709,10 +2747,10 @@ def _run_prompt(
     _manifest_session = None
 
     try:
-        # Handle session continuity first (before any execution mode)
+        # Plain prompts may finish without consulting the legacy model config.
         from praisonai_code.cli.main import PraisonAI
-        
-        praison = PraisonAI()
+
+        praison = PraisonAI(_lazy_config_list=True)
         
         if model:
             praison.config_list[0]['model'] = model
@@ -3187,7 +3225,9 @@ def _end_manifest_run(handle) -> None:
         pass
 
 
-def _record_session_usage(session_id, model, output, *, suppress_info: bool = False) -> None:
+def _record_session_usage(
+    session_id, model, output, *, suppress_info: bool = False, agent_saves_totals: bool = True
+) -> None:
     """Accumulate this run's token/cost usage into the active session and show
     a compact running total footer (Issue #2421).
 
@@ -3195,7 +3235,8 @@ def _record_session_usage(session_id, model, output, *, suppress_info: bool = Fa
     in JSON mode so machine-readable output is unaffected. ``suppress_info``
     extends that to ``run --output json``, where the per-command selector is the
     scripting contract but the controller is a human-facing one, so its
-    ``is_json_mode`` alone would not catch the footer.
+    ``is_json_mode`` alone would not catch the footer. ``agent_saves_totals``
+    is described on ``accumulate_session_usage``.
     """
     if not session_id:
         return
@@ -3206,14 +3247,16 @@ def _record_session_usage(session_id, model, output, *, suppress_info: bool = Fa
             maybe_auto_title_session,
         )
 
-        usage = accumulate_session_usage(session_id, model=model)
+        usage = accumulate_session_usage(
+            session_id, model=model, agent_saves_totals=agent_saves_totals
+        )
     except Exception:
         return
 
     # Auto-title the session from its first exchange when unnamed so
     # `session list`/resume show meaningful names (Issue #5141). Best-effort.
     try:
-        maybe_auto_title_session(session_id)
+        maybe_auto_title_session(session_id, background=True)
     except Exception:
         pass
 
@@ -3249,6 +3292,7 @@ def _run_from_file_profiled(
     permissions_config: Optional[dict] = None,
     *,
     create_session: bool = False,
+    declared_session: bool = False,
 ):
     """Run agents from a YAML file with profiling enabled."""
     from praisonai_code.cli.features.cli_profiler import (
@@ -3328,6 +3372,7 @@ def _run_from_file_profiled(
         args = Args()
         args.auto_save = auto_save_name
         args.resume_session = session_id
+        args.declared_session = declared_session
         args.cli_project_sessions = bool(session_id or auto_save_name)
         args.output = output_mode
         args.max_tokens = max_tokens
@@ -3367,7 +3412,9 @@ def _run_from_file_profiled(
         else:
             _os_guard.environ[_IN_MODERN_RUN_ENV] = _prev_in_run
     
-    _record_session_usage(session_id or auto_save_name, model, None)
+    _record_session_usage(
+        session_id or auto_save_name, model, None, agent_saves_totals=False
+    )
     
     profiler.stop()
     
@@ -3786,7 +3833,10 @@ def _run_custom_agent(
             bridge.emit_run_result(
                 result, ok=succeeded and not truncated and not block_reason
             )
-        _record_session_usage(session_id or auto_save_name, model, output)
+        # With --no-save the agent keeps nothing in the session, totals included.
+        _record_session_usage(
+            session_id or auto_save_name, model, output, agent_saves_totals=not no_save
+        )
         # A provider block/refusal/truncation wins over a generic empty-result
         # failure so the specific, actionable reason is not masked.
         if block_reason:

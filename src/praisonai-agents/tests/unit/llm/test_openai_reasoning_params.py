@@ -4,6 +4,7 @@ Reasoning models (o-series/gpt-5+) reject an explicit ``null`` for
 ``max_tokens`` and require ``max_completion_tokens`` instead.
 """
 
+from types import SimpleNamespace
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
@@ -68,9 +69,15 @@ def test_non_reasoning_model_keeps_max_tokens():
     assert "max_completion_tokens" not in sent
 
 
+def _last_chunk():
+    delta = SimpleNamespace(content="ok", tool_calls=None)
+    choice = SimpleNamespace(index=0, delta=delta, finish_reason="stop")
+    return SimpleNamespace(id="c", model="o3-mini", choices=[choice], usage=None)
+
+
 def test_streaming_path_omits_null_max_tokens():
     client = _client()
-    client._sync_client.chat.completions.create.return_value = iter(())
+    client._sync_client.chat.completions.create.return_value = iter([_last_chunk()])
     client.process_stream_response(
         messages=[{"role": "user", "content": "hi"}],
         model="o3-mini", temperature=None, max_tokens=None,
@@ -80,14 +87,13 @@ def test_streaming_path_omits_null_max_tokens():
     assert "temperature" not in sent
 
 
-async def _empty_stream():
-    return
-    yield
+async def _short_stream():
+    yield _last_chunk()
 
 
 def test_async_streaming_path_maps_max_tokens():
     client = _client()
-    client._async_client.chat.completions.create = AsyncMock(return_value=_empty_stream())
+    client._async_client.chat.completions.create = AsyncMock(return_value=_short_stream())
     asyncio.run(client.process_stream_response_async(
         messages=[{"role": "user", "content": "hi"}],
         model="o3-mini", temperature=None, max_tokens=100,
@@ -100,7 +106,7 @@ def test_async_streaming_path_maps_max_tokens():
 
 def test_tools_streaming_path_maps_max_tokens():
     client = _client()
-    client._sync_client.chat.completions.create.return_value = iter(())
+    client._sync_client.chat.completions.create.return_value = iter([SimpleNamespace(choices=[])])
     list(client.chat_completion_with_tools_stream(
         messages=[{"role": "user", "content": "hi"}],
         model="o3-mini", temperature=None, max_tokens=100,

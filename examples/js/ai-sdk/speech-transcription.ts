@@ -49,7 +49,7 @@ console.log('Audio saved to output.mp3');
 // Transcribe audio file
 const result = await transcribe({
   audio: await fs.readFile('audio.mp3'),
-  model: 'openai/whisper-1',
+  model: 'openai/gpt-transcribe',
 });
 
 console.log('Transcription:', result.text);

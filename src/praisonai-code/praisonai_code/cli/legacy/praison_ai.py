@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import logging
 import importlib
+from functools import cached_property
 
 from praisonai_code._version import get_package_version
 from praisonai_code._framework_availability import is_available
@@ -280,7 +281,10 @@ def _run_acp(acp_args):
 
 
 class PraisonAI:
-    def __init__(self, agent_file="agents.yaml", framework="", auto=False, init=False, agent_yaml=None, tools=None):
+    def __init__(
+        self, agent_file="agents.yaml", framework="", auto=False, init=False,
+        agent_yaml=None, tools=None, *, _lazy_config_list=False,
+    ):
         """
         Initialize the PraisonAI object with default parameters.
         """
@@ -295,10 +299,9 @@ class PraisonAI:
             _ensure_telemetry_defaults()
         self.agent_yaml = agent_yaml
         self._interactive_mode = False  # Flag for interactive TUI mode
-        # Create config_list with AutoGen compatibility
-        # Resolve LLM endpoint configuration from environment variables
-        from praisonai_code.llm.config import build_config_list
-        self.config_list = build_config_list()
+        if not _lazy_config_list:
+            # Legacy callers get a snapshot of the constructor's environment.
+            _ = self.config_list
         self.agent_file = agent_file
         self.framework = framework
         
@@ -313,6 +316,13 @@ class PraisonAI:
         self.auto = auto
         self.init = init
         self.tools = tools or []  # Store tool class names as a list
+
+    @cached_property
+    def config_list(self):
+        """Resolve the AutoGen-style config used by framework and YAML runs."""
+        from praisonai_code.llm.config import build_config_list
+
+        return build_config_list()
 
     def run(self):
         """
@@ -395,7 +405,7 @@ class PraisonAI:
         
         # Preserve project session flags set by ``praison run`` before parse_args()
         if preserved_args and getattr(preserved_args, 'cli_project_sessions', False):
-            for attr in ('auto_save', 'resume_session', 'cli_project_sessions'):
+            for attr in ('auto_save', 'resume_session', 'declared_session', 'cli_project_sessions'):
                 if hasattr(preserved_args, attr):
                     setattr(args, attr, getattr(preserved_args, attr))
 
@@ -462,7 +472,10 @@ class PraisonAI:
             
             # Handle schedule command
             if args.command == "schedule":
-                from ..features.agent_scheduler import AgentSchedulerHandler
+                from praisonai_code._wrapper_bridge import import_wrapper_module
+                AgentSchedulerHandler = import_wrapper_module(
+                    'praisonai.cli.features.agent_scheduler'
+                ).AgentSchedulerHandler
                 # Check for subcommands (start, list, stop, logs, restart)
                 subcommand = unknown_args[0] if unknown_args and not unknown_args[0].startswith('-') else None
                 
@@ -1356,8 +1369,9 @@ class PraisonAI:
             
             elif args.command == 'templates':
                 # Templates command - manage and run templates/recipes
-                from ..features.templates import handle_templates_command
-                exit_code = handle_templates_command(unknown_args)
+                from praisonai_code._wrapper_bridge import import_wrapper_module
+                _templates_mod = import_wrapper_module('praisonai.cli.features.templates')
+                exit_code = _templates_mod.handle_templates_command(unknown_args)
                 sys.exit(exit_code)
             
             elif args.command == 'recipe':
@@ -1702,9 +1716,8 @@ class PraisonAI:
             
             elif args.command == 'wizard':
                 # Wizard command - interactive project setup
-                from ..features.wizard import handle_wizard_command
-                exit_code = handle_wizard_command(unknown_args)
-                sys.exit(exit_code)
+                from ..features.wizard import OnboardingWizard
+                sys.exit(0 if OnboardingWizard().run() else 1)
             
             elif args.command == 'migrate':
                 # Migrate command - config migration between formats
@@ -2148,6 +2161,8 @@ class PraisonAI:
             # continuity as single-agent prompt runs.
             if resume_session:
                 cli_config['resume_session'] = resume_session
+                if getattr(self.args, 'declared_session', False):
+                    cli_config['declared_session'] = True
             if auto_save:
                 cli_config['auto_save'] = auto_save
             

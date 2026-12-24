@@ -28,6 +28,7 @@ import asyncio
 import logging
 import os
 import time
+from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 from urllib.parse import quote
 
@@ -44,11 +45,13 @@ from praisonaiagents.bots import (
 )
 from praisonaiagents.bots.protocols import ChannelField, PlatformCapabilities
 
+from ._channel_access import user_ids, warn_if_nobody_matches
 from ._commands import format_status, format_help, handle_stop_command
 from ._failure import failure_reply_text
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
+from ._unknown_user import is_signal_sender_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -124,12 +127,13 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._allow_silence = getattr(self.config, "allow_silence", False)
         self._poll_interval = max(0.2, float(poll_interval))
 
-        # DM allowlist (normalised to digits so "+1 555" and "1555" match).
-        self._allowed_users: set[str] = set()
-        for u in allowed_users or []:
-            digits = "".join(c for c in u if c.isdigit())
-            if digits:
-                self._allowed_users.add(digits)
+        # DM allowlist: ``allowed_users`` adds to the config's own list.
+        listed = self.config.allowed_users
+        if more := [u for u in user_ids({"allowed_users": allowed_users}) if u not in listed]:
+            self.config = replace(self.config, allowed_users=[*listed, *more])
+        warn_if_nobody_matches(self.config.allowed_users, "signal")
+        # Sender -> every id of that account, so a config reload can judge its runs.
+        self._sender_ids: Dict[str, List[str]] = {}
 
         self._is_running = False
         self._started_at: Optional[float] = None
@@ -391,12 +395,12 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         is_group = bool(group_id)
         chat_id = group_id if is_group else source
 
-        # DM allowlist (groups pass through — group membership is the gate there).
-        if self._allowed_users and not is_group:
-            sender_digits = "".join(c for c in source if c.isdigit())
-            if sender_digits not in self._allowed_users:
-                logger.debug("Signal: sender %s not in allowlist", source)
-                return
+        # One account, named by its number, its UUID or both.
+        ids = [i for i in (source, envelope.get("sourceNumber"), envelope.get("sourceUuid")) if i]
+        if not is_signal_sender_allowed(self, ids, group_id):
+            logger.debug("Signal: sender %s not allowed in chat %s", source, chat_id)
+            return
+        self._sender_ids[source] = ids
 
         # Issue #5929: transcribe only after the allowlist gate so rejected
         # senders trigger no download or STT work.
@@ -443,7 +447,8 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             cmd_handler = self._command_handlers.get(cmd_name)
             if cmd_handler:
                 try:
-                    response = await cmd_handler(bot_message)
+                    denials = [self.command_denial(i, cmd_name) for i in ids]
+                    response = denials[0] if all(denials) else await cmd_handler(bot_message)
                     if response:
                         await self.send_message(chat_id, response, group=is_group)
                 except Exception as e:  # noqa: BLE001

@@ -1,0 +1,902 @@
+//! [`FailoverProvider`]: several models or keys behind one [`LlmProvider`].
+
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use futures::StreamExt;
+
+use super::{AuthProfile, FailoverConfig, FailoverManager, FailoverStatus, ProviderStatus};
+use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
+use crate::llm::{
+    has_base_url, jittered, native_provider, text_of, LlmConfig, LlmEvent, LlmEventStream,
+    LlmProvider, LlmRequest, LlmResponse, Message, OpenAiProvider, MAX_RETRY_AFTER,
+};
+use crate::sync::catch_panic;
+use crate::tools::ToolDefinition;
+
+/// Asks the first of several providers that is not in cooldown, and the next
+/// one when it fails.
+///
+/// # When it switches
+///
+/// It switches when the cause lies with the provider, the key or the
+/// connection: rate limit, quota, server error, timeout, lost connection,
+/// rejected key, missing permission, unknown model, unusable reply. An error
+/// without a typed reason ([`Error::Llm`], [`Error::Http`], [`Error::Io`])
+/// counts as one of these.
+///
+/// It does not switch when the cause lies with the request: invalid request,
+/// context length, content filter, refusal. Another provider does not repair
+/// those, and asking around until one accepts is not for a library to decide.
+/// They are returned at once and start no cooldown.
+///
+/// # Cooldown
+///
+/// A provider that failed is avoided for as long as it asked for
+/// (`Retry-After`), else for [`FailoverConfig::cooldown_on_rate_limit`] or
+/// [`FailoverConfig::cooldown_on_error`]. One in cooldown is asked only after
+/// all others have failed. State is shared by all requests made through this
+/// value, and is seen with [`status`](Self::status).
+///
+/// # Retries and total time
+///
+/// If every provider has failed, those that may recover (rate limit, server
+/// error, lost connection, but not timeout) are asked again after a delay, up
+/// to [`FailoverConfig::max_retries`] times.
+///
+/// Retries inside a provider multiply with this: each switch then waits for
+/// them. [`from_profiles`](Self::from_profiles) turns them off. For
+/// [`new`](Self::new), build the providers with
+/// [`LlmConfig::max_retries(0)`](LlmConfig::max_retries). A server that says
+/// nothing costs its full [`LlmConfig::timeout`] (10 minutes by default)
+/// before the next one is asked, so set a shorter one here.
+///
+/// # Streams
+///
+/// It switches only before the first event of a stream. A stream that breaks
+/// later ends with the error, since text was handed out already; the next
+/// request then avoids that provider.
+///
+/// # Which model
+///
+/// [`model`](LlmProvider::model) is always the model of the first provider,
+/// also while another one answers. Prompts are sized by it, so a backup with a
+/// smaller context window can fail with `ContextLength`.
+pub struct FailoverProvider {
+    model: String,
+    providers: Vec<(String, Arc<dyn LlmProvider>)>,
+    manager: Arc<Mutex<FailoverManager>>,
+}
+
+/// Whether another provider may succeed where this one failed.
+fn is_worth_switching(error: &Error) -> bool {
+    use LlmErrorKind::*;
+    match error {
+        // No wildcard, so that a new kind has to be decided on.
+        Error::LlmFailure(failure) => match failure.kind {
+            RateLimited | QuotaExceeded | Server | Timeout | Connection | Authentication
+            | PermissionDenied | NotFound | InvalidResponse => true,
+            InvalidRequest | ContextLength | ContentFilter | Refusal => false,
+        },
+        Error::WithContext { source, .. } => is_worth_switching(source),
+        // From providers that do not type their errors.
+        Error::Llm(_) | Error::Http(_) | Error::Io(_) => true,
+        _ => false,
+    }
+}
+
+/// How one provider failed during one request.
+struct Attempts {
+    name: String,
+    count: u32,
+    error: Error,
+    /// Not to be asked again before this, or at all.
+    again_at: Option<Instant>,
+}
+
+impl FailoverProvider {
+    /// Use `providers` in this order, with the default [`FailoverConfig`].
+    ///
+    /// Build them with [`LlmConfig::max_retries(0)`](LlmConfig::max_retries),
+    /// see [above](Self#retries-and-total-time).
+    pub fn new(providers: Vec<Arc<dyn LlmProvider>>) -> Result<Self> {
+        Self::with_config(providers, FailoverConfig::default())
+    }
+
+    /// Use `providers` in this order. In [`status`](Self::status) they are
+    /// named by their model, numbered where that is not unique.
+    pub fn with_config(
+        providers: Vec<Arc<dyn LlmProvider>>,
+        config: FailoverConfig,
+    ) -> Result<Self> {
+        let mut manager = FailoverManager::new(config);
+        let mut named: Vec<(String, Arc<dyn LlmProvider>)> = Vec::new();
+        for (position, provider) in providers.into_iter().enumerate() {
+            let model = provider.model().to_string();
+            let mut name = model.clone();
+            let mut number = 2;
+            while named.iter().any(|(taken, _)| *taken == name) {
+                name = format!("{model} #{number}");
+                number += 1;
+            }
+            let priority = i32::try_from(position).unwrap_or(i32::MAX);
+            let profile = AuthProfile::new(name.clone(), "custom", "")
+                .model(model)
+                .priority(priority);
+            manager.add_profile(profile);
+            named.push((name, provider));
+        }
+        Self::build(manager, named)
+    }
+
+    /// One provider per profile of `manager`, for several
+    /// keys, models or gateways. The manager's configuration, callbacks and
+    /// cooldowns stay in use.
+    ///
+    /// `base` holds all other settings. A profile's key is always used, also
+    /// when it is empty (no key); its model and base URL are used when set.
+    /// `base.max_retries` is ignored, since the manager's configuration takes
+    /// care of retries.
+    ///
+    /// With a base URL, a profile is for an OpenAI-compatible server. Without
+    /// one, `openai`, `anthropic` and `gemini` (or `google`) use their own APIs.
+    /// Any other provider needs a base URL, so that its key is not sent to OpenAI.
+    /// `OPENAI_BASE_URL` is for `openai` profiles only, for the same reason.
+    pub fn from_profiles(manager: FailoverManager, base: LlmConfig) -> Result<Self> {
+        let mut named: Vec<(String, Arc<dyn LlmProvider>)> = Vec::new();
+        for profile in manager.list_profiles() {
+            let mut config = base.clone().api_key(&profile.api_key).max_retries(0);
+            if let Some(model) = &profile.model {
+                config.model = model.clone();
+            }
+            if let Some(url) = &profile.base_url {
+                config.base_url = Some(url.clone());
+            }
+            let vendor = profile.provider.as_str();
+            let provider: Arc<dyn LlmProvider> =
+                if has_base_url(&config) || vendor.eq_ignore_ascii_case("openai") {
+                    Arc::new(OpenAiProvider::new(config))
+                } else if let Some(native) = native_provider(vendor, &config) {
+                    native
+                } else {
+                    return Err(Error::config(format!(
+                        "failover profile {:?} is for provider {vendor:?}: set the base_url of \
+                         its OpenAI-compatible API",
+                        profile.name
+                    )));
+                };
+            named.push((profile.name.clone(), provider));
+        }
+        Self::build(manager, named)
+    }
+
+    fn build(
+        manager: FailoverManager,
+        providers: Vec<(String, Arc<dyn LlmProvider>)>,
+    ) -> Result<Self> {
+        manager.config.validate()?;
+        // Both lists are in order of priority.
+        let first = manager
+            .list_profiles()
+            .iter()
+            .zip(&providers)
+            .find(|(profile, _)| profile.status != ProviderStatus::Disabled);
+        let Some((_, (_, first))) = first else {
+            return Err(Error::config(
+                "failover needs at least one enabled provider",
+            ));
+        };
+        Ok(Self {
+            model: first.model().to_string(),
+            providers,
+            manager: Arc::new(Mutex::new(manager)),
+        })
+    }
+
+    /// The state of every provider.
+    pub fn status(&self) -> FailoverStatus {
+        lock(&self.manager).status()
+    }
+
+    /// The next provider to ask that `skip` does not rule out.
+    fn pick(&self, skip: impl Fn(&str) -> bool) -> Option<(String, Arc<dyn LlmProvider>)> {
+        let mut manager = lock(&self.manager);
+        let profile = manager.next_profile_except(skip)?;
+        let provider = self
+            .providers
+            .iter()
+            .find(|(name, _)| *name == profile.name);
+        provider.cloned()
+    }
+
+    /// Run `ask` with one provider after another until one succeeds. Returns
+    /// its result, its name, and when it was asked.
+    async fn first_success<T, F, Fut>(&self, ask: F) -> Result<(T, String, Instant)>
+    where
+        F: Fn(Arc<dyn LlmProvider>) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let (max_retries, first_delay) = {
+            let manager = lock(&self.manager);
+            (manager.config.max_retries, manager.get_retry_delay(0))
+        };
+        let mut delay = first_delay;
+        let mut failed: Vec<Attempts> = Vec::new();
+        let mut round = 0;
+        loop {
+            let round_started = Instant::now();
+            let mut asked: Vec<String> = Vec::new();
+            let mut left: Option<String> = None;
+            loop {
+                let next = self.pick(|name| {
+                    asked.iter().any(|asked| asked == name)
+                        || failed.iter().any(|f| {
+                            f.name == name && f.again_at.is_none_or(|at| at > round_started)
+                        })
+                });
+                let Some((name, provider)) = next else { break };
+                if let Some(from) = left.take() {
+                    self.announce(&from, &name);
+                }
+                let started = Instant::now();
+                let error = match ask(provider).await {
+                    Ok(value) => return Ok((value, name, started)),
+                    Err(error) => error,
+                };
+                if !is_worth_switching(&error) {
+                    return Err(all_failed(failed, name, error));
+                }
+                note_failure(&self.manager, &name, &error);
+                record(&mut failed, &name, error);
+                asked.push(name.clone());
+                left = Some(name);
+            }
+
+            // Everyone was asked. Wait for the first one that may recover.
+            let ready = failed.iter().filter_map(|f| f.again_at).min();
+            let wait = ready.map(|at| {
+                let until_ready = at.saturating_duration_since(Instant::now());
+                jittered(delay).max(until_ready)
+            });
+            match wait {
+                Some(wait) if round < max_retries && wait <= MAX_RETRY_AFTER.max(delay) => {
+                    round += 1;
+                    tracing::warn!(
+                        "every model failed, retry {round} of {max_retries} in {wait:?}"
+                    );
+                    tokio::time::sleep(wait).await;
+                    delay = lock(&self.manager).get_retry_delay(round);
+                }
+                _ => {
+                    let Some(last) = failed.pop() else {
+                        // Only if every profile were disabled, which `build` refuses.
+                        return Err(Error::config("no failover provider is enabled"));
+                    };
+                    return Err(all_failed(failed, describe(&last), last.error));
+                }
+            }
+        }
+    }
+
+    /// Refuse a schema that only some providers take, before one is asked.
+    fn check(&self, request: &LlmRequest<'_>) -> Result<()> {
+        if self.supports_output_schema(request) {
+            return Ok(());
+        }
+        request.refuse_output(&self.model)
+    }
+
+    /// Log the switch and tell the callbacks, which may use this provider and
+    /// so must not run under the lock.
+    fn announce(&self, from: &str, to: &str) {
+        tracing::warn!("model failover: {from} failed, asking {to}");
+        let (from, to, callbacks) = {
+            let manager = lock(&self.manager);
+            if manager.callbacks.is_empty() {
+                return;
+            }
+            let copy = |name: &str| manager.get_profile(name).cloned();
+            (copy(from), copy(to), manager.callbacks.clone())
+        };
+        if let (Some(from), Some(to)) = (from, to) {
+            for callback in callbacks {
+                if let Err(error) = catch_panic(|| callback(&from, &to)) {
+                    tracing::error!(%error, "failover callback failed");
+                }
+            }
+        }
+    }
+}
+
+/// Lock the manager, ignoring poisoning: its state is usable after a panic.
+fn lock(manager: &Mutex<FailoverManager>) -> MutexGuard<'_, FailoverManager> {
+    manager.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Start the cooldown for a failure.
+fn note_failure(manager: &Mutex<FailoverManager>, name: &str, error: &Error) {
+    let failure = error.llm_failure();
+    let is_limit = failure.is_some_and(|failure| {
+        matches!(
+            failure.kind,
+            LlmErrorKind::RateLimited | LlmErrorKind::QuotaExceeded
+        )
+    });
+    let retry_after = failure.and_then(|failure| failure.retry_after);
+    lock(manager).record_failure(name, &error.to_string(), is_limit, retry_after);
+}
+
+/// End a cooldown, unless another request failed after this one was sent.
+fn note_success(manager: &Mutex<FailoverManager>, name: &str, started: Instant) {
+    let mut manager = lock(manager);
+    let failed_since = manager
+        .get_profile(name)
+        .and_then(|profile| profile.last_error_time)
+        .is_some_and(|failed_at| failed_at > started);
+    if !failed_since {
+        manager.mark_success(name);
+    }
+}
+
+/// Add an attempt, keeping the latest failure at the end.
+fn record(failed: &mut Vec<Attempts>, name: &str, error: Error) {
+    let before = failed.iter().position(|f| f.name == name);
+    let count = before.map_or(0, |at| failed.remove(at).count);
+    let failure = error.llm_failure();
+    // A timeout is not repeated: it may have cost minutes already.
+    let may_recover = failure.is_some_and(|failure| {
+        failure.is_retryable() && failure.kind != LlmErrorKind::Timeout
+    });
+    let asked_to_wait = failure
+        .and_then(|failure| failure.retry_after)
+        .unwrap_or(Duration::ZERO);
+    failed.push(Attempts {
+        name: name.to_string(),
+        count: count + 1,
+        again_at: may_recover.then(|| super::after(asked_to_wait)),
+        error,
+    });
+}
+
+fn describe(attempts: &Attempts) -> String {
+    match attempts.count {
+        1 => attempts.name.clone(),
+        count => format!("{} ({count} attempts)", attempts.name),
+    }
+}
+
+/// An error that names every attempt. The last one is its source, so
+/// [`Error::llm_failure`] and [`Error::is_retryable`] look at that.
+fn all_failed(before: Vec<Attempts>, last: String, error: Error) -> Error {
+    if before.is_empty() {
+        return error.with_context(last);
+    }
+    let mut text = String::from("every model that was asked failed: ");
+    for attempts in &before {
+        text.push_str(&format!("{}: {}; ", describe(attempts), attempts.error));
+    }
+    error.with_context(text + &last)
+}
+
+#[async_trait]
+impl LlmProvider for FailoverProvider {
+    async fn chat(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> Result<LlmResponse> {
+        self.respond(LlmRequest::new(messages, tools)).await
+    }
+
+    /// The text of [`chat_events`](LlmProvider::chat_events), piece by piece.
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>> {
+        Ok(text_of(self.chat_events(messages, tools).await?))
+    }
+
+    /// Returns once the first event has arrived.
+    async fn chat_events(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> Result<LlmEventStream> {
+        self.respond_events(LlmRequest::new(messages, tools)).await
+    }
+
+    async fn respond(&self, request: LlmRequest<'_>) -> Result<LlmResponse> {
+        self.check(&request)?;
+        let (reply, name, started) = self
+            .first_success(|provider| async move { provider.respond(request).await })
+            .await?;
+        note_success(&self.manager, &name, started);
+        Ok(reply)
+    }
+
+    /// Returns once the first event has arrived.
+    async fn respond_events(&self, request: LlmRequest<'_>) -> Result<LlmEventStream> {
+        self.check(&request)?;
+        let ((first, rest), name, started) = self
+            .first_success(|provider| async move {
+                let mut events = provider.respond_events(request).await?;
+                match events.next().await {
+                    Some(first) => Ok((first?, events)),
+                    None => Err(LlmFailure::new(
+                        LlmErrorKind::Connection,
+                        "the reply stream ended before its first event",
+                    )
+                    .into()),
+                }
+            })
+            .await?;
+        let manager = self.manager.clone();
+        let events = futures::stream::once(futures::future::ready(Ok(first))).chain(rest);
+        Ok(Box::pin(events.inspect(move |event| match event {
+            Ok(LlmEvent::Completed(_)) => note_success(&manager, &name, started),
+            Err(error) if is_worth_switching(error) => note_failure(&manager, &name, error),
+            _ => {}
+        })))
+    }
+
+    /// Whether all providers do that are not disabled: any of them may have to
+    /// answer.
+    fn supports_output_schema(&self, request: &LlmRequest<'_>) -> bool {
+        let is_disabled = |name: &str| {
+            let manager = lock(&self.manager);
+            let profile = manager.get_profile(name);
+            profile.is_some_and(|profile| profile.status == ProviderStatus::Disabled)
+        };
+        let mut providers = self.providers.iter();
+        providers.all(|(name, provider)| {
+            is_disabled(name) || provider.supports_output_schema(request)
+        })
+    }
+
+    /// The model of the first provider, whichever one answers.
+    fn model(&self) -> &str {
+        &self.model
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::test_server::{Reply, TestServer};
+    use crate::llm::{MockLlmProvider, OutputSchema};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use LlmErrorKind::*;
+
+    fn failure(kind: LlmErrorKind) -> Error {
+        LlmFailure::new(kind, format!("{kind:?} happened")).into()
+    }
+
+    fn wait_for(kind: LlmErrorKind, wait: Duration) -> Error {
+        let mut failure = LlmFailure::new(kind, "wait");
+        failure.retry_after = Some(wait);
+        failure.into()
+    }
+
+    /// One pass and no waiting, unless a test is about that.
+    fn one_pass() -> FailoverConfig {
+        FailoverConfig::new().max_retries(0)
+    }
+
+    type Mocks = Vec<Arc<MockLlmProvider>>;
+
+    /// Providers that answer with "0", "1", ... once their errors are used up.
+    fn pool(size: usize, config: FailoverConfig) -> (FailoverProvider, Mocks) {
+        let mocks: Mocks = (0..size).map(|_| Arc::default()).collect();
+        for (i, mock) in mocks.iter().enumerate() {
+            for _ in 0..200 {
+                mock.add_response(i.to_string());
+            }
+        }
+        let providers = mocks.iter().map(|m| m.clone() as Arc<dyn LlmProvider>);
+        let pool = FailoverProvider::with_config(providers.collect(), config).unwrap();
+        (pool, mocks)
+    }
+
+    fn calls(mocks: &Mocks) -> Vec<usize> {
+        mocks.iter().map(|m| m.requests().len()).collect()
+    }
+
+    async fn ask(pool: &FailoverProvider) -> Result<String> {
+        let reply = pool.chat(&[Message::user("Hi")], None).await?;
+        Ok(reply.content)
+    }
+
+    #[tokio::test]
+    async fn it_switches_for_provider_faults_only() {
+        for kind in [
+            RateLimited,
+            QuotaExceeded,
+            Server,
+            Timeout,
+            Connection,
+            Authentication,
+            PermissionDenied,
+            NotFound,
+            InvalidResponse,
+        ] {
+            let (pool, mocks) = pool(2, one_pass());
+            mocks[0].add_error(failure(kind).with_context("outer"));
+            assert_eq!(ask(&pool).await.unwrap(), "1", "{kind:?}");
+            // In cooldown, so the next request does not try it first.
+            assert_eq!(ask(&pool).await.unwrap(), "1", "{kind:?}");
+            assert_eq!(calls(&mocks), [1, 2], "{kind:?}");
+        }
+        for kind in [InvalidRequest, ContextLength, ContentFilter, Refusal] {
+            let (pool, mocks) = pool(2, one_pass());
+            mocks[0].add_error(failure(kind));
+            let error = ask(&pool).await.unwrap_err();
+            assert_eq!(error.llm_failure().unwrap().kind, kind);
+            assert_eq!(calls(&mocks), [1, 0], "{kind:?}");
+            assert_eq!(pool.status().available_profiles, 2, "{kind:?}");
+        }
+        // From a provider without typed errors, and from a wrong setup.
+        let (pool, mocks) = pool(2, one_pass());
+        mocks[0].add_error(Error::llm("down"));
+        assert_eq!(ask(&pool).await.unwrap(), "1");
+        mocks[1].add_error(Error::config("wrong"));
+        assert!(ask(&pool).await.is_err());
+        assert_eq!(calls(&mocks), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn the_cooldown_is_what_the_provider_asked_for() {
+        let (pool, mocks) = pool(2, one_pass());
+        mocks[0].add_error(wait_for(RateLimited, Duration::from_millis(50)));
+        assert_eq!(ask(&pool).await.unwrap(), "1");
+        assert_eq!(ask(&pool).await.unwrap(), "1");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(ask(&pool).await.unwrap(), "0", "back after its wait");
+
+        // Longer than configured, and a date in the past.
+        for (asked, expected) in [(3600, 3600), (0, 60)] {
+            mocks[0].add_error(wait_for(RateLimited, Duration::from_secs(asked)));
+            let before = Instant::now();
+            ask(&pool).await.unwrap();
+            let mut manager = lock(&pool.manager);
+            let profile = manager.get_profile_mut("mock-model").unwrap();
+            assert_eq!(profile.status, ProviderStatus::RateLimited);
+            let cooldown = profile.cooldown_until.unwrap() - before;
+            assert_eq!(cooldown.as_secs(), expected);
+            profile.reset();
+        }
+    }
+
+    #[tokio::test]
+    async fn when_all_fail_the_error_names_each_and_keeps_the_last() {
+        let (pool, mocks) = pool(3, one_pass());
+        mocks[0].add_error(failure(Authentication));
+        mocks[1].add_error(failure(Timeout));
+        mocks[2].add_error(failure(Server));
+        let error = ask(&pool).await.unwrap_err();
+        assert_eq!(error.llm_failure().unwrap().kind, Server);
+        assert!(error.is_retryable());
+        let text = error.to_string();
+        for part in [
+            "mock-model: LLM error: Authentication",
+            "mock-model #2: LLM error: Timeout",
+            "mock-model #3: LLM error: Server",
+        ] {
+            assert_eq!(text.matches(part).count(), 1, "{part}: {text}");
+        }
+        assert_eq!(calls(&mocks), [1, 1, 1]);
+
+        // All are in cooldown now. They are asked all the same.
+        assert!(ask(&pool).await.is_ok());
+
+        // An error of the request ends the search, and what came before stays.
+        let (pool, mocks) = self::pool(3, one_pass());
+        mocks[0].add_error(failure(Server));
+        mocks[1].add_error(failure(ContextLength));
+        let error = ask(&pool).await.unwrap_err();
+        assert_eq!(error.llm_failure().unwrap().kind, ContextLength);
+        assert!(error.to_string().contains("Server happened"), "{error}");
+        assert_eq!(calls(&mocks), [1, 1, 0]);
+    }
+
+    #[tokio::test]
+    async fn another_pass_asks_only_those_that_may_recover() {
+        let config = FailoverConfig::new().max_retries(2).retry_delay(0.001);
+        let (pool, mocks) = pool(4, config);
+        mocks[0].add_error(failure(Authentication));
+        mocks[1].add_error(failure(Timeout));
+        for _ in 0..3 {
+            mocks[2].add_error(failure(Server));
+        }
+        mocks[3].add_error(wait_for(RateLimited, Duration::from_secs(3600)));
+        let error = ask(&pool).await.unwrap_err();
+        assert_eq!(calls(&mocks), [1, 1, 3, 1]);
+        assert!(error
+            .to_string()
+            .contains("mock-model #3 (3 attempts): LLM error: Server"));
+
+        // Nobody may recover soon: no waiting.
+        let (pool, mocks) = self::pool(1, FailoverConfig::new());
+        mocks[0].add_error(wait_for(RateLimited, Duration::from_secs(3600)));
+        assert!(ask(&pool).await.is_err());
+        assert_eq!(calls(&mocks), [1]);
+    }
+
+    #[tokio::test]
+    async fn callbacks_hear_of_a_switch_and_may_use_the_provider() {
+        let (pool, mocks) = pool(2, one_pass());
+        let pool = Arc::new(pool);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (log, weak) = (seen.clone(), Arc::downgrade(&pool));
+        lock(&pool.manager).on_failover(Box::new(move |from, to| {
+            let available = weak.upgrade().unwrap().status().available_profiles;
+            log.lock()
+                .unwrap()
+                .push((from.name.clone(), to.name.clone(), available));
+        }));
+        mocks[0].add_error(failure(Server));
+        ask(&pool).await.unwrap();
+        ask(&pool).await.unwrap();
+        let expected = ("mock-model".to_string(), "mock-model #2".to_string(), 1);
+        assert_eq!(*seen.lock().unwrap(), [expected]);
+    }
+
+    #[tokio::test]
+    async fn a_late_success_does_not_end_a_newer_cooldown() {
+        let (pool, _) = pool(2, one_pass());
+        let sent = Instant::now();
+        note_failure(&pool.manager, "mock-model", &failure(RateLimited));
+        note_success(&pool.manager, "mock-model", sent);
+        assert_eq!(pool.status().available_profiles, 1);
+        note_success(&pool.manager, "mock-model", Instant::now());
+        assert_eq!(pool.status().available_profiles, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_requests_share_the_cooldown() {
+        let (pool, mocks) = pool(2, one_pass());
+        let pool = Arc::new(pool);
+        for _ in 0..20 {
+            mocks[0].add_error(failure(Server));
+        }
+        let tasks: Vec<_> = (0..20)
+            .map(|_| {
+                let pool = pool.clone();
+                tokio::spawn(async move { ask(&pool).await })
+            })
+            .collect();
+        for task in tasks {
+            assert_eq!(task.await.unwrap().unwrap(), "1");
+        }
+        assert_eq!(ask(&pool).await.unwrap(), "1");
+        assert_eq!(calls(&mocks)[1], 21);
+        assert_eq!(pool.status().available_profiles, 1);
+    }
+
+    /// Streams the given events.
+    struct Script(Mutex<Vec<Vec<Result<LlmEvent>>>>, AtomicU32);
+
+    impl Script {
+        fn new(streams: Vec<Vec<Result<LlmEvent>>>) -> Arc<Self> {
+            Arc::new(Self(Mutex::new(streams), AtomicU32::new(0)))
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for Script {
+        async fn chat(&self, _: &[Message], _: Option<&[ToolDefinition]>) -> Result<LlmResponse> {
+            Err(Error::unsupported("streams only"))
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: Option<&[ToolDefinition]>,
+        ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>> {
+            Err(Error::unsupported("events only"))
+        }
+        async fn chat_events(
+            &self,
+            _: &[Message],
+            _: Option<&[ToolDefinition]>,
+        ) -> Result<LlmEventStream> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            let events = self.0.lock().unwrap().remove(0);
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+        fn model(&self) -> &str {
+            "script"
+        }
+    }
+
+    fn delta(text: &str) -> Result<LlmEvent> {
+        Ok(LlmEvent::TextDelta(text.to_string()))
+    }
+
+    async fn texts(pool: &FailoverProvider) -> Vec<Result<String>> {
+        let stream = pool.chat_stream(&[Message::user("Hi")], None).await;
+        stream.unwrap().collect().await
+    }
+
+    #[tokio::test]
+    async fn a_stream_switches_before_its_first_event_but_never_after() {
+        // Fails at once, then is empty, then breaks after some text.
+        let first = Script::new(vec![
+            vec![Err(failure(Server))],
+            vec![],
+            vec![delta("par"), Err(failure(Connection))],
+        ]);
+        let backup = Arc::new(MockLlmProvider::with_response("ok"));
+        backup.add_response("ok");
+        backup.add_response("next");
+        let config = one_pass().cooldown_on_error(0.0);
+        let pool = |config| {
+            let providers: Vec<Arc<dyn LlmProvider>> = vec![first.clone(), backup.clone()];
+            FailoverProvider::with_config(providers, config).unwrap()
+        };
+        let no_cooldown = pool(config);
+        for _ in 0..2 {
+            let texts: Result<Vec<_>> = texts(&no_cooldown).await.into_iter().collect();
+            assert_eq!(texts.unwrap(), ["ok"]);
+        }
+
+        let pool = pool(one_pass());
+        let broken = texts(&pool).await;
+        assert_eq!(broken.len(), 2);
+        assert_eq!(broken[0].as_ref().unwrap(), "par");
+        let error = broken[1].as_ref().unwrap_err();
+        assert_eq!(error.llm_failure().unwrap().kind, Connection);
+        assert_eq!(
+            backup.requests().len(),
+            2,
+            "not asked for the broken stream"
+        );
+
+        // The break started a cooldown.
+        assert_eq!(texts(&pool).await[0].as_ref().unwrap(), "next");
+        assert_eq!(first.1.load(Ordering::SeqCst), 3);
+    }
+
+    fn answer(text: &str) -> Reply {
+        Reply::json(json!({"choices": [{"message": {"content": text}}]}))
+    }
+
+    #[tokio::test]
+    async fn profiles_bring_their_key_model_and_url() {
+        let limited = Reply::new("429 Too Many Requests", "", "");
+        let server = TestServer::start([limited, answer("ok")]).await;
+        let mut manager = FailoverManager::new(one_pass());
+        manager.add_profile(
+            AuthProfile::new("spare", "anthropic", "sk-second")
+                .base_url(&server.base_url)
+                .model("other")
+                .priority(1),
+        );
+        manager.add_profile(AuthProfile::new("main", "openai", "sk-first"));
+        let base = LlmConfig::new("usual")
+            .base_url(&server.base_url)
+            .max_retries(5);
+        let pool = FailoverProvider::from_profiles(manager, base).unwrap();
+        assert_eq!(pool.model(), "usual");
+        assert_eq!(ask(&pool).await.unwrap(), "ok");
+        assert_eq!(pool.model(), "usual");
+
+        let requests = server.requests();
+        let sent: Vec<_> = requests
+            .iter()
+            .map(|r| (r.head.contains("bearer sk-first"), r.body["model"].clone()))
+            .collect();
+        // One attempt with the first key: no retries inside.
+        assert_eq!(sent, [(true, json!("usual")), (false, json!("other"))]);
+        assert!(requests[1].head.contains("bearer sk-second"));
+    }
+
+    #[test]
+    fn unusable_setups_are_refused() {
+        assert!(FailoverProvider::new(vec![]).is_err());
+        let one = || vec![Arc::new(MockLlmProvider::new()) as Arc<dyn LlmProvider>];
+        assert!(FailoverProvider::with_config(one(), one_pass().retry_delay(-1.0)).is_err());
+
+        let build = |profile| {
+            let mut manager = FailoverManager::default();
+            manager.add_profile(profile);
+            FailoverProvider::from_profiles(manager, LlmConfig::new("m")).map(|_| ())
+        };
+        // Its key would be sent to OpenAI.
+        let error = build(AuthProfile::new("a", "mistral", "k")).unwrap_err();
+        assert!(error.to_string().contains("base_url"), "{error}");
+        let mut off = AuthProfile::new("a", "openai", "k");
+        off.status = ProviderStatus::Disabled;
+        assert!(build(off).is_err());
+        assert!(build(AuthProfile::new("a", "OpenAI", "k")).is_ok());
+    }
+
+    /// Told by the key that each asks for, so nothing is sent.
+    #[tokio::test]
+    async fn profiles_of_other_vendors_use_their_own_api() {
+        for (vendor, key) in [
+            ("Anthropic", "ANTHROPIC_API_KEY"),
+            ("gemini", "GEMINI_API_KEY"),
+        ] {
+            let mut manager = FailoverManager::default();
+            manager.add_profile(AuthProfile::new("a", vendor, ""));
+            let base = LlmConfig::new("some-model");
+            let pool = FailoverProvider::from_profiles(manager, base).unwrap();
+            let error = ask(&pool).await.unwrap_err();
+            assert!(error.to_string().contains(key), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_can_use_it() {
+        let (pool, mocks) = pool(2, one_pass());
+        mocks[0].add_error(failure(RateLimited));
+        let agent = crate::Agent::new()
+            .llm_provider(Arc::new(pool))
+            .build()
+            .unwrap();
+        assert_eq!(agent.chat("Hi").await.unwrap(), "1");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_callback_does_not_stop_the_switch() {
+        let (pool, mocks) = pool(2, one_pass());
+        lock(&pool.manager).on_failover(Box::new(|_, _| panic!("callback bug")));
+        mocks[0].add_error(failure(Server));
+        assert_eq!(ask(&pool).await.unwrap(), "1");
+    }
+
+    #[tokio::test]
+    async fn a_schema_goes_to_every_provider_or_to_none() {
+        let limited = || Reply::new("429 Too Many Requests", "", "");
+        let server = TestServer::start([limited(), answer("{}"), limited(), answer("{}")]).await;
+        let openai = |model: &str| {
+            let config = LlmConfig::new(model).api_key("k").max_retries(0);
+            Arc::new(OpenAiProvider::new(config.base_url(&server.base_url))) as Arc<dyn LlmProvider>
+        };
+        let config = || one_pass().cooldown_on_rate_limit(0.0);
+        let schema = OutputSchema::new("any", json!({"type": "object"}));
+        let messages = [Message::user("Hi")];
+        let request = LlmRequest::new(&messages, None).with_output(&schema);
+
+        let pool = FailoverProvider::with_config(vec![openai("a"), openai("b")], config()).unwrap();
+        assert!(pool.supports_output_schema(&request));
+        assert_eq!(pool.respond(request).await.unwrap().content, "{}");
+        let events: Vec<_> = pool.respond_events(request).await.unwrap().collect().await;
+        assert!(matches!(events.last(), Some(Ok(LlmEvent::Completed(_)))));
+        let sent: Vec<_> = (server.requests().iter())
+            .map(|r| {
+                (
+                    r.body["model"].clone(),
+                    r.body.get("response_format").is_some(),
+                )
+            })
+            .collect();
+        let both = [(json!("a"), true), (json!("b"), true)];
+        assert_eq!(sent, [both.clone(), both].concat());
+
+        let mock = Arc::new(MockLlmProvider::new());
+        let mixed = FailoverProvider::new(vec![openai("a"), mock.clone()]).unwrap();
+        assert!(!mixed.supports_output_schema(&request));
+        assert!(matches!(
+            mixed.respond(request).await,
+            Err(Error::Unsupported(_))
+        ));
+        assert!(mixed.respond_events(request).await.is_err());
+        assert_eq!((server.requests().len(), mock.requests().len()), (4, 0));
+
+        // A disabled provider never answers, so it does not matter.
+        let mut manager = FailoverManager::new(config());
+        let mut unused = AuthProfile::new("claude", "anthropic", "k").model("claude-opus-5-6");
+        unused.status = ProviderStatus::Disabled;
+        manager.add_profile(unused);
+        let used = AuthProfile::new("gpt", "openai", "k");
+        manager.add_profile(used.base_url(&server.base_url));
+        let pool = FailoverProvider::from_profiles(manager, LlmConfig::new("m")).unwrap();
+        let schema = json!({"type": "object", "properties": {"n": {"minimum": 1}}});
+        let schema = OutputSchema::new("any", schema);
+        assert!(pool.supports_output_schema(&request.with_output(&schema)));
+    }
+}

@@ -9,8 +9,10 @@ import asyncio
 import atexit
 import concurrent.futures
 import contextvars
+import functools
 import logging
 import os
+import queue
 import sys
 import threading
 from typing import Any, Awaitable, Optional, TypeVar
@@ -53,6 +55,11 @@ def run_coroutine_from_any_context(coro: Awaitable[T], timeout: Optional[float] 
         >>> result = run_coroutine_from_any_context(my_async_function())
         >>> print(result)  # "hello"
     """
+    from ..agent.turn_lock import awaited
+
+    if timeout is None:
+        coro = awaited(coro)
+
     def _wrapped() -> Awaitable[T]:
         return asyncio.wait_for(coro, timeout) if timeout is not None else coro
 
@@ -138,8 +145,114 @@ def run_coroutine_on_thread_loop(coro: Awaitable[T], timeout: Optional[float] = 
         if not _atexit_registered and threading.current_thread() is threading.main_thread():
             atexit.register(_close_thread_runner)
             _atexit_registered = True
-    wrapped = asyncio.wait_for(coro, timeout) if timeout is not None else coro
+    from ..agent.turn_lock import awaited
+
+    wrapped = asyncio.wait_for(coro, timeout) if timeout is not None else awaited(coro)
     return runner.run(wrapped, context=contextvars.copy_context())
+
+
+_idle_loop_threads: list = []  # inboxes of daemon threads waiting for a turn, last used last
+_IDLE_LOOP_SECONDS = 30
+
+
+def _serve_turns(inbox) -> None:
+    """Run one turn after another on this thread's loop, so its connections are reused."""
+    while True:
+        try:
+            context, coro, done = inbox.get(timeout=_IDLE_LOOP_SECONDS)
+        except queue.Empty:
+            try:
+                _idle_loop_threads.remove(inbox)
+            except ValueError:  # a caller has just taken this thread: its turn is on the way
+                continue
+            return _close_thread_runner()
+        outcome: concurrent.futures.Future = concurrent.futures.Future()
+        try:
+            outcome.set_result(context.run(run_coroutine_on_thread_loop, coro, None))
+        except BaseException as exc:  # noqa: BLE001 - raised on the caller's thread
+            outcome.set_exception(exc)
+        _idle_loop_threads.append(inbox)
+        done(outcome)
+        del context, coro, done, outcome
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_idle_loop_threads.clear)  # those threads stay in the parent
+
+
+class CallerThread:
+    """An executor that runs its work on the thread waiting in :meth:`run_turn`.
+
+    The turn's loop runs on another thread meanwhile. So synchronous user code keeps the
+    caller's thread, with no running loop in its way, and may wait for work on that loop.
+    """
+
+    def __init__(self):
+        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
+
+    def submit(self, fn, /, *args):
+        from ..agent.turn_lock import awaited
+
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        self._jobs.put((future, awaited(functools.partial(fn, *args))))
+        return future
+
+    def run_turn(self, coro: Awaitable[T]) -> T:
+        from ..agent.turn_lock import awaited
+
+        turn, interrupted = [], []
+
+        async def run():
+            turn.extend((asyncio.get_running_loop(), asyncio.current_task()))
+            if interrupted:  # before the turn had started
+                work.close()
+                raise asyncio.CancelledError
+            return await work
+
+        work = awaited(coro)
+        try:
+            inbox = _idle_loop_threads.pop()
+        except IndexError:
+            inbox = queue.SimpleQueue()
+            threading.Thread(target=_serve_turns, args=(inbox,), name="praisonai-turn-loop", daemon=True).start()
+        inbox.put((contextvars.copy_context(), run(), self._jobs.put))
+        try:
+            while not isinstance(job := self._jobs.get(), concurrent.futures.Future):
+                future, fn = job
+                if not future.set_running_or_notify_cancel():
+                    continue
+                try:
+                    future.set_result(fn())
+                except BaseException as exc:  # noqa: BLE001 - raised in the turn
+                    future.set_exception(exc)
+        except BaseException:  # Ctrl-C while waiting: end the turn, do not wait for it
+            interrupted.append(True)
+            if turn:
+                turn[0].call_soon_threadsafe(turn[1].cancel)
+            raise
+        return job.result()
+
+
+def close_with_loop(close):
+    """Have the running loop await ``close()`` when it shuts down, as ``asyncio.run`` and
+    ``Runner.close`` do. Lasts as long as the returned async generator is kept.
+    """
+    async def closer():
+        try:
+            yield
+        finally:
+            await close()
+
+    generator, finalizer = closer(), sys.get_asyncgen_hooks().finalizer
+    # Collected instead (its thread ended without closing the loop): there is no loop left to close it on.
+    sys.set_asyncgen_hooks(finalizer=lambda _generator: None)
+    try:
+        generator.__anext__().send(None)  # runs to the yield, which registers it with the loop
+    except StopIteration:
+        pass
+    finally:
+        sys.set_asyncgen_hooks(finalizer=finalizer)
+    return generator
 
 
 def _sync_caller_alone() -> bool:

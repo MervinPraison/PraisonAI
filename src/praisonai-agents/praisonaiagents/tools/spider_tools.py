@@ -221,7 +221,7 @@ class SpiderTools:
                     src = img.get('src')
                     if src:
                         images.append({
-                            'src': urljoin(url, src),
+                            'src': urljoin(current_url, src),
                             'alt': img.get('alt', ''),
                             'title': img.get('title', '')
                         })
@@ -234,7 +234,7 @@ class SpiderTools:
                     href = link.get('href')
                     if href:
                         links.append({
-                            'url': urljoin(url, href),
+                            'url': urljoin(current_url, href),
                             'text': link.get_text(strip=True),
                             'title': link.get('title', '')
                         })
@@ -272,9 +272,6 @@ class SpiderTools:
             if exclude_patterns:
                 exclude_patterns = [re.compile(p) for p in exclude_patterns]
             
-            # Get base domain
-            base_domain = urlparse(url).netloc
-            
             # Scrape page
             result = self.scrape_page(
                 url,
@@ -285,6 +282,10 @@ class SpiderTools:
             
             if "error" in result:
                 return result
+            
+            # The page may redirect to another host (e.g. ``example.com`` ->
+            # ``www.example.com``); its links then live on that host.
+            allowed_domains = {urlparse(url).netloc, urlparse(result['url']).netloc}
             
             # Filter and clean links
             links = []
@@ -301,7 +302,7 @@ class SpiderTools:
                 parsed = urlparse(link_url)
                 
                 # Skip if not same domain and same_domain is True
-                if same_domain and parsed.netloc != base_domain:
+                if same_domain and parsed.netloc not in allowed_domains:
                     continue
                 
                 # Skip if matches exclude patterns
@@ -352,9 +353,13 @@ class SpiderTools:
                 output_dir = resolve_inside(None, output_dir)  # stays inside the cwd
                 os.makedirs(output_dir, exist_ok=True)
             
-            # Initialize crawl state
+            # Initialize crawl state. The start page may redirect to another
+            # host (e.g. ``example.com`` -> ``www.example.com``); its links
+            # then live on that host, so allow both.
+            allowed_domains = {urlparse(start_url).netloc}
             to_visit = {start_url}
             visited = set()
+            crawled = set()  # final URLs of pages already returned
             results = []
             
             while to_visit and len(visited) < max_pages:
@@ -384,6 +389,15 @@ class SpiderTools:
                     logger.warning(f"Error crawling {url}: {result['error']}")
                     continue
                 
+                # Two URLs can redirect to the same page; keep it once.
+                final_url = result['url']
+                if final_url in crawled:
+                    continue
+                crawled.add(final_url)
+                
+                if url == start_url:
+                    allowed_domains.add(urlparse(final_url).netloc)
+                
                 # Save result
                 results.append(result)
                 
@@ -400,7 +414,7 @@ class SpiderTools:
                     parsed = urlparse(link_url)
                     
                     # Skip if not same domain and same_domain is True
-                    if same_domain and parsed.netloc != urlparse(start_url).netloc:
+                    if same_domain and parsed.netloc not in allowed_domains:
                         continue
                     
                     # Skip if matches exclude patterns
@@ -410,7 +424,7 @@ class SpiderTools:
                         continue
                     
                     # Add to visit if not visited
-                    if link_url not in visited:
+                    if link_url not in visited and link_url not in crawled:
                         to_visit.add(link_url)
             
             return results

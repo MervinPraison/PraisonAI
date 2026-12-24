@@ -7,11 +7,17 @@ with doom loop detection.
 
 import fnmatch
 import json
+import posixpath
 import re
+from collections import Counter
+from contextlib import contextmanager
+from dataclasses import replace
+from glob import escape as _glob_escape
 from praisonaiagents._logging import get_logger
 import os
 import threading
-from typing import Any, Callable, Dict, List, Optional
+from functools import lru_cache
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval
 from .doom_loop import DoomLoopDetector
@@ -36,6 +42,176 @@ def is_secret_path(path: "str | os.PathLike[str]") -> bool:
     if any(fnmatch.fnmatch(basename, p) for p in PermissionManager._SECRET_ALLOW_PATTERNS):
         return False
     return any(fnmatch.fnmatch(basename, p) for p in PermissionManager._SECRET_PATTERNS)
+
+
+# The part of a word before its path: ``--file=``, ``if=`` or ``-o`` in ``-o/x``.
+_PATH_PREFIX_RE = re.compile(r"-{0,2}[\w-]+=|-[A-Za-z](?=/)")
+
+
+def _resolve_shell_words(
+    words: List[str], env: Dict[str, str], base: Optional[str] = None
+) -> List[str]:
+    """Spell the words of a command the way ``execute_command`` resolves them."""
+    resolved = [_resolve_shell_word(w, env, base) for w in words]
+    # ``./tool`` is a local file, while ``tool`` is looked up on PATH.
+    if resolved and "/" in words[0] and "/" not in resolved[0]:
+        resolved[0] = f"./{resolved[0]}"
+    return resolved
+
+
+def _resolve_shell_word(word: str, env: Dict[str, str], base: Optional[str] = None) -> str:
+    """Expand variables and ``~``, then collapse ``//``, ``/./`` and ``/../``.
+
+    A trailing slash is kept. URLs and quoted sentences are left alone. With
+    *base*, a path is instead made absolute from there and symlinked folders
+    are followed first, as the OS does for ``link/..``.
+    """
+    prefix, path, is_path = _split_shell_word(word, env)
+    if is_path:
+        clean = posixpath.normpath(path) if base is None else _follow_folders(path, base)
+        if clean.startswith("//"):  # normpath keeps exactly two leading slashes
+            clean = clean[1:]
+        if path.endswith(("/", "/.")) and clean != "/":
+            clean += "/"
+        path = clean
+    return prefix + path
+
+
+def _split_shell_word(word: str, env: Dict[str, str]) -> "tuple[str, str, bool]":
+    """Return the flag prefix and expanded rest of *word*, and if that is a path."""
+    from ..tools.shell_tools import _expand_arg
+
+    word = _expand_arg(word, env)
+    match = _PATH_PREFIX_RE.match(word)
+    prefix = match.group() if match else ""
+    path = os.path.expanduser(word[len(prefix):])
+    is_text = " " in path and not path.startswith(("/", "./", "../"))
+    return prefix, path, "/" in path and "://" not in path and not is_text
+
+
+def _folds_to_another_file(word: str, env: Dict[str, str], base: str) -> bool:
+    """Whether collapsing ``link/..`` as text names a file the OS would not open."""
+    _, path, is_path = _split_shell_word(word, env)
+    if not is_path or "/.." not in path:
+        return False
+    path = os.path.join(base, path)
+    return _real(path) != _real(posixpath.normpath(path))
+
+
+def _follow_folders(path: str, base: str) -> str:
+    """Return *path* from *base* with its folders resolved and its name kept."""
+    path = os.path.join(base, path)
+    folder, name = os.path.split(path)
+    return _real(path) if name in ("", ".", "..") else os.path.join(_real(folder), name)
+
+
+def _real(path: str) -> str:
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):  # the current directory is gone, or a NUL byte
+        return posixpath.normpath(path)
+
+
+# A command or flag that moves to the directory in the next word.
+_CD_RE = re.compile(r"cd|chdir|pushd|-\w*C|--(?:chdir|cwd|prefix|wd|(?:work(?:ing-)?)?dir(?:ectory)?)")
+_NO_QUOTES = str.maketrans("", "", "'\"")
+_CD_HOME_RE = re.compile(r"((?:^|[\s;&|({])cd)(?=\s*\d?[;&|)<>\n])")  # ``cd`` alone
+# Quoted text holds commands only when one of these programs reads it.
+_RUNS_TEXT_RE = re.compile(r"(?:^|[\s/;&|(])(?:\w*sh|powershell|su|eval|trap|env)\s")
+# What may hide, repeat or reorder a move: paths are then judged from the root too.
+_HIDDEN_MOVE_RE = re.compile(
+    r"[$`*?\[{]|~[-+]|[^\s=:;&|()<>,`/]\.\.|\(\s*\)\s*[\w{(\[#]|(?:^|[\s;&|(])\.\s|\.chdir|pardir"
+    r"|\b(?:while|until|for|select|function|eval|source|trap|alias|xargs|(?:exec|ok)dir)\b"
+)
+
+
+class _RunDirs:
+    """The directories the parts of one shell command may run in.
+
+    Any word that names a directory may be a move (``cd ..``, ``git -C ..``,
+    ``tool --in ..``) or not, so each one adds a directory and none is dropped.
+    A path must be fine from all of them.
+    """
+
+    LIMIT = 32
+
+    def __init__(self, command: str, start: str, root: Optional[str], env: Dict[str, str]):
+        from ..tools.path_safety import is_within_root
+
+        self.dirs: Dict[str, set] = {start: set()}  # each with the words needed to get there
+        self.outside: Dict[str, None] = {}  # where the command moves to, in order
+        self.unknown = moves = False
+        self._seen: Counter = Counter()
+        # Quotes and backslashes go; a quoted name with spaces stays one word.
+        hidden = "\\" in command
+        command = re.sub(r"\\(\s)|\\", lambda m: "\0" if m[1] else "", command)
+        quoted = [r"\"[^\"]*\"|'[^']*'"]
+        if _RUNS_TEXT_RE.search(command.translate(_NO_QUOTES)):
+            quoted = ["$^", r"\"[^\"']*\"|'[^\"']*'"]  # read as commands, then as names
+        texts = dict.fromkeys(
+            re.sub(q, lambda m: re.sub(r"\s", "\0", m[0]), command).translate(_NO_QUOTES)
+            for q in quoted
+        )
+        self.upward = [  # ``../x``, also in ``if=../x`` or ``< ../x``, but not in a quoted sentence
+            word for token in (next(iter(texts)) if start != root else "").split()
+            if "\0" not in token.partition("..")[0]
+            for word in re.split(r"[=:;&|()<>,`@{\[+]", token.replace("\0", " "))
+            if ".." in word and word[0] != "/"
+        ]
+        # A shell keeps the links in ``PWD`` for ``cd ..``.
+        pwd = env.get("PWD", "") if ".." in command else start
+        if os.path.isabs(pwd) and _real(pwd) == _real(start):
+            self.dirs[pwd] = set()
+        if root and (hidden or _HIDDEN_MOVE_RE.search(next(iter(texts)))):
+            self.dirs[root] = set()
+        for text in texts:
+            moving = False
+            for word in re.findall(r"[;&|\n]|[^\s=:;&|()<>,`]+", _CD_HOME_RE.sub(r"\1 ~", text)):
+                attached = re.fullmatch(r"-(?:\w*?(C)|\w+?(?=[.~/])|\w)(.+)", word)
+                if attached:
+                    moving, word = bool(attached[1]), attached[2]
+                elif _CD_RE.fullmatch(word):
+                    moving = True
+                    continue
+                elif word[0] == "-":
+                    continue
+                moves = moves or moving
+                full = len(self.dirs) > self.LIMIT
+                if moving and (full or re.search(r"[$`*?\[{]|~[-+]", word)):
+                    self.unknown = True
+                word = word.replace("\0", " ")
+                key = posixpath.normpath(word)
+                names = {os.path.expanduser(word)}
+                if word[0] == "~":
+                    names.add(env.get("HOME", "~") + word[1:])
+                if full:  # follow no more, but judge paths from the root too
+                    names.clear()
+                    self.dirs[root or start] = set()
+                for path, via in [(os.path.join(d, n), v) for d, v in self.dirs.items() for n in names]:
+                    # The shell folds ``link/..`` as text, other programs do not.
+                    fold = posixpath.normpath(path)
+                    if not os.path.isdir(path) and (fold == path or not os.path.isdir(fold)):
+                        continue
+                    for new in {fold, _real(path)}:
+                        if moving:
+                            self.outside[new] = None
+                        elif root and not is_within_root(new, root):
+                            new, via = root, set()  # named, not known to be entered
+                        self.dirs[new] = self.dirs.get(new, via | {key}) & (via | {key})
+                self._seen[key] += 1
+                moving = False
+        if moves and (
+            env.get("CDPATH") or env.get("OLDPWD") or re.search(r"\bCDPATH=[^\s;&|]", command)
+            # These only change ``..``, ``~``, ``cd -`` and ``cd`` alone.
+            or (re.search(r"\b(?:HOME|\w*PWD)=", command)
+                and re.search(r"\.\.|~|\bcd\s*\d?[-;&|)<>\n'\"#]", command))
+        ):
+            self.unknown = True
+
+    def of(self, path: str) -> List[str]:
+        """Return where *path* may start from: not from a place only it leads to."""
+        key = posixpath.normpath(path)
+        return [d for d, via in self.dirs.items() if key not in via or self._seen[key] > 1]
 
 
 class PermissionManager:
@@ -102,6 +278,7 @@ class PermissionManager:
         self._approvals: List[PersistentApproval] = []
         self._doom_detector = DoomLoopDetector()
         self._lock = threading.RLock()
+        self._call = threading.local()  # cwd and env of the call being judged
         
         # Ensure storage directory exists
         os.makedirs(self.storage_dir, exist_ok=True)
@@ -349,7 +526,7 @@ class PermissionManager:
     )
 
     # Basename globs that are always safe to read even though they match a
-    # secret pattern (documentation templates without real secrets).
+    # secret pattern (templates without real secrets, public files).
     _SECRET_ALLOW_PATTERNS = (
         "*.env.example",
         "*.env.sample",
@@ -360,6 +537,9 @@ class PermissionManager:
         "*.example",
         "*.sample",
         "*.template",
+        # Public by nature: the CA bundle and TypeScript declarations.
+        "cacert.pem",
+        "*.d.ts",
     )
 
     def _is_secret_read_path(self, path: str) -> bool:
@@ -426,8 +606,18 @@ class PermissionManager:
             (p for p in self._SHELL_PREFIXES if target.startswith(p)), None
         )
         if prefix is not None:
+            if not (self._rules or self._approvals or self.workspace_root):
+                return self._check_flat(target, agent)  # nothing to match
             command = target[len(prefix):]
-            structured = self._check_shell_command(prefix, command, agent)
+            try:
+                resolved, run = self._check_resolved_paths(prefix, command, agent)
+            except (OSError, ValueError) as e:  # a NUL byte: the command cannot start either
+                return PermissionResult(
+                    action=PermissionAction.DENY, target=target, reason=f"Unusable path: {e}"
+                )
+            if resolved is not None:
+                return resolved
+            structured = self._check_shell_command(prefix, command, agent, run)
             if structured is not None:
                 return structured
             return self._check_flat(target, agent)
@@ -558,8 +748,171 @@ class PermissionManager:
             reason="No matching rule, requires approval",
         )
 
-    def _check_shell_command(
+    def _check_resolved_paths(
         self, prefix: str, command: str, agent: Optional[str]
+    ) -> "tuple[Optional[PermissionResult], Optional[_RunDirs]]":
+        """Return a deny that applies once the command's paths are resolved,
+        and the directories the command may run in, where those matter.
+
+        ``execute_command`` expands variables and ``~`` before it runs, so
+        ``~/x``, ``$HOME/x`` and the full path name the same file. Rules may be
+        written with ``~`` or a variable too. Only a deny is reported: allow
+        and ask keep matching the command as written, and a higher-priority
+        allow for the same path still wins over a deny found here. A deny that
+        matches the command as written is left to the checks that follow.
+
+        ``link/..`` is judged twice when the two readings differ: folded as
+        text, and as the OS opens it (relative to *cwd*). A deny on either wins.
+
+        The variables of a call apply to its command only. A rule keeps the
+        meaning its author gave it.
+        """
+        denials = [r.pattern for r in self._rules if r.action == PermissionAction.DENY]
+        denials += [a.pattern for a in self._approvals if not a.approved]
+        # A word without these is not a path, so it can only match a rule that
+        # loses its own slash (``./x``) or is spelled with a variable.
+        has_paths = re.search(r"[/~$%]", command) or any(re.search(r"\./|[$%]", p) for p in denials)
+        if self.workspace_root is None and not (denials and has_paths):
+            return None, None
+        from ..tools.shell_tools import _build_subprocess_env, _expand_arg, _expandvars
+        from .command_parser import has_unresolvable_expansion, parse_command
+
+        cwd, call_env = getattr(self._call, "run", (None, {}))
+        rule_env: Dict[str, str] = {}
+        if re.search(r"[$%~]|\.\.|\bcd\b|pushd", command) or any(
+            re.search(r"[$%]", e.pattern) for e in [*self._rules, *self._approvals]
+        ):  # reading the environment is slow, and nothing else needs it
+            rule_env = _build_subprocess_env()
+        env = {**rule_env, **call_env}
+        expanded = _expandvars(command, env)
+        run, fold_dirs = None, {}
+        if self.workspace_root is not None or "/.." in expanded:
+            run = _RunDirs(expanded, cwd or self.workspace_root or ".", self.workspace_root, env)
+        if not denials or not (has_paths or run.outside or run.unknown):
+            return None, run
+        if "/.." in expanded:  # without a cwd it starts where this process is
+            fold_dirs = dict.fromkeys([*([] if cwd else ["."]), *run.dirs])
+        # Path arguments are only judged against the workspace here when a
+        # variable hides them from _check_shell_command.
+        check_boundary = self.workspace_root is not None and has_unresolvable_expansion(command)
+
+        @lru_cache(maxsize=None)
+        def respell(pattern: str, root: Optional[str]) -> str:
+            kind, colon, rest = pattern.partition(":")
+            words, globs = [], []
+            for word in rest.split(" "):
+                # Resolve only the folders before the first wildcard, so that
+                # ``./*`` never turns into a match-everything ``*``.
+                word = _expand_arg(word, rule_env)
+                glob = re.search(r"[*?[]", word)
+                cut = word.rfind("/", 0, glob.start()) + 1 if glob else len(word)
+                words.append(word[:cut])
+                globs.append(word[cut:])
+            resolved = _resolve_shell_words(words, rule_env, root)
+            return kind + colon + " ".join(w + g for w, g in zip(resolved, globs))
+
+        def matches(entry: Any, base: Optional[str], *args: Any) -> bool:
+            if entry.matches(*args):
+                return True
+            if getattr(entry, "is_regex", False) or not re.search(r"[/~$%]", entry.pattern):
+                return False
+            spellings = {respell(entry.pattern, root) for root in (None, base)}
+            return any(replace(entry, pattern=p).matches(*args) for p in spellings if p != entry.pattern)
+
+        def denied(target: str, written: str, base: Optional[str]) -> Optional[PermissionResult]:
+            # Same precedence as _check_flat: approvals, then rules by priority.
+            for entry in [*self._approvals, *self._rules]:
+                is_rule = isinstance(entry, PermissionRule)
+                if is_rule and entry.agent_name and agent and entry.agent_name != agent:
+                    continue
+                args = (target,) if is_rule else (target, agent)
+                if not matches(entry, base, *args):
+                    continue
+                denies = entry.action == PermissionAction.DENY if is_rule else not entry.approved
+                if not denies or (target == written and entry.matches(*args)):
+                    return None  # allowed, or already decided as written
+                if not is_rule and entry.scope == "once":
+                    self._approvals.remove(entry)
+                why = (
+                    entry.description or f"Matched rule: {entry.pattern}"
+                    if is_rule else "Persistent approval: denied"
+                )
+                return PermissionResult(
+                    action=PermissionAction.DENY,
+                    rule=entry if is_rule else None,
+                    target=prefix + command,
+                    reason=f"Denied sub-operation '{target}' ({why})",
+                    approved=None if is_rule else False,
+                )
+            return None
+
+        with self._lock:
+            if self.workspace_root is not None:
+                for ext in self._moved_outside(run):
+                    if (res := denied(ext, "", None)) is not None:
+                        return res, run
+            for op in parse_command(command):
+                words = [op.executable, *op.args, *op.write_targets]
+                for base in [None, *(
+                    d for d in fold_dirs if any(_folds_to_another_file(w, env, d) for w in words)
+                )]:
+                    executable, *args = _resolve_shell_words([op.executable, *op.args], env, base)
+                    resolved = replace(op, executable=executable, args=args)
+                    resolved.write_targets = [_resolve_shell_word(p, env, base) for p in op.write_targets]
+                    targets = [(prefix + resolved.command_string, prefix + op.command_string)]
+                    targets += [
+                        (f"write:{p}", f"write:{w}")
+                        for p, w in zip(resolved.write_targets, op.write_targets)
+                    ]
+                    if check_boundary:
+                        for path in self._boundary_paths(resolved):
+                            # Not a path: a list such as $PATH, or the separator
+                            # in ``awk -F/``.
+                            if (f"{os.pathsep}/" in path and not os.path.exists(path)) or (
+                                path == "/" and "/" not in resolved.args
+                            ):
+                                continue
+                            targets += [(ext, "") for ext in self._external_dirs(path, run.of(path))]
+                    for target, written in targets:
+                        if (res := denied(target, written, base)) is not None:
+                            return res, run
+        return None, run
+
+    @staticmethod
+    def _boundary_paths(op: Any) -> List[str]:
+        """Return the paths in *op* that must stay inside the workspace."""
+        paths = list(op.write_targets) + op.path_args
+        # An executable referenced by path (``/tmp/tool``, ``../tool``)
+        # runs code outside the workspace; a bare name (``rm``) is
+        # PATH-resolved and must not trigger a boundary prompt.
+        if op.executable and (
+            op.executable.startswith(("/", "~", "./", "../", "$"))
+            or "/" in op.executable
+        ):
+            paths.append(op.executable)
+        return paths
+
+    def _external_dirs(self, path: str, dirs: List[str]) -> List[str]:
+        """Return the distinct ``external_dir:`` targets of *path* from *dirs*."""
+        if os.path.isabs(path):
+            dirs = dirs[:1]  # the same place from all of them
+        return list(dict.fromkeys(filter(None, (self._external_dir_target(path, d) for d in dirs))))
+
+    def _moved_outside(self, run: _RunDirs) -> List[str]:
+        """Return the targets for the directories a command moves to or reaches up to."""
+        found = [ext for word in run.upward for ext in self._external_dirs(word, run.of(word))]
+        for folder in run.outside:
+            found += self._external_dirs(os.path.join(folder, "_"), [folder])
+        if run.unknown:
+            found.append("external_dir:(unknown directory)/*")
+        return list(dict.fromkeys(found))
+
+    def _check_shell_command(
+        self,
+        prefix: str,
+        command: str,
+        agent: Optional[str],
+        run: Optional[_RunDirs],
     ) -> Optional[PermissionResult]:
         """Command-structure-aware check for a shell command target.
 
@@ -634,19 +987,14 @@ class PermissionManager:
             # resolves outside the workspace root gets a distinct
             # ``external_dir:`` sub-target (default ``ask``).
             if self.workspace_root is not None:
-                boundary_paths = list(op.write_targets) + op.path_args
-                # An executable referenced by path (``/tmp/tool``, ``../tool``)
-                # runs code outside the workspace; a bare name (``rm``) is
-                # PATH-resolved and must not trigger a boundary prompt.
-                if op.executable and (
-                    op.executable.startswith(("/", "~", "./", "../", "$"))
-                    or "/" in op.executable
-                ):
-                    boundary_paths.append(op.executable)
-                for path in boundary_paths:
-                    ext = self._external_dir_target(path)
-                    if ext is not None:
-                        sub_targets.append(ext)
+                for path in self._boundary_paths(op):
+                    sub_targets += self._external_dirs(path, run.of(path))
+        if self.workspace_root is not None:
+            # ``cd /x/y`` above already asks for ``external_dir:/x/*``.
+            sub_targets += [
+                ext for ext in self._moved_outside(run)
+                if not any(fnmatch.fnmatch(ext, t) for t in sub_targets if t.startswith("external_dir:"))
+            ]
 
         # No structured decomposition possible, or it collapses to exactly the
         # original target — defer to the existing flat matcher.
@@ -689,12 +1037,13 @@ class PermissionManager:
             reason="All shell sub-operations allowed",
         )
 
-    def _external_dir_target(self, path: str) -> Optional[str]:
+    def _external_dir_target(self, path: str, cwd: Optional[str] = None) -> Optional[str]:
         """Return an ``external_dir:<parent>/*`` target if *path* escapes root.
 
         Resolves *path* (``~``, ``$VARS``, ``..``) against ``workspace_root``
         using the shared ``path_safety`` containment logic. In-workspace paths
-        return ``None`` so existing flows are unaffected.
+        return ``None`` so existing flows are unaffected. With *cwd*, a relative
+        path starts from there instead of from the root.
         """
         if self.workspace_root is None:
             return None
@@ -712,6 +1061,8 @@ class PermissionManager:
             )
             return fail_closed
         try:
+            if cwd:
+                path = resolve_path(path, cwd)
             if resolve_within_root(path, self.workspace_root) is not None:
                 return None
             resolved = resolve_path(path, self.workspace_root)
@@ -725,7 +1076,77 @@ class PermissionManager:
             )
             return fail_closed
 
-    def is_denied(self, tool_name: str, agent_name: Optional[str] = None) -> bool:
+    def is_call_denied(
+        self,
+        targets: Sequence[str],
+        agent_name: Optional[str] = None,
+        also: Sequence[str] = (),
+        cwd: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
+        consume: bool = True,
+    ) -> bool:
+        """Return ``True`` if any target of one tool call is denied.
+
+        *also* holds other readings of the same call, such as its command with
+        variables expanded; *cwd* itself is one more. Each of them starts from
+        the same one-time decisions as *targets*, so a ``once`` grant covers
+        the call instead of being used up by the first check, and is gone after.
+        Without *consume* the grants of a call that is not denied are kept.
+        """
+        if cwd:
+            # A name inside it, so the target is ``external_dir:<cwd>/*``.
+            ext = self._external_dir_target(os.path.join(cwd, "_"))
+            also = [*([ext] if ext else []), *also]
+
+        def denies(target: str) -> bool:
+            try:
+                return self.is_denied(target, agent_name)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Permission check failed for '%s': %s", target, e)
+                return isinstance(e, TypeError)  # the policy itself is broken
+
+        with self._lock:
+            start = list(self._approvals)
+            used: List[PersistentApproval] = []
+            denied = False
+            self._call.run = (cwd, env or {})
+            try:
+                for target in dict.fromkeys(t for t in also if t not in targets):
+                    denied = denies(target)
+                    used += [a for a in start if not any(a is b for b in self._approvals)]
+                    self._approvals = list(start)
+                    if denied:
+                        break
+                denied = denied or any(denies(t) for t in targets)
+            finally:
+                del self._call.run
+            self._approvals = start if not (consume or denied) else [
+                a for a in self._approvals if not any(a is u for u in used)
+            ]
+            return denied
+
+    def _preview(self, target: str, agent_name: Optional[str] = None) -> PermissionResult:
+        """:meth:`check` that keeps a one-time approval for the call itself."""
+        with self._lock:
+            approvals = list(self._approvals)
+            result = self.check(target, agent_name)
+            if result.action != PermissionAction.DENY:
+                self._approvals = approvals
+            return result
+
+    @contextmanager
+    def preview(self):
+        """Checks inside this block use up no one-time approval or denial."""
+        with self._lock:
+            approvals = list(self._approvals)
+            try:
+                yield
+            finally:
+                self._approvals = approvals
+
+    def is_denied(
+        self, tool_name: str, agent_name: Optional[str] = None, *, consume: bool = True
+    ) -> bool:
         """Return ``True`` if *tool_name* resolves to a hard ``deny``.
 
         Cheap exposure-time helper used to shape the advertised tool surface:
@@ -743,6 +1164,7 @@ class PermissionManager:
         Args:
             tool_name: The tool name to evaluate (native or MCP-namespaced).
             agent_name: Optional agent name for per-agent rule filtering.
+            consume: Whether a matching one-time approval is used up.
 
         Returns:
             ``True`` only when a matching rule/approval yields ``DENY``.
@@ -751,7 +1173,10 @@ class PermissionManager:
             return False
         for target in (tool_name, f"tool:{tool_name}"):
             try:
-                result = self.check(target, agent_name)
+                result = (self.check if consume else self._preview)(target, agent_name)
+            except TypeError as e:  # the policy itself cannot be evaluated
+                logger.warning("Permission check failed for '%s': %s. Denying it.", target, e)
+                return True
             except Exception as e:  # noqa: BLE001
                 logger.warning(
                     "Permission check failed for tool '%s' (target '%s'): %s. "
@@ -763,7 +1188,7 @@ class PermissionManager:
         return False
 
     def resolve_tool_action(
-        self, tool_name: str, agent_name: Optional[str] = None
+        self, tool_name: str, agent_name: Optional[str] = None, *, consume: bool = True
     ) -> Optional[PermissionAction]:
         """Return the effective action for *tool_name* from an explicit rule.
 
@@ -778,7 +1203,7 @@ class PermissionManager:
 
         Both the bare tool name and the ``tool:<name>`` form are checked, and
         ``DENY`` wins over ``ASK`` which wins over ``ALLOW`` when the two forms
-        disagree.
+        disagree. With ``consume=False`` a one-time approval is not used up.
         """
         if not tool_name:
             return None
@@ -790,7 +1215,7 @@ class PermissionManager:
         }
         for target in (tool_name, f"tool:{tool_name}"):
             try:
-                result = self.check(target, agent_name)
+                result = (self.check if consume else self._preview)(target, agent_name)
             except Exception as e:  # noqa: BLE001
                 logger.debug(
                     "Permission resolve failed for tool '%s' (target '%s'): %s",
@@ -804,6 +1229,238 @@ class PermissionManager:
             if best is None or priority[result.action] > priority[best]:
                 best = result.action
         return best
+
+    def resolve_read_action(
+        self,
+        paths: List[str],
+        agent_name: Optional[str] = None,
+        *,
+        read_file: bool = True,
+        contents: bool = True,
+        call_targets: tuple = (),
+        consume: bool = True,
+        root: Optional[str] = None,
+        ask_secrets: bool = True,
+    ) -> Optional[PermissionAction]:
+        """Return the action that approvals, rules and the secret default give a read.
+
+        Rules are matched against every spelling of each file (see
+        ``path_spellings``), and a symlink's own name and its destination must
+        both be permitted. ``None`` means nothing applies. For secret files a
+        broad allow (``read:*``) is ignored, as in :meth:`check`. Their default
+        ask needs a rule about reads (see :meth:`_has_read_rule`).
+
+        Args:
+            paths: Paths named by the call.
+            agent_name: Optional agent name for per-agent rules.
+            read_file: Also match ``read_file:`` patterns.
+            contents: The tool returns contents, so the secret default applies.
+            call_targets: Tool-name targets of the call. A saved approval for one
+                answers an ask, and rules matching one are left to the caller.
+            consume: Whether a matching one-time approval is used up.
+            root: Directory the tool resolves relative paths against, when it is
+                not the current directory.
+            ask_secrets: Whether secret files that no rule covers ask.
+        """
+        agent = agent_name or self.agent_name
+        prefixes = self._READ_PREFIXES if read_file else ("read:",)
+        files = self._spell_paths(paths, root)
+        used: list = []
+        with self._lock:
+            if self._rules_unavailable:
+                return PermissionAction.DENY
+            contents = contents and self._has_read_rule(agent)
+            found = {
+                self._read_action(
+                    [p + f for p in prefixes for f in forms], [p + path for p in prefixes],
+                    contents and any(is_secret_path(f) for f in forms), agent, used, call_targets,
+                    ask_secrets=ask_secrets,
+                )
+                for path, forms in files
+            }
+            granted = [a for a in self._approvals if a.approved
+                       and any(a.matches(t, agent) for t in call_targets)]
+            # Dropped only now: one approval covers every spelling of this call.
+            if consume:
+                used += [a for a in granted if a.scope == "once"]
+            if consume or PermissionAction.DENY in found:
+                self._approvals = [a for a in self._approvals if a not in used]
+            if PermissionAction.DENY in found:
+                return PermissionAction.DENY
+            if PermissionAction.ASK in found and not granted:
+                return PermissionAction.ASK
+            return PermissionAction.ALLOW if found - {None} else None
+
+    def read_filter(
+        self,
+        paths: List[str],
+        agent_name: Optional[str] = None,
+        *,
+        call_targets: tuple = (),
+        root: Optional[str] = None,
+    ) -> Callable[[str], bool]:
+        """Return a check for the files that a permitted search finds by itself.
+
+        It is false for a file that a rule denies or that would need approval,
+        which includes secret files. What permitting the call already settled
+        stays settled: a file in *paths*, an ask rule that covers one of
+        *paths*, and secret files matching a secret-file glob in *paths*. A glob
+        with a directory (``safe/.env``) matches there only.
+        """
+        from ..tools.path_safety import resolve_path
+
+        agent = agent_name or self.agent_name
+        named = {resolve_path(p, base) for p in paths for base in self._read_bases(root)}
+        named = {p for p in named if not os.path.isdir(p)}
+        secret_globs = self._secret_globs(paths, root)
+        with self._lock:
+            ask_secrets = self._has_read_rule(agent)
+
+        def _secret(forms: List[str]) -> bool:
+            return ask_secrets and any(map(is_secret_path, forms)) and not any(
+                fnmatch.fnmatch(form.lower(), glob) for form in forms for glob in secret_globs)
+
+        # One expression for every pattern that can refuse a file. Most files
+        # match none, which spares them the rule by rule evaluation.
+        with self._lock:
+            refusing: list = [a for a in self._approvals if not a.approved]
+            refusing += [r for r in self._rules if r.action != PermissionAction.ALLOW]
+        refusing += [self._resolve_rule_directory(item) for item in refusing]
+        may_refuse = re.compile("|".join(
+            fnmatch.translate(os.path.normcase(item.pattern)) for item in refusing) or "(?!)").match
+        if any(getattr(item, "is_regex", False) for item in refusing):
+            may_refuse = bool
+
+        def _decide(path: str, used: list, settled: list) -> set:
+            found = set()
+            for path, forms in self._spell_paths([path], root):
+                secret = _secret(forms)
+                targets, raw = ["read:" + f for f in forms], ["read:" + path]
+                if secret or any(may_refuse(os.path.normcase(t)) for t in targets + raw):
+                    with self._lock:
+                        found.add(self._read_action(targets, raw, secret, agent, used, call_targets, settled))
+            return found
+
+        settled: list = []
+        for path in paths:
+            _decide(path, settled, [])
+
+        def _allowed(path: str) -> bool:
+            if named and os.path.realpath(path) in named:
+                return True
+            return _decide(path, [], settled) <= {None, PermissionAction.ALLOW}
+
+        return _allowed
+
+    def _has_read_rule(self, agent: Optional[str]) -> bool:
+        """Return whether a rule for *agent* can match a ``read:`` target.
+
+        Rules about other tools only (``bash:git *``) leave reads as they are.
+        """
+        for rule in self._rules:
+            if not rule.enabled or (rule.agent_name and agent and rule.agent_name != agent):
+                continue
+            for pattern in rule.pattern.split("|") if rule.is_regex else [rule.pattern]:
+                # The part before the first wildcard decides which targets can match.
+                start = re.split(r"[*?\[\\.(+{$]" if rule.is_regex else r"[*?\[]", pattern.lstrip("^"))[0]
+                if any(start.startswith(p) or (start != pattern and p.startswith(start))
+                       for p in self._READ_PREFIXES):
+                    return True
+        return False
+
+    def _secret_globs(self, paths: List[str], root: Optional[str]) -> List[str]:
+        """Return lower-case globs for the secret files that *paths* select.
+
+        They match absolute paths. A bare name joined to a searched directory
+        (``./*.env``) selects files at any depth of it, ``./safe/.env`` does not.
+        """
+        globs = []
+        for path in filter(is_secret_path, paths):
+            for base in self._read_bases(root):
+                for parent in ["", *(p for p in paths if path.startswith(os.path.join(p, "")))]:
+                    name = path[len(os.path.join(parent, "")):]
+                    folder = os.path.join(base, os.path.expanduser(parent))
+                    for folder in {os.path.abspath(folder), os.path.realpath(folder)}:
+                        glob = os.path.normpath(os.path.join(_glob_escape(folder), name)).lower()
+                        globs += [glob, glob.replace(f"{os.sep}**{os.sep}", os.sep)]
+                        if parent and not os.path.dirname(name):
+                            globs.append(os.path.join(os.path.dirname(glob), "*", name.lower()))
+        return list(dict.fromkeys(globs))
+
+    def _read_bases(self, root: Optional[str]) -> List[str]:
+        """Return the directories that a relative path of a read may start from."""
+        return list(dict.fromkeys(str(b) for b in (root, self.workspace_root, os.getcwd()) if b))
+
+    def _spell_paths(self, paths, root) -> list:
+        """Return ``(path, spellings)`` for each file that *paths* lead to."""
+        from ..tools.path_safety import path_spellings
+
+        files = []
+        for path in paths:
+            for base in self._read_bases(root):
+                try:
+                    files += [(path, f) for f in path_spellings(path, base)]
+                except (OSError, ValueError):  # not a usable path on this system
+                    files.append((path, [path]))
+        return files
+
+    def _read_action(
+        self, targets, raw, secret, agent, used, call_targets, settled=None, ask_secrets=True
+    ) -> Optional[PermissionAction]:
+        """First matching approval or rule for one file, else the secret default.
+
+        One-time approvals and ask rules that decide are added to *used*. A
+        search passes *settled*, the ask rules that were answered already: they
+        allow, and one-time approvals are kept for a call that names the file.
+        """
+        def _hit(item, allows, *args):
+            # The unresolved text may contain ``..``, so a glob over it can only
+            # restrict; an allow needs the resolved form or the literal text.
+            if any(item.matches(t, *args) for t in targets) or any(
+                    item.matches(t, *args) for t in raw if not allows or item.pattern == t):
+                return True
+            resolved = item if allows else self._resolve_rule_directory(item)
+            return resolved is not item and any(resolved.matches(t, *args) for t in targets)
+
+        for approval in self._approvals:
+            if settled is not None and approval.approved and approval.scope == "once":
+                continue
+            if _hit(approval, approval.approved, agent):
+                if approval.scope == "once":
+                    used.append(approval)
+                return PermissionAction.ALLOW if approval.approved else PermissionAction.DENY
+        for rule in self._rules:
+            if rule.agent_name and agent and rule.agent_name != agent:
+                continue
+            allows = rule.action == PermissionAction.ALLOW
+            # Rules that name the tool itself (``*``, ``tool:*``) were already
+            # weighed against other tool-name rules by the caller.
+            if not allows and any(rule.matches(t) for t in call_targets):
+                continue
+            if secret and allows and not self._is_specific_secret_allow(rule):
+                continue
+            if _hit(rule, allows):
+                if settled and rule in settled and not secret:
+                    return PermissionAction.ALLOW
+                if rule.action == PermissionAction.ASK:
+                    used.append(rule)
+                return rule.action
+        return PermissionAction.ASK if secret and ask_secrets else None
+
+    @staticmethod
+    def _resolve_rule_directory(item):
+        """Return *item* with symlinks resolved in the directory its pattern starts with.
+
+        Only absolute and ``~`` patterns change; the part from the first
+        wildcard on is kept as written.
+        """
+        prefix, sep, path = item.pattern.partition(":")
+        path = os.path.expanduser(path)
+        if getattr(item, "is_regex", False) or not os.path.isabs(path):
+            return item
+        directory = os.path.dirname(re.split(r"[*?\[]", path, maxsplit=1)[0])
+        return replace(
+            item, pattern=prefix + sep + os.path.realpath(directory) + path[len(directory):])
 
     def check_path_boundary(
         self, path: str, agent_name: Optional[str] = None

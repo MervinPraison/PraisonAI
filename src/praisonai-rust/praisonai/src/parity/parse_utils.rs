@@ -24,23 +24,11 @@ use std::collections::HashSet;
 /// assert_eq!(detect_url_scheme("not a url"), None);
 /// ```
 pub fn detect_url_scheme(value: &str) -> Option<String> {
-    if !value.contains("://") {
-        return None;
-    }
-
-    let idx = value.find("://")?;
-    if idx > 0 {
-        let scheme = &value[..idx];
-        // Validate scheme contains only valid characters
-        if scheme
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '+' || c == '-' || c == '.')
-        {
-            return Some(scheme.to_lowercase());
-        }
-    }
-
-    None
+    let (scheme, _) = value.split_once("://")?;
+    // RFC 3986: a letter, then letters, digits, "+", "-" and "."
+    let valid = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    valid.then(|| scheme.to_ascii_lowercase())
 }
 
 // =============================================================================
@@ -108,16 +96,13 @@ pub fn is_numeric_string(value: &str) -> bool {
 /// assert!(!is_policy_string("strict"));
 /// ```
 pub fn is_policy_string(value: &str) -> bool {
-    if !value.contains(':') {
+    let Some((policy_type, action)) = value.split_once(':') else {
+        return false;
+    };
+    // A URL
+    if action.starts_with("//") {
         return false;
     }
-
-    let parts: Vec<&str> = value.splitn(2, ':').collect();
-    if parts.len() != 2 {
-        return false;
-    }
-
-    let (policy_type, action) = (parts[0], parts[1]);
 
     // Policy type should be short identifier (policy, pii, safety, etc.)
     if policy_type.is_empty() || action.is_empty() {
@@ -216,25 +201,24 @@ fn levenshtein_distance(s1: &str, s2: &str) -> usize {
 
 /// Clean triple backticks from a string (common in LLM outputs)
 ///
-/// Removes markdown code block markers like ```json ... ``` or ```python ... ```
+/// Removes markdown code block markers like ```json ... ``` or ```python ... ```.
+/// Text after the closing marker is dropped too.
 pub fn clean_triple_backticks(text: &str) -> String {
     let text = text.trim();
 
-    // Check if starts with triple backticks
-    if !text.starts_with("```") {
+    let Some(inside) = text.strip_prefix("```") else {
         return text.to_string();
-    }
-
-    // Find the end of the first line (language specifier)
-    let first_newline = text.find('\n').unwrap_or(text.len());
-    let after_opening = &text[first_newline..].trim_start();
-
-    // Find closing backticks
-    if let Some(closing_idx) = after_opening.rfind("```") {
-        after_opening[..closing_idx].trim().to_string()
-    } else {
-        after_opening.to_string()
-    }
+    };
+    let body = match inside.split_once('\n') {
+        // The rest of the first line is the language.
+        Some((_, body)) => body,
+        // All on one line: a word before a space is the language.
+        None => match inside.split_once(' ') {
+            Some((word, body)) if word.chars().all(char::is_alphanumeric) => body,
+            _ => inside,
+        },
+    };
+    body.rfind("```").map_or(body, |end| &body[..end]).trim().to_string()
 }
 
 /// Clean and normalize whitespace in a string
@@ -242,29 +226,61 @@ pub fn clean_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Extract JSON from a string that may contain markdown code blocks
+/// Extract the first complete JSON object or array from a string that may
+/// contain other text, such as a markdown code block
+///
+/// `None` if there is none. What is returned always parses.
 pub fn extract_json(text: &str) -> Option<&str> {
-    let text = text.trim();
-
-    // Try to find JSON object
-    if let Some(start) = text.find('{') {
-        if let Some(end) = text.rfind('}') {
-            if end > start {
-                return Some(&text[start..=end]);
+    // Where a value starts that is known to be broken. Without this, text full
+    // of unclosed brackets would take quadratic time.
+    let mut broken = HashSet::new();
+    text.match_indices(['{', '[']).find_map(|(start, _)| {
+        if broken.contains(&start) {
+            return None;
+        }
+        let rest = &text[start..];
+        let mut values =
+            serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
+        match values.next()? {
+            Ok(_) => Some(&rest[..values.byte_offset()]),
+            Err(error) => {
+                // What is still open at the error is broken by it too.
+                let read = read_until(rest, &error);
+                broken.extend(open_brackets(read).into_iter().map(|open| start + open));
+                None
             }
         }
-    }
+    })
+}
 
-    // Try to find JSON array
-    if let Some(start) = text.find('[') {
-        if let Some(end) = text.rfind(']') {
-            if end > start {
-                return Some(&text[start..=end]);
+/// What was read when `error` was found. The last byte can be the wrong one.
+fn read_until<'a>(json: &'a str, error: &serde_json::Error) -> &'a [u8] {
+    let lines_before: usize =
+        json.split_inclusive('\n').take(error.line().saturating_sub(1)).map(str::len).sum();
+    &json.as_bytes()[..(lines_before + error.column()).min(json.len())]
+}
+
+/// Where the arrays and objects start that are not closed at the end of `json`.
+/// One that starts with the last byte is left out: it may be what is wrong with
+/// the others, and fine itself.
+fn open_brackets(json: &[u8]) -> Vec<usize> {
+    let mut open = Vec::new();
+    let (mut in_string, mut escaped) = (false, false);
+    for (position, byte) in json.iter().enumerate() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => in_string = !in_string,
+            _ if in_string => {}
+            b'{' | b'[' => open.push(position),
+            b'}' | b']' => {
+                open.pop();
             }
+            _ => {}
         }
     }
-
-    None
+    open.retain(|position| position + 1 < json.len());
+    open
 }
 
 // =============================================================================
@@ -422,6 +438,30 @@ mod tests {
             Some("[1, 2, 3]")
         );
         assert_eq!(extract_json("no json here"), None);
+    }
+
+    /// The search used to stop after 1,000 brackets.
+    #[test]
+    fn json_after_many_unclosed_brackets_is_found() {
+        let found = "{\"answer\":42}";
+        for noise in ["[", "{", "{\"a\":[", "[\"", "[\"[\",\n", "[1,\n{\"é\": \"\\\"[\"}, "] {
+            // Trying each bracket up to the end would take minutes.
+            let text = noise.repeat(100_000);
+            assert!(extract_json(&(text + "\n" + found)).is_some(), "{noise}");
+        }
+        for noise in ["[", "{", "{\"a\":["] {
+            assert_eq!(extract_json(&(noise.repeat(1_000) + found)), Some(found), "{noise}");
+        }
+    }
+
+    #[test]
+    fn a_broken_value_does_not_hide_what_is_in_or_after_it() {
+        // Closed before the error, right at the error, and inside a string.
+        assert_eq!(extract_json("[[1], [2] x"), Some("[1]"));
+        assert_eq!(extract_json("{\"a\" [1]"), Some("[1]"));
+        assert_eq!(extract_json("{[1]"), Some("[1]"));
+        assert_eq!(extract_json("[\"so: {\"answer\":42}"), Some("{\"answer\":42}"));
+        assert_eq!(extract_json("[\n\"é\",\n{\"a\"\n[1]"), Some("[1]"));
     }
 
     #[test]

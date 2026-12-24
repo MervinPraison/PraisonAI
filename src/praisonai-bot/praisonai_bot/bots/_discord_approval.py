@@ -32,6 +32,8 @@ from ._approval_base import (
     DurableApprovalMixin,
     classify_keyword,
     classify_with_llm,
+    enforce_deny_only,
+    format_arguments,
     is_authorized_actor,
     normalize_approvers,
     sync_wrapper,
@@ -167,6 +169,7 @@ class DiscordApproval(DurableApprovalMixin):
             # 1. Post approval embed
             embed = self._build_embed(request)
             content = self._build_fallback_text(request)
+            _, deny_only = format_arguments(request)
 
             try:
                 post_data = await self._discord_api("POST",
@@ -188,6 +191,7 @@ class DiscordApproval(DurableApprovalMixin):
                 decision = await self._poll_for_response(
                     channel_id, msg_id, request=request, session=session,
                 )
+                decision = enforce_deny_only(decision, deny_only)
 
                 # 3. Update original message with result
                 await self._update_message(
@@ -221,18 +225,12 @@ class DiscordApproval(DurableApprovalMixin):
             "low": 0x00FF00,
         }
 
-        args_lines = []
-        for key, value in request.arguments.items():
-            val_str = str(value)
-            if len(val_str) > 100:
-                val_str = val_str[:97] + "..."
-            args_lines.append(f"`{key}`: `{val_str}`")
-        args_text = "\n".join(args_lines) if args_lines else "_(none)_"
+        args_text, deny_only = format_arguments(request)
+        hint = "Reply no to deny" if deny_only else "Reply yes/no, or with modifications (e.g. 'yes, but use ~/Downloads')"
 
         fields = [
             {"name": "Tool", "value": f"`{request.tool_name}`", "inline": True},
             {"name": "Risk", "value": request.risk_level.upper(), "inline": True},
-            {"name": "Arguments", "value": args_text, "inline": False},
         ]
         if request.agent_name:
             fields.insert(2, {"name": "Agent", "value": request.agent_name, "inline": True})
@@ -240,15 +238,17 @@ class DiscordApproval(DurableApprovalMixin):
         return {
             "title": "🔒 Tool Approval Required",
             "color": risk_colors.get(request.risk_level, 0x808080),
+            "description": f"**Arguments**\n{args_text}",  # a field takes only 1024 characters
             "fields": fields,
-            "footer": {"text": f"Reply yes/no, or with modifications (e.g. 'yes, but use ~/Downloads') (timeout: {int(self._timeout)}s)"},
+            "footer": {"text": f"{hint} (timeout: {int(self._timeout)}s)"},
         }
 
     def _build_fallback_text(self, request) -> str:
+        _, deny_only = format_arguments(request)
         return (
             f"🔒 Tool Approval Required: `{request.tool_name}` "
             f"(risk: {request.risk_level}). "
-            f"Reply yes to approve or no to deny."
+            f"Reply {'no' if deny_only else 'yes to approve or no'} to deny."
         )
 
     # ── Polling ─────────────────────────────────────────────────────────
@@ -393,6 +393,8 @@ class DiscordApproval(DurableApprovalMixin):
         }
         if decision.approver:
             embed["fields"].append({"name": "By", "value": f"<@{approver}>", "inline": True})
+        if decision.reason:
+            embed["description"] = decision.reason
 
         try:
             import aiohttp
