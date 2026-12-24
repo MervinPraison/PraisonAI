@@ -4,6 +4,8 @@ The backend query is capped at ``limit`` and the quality filter runs after it,
 so without over-fetching a high-quality record ranked after ``limit``
 low-quality ones was never returned.
 """
+from types import SimpleNamespace
+
 import pytest
 
 from praisonaiagents.memory.memory import Memory
@@ -53,3 +55,37 @@ def test_search_with_quality_finds_match_past_limit(store, memory_type):
     results = store.search_with_quality("paris", min_quality=0.8, memory_type=memory_type)
 
     assert [r["text"].split(" (Memory record")[0] for r in results] == ["final note about paris"]
+
+
+def test_mem0_short_term_quality_filters_before_the_result_limit(store, monkeypatch):
+    entries = [
+        {"id": "draft", "score": 0.9, "metadata": {"quality": 0.2}},
+        {"id": "final", "score": 0.8, "metadata": {"quality": 0.9}},
+    ]
+    monkeypatch.setattr(store, "use_mem0", True)
+    store.mem0_client = SimpleNamespace(search=lambda **params: entries[:params["limit"]])
+
+    result = store.search_with_quality("paris", min_quality=0.8, memory_type="short", limit=1)
+
+    assert [row["id"] for row in result] == ["final"]
+
+
+@pytest.mark.parametrize("tier", ["short", "long"])
+@pytest.mark.parametrize("requested, vector_limit, candidates", [(5, 50, 500), (1001, 10_000, 10_000)])
+def test_mongodb_filter_respects_vector_search_bounds(
+    store, monkeypatch, tier, requested, vector_limit, candidates,
+):
+    def aggregate(pipeline):
+        search = pipeline[0]["$vectorSearch"]
+        assert search["limit"] == vector_limit
+        assert search["numCandidates"] == candidates
+        return [{"_id": "final", "content": "final note", "score": 0.9, "metadata": {"quality": 0.9}}]
+
+    monkeypatch.setattr(store, "use_mongodb", True)
+    monkeypatch.setattr(store, "use_vector_search", True, raising=False)
+    monkeypatch.setattr(store, "_get_embedding", lambda query: [0.1, 0.2])
+    setattr(store, f"mongo_{tier}_term", SimpleNamespace(aggregate=aggregate))
+
+    results = getattr(store, f"search_{tier}_term")("paris", limit=requested, min_quality=0.8)
+
+    assert [row["id"] for row in results] == ["final"]
