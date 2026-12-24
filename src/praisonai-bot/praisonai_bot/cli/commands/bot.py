@@ -864,12 +864,11 @@ def dlq_replay(
     failed entries are kept for the next attempt.
     """
     import asyncio
-    import yaml
     from praisonai_bot.bots import InboundDLQ, BotSessionManager
+    from praisonai_bot.bots._config_compose import load_composed_yaml
     from praisonai_bot.cli.features.bots_cli import BotHandler
 
-    with open(config, "r") as f:
-        cfg = yaml.safe_load(f) or {}
+    cfg = load_composed_yaml(config) or {}
 
     agent_config_dict = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else None
     agent = BotHandler()._load_agent(config, agent_config_dict=agent_config_dict)

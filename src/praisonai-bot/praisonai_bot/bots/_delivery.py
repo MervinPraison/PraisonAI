@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Optional, Union, Dict, Any, List, Awaitable, C
 if TYPE_CHECKING:
     from praisonaiagents.bots import BotProtocol, PlatformCapabilities
 
-from ._chunk import chunk_message, _calculate_length
+from ._chunk import chunk_message, enforce_hard_cap, _calculate_length
 from ._streaming import DraftStreamer, StreamingConfig, StreamingMode
 from ._rate_limit import RateLimiter
 from ._resilience import (
@@ -145,6 +145,8 @@ class UnifiedDelivery:
             length_unit=caps.length_unit,
             preserve_fences=True,
         )
+        # A code fence longer than the limit comes back whole; split it here.
+        chunks = enforce_hard_cap(chunks, caps.max_message_length, caps.length_unit)
         
         # Send each chunk
         messages = []
@@ -246,6 +248,7 @@ class UnifiedDelivery:
                 length_unit=caps.length_unit,
                 preserve_fences=True,
             )
+            chunks = enforce_hard_cap(chunks, caps.max_message_length, caps.length_unit)
             
             # Edit first message with first chunk
             await asyncio.sleep(caps.edit_interval_ms / 1000.0)
@@ -449,6 +452,7 @@ async def deliver_chunked(
         return 1
     
     chunks = chunk_message(content, max_length=max_length, preserve_fences=preserve_fences)
+    chunks = enforce_hard_cap(chunks, max_length)
     
     for i, chunk in enumerate(chunks):
         # Only apply reply_to to first chunk
