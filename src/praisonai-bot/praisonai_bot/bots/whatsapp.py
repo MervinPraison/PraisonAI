@@ -394,7 +394,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         ⚠️ EXPERIMENTAL: Uses reverse-engineered protocol.
         """
         import aiohttp
-        from ._whatsapp_web_adapter import WhatsAppWebAdapter
+        from ._whatsapp_web_adapter import WhatsAppWebAdapter, jid_address
 
         async def _on_web_message(event: Any) -> None:
             """Bridge neonize message events to bot message handling."""
@@ -515,6 +515,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
                 if not content:
                     return
+
+                # From here on the chat id is kept (session origin) and sent to.
+                chat_jid = jid_address(chat_jid_obj or chat_jid)
 
                 # Determine if group
                 is_group = "@g.us" in chat_jid
@@ -967,10 +970,17 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if getattr(self, "_mode", "cloud") == "web":
             for chunk in chunks:
                 await self._rate_limiter.acquire(to)
-                # The adapter logs a failed send and returns no id.
-                msg_id = self._web_adapter and await self._web_adapter.send_message(to, chunk)
-                if not msg_id:
-                    raise RuntimeError("WhatsApp Web did not send the message (see the log)")
+
+                async def _send_chunk(chunk_text: str = chunk) -> str:
+                    # The adapter logs a failed send and returns no id.
+                    sent_id = self._web_adapter and await self._web_adapter.send_message(to, chunk_text)
+                    if not sent_id:
+                        raise RuntimeError("WhatsApp Web did not send the message (see the log)")
+                    return sent_id
+
+                msg_id = await self.deliver_outbound(
+                    _send_chunk, channel_id=to, reply_text=chunk, reply_to=reply_to,
+                )
                 sent_msg = BotMessage(
                     message_id=msg_id, content=chunk, message_type=MessageType.TEXT,
                     sender=self._bot_user, channel=BotChannel(channel_id=to, channel_type="dm"),

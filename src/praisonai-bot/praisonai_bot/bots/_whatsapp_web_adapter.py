@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -24,6 +25,18 @@ logger = logging.getLogger(__name__)
 
 # Default credential storage path
 DEFAULT_CREDS_DIR = os.path.join(str(Path.home()), ".praisonai", "whatsapp")
+
+
+def jid_address(jid: Any) -> str:
+    """The ``user@server`` address of a neonize JID; any other string as it is.
+
+    ``str()`` of the JID protobuf gives its field dump, which is no address.
+    Schedules and parked replies saved by older versions hold such a dump.
+    """
+    if not isinstance(jid, str):
+        return f"{jid.User}@{jid.Server}"
+    dump = re.search(r'User:\s*"([^"]+)".*Server:\s*"([^"]+)"', jid, re.DOTALL)
+    return "@".join(dump.groups()) if dump else jid
 
 
 class WhatsAppWebAdapter:
@@ -288,7 +301,7 @@ class WhatsAppWebAdapter:
     @staticmethod
     def _normalize_jid(phone_or_jid: str) -> str:
         """Normalize a phone number to WhatsApp JID format."""
-        jid = phone_or_jid.strip()
+        jid = jid_address(phone_or_jid).strip()
         if "@" in jid:
             return jid
         # Remove + prefix and non-digits
