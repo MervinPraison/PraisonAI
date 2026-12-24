@@ -277,33 +277,21 @@ def _ping_pong_streak(
     Detect alternating pattern: A, B, A, B, ...
     Returns count of consecutive alternating tail entries, 0 if not ping-pong.
     """
-    if len(history) < 2:
+    # Both execution paths record the current call before detection.
+    if len(history) < 2 or history[-1]["args_hash"] != current_hash:
         return 0
 
-    last = history[-1]
-    # Find the "other" hash in history (most recent != last)
-    other_hash: Optional[str] = None
-    for rec in reversed(history[:-1]):
-        if rec["args_hash"] != last["args_hash"]:
-            other_hash = rec["args_hash"]
-            break
-
-    if other_hash is None:
+    other_hash = history[-2]["args_hash"]
+    if other_hash == current_hash:
         return 0
 
-    # Count tail alternation
     count = 0
     for i, rec in enumerate(reversed(history)):
-        expected = last["args_hash"] if i % 2 == 0 else other_hash
+        expected = current_hash if i % 2 == 0 else other_hash
         if rec["args_hash"] != expected:
             break
         count += 1
-
-    # Current call must continue the ping-pong pattern
-    if current_hash != (other_hash if count % 2 == 1 else last["args_hash"]):
-        return 0
-
-    return count + 1  # include current call
+    return count
 
 # ---------------------------------------------------------------------------
 # Main detection function

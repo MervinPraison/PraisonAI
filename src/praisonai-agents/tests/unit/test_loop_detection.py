@@ -113,6 +113,23 @@ class TestDetectToolLoop:
         result = self.detect(history, "search", {"q": "x"}, cfg)
         assert result["stuck"] is False
 
+    @pytest.mark.parametrize(("calls", "level"), [
+        ("ABA", None), ("ABAB", "warning"), ("ABABA", "critical"),
+        ("ABABB", None), ("ABABC", None),
+    ])
+    def test_ping_pong_counts_the_already_recorded_call_once(self, calls, level):
+        cfg = self.Config(enabled=True, warn_threshold=4, critical_threshold=5)
+        history = []
+        for arg in calls:
+            self.record(history, "search", {"q": arg}, cfg)
+        result = self.detect(history, "search", {"q": calls[-1]}, cfg)
+        if level is None:
+            assert not result["stuck"]
+        else:
+            assert result["detector"] == "ping_pong"
+            assert result["level"] == level
+            assert result["count"] == len(calls)
+
     # --- generic_repeat ---
 
     def test_below_warn_threshold_not_stuck(self):
