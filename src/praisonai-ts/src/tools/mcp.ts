@@ -1,7 +1,7 @@
 // Types only: the SDK (and the zod/ajv it pulls in) is loaded when a client connects.
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { MCPTool, MCPToolInfo, MCP as SSEMCP } from './mcpSse';
-import { HTTPStreamingTransport, MCPHttpStreaming } from './mcpHttpStreaming';
+import { HTTPStreamingTransport, type MCPConnectionOptions } from './mcpHttpStreaming';
 import { createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools } from '../utils/mcp-pagination';
 
 export type TransportType = 'auto' | 'sse' | 'http-streaming';
@@ -15,7 +15,8 @@ export class MCP implements Iterable<MCPTool> {
   constructor(
     private url: string, 
     transport: TransportType = 'auto',
-    private debug = false
+    private debug = false,
+    private options: MCPConnectionOptions = {}
   ) {
     this.transport = transport;
     
@@ -45,12 +46,16 @@ export class MCP implements Iterable<MCPTool> {
       this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
       
       // Create transport based on selection
+      const { headers, authProvider } = this.options;
       let transport;
       if (this.actualTransport === 'sse') {
         const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');
-        transport = new SSEClientTransport(new URL(this.url));
+        transport = new SSEClientTransport(new URL(this.url), {
+          requestInit: headers && { headers },
+          authProvider
+        });
       } else if (this.actualTransport === 'http-streaming') {
-        transport = new HTTPStreamingTransport(new URL(this.url));
+        transport = new HTTPStreamingTransport(new URL(this.url), headers, authProvider);
       } else {
         throw new Error(`Invalid transport type: ${this.actualTransport}`);
       }
@@ -112,4 +117,4 @@ export class MCP implements Iterable<MCPTool> {
 
 // Re-export components for backward compatibility
 export { MCPTool, MCPToolInfo } from './mcpSse';
-export { HTTPStreamingTransport } from './mcpHttpStreaming';
+export { HTTPStreamingTransport, type MCPConnectionOptions } from './mcpHttpStreaming';
