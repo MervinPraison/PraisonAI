@@ -16,8 +16,10 @@ from praisonaiagents import Agent, AgentTeam, Task  # noqa: E402
 from praisonaiagents.agent import chat_mixin  # noqa: E402
 from praisonaiagents.agent.handoff import Handoff  # noqa: E402
 from praisonaiagents.agent.interrupt import InterruptController  # noqa: E402
+from praisonaiagents.config.feature_configs import ExecutionConfig  # noqa: E402
 from praisonaiagents.hooks import before_tool  # noqa: E402
 from praisonaiagents.tools import RetryPolicy  # noqa: E402
+from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver  # noqa: E402
 from praisonaiagents.utils import turn_limit  # noqa: E402
 
 from .test_turn_time_limit import (  # noqa: E402,F401
@@ -440,3 +442,65 @@ def test_cancelled_read_leaves_no_thread(server, route):
     left = set(turn_steps()) - before
     silence.set()
     assert not left
+
+
+@pytest.mark.parametrize("how", ["limit", "cancel"])
+@pytest.mark.parametrize("mode", MODES)
+def test_a_deferred_result_of_a_cut_turn_is_not_stored_without_its_call(server, mode, how):
+    """The turn is cut in its second request; the background job of its first round ends later."""
+    handle = f"cut-{mode}-{how}"
+    agent = make(server, "native", tools=two_tools(lambda: DeferredToolResult(handle_id=handle, note="started")))
+    sent = answer_with(server, ["tools", "silent"])
+    agent.max_execution_time = TOOL_LIMIT if how == "limit" else None
+    out, _ = run(agent, mode, **({"cancel_token": Token().later(TOOL_LIMIT)} if how == "cancel" else {}))
+    assert isinstance(out, InterruptedError) and len(sent) == 2
+    get_deferred_resolver().resolve(handle, "ready")
+    assert agent.chat_history == []
+
+
+@pytest.mark.parametrize("how", ["limit", "cancel"])
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("route", TWO_ROUTES)
+def test_the_closing_request_at_the_step_limit_ends_with_the_turn(server, route, mode, how):
+    # Native chat() and achat() spend their last step on it, the others send one more request.
+    steps = 2 if route == "native" and mode != "stream" else 1
+    agent = make(server, route, tools=two_tools(lambda: "ok"), execution=ExecutionConfig(max_steps=steps))
+    sent = answer_with(server, ["tools", "silent"])
+    agent.max_execution_time = TOOL_LIMIT if how == "limit" else None
+    out, elapsed = run(agent, mode, **({"cancel_token": Token().later(TOOL_LIMIT)} if how == "cancel" else {}))
+    assert elapsed < IGNORED / 2 and len(sent) == 2
+    assert isinstance(out, InterruptedError) if route == "native" else out.startswith("Task interrupted: ")
+    assert agent.last_stop_reason == ("timeout" if how == "limit" else "cancelled")
+
+
+@pytest.mark.parametrize("how", ["limit", "cancel"])
+@pytest.mark.parametrize("last", ["silent", "tools"])
+def test_a_cut_fallback_stores_its_prompt_and_steering_once(server, last, how):
+    """The server refuses the stream; the chat() that replaces it is cut in its request or its tool."""
+    started, stored, token = [], [], Token()
+
+    def first():
+        started.append("first")
+        token._event.set() if how == "cancel" else time.sleep(TOOL_LIMIT * 2)
+
+    agent = make(server, "native", tools=two_tools(first, lambda: started.append("second")), message_steering=True)
+    agent._persist_message = lambda role, content, *a, **k: role != "user" or not stored.append(content)
+    handler = server.http.RequestHandlerClass
+    answer, streamed = handler.answer, []
+
+    def refuse_streams(self, mode, body):
+        streamed.append(bool(body.get("stream")))
+        if streamed[-1]:
+            return self.send(400, b'{"error": {"message": "Streaming unsupported"}}')
+        answer(self, last, body)
+
+    handler.answer = refuse_streams
+    agent.steer("focus on cost")
+    agent.max_execution_time = TOOL_LIMIT if how == "limit" else None
+    out, _ = run(agent, "stream", **({"cancel_token": token if last == "tools" else token.later()}
+                                     if how == "cancel" else {}))
+    assert isinstance(out, InterruptedError) and streamed == [True, False]
+    assert agent.last_stop_reason == ("timeout" if how == "limit" else "cancelled")
+    assert started == (["first"] if last == "tools" else [])
+    assert len(stored) == 2 and stored[0] == "go" and "focus on cost" in stored[1]
+    assert agent.chat_history == []
