@@ -6,6 +6,7 @@
    its branch number: the input, plus the previous output when there is one.
 """
 
+import asyncio
 import json
 import threading
 import time
@@ -206,6 +207,70 @@ def test_every_pattern_fails_and_says_why(wrap):
     assert after.prompts == []
 
 
+# --- prompts after a failed step --------------------------------------------
+
+NO_OUTPUT = "There is no output from an earlier step."
+
+
+def _raises():
+    def boom(ctx):
+        raise RuntimeError("boom")
+
+    return Task(name="bad", handler=boom, max_retries=0, on_error="continue")
+
+
+@pytest.mark.parametrize("make_bad", [lambda: _Agent("bad", ok=False), _bad_continue, _raises],
+                         ids=["agent", "task", "raises"])
+def test_a_failed_branch_keeps_its_name_and_reads_as_empty(make_bad):
+    after = _Agent("after")
+    result = _run(parallel([_Agent("good"), make_bad()]),
+                  Task(name="t", agent=after, action="[{{bad_output}}] {{good_output}} {{previous_output}}"))
+    assert [s["step"] for s in result["steps"]] == ["good", "bad", "t"]
+    assert after.prompts == ["[] good-out good-out"]
+
+
+def test_a_failed_model_call_sets_its_variable_to_none():
+    result = _run(parallel([_Agent("good"), _Agent("bad", ok=False)]))
+    assert result["variables"]["bad_output"] is None
+
+
+@pytest.mark.parametrize("make_bad", [_bad_continue, _raises], ids=["no_output", "raises"])
+@pytest.mark.parametrize("wrap", [
+    lambda *s: route({"default": list(s)}),
+    lambda *s: when("1 == 1", then_steps=list(s)),
+    lambda *s: repeat(list(s), max_iterations=2),
+    lambda *s: loop(steps=list(s), over="items"),
+    lambda *s: loop(steps=list(s), over="items", parallel=True),
+    lambda *s: parallel([route({"default": list(s)}), _Agent("peer")]),
+], ids=["route", "when", "repeat", "loop", "parallel_loop", "parallel_route"])
+def test_no_placeholder_is_sent_after_a_failed_step(wrap, make_bad):
+    default, named, after = _Agent("default"), _Agent("named"), _Agent("after")
+    flow = Workflow(variables={"items": ["x", "y"]}, steps=[
+        wrap(make_bad(), default, Task(name="n", agent=named, action="N [{{bad_output}}]")),
+        Task(name="z", agent=after, action="Z [{{bad_output}}]"),
+    ])
+    asyncio.run(flow.arun("INPUT"))
+    # The first pass of a repeat starts from the input, whatever failed.
+    assert default.prompts and set(default.prompts) <= {NO_OUTPUT, "INPUT"}
+    assert named.prompts and all(p.startswith("N []") for p in named.prompts)
+    assert after.prompts[0].startswith("Z []")
+
+
+def test_a_step_that_never_ran_reads_as_empty():
+    """partial_ok keeps the good branch, so a later prompt can name a step the failure skipped."""
+    after = _Agent("after")
+    result = _run(parallel([route({"default": [_Agent("bad", ok=False), _Agent("skipped")]}), _Agent("good")]),
+                  Task(name="t", agent=after, action="[{{skipped_output}}] {{previous_output}}"))
+    assert after.prompts == ["[] good-out"]
+    assert "skipped_output" not in result["variables"]
+
+
+def test_an_include_after_a_failed_step_is_not_sent_a_placeholder():
+    first, second = _Agent("first"), _Agent("second")
+    _run(_bad_continue(), include(workflow=Workflow(steps=[first, second]), input="{{previous_output}}"))
+    assert (first.prompts, second.prompts) == ([NO_OUTPUT], ["first-out"])
+
+
 def test_on_error_continue_keeps_looping_past_a_failed_item():
     replies = iter(["one", None, "three"])
     agent = _Agent("a")
@@ -299,7 +364,7 @@ def test_an_agent_that_reads_only_the_previous_output_is_not_given_the_input(wit
     agent = _Agent("a")
     step = Task(name="t", agent=agent, action="{{previous_output}}", max_retries=0) if explicit else agent
     _run(Task(name="filter", handler=lambda ctx: StepResult(output=withheld), max_retries=0), step)
-    assert len(agent.prompts) == 1 and "INPUT" not in agent.prompts[0]
+    assert agent.prompts == [NO_OUTPUT]
 
 
 def _returns(value):

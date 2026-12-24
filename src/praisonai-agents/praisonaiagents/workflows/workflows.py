@@ -214,6 +214,19 @@ _BRANCH_AGENTS: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVa
 )
 
 
+def _child_steps(step: Any) -> Optional[List[Any]]:
+    """Steps a list or pattern may run, or None for any other step."""
+    if isinstance(step, (list, tuple)):
+        return list(step)
+    if isinstance(step, Route):
+        return [*step.routes.values(), step.default]
+    if isinstance(step, If):
+        return [step.then_steps, step.else_steps]
+    if isinstance(step, (Parallel, Loop, Repeat)):
+        return [getattr(step, "step", None), getattr(step, "steps", None)]
+    return None
+
+
 def _step_agents(
     step: Any, _seen: Optional[set] = None, *, include_composed: bool = False,
 ) -> List[Any]:
@@ -227,23 +240,14 @@ def _step_agents(
         return [agent] if hasattr(agent, "_fork_history") else []
     if hasattr(step, "_fork_history"):
         return [step]
-    if isinstance(step, (list, tuple)):
-        children = list(step)
-    elif isinstance(step, Route):
-        children = [*step.routes.values(), step.default]
-    elif isinstance(step, If):
-        children = [step.then_steps, step.else_steps]
-    elif isinstance(step, (Parallel, Loop, Repeat)):
-        children = [getattr(step, "step", None), getattr(step, "steps", None)]
+    children = _child_steps(step)
     # Sequential scopes can follow composed calls without changing which
     # agents are cloned by the existing parallel dispatch.
-    elif include_composed and isinstance(step, Discussion):
+    if include_composed and isinstance(step, Discussion):
         children = step.agents
     elif include_composed and isinstance(step, Include) and isinstance(step.workflow, AgentFlow):
         children = [step.workflow.steps]
-    else:
-        return []
-    return [a for child in children for a in _step_agents(child, seen, include_composed=include_composed)]
+    return [a for child in children or [] for a in _step_agents(child, seen, include_composed=include_composed)]
 
 
 def _enter_branch(shared_agents) -> "contextvars.Token":
@@ -526,6 +530,10 @@ def _nested_result(name: str, result: dict, all_variables: dict) -> dict:
     }
 
 
+# Sent in place of a prompt that held only placeholders for output that is missing.
+_NO_EARLIER_OUTPUT = "There is no output from an earlier step."
+
+
 def _substitute_action_variables(
     action: str,
     all_variables: dict,
@@ -540,22 +548,36 @@ def _substitute_action_variables(
     Performs, in order:
     - ``{{key}}`` substitution for each key/value in ``all_variables``
     - ``{{previous_output}}`` in-place replacement when present, otherwise
-      appending a "Context from previous step" section if enabled. With no
-      previous output it stays as written: the input is not used instead, as an
-      earlier step may have returned nothing to withhold it
+      appending a "Context from previous step" section if enabled
     - ``{{input}}`` substitution
+
+    A missing previous output or a None variable (its step failed) is rendered
+    as empty text. The input is not used instead, as an earlier step may have
+    returned nothing to withhold it.
 
     Returns the rendered action string.
     """
+    missing = False
     for key, value in all_variables.items():
-        action = action.replace(f"{{{{{key}}}}}", str(value))
+        placeholder = f"{{{{{key}}}}}"
+        # An included flow is handed its parent's previous output, which may be
+        # None; its own steps' output is filled in below.
+        if placeholder in action and not (value is None and key == "previous_output"):
+            missing = missing or value is None
+            action = action.replace(placeholder, "" if value is None else str(value))
     if _has_value(previous_output):
         if "{{previous_output}}" in action:
             action = action.replace("{{previous_output}}", str(previous_output))
         elif append_context:
             # Auto-append context if not explicitly referenced
             action = f"{action}\n\nContext from previous step:\n{previous_output}"
+    elif "{{previous_output}}" in action:
+        missing = True
+        action = action.replace("{{previous_output}}", "")
+    if missing and not action.strip():
+        return _NO_EARLIER_OUTPUT  # providers reject an empty message
     return action.replace("{{input}}", task_input)
+
 
 def _extract_from_schema_echo(data: dict) -> Any:
     """
@@ -2444,7 +2466,7 @@ class AgentFlow:
                         
                         # Substitute variables in action
                         action = step.action or input
-                        action = _substitute_action_variables(action, all_variables, previous_output, input)
+                        action = _substitute_action_variables(action, self._prompt_variables(all_variables), previous_output, input)
                         
                         # Add reasoning prompt if enabled
                         if self.reasoning:
@@ -2533,7 +2555,7 @@ class AgentFlow:
                             shared.attach([temp_agent])
                         # Substitute variables in action
                         action = step.action
-                        action = _substitute_action_variables(action, all_variables, previous_output, input)
+                        action = _substitute_action_variables(action, self._prompt_variables(all_variables), previous_output, input)
                         
                         # Add reasoning prompt if enabled
                         if self.reasoning:
@@ -3265,7 +3287,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 if not any(operation in yaml_action.lower() for operation in ("speech", "transcribe")):
                     for slot in re.findall(template_variable, step.action):
                         resolved = _substitute_action_variables(
-                            slot, variables, previous_output, task_input, append_context=False,
+                            slot, self._prompt_variables(variables), previous_output, task_input, append_context=False,
                         )
                         # An embedded variable can name an operation, while a
                         # whole-action variable can supply the full command.
@@ -3720,7 +3742,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
 
                 action = normalized.action or input
                 # Substitute variables
-                action = _substitute_action_variables(action, all_variables, previous_output, input)
+                action = _substitute_action_variables(action, self._prompt_variables(all_variables), previous_output, input)
                 if validation_feedback:
                     action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
 
@@ -3755,7 +3777,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                     hooks=self.hooks,  # Propagate hooks/callbacks
                 )
                 action = normalized.action
-                action = _substitute_action_variables(action, all_variables, previous_output, input)
+                action = _substitute_action_variables(action, self._prompt_variables(all_variables), previous_output, input)
                 if validation_feedback:
                     action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
 
@@ -3783,8 +3805,12 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         # and failure detection was lost. Instead: mark the run failed and, when
         # on_error == "stop" (the Task default), signal a stop and do NOT hand the
         # error string forward as this step's output.
+        var_name = getattr(normalized, 'output_variable', None) or f"{normalized.name}_output"
         if step_error is not None:
             error_text = str(step_error) or type(step_error).__name__
+            if produced_nothing:
+                # As at the top level; an earlier item's value must not remain.
+                all_variables[var_name] = None
             if hasattr(normalized, 'status'):
                 normalized.status = "failed"
             # Suppress shared-status writes from a branch that outlived its run: a
@@ -3823,7 +3849,6 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         if hasattr(normalized, 'status'):
             normalized.status = "completed"
         self.step_statuses[normalized.name] = "completed"
-        var_name = getattr(normalized, 'output_variable', None) or f"{normalized.name}_output"
         all_variables[var_name] = output
 
         if verbose:
@@ -4096,6 +4121,28 @@ CONCISE SUMMARY:"""
             return min(user_max, n)
         return min(DEFAULT_MAX_PARALLEL_WORKERS, n)
     
+    def _prompt_variables(self, all_variables: Dict[str, Any]) -> Dict[str, Any]:
+        """Variables for rendering a prompt.
+
+        Once a step has failed, its output variable and those of the steps it
+        kept from running may be unset. They count as None here, so that a
+        prompt naming them is not sent with the placeholder in it.
+        """
+        if self.status != "failed":
+            return all_variables
+        unset = [n for n in self._output_names(self.steps) if n not in all_variables]
+        return {**all_variables, **dict.fromkeys(unset)} if unset else all_variables
+
+    def _output_names(self, step: Any, index: int = 0) -> List[str]:
+        """Output variables written by ``step``, or by the steps inside it."""
+        if step is None or isinstance(step, (Include, Discussion)):
+            return []
+        children = _child_steps(step)
+        if children is not None:
+            return [n for i, child in enumerate(children) for n in self._output_names(child, i)]
+        task = self._normalize_single_step(step, index)
+        return [task.output_variable or f"{task.name}_output"]
+
     @staticmethod
     def _branch_variable_delta(
         branch_variables: Optional[Dict[str, Any]]
@@ -4452,6 +4499,7 @@ CONCISE SUMMARY:"""
                     # The whole run has a failed branch regardless of on_failure mode.
                     self.status = "failed"
                     failed[idx] = {
+                        "step": step_result["step"] if step_result else f"parallel_{idx}",
                         "error": branch_error,
                         # partial_ok keeps the variables the branch's *completed*
                         # steps wrote; fail_fast/fail_all raise, so nothing from a
@@ -4508,7 +4556,7 @@ CONCISE SUMMARY:"""
                 errors.append({"step": idx, "error": info["error"]})
                 # partial_ok: record the failure but keep going; fold neither the
                 # exception text into outputs nor skip the index alignment.
-                results.append({"step": f"parallel_{idx}", "output": None, "status": "failed", "error": str(info["error"])})
+                results.append({"step": info["step"], "output": None, "status": "failed", "error": str(info["error"])})
                 if info["delta"] is not None:
                     branch_deltas.append((idx, info["delta"]))
                 outputs.append(None)
@@ -5410,7 +5458,7 @@ CONCISE SUMMARY:"""
                 except Exception as e:
                     logger.warning(f"Failed to load tools from {tools_py}: {e}")
             
-            recipe_input = self._include_input(include_step, previous_output, input, all_variables)
+            recipe_input = self._include_input(include_step, previous_output, input, self._prompt_variables(all_variables))
             
             # Parse and execute the included workflow
             from .yaml_parser import YAMLWorkflowParser
@@ -5462,14 +5510,14 @@ CONCISE SUMMARY:"""
         recipe_input = include_step.input or (previous_output if _has_value(previous_output) else input)
 
         if _has_value(recipe_input):
-            recipe_input = as_text(recipe_input)
-            for key, value in all_variables.items():
-                if key == "previous_output" and _has_value(previous_output):
-                    continue
-                recipe_input = recipe_input.replace(f"{{{{{key}}}}}", str(value))
-            if _has_value(previous_output) and "{{previous_output}}" in recipe_input:
-                recipe_input = recipe_input.replace("{{previous_output}}", as_text(previous_output))
-            recipe_input = recipe_input.replace("{{input}}", input)
+            has_previous = _has_value(previous_output)
+            recipe_input = _substitute_action_variables(
+                as_text(recipe_input),
+                {k: v for k, v in all_variables.items() if not (has_previous and k == "previous_output")},
+                as_text(previous_output) if has_previous else None,
+                input,
+                append_context=False,
+            )
         return recipe_input
 
     @staticmethod
@@ -5500,7 +5548,7 @@ CONCISE SUMMARY:"""
         an overlapping include of the same sub-workflow is rejected by ``run()``
         (and reported as a failed include) instead of racing on its state.
         """
-        recipe_input = self._include_input(include_step, previous_output, input, all_variables)
+        recipe_input = self._include_input(include_step, previous_output, input, self._prompt_variables(all_variables))
         ensure_run_lock(sub_workflow)
         run_copy = copy.copy(sub_workflow)
         run_copy.variables = {
@@ -6755,6 +6803,12 @@ class WorkflowManager:
         # Update variables with step output
         if output and step_success:
             self._update_variables_with_output(step, output, all_variables, results)
+        else:
+            # A later prompt may name this step's output: fill what is not set yet.
+            missing: Dict[str, Any] = {}
+            self._update_variables_with_output(step, "", missing, results)
+            for name, value in missing.items():
+                all_variables.setdefault(name, value)
 
         # Callback after step
         if on_result and output:
