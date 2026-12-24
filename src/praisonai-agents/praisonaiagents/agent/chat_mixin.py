@@ -1266,8 +1266,9 @@ class ChatMixin:
         if pattern is None:
             import re as _re
             # Match bare or quoted path tokens ending in a file extension, e.g.
-            # foo.py, src/main.py, "tests/test_x.py".
-            pattern = _re.compile(r"[\w./\\-]+\.[A-Za-z0-9]{1,8}")
+            # foo.py, src/main.py, "tests/test_x.py". Starting only at the first
+            # character of a token reads a long token once.
+            pattern = _re.compile(r"(?<![\w./\\-])[\w./\\-]+\.[A-Za-z0-9]{1,8}")
             self._glob_path_pattern = pattern
 
         paths = set()
@@ -1528,7 +1529,7 @@ class ChatMixin:
             return validated
 
         # Strip a surrounding markdown code fence (```json ... ```) if present
-        fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", candidate, re.DOTALL)
+        fenced = re.search(r"```(?:json)?(.*?)```", candidate, re.DOTALL)
         if fenced:
             validated = _try_validate(fenced.group(1).strip())
             if validated is not None:

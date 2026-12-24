@@ -354,7 +354,7 @@ def _parse_json_output(output: Any, step_name: str = "step") -> Any:
         pass
     
     # Try extracting from markdown code block
-    json_match = re.search(r'```(?:json)?\s*\n?([\s\S]*?)\n?```', output)
+    json_match = re.search(r'```(?:json)?([\s\S]*?)```', output)
     if json_match:
         try:
             parsed = json.loads(json_match.group(1).strip())
