@@ -34,6 +34,12 @@ _CHAT = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _isolated_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 class _Hits(list):
     """Request paths, plus the parsed JSON body of each POST."""
 
@@ -334,3 +340,71 @@ def test_per_call_route_can_use_responses_after_default_fell_back(mixed_gateway,
     json_result = _run(llm, mode, base_url=override)
     assert json_result == "hello"
     assert hits == ["/v1/responses", "/v1/chat/completions", "/modern/v1/responses"]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("message,finish_reason,expected", [
+    ({"content": "hello"}, "length", "length_truncated"),
+    ({"content": None, "refusal": "I can't help with that."}, "stop", "refused"),
+])
+def test_first_chat_fallback_turn_keeps_its_outcome(
+        missing_404, monkeypatch, mode, message, finish_reason, expected):
+    base, _hits = missing_404
+    monkeypatch.setitem(_CHAT["choices"][0], "message", {"role": "assistant", **message})
+    monkeypatch.setitem(_CHAT["choices"][0], "finish_reason", finish_reason)
+    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x")
+    _run(llm, mode, output_continuation=False)
+    assert llm._last_stop_reason == expected
+
+
+@pytest.mark.parametrize("mode", ["sync", "async", "stream", "async-stream"])
+def test_per_call_api_base_keeps_its_server_after_falling_back(mixed_gateway, mode):
+    """completion() prefers base_url, so the instance server must not get the next turn."""
+    missing, hits = mixed_gateway
+    default = missing.removesuffix("/v1") + "/modern/v1"
+    llm = LLM(model="gpt-4o-mini", base_url=default, api_key="x")
+    assert _run(llm, mode, api_base=missing) == "hello"
+    assert _run(llm, mode, api_base=missing) == "hello"
+    assert hits == ["/v1/responses", "/v1/chat/completions", "/v1/chat/completions"]
+
+
+def test_stream_selected_before_the_mark_still_falls_back(missing_404):
+    base, hits = missing_404
+    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x")
+    params = llm._build_responses_params([{"role": "user", "content": "hi"}])
+    llm._mark_responses_fallback(base)
+    text, _calls, _response = llm._stream_responses_api(dict(params))
+    assert text == "hello"
+    text, _calls, _response = asyncio.run(llm._stream_responses_api_async(dict(params)))
+    assert text == "hello"
+    assert hits == ["/v1/chat/completions"] * 2
+
+
+def test_chat_fallback_keeps_image_detail_and_files():
+    content = [
+        {"type": "image_url", "image_url": {"url": "https://example.invalid/a.png", "detail": "high"}},
+        {"type": "file", "file": {"filename": "a.pdf", "file_data": "data:application/pdf;base64,AA=="}},
+    ]
+    llm = LLM(model="gpt-4o-mini")
+    params = llm._build_responses_params([{"role": "user", "content": content}])
+    assert [part["type"] for part in params["input"][0]["content"]] == ["input_image", "input_file"]
+    assert llm._chat_params_from_responses(params)["messages"][0]["content"] == content
+
+
+def test_chat_fallback_keeps_token_details():
+    llm = LLM(model="gpt-4o-mini")
+    usage = llm._as_responses_response({"choices": [], "usage": {
+        "prompt_tokens": 10, "completion_tokens": 5,
+        "prompt_tokens_details": {"cached_tokens": 4},
+        "completion_tokens_details": {"reasoning_tokens": 3},
+    }})["usage"]
+    assert usage["prompt_tokens_details"] == {"cached_tokens": 4}
+    assert usage["completion_tokens_details"] == {"reasoning_tokens": 3}
+
+
+def test_fallback_log_leaves_out_url_credentials(caplog):
+    llm = LLM(model="gpt-4o-mini")
+    with caplog.at_level("INFO", logger="praisonaiagents.llm.llm"):
+        llm._mark_responses_fallback("https://user:hunter2@gw.invalid/v1?key=hunter3", 404)
+    assert "gw.invalid" in caplog.text
+    assert "hunter" not in caplog.text

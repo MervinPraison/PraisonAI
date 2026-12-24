@@ -512,7 +512,7 @@ class _AgentRequestCancelled(InterruptedError, PraisonAIError):
     """An Agent turn stopped while waiting to submit a provider request."""
 
 
-class _ResponsesEndpointMissing(Exception):
+class _ResponsesEndpointMissing(PraisonAIError):
     """A custom base_url answered /responses with 404 or 405.
 
     The Responses route is attempted first. This signal tells the caller to
@@ -7955,6 +7955,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Override with any provided parameters
         base_model = params.get("model")
         params.update(override_params)
+        # A turn sent here because its api_base has no /responses must stay on
+        # that server: completion() lets base_url win, responses() api_base.
+        if self._responses_fallback_marked(override_params.get("api_base")):
+            params["base_url"] = override_params["api_base"]
 
         # A per-call or failover-profile model override bypasses
         # _resolve_openai_compatible_model, so route nvidia/ ids here too.
@@ -8231,6 +8235,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return False
         if self._is_anthropic_model():
             return False
+
         # Explicit prefix check for OpenAI & Azure OpenAI
         # Note: Azure models often start with the deployment name, but LiteLLM
         # normalises them to "azure/<model>" – the prefixes below handle both.
@@ -8312,7 +8317,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         marked.add(key)
         logger.info(
             "Responses API returned %s from %s; later calls will use Chat Completions",
-            status or "404/405", url,
+            status or "404/405", key,  # no userinfo or query string, unlike the URL
         )
 
     @staticmethod
@@ -8382,7 +8387,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 image = part.get("image_url") or part.get("url")
                 if isinstance(image, str):
                     image = {"url": image}
+                if part.get("detail") and isinstance(image, dict):
+                    image = {**image, "detail": part["detail"]}
                 parts.append({"type": "image_url", "image_url": image})
+            elif kind == "input_file":
+                file_spec = {key: part[key] for key in ("filename", "file_data", "file_id", "file_url") if part.get(key)}
+                parts.append({"type": "file", "file": file_spec})
             else:
                 parts.append(part)
         return parts
@@ -8509,7 +8519,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             chat["reasoning_effort"] = effort
         return chat
 
-    def _usage_counts(self, usage: Any) -> Dict[str, int]:
+    def _usage_counts(self, usage: Any) -> Dict[str, Any]:
         usage = usage or {}
         prompt = usage_value(usage, "prompt_tokens", "input_tokens")
         completion = usage_value(usage, "completion_tokens", "output_tokens")
@@ -8519,6 +8529,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             "total_tokens": usage_value(usage, "total_tokens") or (prompt + completion),
             "input_tokens": prompt,
             "output_tokens": completion,
+            # Cached, reasoning and audio counts, read by the token metrics.
+            **{name: usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+               for name in ("prompt_tokens_details", "completion_tokens_details")},
         }
 
     def _as_responses_response(self, response: Any) -> Dict[str, Any]:
@@ -8536,12 +8549,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         text = content
         if isinstance(content, list):
             text = "".join((field(part, "text") or "") for part in content)
-        output: List[Dict[str, Any]] = []
+        blocks: List[Dict[str, Any]] = []
         if isinstance(text, str) and text:
-            output.append({
-                "type": "message", "role": "assistant",
-                "content": [{"type": "output_text", "text": text, "annotations": []}],
-            })
+            blocks.append({"type": "output_text", "text": text, "annotations": []})
+        refusal = field(message, "refusal")
+        if isinstance(refusal, str) and refusal:
+            blocks.append({"type": "refusal", "refusal": refusal})
+        output: List[Dict[str, Any]] = []
+        if blocks:
+            output.append({"type": "message", "role": "assistant", "content": blocks})
         for call in field(message, "tool_calls") or []:
             function = field(call, "function")
             arguments = field(function, "arguments", "{}")
@@ -9292,7 +9308,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         def submit(**provider_params):
             if self._responses_fallback_marked(self._responses_target_url(provider_params)):
-                raise _ResponsesEndpointMissing()
+                raise _ResponsesEndpointMissing("this base_url has no /responses route")
             self._acquire_responses_request_limits()
             # Do not swallow here. A 404 may be an expired previous_response_id,
             # which the continuation replays before this generator sees it.
@@ -9380,7 +9396,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         async def submit(**provider_params):
             if self._responses_fallback_marked(self._responses_target_url(provider_params)):
-                raise _ResponsesEndpointMissing()
+                raise _ResponsesEndpointMissing("this base_url has no /responses route")
             await self._acquire_responses_request_limits_async()
             # Same as the sync stream: let continuation see an expired response id.
             return await litellm.aresponses(**provider_params)
