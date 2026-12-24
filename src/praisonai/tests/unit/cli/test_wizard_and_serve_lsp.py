@@ -6,6 +6,7 @@ ImportError traceback and ``serve lsp`` always exited 4.
 
 import io
 import os
+import subprocess
 import sys
 
 import pytest
@@ -53,6 +54,37 @@ def test_wizard_files_are_valid_whatever_is_typed(monkeypatch, tmp_path):
     assert repr(role) in main_py
     # Models with a provider prefix need LiteLLM, which the plain package leaves out.
     assert "praisonaiagents[llm]" in (tmp_path / "demo" / "README.md").read_text(encoding="utf-8")
+
+
+def test_generated_main_uses_the_typed_key(monkeypatch, tmp_path):
+    from praisonai_code.cli.features.wizard import OnboardingWizard
+
+    wizard = OnboardingWizard()
+    wizard.config = {
+        "provider": "openai", "api_key": "sk-typed", "model": "gpt-6-luna",
+        "agent_name": "assistant", "agent_role": "A helper",
+    }
+    project = tmp_path / "demo"
+    project.mkdir()
+    wizard._create_env_file(str(project))
+    wizard._create_main_py(str(project))
+    # Stands in for the SDK, which may read the key as soon as it is imported.
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "praisonaiagents.py").write_text(
+        "import os\nprint('key:', os.getenv('OPENAI_API_KEY'))\nAgent = dict\n"
+    )
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("PYTHONPATH", str(stub))
+
+    # Started from another folder: the .env beside main.py is the one that counts.
+    result = subprocess.run(
+        [sys.executable, str(project / "main.py")],
+        input="quit\n", capture_output=True, text=True, cwd=tmp_path, timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "key: sk-typed" in result.stdout
 
 
 def test_wizard_leaves_an_existing_project_alone(monkeypatch, tmp_path):
