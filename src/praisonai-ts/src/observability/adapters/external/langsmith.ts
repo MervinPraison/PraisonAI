@@ -7,9 +7,9 @@
  * HTTP client. Until then (and if no key is configured) every span is recorded
  * in the in-memory adapter and nowhere else.
  *
- * Transport uses the `axios` dependency already shipped by this package, so no
- * new dependency and no vendor SDK is required. Run POST/PATCH requests are
- * queued and flushed asynchronously; the hot path never awaits vendor HTTP.
+ * Transport is the built-in `fetch`, so no dependency and no vendor SDK is
+ * required. Run POST/PATCH requests are queued and flushed asynchronously; the
+ * hot path never awaits vendor HTTP.
  *
  * Configuration (secrets are read from the environment only, never logged):
  *   - LANGSMITH_API_KEY or LANGCHAIN_API_KEY  (required to deliver)
@@ -31,9 +31,28 @@ import { MemoryObservabilityAdapter } from '../memory';
 const DEFAULT_ENDPOINT = 'https://api.smith.langchain.com';
 
 type HttpClient = {
-  post: (url: string, body: unknown, cfg?: unknown) => Promise<unknown>;
-  patch: (url: string, body: unknown, cfg?: unknown) => Promise<unknown>;
+  post: (url: string, body: unknown) => Promise<unknown>;
+  patch: (url: string, body: unknown) => Promise<unknown>;
 };
+
+/** JSON client for the Runs API; an error status or 10 s without an answer rejects. */
+function createHttpClient(endpoint: string, apiKey: string): HttpClient {
+  const send = async (method: string, url: string, body: unknown): Promise<void> => {
+    const response = await fetch(endpoint + url, {
+      method,
+      headers: { 'x-api-key': apiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10000)
+    });
+    // The answer is not used; dropping it frees the connection.
+    await response.body?.cancel();
+    if (!response.ok) throw new Error(`LangSmith answered with status ${response.status}`);
+  };
+  return {
+    post: (url, body) => send('POST', url, body),
+    patch: (url, body) => send('PATCH', url, body)
+  };
+}
 
 /** Minimal shape of a LangSmith run payload we build from spans. */
 interface LangSmithRun {
@@ -165,21 +184,7 @@ export class LangSmithObservabilityAdapter implements ObservabilityAdapter {
     this.project =
       this.config.projectId || process.env.LANGSMITH_PROJECT || process.env.LANGCHAIN_PROJECT;
 
-    try {
-      const axiosModule: any = await import('axios' as string);
-      const axios = axiosModule.default || axiosModule;
-      const instance = axios.create({
-        baseURL: this.endpoint,
-        timeout: 10000,
-        headers: { 'x-api-key': apiKey, 'Content-Type': 'application/json' }
-      });
-      this.client = instance as HttpClient;
-    } catch {
-      console.warn(
-        '[OBSERVABILITY] Failed to construct the LangSmith HTTP client; traces are recorded in memory only.'
-      );
-      this.client = null;
-    }
+    this.client = createHttpClient(this.endpoint, apiKey);
   }
 
   async shutdown(): Promise<void> {

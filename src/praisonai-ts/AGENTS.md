@@ -763,8 +763,7 @@ npm test -- tests/unit/agent.test.ts
 {
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",
-    "axios": "1.8.4",
-    "fast-xml-parser": "^4.5.1",
+    "fast-xml-parser": "^5.12.2",
     "openai": "^4.81.0"
   }
 }
