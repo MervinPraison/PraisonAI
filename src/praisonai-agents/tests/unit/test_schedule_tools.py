@@ -409,6 +409,18 @@ class TestScheduleManageTools:
         assert "until" in result
         assert store.get_by_name("standup") is None
 
+    def test_add_until_blames_an_unknown_default_timezone(self, tmp_path, monkeypatch):
+        from praisonaiagents.tools.schedule_tools import schedule_add
+        monkeypatch.setenv("PRAISONAI_SCHEDULE_TIMEZONE", "Nowhere/City")
+        store = self._store(tmp_path)
+        with patch('praisonaiagents.tools.schedule_tools._get_store', return_value=store):
+            result = schedule_add(
+                name="standup", schedule="hourly", message="x",
+                until="2099-01-01T00:00:00",
+            )
+        assert "Unknown IANA timezone: 'Nowhere/City'" in result
+        assert store.get_by_name("standup") is None
+
     def test_add_keeps_valid_until(self, tmp_path):
         from praisonaiagents.tools.schedule_tools import schedule_add
         store = self._store(tmp_path)

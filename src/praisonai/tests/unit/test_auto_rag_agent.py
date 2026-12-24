@@ -24,7 +24,7 @@ class TestAutoRagConfig:
         assert config.retrieval_policy == RetrievalPolicy.AUTO
         assert config.top_k == 5
         assert config.hybrid is False
-        assert config.rerank is False
+        assert config.rerank is None  # not set: the agent's own setting decides
         assert config.include_citations is True
         assert config.citations_mode == "append"
         assert config.auto_min_length == 10

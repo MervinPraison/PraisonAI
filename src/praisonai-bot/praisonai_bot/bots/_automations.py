@@ -300,6 +300,7 @@ def create_from_blueprint(
     blueprint_name: str,
     args: str = "",
     deliver: str = "",
+    slots: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Create an automation directly from a blueprint via chat.
 
@@ -312,6 +313,7 @@ def create_from_blueprint(
         blueprint_name: The blueprint to instantiate (empty → usage help).
         args: Space-separated ``key=value`` slot overrides.
         deliver: Optional delivery-target override.
+        slots: Pre-parsed slot values (used instead of *args* by form surfaces).
 
     Returns:
         A user-facing confirmation or error/usage string.
@@ -339,8 +341,8 @@ def create_from_blueprint(
         return f"❌ Scheduler tools unavailable: {e}"
 
     try:
-        slots = _parse_slot_args(args)
-        resolved = catalogue.resolve_slots(bp, slots)
+        parsed = slots if slots is not None else _parse_slot_args(args)
+        resolved = catalogue.resolve_slots(bp, parsed)
         prompt = catalogue.materialize_prompt(bp, resolved)
         schedule_expr = catalogue.materialize_schedule(bp, resolved)
         final_deliver = deliver or bp.default_deliver
