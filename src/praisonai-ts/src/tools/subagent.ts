@@ -25,6 +25,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { timerDelay } from '../utils/timers';
 
 /**
  * Configuration for subagent tool
@@ -128,15 +129,16 @@ export class SubagentTool {
      * Execute agent with timeout
      */
     private async executeWithTimeout(prompt: string): Promise<any> {
+        let timer: ReturnType<typeof setTimeout> | undefined;
         return Promise.race([
             this.invokeAgent(prompt),
             new Promise((_, reject) => {
-                setTimeout(
+                timer = setTimeout(
                     () => reject(new Error(`Subagent ${this.name} timed out after ${this.config.timeout}ms`)),
-                    this.config.timeout
+                    timerDelay(this.config.timeout)
                 );
             }),
-        ]);
+        ]).finally(() => clearTimeout(timer));
     }
 
     /**

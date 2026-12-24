@@ -170,7 +170,10 @@ export interface AISDKToolDefinition {
 export interface AISDKToolCall {
   toolCallId: string;
   toolName: string;
-  args: unknown;
+  /** AI SDK 4 */
+  args?: unknown;
+  /** AI SDK 5 and later */
+  input?: unknown;
 }
 
 /**
@@ -312,7 +315,7 @@ export const AISDK_PROVIDERS: Record<string, ProviderInfo> = {
   'cloudflare-ai-gateway': { package: '@ai-sdk/cloudflare', envKey: 'CLOUDFLARE_API_TOKEN', modalities: CHAT_EMBED, description: 'Cloudflare AI Gateway' },
   
   // === Local/Self-hosted ===
-  ollama: { package: 'ollama-ai-provider', envKey: 'OLLAMA_BASE_URL', modalities: CHAT_EMBED, description: 'Ollama local models' },
+  ollama: { package: '@ai-sdk/openai-compatible', envKey: 'OLLAMA_BASE_URL', modalities: CHAT_EMBED, description: 'Ollama local models' },
   'lm-studio': { package: '@ai-sdk/openai-compatible', envKey: 'LM_STUDIO_BASE_URL', modalities: CHAT_ONLY, description: 'LM Studio' },
   'nvidia-nim': { package: '@ai-sdk/openai-compatible', envKey: 'NVIDIA_API_KEY', modalities: CHAT_EMBED, description: 'NVIDIA NIM' },
   
@@ -358,6 +361,19 @@ export const AISDK_PROVIDERS: Record<string, ProviderInfo> = {
   // === Heroku ===
   heroku: { package: '@heroku/ai-sdk', envKey: 'HEROKU_API_KEY', modalities: CHAT_ONLY, description: 'Heroku AI' },
 } as const;
+
+/**
+ * Packages above with no npm release (checked 2026-12-24). They still load if
+ * the user has them from elsewhere; messages give another way instead of an
+ * install command.
+ */
+export const UNPUBLISHED_PROVIDER_PACKAGES: ReadonlySet<string> = new Set([
+  '@ai-sdk/cloudflare', '@ai-sdk/inflection', '@ai-sdk/jina', '@ai-sdk/mixedbread', '@ai-sdk/qwen',
+  '@ai-sdk/sambanova', '@ai-sdk/spark', '@ai-sdk/zhipu', '@aihubmix/ai-sdk', '@aimlapi/ai-sdk',
+  '@clarifai/ai-sdk', '@crosshatch/ai-sdk', '@dify-ai/ai-sdk', '@helicone/ai-sdk', '@heroku/ai-sdk',
+  '@langdb/ai-sdk', '@letta-ai/vercel-ai-provider', '@mem0ai/vercel-ai-provider', '@runpod/ai-sdk',
+  '@sap-ai-sdk/ai-core', '@sarvam-ai/ai-sdk',
+]);
 
 /**
  * Provider aliases for convenience

@@ -560,6 +560,7 @@ impl Answer {
             let new = self.items.iter_mut().filter(|i| i.kind == kind);
             let new: Vec<_> = new.collect();
             let may_go_by_place = old.len() == new.len();
+            let new_ids: Vec<_> = new.iter().map(|new| new.field("id")).collect();
             for (place, new) in new.into_iter().enumerate() {
                 let same = |old: &&Item| new.id().is_some() && old.id() == new.id();
                 let at_place = || {
@@ -568,8 +569,16 @@ impl Answer {
                 };
                 // Some use one ID for all, which then says nothing.
                 let mut with_id = old.iter().copied().filter(same);
-                let by_id = with_id.next().filter(|_| with_id.next().is_none());
-                let old = by_id.or_else(at_place);
+                let is_shared = new_ids.iter().filter(|id| **id == new_ids[place]).count() > 1;
+                let by_id = with_id
+                    .next()
+                    .filter(|_| !is_shared && with_id.next().is_none());
+                let words = new.text(PartKind::Text);
+                let by_words = || {
+                    let mut old = old.iter().copied();
+                    old.find(|old| !words.is_empty() && old.text(PartKind::Text) == words)
+                };
+                let old = by_id.or_else(at_place).or_else(by_words);
                 let Some(old) = old.filter(|old| old.is_done) else {
                     continue;
                 };
@@ -2043,6 +2052,34 @@ mod tests {
         let mut last = output.clone();
         last[0]["content"] = json!(null);
         assert_eq!(note(last), whole);
+    }
+
+    #[test]
+    fn an_answer_with_the_id_of_the_commentary_stays_an_answer() {
+        let done = |at, item: Value| event("output_item.done", at, json!({ "item": item }));
+        let mut answer = text("Result.");
+        answer["id"] = json!("msg_Checking.");
+        let output = json!([text("Checking."), answer, call("a", "f", "{}")]);
+        let (events, reply) = feed(&[
+            done(0, phase("commentary", "Checking.")),
+            done(1, phase("final_answer", "Result.")),
+            done(2, call("a", "f", "{}")),
+            end(&response(output.clone())),
+        ]);
+        let reply = reply.unwrap();
+        assert_adds_up(&events, &reply, "one id for two messages");
+        assert_eq!(reply.content, "Result.");
+
+        // The answer comes only at the end.
+        let mut output = output;
+        output[1]["phase"] = json!("final_answer");
+        let (events, reply) = feed(&[
+            done(0, phase("commentary", "Checking.")),
+            end(&response(output)),
+        ]);
+        let reply = reply.unwrap();
+        assert_adds_up(&events, &reply, "a message more at the end");
+        assert_eq!(reply.content, "Result.");
     }
 
     #[test]

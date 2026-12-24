@@ -14,6 +14,8 @@ import type {
   Message,
   ToolDefinition,
 } from './types';
+import { checkModelRequest } from '../../model-harness/guard';
+import { cancelledOr } from '../answer-outcome';
 
 export abstract class BaseProvider implements LLMProvider {
   abstract readonly providerId: string;
@@ -44,17 +46,20 @@ export abstract class BaseProvider implements LLMProvider {
   protected abstract formatMessages(messages: Message[]): any[];
 
   /**
-   * Retry logic with exponential backoff
+   * Retry logic with exponential backoff. Aborting `signal` ends the wait too.
    */
   protected async withRetry<T>(
     fn: () => Promise<T>,
-    maxRetries: number = this.config.maxRetries ?? 3
+    maxRetries: number = this.config.maxRetries ?? 3,
+    signal?: AbortSignal
   ): Promise<T> {
     let lastError: Error | undefined;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      checkModelRequest(this.modelId);
       try {
         return await fn();
       } catch (error: any) {
+        if (signal?.aborted) throw cancelledOr(error, signal);
         lastError = error;
         // Check if error is retryable (rate limit, server error)
         const isRetryable = 
@@ -69,7 +74,16 @@ export abstract class BaseProvider implements LLMProvider {
         
         // Exponential backoff
         const delay = Math.min(1000 * Math.pow(2, attempt), 30000);
-        await new Promise(resolve => setTimeout(resolve, delay));
+        await new Promise<void>(resolve => {
+          const done = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', done);
+            resolve();
+          };
+          const timer = setTimeout(done, delay);
+          signal?.addEventListener('abort', done, { once: true });
+        });
+        if (signal?.aborted) throw cancelledOr(error, signal);
       }
     }
     throw lastError;

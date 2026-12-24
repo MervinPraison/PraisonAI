@@ -6,6 +6,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { timerDelay } from '../utils/timers';
 
 // ============================================================================
 // Internal Event Emitter
@@ -24,7 +25,7 @@ type EventListener = (...args: any[]) => void;
  * the Node `events` builtin and remains bundleable for browser/webview targets.
  */
 class SimpleEventEmitter {
-  private listeners = new Map<string, EventListener[]>();
+  protected listeners = new Map<string, EventListener[]>();
 
   on(event: string, listener: EventListener): this {
     const existing = this.listeners.get(event);
@@ -140,9 +141,24 @@ export interface ToolApprovalResponse {
 export type ApprovalState = 'pending' | 'approved' | 'denied' | 'timeout' | 'auto-approved' | 'auto-denied';
 
 /**
- * Approval handler function type.
+ * Approval handler function type. `context.signal` is set when the run asking
+ * for approval can be cancelled.
  */
-export type ApprovalHandler = (request: ToolApprovalRequest) => Promise<boolean>;
+export type ApprovalHandler = (
+  request: ToolApprovalRequest,
+  context?: { signal?: AbortSignal }
+) => Promise<boolean>;
+
+/** Settle with `decision`, or with `false` as soon as `signal` aborts. */
+function decideUnlessAborted(decision: Promise<boolean>, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => resolve(false);
+    // An 'abort' listener added after the abort is never called.
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+    decision.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
 
 // ============================================================================
 // Approval Manager
@@ -176,6 +192,9 @@ export class ApprovalManager extends SimpleEventEmitter {
     timeout?: NodeJS.Timeout;
   }>();
   
+  /** @internal Set by `setApprovalBackend()`: true while a backend answers for this manager. */
+  hasBackend = false;
+
   private handlers: ApprovalHandler[] = [];
   private defaultTimeout: number;
   private autoApprovePatterns: Array<{ toolName: string | RegExp; inputPattern?: RegExp | ((input: unknown) => boolean) }> = [];
@@ -262,7 +281,13 @@ export class ApprovalManager extends SimpleEventEmitter {
     input: unknown;
     reason?: string;
     timeout?: number;
+    /** Stops waiting, and denies, when the run is cancelled. */
+    signal?: AbortSignal;
+    /** @internal Asked when no rule, handler or listener can answer, instead of waiting for the timeout. */
+    fallback?: ApprovalHandler;
   }): Promise<boolean> {
+    const { signal, fallback } = options;
+    if (signal?.aborted) return false;
     const requestId = randomUUID();
     const toolInvocationId = options.toolInvocationId || randomUUID();
     
@@ -273,7 +298,10 @@ export class ApprovalManager extends SimpleEventEmitter {
     }
     
     // Check auto-approve
-    if (this.checkAutoApprove(options.toolName, options.input)) {
+    const autoApproved = this.checkAutoApprove(options.toolName, options.input);
+    // A rule's own check may have cancelled the run.
+    if (signal?.aborted) return false;
+    if (autoApproved) {
       this.emit('auto-approved', { toolName: options.toolName, input: options.input });
       return true;
     }
@@ -288,10 +316,16 @@ export class ApprovalManager extends SimpleEventEmitter {
     };
 
     // If we have handlers, use them
-    if (this.handlers.length > 0) {
-      for (const handler of this.handlers) {
+    const handlers = this.handlers.length === 0 && fallback && !this.listeners.has('approval-request')
+      ? [fallback]
+      : this.handlers;
+    if (handlers.length > 0) {
+      for (const handler of handlers) {
         try {
-          const approved = await handler(request);
+          const approved = signal
+            ? await decideUnlessAborted(Promise.resolve(handler(request, { signal })), signal)
+            : await handler(request);
+          if (signal?.aborted) return false;
           if (approved) return true;
         } catch (error) {
           // Handler failed, continue to next
@@ -301,12 +335,14 @@ export class ApprovalManager extends SimpleEventEmitter {
     }
 
     // Otherwise, emit event and wait for response
-    return new Promise((resolve, reject) => {
+    const onAbort = () => this.cancel(requestId);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    return new Promise<boolean>((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.pendingRequests.delete(requestId);
         this.emit('timeout', request);
         resolve(false); // Default to deny on timeout
-      }, options.timeout ?? this.defaultTimeout);
+      }, timerDelay(options.timeout ?? this.defaultTimeout));
 
       this.pendingRequests.set(requestId, {
         request,
@@ -316,7 +352,7 @@ export class ApprovalManager extends SimpleEventEmitter {
       });
 
       this.emit('approval-request', request);
-    });
+    }).finally(() => signal?.removeEventListener('abort', onAbort));
   }
 
   /**
@@ -486,8 +522,26 @@ export class ToolApprovalTimeoutError extends Error {
 // CLI Approval Prompt
 // ============================================================================
 
+let warnedNoTerminal = false;
+
+/** Nobody can answer a prompt here: refuse, and say once how to answer without a terminal. */
+function refuseWithoutTerminal(toolName: string): false {
+  if (!warnedNoTerminal) {
+    warnedNoTerminal = true;
+    console.warn(
+      `[praisonai] Tool "${toolName}" was refused: it needs approval and there is no terminal to ask on. ` +
+      'Call setApprovalBackend(...) or pass your own ApprovalManager to answer in code.'
+    );
+  }
+  return false;
+}
+
 /**
  * Create a CLI-based approval prompt.
+ *
+ * Without a terminal on stdin it refuses instead of waiting for an answer that
+ * cannot come. Pass `input` to read answers from another stream, or from a pipe
+ * (`input: process.stdin`); the end of that stream counts as a refusal.
  * 
  * @example
  * ```typescript
@@ -503,7 +557,10 @@ export function createCLIApprovalPrompt(options?: {
   /** Output stream (default: process.stdout) */
   output?: NodeJS.WritableStream;
 }): ApprovalHandler {
-  return async (request: ToolApprovalRequest): Promise<boolean> => {
+  return async (request, context): Promise<boolean> => {
+    if (!options?.input && !(typeof process !== 'undefined' && process.stdin?.isTTY)) {
+      return refuseWithoutTerminal(request.toolName);
+    }
     const readline = await import('readline');
     const rl = readline.createInterface({
       input: options?.input || process.stdin,
@@ -517,14 +574,20 @@ export function createCLIApprovalPrompt(options?: {
         (request.reason ? `   Reason: ${request.reason}\n` : '') +
         `\nApprove? (y/n): `;
 
-    return new Promise((resolve) => {
-      rl.question(message, (answer) => {
-        rl.close();
+    const { signal } = context ?? {};
+    const close = () => rl.close();
+    return new Promise<boolean>((resolve) => {
+      // Ctrl+D, the end of the input or a cancelled run: no answer is a no.
+      rl.once('close', () => resolve(false));
+      signal?.addEventListener('abort', close, { once: true });
+      if (signal?.aborted) close();
+      else rl.question(message, (answer) => {
         const approved = answer.toLowerCase().startsWith('y');
-        console.log(approved ? '✅ Approved' : '❌ Denied');
         resolve(approved);
+        rl.close();
+        console.log(approved ? '✅ Approved' : '❌ Denied');
       });
-    });
+    }).finally(() => signal?.removeEventListener('abort', close));
   };
 }
 

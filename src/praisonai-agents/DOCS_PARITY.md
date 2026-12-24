@@ -18,39 +18,39 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 640 |
-| ✅ Agent | 22 | 65 | 20786 |
+| ✅ Agent | 22 | 65 | 20480 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3183 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 711 |
-| ✅ Approval | 1 | 10 | 4882 |
+| ✅ Approval | 1 | 10 | 4885 |
 | ✅ Audio | 2 | 12 | 1012 |
-| ✅ Auto Generation | 5 | 12 | 4208 |
-| ✅ Autonomy | 3 | 7 | 3080 |
-| ✅ Bots | 7 | 42 | 18252 |
+| ✅ Auto Generation | 5 | 12 | 4066 |
+| ✅ Autonomy | 3 | 7 | 3099 |
+| ✅ Bots | 7 | 42 | 17403 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 127 | 41266 |
+| ✅ CLI | 5 | 128 | 39281 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
-| ✅ Code Execution | 2 | 14 | 5071 |
+| ✅ Code Execution | 2 | 14 | 4673 |
 | ✅ Conditions | 1 | 3 | 1444 |
-| ✅ Configuration | 3 | 8 | 3485 |
-| ✅ Context Management | 16 | 37 | 15219 |
+| ✅ Configuration | 3 | 8 | 3483 |
+| ✅ Context Management | 16 | 37 | 13944 |
 | ✅ Deep Research | 8 | 2 | 591 |
 | ✅ Display | 6 | 3 | 854 |
 | ✅ Embeddings | 6 | 23 | 2078 |
 | ✅ Evaluation | 1 | 9 | 3824 |
 | ✅ Events | 1 | 2 | 795 |
-| ✅ Execution | 3 | 5 | 1886 |
+| ✅ Execution | 3 | 5 | 1733 |
 | ✅ Failover | 2 | 1 | 576 |
 | ✅ Files | 2 | 7 | 2720 |
 | ✅ Flow | 1 | 3 | 811 |
-| ✅ Gateway | 7 | 110 | 43989 |
+| ✅ Gateway | 7 | 111 | 42062 |
 | ✅ Guardrails | 5 | 5 | 2973 |
 | ✅ Handoffs | 11 | 6 | 3011 |
 | ✅ Hooks | 2 | 9 | 5572 |
 | ✅ Image | 1 | 12 | 1850 |
 | ✅ Knowledge | 4 | 17 | 5494 |
 | ✅ LLM | 3 | 19 | 7618 |
-| ✅ Loops | 4 | 5 | 1616 |
+| ✅ Loops | 4 | 5 | 1650 |
 | ✅ MCP | 1 | 70 | 18258 |
 | ✅ Memory | 6 | 17 | 6823 |
 | ✅ OCR | 2 | 1 | 237 |
@@ -59,23 +59,23 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Output | 3 | 6 | 1575 |
 | ✅ Parallel Execution | 3 | 2 | 546 |
 | ✅ Planning | 6 | 7 | 2002 |
-| ✅ Plugins | 8 | 8 | 5195 |
-| ✅ Prompts | 2 | 9 | 2139 |
+| ✅ Plugins | 8 | 8 | 5189 |
+| ✅ Prompts | 2 | 9 | 2165 |
 | ✅ Providers | 1 | 52 | 9037 |
 | ✅ Query | 1 | 2 | 736 |
-| ✅ RAG | 5 | 14 | 3044 |
+| ✅ RAG | 5 | 14 | 3061 |
 | ✅ Realtime | 2 | 5 | 709 |
 | ✅ Reflection | 3 | 3 | 748 |
-| ✅ Retrieval | 2 | 4 | 1001 |
+| ✅ Retrieval | 2 | 4 | 999 |
 | ✅ Routing | 1 | 2 | 430 |
 | ✅ Sandbox | 5 | 7 | 3753 |
-| ✅ Security | 1 | 3 | 3794 |
-| ✅ Sessions | 4 | 20 | 8696 |
+| ✅ Security | 1 | 3 | 3410 |
+| ✅ Sessions | 4 | 20 | 8618 |
 | ✅ Skills | 6 | 15 | 5983 |
 | ✅ Tasks | 2 | 10 | 3625 |
 | ✅ Telemetry | 1 | 2 | 681 |
 | ✅ Templates | 1 | 8 | 1800 |
-| ✅ Tools | 12 | 135 | 45917 |
+| ✅ Tools | 12 | 135 | 44861 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1227 |
 | ✅ Video | 2 | 11 | 1474 |

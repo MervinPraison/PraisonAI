@@ -7,6 +7,7 @@
 
 import { Worker } from 'node:worker_threads';
 import type { ToolMetadata, PraisonTool, ToolExecutionContext } from '../registry/types';
+import { timerDelay } from '../../utils/timers';
 
 export const CODE_MODE_METADATA: ToolMetadata = {
   id: 'code-mode',
@@ -145,7 +146,7 @@ async function runCodeWorker(setup: string, source: string, timeoutMs: number): 
       worker.once('message', resolve);
       worker.once('error', reject);
       worker.once('exit', () => reject(new Error('Code execution failed')));
-      timer = setTimeout(() => reject(new Error('Execution timeout')), timeoutMs);
+      timer = setTimeout(() => reject(new Error('Execution timeout')), timerDelay(timeoutMs));
     });
   } finally {
     clearTimeout(timer);

@@ -60,6 +60,12 @@ class LLMErrorClassification:
     user_message: str             # Human-readable hint for the end user
 
 
+def _in_order(*parts: str) -> str:
+    """``first.*second.*...`` as a pattern that finds each part once per line, so long text is read once."""
+    found = "".join(rf"(?=(.*?{part}))\{i}" for i, part in enumerate(parts[:-1], 1))
+    return rf"(?m)^{found}.*{parts[-1]}"
+
+
 # Error patterns for classification (case-insensitive)
 _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
     ErrorCategory.RATE_LIMIT: [
@@ -90,25 +96,25 @@ _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
         r"401", 
         r"403",
         r"invalid.?api.?key",
-        r"api.?key.*invalid",
+        _in_order("api.?key", "invalid"),
         r"permission.?denied", 
         r"access.?denied",
         r"forbidden",
         r"unauthorized",
         r"invalid.?token",
-        r"expired.*token",
+        _in_order("expired", "token"),
     ],
     
     ErrorCategory.INVALID_REQUEST: [
-        r"invalid.*request",
+        _in_order("invalid", "request"),
         r"bad.?request",
         r"400",
         r"malformed",
-        r"invalid.*parameter",
-        r"unsupported.*model",
-        r"model.*not.*found",
-        r"validation.*error",
-        r"schema.*error",
+        _in_order("invalid", "parameter"),
+        _in_order("unsupported", "model"),
+        _in_order("model", "not", "found"),
+        _in_order("validation", "error"),
+        _in_order("schema", "error"),
     ],
     
     ErrorCategory.TRANSIENT: [
@@ -119,9 +125,9 @@ _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
         r"bad.?gateway", 
         r"service.?unavailable",
         r"gateway.?timeout",
-        r"connection.*error",
-        r"network.*error",
-        r"temporary.*unavailable",
+        _in_order("connection", "error"),
+        _in_order("network", "error"),
+        _in_order("temporary", "unavailable"),
         r"server.?overload",
         r"retry.?after",
     ],
