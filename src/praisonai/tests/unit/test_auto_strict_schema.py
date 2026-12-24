@@ -373,9 +373,11 @@ def test_workflow_model_is_available_in_a_cold_process() -> None:
 
 
 @pytest.mark.offline
-@pytest.mark.parametrize("unknown", [False, True])
+@pytest.mark.parametrize("unknown", [
+    {}, {"unsupported_option": "must not disappear"}, {"on_error": "retry"},
+])
 async def test_generated_step_options_reach_the_yaml_parser(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unknown: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unknown: dict[str, str]
 ) -> None:
     from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
 
@@ -399,6 +401,7 @@ async def test_generated_step_options_reach_the_yaml_parser(
         "output_variable": "report_result",
         "skip_on_failure": False,
         "retry_delay": 0,
+        "on_error": "continue",
     }
     payload = {
         "name": "Report",
@@ -424,7 +427,7 @@ async def test_generated_step_options_reach_the_yaml_parser(
     monkeypatch.setattr(generator, "_get_prompt", lambda pattern: "Write")
     monkeypatch.setattr(generator, "_dangerous_tool_names", lambda: set())
     if unknown:
-        options["unsupported_option"] = "must not disappear"
+        options.update(unknown)
         with pytest.raises(ValueError):
             await generator.agenerate()
         assert not target.exists()
@@ -438,6 +441,7 @@ async def test_generated_step_options_reach_the_yaml_parser(
     assert step.context == ["research"]
     assert step.guardrail == "Check the report"
     assert step.output_variable == "report_result"
+    assert step.on_error == "continue"
 
 
 @pytest.mark.offline

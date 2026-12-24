@@ -10,7 +10,7 @@ Provides CLI commands for template management:
 
 import shutil
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 class TemplatesHandler:
@@ -702,9 +702,11 @@ class TemplatesHandler:
             return 1
         
         try:
-            from praisonai.templates import load_template
+            from praisonai.templates import find_template_path, load_template
             
-            template = load_template(template_uri, offline=offline)
+            # A name shown by `templates list` wins over a remote lookup, as in info/run
+            source = str(find_template_path(template_uri) or template_uri)
+            template = load_template(source, offline=offline)
             
             # Create project directory
             project_dir = Path(project_name)
@@ -726,7 +728,12 @@ class TemplatesHandler:
             print(f"✓ Created project '{project_name}' from template '{template.name}'")
             print("Next steps:")
             print(f"  cd {project_name}")
-            print("  praisonai run workflow.yaml")
+            to_run = next(
+                (name for name in (template.workflow_file, "workflow.yaml")
+                 if isinstance(name, str) and (project_dir / name).is_file()),
+                "agents.yaml",
+            )
+            print(f"  praisonai run {to_run}")
             
             return 0
             
@@ -790,6 +797,22 @@ class TemplatesHandler:
         with open(config_path, 'w') as f:
             yaml.dump(config, f, default_flow_style=False)
     
+    def _install_template(self, src: Path) -> Optional[Path]:
+        """Copy ``src`` to ~/.praison/templates/, replacing the old copy only once that worked."""
+        import tempfile
+        if not any((src / name).is_file() for name in ("TEMPLATE.yaml", "workflow.yaml", "agents.yaml")):
+            print(f"Not a valid template: {src.name} (no TEMPLATE.yaml, workflow.yaml or agents.yaml)")
+            return None
+        templates_dir = Path.home() / ".praison" / "templates"
+        templates_dir.mkdir(parents=True, exist_ok=True)
+        dest = templates_dir / src.name
+        with tempfile.TemporaryDirectory(dir=templates_dir) as staging:
+            shutil.copytree(src, Path(staging) / "new")
+            if dest.exists():
+                dest.rename(Path(staging) / "old")
+            (Path(staging) / "new").rename(dest)
+        return dest
+    
     def cmd_add(self, args: List[str]) -> int:
         """
         Add template from GitHub or local path.
@@ -804,24 +827,22 @@ class TemplatesHandler:
         
         source = args[0]
         
+        from praisonai.templates import TemplateSecurity
+        if source.startswith(("./", "/", "github:")) and not TemplateSecurity().is_source_allowed(source):
+            print(f"Template source not allowed: {source}")
+            return 1
+        
         # Check if it's a local directory
         if source.startswith("./") or source.startswith("/"):
             path = Path(source).resolve()
             if path.exists() and path.is_dir():
-                # Check for TEMPLATE.yaml
-                template_yaml = path / "TEMPLATE.yaml"
-                if not template_yaml.exists():
-                    print(f"[red]Not a valid template: {path} (missing TEMPLATE.yaml)[/red]")
-                    return 1
-                
-                # Copy to ~/.praison/templates/
                 templates_dir = Path.home() / ".praison" / "templates"
-                templates_dir.mkdir(parents=True, exist_ok=True)
-                dest = templates_dir / path.name
-                
-                if dest.exists():
-                    shutil.rmtree(dest)
-                shutil.copytree(path, dest)
+                if path.is_relative_to((templates_dir / path.name).resolve()):
+                    print(f"Template is already in {templates_dir}")
+                    return 1
+                dest = self._install_template(path)
+                if not dest:
+                    return 1
                 
                 print(f"\n✅ Added template: {path.name}")
                 print(f"   Copied to: {dest}")
@@ -834,7 +855,7 @@ class TemplatesHandler:
         elif source.startswith("github:"):
             github_path = source[7:]  # Remove "github:"
             parts = github_path.split("/")
-            if len(parts) < 3:
+            if len(parts) < 3 or {"", ".", ".."} & set(parts):
                 print("[red]Invalid GitHub format. Use: github:user/repo/template-name[/red]")
                 return 1
             
@@ -883,14 +904,9 @@ class TemplatesHandler:
                         print(f"[red]Template not found: {template_path}[/red]")
                         return 1
                     
-                    # Copy to ~/.praison/templates/
-                    templates_dir = Path.home() / ".praison" / "templates"
-                    templates_dir.mkdir(parents=True, exist_ok=True)
-                    dest = templates_dir / template_src.name
-                    
-                    if dest.exists():
-                        shutil.rmtree(dest)
-                    shutil.copytree(template_src, dest)
+                    dest = self._install_template(template_src)
+                    if not dest:
+                        return 1
                     
                     print(f"\n✅ Added template from GitHub: {user}/{repo}/{template_path}")
                     print(f"   Saved to: {dest}")
@@ -982,7 +998,7 @@ class TemplatesHandler:
         if local_mode:
             print("Local catalog server not implemented yet.")
             print(f"Visit the online catalog at: {catalog_url}")
-            return 0
+            return 1
         
         if print_only:
             print(catalog_url)
@@ -990,8 +1006,10 @@ class TemplatesHandler:
         
         print(f"Opening template catalog: {catalog_url}")
         try:
-            webbrowser.open(catalog_url)
-            return 0
+            if webbrowser.open(catalog_url):
+                return 0
+            print(f"No browser available. Visit: {catalog_url}")
+            return 1
         except Exception as e:
             print(f"Failed to open browser: {e}")
             print(f"Visit: {catalog_url}")
@@ -1052,7 +1070,6 @@ class TemplatesHandler:
             # Try to find it relative to this package
             possible_paths = [
                 Path(__file__).parent.parent.parent.parent.parent.parent / "praisonai-template-catalog",
-                Path.cwd() / "praisonai-template-catalog",
             ]
             for p in possible_paths:
                 if p.exists():
@@ -1083,13 +1100,25 @@ class TemplatesHandler:
             print("Catalog repo not found locally. Generating minimal catalog...")
             return self._generate_minimal_catalog(out_dir, source_dir)
 
+    @staticmethod
+    def _read_metadata(entry: Path) -> Optional[Dict[str, Any]]:
+        """What a template folder says about itself, with the loader's defaults; None if it holds no template."""
+        import yaml
+
+        if (entry / "TEMPLATE.yaml").exists():
+            return yaml.safe_load((entry / "TEMPLATE.yaml").read_text(encoding="utf-8")) or {}
+        if (entry / "agents.yaml").exists():
+            raw = yaml.safe_load((entry / "agents.yaml").read_text(encoding="utf-8")) or {}
+            return {"name": entry.name, "version": "1.0.0", "workflow": "agents.yaml", **(raw.get("metadata") or {})}
+        return None
+
     def _generate_minimal_catalog(self, out_dir: str = None, source_dir: str = None) -> int:
         """Generate minimal catalog JSON using Python."""
         import json
         from datetime import datetime
         
         try:
-            import yaml
+            import yaml  # noqa: F401  (needed by _read_metadata)
         except ImportError:
             print("PyYAML not installed. Install with: pip install pyyaml")
             return 1
@@ -1102,6 +1131,7 @@ class TemplatesHandler:
             possible_paths = [
                 Path.home() / "Agent-Recipes" / "agent_recipes" / "templates",
                 Path.cwd() / "Agent-Recipes" / "agent_recipes" / "templates",
+                Path.home() / ".praison" / "cache" / "Agent-Recipes" / "agent_recipes" / "templates",  # catalog sync
             ]
             templates_dir = None
             for p in possible_paths:
@@ -1127,23 +1157,20 @@ class TemplatesHandler:
         for entry in templates_dir.iterdir():
             if not entry.is_dir():
                 continue
-            template_yaml = entry / "TEMPLATE.yaml"
-            if template_yaml.exists():
-                try:
-                    with open(template_yaml) as f:
-                        data = yaml.safe_load(f)
-                    if data:
-                        templates.append({
-                            "name": data.get("name", entry.name),
-                            "version": data.get("version", "1.0.0"),
-                            "description": data.get("description", ""),
-                            "author": data.get("author", "Unknown"),
-                            "license": data.get("license", "Apache-2.0"),
-                            "tags": data.get("tags", []),
-                            "requires": data.get("requires", {}),
-                        })
-                except Exception as e:
-                    print(f"  Warning: Failed to parse {template_yaml}: {e}")
+            try:
+                data = self._read_metadata(entry)
+                if data:
+                    templates.append({
+                        "name": data.get("name", entry.name),
+                        "version": data.get("version", "1.0.0"),
+                        "description": data.get("description", ""),
+                        "author": data.get("author", "Unknown"),
+                        "license": data.get("license", "Apache-2.0"),
+                        "tags": data.get("tags", []),
+                        "requires": data.get("requires", {}),
+                    })
+            except Exception as e:
+                print(f"  Warning: Failed to parse {entry}: {e}")
         
         # Output
         output = {
@@ -1299,6 +1326,7 @@ class TemplatesHandler:
             possible_paths = [
                 Path.home() / "Agent-Recipes" / "agent_recipes" / "templates",
                 Path.cwd() / "Agent-Recipes" / "agent_recipes" / "templates",
+                Path.home() / ".praison" / "cache" / "Agent-Recipes" / "agent_recipes" / "templates",  # catalog sync
             ]
             templates_dir = None
             for p in possible_paths:
@@ -1307,10 +1335,12 @@ class TemplatesHandler:
                     break
         
         if not templates_dir or not templates_dir.exists():
-            print(f"Templates directory not found: {source_dir or 'default locations'}")
+            message = f"Templates directory not found: {source_dir or 'default locations'}"
+            print(json_module.dumps({"error": message}) if json_output else message)
             return 1
         
-        print(f"Validating templates in: {templates_dir}\n")
+        if not json_output:
+            print(f"Validating templates in: {templates_dir}\n")
         
         results = []
         errors_count = 0
@@ -1320,20 +1350,20 @@ class TemplatesHandler:
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
             
-            template_yaml = entry / "TEMPLATE.yaml"
-            if not template_yaml.exists():
-                continue
-            
             result = {"name": entry.name, "valid": True, "errors": [], "warnings": []}
             
             try:
-                with open(template_yaml) as f:
-                    data = yaml.safe_load(f)
+                data = self._read_metadata(entry)
+                if data is None:
+                    continue
                 
-                # Check required fields
+                # Check required fields; agents.yaml may leave the description out
                 required = ["name", "version", "description"]
                 for field in required:
                     if not data.get(field):
+                        if field == "description" and not (entry / "TEMPLATE.yaml").exists():
+                            result["warnings"].append("No description")
+                            continue
                         result["errors"].append(f"Missing required field: {field}")
                         result["valid"] = False
                 
