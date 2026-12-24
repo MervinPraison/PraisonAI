@@ -556,7 +556,7 @@ export interface HandoffConfig {
   // Execution control
   /** Timeout for handoff execution in seconds */
   timeoutSeconds?: number;
-  /** Maximum concurrent handoffs (0 = unlimited) */
+  /** Maximum concurrent handoffs (0 = unlimited). Default: 5, or no limit for handoffs a model makes. */
   maxConcurrent?: number;
 
   // Safety
@@ -737,6 +737,8 @@ export class Handoff {
   private semaphore: Semaphore | null = null;
   /** Whether the caller chose a tool policy; see {@link HandoffContext.madeByModel}. */
   private toolPolicyChosen: boolean;
+  /** Whether the caller set `maxConcurrent`; see {@link runWithinConcurrencyLimit}. */
+  private concurrencyChosen: boolean;
 
   constructor(config: HandoffConfig) {
     // Nested `config` values sit beneath the top-level ones: a key given at
@@ -752,6 +754,7 @@ export class Handoff {
     this.transformContext = pick('transformContext');
     this.inputType = pick('inputType');
     this.toolPolicyChosen = pick('toolPolicy') !== undefined;
+    this.concurrencyChosen = pick('maxConcurrent') !== undefined;
     this.config = {
       contextPolicy: pick('contextPolicy') ?? HANDOFF_DEFAULTS.contextPolicy,
       maxContextTokens: pick('maxContextTokens') ?? HANDOFF_DEFAULTS.maxContextTokens,
@@ -946,10 +949,14 @@ export class Handoff {
    * The wait for a slot is deliberately outside the timeout, matching
    * Python's `async with semaphore: await asyncio.wait_for(...)`: a handoff
    * queued behind five others must not be failed for the queue's length.
+   *
+   * Handoffs a model makes are limited only when `maxConcurrent` was set: one
+   * handoff object serves every conversation on a server, so the default would
+   * make the sixth visitor wait for the first five.
    */
-  private runWithinConcurrencyLimit<T>(fn: () => Promise<T>): Promise<T> {
+  private runWithinConcurrencyLimit<T>(fn: () => Promise<T>, madeByModel = false): Promise<T> {
     const limit = this.config.maxConcurrent;
-    if (!(limit > 0)) return fn();
+    if (!(limit > 0) || (madeByModel && !this.concurrencyChosen)) return fn();
     if (!this.semaphore) this.semaphore = new Semaphore(limit);
     return this.semaphore.run(fn);
   }
@@ -1068,7 +1075,8 @@ export class Handoff {
             sourceName,
             context.signal
           )
-        )
+        ),
+        context.madeByModel
       );
 
       const result: HandoffResult = {
