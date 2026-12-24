@@ -6,6 +6,7 @@ Ensures no silent file writes - all changes require explicit approval.
 """
 
 import difflib
+import inspect
 import logging
 import threading
 import uuid
@@ -13,9 +14,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
+from time import monotonic
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+_APPROVAL_TIMEOUT_SECONDS = 300.0
 
 
 class EditStatus(str, Enum):
@@ -393,6 +396,10 @@ class SafeEditPipeline:
         
         Only applies if auto_approve is True or approval_callback returns True.
         
+        Async approval expires after five minutes. Cancellation depends on the
+        callback cooperating, and late verdicts are rejected. From async code,
+        use asyncio.to_thread so the caller's event loop can keep running.
+
         Args:
             file_path: Path to file
             new_content: New content
@@ -408,16 +415,50 @@ class SafeEditPipeline:
             self.apply_edit(proposal.proposal_id)
         elif self.approval_callback:
             try:
-                if self.approval_callback(proposal):
-                    self.approve(proposal.proposal_id)
-                    self.apply_edit(proposal.proposal_id)
+                result = self.approval_callback(proposal)
+                # The constructor documents async callbacks. An un-awaited
+                # coroutine is truthy, so a denial would otherwise apply.
+                if inspect.isawaitable(result):
+                    from praisonaiagents.approval.utils import run_coroutine_safely
+
+                    async def wait():  # the bridge takes coroutines only
+                        return await result
+
+                    deadline = monotonic() + _APPROVAL_TIMEOUT_SECONDS
+                    answer = run_coroutine_safely(wait(), timeout=_APPROVAL_TIMEOUT_SECONDS)
+                    if monotonic() >= deadline:
+                        raise TimeoutError("Approval callback deadline elapsed")
                 else:
-                    self.reject(proposal.proposal_id, "Rejected by callback")
+                    answer = result
+                self._apply_callback_answer(proposal, answer)
             except Exception as e:
-                logger.error(f"Approval callback failed: {e}")
-                proposal.error = str(e)
+                self._reject_failed_callback(proposal, e)
         
         return proposal
+
+    def _apply_callback_answer(self, proposal: EditProposal, answer: Any) -> None:
+        """Apply the edit on an explicit approval; reject it otherwise."""
+        try:
+            from praisonaiagents.approval.utils import explicit_approval
+        except ImportError:
+            # Core 1.9.12, which the dependency floor admits, lacks this
+            # helper. Accept only a real True there.
+            def explicit_approval(value):
+                return value is True
+
+        if isinstance(answer, dict):
+            answer = answer.get("approved")
+        if explicit_approval(answer):
+            self.approve(proposal.proposal_id)
+            self.apply_edit(proposal.proposal_id)
+        else:
+            self.reject(proposal.proposal_id, "Rejected by callback")
+
+    def _reject_failed_callback(self, proposal: EditProposal, error: Exception) -> None:
+        logger.error(f"Approval callback failed: {error}")
+        proposal.error = str(error)
+        if proposal.status == EditStatus.PENDING:
+            self.reject(proposal.proposal_id, f"Approval callback failed: {error}")
     
     def format_diff_for_display(self, proposal: EditProposal) -> str:
         """

@@ -21,7 +21,8 @@ pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 const TOTAL_TIME: Duration = Duration::from_secs(600);
 
 /// Run `attempt`, and again up to `max_retries` times while it fails with a
-/// retryable kind and there is time left.
+/// retryable kind, the provider did not say that this is of no use, and there is
+/// time left.
 ///
 /// Each attempt is given its time limit: `timeout`, or what is left of the
 /// total if that is less.
@@ -58,7 +59,7 @@ where
             Ok(value) => return Ok(value),
             Err(failure) => failure,
         };
-        if retries >= max_retries || !failure.kind.is_retryable() {
+        if retries >= max_retries || !failure.is_retryable() {
             return Err(failure);
         }
         let Some(wait) = delay(retries, failure.retry_after, random()) else {

@@ -208,6 +208,19 @@ class MemoryMixin:
                 owned.append(msg)
             return True
 
+    def _remove_unanswered_prompt(self, start, content):
+        """Remove a stream's own user message, added at ``start`` or later.
+
+        Everything else stays: another turn, or a deferred tool result, may have
+        added messages since.
+        """
+        with self._history_lock:
+            for i in range(start, len(self.chat_history)):
+                message = self.chat_history[i]
+                if message.get("role") == "user" and message.get("content") == content:
+                    del self.chat_history[i]
+                    return
+
     def _get_chat_history_length(self):
         """Thread-safe method to get chat history length."""
         with self._history_lock:

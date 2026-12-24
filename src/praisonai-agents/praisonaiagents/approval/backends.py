@@ -598,17 +598,23 @@ class CallbackBackend:
             # An ``async def`` callback returns a coroutine, which is always truthy.
             # Await it so the callback's own answer decides; deny if it cannot finish.
             from .utils import run_coroutine_safely
+
+            async def await_answer(answer):
+                return await answer
+
             try:
-                result = run_coroutine_safely(result, timeout=timeout)
+                result = run_coroutine_safely(await_answer(result), timeout=timeout)
             except Exception as e:  # noqa: BLE001 — fail closed
                 logger.debug("Async approval callback failed: %s", e)
                 return ApprovalDecision(approved=False, reason="Approval callback failed")
         if isinstance(result, ApprovalDecision):
             return result
-        # Legacy callbacks may return dict-like or bool
-        if isinstance(result, bool):
-            return ApprovalDecision(approved=result)
-        return ApprovalDecision(approved=bool(result))
+        # Legacy callbacks may return dict-like or bool. Never use truthiness:
+        # the string "false" and an un-awaited coroutine are both truthy.
+        from .utils import explicit_approval
+        if isinstance(result, dict):
+            return ApprovalDecision(approved=explicit_approval(result.get("approved")))
+        return ApprovalDecision(approved=explicit_approval(result))
 
     async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         if asyncio.iscoroutinefunction(self._callback):
@@ -623,6 +629,7 @@ class CallbackBackend:
                 result = await result
         if isinstance(result, ApprovalDecision):
             return result
-        if isinstance(result, bool):
-            return ApprovalDecision(approved=result)
-        return ApprovalDecision(approved=bool(result))
+        from .utils import explicit_approval
+        if isinstance(result, dict):
+            return ApprovalDecision(approved=explicit_approval(result.get("approved")))
+        return ApprovalDecision(approved=explicit_approval(result))
