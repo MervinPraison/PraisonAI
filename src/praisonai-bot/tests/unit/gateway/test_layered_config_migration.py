@@ -136,3 +136,18 @@ def test_layered_migration_that_needs_deletion_explains_manual_repair(tmp_path, 
     assert "edit the source YAML" in launched.output
     assert root.read_bytes() == original
     assert not root.with_suffix(".yaml.bak").exists()
+
+
+def test_layered_migration_keeps_root_comments(tmp_path):
+    (tmp_path / "shared.yaml").write_text("gateway: {port: 8765}\n", encoding="utf-8")
+    root = tmp_path / "gateway.yaml"
+    original = (
+        "# my deployment\n$include: shared.yaml  # base\n"
+        "channels:\n  telegram:\n    allowed_users: 'a, b'  # the team\n"
+    )
+    root.write_text(original, encoding="utf-8")
+    assert repair_gateway_config(root, fix=True).config_version_migrated
+    text = root.read_text(encoding="utf-8")
+    for comment in ("# my deployment", "# base", "# the team"):
+        assert comment in text
+    assert load_composed_yaml(str(root))["channels"]["telegram"]["allowed_users"] == ["a", "b"]

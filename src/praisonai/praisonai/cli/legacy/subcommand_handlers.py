@@ -869,6 +869,18 @@ def _clean_commit_message(raw: str) -> str:
         msg = "\n".join(lines).strip()
     return msg
 
+def _resolve_legacy_cli_model(explicit_model: str | None = None) -> str:
+    """Return the explicit model, then MODEL_NAME, OPENAI_MODEL_NAME, then the SDK default."""
+    from praisonai.cli.legacy.direct_prompt import _sdk_default_model
+
+    return (
+        explicit_model
+        or os.getenv("MODEL_NAME")
+        or os.getenv("OPENAI_MODEL_NAME")
+        or _sdk_default_model()
+    )
+
+
 def handle_commit_command(self, args: list):
     """
     Handle AI commit message generation.
@@ -995,12 +1007,7 @@ Format:
 
 Keep the first line under 72 characters.
 Be specific about what changed and why.""",
-            llm=(
-                getattr(getattr(self, 'args', None), 'llm', None)
-                or os.environ.get("MODEL_NAME")
-                or os.environ.get("OPENAI_MODEL_NAME")
-                or "gpt-4o-mini"
-            )
+            llm=_resolve_legacy_cli_model(getattr(getattr(self, 'args', None), 'llm', None))
         )
         
         prompt = f"""Generate a commit message for these changes:
@@ -1107,7 +1114,7 @@ def handle_context_command(self, url: str, goal: str, auto_analyze: bool = False
         
         # Use the same model configuration pattern as other CLI commands
         # Priority order: MODEL_NAME > OPENAI_MODEL_NAME for model selection
-        model_name = os.environ.get("MODEL_NAME") or os.environ.get("OPENAI_MODEL_NAME", "gpt-4o-mini")
+        model_name = _resolve_legacy_cli_model()
         
         # Create ContextAgent with user's LLM configuration
         agent = ContextAgent(llm=model_name, auto_analyze=auto_analyze)
@@ -1218,7 +1225,7 @@ def handle_research_command(self, query: str, model: str = None, verbose: bool =
                 goal="Gather relevant information using available tools",
                 backstory="You are an expert at using tools to gather information for research.",
                 tools=tools_list,
-                llm=(model or os.environ.get("MODEL_NAME") or os.environ.get("OPENAI_MODEL_NAME", "gpt-4o-mini")),
+                llm=_resolve_legacy_cli_model(model),
                 output="minimal"
             )
             

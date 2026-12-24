@@ -41,11 +41,6 @@ _INTERVAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-_RELATIVE_RE = re.compile(
-    r"^in\s+(\d+)\s*(s|sec|second|seconds|m|min|minute|minutes|h|hr|hour|hours)$",
-    re.IGNORECASE,
-)
-
 _UNIT_MULTIPLIER = {
     "s": 1, "sec": 1, "second": 1, "seconds": 1,
     "m": 60, "min": 60, "minute": 60, "minutes": 60,
@@ -59,9 +54,18 @@ _EVERY_UNITS = {
     "day": 86400, "days": 86400, "week": 604800, "weeks": 604800,
 }
 _EVERY_INTERVAL_RE = re.compile(
-    r"^every\s+(?:(\d+)\s*)?("
+    # (?a:...) keeps the unit match ASCII: "\u017fecs" must not fold onto "secs".
+    r"^every\s+(?:(\d+)\s*)?((?a:"
     + "|".join(sorted(_EVERY_UNITS, key=len, reverse=True))
-    + r")$",
+    + r"))$",
+    re.IGNORECASE,
+)
+# Relative one-shot: "in 20 minutes", "in 5 mins", "in 2 days" -- same units
+# as the "every ..." form.
+_RELATIVE_RE = re.compile(
+    r"^in\s+(\d+)\s*((?a:"
+    + "|".join(sorted(_EVERY_UNITS, key=len, reverse=True))
+    + r"))$",
     re.IGNORECASE,
 )
 
@@ -265,7 +269,7 @@ def parse_schedule(expr: str, tz: str | None = None) -> Schedule:
     if m:
         value = int(m.group(1))
         unit = m.group(2).lower()
-        delta_seconds = value * _UNIT_MULTIPLIER[unit]
+        delta_seconds = value * _EVERY_UNITS[unit]
         target = datetime.now(timezone.utc) + timedelta(seconds=delta_seconds)
         return Schedule(kind="at", at=target.isoformat(), tz=tz)
 
