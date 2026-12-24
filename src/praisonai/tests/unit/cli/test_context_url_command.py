@@ -70,3 +70,22 @@ def test_subcommands_do_not_start_the_agent(monkeypatch, capsys, agent, argv, co
     captured = capsys.readouterr()
     assert expected in captured.out + captured.err
     agent.assert_not_called()
+
+
+def test_repository_status_lines_stay_generic(monkeypatch, capsys):
+    from praisonaiagents.agent.context_agent import ContextAgent
+
+    value = "ghp_" + "Ab3" * 12
+    reply = Mock(status_code=200)
+    reply.json.return_value = {"login": "octo-user"}
+    monkeypatch.setenv("GITHUB_TOKEN", value)
+    monkeypatch.setattr("requests.get", Mock(return_value=reply))
+    monkeypatch.setitem(sys.modules, "gitingest", Mock(ingest=Mock(return_value=("summary", "tree", "code"))))
+
+    ContextAgent._get_repository_sample_content(Mock(), URL, "")
+
+    printed = capsys.readouterr().out
+    assert "Token is valid" in printed
+    assert value[:8] not in printed
+    assert value[-4:] not in printed
+    assert "octo-user" not in printed

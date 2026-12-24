@@ -1625,7 +1625,7 @@ Focus on creating clear, structured metadata that will help with intelligent fil
             # Validate GitHub token first
             github_token = os.getenv('GITHUB_TOKEN')
             if github_token:
-                print(f"    🔑 GitHub token found: {github_token[:8]}...{github_token[-4:]} (length: {len(github_token)})")
+                print("    🔑 GitHub token found")
                 
                 # Validate token format
                 import re
@@ -1642,8 +1642,7 @@ Focus on creating clear, structured metadata that will help with intelligent fil
                     test_headers = {'Authorization': f'Bearer {github_token}'}
                     test_response = requests.get('https://api.github.com/user', headers=test_headers, timeout=5)
                     if test_response.status_code == 200:
-                        user_data = test_response.json()
-                        print(f"    ✅ Token is valid for user: {user_data.get('login')}")
+                        print("    ✅ Token is valid")
                     elif test_response.status_code == 401:
                         print("    ❌ Token is invalid or expired!")
                         print("    📝 Generate new token at: https://github.com/settings/tokens")
