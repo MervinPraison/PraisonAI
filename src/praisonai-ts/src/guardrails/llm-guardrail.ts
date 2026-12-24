@@ -9,7 +9,8 @@ import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
 export interface LLMGuardrailConfig {
   name: string;
   criteria: string;
-  llm?: string;
+  /** Model name, or a model object to ask directly. */
+  llm?: string | LLMProvider;
   threshold?: number;
   verbose?: boolean;
 }
@@ -36,7 +37,8 @@ export class LLMGuardrail {
   constructor(config: LLMGuardrailConfig) {
     this.name = config.name;
     this.criteria = config.criteria;
-    this.llmModel = config.llm || `openai/${FALLBACK_DEFAULT_MODEL}`;
+    if (typeof config.llm === 'object') this.provider = config.llm;
+    this.llmModel = (typeof config.llm === 'string' && config.llm) || `openai/${FALLBACK_DEFAULT_MODEL}`;
     this.threshold = config.threshold ?? 0.7;
     this.verbose = config.verbose ?? false;
   }

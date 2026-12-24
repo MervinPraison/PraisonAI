@@ -110,6 +110,20 @@ describe('KnowledgeBase', () => {
       const results = await kb.search('elephant');
       expect(results.length).toBe(0);
     });
+
+    it('should answer a question by its words when the whole phrase is not in the text', async () => {
+      const results = await kb.search('Where does the red fox run?');
+      expect(results.map(r => r.document.id)).toEqual(['doc2', 'doc1']);
+    });
+
+    it('should not match on filler words alone', async () => {
+      expect(await kb.search('What is the time?')).toEqual([]);
+    });
+
+    it('should match words in scripts that do not use the Latin alphabet', async () => {
+      await kb.add({ id: 'ta', content: 'கடை ஞாயிறு அன்று மூடப்படும்' });
+      expect((await kb.search('ஞாயிறு கடை?')).map(r => r.document.id)).toEqual(['ta']);
+    });
   });
 
   describe('Context Building', () => {
