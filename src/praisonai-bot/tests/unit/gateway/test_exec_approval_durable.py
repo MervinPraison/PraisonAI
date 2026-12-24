@@ -16,7 +16,117 @@ from praisonai_bot.gateway.exec_approval import (
     ExecApprovalManager,
     PermissionAllowlist,
     Resolution,
+    ScopedAllowlistStore,
 )
+
+
+def test_durable_enabled_by_default(monkeypatch):
+    """Durability is on unless the operator explicitly opts out."""
+    from praisonai_bot.gateway import exec_approval as ea
+
+    monkeypatch.delenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", raising=False)
+    assert ea._durable_enabled() is True
+
+
+@pytest.mark.parametrize("value", ["0", "false", "no", "off", "FALSE", " off "])
+def test_durable_can_be_disabled(monkeypatch, value):
+    """Explicit falsy values restore the old in-memory-only behaviour."""
+    from praisonai_bot.gateway import exec_approval as ea
+
+    monkeypatch.setenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", value)
+    assert ea._durable_enabled() is False
+
+
+def test_default_manager_is_durable_by_default(tmp_path, monkeypatch):
+    """The default manager persists pending approvals and allow_always grants."""
+    from praisonai_bot.gateway import exec_approval as ea
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.delenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", raising=False)
+    monkeypatch.setattr(ea, "_default_manager", None)
+
+    mgr = ea.get_default_exec_approval_manager()
+
+    assert mgr._store is not None
+    assert mgr.allowlist._store is not None
+
+
+def test_default_manager_opts_out_of_durability(tmp_path, monkeypatch):
+    """An explicit opt-out keeps the default manager in memory only."""
+    from praisonai_bot.gateway import exec_approval as ea
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", "0")
+    monkeypatch.setattr(ea, "_default_manager", None)
+
+    mgr = ea.get_default_exec_approval_manager()
+
+    assert mgr._store is None
+    assert mgr.allowlist._store is None
+
+
+def test_default_manager_uses_canonical_allowlist_path_when_unset(tmp_path, monkeypatch):
+    """Default-on durability writes grants to the canonical gateway path."""
+    from praisonai_bot.gateway import exec_approval as ea
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.delenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", raising=False)
+    monkeypatch.setattr(ea, "_default_manager", None)
+
+    mgr = ea.get_default_exec_approval_manager()
+
+    assert mgr.allowlist._store is not None
+    assert mgr.allowlist._store.path == (
+        tmp_path / "state" / "gateway" / "approvals.sqlite"
+    )
+
+
+def test_default_manager_keeps_legacy_path_for_explicit_opt_in(tmp_path, monkeypatch):
+    """An explicit opt-in keeps the pre-default allow-list location."""
+    from praisonai_bot.gateway import exec_approval as ea
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", "1")
+    monkeypatch.setattr(ea, "_default_manager", None)
+
+    mgr = ea.get_default_exec_approval_manager()
+
+    assert mgr.allowlist._store is not None
+    assert mgr.allowlist._store.path == (
+        tmp_path / "state" / "approval_allowlist.json"
+    )
+
+
+def test_default_manager_migrates_legacy_allowlist_grants(tmp_path, monkeypatch):
+    """Legacy opt-in grants move to the canonical path with metadata intact."""
+    import time as _time
+
+    from praisonai_bot.gateway import exec_approval as ea
+
+    legacy = tmp_path / "state" / "approval_allowlist.json"
+    legacy.parent.mkdir(parents=True)
+    original_ts = _time.time() - 60
+    ScopedAllowlistStore(path=legacy).add(
+        agent_id="agent-1",
+        tool_name="deploy",
+        arg_signature="sig",
+        approver="operator:alice",
+        created_at=original_ts,
+    )
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.delenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", raising=False)
+    monkeypatch.setattr(ea, "_default_manager", None)
+
+    mgr = ea.get_default_exec_approval_manager()
+
+    grants = mgr.allowlist.list_scoped()
+    assert len(grants) == 1
+    assert grants[0]["agent_id"] == "agent-1"
+    assert grants[0]["tool_name"] == "deploy"
+    assert grants[0]["arg_signature"] == "sig"
+    assert grants[0]["approver"] == "operator:alice"
+    assert grants[0]["created_at"] == pytest.approx(original_ts)
 
 
 def test_allowlist_in_memory_default(tmp_path):
@@ -257,6 +367,29 @@ def test_authorized_reviewer_binding_rejects_other_operator(tmp_path):
     assert res.approved is True
 
 
+def test_system_resolution_bypasses_custody(tmp_path):
+    """Timeout/cancel terminal decisions settle even a custody-bound request."""
+    mgr = ExecApprovalManager(ttl=300, durable=False)
+
+    async def go():
+        rid, future = await mgr.register(
+            tool_name="deploy",
+            arguments={},
+            authorized_reviewers=["operator:alice"],
+        )
+        assert mgr.resolve(
+            rid,
+            Resolution(approved=False, reason="timeout", resolver="gateway:timeout"),
+            system=True,
+        ) is True
+        assert mgr.get_pending(rid) is None
+        return await future
+
+    res = asyncio.run(go())
+    assert res.approved is False
+    assert res.reason == "timeout"
+
+
 def test_unbound_request_resolvable_by_anyone(tmp_path):
     """Without a reviewer binding any resolver may resolve (legacy behaviour)."""
     mgr = ExecApprovalManager(ttl=300, durable=False)
@@ -399,6 +532,84 @@ def test_gateway_backend_forwards_authorized_reviewers(tmp_path):
         assert decision.approved is True
 
     asyncio.run(go())
+
+
+def test_timeout_settles_durable_row(tmp_path):
+    """A timed-out approval is durably terminal instead of left pending."""
+    from praisonaiagents.approval.protocols import ApprovalRequest
+    from praisonai_bot.gateway.gateway_approval import GatewayApprovalBackend
+
+    store = ApprovalStore(path=tmp_path / "approvals.sqlite")
+    mgr = ExecApprovalManager(
+        ttl=300, store=store, allowlist_path=tmp_path / "allow.sqlite"
+    )
+    backend = GatewayApprovalBackend(manager=mgr, timeout=0.2)
+
+    async def go():
+        task = asyncio.create_task(
+            backend.request_approval(
+                ApprovalRequest(tool_name="rm", arguments={}, risk_level="high")
+            )
+        )
+        pending = []
+        for _ in range(100):
+            pending = mgr.list_pending()
+            if pending:
+                break
+            await asyncio.sleep(0.01)
+        rid = pending[0]["request_id"]
+        decision = await task
+        for _ in range(100):
+            if store.pending_count() == 0:
+                break
+            await asyncio.sleep(0.01)
+        return rid, decision
+
+    rid, decision = asyncio.run(go())
+    assert decision.approved is False
+    assert decision.approver == "gateway:timeout"
+    assert store.pending_count() == 0
+    assert store.get(rid)["status"] == "denied"
+
+
+def test_cancellation_settles_durable_row(tmp_path):
+    """A cancelled approval is durably terminal instead of left pending."""
+    from praisonaiagents.approval.protocols import ApprovalRequest
+    from praisonai_bot.gateway.gateway_approval import GatewayApprovalBackend
+
+    store = ApprovalStore(path=tmp_path / "approvals.sqlite")
+    mgr = ExecApprovalManager(
+        ttl=300, store=store, allowlist_path=tmp_path / "allow.sqlite"
+    )
+    backend = GatewayApprovalBackend(manager=mgr, timeout=5)
+
+    async def go():
+        task = asyncio.create_task(
+            backend.request_approval(
+                ApprovalRequest(tool_name="rm", arguments={}, risk_level="high")
+            )
+        )
+        pending = []
+        for _ in range(100):
+            pending = mgr.list_pending()
+            if pending:
+                break
+            await asyncio.sleep(0.01)
+        rid = pending[0]["request_id"]
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        for _ in range(100):
+            if store.pending_count() == 0:
+                break
+            await asyncio.sleep(0.01)
+        return rid
+
+    rid = asyncio.run(go())
+    assert store.pending_count() == 0
+    assert store.get(rid)["status"] == "denied"
 
 
 def test_allowlist_hot_path_enforces_grant_ttl(tmp_path, monkeypatch):
