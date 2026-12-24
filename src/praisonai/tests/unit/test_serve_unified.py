@@ -164,13 +164,14 @@ class TestServeUnifiedCommands:
         # Should show help for rag command
         assert "rag" in result.output.lower() or result.exit_code == 0
     
-    def test_serve_rag_starts_server(self):
+    def test_serve_rag_starts_server(self, monkeypatch):
         """serve rag reaches uvicorn with the options given and answers queries."""
         pytest.importorskip("fastapi")
         from fastapi.testclient import TestClient
         from praisonaiagents.rag.models import RAGResult
         from praisonai.cli.commands.serve import app
 
+        monkeypatch.delenv("PRAISONAI_SERVE_API_KEY", raising=False)
         with patch("uvicorn.run") as run, \
                 patch("praisonaiagents.rag.RAG") as rag, \
                 patch("praisonaiagents.knowledge.Knowledge"):
