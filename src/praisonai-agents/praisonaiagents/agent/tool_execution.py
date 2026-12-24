@@ -3057,7 +3057,8 @@ class ToolExecutionMixin:
             console = {}
             if (manager_forces_approval and interactive
                     and get_approval_registry()._configured_backend(getattr(self, "name", None)) is None
-                    and self._permission_manager.host_rule_asks(tool_name, getattr(self, "name", None)) is True):
+                    and getattr(self._permission_manager, "host_rule_asks", lambda *_: False)(
+                        tool_name, getattr(self, "name", None)) is True):
                 from ..approval.backends import ConsoleBackend
                 console = {"backend": ConsoleBackend(ready_answers_only=True)}
             # Pass the per-instance scope id as ``scope_id`` too, so the
@@ -3376,12 +3377,14 @@ class ToolExecutionMixin:
         try:
             from ..permissions import PermissionAction
             restricting = (PermissionAction.DENY, PermissionAction.ASK)
-            with manager._lock:
+            # A manager of another type may have no lock and take the names only.
+            with getattr(manager, "_lock", None) or contextlib.nullcontext():
                 # For a read, the check of its paths below uses up one-time approvals.
                 is_read = arguments is not None and self._read_call(
                     "resolve_read_action", function_name, arguments) is not None
                 action = manager.resolve_tool_action(
-                    function_name, getattr(self, "name", None), consume=consume and not is_read)
+                    function_name, getattr(self, "name", None),
+                    **({} if consume and not is_read else {"consume": False}))
                 if is_read and action not in restricting:
                     action = self._permission_manager_read_action(function_name, arguments, consume=consume)
             return action if action in restricting else None

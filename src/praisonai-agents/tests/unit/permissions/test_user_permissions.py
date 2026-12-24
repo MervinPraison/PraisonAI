@@ -1,5 +1,7 @@
 """Rules a host sets for the whole process, and rules a YAML file declares."""
 
+import os
+
 import pytest
 
 from praisonaiagents import Agent
@@ -281,3 +283,21 @@ def test_stricter_rule_applies_to_resolved_paths(tmp_path, user, own, expected):
     set_user_permissions({"bash:cat /srv/a/*": user})
     manager = _manager(tmp_path, {"bash:cat /srv/a/*": own, "bash:cat *": "ask"})
     assert manager.check("bash:cat /srv/b/../a/x").action.value == expected
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_an_ask_rule_of_another_manager_type_is_asked(is_async, monkeypatch):
+    class Names:
+        """Knows tool names only: no lock and none of the newer methods."""
+
+        def is_denied(self, name, agent=None):
+            return False
+
+        def resolve_tool_action(self, name, agent=None):
+            return PermissionAction.ASK if name == "lookup" else None
+
+    agent = _lookup_agent("user")
+    agent._permission_manager = Names()
+    with open(os.devnull) as stdin:  # the prompt gets no answer
+        monkeypatch.setattr("sys.stdin", stdin)
+        assert "User denied" in _lookup(agent, is_async)
