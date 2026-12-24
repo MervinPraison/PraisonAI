@@ -293,6 +293,18 @@ def test_masks_of_one_value_are_combined():
     assert redact_content(content, [r"ACCT-\d+"])["note"] == "for [REDACTED] see [REDACTED] or \u00e9"
 
 
+@pytest.mark.parametrize("values,text,pattern", [
+    # The visible part also stands inside a masked value.
+    ({"prefixACCT-12suffix", "tailSecret9"}, "prefixACCT-12suffixACCT-12tailSecret9", r"(?<=suffix)ACCT-\d+"),
+    # One value matches a part of the mask of another.
+    ({"OpaqueValue9", "[RED"}, "OpaqueValue9", r"PIN=\d+"),
+])
+def test_registered_values_stay_masked_next_to_custom_patterns(values, text, pattern, monkeypatch):
+    monkeypatch.setattr("praisonaiagents.secrets._redaction_values", values)
+    assert redact_content(text, [pattern]) == "[REDACTED]"
+    assert redact_content({"a": text}, [pattern]) == {"a": "[REDACTED]"}
+
+
 def test_a_registered_value_that_is_json_is_masked(monkeypatch):
     value = json.dumps({"credential": FAKE, "zone": 7})
     monkeypatch.setattr("praisonaiagents.secrets._redaction_values", {value, '{"' + FAKE + '": null}'})

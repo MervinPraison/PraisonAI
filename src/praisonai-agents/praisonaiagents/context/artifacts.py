@@ -563,18 +563,35 @@ def _mask_fields(text: str, values: str, mask_field: Any) -> str:
     return _JSON_PART.sub(part, text)
 
 
-def _hidden_spans(raw: str, masked: str) -> Optional[List[Any]]:
-    """The spans of ``raw`` that ``masked`` does not show, or None if that is not clear."""
-    spans, position = [], 0
-    pieces = masked.split(_MASK)
-    for number, piece in enumerate(pieces):
-        start = len(raw) - len(piece) if number == len(pieces) - 1 else raw.find(piece, position)
-        if start < position or not raw.startswith(piece, start) or (number == 0 and start):
-            return None
-        if number:
-            spans.append((position, start))
+def _hidden_spans(raw: str, masked: str) -> List[Any]:
+    """The spans of ``raw`` that ``masked`` does not show.
+
+    A visible piece that could stand in more than one place, because a masked
+    value contains the same text, counts as hidden. If the pieces do not fit
+    the raw text at all, everything does.
+    """
+    first, *middle, last = masked.split(_MASK)
+    end = len(raw) - len(last)
+    if len(first) > end or not raw.startswith(first) or not raw.endswith(last):
+        return [(0, len(raw))]
+    middle = [piece for piece in middle if piece]
+    earliest, position = [], len(first)
+    for piece in middle:
+        start = raw.find(piece, position, end)
+        if start < 0:
+            return [(0, len(raw))]
+        earliest.append(start)
         position = start + len(piece)
-    return spans
+    latest, position = [], end
+    for piece in reversed(middle):
+        position = raw.rfind(piece, 0, position)
+        latest.append(position)
+    spans, position = [], len(first)
+    for piece, start, other in zip(middle, earliest, reversed(latest)):
+        if start == other:
+            spans.append((position, start))
+            position = start + len(piece)
+    return spans + [(position, end)]
 
 
 def _mask_spans(text: str, spans: Sequence[Any]) -> str:
@@ -606,8 +623,7 @@ def _mask_matches(text: str, compiled: Sequence["re.Pattern"], masked: Optional[
         for i, match in enumerate(_JSON_TOKEN.finditer(masked)):
             raw, first = tokens[i][0], tokens[i].start()
             if match[0] != raw:
-                spans = _hidden_spans(raw, match[0]) if raw[0] == '"' else None
-                spans = [(0, len(raw))] if spans is None else spans
+                spans = _hidden_spans(raw, match[0]) if raw[0] == '"' else [(0, len(raw))]
                 hidden[i] = [(first + start, first + end) for start, end in spans]
                 hits[i], ready[i] = list(hidden[i]), match[0]
 
@@ -729,7 +745,8 @@ def redact_content(content: Any, patterns: Optional[Sequence[str]] = None) -> An
                 pass
         if custom:
             spans = [m.span() for regex in compiled for m in regex.finditer(value) if m[0] and not _in_mask(m)]
-            return _mask_spans(value, spans + (_hidden_spans(value, redact_outbound(value)) or []))
+            visible = redact_outbound(value)
+            return _mask_spans(value, spans + (_hidden_spans(value, visible) if visible != value else []))
         value = redact_outbound(value, assignments=True)
         for regex in compiled:
             value = regex.sub(lambda m: m[0] if _in_mask(m) else _MASK, value)

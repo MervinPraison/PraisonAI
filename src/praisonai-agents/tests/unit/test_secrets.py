@@ -369,6 +369,11 @@ FAKE = "x1" * 4
     ("postgres://" + "bob:1234)x@db/app", "postgres://bob:[REDACTED]@db/app"),
     ("postgres://" + "admin:admin@prod-db.example.com/app", "postgres://admin:[REDACTED]@prod-db.example.com/app"),
     ("postgres://" + "admin:admin@localhost.example.com", "postgres://admin:[REDACTED]@localhost.example.com"),
+    ("postgres://" + f"bob:{FAKE}'z@db/app", "postgres://bob:[REDACTED]@db/app"),
+    ("postgres://" + f"o'brien:{FAKE}@db/app", "postgres://o'brien:[REDACTED]@db/app"),
+    ("'postgres://" + f"bob:{FAKE}@db',me@example.com", "'postgres://bob:[REDACTED]@db',me@example.com"),
+    ("postgres://" + "app:!!$$@db/app", "postgres://app:[REDACTED]@db/app"),
+    ("postgres://" + "app:db_password@prod.example.com/app", "postgres://app:[REDACTED]@prod.example.com/app"),
 ])
 def test_redact_outbound_masks_jwts_and_url_passwords(text, expected):
     assert redact_outbound(text) == expected
@@ -381,6 +386,8 @@ def test_redact_outbound_masks_jwts_and_url_passwords(text, expected):
     "http://localhost:8080,me@example.com", "wss://h:8080;me@example.com", "postgres://localhost:5432,me@example.com",
     "postgres://" + "admin:admin@127.0.0.1:5432/db", "postgres://" + "admin:admin@[::1]/db",
     "http://localhost:8080 and me@example.com", "[a](http://h:8080)(mailto:me@example.com)",
+    "'http://h:8080',me@example.com", f"'postgres://bob:{FAKE}',me@example.com", "'http://h',b:c@example.com",
+    "postgres://" + "u:***@h", "postgres://" + "u:...@h", "postgres://" + "u:$PW@h", "postgres://" + "u:@h",
 ])
 def test_redact_outbound_keeps_examples_in_replies(text):
     assert redact_outbound(text) == text
@@ -438,6 +445,6 @@ def test_redaction_time_grows_linearly():
         redact_outbound(text, assignments=True)
         return time.perf_counter() - start
 
-    for unit in ("password", "password= ", 'password="\\', "token: ", "eyJaaaaaaaaa.", "://a:b", "://a:b@", "a", " ",
+    for unit in ("password", "password= ", 'password="\\', "token: ", "eyJaaaaaaaaa.", "://a:b", "://a:b@", "'://a'b:c'@", "a", " ",
                  'password=" b"', '\\"', "password=' b"):
         assert seconds(unit, 400_000) < 40 * seconds(unit, 40_000) + 0.2, unit

@@ -340,6 +340,13 @@ def _error_tree(error: Optional[BaseException]) -> List[BaseException]:
     return list(found.values())
 
 
+def _as_text(value: Any) -> str:
+    try:
+        return str(value)
+    except Exception:  # a traceback shows a fixed text for it
+        return ""
+
+
 def _error_text(error: Optional[BaseException]) -> str:
     """The texts of the whole error tree, without stack frames.
 
@@ -349,15 +356,11 @@ def _error_text(error: Optional[BaseException]) -> str:
     """
     lines = []
     for item in _error_tree(error):
-        try:
-            text = str(item)
-        except Exception:  # a traceback shows a fixed text for it
-            text = ""
-        notes = getattr(item, "__notes__", None)
-        lines += [f"{type(item).__module__}.{type(item).__qualname__}: {text}",
-                  *(map(str, notes) if isinstance(notes, (list, tuple)) else [str(notes or "")])]
+        notes = getattr(item, "__notes__", None) or ()
+        lines += [f"{type(item).__module__}.{type(item).__qualname__}: {_as_text(item)}",
+                  *map(_as_text, notes if isinstance(notes, (list, tuple)) else [notes])]
         if isinstance(item, SyntaxError):  # printed with the line it is about
-            lines += [str(item.filename or ""), str(item.text or "")]
+            lines += [_as_text(item.filename or ""), _as_text(item.text or "")]
     return "\n".join(lines)
 
 

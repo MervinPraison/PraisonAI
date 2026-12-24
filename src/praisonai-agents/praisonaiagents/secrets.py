@@ -382,7 +382,12 @@ def _get_credential_shape_re():
 
 # The password of ``scheme://user:password@host``. A match starts at ``://`` and
 # never crosses a ``/``. An image tag does not match.
-_URL_PASSWORD_PATTERN = r"""(://([^\s/?#:@"'`<>\[\]]*):)([^\s/?#"'`<>\[\]]+)(?=@(?!sha256:))"""
+_URL_PASSWORD_PATTERN = r"""(://([^\s/?#:@"`<>\[\]]*):)([^\s/?#"`<>\[\]]+)(?=@(?!sha256:))"""
+# What stands there in an example. Any other word or symbols can be a real password.
+_URL_PLACEHOLDER_PATTERN = (
+    r"(?i)\*+|\.+|\{.*\}|%[srd]|\$\w+|\$[{(].*|x{3,}|your[_-].*|password|passwd|pass|pwd|secret|token|key"
+    r"|api-?key|redacted|placeholder"
+)
 _LOCAL_HOST_PATTERN = r"(?i)(?:localhost|127\.0\.0\.1|\[::1\])(?![\w-]|\.\w)"
 
 # ``name=value`` / ``"name": "value"`` where the name ENDS in a credential word,
@@ -443,18 +448,24 @@ def _follows_a_string(match, group: str) -> bool:
 def _mask_url_password(match) -> str:
     import re
 
-    user, password, text = match[2], match[3], match.string
+    user, password, text, rest = match[2], match[3], match.string, ""
+    if "'" in user + password and re.search(r"'[\w+.:-]*\Z", text[max(0, match.start() - 40):match.start()]):
+        # The URL itself is in single quotes, so it ends at the next one.
+        password, at, _ = password.partition("'")[0].rpartition("@")
+        if "'" in user or not at:
+            return match[0]
+        rest = match[3][len(password):]
     # ``postgres:postgres@localhost`` and the like are the defaults of examples.
-    if _is_placeholder(password) or (
-            password == user and re.compile(_LOCAL_HOST_PATTERN).match(text, match.end() + 1)):
+    if re.fullmatch(_URL_PLACEHOLDER_PATTERN, password) or password.lower() in _PLACEHOLDER_VALUES or (
+            password == user and re.compile(_LOCAL_HOST_PATTERN).match(text, match.start(3) + len(password) + 1)):
         return match[0]
     # ``http://host:8080,me@example.com``: a port in running text. Other schemes than
     # web ones have a password there, unless a local host stands before the port.
-    if re.match(r"\d{1,5}[),;|\\*]", password) and (
+    if re.match(r"\d{1,5}[),;|\\*']", password) and (
             re.search(r"(?i)(?:https?|wss?)\Z", text[max(0, match.start() - 5):match.start()])
             or re.fullmatch(_LOCAL_HOST_PATTERN, user)):
         return match[0]
-    return match[1] + _REDACTED
+    return match[1] + _REDACTED + rest
 
 
 def _mask_assignment(match) -> str:

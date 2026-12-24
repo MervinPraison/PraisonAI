@@ -378,6 +378,18 @@ def test_all_texts_of_an_error_are_checked(caplog, registered):
         assert registered not in text and "[REDACTED]" in text
 
 
+def test_an_unreadable_note_does_not_stop_the_masking(caplog, registered):
+    class Unreadable(str):
+        def __str__(self):
+            raise RuntimeError
+
+    error = ValueError(f"bad {registered}")
+    error.__notes__ = [Unreadable("a"), f"at {registered}"]
+    get_logger("log_redaction_test").error("failed", exc_info=error)
+    text = logging.Formatter().format(caplog.records[-1])
+    assert registered not in text and "[REDACTED]" in text
+
+
 @pytest.mark.parametrize("line", ["raise ValueError('plain') if '{0}' else None", "x = '{0}'; y = 1\n    raise ValueError('plain')"])
 def test_a_registered_value_in_a_source_line_is_masked(line, tmp_path, caplog, registered):
     path = tmp_path / "job.py"
