@@ -6,6 +6,7 @@ import { notYetHonoured, unhonouredFor } from '../utils/parity-notice';
 // `import('./simple')` in ./team-manager. A value import here would put
 // the two modules back in a cycle, which is what hid the cost below.
 import type { Agent, AgentChatOptions } from './simple';
+import { supportsRunScope, withRunScope } from './run-scope';
 import type { Task, TaskOutput } from './types';
 import type { ContextManager } from '../context/manager';
 import type { Plan, TodoList } from '../planning';
@@ -714,6 +715,9 @@ export class AgentTeam {
     const cached = key && task?.cache ? task.cache.get(key) : undefined;
     const passes = (raw: string): boolean => this.completionChecker(this.refFor(entry, agent), raw);
 
+    // A task is not a turn of the member's own conversation: it reads what
+    // the member already knows but must not reach the next task or run.
+    const scoped = supportsRunScope(agent) ? withRunScope(options, {}) : options;
     const attempts = taskAttemptLimit(task, this.execution, this.maxRetries);
     for (let attempt = 0; attempt < attempts; attempt++) {
       // A cached answer is served once: giving it to a retry would make the
@@ -735,7 +739,7 @@ export class AgentTeam {
         // `guardrails`: a retry is told why the last answer was rejected.
         const feedback = rejection === undefined ? undefined : renderValidationFeedback(task?.validationFeedback);
         try {
-          result = await agent!.start(feedback ? `${finalPrompt}\n${feedback}` : finalPrompt, previousResult, undefined, undefined, undefined, options);
+          result = await agent!.start(feedback ? `${finalPrompt}\n${feedback}` : finalPrompt, previousResult, undefined, undefined, undefined, scoped);
         } catch (error) {
           entry.status = 'failed';
           task?.markFailed();

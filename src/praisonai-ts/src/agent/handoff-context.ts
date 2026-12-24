@@ -17,6 +17,7 @@
  */
 
 import { estimateMessagesTokens } from '../context/policy';
+import { createAsyncStore, type AsyncStore } from './run-scope';
 
 // ============================================================================
 // Context policy
@@ -266,9 +267,9 @@ export async function withSeededHistory<T>(
  * one module-level array is shared by every concurrent handoff, so sibling
  * fan-outs would see each other's pushes and invent cycles that do not exist.
  *
- * It is reached through `process.getBuiltinModule` (Node 20.16+/22.3+) rather
- * than `require('async_hooks')` or a static import, and that is deliberate:
- * this module is on the `praisonai/mobile` graph, where a bare `require(...)`
+ * `createAsyncStore` reaches it through `process.getBuiltinModule` (Node
+ * 20.16+/22.3+) rather than `require('async_hooks')` or a static import, and
+ * that is deliberate: this module is on the mobile graph, where a bare `require(...)`
  * earns the ESM shim's `createRequire` banner — a top-level await esbuild
  * refuses to lower for the WebView floor — and a static import of a Node
  * builtin would be left unresolved in a React Native bundle.
@@ -280,30 +281,12 @@ export async function withSeededHistory<T>(
  * handoff — and `parallelHandoffs` passes each sibling an explicit
  * `handoffChain` so the fan-out case does not depend on the ambient value.
  */
-type ChainStore = {
-  getStore(): readonly string[] | undefined;
-  run<T>(chain: readonly string[], fn: () => T): T;
-};
-
-let asyncStore: ChainStore | null | undefined;
+let asyncStore: AsyncStore<readonly string[]> | null | undefined;
 let fallbackChain: readonly string[] = [];
 let activeScopes = 0;
 
-function store(): ChainStore | null {
-  if (asyncStore !== undefined) return asyncStore;
-  asyncStore = null;
-  try {
-    const proc = (globalThis as { process?: { getBuiltinModule?: (name: string) => any } }).process;
-    const getBuiltinModule = proc?.getBuiltinModule;
-    if (typeof getBuiltinModule === 'function') {
-      const AsyncLocalStorage = getBuiltinModule.call(proc, 'async_hooks')?.AsyncLocalStorage;
-      if (typeof AsyncLocalStorage === 'function') {
-        asyncStore = new AsyncLocalStorage() as ChainStore;
-      }
-    }
-  } catch {
-    asyncStore = null; // no async_hooks here: use the fallback
-  }
+function store(): AsyncStore<readonly string[]> | null {
+  if (asyncStore === undefined) asyncStore = createAsyncStore();
   return asyncStore;
 }
 
@@ -312,6 +295,15 @@ export function currentHandoffChain(): readonly string[] {
   const als = store();
   if (als) return als.getStore() ?? [];
   return fallbackChain;
+}
+
+/**
+ * The chain for a run that was not told its own. Unlike
+ * {@link currentHandoffChain} it never reads the shared fallback, which on a
+ * runtime without `AsyncLocalStorage` may belong to an unrelated request.
+ */
+export function ambientHandoffChain(): readonly string[] {
+  return store()?.getStore() ?? [];
 }
 
 /** How deep the current execution already is. Python: `_get_handoff_depth()`. */

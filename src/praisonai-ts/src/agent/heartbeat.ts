@@ -17,6 +17,7 @@
 
 import { getLogger } from '../utils/logger';
 import { timerDelay } from '../utils/timers';
+import { startWithoutHistory } from './run-scope';
 
 const logger = getLogger('praisonaiagents.agent.heartbeat');
 
@@ -277,7 +278,8 @@ export class Heartbeat {
     /** Execute one heartbeat tick — run the agent and return its result text. */
     private async _tick(): Promise<string> {
         const prompt = this.config.prompt || 'Run your scheduled check.';
-        const result = await this.agent.start(prompt);
+        // Each tick is a job of its own, not the next line of a conversation.
+        const result = await startWithoutHistory(this.agent, prompt);
         return result ? String(result) : '';
     }
 

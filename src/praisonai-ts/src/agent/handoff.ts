@@ -18,6 +18,7 @@
  */
 
 import type { EnhancedAgent } from './enhanced';
+import type { Agent } from './simple';
 import { ToolRegistry, FunctionTool } from '../tools/decorator';
 import {
   currentHandoffChain,
@@ -25,6 +26,7 @@ import {
   selectHandoffMessages,
   withSeededHistory,
 } from './handoff-context';
+import { replayableHistory, supportsRunScope, withRunScope } from './run-scope';
 // Import the base module, not the barrel: see the note at the top of errors-base.ts.
 import { PraisonAIError, type AgentErrorKind, type LegacyErrorCategory } from '../errors-base';
 
@@ -462,9 +464,13 @@ export interface HandoffAgentLike {
   getTools?: () => unknown[];
 }
 
+/** Any agent that can take part in a handoff: an `Agent`, an `EnhancedAgent`, or a look-alike. */
+export type HandoffAgent = Agent | EnhancedAgent | HandoffAgentLike;
+
 /** Read an agent's tools the way Python's `getattr(agent, 'tools', None) or []` does. */
-export function listAgentTools(agent: HandoffAgentLike | null | undefined): unknown[] {
-  if (!agent) return [];
+export function listAgentTools(source: HandoffAgent | null | undefined): unknown[] {
+  if (!source) return [];
+  const agent = source as HandoffAgentLike;
   if (Array.isArray(agent.tools)) return agent.tools;
   if (typeof agent.getTools === 'function') {
     const tools = agent.getTools();
@@ -509,7 +515,7 @@ export type HandoffInputType = Record<string, any> | ParseableSchema;
  */
 export interface HandoffConfig {
   /** The target agent to hand off to */
-  agent: EnhancedAgent;
+  agent: HandoffAgent;
   /** Custom tool name (defaults to transfer_to_<agent_name>) */
   name?: string;
   /** Custom tool description */
@@ -577,7 +583,9 @@ export interface HandoffContext {
    * the `intersect` tool policy: without it the source has no tools, so the
    * intersection is empty and the target runs with no tools at all.
    */
-  sourceAgent?: HandoffAgentLike;
+  sourceAgent?: HandoffAgent;
+  /** Cancels the handoff, and with it the target's turn when the target is an `Agent`. */
+  signal?: AbortSignal;
   /**
    * The agents already traversed to reach this handoff, oldest first
    * (Python's `_handoff_chain_var`). `detectCycles` refuses a target that
@@ -741,11 +749,14 @@ async function withScopedTools<T>(
   return fn();
 }
 
+/** Tool sets already named in a held-back notice. */
+const reportedHeldBack = new Set<string>();
+
 /**
  * Handoff class - Represents a handoff target
  */
 export class Handoff {
-  readonly targetAgent: EnhancedAgent;
+  readonly targetAgent: HandoffAgent;
   readonly name: string;
   readonly description: string;
   readonly condition?: (context: HandoffContext) => boolean;
@@ -760,6 +771,8 @@ export class Handoff {
    * first impose its `maxConcurrent` on every other.
    */
   private semaphore: Semaphore | null = null;
+  /** Whether the caller chose the tool policy, so its effect needs no notice. */
+  private toolPolicyChosen: boolean;
 
   constructor(config: HandoffConfig) {
     // Nested `config` values sit beneath the top-level ones: a key given at
@@ -774,6 +787,7 @@ export class Handoff {
     this.condition = pick('condition');
     this.transformContext = pick('transformContext');
     this.inputType = pick('inputType');
+    this.toolPolicyChosen = pick('toolPolicy') !== undefined;
     this.config = {
       contextPolicy: pick('contextPolicy') ?? HANDOFF_DEFAULTS.contextPolicy,
       maxContextTokens: pick('maxContextTokens') ?? HANDOFF_DEFAULTS.maxContextTokens,
@@ -857,10 +871,10 @@ export class Handoff {
    *   the filtered list, where `[]` means *no tools* — in intersect mode an
    *   empty intersection is the security boundary, not a fallback.
    */
-  computeEffectiveTools(sourceAgent?: HandoffAgentLike | null): unknown[] | null {
+  computeEffectiveTools(sourceAgent?: HandoffAgent | null): unknown[] | null {
     const policy = this.config.toolPolicy;
     const blocked = new Set(policy.blockedTools);
-    const targetTools = listAgentTools(this.targetAgent as unknown as HandoffAgentLike);
+    const targetTools = listAgentTools(this.targetAgent);
 
     if (policy.mode === HandoffToolPolicyMode.PASSTHROUGH) {
       // Legacy behaviour: the target keeps its full tool set, minus blocked tools.
@@ -874,6 +888,45 @@ export class Handoff {
       const name = handoffToolName(tool);
       return sourceNames.has(name) && !blocked.has(name);
     });
+  }
+
+  /** The default policy can surprise: say, once per set of tools, what the target runs without. */
+  private noteHeldBackTools(effectiveTools: unknown[] | null): void {
+    if (this.toolPolicyChosen || effectiveTools === null) return;
+    const kept = new Set(effectiveTools.map(handoffToolName));
+    const held = listAgentTools(this.targetAgent).map(handoffToolName).filter(name => !kept.has(name)).join(', ');
+    if (!held || reportedHeldBack.has(held)) return;
+    reportedHeldBack.add(held);
+    // stderr, and not subject to `verbose`: the target silently lacking a tool is
+    // the kind of thing that is only noticed in production.
+    console.warn(
+      `[praisonai] Handoff to ${this.targetAgent.name}: it runs without ${held}, because by default a target only ` +
+      `keeps the tools both agents have. Set toolPolicy: { mode: 'passthrough' } on the handoff to let it use all of its own.`
+    );
+  }
+
+  /**
+   * Run the target's turn with the selected context and tools. An `Agent`
+   * runs it as a conversation of its own, so any number of handoffs to one
+   * agent can overlap; any other target has the context placed on its shared
+   * history for the duration of the call, one handoff at a time.
+   */
+  private runTarget(
+    prompt: string,
+    messages: any[],
+    effectiveTools: unknown[] | null,
+    handoffChain: readonly string[],
+    signal: AbortSignal
+  ): Promise<unknown> {
+    if (!supportsRunScope(this.targetAgent)) {
+      return withSeededHistory(this.targetAgent, messages, () => this.chatWithTools(prompt, effectiveTools));
+    }
+    const options = withRunScope(effectiveTools === null ? undefined : { tools: effectiveTools as any[] }, {
+      history: replayableHistory(messages),
+      handoffChain,
+      ...(effectiveTools === null ? {} : { allowedTools: new Set(effectiveTools.map(handoffToolName)) }),
+    });
+    return (this.targetAgent as Agent).chat(prompt, undefined, signal, options);
   }
 
   /**
@@ -957,38 +1010,47 @@ export class Handoff {
    * disables. Python parity with the `asyncio.wait_for` in `execute_async`,
    * including the error: `HandoffTimeoutError`, always retryable.
    *
-   * JavaScript cannot cancel the target's in-flight promise the way
-   * `wait_for` cancels a task, so the abandoned call is left with a no-op
-   * rejection handler: it must not surface later as an unhandled rejection
-   * that takes the process down long after the handoff was reported failed.
+   * `fn` gets a signal that aborts on the timeout, and when `outer` aborts. A
+   * target that cannot be cancelled keeps running, so the abandoned call is
+   * left with a no-op rejection handler: it must not surface later as an
+   * unhandled rejection long after the handoff was reported failed.
    */
-  private async runWithinTimeout<T>(fn: () => Promise<T>, sourceName: string): Promise<T> {
+  private async runWithinTimeout<T>(
+    fn: (signal: AbortSignal) => Promise<T>,
+    sourceName: string,
+    outer?: AbortSignal
+  ): Promise<T> {
     const seconds = this.config.timeoutSeconds;
-    if (!(seconds > 0)) return fn();
+    const controller = new AbortController();
+    const forward = () => controller.abort((outer as any)?.reason);
+    if (outer?.aborted) forward();
+    else outer?.addEventListener('abort', forward, { once: true });
+    if (!(seconds > 0)) return fn(controller.signal).finally(() => outer?.removeEventListener('abort', forward));
 
     const targetName = this.targetAgent.name;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expiry = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        reject(
-          new HandoffTimeoutError(`Handoff to ${targetName} timed out after ${seconds}s`, {
-            timeoutSeconds: seconds,
-            sourceAgent: sourceName,
-            targetAgent: targetName,
-            agentId: sourceName,
-          })
-        );
+        const error = new HandoffTimeoutError(`Handoff to ${targetName} timed out after ${seconds}s`, {
+          timeoutSeconds: seconds,
+          sourceAgent: sourceName,
+          targetAgent: targetName,
+          agentId: sourceName,
+        });
+        reject(error);
+        controller.abort(error);
       }, seconds * 1000);
       // A pending handoff timer must not keep a Node process alive on its own.
       (timer as unknown as { unref?: () => void }).unref?.();
     });
 
-    const work = fn();
+    const work = fn(controller.signal);
     work.catch(() => { /* the race already reported the timeout */ });
     try {
       return await Promise.race([work, expiry]);
     } finally {
       clearTimeout(timer);
+      outer?.removeEventListener('abort', forward);
     }
   }
 
@@ -1039,15 +1101,18 @@ export class Handoff {
       // of what was already there (Python's `_push_handoff(source.name)`).
       const nextChain = [...chain, sourceName];
       const effectiveTools = this.computeEffectiveTools(context.sourceAgent);
+      this.noteHeldBackTools(effectiveTools);
+      // Python folds the typed input into the target's prompt the same way.
+      const prompt = this.inputType && input !== undefined
+        ? `[Handoff from ${sourceName}] Context: ${JSON.stringify(input)} ${context.lastMessage}`
+        : context.lastMessage;
 
       const reply = await this.runWithinConcurrencyLimit(() =>
         runWithHandoffChain(nextChain, () =>
           this.runWithinTimeout(
-            () =>
-              withSeededHistory(this.targetAgent, messages, () =>
-                this.chatWithTools(context.lastMessage, effectiveTools)
-              ),
-            sourceName
+            signal => this.runTarget(prompt, messages, effectiveTools, nextChain, signal),
+            sourceName,
+            context.signal
           )
         )
       );
@@ -1205,8 +1270,8 @@ class Semaphore {
 
 /** One fan-out target: Python's `(agent, prompt)` tuple, or the same as an object. */
 export type ParallelHandoffTarget =
-  | [agent: EnhancedAgent | HandoffAgentLike, prompt: string]
-  | { agent: EnhancedAgent | HandoffAgentLike; prompt: string };
+  | [agent: HandoffAgent, prompt: string]
+  | { agent: HandoffAgent; prompt: string };
 
 /** Options for `parallelHandoffs`; Python's keyword parameters under camelCase. */
 export interface ParallelHandoffsOptions {
@@ -1276,7 +1341,7 @@ function normaliseTarget(entry: ParallelHandoffTarget, index: number): { agent: 
  *   `config` is given without `allowParallel: true`.
  */
 export async function parallelHandoffs(
-  source: EnhancedAgent | HandoffAgentLike,
+  source: HandoffAgent,
   targets: ParallelHandoffTarget[],
   options: ParallelHandoffsOptions = {}
 ): Promise<ParallelHandoffResult[]> {
@@ -1308,7 +1373,7 @@ export async function parallelHandoffs(
     const context: HandoffContext = { messages, lastMessage: prompt, sourceAgent: sourceLike, handoffChain: [...parentChain] };
     const startedAt = Date.now();
     try {
-      const h = new Handoff({ ...(config as Partial<HandoffConfig>), agent: agent as unknown as EnhancedAgent });
+      const h = new Handoff({ ...(config as Partial<HandoffConfig>), agent });
       const result = await h.execute(context);
       return { ...result, success: true, sourceAgent: sourceName, durationSeconds: (Date.now() - startedAt) / 1000 };
     } catch (error) {
