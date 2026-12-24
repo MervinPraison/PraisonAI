@@ -7952,10 +7952,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Override with any provided parameters
         base_model = params.get("model")
         params.update(override_params)
-        # A turn sent here because its api_base has no /responses must stay on
-        # that server: completion() lets base_url win, responses() api_base.
-        if self._responses_fallback_marked(override_params.get("api_base")):
-            params["base_url"] = override_params["api_base"]
+        if self._responses_fallback_marked(self._responses_target_url(override_params)):
+            self._rename_responses_options(params)
+            # Stay on the same server: completion() lets base_url win, responses() api_base.
+            if override_params.get("api_base"):
+                params["base_url"] = override_params["api_base"]
 
         # A per-call or failover-profile model override bypasses
         # _resolve_openai_compatible_model, so route nvidia/ ids here too.
@@ -8265,6 +8266,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 status = _extract_status_code(current)
             current = current.__cause__ or current.__context__
         return status in (404, 405)
+
+    @staticmethod
+    def _rename_responses_options(params: Dict[str, Any]) -> None:
+        """Give the options a caller spelled the Responses way their Chat Completions names."""
+        limit, text, choice = params.pop("max_output_tokens", None), params.pop("text", None), params.get("tool_choice")
+        if limit is not None:
+            params["max_tokens"] = limit
+        if isinstance(text, dict) and text.get("format"):
+            spec = dict(text["format"])
+            kind = spec.pop("type", None)
+            params["response_format"] = {"type": kind, kind: spec} if kind == "json_schema" else {"type": kind}
+        if isinstance(choice, dict) and choice.get("type") == "function" and "function" not in choice:
+            params["tool_choice"] = {"type": "function", "function": {"name": choice.get("name")}}
 
     def _raise_if_responses_missing(self, error: Exception, params: Dict[str, Any]) -> None:
         """Remember a server without /responses and send the caller to Chat Completions."""

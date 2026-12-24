@@ -393,3 +393,36 @@ def test_turn_tries_responses_only_once_when_the_server_is_not_the_instance_one(
     monkeypatch.setattr(llm, "_responses_fallback_marked", lambda _url: False)
     assert _run(llm, mode) == "hello"
     assert hits == ["/v1/responses", "/v1/chat/completions"]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_responses_only_options_survive_on_every_chat_turn(missing_404, mode):
+    """The turn that falls back and the later ones must send the same options."""
+    def lookup(city: str) -> str:
+        """Look a city up."""
+        return city
+
+    base, hits = missing_404
+    llm = LLM(model="gpt-4o-mini", base_url=base, api_key="x")
+    for _ in range(2):
+        _run(llm, mode, tools=[lookup], max_output_tokens=10,
+             text={"format": {"type": "json_object"}},
+             tool_choice={"type": "function", "name": "lookup"})
+    chats = [body for path, body in zip(hits, hits.bodies) if path.endswith("/chat/completions")]
+    assert hits == ["/v1/responses", "/v1/chat/completions", "/v1/chat/completions"]
+    for body in chats:
+        assert body["max_tokens"] == 10
+        assert body["response_format"] == {"type": "json_object"}
+        assert body["tool_choice"] == {"type": "function", "function": {"name": "lookup"}}
+        assert not {"max_output_tokens", "text"} & set(body)
+
+
+def test_responses_style_schema_becomes_a_chat_schema():
+    llm = LLM(model="gpt-4o-mini", base_url="http://gw.local/v1", max_output_tokens=7)
+    schema = {"name": "City", "schema": {"type": "object"}, "strict": True}
+    options = {"messages": [], "text": {"format": {"type": "json_schema", **schema}}}
+    llm._mark_responses_fallback("http://gw.local/v1")
+    chat = llm._build_completion_params(**options)
+    assert chat["response_format"] == {"type": "json_schema", "json_schema": schema}
+    assert chat["max_tokens"] == 7
+    assert not {"max_output_tokens", "text"} & set(chat)
