@@ -854,9 +854,9 @@ def _title_in_background(store, session_id: str, primary_model: Optional[str]) -
 
     try:
         session_dir = os.path.abspath(store.session_dir)
-        from praisonaiagents.session.title import _resolve_small_model
+        from praisonaiagents.session.title import resolve_title_model
 
-        llm_model = _resolve_small_model(None, primary_model)
+        llm_model = resolve_title_model(None, primary_model)
     except Exception:
         return False
     return spawn_detached_python(

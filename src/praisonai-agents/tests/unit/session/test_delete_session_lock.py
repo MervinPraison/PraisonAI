@@ -7,6 +7,14 @@ import pytest
 from praisonaiagents.session.store import DefaultSessionStore, FileLock
 
 
+@pytest.fixture(autouse=True)
+def _own_state_folder(tmp_path_factory, monkeypatch):
+    """Loading a session also recovers spill files from the state folder."""
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("PRAISONAI_HOME", str(home))
+    monkeypatch.chdir(home)
+
+
 def test_delete_waits_for_a_writer(tmp_path, monkeypatch):
     store = DefaultSessionStore(session_dir=str(tmp_path))
     store.add_message("s1", "user", "hi")
