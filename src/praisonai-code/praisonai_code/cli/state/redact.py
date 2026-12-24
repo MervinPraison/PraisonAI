@@ -82,7 +82,8 @@ _NAME = re.compile(
 _FIELD = re.compile(rf"(?i){_SECRET_KEY}\s*\Z")
 _OPENER = re.compile(_QUOTE)
 _WORD = re.compile(r"[^\s'\"]*")
-_LINE_END = re.compile(r"(?<=\w)[\r\n]")
+# A line break after the start of a value, not after a bracket or a sign that the value follows.
+_LINE_END = re.compile(r"(?<=[^\s'\"\\(\[{|>:=,])(?<![|>]-)[\r\n]")
 _PLACEHOLDER = re.compile(rf"({_QUOTE})\[redacted:(?:secret|path):\d+\]\1")
 # Each quote with the backslashes before it, or the end of the line.
 _QUOTES = {q: re.compile(rf"(?<!\\)(\\*){q}|[\r\n]") for q in "'\""}
@@ -234,7 +235,7 @@ def _pattern_spans(
             if value + 1 in closed and text[value + 1:value + 2] in ("\r", "\n"):
                 return match.group()  # the quote ends a value and its line
             if not match.group("q"):  # not closed, so it ends with its line
-                line_end = _LINE_END.search(text, value, end)
+                line_end = _LINE_END.search(text, value + 1, end)
                 end = line_end.start() if line_end else end
             elif _PLACEHOLDER.match(text, value) or _is_between(text, value + 1, end - 1, end, closed):
                 return match.group()
@@ -262,6 +263,8 @@ def _mask_spans(text: str, get: Callable[[str, str], str], strict: bool, as_json
         chars = {c: json.dumps(c)[1:-1] for c in set(text)}
         if any(c != shown for c, shown in chars.items()):
             spans += _pattern_spans(text, closed, secrets, chars)
+            if '"' in chars and ("\n" in chars or "\r" in chars):  # a quoted value of many lines
+                spans += _pattern_spans(text, closed, secrets, {**chars, '"': '"'})
     merged: List[Tuple[int, int, str]] = []
     for start, end, category in sorted(spans):
         if merged and start < merged[-1][1]:
@@ -327,12 +330,12 @@ def _redact_value(
         return _redact_string(value, *args)
     if isinstance(value, dict):
         out: Dict[Any, Any] = {}
+        counts: Dict[Any, int] = {}
         for key, item in value.items():
             name = base = _redact_string(key, *args)
-            count = 1
             while name != key and (name in value or name in out):  # keep every entry
-                count += 1
-                name = f"{base} ({count})"
+                counts[base] = counts.get(base, 1) + 1
+                name = f"{base} ({counts[base]})"
             out[name] = (
                 mapper.get("secret", str(item)) if _is_secret_field(key, item)
                 else _redact_value(item, *args)

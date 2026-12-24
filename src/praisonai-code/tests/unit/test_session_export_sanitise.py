@@ -452,3 +452,21 @@ def test_long_quoted_values_are_scanned_in_linear_time(unit):
     for as_json in (False, True):
         redact_transcript({"content": "token='pass " + unit * 50_000}, as_json=as_json)
     assert time.process_time() - start < 10  # generous; well under a second
+
+
+@pytest.mark.parametrize("text, shown", [
+    ("password=hunter2!\nPublic notice", "[redacted:secret:1]\nPublic notice"),
+    ('password="correct horse\nbattery staple" done', "[redacted:secret:1] done"),
+    ("password='correct horse\nbattery staple' done", "[redacted:secret:1] done"),
+    ("api_key=(\nhunter2secret9\n) done", "[redacted:secret:1]\n) done"),
+    ("api_key: >-\nhunter2secret9\ndone", "[redacted:secret:1]\ndone"),
+    ('password: "short",\nname: "Public notice"', 'password: "short",\nname: "Public notice"'),
+])
+def test_a_json_export_masks_a_value_and_not_the_next_line(text, shown):
+    assert redact_transcript({"m": text}, as_json=True) == {"m": shown}
+
+
+def test_many_keys_with_one_masked_name_are_all_kept():
+    keys = [" ".join("samplevalue" if n >> i & 1 else "[redacted:secret:1]" for i in range(10)) for n in range(1024)]
+    out = redact_transcript({"m": {key: key.count("sample") for key in keys}}, extra_secrets=["samplevalue"])
+    assert len(out["m"]) == 1024 and "samplevalue" not in str(out)
