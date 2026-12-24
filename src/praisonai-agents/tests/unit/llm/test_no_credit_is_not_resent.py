@@ -17,17 +17,21 @@ NO_CREDIT = {"code": "credit_balance_exhausted", "type": "insufficient_quota", "
 RATE_LIMITED = {"code": "rate_limit_exceeded", "type": "requests", "param": None, "message": "Rate limit reached."}
 
 
+NOT_FOUND = {"code": None, "type": "invalid_request_error", "param": None, "message": "Invalid URL (POST /v1/responses)"}
+
+
 def _error(body):
+    kind, status = (openai.NotFoundError, 404) if body is NOT_FOUND else (openai.RateLimitError, 429)
     request = httpx.Request("POST", "https://api.openai.com/v1/responses")
-    return openai.RateLimitError(body["message"], response=httpx.Response(429, request=request), body=body)
+    return kind(body["message"], response=httpx.Response(status, request=request), body=body)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["sync", "async", "sync_stream", "async_stream"])
-@pytest.mark.parametrize("body,expected", [(NO_CREDIT, ["responses"]), (RATE_LIMITED, ["responses", "chat"])])
+@pytest.mark.parametrize("body,expected", [
+    (NO_CREDIT, ["responses"]), (RATE_LIMITED, ["responses", "chat"]), (NOT_FOUND, ["responses", "chat"])])
 async def test_no_credit_is_not_sent_to_chat_completions(mode, body, expected, monkeypatch):
-    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setattr(OpenAIClient, "_use_responses_api", lambda self, model: True)
     calls = []
 
     def refuse(endpoint):
@@ -44,8 +48,9 @@ async def test_no_credit_is_not_sent_to_chat_completions(mode, body, expected, m
     client = OpenAIClient(api_key="sk-test-not-real")
     client._sync_client = client._async_client = fake
     messages = [{"role": "user", "content": "hi"}]
-    # The stream helpers log a provider error and return None; the plain calls raise it.
-    with nullcontext() if mode.endswith("stream") else pytest.raises(openai.RateLimitError):
+    # The stream helpers log a rate limit and return None; every other case raises.
+    quiet = mode.endswith("stream") and body is RATE_LIMITED
+    with nullcontext() if quiet else pytest.raises(openai.APIStatusError):
         if mode == "sync":
             client.create_completion(messages, model="gpt-5.4-nano")
         elif mode == "async":

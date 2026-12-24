@@ -2026,9 +2026,10 @@ class OpenAIClient:
             return final_response
             
         except Exception as e:
-            from .error_classifier import _is_fatal_model_error
+            from .error_classifier import _is_billing_error, _is_fatal_model_error
             from .llm import LLMResponseError
-            if isinstance(e, LLMResponseError) or response_failed(raw) or _is_fatal_model_error(e):
+            if (isinstance(e, LLMResponseError) or response_failed(raw)
+                    or _is_fatal_model_error(e) or _is_billing_error(e)):
                 raise
             self.logger.error(f"Error in stream processing: {redact_outbound(str(e))}")
             return None
@@ -2325,9 +2326,10 @@ class OpenAIClient:
         except InterruptedError:
             raise
         except Exception as e:
-            from .error_classifier import _is_fatal_model_error
+            from .error_classifier import _is_billing_error, _is_fatal_model_error
             from .llm import LLMResponseError
-            if isinstance(e, LLMResponseError) or response_failed(raw) or _is_fatal_model_error(e):
+            if (isinstance(e, LLMResponseError) or response_failed(raw)
+                    or _is_fatal_model_error(e) or _is_billing_error(e)):
                 raise
             self.logger.error(f"Error in async stream processing: {redact_outbound(str(e))}")
             return None

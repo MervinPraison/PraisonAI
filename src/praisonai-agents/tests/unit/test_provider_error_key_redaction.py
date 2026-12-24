@@ -215,3 +215,29 @@ async def test_stream_auth_error_logs_redact_key(monkeypatch, caplog, use_async)
     assert "invalid_api_key" in logged
     assert "falling back" not in logged
     _assert_no_key(logged)
+
+
+def test_start_stream_auth_error_logs_redact_key(monkeypatch, caplog):
+    from praisonaiagents import Agent
+
+    def _raise(**kwargs):
+        raise RuntimeError(_BODY)
+
+    async def _araise(**kwargs):
+        _raise()
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-not-a-real-key")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    agent = Agent(instructions="x", model="gpt-4o-mini", output="silent")
+    for name, create in (("_sync_client", _raise), ("_async_client", _araise)):
+        setattr(agent._openai_client, name, types.SimpleNamespace(
+            chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)),
+            responses=types.SimpleNamespace(create=create),
+        ))
+
+    caplog.set_level(logging.WARNING)
+    assert list(agent.start("ping", stream=True)) == []
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "OpenAI streaming error" in logged and "invalid_api_key" in logged
+    _assert_no_key(logged)
