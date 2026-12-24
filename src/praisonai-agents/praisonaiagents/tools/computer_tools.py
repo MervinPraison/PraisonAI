@@ -99,7 +99,7 @@ def _approve(
             force=True,
             interactive=False,
         )
-        return bool(decision.approved)
+        return decision.approved is True
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("Computer Use approval registry check errored: %s", exc)
         return False

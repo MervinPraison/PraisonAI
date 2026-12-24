@@ -66,6 +66,8 @@ pub struct LlmFailure {
     pub retry_after: Option<Duration>,
     /// Provider request ID, for support tickets.
     pub request_id: Option<String>,
+    /// The provider said that repeating the request is of no use.
+    pub(crate) no_retry: bool,
 }
 
 impl LlmFailure {
@@ -78,7 +80,14 @@ impl LlmFailure {
             code: None,
             retry_after: None,
             request_id: None,
+            no_retry: false,
         }
+    }
+
+    /// Whether sending the same request again can succeed: by the kind, unless
+    /// the provider said no.
+    pub(crate) fn is_retryable(&self) -> bool {
+        self.kind.is_retryable() && !self.no_retry
     }
 }
 
@@ -161,6 +170,23 @@ pub enum Error {
         if .0.has_effects() { TOOLS_HAD_RUN } else { "" }
     )]
     MaxIterations(Box<crate::agent::RunOutput>),
+
+    /// The run ended without an answer that matches its
+    /// [`OutputSchema`](crate::llm::OutputSchema): the model did not manage it
+    /// within its retries, the answer was cut off, a guardrail or hook replaced
+    /// it, or it does not fit the Rust type asked for.
+    #[error(
+        "Agent error: {problem}{}",
+        if .run.has_effects() { TOOLS_HAD_RUN } else { "" }
+    )]
+    InvalidOutput {
+        /// What is wrong with the answer.
+        problem: String,
+        /// What was done. See [`Error::partial_run`]. `content` is the last
+        /// answer, or empty if output guardrails or hooks on `AfterAgent` have
+        /// not accepted it.
+        run: Box<crate::agent::RunOutput>,
+    },
 
     /// An agent run failed, panicked or timed out after at least one of its tools
     /// had started, or its result could not be used. Running the prompt again can
@@ -298,14 +324,16 @@ impl Error {
         }
     }
 
-    /// What an agent run had done when it hit its iteration limit, or when it
-    /// failed after tools had started, looking through added context and through
+    /// What an agent run had done when it hit its iteration limit, when its
+    /// answer did not match its schema, or when it failed after tools had started, looking through added context and through
     /// a workflow in which one agent failed. For a workflow that failed outside
     /// an agent: the calls of all its agents, without the returned values.
     pub fn partial_run(&self) -> Option<&crate::agent::RunOutput> {
         match self {
             Self::AgentFailures(f) => Self::only_agent_failure(f)?.partial_run(),
-            Self::MaxIterations(run) | Self::RunInterrupted { run, .. } => Some(run),
+            Self::MaxIterations(run)
+            | Self::InvalidOutput { run, .. }
+            | Self::RunInterrupted { run, .. } => Some(run),
             Self::WithContext { source, .. } => source.partial_run(),
             _ => None,
         }
@@ -328,8 +356,8 @@ impl Error {
     /// Say which tools `run` had started before this error, so that nobody
     /// repeats the prompt, and with it their effects, unaware.
     pub(crate) fn after_run(self, run: crate::agent::RunOutput) -> Self {
-        // `MaxIterations` holds its run already.
-        let is_known = matches!(self, Self::MaxIterations(_));
+        // These hold their run already.
+        let is_known = matches!(self, Self::MaxIterations(_) | Self::InvalidOutput { .. });
         if is_known || !run.has_effects() {
             return self;
         }
@@ -354,7 +382,7 @@ impl Error {
     /// Whether repeating the same model call can succeed. Never true for a run
     /// that [had effects](Self::has_effects).
     pub fn is_retryable(&self) -> bool {
-        !self.has_effects() && self.llm_failure().is_some_and(|f| f.kind.is_retryable())
+        !self.has_effects() && self.llm_failure().is_some_and(LlmFailure::is_retryable)
     }
 
     /// Create an IO error from a string message
