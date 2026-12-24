@@ -42,6 +42,28 @@ def _stdin_is_terminal() -> bool:
     except (AttributeError, ValueError, OSError):
         return False
 
+
+# How long a prompt that takes only answers already sent waits for one.
+_READY_ANSWER_WAIT_SECONDS = 1.0
+
+
+def stdin_can_answer() -> bool:
+    """Whether a read from stdin will return: a terminal, piped input or its end.
+
+    False for an open pipe that stays silent. Windows cannot poll a pipe, so it
+    counts as answering there.
+    """
+    import select
+    import sys
+    if _stdin_is_terminal():
+        return True
+    if sys.stdin is None or _stdin_stalled.is_set():
+        return False
+    try:
+        return bool(select.select([sys.stdin], [], [], _READY_ANSWER_WAIT_SECONDS)[0])
+    except (OSError, ValueError, TypeError):  # Windows, or an object without a descriptor
+        return True
+
 # Lazy Rich imports (same pattern as old approval.py)
 _rich_console = None
 _rich_panel = None
@@ -202,7 +224,14 @@ class AutoApproveBackend:
         return ApprovalDecision(approved=True, reason="auto-approved", approver="system")
 
 class ConsoleBackend:
-    """Interactive Rich terminal prompt.  Default for CLI usage."""
+    """Interactive Rich terminal prompt.  Default for CLI usage.
+
+    With ``ready_answers_only``, a prompt without a terminal takes an answer that
+    was piped in and denies at once when stdin stays silent.
+    """
+
+    def __init__(self, ready_answers_only: bool = False):
+        self._ready_answers_only = ready_answers_only
 
     @staticmethod
     def _render_diff_markup(diff: str, max_lines: int = 40) -> str:
@@ -337,6 +366,9 @@ class ConsoleBackend:
         deadline = time.monotonic() + wait
         # Acquire before spawning. A queued prompt must never start after its deadline.
         if not _console_prompt_lock.acquire(timeout=wait):
+            return None
+        if self._ready_answers_only and not stdin_can_answer():
+            _console_prompt_lock.release()
             return None
         box: dict = {}
         finished = threading.Condition()

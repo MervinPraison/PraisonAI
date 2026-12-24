@@ -303,7 +303,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                     from praisonai_code.cli.features._approval_bridge import resolve_approval_config
 
                     # Use the same backend/mode precedence as direct CLI runs.
-                    return resolve_approval_config(
+                    approval = resolve_approval_config(
                         approval_config.get('backend') or 'console',
                         all_tools=approval_config.get('all_tools', approval_config.get('approve_all_tools', False)),
                         timeout=(
@@ -313,6 +313,9 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                         ),
                         permissions_config=permissions,
                     )
+                    if not approval_config.get('backend'):
+                        approval.backend.ready_answers_only = True
+                    return approval
                 # Otherwise map the wrapper approval dict onto the core
                 # ApprovalConfig fields. The wrapper spec carries extra keys
                 # (enabled, approve_all_tools, approve_level, guardrails,
@@ -343,6 +346,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 backend = InteractiveCLIApprovalBackend(
                     permissions_config=permissions
                 )
+                backend.ready_answers_only = True
                 return ApprovalConfig(
                     backend=backend,
                     permissions=permissions,
@@ -600,6 +604,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
     ):
         """Build agents and tasks from configuration."""
         from praisonaiagents import Agent as PraisonAgent, Task as PraisonTask
+        from .._approval_spec import attach_file_permissions
         from ._config_builder import build_agent_specs
 
         agents = {}
@@ -768,6 +773,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                         )
 
             agent = PraisonAgent(**agent_kwargs)
+            attach_file_permissions(agent, details, config)
             
             if agent_callback:
                 agent.step_callback = agent_callback

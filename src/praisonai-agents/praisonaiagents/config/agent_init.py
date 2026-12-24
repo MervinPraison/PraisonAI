@@ -855,6 +855,9 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
         all_tools = False
         timeout = 0
         permissions = None
+    if permission_mode is not None:  # accepts the same names as ``approval="<name>"``
+        from ..permissions.rules import PermissionMode
+        permission_mode = PermissionMode.resolve(permission_mode)
     return backend, all_tools, timeout, permissions, perm_deny, permission_mode
 
 

@@ -2091,7 +2091,10 @@ Your Role: {self.role}
         # ``deny`` rules then both hide tools from the advertised schema and
         # block them at call time (native + MCP, uniformly). Failures here are
         # non-fatal — the frozenset tier and call-time gate remain in effect.
-        if self._approval_permissions:
+        # Rules the user gave the whole process (``set_user_permissions``) apply
+        # to every agent, so they attach a manager even without a block.
+        from ..permissions.manager import get_user_permissions
+        if self._approval_permissions or get_user_permissions():
             try:
                 from ..permissions import PermissionManager, PermissionRule
                 if isinstance(self._approval_permissions, PermissionManager):
@@ -2110,7 +2113,7 @@ Your Role: {self.role}
                                 _mgr.add_rule(_rule)
                 self._permission_manager = _mgr
             except Exception as _e:
-                logging.getLogger(__name__).debug(
+                logging.getLogger(__name__).warning(
                     "Could not initialize PermissionManager from permissions config: %s", _e
                 )
 
@@ -2712,6 +2715,8 @@ Your Role: {self.role}
         # plugin tool as a caller-declared tool and disabling the plugin could
         # leave the clone with an executable stale capability.
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
+        from ..permissions.manager import attach_file_permissions
+        attach_file_permissions(clone, {}, {"permissions": getattr(self, "_file_permissions", None)})
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
         clone.user_id = self.user_id  # memory and knowledge are scoped to it
@@ -3547,9 +3552,9 @@ Summary:"""
         #   string to block or ``None`` to allow, and ``arguments`` is the
         #   possibly-guardrail-rewritten kwargs dict the tool must run with. The
         #   proxy uses the returned args so a sanitising guardrail's rewrite is
-        #   honoured (not discarded) exactly as on the direct path. BYPASS mode
-        #   skips the permission-deny gate, matching the direct contract, so a
-        #   call permitted directly is not rejected only in code mode. Only runs
+        #   honoured (not discarded) exactly as on the direct path. In BYPASS mode
+        #   only the user's own deny rules count, matching the direct contract, so
+        #   a call permitted directly is not rejected only in code mode. Only runs
         #   in the tool-capable modes.
         policy_hook = None
         if code_tools and code_execution_mode in _tool_capable:
@@ -3557,21 +3562,21 @@ Summary:"""
             from ..tools.path_safety import read_filter
 
             def policy_hook(name, arguments):
-                if not self._is_bypass_mode():
-                    deny = self._check_permission_manager_deny(name, arguments)
-                    if isinstance(deny, dict):
-                        return deny.get("error", "denied by permission policy"), arguments
-                    # A read that needs approval asks here too, as on the direct path.
-                    if self._permission_manager_read_action(name, arguments) == PermissionAction.ASK:
-                        decision = self._resolve_approval_decision(name, arguments, sticky=False)
-                        if decision.approved is not True:
-                            return (decision.reason or "approval denied") \
-                                + self._read_refusal_hint(name, arguments), arguments
-                        if decision.modified_args:
-                            arguments = decision.modified_args
-                            deny = self._check_permission_manager_deny(name, arguments)
-                            if isinstance(deny, dict):
-                                return deny.get("error"), arguments
+                deny = self._check_permission_manager_deny(name, arguments)
+                if isinstance(deny, dict):
+                    return deny.get("error", "denied by permission policy"), arguments
+                # A read that needs approval asks here too, as on the direct path.
+                if self._permission_manager_read_action(name, arguments) in (
+                        PermissionAction.ASK, PermissionAction.DENY):
+                    decision = self._resolve_approval_decision(name, arguments, sticky=False)
+                    if decision.approved is not True:
+                        return (decision.reason or "approval denied") \
+                            + self._read_refusal_hint(name, arguments), arguments
+                    if decision.modified_args:
+                        arguments = decision.modified_args
+                        deny = self._check_permission_manager_deny(name, arguments)
+                        if isinstance(deny, dict):
+                            return deny.get("error"), arguments
                 verdict = self._check_tool_policy_and_guardrails(name, arguments)
                 if isinstance(verdict, dict):
                     return verdict.get("error", "denied by policy"), arguments

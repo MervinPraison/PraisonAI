@@ -31,6 +31,7 @@ policy are unchanged. Unset → today's file-discovery behaviour is preserved.
 """
 
 import os
+import copy
 import json
 import difflib
 import hashlib
@@ -73,6 +74,11 @@ _MANAGED_CACHE_DIRNAME = "state"
 # safe default; plain ``http`` is permitted solely so an operator can point at an
 # explicit loopback dev server (validated separately below).
 _MANAGED_ALLOWED_SCHEMES = ("https", "http")
+
+
+# Data and warnings of each managed URL fetched in this process, so that a command
+# that resolves its config several times fetches it once.
+_managed_fetches: Dict[str, tuple] = {}
 
 
 def _is_safe_managed_url(url: str) -> bool:
@@ -479,6 +485,8 @@ class ConfigResolver:
         # Load the optional managed source once and split it into a
         # (non-policy defaults, enforced policy) pair. When no managed source is
         # configured both are empty and precedence is unchanged.
+        if force_refresh:
+            _managed_fetches.clear()
         managed = self._load_managed_config()
         managed_source = managed.get("_source") if managed else None
         managed_defaults, managed_policy = self._split_managed_config(managed)
@@ -836,7 +844,14 @@ class ConfigResolver:
         url = spec.get("url")
         if url:
             timeout = float(spec.get("timeout", 3.0))
-            url_data = self._fetch_managed_url(str(url), timeout)
+            if str(url) not in _managed_fetches:
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    fetched = self._fetch_managed_url(str(url), timeout)
+                _managed_fetches[str(url)] = fetched, [str(w.message) for w in caught]
+            url_data, messages = copy.deepcopy(_managed_fetches[str(url)])
+            for message in messages:
+                warnings.warn(message, UserWarning, stacklevel=2)
             if url_data:
                 merged = self._deep_merge(merged, url_data)
                 sources.append(str(url))

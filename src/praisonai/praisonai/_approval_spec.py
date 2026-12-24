@@ -147,3 +147,21 @@ class ApprovalSpec:
         if self.approve_tools is not None:
             result["approve_tools"] = self.approve_tools
         return result
+
+
+def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> None:
+    """Apply the permission rules a YAML file declares to ``agent``.
+
+    See :func:`praisonaiagents.permissions.manager.attach_file_permissions`.
+    Core releases without it keep reading ``approval.permissions`` only.
+    """
+    try:
+        from praisonaiagents.permissions.manager import attach_file_permissions as attach
+    except ImportError:
+        if (agent_config or {}).get("permissions") or file_config.get("permissions"):
+            import logging
+            logging.getLogger(__name__).warning(
+                "Upgrade praisonaiagents to apply the 'permissions' of this file to every agent."
+            )
+        return
+    attach(agent, agent_config, file_config)

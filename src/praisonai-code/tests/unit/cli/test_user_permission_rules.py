@@ -1,0 +1,185 @@
+"""Config and flag permission rules apply to every agent a CLI command builds."""
+
+import pytest
+from praisonaiagents.permissions.manager import get_user_permissions, set_user_permissions
+
+from praisonai_code.cli.features._approval_bridge import apply_user_permissions, resolve_run_approval
+
+
+@pytest.fixture(autouse=True)
+def _dirs(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("PRAISONAI_HOME", raising=False)
+    (tmp_path / "home" / ".praisonai").mkdir(parents=True)
+    (tmp_path / "work" / ".praisonai").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path / "work")
+    previous = set_user_permissions(None)
+    yield
+    set_user_permissions(previous)
+
+
+def _config(tmp_path, where, text):
+    (tmp_path / where / ".praisonai" / "config.yaml").write_text("permissions:\n" + text)
+
+
+def test_flags_are_layered_over_the_user_config(tmp_path):
+    _config(tmp_path, "home", '  "read:*.txt": deny\n  "web:*": ask\n')
+    apply_user_permissions({"web:*": "allow"})
+    assert get_user_permissions() == {"read:*.txt": "deny", "web:*": "allow"}
+
+
+def test_project_config_may_restrict_but_not_allow(tmp_path):
+    _config(tmp_path, "work", '  "read:*.txt": deny\n  "bash:*": allow\n')
+    apply_user_permissions()
+    assert get_user_permissions() == {"read:*.txt": "deny"}
+
+
+def test_rules_last_for_one_command(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from praisonai_code.cli.app import app
+
+    _config(tmp_path, "home", '  "read:*.txt": deny\n')
+    seen = []
+    monkeypatch.setattr("praisonai_code.cli.commands.permissions.get_project_permissions_dir",
+                        lambda: seen.append(get_user_permissions()) or 1 / 0)
+    CliRunner().invoke(app, ["permissions", "list"])
+    assert seen == [{"read:*.txt": "deny"}] and get_user_permissions() == {}
+
+    CliRunner().invoke(app, ["run", "--deny", "read:*.md", "--approval", "unknown", "go"])
+    assert get_user_permissions() == {}
+
+
+@pytest.mark.parametrize("command, expected", [
+    ("permissions", [{"read:*.txt": "deny"}]),
+    ("version", [{}]),  # builds no agent, so the config (maybe remote) is not read
+])
+def test_root_callback_applies_config_rules(tmp_path, monkeypatch, command, expected):
+    import importlib
+
+    from typer.testing import CliRunner
+
+    from praisonai_code.cli.app import app
+
+    _config(tmp_path, "home", '  "read:*.txt": deny\n')
+    seen = []
+    module = importlib.import_module(f"praisonai_code.cli.commands.{command}")
+    entry = {"version": "get_output_controller", "permissions": "get_project_permissions_dir"}[command]
+    monkeypatch.setattr(module, entry, lambda: seen.append(get_user_permissions()) or 1 / 0)
+    CliRunner().invoke(app, [command] if command == "version" else [command, "list"])
+    assert seen == expected
+
+
+def test_run_loads_the_rules_once_with_its_flags(monkeypatch):
+    from typer.testing import CliRunner
+
+    from praisonai_code.cli.app import app
+
+    calls = []
+    monkeypatch.setattr("praisonai_code.cli.features._approval_bridge.apply_user_permissions",
+                        lambda rules, ctx: calls.append(rules) or 1 / 0)
+    CliRunner().invoke(app, ["run", "--deny", "read:*.txt", "go"])
+    assert calls == [{"read:*.txt": "deny"}]
+
+
+def test_run_approval_uses_a_console_backend_for_rules_alone(monkeypatch):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False, raising=False)
+    assert resolve_run_approval(None) is None
+    config = resolve_run_approval(None, permissions_config={"read:*.txt": "deny"})
+    assert config.permissions == {"read:*.txt": "deny"}
+    assert config.backend.non_interactive is True
+    auto = resolve_run_approval("auto", permissions_config={"read:*.txt": "deny"})
+    assert type(auto.backend).__name__ == "AutoApproveBackend" and auto.permissions
+
+
+@pytest.mark.parametrize("config, flags, target, action", [
+    ('  "bash:*": allow\n', {"bash:rm *": "deny"}, "bash:rm x", "deny"),
+    ('  "bash:*": ask\n', {"bash:rm *": "deny"}, "bash:rm x", "deny"),
+    ('  "bash:*": allow\n', {"bash:rm *": "ask"}, "bash:rm x", "ask"),
+    ('  "bash:rm *": allow\n', {"bash:*-f*": "deny"}, "bash:rm -f x", "deny"),
+    ("", {"bash:*": {"action": "allow"}, "bash:rm *": "deny"}, "bash:rm x", "deny"),
+    ("", {"read:*": "allow", "*": "ask"}, "read:x", "allow"),
+    ("", {"web:*": "allow", "bash:git *": "allow", "bash:*": "deny", "*": "allow"}, "bash:git x", "allow"),
+    ("", {"web:*": "allow", "bash:git *": "allow", "bash:*": "deny", "*": "allow"}, "bash:ls", "deny"),
+])
+def test_a_deny_or_ask_holds_next_to_a_broader_rule(tmp_path, config, flags, target, action):
+    from praisonaiagents.permissions import PermissionManager
+
+    if config:
+        _config(tmp_path, "home", config)
+    apply_user_permissions(flags)
+    assert PermissionManager(storage_dir=str(tmp_path / "store")).check(target).action.value == action
+
+
+def test_run_approval_without_a_stdin(monkeypatch):
+    monkeypatch.setattr("sys.stdin", None)
+    assert resolve_run_approval(None, permissions_config={"x": "ask"}).backend.non_interactive is True
+
+
+def test_core_without_process_rules_keeps_working(monkeypatch, caplog):
+    monkeypatch.delattr("praisonaiagents.permissions.manager.set_user_permissions")
+    apply_user_permissions()
+    assert not caplog.records
+    apply_user_permissions({"read:*.txt": "deny"})
+    assert "Upgrade praisonaiagents" in caplog.text
+
+
+@pytest.mark.parametrize("text", ["agent:\n", "output: json\n", "- a\n"])
+def test_a_malformed_config_is_reported_and_flags_still_apply(tmp_path, caplog, text):
+    (tmp_path / "home/.praisonai/config.yaml").write_text(text)
+    apply_user_permissions({"read:*.txt": "deny"})
+    assert get_user_permissions() == {"read:*.txt": "deny"}
+    assert "could not be loaded" in caplog.text
+
+
+def test_config_warnings_are_left_to_commands_that_use_the_config(tmp_path, recwarn):
+    (tmp_path / "home/.praisonai/config.yaml").write_text("unknown_key: 1\n")
+    apply_user_permissions()
+    assert not recwarn.list
+
+
+def test_managed_config_is_fetched_once_per_process(monkeypatch):
+    from praisonai_code.cli.configuration import resolver
+
+    fetched = []
+    monkeypatch.setattr(resolver, "_managed_fetches", {})
+    monkeypatch.setenv("PRAISONAI_MANAGED_CONFIG_URL", "https://config.example/m.yaml")
+    monkeypatch.setattr(resolver.ConfigResolver, "_fetch_managed_url",
+                        lambda self, url, timeout: fetched.append(url) or {"permissions": {"bash:x": "deny"}})
+    for _ in range(2):
+        apply_user_permissions()
+        assert get_user_permissions() == {"bash:x": "deny"}
+        assert resolver.ConfigResolver().resolve().permissions == {"bash:x": "deny"}
+    assert len(fetched) == 1
+    resolver.ConfigResolver().resolve(force_refresh=True)
+    assert len(fetched) == 2
+
+
+def test_a_refused_managed_url_is_still_reported_to_the_command(monkeypatch):
+    from praisonai_code.cli.configuration import resolver
+
+    monkeypatch.setattr(resolver, "_managed_fetches", {})
+    monkeypatch.setenv("PRAISONAI_MANAGED_CONFIG_URL", "file:///m.yaml")
+    apply_user_permissions()
+    with pytest.warns(UserWarning, match="unsafe managed config URL"):
+        resolver.ConfigResolver().resolve()
+
+
+@pytest.mark.parametrize("typed, approved", [("a\n", True), ("", False), ("x\n", False), ("d\n", False)])
+def test_prompt_of_a_rule_takes_a_piped_answer_without_waiting(monkeypatch, typed, approved):
+    import asyncio
+    import os
+
+    from praisonai_code.cli.approval_backend import InteractiveCLIApprovalBackend
+    from praisonaiagents.approval import ApprovalRequest
+
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, typed.encode())
+    backend = InteractiveCLIApprovalBackend()
+    backend.ready_answers_only = True
+    request = ApprovalRequest(tool_name="lookup", arguments={}, risk_level="low")
+    with os.fdopen(read_fd) as stdin:
+        monkeypatch.setattr("sys.stdin", stdin)  # the pipe stays open while the prompt runs
+        decision = asyncio.run(asyncio.wait_for(backend.request_approval(request), 10))
+        os.close(write_fd)
+    assert decision.approved is approved

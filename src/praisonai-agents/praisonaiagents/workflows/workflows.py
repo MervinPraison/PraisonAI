@@ -2524,6 +2524,7 @@ class AgentFlow:
                             caching=self.caching,  # Propagate caching config
                             hooks=self.hooks,  # Propagate hooks/callbacks
                         )
+                        self._attach_file_permissions(temp_agent)
                         # An action-only step builds its agent here, after the
                         # run's initial attach(). Bind it to the shared sandbox
                         # too, so its shell/file tools land in the same instance
@@ -3210,6 +3211,11 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             logger.error(f"Planning failed: {e}")
             return None
     
+    def _attach_file_permissions(self, agent: Any) -> None:
+        """Apply the ``permissions`` of the workflow's YAML file to ``agent``."""
+        from ..permissions.manager import attach_file_permissions
+        attach_file_permissions(agent, {}, {"permissions": getattr(self, "_file_permissions", None)})
+
     def _step_output_kwargs(self, step: 'Task') -> Dict[str, Any]:
         output_json, output_pydantic = _step_output_schema(step)
         if isinstance(output_pydantic, str):
@@ -3754,6 +3760,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                     caching=self.caching,  # Propagate caching config
                     hooks=self.hooks,  # Propagate hooks/callbacks
                 )
+                self._attach_file_permissions(temp_agent)
                 action = normalized.action
                 action = _substitute_action_variables(action, all_variables, previous_output, input)
                 if validation_feedback:

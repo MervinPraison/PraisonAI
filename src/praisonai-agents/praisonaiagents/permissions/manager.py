@@ -5,6 +5,7 @@ Manages permission rules, persistent approvals, and integrates
 with doom loop detection.
 """
 
+import copy
 import fnmatch
 import json
 import re
@@ -38,6 +39,59 @@ def is_secret_path(path: "str | os.PathLike[str]") -> bool:
     if any(fnmatch.fnmatch(basename, p) for p in PermissionManager._SECRET_ALLOW_PATTERNS):
         return False
     return any(fnmatch.fnmatch(basename, p) for p in PermissionManager._SECRET_PATTERNS)
+
+
+#: Rules the user gave this process (command-line flags, config file). Every
+#: manager checks them next to its own rules. Empty unless a host sets them.
+_user_config: Dict[str, Any] = {}
+
+
+def set_user_permissions(permissions_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Set the pattern->action rules that apply to every agent in this process.
+
+    Returns the previous rules so a host can restore them.
+    """
+    global _user_config
+    previous, _user_config = _user_config, dict(permissions_config or {})
+    return previous
+
+
+def get_user_permissions() -> Dict[str, Any]:
+    """Return the rules set with :func:`set_user_permissions`."""
+    return dict(_user_config)
+
+
+def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> None:
+    """Apply the permission rules an agents or workflow YAML file declares to ``agent``.
+
+    Reads the agent's ``approval.permissions`` and ``permissions``, then the
+    file's top-level ``permissions``; the first rule for a pattern counts. A
+    pattern the user set for this process keeps the user's action. Only rules
+    are added: the agent's approval backend and default denials stay as they are.
+    """
+    agent_config = agent_config if isinstance(agent_config, dict) else {}
+    approval = agent_config.get("approval")
+    rules: Dict[str, Any] = {}
+    for block in (approval.get("permissions") if isinstance(approval, dict) else None,
+                  agent_config.get("permissions"), file_config.get("permissions")):
+        if not block:
+            continue
+        if not isinstance(block, dict):
+            raise ValueError("'permissions' must map patterns to allow, deny or ask, "
+                             f"got {type(block).__name__}")
+        rules.update({p: a for p, a in block.items() if p not in rules and p not in _user_config})
+    if not rules:
+        return
+    manager = getattr(agent, "_permission_manager", None)
+    if manager is None:
+        manager = agent._permission_manager = PermissionManager(
+            agent_name=getattr(agent, "name", None), workspace_root=os.getcwd()
+        )
+    # Above rules from the command line, so a catch-all there cannot hide these.
+    known = set(manager._declared_ids)
+    manager.load_rules_from_config(rules, priority_base=60)
+    manager._host_ids |= manager._declared_ids - known
+    agent._file_permissions = rules  # for ``clone_for_channel``
 
 
 class PermissionManager:
@@ -100,11 +154,19 @@ class PermissionManager:
         )
         
         self._rules: List[PermissionRule] = []
+        self._declared_ids: set = set()  # rules from config, not saved by the user
+        self._user_rules: List[PermissionRule] = []
+        self._host_ids: set = set()  # rules of the user or a YAML file, not Python code
         self._rules_unavailable = False
         self._approvals: List[PersistentApproval] = []
         self._doom_detector = DoomLoopDetector()
         self._lock = threading.RLock()
         
+        if _user_config:
+            self.load_rules_from_config(_user_config)
+            self._user_rules, self._rules = self._rules, []
+            self._host_ids.update(r.id for r in self._user_rules)
+
         # Ensure storage directory exists
         os.makedirs(self.storage_dir, exist_ok=True)
         
@@ -525,11 +587,63 @@ class PermissionManager:
         # External path was explicitly pre-authorised; honour the file rule.
         return file_res
 
+    def _user_rule(
+        self, agent: Optional[str], applies: Callable[[PermissionRule], bool]
+    ) -> Optional[PermissionRule]:
+        """The user's rule that decides.
+
+        The first applicable one, unless a later one is stricter and not just a
+        broader pattern around it (``bash:git *`` allow, then ``bash:*`` deny).
+        """
+        strictness = (PermissionAction.ALLOW, PermissionAction.ASK, PermissionAction.DENY).index
+        found = None
+        for rule in self._user_rules:
+            if rule.agent_name and agent and rule.agent_name != agent or not applies(rule):
+                continue
+            if found is None or rule.priority == found.priority and not rule.is_regex \
+                    and strictness(rule.action) > strictness(found.action) \
+                    and not fnmatch.fnmatch(found.pattern, rule.pattern):
+                found = rule
+        return found
+
+    def _user_denies(self, agent: Optional[str], applies: Callable[[PermissionRule], bool]) -> bool:
+        """Whether a ``deny`` of the user decides, which no saved approval lifts."""
+        rule = self._user_rule(agent, applies)
+        return rule is not None and rule.action == PermissionAction.DENY
+
+    def user_rules_only(self) -> "PermissionManager":
+        """A copy with the user's rules alone, without own rules and saved approvals."""
+        view = copy.copy(self)
+        view._rules, view._approvals, view._rules_unavailable = [], [], False
+        return view
+
+    def _first_rule(
+        self, agent: Optional[str], applies: Callable[[PermissionRule], bool], settled=()
+    ) -> Optional[PermissionRule]:
+        """First applicable rule, the stricter of this manager's and the user's.
+
+        A rule the user saved ("always allow") still answers a user ``ask``. Of
+        two ``ask`` rules, one that is not in *settled* counts.
+        """
+        user = self._user_rule(agent, applies)
+        own = next((r for r in self._rules
+                    if not (r.agent_name and agent and r.agent_name != agent) and applies(r)), None)
+        if user is None or own is None:
+            return user or own
+        if user.action == PermissionAction.DENY or own.action == PermissionAction.ALLOW and (
+            user.action == PermissionAction.ALLOW or own.id in self._declared_ids
+        ):
+            return user
+        if user.action == PermissionAction.ASK and own in settled:
+            return user
+        return own
+
     def _check_flat(self, target: str, agent: Optional[str]) -> PermissionResult:
         """Legacy flat matching against approvals and rules for a target."""
         with self._lock:
             # Check persistent approvals first
-            for approval in list(self._approvals):
+            user_denies = self._user_denies(agent, lambda rule: rule.matches(target))
+            for approval in [] if user_denies else list(self._approvals):
                 if approval.matches(target, agent):
                     result = PermissionResult(
                         action=PermissionAction.ALLOW if approval.approved else PermissionAction.DENY,
@@ -544,17 +658,14 @@ class PermissionManager:
                     return result
             
             # Check rules
-            for rule in self._rules:
-                if rule.agent_name and agent and rule.agent_name != agent:
-                    continue
-                
-                if rule.matches(target):
-                    return PermissionResult(
-                        action=rule.action,
-                        rule=rule,
-                        target=target,
-                        reason=rule.description or f"Matched rule: {rule.pattern}",
-                    )
+            rule = self._first_rule(agent, lambda rule: rule.matches(target))
+            if rule is not None:
+                return PermissionResult(
+                    action=rule.action,
+                    rule=rule,
+                    target=target,
+                    reason=rule.description or f"Matched rule: {rule.pattern}",
+                )
         
         # Default: ask
         return PermissionResult(
@@ -822,6 +933,16 @@ class PermissionManager:
                 best = result.action
         return best
 
+    def host_rule_asks(self, tool_name: str, agent_name: Optional[str] = None) -> bool:
+        """Whether an ``ask`` rule of the user or a YAML file gates *tool_name*.
+
+        Such a prompt does not wait on a silent stdin; one from a rule set in
+        Python code does.
+        """
+        rules = [self._preview(target, agent_name).rule for target in (tool_name, f"tool:{tool_name}")]
+        asks = [r.id in self._host_ids for r in rules if r and r.action == PermissionAction.ASK]
+        return bool(asks) and all(asks)
+
     def resolve_read_action(
         self,
         paths: List[str],
@@ -916,7 +1037,8 @@ class PermissionManager:
         # match none, which spares them the rule by rule evaluation.
         with self._lock:
             refusing: list = [a for a in self._approvals if not a.approved]
-            refusing += [r for r in self._rules if r.action != PermissionAction.ALLOW]
+            refusing += [r for r in self._user_rules + self._rules
+                         if r.action != PermissionAction.ALLOW]
         refusing += [self._resolve_rule_directory(item) for item in refusing]
         may_refuse = re.compile("|".join(
             fnmatch.translate(os.path.normcase(item.pattern)) for item in refusing) or "(?!)").match
@@ -949,7 +1071,7 @@ class PermissionManager:
 
         Rules about other tools only (``bash:git *``) leave reads as they are.
         """
-        for rule in self._rules:
+        for rule in self._user_rules + self._rules:
             if not rule.enabled or (rule.agent_name and agent and rule.agent_name != agent):
                 continue
             for pattern in rule.pattern.split("|") if rule.is_regex else [rule.pattern]:
@@ -1014,29 +1136,37 @@ class PermissionManager:
             resolved = item if allows else self._resolve_rule_directory(item)
             return resolved is not item and any(resolved.matches(t, *args) for t in targets)
 
-        for approval in self._approvals:
+        asks: list = []
+
+        def _applies(rule):
+            allows = rule.action == PermissionAction.ALLOW
+            # Rules that name the tool itself (``*``, ``tool:*``) were already
+            # weighed against other tool-name rules by the caller.
+            if not allows and any(rule.matches(t) for t in call_targets):
+                return False
+            if secret and allows and not self._is_specific_secret_allow(rule):
+                return False
+            hit = _hit(rule, allows)
+            if hit and rule.action == PermissionAction.ASK:
+                asks.append(rule)
+            return hit
+
+        for approval in [] if self._user_denies(agent, _applies) else self._approvals:
             if settled is not None and approval.approved and approval.scope == "once":
                 continue
             if _hit(approval, approval.approved, agent):
                 if approval.scope == "once":
                     used.append(approval)
                 return PermissionAction.ALLOW if approval.approved else PermissionAction.DENY
-        for rule in self._rules:
-            if rule.agent_name and agent and rule.agent_name != agent:
-                continue
-            allows = rule.action == PermissionAction.ALLOW
-            # Rules that name the tool itself (``*``, ``tool:*``) were already
-            # weighed against other tool-name rules by the caller.
-            if not allows and any(rule.matches(t) for t in call_targets):
-                continue
-            if secret and allows and not self._is_specific_secret_allow(rule):
-                continue
-            if _hit(rule, allows):
-                if settled and rule in settled and not secret:
-                    return PermissionAction.ALLOW
-                if rule.action == PermissionAction.ASK:
-                    used.append(rule)
-                return rule.action
+
+        settled = settled or ()
+        rule = self._first_rule(agent, _applies, settled)
+        if rule is not None:
+            if rule in settled and not secret:
+                return PermissionAction.ALLOW
+            if rule.action == PermissionAction.ASK:
+                used.extend(asks)
+            return rule.action
         return PermissionAction.ASK if secret and ask_secrets else None
 
     @staticmethod
@@ -1307,6 +1437,8 @@ class PermissionManager:
                     continue
                     
                 incoming_rules.append(rule)
+            if not persist:
+                self._declared_ids.update(r.id for r in incoming_rules)
             
             # Remove existing rules with same pattern to avoid duplicates
             # (pattern, agent_name, is_regex) uniquely identifies a rule for matching

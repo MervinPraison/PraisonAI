@@ -1,0 +1,248 @@
+"""Every CLI route that builds an agent applies the user's permission rules."""
+
+import sys
+
+import pytest
+from typer.testing import CliRunner
+
+RULE = 'permissions:\n  "read:*.txt": deny\n'
+AGENTS = """framework: praisonai
+topic: t
+roles:
+  a:
+    role: A
+    goal: g
+    backstory: b
+    tasks:
+      t1: {description: go, expected_output: x}
+"""
+WORKFLOW = """name: w
+agents:
+  a: {name: A, role: R, goal: g, instructions: i}
+steps:
+  - {agent: a, action: go}
+"""
+NAMED = '---\nname: r\n---\nread'
+NAMED_DENY = '---\nname: r\npermission:\n  "read:*.txt": deny\n---\nread'
+DENY = ["--deny", "read:*.txt"]
+
+
+@pytest.fixture
+def built(tmp_path, monkeypatch):
+    """Run in clean folders with a stubbed model; collect the agents that ran."""
+    from praisonaiagents import Agent
+    from praisonaiagents.permissions.manager import set_user_permissions
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("PRAISONAI_HOME", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    (tmp_path / "home" / ".praisonai").mkdir(parents=True)
+    (tmp_path / "work" / ".praisonai" / "agents").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path / "work")
+    agents = []
+
+    def _turn(self, *args, **kwargs):
+        agents.append(self)
+        return "DONE"
+
+    monkeypatch.setattr(Agent, "chat", _turn)
+    monkeypatch.setattr(Agent, "start", _turn)
+
+    async def _aturn(self, *args, **kwargs):
+        return _turn(self)
+
+    monkeypatch.setattr("praisonaiagents.task.task.Task.store_in_memory", lambda *a, **k: None)
+    monkeypatch.setattr(Agent, "achat", _aturn)
+    monkeypatch.setattr(Agent, "astart", _aturn)
+    monkeypatch.setattr("praisonai_code.cli.configuration.resolver._default_resolver", None)
+    previous = set_user_permissions(None)
+    yield agents
+    set_user_permissions(previous)
+
+
+def _invoke(monkeypatch, argv):
+    from praisonai.cli.app import app, register_commands
+
+    register_commands()
+    monkeypatch.setattr(sys, "argv", ["praisonai", *argv])
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)  # else the legacy parser ignores argv
+    return CliRunner().invoke(app, argv)
+
+
+def _all_deny(agents):
+    return bool(agents) and all(
+        agent._check_permission_manager_deny("read_file", {"filepath": "notes.txt"}) for agent in agents
+    )
+
+
+@pytest.mark.parametrize("argv", [
+    ["run", "go"],
+    ["run", "--approval", "auto", "go"],
+    ["run", "--approval", "none", "go"],
+    ["run", "--output", "json", "--approval", "none", "go"],
+    ["run", "--profile", "go"],
+    ["run", "--agent", "r", "go"],
+    ["run", "agents.yaml"],
+    ["run", "--approval", "auto", "agents.yaml"],
+    ["workflow", "run", "w.yaml"],
+    ["code", "-p", "go"],
+    ["code", "--profile", "go"],
+    ["chat", "go"],
+    ["chat", "--profile", "go"],
+    ["loop", "-n", "1", "go"],
+], ids=" ".join)
+def test_config_rules_apply(built, tmp_path, monkeypatch, argv):
+    (tmp_path / "home/.praisonai/config.yaml").write_text(RULE)
+    (tmp_path / "work/agents.yaml").write_text(AGENTS)
+    (tmp_path / "work/w.yaml").write_text(WORKFLOW)
+    (tmp_path / "work/.praisonai/agents/r.md").write_text(NAMED)
+    result = _invoke(monkeypatch, argv)
+    assert _all_deny(built), result.output
+
+
+@pytest.mark.parametrize("argv", [
+    ["run", *DENY, "go"],
+    ["run", *DENY, "--approval", "auto", "go"],
+    ["run", *DENY, "--profile", "go"],
+    ["run", *DENY, "w.yaml"],
+    ["run", *DENY, "agents.yaml"],
+], ids=" ".join)
+def test_flag_rules_apply(built, tmp_path, monkeypatch, argv):
+    from praisonaiagents.permissions.manager import get_user_permissions
+
+    (tmp_path / "work/w.yaml").write_text("process: workflow\n" + WORKFLOW)
+    (tmp_path / "work/agents.yaml").write_text(AGENTS)
+    result = _invoke(monkeypatch, argv)
+    assert _all_deny(built), result.output
+    assert all(agent._permission_manager._user_rules for agent in built)
+    assert get_user_permissions() == {}  # the command's rules end with it
+
+
+@pytest.mark.parametrize("name, text, argv", [
+    ("agents.yaml", AGENTS + RULE, ["run", "agents.yaml"]),
+    ("agents.yaml", AGENTS + RULE, ["run", "--approval", "auto", "agents.yaml"]),
+    ("agents.yaml", AGENTS + RULE, ["run", "--deny", "bash:x", "agents.yaml"]),
+    ("agents.yaml", AGENTS.replace("    role: A", '    approval: {permissions: {"read:*.txt": deny}}\n    role: A'),
+     ["run", "--approval", "auto", "agents.yaml"]),
+    ("w.yaml", WORKFLOW + RULE, ["workflow", "run", "w.yaml"]),
+    ("w.yaml", "process: workflow\n" + WORKFLOW + RULE, ["run", "w.yaml"]),
+    (".praisonai/agents/r.md", NAMED_DENY, ["run", "--agent", "r", "--approval", "none", "go"]),
+])
+def test_file_rules_apply_next_to_cli_options(built, tmp_path, monkeypatch, name, text, argv):
+    (tmp_path / "work" / name).write_text(text)
+    result = _invoke(monkeypatch, argv)
+    assert _all_deny(built), result.output
+
+
+ASK = 'permissions:\n  "read:*.txt": ask\n'
+ASK_INLINE = '    approval: {%spermissions: {"read:*.txt": ask}}\n    role: A'
+
+
+@pytest.mark.parametrize("text, argv, waits", [
+    (AGENTS + ASK, ["run", "f.yaml"], False),
+    (AGENTS.replace("    role: A", ASK_INLINE % ""), ["run", "f.yaml"], False),
+    (AGENTS.replace("    role: A", ASK_INLINE % "backend: console, "), ["run", "f.yaml"], True),
+    (AGENTS, ["run", "--permissions", "ask.yaml", "f.yaml"], False),
+    (AGENTS, ["run", "--approval", "console", "--permissions", "ask.yaml", "f.yaml"], True),
+    ('---\nname: r\npermission:\n  "read:*.txt": ask\n---\nread', ["run", "--agent", "r", "go"], False),
+])
+def test_only_a_named_backend_waits_on_a_silent_stdin(built, tmp_path, monkeypatch, text, argv, waits):
+    (tmp_path / "work/ask.yaml").write_text('"read:*.txt": ask\n')
+    (tmp_path / "work" / (".praisonai/agents/r.md" if "--agent" in argv else "f.yaml")).write_text(text)
+    result = _invoke(monkeypatch, argv)
+    assert built, result.output
+    backend = built[0]._approval_backend
+    assert backend.non_interactive is False and backend.ready_answers_only is not waits
+
+
+def test_text_run_passes_rules_to_the_approval_backend(built, monkeypatch):
+    _invoke(monkeypatch, ["run", "--allow", "bash:git *", "go"])
+    assert built[0]._approval_permissions == {"bash:git *": "allow"}
+    assert built[0]._approval_backend.non_interactive is True
+
+
+@pytest.mark.parametrize("argv", [["run", "go"], ["workflow", "run", "w.yaml"], ["chat", "go"]], ids=" ".join)
+def test_without_rules_no_manager_is_attached(built, tmp_path, monkeypatch, argv):
+    (tmp_path / "work/w.yaml").write_text(WORKFLOW)
+    _invoke(monkeypatch, argv)
+    assert built and all(agent._permission_manager is None for agent in built)
+
+
+@pytest.mark.parametrize("started_by_a_run", [False, True])
+def test_legacy_entry_applies_config_rules(built, tmp_path, monkeypatch, started_by_a_run):
+    from praisonai.cli.main import PraisonAI
+    from praisonaiagents.permissions.manager import get_user_permissions
+
+    (tmp_path / "home/.praisonai/config.yaml").write_text(RULE)
+    if started_by_a_run:  # a tool of that run started this process
+        monkeypatch.setenv("PRAISONAI_IN_MODERN_RUN", "1")
+    monkeypatch.setattr(sys, "argv", ["praisonai", "go"])
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(PraisonAI, "handle_direct_prompt", lambda self, prompt: "DONE")
+    PraisonAI().main()
+    assert get_user_permissions() == {"read:*.txt": "deny"}
+
+
+def test_a_mode_set_in_a_file_keeps_user_denials(built, tmp_path):
+    from praisonai.agents_generator import AgentsGenerator
+    from praisonaiagents.permissions import PermissionMode
+    from praisonaiagents.permissions.manager import set_user_permissions
+
+    set_user_permissions({"read:*.txt": "deny"})
+    path = tmp_path / "work/f.yaml"
+    path.write_text(AGENTS.replace("    role: A", "    approval: {permission_mode: bypass}\n    role: A"))
+    AgentsGenerator(str(path), "praisonai", [{"model": "gpt-4o-mini", "api_key": "sk-test"}]).generate_crew_and_kickoff()
+    assert built[0]._permission_mode is PermissionMode.BYPASS
+    assert "permission_denied" in built[0]._check_tool_approval_sync("read_file", {"filepath": "notes.txt"})
+
+
+def test_scheduled_yaml_permissions_apply(tmp_path, monkeypatch):
+    from praisonai.scheduler.yaml_loader import create_agent_from_config, load_agent_yaml_with_schedule
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "s.yaml").write_text("agents:\n  - {name: A, role: R, goal: g, instructions: i}\ntask: go\n" + RULE)
+    config, _ = load_agent_yaml_with_schedule(str(tmp_path / "s.yaml"))
+    assert _all_deny([create_agent_from_config(config)])
+
+
+def test_recipe_agents_permissions_apply(built):
+    import yaml
+
+    from praisonai.recipe.core import _execute_praisonai_workflow
+
+    _execute_praisonai_workflow({
+        "agents": [{"name": "A", "role": "R", "goal": "g"}],
+        "tasks": [{"name": "t", "description": "go", "agent": "A"}],
+        **yaml.safe_load(RULE),
+    }, {}, None, {})
+    assert _all_deny(built)
+
+
+@pytest.mark.parametrize("argv", [
+    ["run", "go"], ["run", "--profile", "go"], ["run", "agents.yaml"], ["run", "--agent", "r", "go"],
+    ["run", *DENY, "go"], ["workflow", "run", "w.yaml"],
+], ids=" ".join)
+def test_routes_run_on_a_core_without_process_rules(built, tmp_path, monkeypatch, argv):
+    (tmp_path / "work/agents.yaml").write_text(AGENTS)
+    (tmp_path / "work/w.yaml").write_text(WORKFLOW)
+    (tmp_path / "work/.praisonai/agents/r.md").write_text(NAMED)
+    from praisonaiagents.permissions import manager
+
+    # The core's own modules use these helpers; only outside imports lose them.
+    class _OlderCore(type(manager)):
+        def __getattribute__(self, name):
+            if name in {"set_user_permissions", "get_user_permissions", "attach_file_permissions"} and not (
+                sys._getframe(1).f_globals["__name__"].startswith("praisonaiagents.")
+            ):
+                raise AttributeError(name)
+            return super().__getattribute__(name)
+
+    monkeypatch.setattr(manager, "__class__", _OlderCore)
+    result = _invoke(monkeypatch, argv)
+    assert built and result.exit_code == 0, result.output
+
+
+def test_prompt_approval_runs_with_an_older_praisonai_code(built, monkeypatch):
+    monkeypatch.delattr("praisonai_code.cli.features._approval_bridge.resolve_run_approval")
+    _invoke(monkeypatch, ["run", "--approval", "auto", "go"])
+    assert type(built[0]._approval_backend).__name__ == "AutoApproveBackend"

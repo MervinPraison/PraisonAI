@@ -295,6 +295,9 @@ class YAMLWorkflowParser:
             # Convert roles format to agents format
             agents_data = self._convert_roles_to_agents(data['roles'])
         self._agents = self._parse_agents(agents_data)
+        from ..permissions.manager import attach_file_permissions
+        for agent_id, agent in self._agents.items():
+            attach_file_permissions(agent, agents_data[agent_id], data)
         
         # Parse callbacks
         callbacks_data = data.get('callbacks', {})
@@ -417,6 +420,8 @@ class YAMLWorkflowParser:
         
         # Store approved tools for auto-approval during workflow execution
         workflow.approve_tools = approve_tools
+        # Rules for the agents that action-only steps build while running
+        workflow._file_permissions = data.get('permissions')
         
         # Store workflow input (from 'input' or 'topic' field)
         # This is the default input passed to workflow.start() if no input is provided
@@ -486,6 +491,10 @@ class YAMLWorkflowParser:
 
             if isinstance(role_config.get('execution'), dict):
                 agent['execution'] = role_config['execution']
+
+            for key in ('approval', 'permissions'):
+                if key in role_config:
+                    agent[key] = role_config[key]
 
             agents[role_id] = agent
         

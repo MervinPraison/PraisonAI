@@ -1,0 +1,253 @@
+"""Rules a host sets for the whole process, and rules a YAML file declares."""
+
+import pytest
+
+from praisonaiagents import Agent
+from praisonaiagents.permissions import PermissionAction, PermissionManager, PermissionRule
+from praisonaiagents.permissions.manager import (
+    attach_file_permissions, get_user_permissions, set_user_permissions,
+)
+
+DENY_TXT = {"read:*.txt": "deny"}
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    previous = set_user_permissions(None)
+    yield
+    set_user_permissions(previous)
+
+
+def _denied(agent, path="notes.txt"):
+    return agent._check_permission_manager_deny("read_file", {"filepath": path}) is not None
+
+
+def _manager(tmp_path, rules=None):
+    manager = PermissionManager(storage_dir=str(tmp_path / "store"))
+    manager.load_rules_from_config(rules or {})
+    return manager
+
+
+@pytest.mark.parametrize("approval", [None, True, {"permissions": {"read:*": "allow"}}])
+def test_user_rules_hold_for_any_approval_value(approval):
+    set_user_permissions(DENY_TXT)
+    agent = Agent(instructions="x", approval=approval)
+    assert _denied(agent) and not _denied(agent, "notes.md")
+
+
+def test_no_user_rules_attach_no_manager():
+    assert Agent(instructions="x")._permission_manager is None
+
+
+def test_set_returns_previous_rules():
+    set_user_permissions(DENY_TXT)
+    assert set_user_permissions(None) == DENY_TXT
+    assert get_user_permissions() == {}
+
+
+@pytest.mark.parametrize("user, own, expected", [
+    ("deny", "allow", "deny"), ("allow", "deny", "deny"), ("ask", "allow", "ask"),
+    ("allow", "ask", "ask"), ("allow", "allow", "allow"),
+])
+def test_stricter_of_user_and_declared_rule_applies(tmp_path, user, own, expected):
+    set_user_permissions({"bash:git *": user})
+    assert _manager(tmp_path, {"bash:*": own}).check("bash:git status").action.value == expected
+
+
+def test_saved_allow_answers_a_user_ask_but_not_a_user_deny(tmp_path):
+    set_user_permissions({"web:*": "ask", "mail:*": "deny"})
+    manager = _manager(tmp_path)
+    for pattern in ("web:*", "mail:*"):
+        manager.add_rule(PermissionRule(pattern=pattern, action=PermissionAction.ALLOW))
+    assert manager.check("web:x").action == PermissionAction.ALLOW
+    assert manager.check("mail:x").action == PermissionAction.DENY
+
+
+def test_user_rules_are_not_listed_or_saved_as_own_rules(tmp_path):
+    set_user_permissions(DENY_TXT)
+    manager = _manager(tmp_path)
+    manager.save_rules()
+    set_user_permissions(None)
+    assert manager.get_rules() == [] and _manager(tmp_path).get_rules() == []
+
+
+def test_file_rules_keep_default_denials_and_yield_to_same_user_pattern():
+    default = Agent(instructions="x")
+    agent = Agent(instructions="x")
+    attach_file_permissions(agent, {"approval": {"permissions": DENY_TXT}}, {"permissions": {"read:*.md": "deny"}})
+    assert _denied(agent) and _denied(agent, "a.md")
+    assert agent._perm_deny == default._perm_deny
+
+    set_user_permissions({"read:*.txt": "allow"})
+    agent = Agent(instructions="x")
+    attach_file_permissions(agent, {}, {"permissions": DENY_TXT})
+    assert not _denied(agent)
+
+
+def test_file_rules_must_be_a_mapping():
+    with pytest.raises(ValueError, match="must map patterns"):
+        attach_file_permissions(Agent(instructions="x"), {}, {"permissions": ["read:*"]})
+
+
+@pytest.mark.parametrize("section", ["agents", "roles"])
+@pytest.mark.parametrize("level", ["file", "agent"])
+def test_workflow_yaml_permissions_reach_the_agents(section, level):
+    import yaml
+
+    from praisonaiagents.workflows import YAMLWorkflowParser
+
+    agent = {"role": "R", "goal": "g", "backstory": "b"}
+    data = {"name": "w", section: {"a": agent}, "steps": [{"agent": "a", "action": "go"}]}
+    if level == "file":
+        data["permissions"] = DENY_TXT
+    else:
+        agent["approval"] = {"permissions": DENY_TXT}
+    parser = YAMLWorkflowParser()
+    parser.parse_string(yaml.safe_dump(data))
+    assert _denied(parser._agents["a"])
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_workflow_yaml_permissions_reach_action_only_steps(nested, monkeypatch):
+    import yaml
+
+    from praisonaiagents.workflows import YAMLWorkflowParser
+
+    ran = []
+    monkeypatch.setattr(Agent, "chat", lambda self, *a, **k: ran.append(self) or "DONE")
+    step = {"name": "s", "action": "go"}
+    data = {"name": "w", "steps": [{"if": {"condition": "1 > 0", "then": [step]}} if nested else step], "permissions": DENY_TXT}
+    YAMLWorkflowParser().parse_string(yaml.safe_dump(data)).start("hi")
+    assert ran and all(_denied(agent) for agent in ran)
+
+
+def test_search_leaves_out_files_a_user_rule_refuses(tmp_path):
+    set_user_permissions({"read:*.log": "ask", "read:*.txt": "deny"})
+    allowed = _manager(tmp_path, {"read:src*": "ask"}).read_filter(["src"])
+    # The ``src`` ask rule was answered with the call; the user's own rules were not.
+    assert [f for f in ("src/a.py", "src/a.log", "src/a.txt") if allowed(f)] == ["src/a.py"]
+
+
+def test_search_keeps_files_of_an_answered_user_ask(tmp_path):
+    set_user_permissions({"read:src*": "ask"})
+    assert _manager(tmp_path).read_filter(["src"])("src/a.py")
+
+
+@pytest.fixture
+def pipe(monkeypatch):
+    """Point stdin at an open pipe; yields a writer."""
+    import os
+    import sys
+
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd) as stdin:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        yield lambda text: os.write(write_fd, text.encode())
+        os.close(write_fd)
+
+
+def _lookup(agent, is_async=False):
+    import asyncio
+
+    if is_async:
+        return str(asyncio.run(agent.execute_tool_async("lookup", {"q": "a"})))
+    return str(agent.execute_tool("lookup", {"q": "a"}))
+
+
+def _lookup_agent(source):
+    def lookup(q: str) -> str:
+        """Look up."""
+        return "VALUE"
+
+    rules = {"lookup": "ask"}
+    # A user rule about something else is in force in every case.
+    set_user_permissions({"read:*.txt": "deny", **(rules if source == "user" else {})})
+    agent = Agent(instructions="x", tools=[lookup], approval={"permissions": rules} if source == "python" else None)
+    if source == "file":
+        attach_file_permissions(agent, {}, {"permissions": rules})
+    return agent
+
+
+@pytest.mark.parametrize("source", ["user", "file", "python"])
+@pytest.mark.parametrize("is_async", [False, True])
+def test_a_piped_answer_is_read_for_every_ask_rule(source, is_async, pipe):
+    pipe("o\n")
+    assert _lookup(_lookup_agent(source), is_async) == "VALUE"
+
+
+@pytest.mark.parametrize("source", ["user", "file"])
+@pytest.mark.parametrize("is_async", [False, True])
+def test_a_silent_pipe_is_not_waited_on_for_user_and_file_rules(source, is_async, pipe):
+    import time
+
+    started = time.monotonic()
+    assert "no terminal" in _lookup(_lookup_agent(source), is_async)
+    assert time.monotonic() - started < 10
+
+
+def test_a_rule_set_in_python_waits_for_a_late_answer(pipe):
+    import threading
+
+    timer = threading.Timer(2, pipe, ["o\n"])  # later than a user or file rule waits
+    timer.start()
+    assert _lookup(_lookup_agent("python")) == "VALUE"
+
+
+def test_a_configured_backend_answers_ask_rules_of_the_user(pipe):
+    from praisonaiagents.approval import get_approval_registry
+    from praisonaiagents.approval.backends import AutoApproveBackend
+
+    get_approval_registry().set_backend(AutoApproveBackend())
+    try:
+        assert _lookup(_lookup_agent("user")) == "VALUE"
+    finally:
+        get_approval_registry().remove_backend()
+
+
+@pytest.mark.parametrize("rule, asks", [("read:*.txt", True), ("bash:x", False)])
+def test_secret_files_ask_when_the_user_has_a_rule_about_reads(rule, asks):
+    set_user_permissions({rule: "deny"})
+    agent = Agent(instructions="x")
+    assert (agent._permission_manager_restriction("read_file", {"filepath": ".env"}) == PermissionAction.ASK) is asks
+
+
+def test_channel_clone_keeps_file_rules():
+    agent = Agent(instructions="x")
+    attach_file_permissions(agent, {}, {"permissions": DENY_TXT})
+    clone = agent.clone_for_channel()
+    assert _denied(clone) and _denied(clone.clone_for_channel())
+    assert clone._permission_manager is not agent._permission_manager
+
+
+def test_a_user_deny_holds_over_a_saved_approval(tmp_path):
+    set_user_permissions({"bash:rm *": "deny", "read:*.txt": "deny", "web:*": "ask"})
+    manager = _manager(tmp_path)
+    for target in ("bash:rm x", "read:a.txt", "web:x"):
+        manager.approve(target, True, scope="always")
+    assert manager.check("bash:rm x").action == PermissionAction.DENY
+    assert manager.resolve_read_action(["a.txt"]) == PermissionAction.DENY
+    assert manager.check("web:x").action == PermissionAction.ALLOW
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("mode", ["bypass", "accept_edits", "plan", "dont_ask", "default"])
+def test_a_user_deny_holds_in_every_permission_mode(mode, is_async):
+    def lookup(q: str) -> str:
+        """Look up."""
+        return "VALUE"
+
+    set_user_permissions({"lookup": "deny"})
+    agent = Agent(instructions="x", tools=[lookup], approval={"permission_mode": mode})
+    assert "blocked by permission policy" in _lookup(agent, is_async)
+
+
+def test_bypass_mode_skips_all_other_rules(tmp_path):
+    set_user_permissions({"read:*.txt": "deny", "read:*.md": "ask"})
+    agent = Agent(instructions="x", approval={"permission_mode": "bypass"})
+    attach_file_permissions(agent, {}, {"permissions": {"read:*.log": "deny"}})
+    assert _denied(agent)
+    assert not any(_denied(agent, path) for path in ("a.log", "a.md", ".env"))
+    allowed = agent._read_filter_for("read_file", {"filepath": "."})
+    assert [f for f in ("a.txt", "a.log", "a.md", ".env") if allowed(f)] == ["a.log", "a.md", ".env"]

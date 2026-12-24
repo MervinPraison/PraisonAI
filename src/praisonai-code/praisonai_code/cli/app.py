@@ -249,6 +249,13 @@ _LAZY_COMMANDS: Dict[str, Tuple[str, str, str]] = {
     "up": (".commands.up", "app", "Start unified PraisonAI stack (Langfuse + Langflow)"),
 }
 
+# Commands that never build an agent skip loading the permission rules, which may
+# fetch a managed config. ``run`` loads them itself, with its flags on top.
+_SKIP_PERMISSION_RULES = frozenset({
+    "auth", "backends", "completion", "config", "models", "paths", "port",
+    "run", "traces", "uninstall", "upgrade", "usage", "version",
+})
+
 # C9: Bot/channel commands implemented in ``praisonai_bot.cli.commands.*``.
 # Their ``_LAZY_COMMANDS`` entries point there; ``get_command()`` serves them only
 # when the bot package is installed; standalone ``praisonai-code`` hides them from ``--help``.
@@ -907,6 +914,11 @@ def main_callback(
                 "Choose one of: langfuse, langextract."
             )
     
+    # Config ``permissions`` hold for every agent this command builds.
+    if ctx.invoked_subcommand not in _SKIP_PERMISSION_RULES:
+        from .features._approval_bridge import apply_user_permissions
+        apply_user_permissions(ctx=ctx)
+
     # Determine output mode
     if state.quiet:
         mode = OutputMode.QUIET

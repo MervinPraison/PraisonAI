@@ -1167,6 +1167,7 @@ def build_subagent_resolver(
                 "console",
                 non_interactive=not has_ask_rules,
                 permissions_config=agent_permissions,
+                ready_answers_only=True,
             )
 
         return Agent(**agent_config)

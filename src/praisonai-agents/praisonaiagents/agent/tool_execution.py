@@ -2810,6 +2810,7 @@ class ToolExecutionMixin:
         from ..approval import get_approval_registry
         from ..approval.protocols import ApprovalRequest, ApprovalDecision
         from ..approval.registry import DEFAULT_DANGEROUS_TOOLS
+        from ..permissions import PermissionAction, PermissionMode
         from ..tools import get_registry as get_tool_registry
 
         # PermissionMode / PermissionManager gate. This must run *before* the
@@ -2821,7 +2822,18 @@ class ToolExecutionMixin:
         )
         if mode_decision is not None:
             return mode_decision
-        manager_forces_approval = self._permission_manager_requires_approval(tool_name, tool_args)
+        # This check uses up a one-time approval, so its answer counts even where an
+        # earlier look at the rules still saw the approval.
+        rule_action = self._permission_manager_restriction(tool_name, tool_args)
+        if rule_action == PermissionAction.DENY or (
+                rule_action and getattr(self, "_permission_mode", None) == PermissionMode.DONT_ASK):
+            refusal = ApprovalDecision(approved=False, reason=f"'{tool_name}' is not allowed by a permission rule")
+            if is_async:
+                async def _refused():
+                    return refusal
+                return _refused()
+            return refusal
+        manager_forces_approval = rule_action is not None
         mcp_risk = self._mcp_tool_approval_risk(tool_name)
 
         backend = getattr(self, '_approval_backend', None)
@@ -3042,6 +3054,12 @@ class ToolExecutionMixin:
             from ..approval.utils import read_tool_paths
             interactive = (not manager_forces_approval or read_tool_paths(tool_name) is None
                            or self._doom_loop_interactive())
+            console = {}
+            if (manager_forces_approval and interactive
+                    and get_approval_registry()._configured_backend(getattr(self, "name", None)) is None
+                    and self._permission_manager.host_rule_asks(tool_name, getattr(self, "name", None)) is True):
+                from ..approval.backends import ConsoleBackend
+                console = {"backend": ConsoleBackend(ready_answers_only=True)}
             # Pass the per-instance scope id as ``scope_id`` too, so the
             # in-memory "this session" grant store is keyed per Agent instance
             # rather than by the display name (every unnamed Agent() defaults to
@@ -3059,6 +3077,7 @@ class ToolExecutionMixin:
                     liveness=self._current_turn_liveness(),
                     risk_level=mcp_risk,
                     interactive=interactive,
+                    **console,
                 )
             else:
                 return get_approval_registry().approve_sync(
@@ -3069,6 +3088,7 @@ class ToolExecutionMixin:
                     liveness=self._current_turn_liveness(),
                     risk_level=mcp_risk,
                     interactive=interactive,
+                    **console,
                     **({} if sticky else {"sticky": False}),
                 )
 
@@ -3299,7 +3319,7 @@ class ToolExecutionMixin:
 
         ``None`` without a manager and for tools that do not read files.
         """
-        method = getattr(getattr(self, "_permission_manager", None), method, None)
+        method = getattr(self._deny_manager(), method, None)
         if method is None:
             return None
         from ..approval.utils import build_call_target, read_tool_paths
@@ -3327,46 +3347,50 @@ class ToolExecutionMixin:
 
         ``None`` when no rules apply to the call.
         """
-        call = self._read_call("read_filter", function_name, arguments)
-        if call is None or self._is_bypass_mode():
+        bypass = self._is_bypass_mode()
+        call = self._read_call("resolve_read_action" if bypass else "read_filter", function_name, arguments)
+        if call is None:
             return None
         build, paths, context = call
+        if bypass:
+            from ..permissions import PermissionAction
+            return lambda path: build([path], getattr(self, "name", None), consume=False,
+                                      **context) != PermissionAction.DENY
         return build(paths, getattr(self, "name", None), **context)
 
-    def _permission_manager_requires_approval(self, function_name, arguments=None, consume=True) -> bool:
-        """Return ``True`` when an explicit ``ask`` rule gates *function_name*.
+    def _permission_manager_restriction(self, function_name, arguments=None, consume=True):
+        """Return ``ASK`` or ``DENY`` when an explicit rule restricts *function_name*, else ``None``.
 
-        With *arguments*, a read tool is also gated by ``ask`` rules on its path
+        With *arguments*, a read tool is also gated by the rules on its path
         and by the default ``ask`` for secret files.
 
         Consults the attached ``PermissionManager`` so a rule with
         ``action="ask"`` actually drives the approval prompt at execution time
-        (previously only a hard ``deny`` had any effect). ``allow``/``deny`` and
-        the "no matching rule" default are not treated as approval-forcing here
-        (``deny`` is already handled by ``_check_permission_manager_deny``).
+        (previously only a hard ``deny`` had any effect). ``allow`` and the "no
+        matching rule" default do not restrict. ``consume`` uses up a matching
+        one-time approval, for one call only when several run in parallel.
         """
         manager = getattr(self, "_permission_manager", None)
         if manager is None:
-            return False
+            return None
         try:
             from ..permissions import PermissionAction
-            # For a read, the check of its paths below uses up one-time approvals.
-            is_read = arguments is not None and self._read_call(
-                "resolve_read_action", function_name, arguments) is not None
-            action = manager.resolve_tool_action(
-                function_name, getattr(self, "name", None), **({"consume": False} if is_read else {})
-            )
-            if action == PermissionAction.ASK:
-                return True
-            return is_read and self._permission_manager_read_action(
-                function_name, arguments, consume=consume
-            ) == PermissionAction.ASK
+            restricting = (PermissionAction.DENY, PermissionAction.ASK)
+            with manager._lock:
+                # For a read, the check of its paths below uses up one-time approvals.
+                is_read = arguments is not None and self._read_call(
+                    "resolve_read_action", function_name, arguments) is not None
+                action = manager.resolve_tool_action(
+                    function_name, getattr(self, "name", None), consume=consume and not is_read)
+                if is_read and action not in restricting:
+                    action = self._permission_manager_read_action(function_name, arguments, consume=consume)
+            return action if action in restricting else None
         except Exception as e:  # noqa: BLE001
             logger.debug(
                 "permission manager resolve_tool_action failed for %s: %s",
                 function_name, e,
             )
-            return False
+            return None
 
     def _resolve_permission_mode_decision(self, function_name, is_async=False, arguments=None):
         """Apply ``PermissionMode`` to *function_name*, if a mode is set.
@@ -3375,7 +3399,8 @@ class ToolExecutionMixin:
         the mode determines the outcome, else ``None`` to defer to the normal
         approval flow.
 
-        - ``BYPASS``: skip all permission checks → always allow.
+        - ``BYPASS``: skip all permission checks → always allow. A ``deny`` of the
+          user was applied before.
         - ``PLAN``: read-only exploration → deny any tool not tagged read-only.
         - ``DONT_ASK``: auto-deny anything that would otherwise prompt for input
           (an explicit ``ask`` rule or a known dangerous tool).
@@ -3419,9 +3444,9 @@ class ToolExecutionMixin:
             # registry-required / explicit ``ask`` rule). This closes the gap
             # where a write-capable tool (e.g. ``send_email``) whose name misses
             # the marker list would otherwise be allowed in plan mode.
-            if self._is_read_only_tool(function_name) and not self._tool_would_prompt(function_name, arguments):
-                # Uses up a one-time approval, which the check above only looked at.
-                self._permission_manager_read_action(function_name, arguments)
+            if (self._is_read_only_tool(function_name) and not self._tool_would_prompt(function_name, arguments)
+                    # Uses up a one-time approval, which the check above only looked at.
+                    and not self._permission_manager_restriction(function_name, arguments)):
                 return _wrap(ApprovalDecision(
                     approved=True, reason="PermissionMode.PLAN: read-only tool allowed"
                 ))
@@ -3484,7 +3509,7 @@ class ToolExecutionMixin:
             from ..approval.registry import DEFAULT_DANGEROUS_TOOLS
             if function_name in DEFAULT_DANGEROUS_TOOLS:
                 return True
-            if self._permission_manager_requires_approval(function_name, arguments, consume=False):
+            if self._permission_manager_restriction(function_name, arguments, consume=False):
                 return True
             if self._mcp_tool_approval_risk(function_name):
                 return True
@@ -3553,7 +3578,7 @@ class ToolExecutionMixin:
         narrow it. The argument target reuses ``build_permission_target`` so it
         speaks the same vocabulary as the allow side's scoped grants.
         """
-        manager = getattr(self, "_permission_manager", None)
+        manager = self._deny_manager()
         if manager is None:
             return None
         agent_name = getattr(self, "name", None)
@@ -3645,12 +3670,22 @@ class ToolExecutionMixin:
             logger.debug("permission manager doom-loop check failed for %s: %s", function_name, e)
         return None
 
+    def _deny_manager(self):
+        """The ``PermissionManager`` whose ``deny`` rules hold in the current mode.
+
+        In BYPASS mode it has only the rules the user gave this process, or is
+        ``None`` without any.
+        """
+        manager = getattr(self, "_permission_manager", None)
+        if manager is None or not self._is_bypass_mode():
+            return manager
+        return manager.user_rules_only() if getattr(manager, "_user_rules", None) else None
+
     def _is_bypass_mode(self) -> bool:
         """Return ``True`` when ``PermissionMode.BYPASS`` is active.
 
-        BYPASS means *skip all permission checks*, so it must short-circuit
-        even the pattern-based ``PermissionManager`` deny gate (which otherwise
-        runs before the approval decision and would block the tool first).
+        BYPASS skips every permission check except the rules the user gave this
+        process (see :meth:`_deny_manager`).
         """
         mode = getattr(self, "_permission_mode", None)
         if mode is None:
@@ -3675,11 +3710,10 @@ class ToolExecutionMixin:
             return {"error": f"Tool '{function_name}' not in allowed tools list", "permission_denied": True}
 
         # Pattern-based PermissionManager deny gate (native + MCP, uniform).
-        # BYPASS mode skips this gate as its contract requires.
-        if not self._is_bypass_mode():
-            manager_denial = self._check_permission_manager_deny(function_name, arguments)
-            if manager_denial is not None:
-                return manager_denial
+        # In BYPASS mode only the user's own rules count here.
+        manager_denial = self._check_permission_manager_deny(function_name, arguments)
+        if manager_denial is not None:
+            return manager_denial
 
         decision = self._resolve_approval_decision(function_name, arguments, is_async=False)
         
@@ -3701,11 +3735,10 @@ class ToolExecutionMixin:
             # Re-authorize: an approval backend may have rewritten the arguments
             # into a command that an argument-scoped deny rule prohibits. The
             # earlier gate only saw the original args, so re-run it against the
-            # final ones before dispatch. BYPASS still opts out entirely.
-            if not self._is_bypass_mode():
-                manager_denial = self._check_permission_manager_deny(function_name, arguments)
-                if manager_denial is not None:
-                    return manager_denial
+            # final ones before dispatch.
+            manager_denial = self._check_permission_manager_deny(function_name, arguments)
+            if manager_denial is not None:
+                return manager_denial
 
         # Record the (approved, final-args) call in the doom-loop detector once,
         # after approval, so rejected attempts and arg rewrites are not counted.
@@ -3730,11 +3763,10 @@ class ToolExecutionMixin:
             return {"error": f"Tool '{function_name}' not in allowed tools list", "permission_denied": True}
 
         # Pattern-based PermissionManager deny gate (native + MCP, uniform).
-        # BYPASS mode skips this gate as its contract requires.
-        if not self._is_bypass_mode():
-            manager_denial = self._check_permission_manager_deny(function_name, arguments)
-            if manager_denial is not None:
-                return manager_denial
+        # In BYPASS mode only the user's own rules count here.
+        manager_denial = self._check_permission_manager_deny(function_name, arguments)
+        if manager_denial is not None:
+            return manager_denial
 
         decision_coro = self._resolve_approval_decision(function_name, arguments, is_async=True)
         decision = await decision_coro
@@ -3755,11 +3787,10 @@ class ToolExecutionMixin:
             arguments = decision.modified_args
             logger.info(f"Using modified arguments: {arguments}")
             # Re-authorize modified args against the deny gate — see the sync
-            # path for rationale. BYPASS still opts out entirely.
-            if not self._is_bypass_mode():
-                manager_denial = self._check_permission_manager_deny(function_name, arguments)
-                if manager_denial is not None:
-                    return manager_denial
+            # path for rationale.
+            manager_denial = self._check_permission_manager_deny(function_name, arguments)
+            if manager_denial is not None:
+                return manager_denial
 
         # Record the (approved, final-args) call in the doom-loop detector once,
         # after approval, so rejected attempts and arg rewrites are not counted.

@@ -11,6 +11,8 @@ are delegated there only when requested.
 from __future__ import annotations
 
 import logging
+import sys
+import warnings
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -105,11 +107,13 @@ def resolve_approval_config(
     timeout: Optional[str] = None,
     non_interactive: bool = False,
     permissions_config: Optional[dict] = None,
+    ready_answers_only: bool = False,
 ) -> Optional[Any]:
     """Build an approval value for ``Agent(approval=...)``.
 
     Returns the plain backend when no extra flags are set (backward
-    compatible), otherwise an :class:`ApprovalConfig`.
+    compatible), otherwise an :class:`ApprovalConfig`. ``ready_answers_only``
+    is for a console that rules imply: it does not wait on a silent stdin.
     """
     backend = resolve_approval_backend(
         backend_name,
@@ -118,6 +122,8 @@ def resolve_approval_config(
     )
     if backend is None:
         return None
+    if ready_answers_only:
+        backend.ready_answers_only = True
 
     parsed_timeout: Optional[float] = 0  # 0 = use backend default
     if timeout is not None:
@@ -143,3 +149,59 @@ def resolve_approval_config(
         timeout=parsed_timeout,
         permissions=permissions_config,
     )
+
+
+def resolve_run_approval(
+    approval: Optional[str],
+    *,
+    all_tools: bool = False,
+    timeout: Optional[str] = None,
+    permissions_config: Optional[dict] = None,
+) -> Optional[Any]:
+    """Approval value for a single-agent run, shared by every output mode.
+
+    A permission policy with no explicit ``--approval`` uses the console backend
+    so its rules are enforced. Without a terminal that backend fails closed: an
+    unmatched ``ask`` rule denies instead of reading piped stdin as consent.
+    """
+    if not (approval or permissions_config):
+        return None
+    return resolve_approval_config(
+        approval or "console",
+        all_tools=all_tools,
+        timeout=timeout,
+        non_interactive=approval is None and not (sys.stdin and sys.stdin.isatty()),
+        permissions_config=permissions_config,
+    )
+
+
+def apply_user_permissions(flag_rules: Optional[dict] = None, ctx: Optional[Any] = None) -> None:
+    """Apply the user's permission rules to every agent this process builds.
+
+    ``flag_rules`` (``--allow``/``--deny``/``--permissions``) are layered over
+    the ``permissions`` section of the resolved config. With the command's
+    ``ctx``, the previous rules are restored when the command ends.
+    """
+    from praisonai_code.cli.commands.run import _permissions_from_config
+    from praisonai_code.cli.configuration.resolver import ConfigResolver
+
+    config_rules = None
+    try:  # own resolver: the shared one keeps the folder it was first used in
+        with warnings.catch_warnings():  # commands that use the config show its warnings
+            warnings.simplefilter("ignore")
+            config_rules = _permissions_from_config(ConfigResolver().resolve())
+    except Exception as e:  # noqa: BLE001 -- commands that need no config still run
+        logger.warning("No permission rules read from the config, which could not be loaded: %s", e)
+    rules = {**(config_rules or {}), **(flag_rules or {})}
+    if not rules and "praisonaiagents.permissions.manager" not in sys.modules:
+        return  # nothing to set or clear; skip loading the core package
+    try:
+        from praisonaiagents.permissions.manager import set_user_permissions
+    except ImportError:  # older core: rules reach agents through ``approval`` only
+        if rules:
+            logger.warning("Upgrade praisonaiagents to apply permission rules to every agent.")
+        return
+
+    previous = set_user_permissions(rules)
+    if ctx is not None:
+        ctx.call_on_close(lambda: set_user_permissions(previous))

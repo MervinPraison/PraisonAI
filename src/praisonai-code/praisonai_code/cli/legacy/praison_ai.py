@@ -387,6 +387,14 @@ class PraisonAI:
         # deferred to command execution to keep plain `import` cheap.
         _ensure_availability_flags()
 
+        # The modern ``run`` command has already applied config plus its flags. A
+        # command started by one of its tools inherits the variable, not the rules.
+        _permissions = sys.modules.get("praisonaiagents.permissions.manager")
+        if not (os.environ.get("PRAISONAI_IN_MODERN_RUN")
+                and getattr(_permissions, "get_user_permissions", dict)()):
+            from ..features._approval_bridge import apply_user_permissions
+            apply_user_permissions()
+
         # Warning filters now installed via Typer callback for CLI-only usage
         
         # Telemetry defaults now handled in PraisonAI.__init__ with Langfuse awareness
@@ -418,6 +426,7 @@ class PraisonAI:
         if preserved_args:
             for attr in (
                 'approval',
+                'approval_implied',
                 'approve_all_tools',
                 'approval_timeout',
                 'permissions_config',
@@ -2079,6 +2088,8 @@ class PraisonAI:
         approval = getattr(self.args, 'approval', None)
         if approval is not None:
             cli_config['approval'] = approval
+            if getattr(self.args, 'approval_implied', False) is True:
+                cli_config['approval_implied'] = True
             
         approve_all_tools = getattr(self.args, 'approve_all_tools', None)
         if approve_all_tools is not None:

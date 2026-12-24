@@ -82,6 +82,8 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
             task = first_task.get('description', '')
     
     agent_config['task'] = task
+    if config.get('permissions'):
+        agent_config['file_permissions'] = config['permissions']
     
     # Get framework (registry is the single source of truth for the default)
     from ..framework_adapters.registry import get_default_registry
@@ -120,7 +122,7 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
 # Fields create_agent_from_config consumes (plus loader-injected keys).
 _SCHEDULED_AGENT_FIELDS = frozenset({
     'name', 'role', 'goal', 'instructions', 'backstory', 'verbose', 'tools',
-    'tasks', 'llm', 'task', 'framework',
+    'tasks', 'llm', 'task', 'framework', 'permissions', 'file_permissions',
 })
 
 
@@ -216,6 +218,8 @@ def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:
         output="verbose" if verbose else "silent",
         **agent_kwargs,
     )
+    from .._approval_spec import attach_file_permissions
+    attach_file_permissions(agent, agent_config, {'permissions': agent_config.get('file_permissions')})
     
     return agent
 

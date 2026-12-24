@@ -789,17 +789,23 @@ def handle_direct_prompt(self, prompt):
             
             # Approval Backend - Set agent-level approval via --approval flag
             approval_flag = getattr(self.args, 'approval', None)
-            if approval_flag:
+            permission_rules = getattr(self.args, 'permissions_config', None)
+            if approval_flag or permission_rules:
                 from ..features._approval_bridge import resolve_approval_config
                 try:
+                    # Rules alone use the console backend, which denies ``ask``
+                    # without a terminal instead of reading piped stdin.
                     approval_val = resolve_approval_config(
-                        approval_flag,
+                        approval_flag or "console",
+                        non_interactive=not approval_flag and not (sys.stdin and sys.stdin.isatty()),
                         all_tools=getattr(self.args, 'approve_all_tools', False),
                         timeout=getattr(self.args, 'approval_timeout', None),
+                        permissions_config=permission_rules,
                     )
                     if approval_val is not None:
                         agent_config["approval"] = approval_val
-                        print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
+                        if approval_flag:
+                            print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
                 except ValueError as e:
                     print(f"[red]ERROR: {e}[/red]")
                     sys.exit(1)

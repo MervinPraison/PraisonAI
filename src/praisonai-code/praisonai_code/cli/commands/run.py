@@ -490,27 +490,12 @@ def _wire_run_agent_config(
         agent_config.get("llm") or model, model, max_tokens
     )
 
-    # Resolve approval backend if specified. A permission policy
-    # (--allow/--deny/--permissions) with no explicit --approval derives the
-    # console backend so the patterns are enforced instead of silently dropped
-    # (same derivation the YAML path makes).
-    effective_approval = approval
-    implicit_console = False
-    if effective_approval is None and permissions_config:
-        effective_approval = "console"
-        implicit_console = True
-    if effective_approval:
-        import sys as _sys
-        from praisonai_code.cli.features._approval_bridge import resolve_approval_config
-        # When the console backend is derived implicitly (no explicit
-        # --approval) on a non-TTY, fail closed: an unmatched ``ask`` rule must
-        # deny rather than block on input()/read a piped stdin as if it were
-        # operator consent. An explicit --approval is left to the backend's own
-        # interactive handling.
-        non_interactive = implicit_console and not _sys.stdin.isatty()
-        agent_config["approval"] = resolve_approval_config(
-            effective_approval, all_tools=approve_all_tools, timeout=approval_timeout,
-            non_interactive=non_interactive,
+    if approval or permissions_config:
+        from praisonai_code.cli.features._approval_bridge import resolve_run_approval
+        agent_config["approval"] = resolve_run_approval(
+            approval,
+            all_tools=approve_all_tools,
+            timeout=approval_timeout,
             permissions_config=permissions_config,
         )
 
@@ -1662,6 +1647,10 @@ def run_main(
 
     _ = get_current_context()  # Initialize context
 
+    # Config and flag permission rules hold on every branch below.
+    from praisonai_code.cli.features._approval_bridge import apply_user_permissions
+    apply_user_permissions(_parse_permissions(allow, deny, permissions, permission_default), ctx)
+
     # Per-tool usage tally for `praisonai usage --by tool` (Issue #6158).
     try:
         from ..state.project_sessions import install_tool_stats_hook, reset_tool_stats
@@ -2584,6 +2573,7 @@ def _run_from_file(
             args._max_tokens_explicit = max_tokens is not None
             if effective_approval:
                 args.approval = effective_approval
+                args.approval_implied = approval is None
             if permissions_config:
                 args.permissions_config = permissions_config
             if approve_all_tools:
@@ -3355,6 +3345,7 @@ def _run_from_file_profiled(
         args._max_tokens_explicit = max_tokens is not None
         if effective_approval:
             args.approval = effective_approval
+            args.approval_implied = approval is None
         if permissions_config:
             args.permissions_config = permissions_config
         if approve_all_tools:
@@ -3720,6 +3711,7 @@ def _run_custom_agent(
                 timeout=approval_timeout,
                 non_interactive=approval is None and not has_ask_rules,
                 permissions_config=merged_permissions,
+                ready_answers_only=approval is None,
             )
         elif approval:
             from praisonai_code.cli.features._approval_bridge import resolve_approval_config
@@ -3774,6 +3766,13 @@ def _run_custom_agent(
             agent_config, no_rules=no_rules, instructions=instructions
         )
         agent = Agent(**agent_config)
+        # Hold with ``--approval none`` too, which resolves to no approval value.
+        try:
+            from praisonaiagents.permissions.manager import attach_file_permissions
+        except ImportError:  # older core: ``approval`` above carries the rules
+            pass
+        else:
+            attach_file_permissions(agent, {"permissions": merged_permissions}, {})
         if session_id:
             from ..state.project_sessions import apply_cli_session_continuity
 
@@ -3901,11 +3900,16 @@ def _run_prompt_profiled(
     # Thread the approval backend (e.g. --plan -> PermissionMode.PLAN) into the
     # profiled agent so a read-only planning run stays read-only under
     # --profile instead of silently dropping the deny policy.
-    if approval:
-        from praisonai_code.cli.features._approval_bridge import resolve_approval_config
-        agent_config["approval"] = resolve_approval_config(
-            approval, all_tools=approve_all_tools, timeout=approval_timeout,
-        )
+    from praisonaiagents.permissions import manager as _permissions
+    from praisonai_code.cli.features._approval_bridge import resolve_run_approval
+    # Older cores hold no process-wide rules.
+    user_rules = getattr(_permissions, "get_user_permissions", dict)()
+    approval_value = resolve_run_approval(
+        approval, all_tools=approve_all_tools, timeout=approval_timeout,
+        permissions_config=user_rules,
+    )
+    if approval_value is not None:
+        agent_config["approval"] = approval_value
 
     # Apply session continuity if requested
     session_id = None

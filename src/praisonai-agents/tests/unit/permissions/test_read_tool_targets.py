@@ -336,6 +336,23 @@ def test_code_mode_uses_a_one_time_approval_once(tmp_path, monkeypatch):
         call_from_code(agent, monkeypatch, ".env")
 
 
+def test_code_mode_checks_the_rules_again_after_an_approval_is_used(tmp_path, monkeypatch):
+    agent = make(tmp_path, {"read:*.env": "deny"}, backend=Backend(approved=True))
+    manager = agent._permission_manager
+    manager.approve("read:.env", True)
+    checked = agent._check_permission_manager_deny
+
+    def _then_used_by_another_call(*args):
+        result = checked(*args)
+        manager.resolve_read_action([".env"])
+        return result
+
+    monkeypatch.setattr(agent, "_check_permission_manager_deny", _then_used_by_another_call)
+    with pytest.raises(PermissionError):
+        call_from_code(agent, monkeypatch, ".env")
+    assert agent._approval_backend.requests == []
+
+
 def test_agent_without_rules_never_resolves_paths(monkeypatch):
     def _unexpected(*_a, **_k):
         raise AssertionError("paths must not be inspected without a permission manager")
@@ -637,3 +654,42 @@ def test_an_approved_selector_covers_the_files_it_selects(tmp_path, workspace, p
     for start in ("", str(workspace) + os.sep):
         assert [f for f in shown if not allowed(start + f)] == []
         assert [f for f in left_out if allowed(start + f)] == []
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("mode", [None, "plan", "dont_ask"])
+@pytest.mark.parametrize("rules, target", [
+    ({"read:*": "allow"}, "read:.env"),  # secret files ask
+    ({"read:*.env": "deny"}, "read:.env"),
+    ({"read_file": "ask"}, "read_file"),
+])
+def test_parallel_reads_do_not_share_a_one_time_approval(tmp_path, monkeypatch, rules, target, mode, is_async):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    agent = make(tmp_path, rules, mode=mode)
+    manager = agent._permission_manager
+    manager.approve(target, True)
+
+    def _in_step(owner, name):
+        original, together = getattr(owner, name), threading.Barrier(2)
+
+        def _call(*args, **kwargs):
+            result = original(*args, **kwargs)
+            try:  # both calls get here before either goes on, unless one has to wait
+                together.wait(timeout=0.3)
+            except threading.BrokenBarrierError:
+                pass
+            return result
+
+        monkeypatch.setattr(owner, name, _call)
+
+    _in_step(agent, "_check_permission_manager_deny")
+    _in_step(agent, "_tool_would_prompt")
+    _in_step(manager, "resolve_tool_action")
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: run(agent, {"filepath": ".env"}, is_async=is_async), range(2)))
+    assert results.count("VALUE") == 1, results
+    # The other call asks where the mode and the rule let it, and is refused otherwise.
+    asks = mode is None and "deny" not in rules.values()
+    assert len(agent._approval_backend.requests) == int(asks)

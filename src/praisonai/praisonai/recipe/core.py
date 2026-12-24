@@ -1069,6 +1069,7 @@ def _execute_praisonai_workflow(
 ) -> Any:
     """Execute a PraisonAI agents/tasks workflow."""
     from praisonaiagents import Agent, Task, AgentTeam
+    from praisonai._approval_spec import attach_file_permissions
     from praisonai.templates.tool_override import resolve_tools
     
     agents = []
@@ -1104,6 +1105,7 @@ def _execute_praisonai_workflow(
             llm=agent_cfg.get("llm"),
             output=output_mode,  # Use output= instead of deprecated verbose=
         )
+        attach_file_permissions(agent, agent_cfg, workflow_config)
         agents.append(agent)
         agent_map[agent_cfg.get("name")] = agent
     

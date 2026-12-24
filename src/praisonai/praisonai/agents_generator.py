@@ -1045,6 +1045,8 @@ class AgentsGenerator:
                 agent_overrides['approval'] = spec.to_dict()
                 if cli_config.get('permissions_config'):
                     agent_overrides['approval']['permissions'] = dict(cli_config['permissions_config'])
+                    if cli_config.get('approval_implied'):
+                        del agent_overrides['approval']['backend']  # not named by the user
             
         # Handle guardrail separately
         if 'guardrail' in cli_config:
@@ -1055,6 +1057,15 @@ class AgentsGenerator:
             roles = config.get('roles', {})
             agents = config.get('agents', {})
             
+            # CLI approval replaces the file's approval settings, not its rules.
+            if 'approval' in agent_overrides:
+                for agent_config in (*roles.values(), *agents.values()):
+                    declared = agent_config.get('approval')
+                    if isinstance(declared, dict) and declared.get('permissions'):
+                        agent_config['permissions'] = {
+                            **(agent_config.get('permissions') or {}), **declared['permissions'],
+                        }
+
             # Apply to 'roles' section (canonical format)
             for role_name, role_config in roles.items():
                 for field, value in agent_overrides.items():

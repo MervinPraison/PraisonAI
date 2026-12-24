@@ -56,6 +56,10 @@ class InteractiveCLIApprovalBackend:
     Integrates with PermissionManager for persistent project-scoped rules.
     """
     
+    #: Take a piped answer, but deny instead of waiting on a silent stdin. Set
+    #: where permission rules, not a named backend, caused the prompt.
+    ready_answers_only = False
+
     def __init__(
         self,
         project_dir: Optional[str] = None,
@@ -163,7 +167,7 @@ class InteractiveCLIApprovalBackend:
         
         while True:
             try:
-                choice = input("\nYour choice: ").strip()
+                choice = self._read_answer("\nYour choice: ")
                 
                 if choice == "a":
                     return (True, False, "command", None)
@@ -181,6 +185,15 @@ class InteractiveCLIApprovalBackend:
                 print("\n\nApproval cancelled.")
                 return (False, False, "command", None)
 
+    def _read_answer(self, prompt: str) -> str:
+        if self.ready_answers_only:
+            from praisonaiagents.approval import backends
+            # Older cores have no such check and wait.
+            if not getattr(backends, "stdin_can_answer", lambda: True)():
+                logger.warning("No answer on stdin (no terminal), so the tool call is denied.")
+                raise EOFError
+        return input(prompt).strip()
+
     def _prompt_deny_reason(self) -> Optional[str]:
         """Optionally capture a denial reason to steer the agent.
 
@@ -188,7 +201,7 @@ class InteractiveCLIApprovalBackend:
         feedback (blank input) or input is unavailable.
         """
         try:
-            reason = input("Reason for denial (optional, steers the agent): ").strip()
+            reason = self._read_answer("Reason for denial (optional, steers the agent): ")
         except (EOFError, KeyboardInterrupt):
             return None
         return reason or None
