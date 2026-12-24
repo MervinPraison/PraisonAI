@@ -2029,9 +2029,10 @@ export class Agent {
    */
   private async ensureLearnManager(): Promise<void> {
     if (this._learnManager || !this._learnConfig) return;
-    const mod: typeof import('../memory/learn') = await import(
-      /* @vite-ignore */ ['..', 'memory', 'learn'].join('/')
-    );
+    // Native ESM cannot import a folder; the TypeScript sources have no .js file.
+    const folder = ['..', 'memory', 'learn'].join('/');
+    const mod: typeof import('../memory/learn') = await import(/* @vite-ignore */ [folder, 'index.js'].join('/'))
+      .catch(() => import(/* @vite-ignore */ folder));
     this._learnManager = new mod.LearnManager(
       this._learnConfig as unknown as ConstructorParameters<typeof mod.LearnManager>[0],
       this.name,
@@ -2210,7 +2211,10 @@ export class Agent {
     if (!schema) return undefined;
     return {
       type: 'json_schema',
-      json_schema: { name: this.outputSchemaName, schema },
+      json_schema: {
+        name: this.outputSchemaName,
+        schema: isSchemaObject(schema) ? convertSchema(schema) : schema,
+      },
     };
   }
 
@@ -3498,7 +3502,9 @@ export class Agent {
               // the loop.
               if (outputSchema) {
                 const structured = await backend.generateObject({
-                  messages,
+                  // Without the draft just added: Claude refuses a structured
+                  // request that ends with an assistant message.
+                  messages: messages.slice(0, -1),
                   schema: outputSchema,
                   temperature,
                   signal: abortSignal,

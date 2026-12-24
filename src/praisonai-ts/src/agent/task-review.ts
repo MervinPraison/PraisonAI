@@ -10,7 +10,7 @@
  * Reuses the existing approval manager rather than prompting directly, so it
  * works wherever approvals already do instead of hard-wiring a TTY read.
  */
-import { getApprovalManager, type ApprovalHandler } from '../ai/tool-approval';
+import { createCLIApprovalPrompt, getApprovalManager, type ApprovalHandler } from '../ai/tool-approval';
 
 export interface ReviewOutcome {
   /** True when the reviewer accepted the output. */
@@ -47,6 +47,9 @@ export interface ReviewApprovalManager {
  *
  * Returns `{ approved: true }` untouched when the task did not ask for review,
  * so callers need no branch of their own.
+ *
+ * Without an `approvalManager` the shared one asks, and the terminal when nothing
+ * answers there. Without a terminal the output is refused at once.
  */
 export async function reviewTaskOutput(
   task: ReviewableTask,
@@ -74,7 +77,7 @@ export async function reviewTaskOutput(
     reason:
       task.humanReviewPrompt ?? `Approve the output of task ${task.name ?? '<unnamed>'}?`,
     timeout: options.timeout,
-    fallback: options.fallback,
+    fallback: options.fallback ?? (options.approvalManager ? undefined : createCLIApprovalPrompt()),
   });
 
   // `requestApproval` is typed to resolve to a boolean; guard the boundary so an

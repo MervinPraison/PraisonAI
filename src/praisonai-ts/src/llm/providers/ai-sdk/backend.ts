@@ -29,7 +29,7 @@ import type {
 import { AISDKError, SAFE_DEFAULTS } from './types';
 import { timerDelay } from '../../../utils/timers';
 import { parseModelString, createAISDKProvider, validateProviderApiKey, getMissingApiKeyMessage } from './provider-map';
-import { toAISDKPrompt, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage } from './adapter';
+import { toAISDKPrompt, toAISDKSchema, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage } from './adapter';
 import { getAISDKVersion } from './version';
 import { anthropicRejectsSamplingParams } from '../anthropic';
 import { isOpenAIHost } from '../../openaiClientOptions';
@@ -482,7 +482,7 @@ export class AISDKBackend implements LLMProvider {
     // Build call options
     const callOptions: Record<string, unknown> = {
       model: this.model,
-      schema: options.schema,
+      schema: toAISDKSchema(options.schema, ai),
       // AI SDK >= 5 reads `maxOutputTokens` (it renamed `maxTokens`); `maxTokens`
       // stays for the ai@4 peer range. Without it the cap never reached the model.
       maxOutputTokens: options.maxTokens || this.config.maxOutputTokens,

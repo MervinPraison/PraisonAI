@@ -115,6 +115,14 @@ describe('Agent approval option', () => {
     expect(stdout).not.toHaveBeenCalled();
   });
 
+  it('a function is no backend: that is an error, not a silent refusal of every tool', async () => {
+    const answer = createCLIApprovalPrompt({ input: new PassThrough() });
+    expect(() => setApprovalBackend(answer as any)).toThrow(/CallbackBackend.*onApprovalRequest/);
+    expect(getApprovalManager().hasBackend).toBe(false);
+    setApprovalBackend(undefined as any);
+    expect(getApprovalManager().hasBackend).toBe(false);
+  });
+
   it('removing the backend goes back to the prompt rule', async () => {
     setApprovalBackend(new AutoApproveBackend());
     setApprovalBackend(null);

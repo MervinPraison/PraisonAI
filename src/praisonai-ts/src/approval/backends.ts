@@ -852,8 +852,16 @@ export function setApprovalBackend(
   manager: ApprovalManager = getApprovalManager(),
   options: BackendHandlerOptions = {},
 ): void {
+  // Such a backend would refuse every tool without a word: a failed handler counts as a refusal.
+  if (backend && typeof backend.requestApproval !== 'function') {
+    throw new TypeError(
+      `setApprovalBackend() needs an object with requestApproval(request), or null; got ${typeof backend}. ` +
+      'For a function, use new CallbackBackend((toolName, args) => true or false), or give it to ' +
+      'an ApprovalManager with onApprovalRequest() and pass that manager as `approval`.'
+    );
+  }
   // Read by agents made with `approval: true`, which must not import this module.
-  manager.hasBackend = backend !== null;
+  manager.hasBackend = Boolean(backend);
   let slot = backendSlots.get(manager);
   if (!slot) {
     slot = { backend, options };

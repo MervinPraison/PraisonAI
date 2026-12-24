@@ -52,6 +52,9 @@ export class LLMGuardrail {
   private readonly config: LLMGuardrailConfig;
 
   constructor(config: LLMGuardrailConfig) {
+    if (typeof config.criteria !== 'string') {
+      throw new TypeError(`LLMGuardrail "${config.name}" needs \`criteria\`: the rule the content must meet, as text.`);
+    }
     this.name = config.name;
     this.criteria = config.criteria;
     if (typeof config.llm === 'object') this.provider = config.llm;

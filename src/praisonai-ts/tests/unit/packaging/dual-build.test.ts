@@ -129,6 +129,24 @@ describe('praisonai dual ESM+CJS packaging', () => {
     expect(out).toContain('ESM_OK');
   }, 120000);
 
+  it('runs an Agent with `learn` in native Node ESM, where a folder cannot be imported', () => {
+    const script = [
+      `const { Agent } = await import(${JSON.stringify(pathToFileURL(ESM_ENTRY).href)});`,
+      `const body = { choices: [{ index: 0, message: { role: 'assistant', content: 'ANSWERED' }, finish_reason: 'stop' }] };`,
+      `const fetch = async () => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });`,
+      `const a = new Agent({ instructions: 'x', learn: true, stream: false, verbose: false, apiKey: 'test', fetch });`,
+      `console.log(await a.chat('hi'));`,
+    ].join('\n');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praison-learn-'));
+    fs.writeFileSync(path.join(dir, 'learn.mjs'), script);
+    const out = execFileSync(process.execPath, ['learn.mjs'], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: { ...process.env, HOME: dir },
+    });
+    expect(out).toContain('ANSWERED');
+  }, 120000);
+
   it('repoints internal relative require() at the CommonJS dist copy (not ESM)', () => {
     // tsc leaves explicit require('./x') in ESM output. Under native ESM those
     // would resolve to type:module siblings and throw ERR_REQUIRE_ESM on Node <22.
