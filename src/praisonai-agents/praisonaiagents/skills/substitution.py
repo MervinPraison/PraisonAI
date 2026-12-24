@@ -18,6 +18,12 @@ from typing import Optional
 
 _INDEXED_ARG_RE = re.compile(r"\$ARGUMENTS\[(\d+)\]")
 _SHORT_ARG_RE = re.compile(r"(?<![A-Za-z0-9_])\$(\d+)\b")
+_PLACEHOLDER_RE = re.compile(
+    r"\$ARGUMENTS\[(?P<indexed>\d+)\]"
+    r"|(?<![A-Za-z0-9_])\$(?P<short>\d+)\b"
+    r"|\$ARGUMENTS"
+    r"|\$\{(?:PRAISON|CLAUDE)_(?:SKILL_DIR|SESSION_ID)\}"
+)
 
 
 def _parse_args(raw_args: str) -> list[str]:
@@ -63,34 +69,28 @@ def render_skill_body(
         or _SHORT_ARG_RE.search(body) is not None
     )
 
-    # 1) Indexed arguments: $ARGUMENTS[N]
-    def _indexed(m: re.Match) -> str:
-        idx = int(m.group(1))
-        return args[idx] if 0 <= idx < len(args) else ""
-
-    out = _INDEXED_ARG_RE.sub(_indexed, body)
-
-    # 2) Shorthand: $0, $1, ...  (not $ARGUMENTS)
-    def _short(m: re.Match) -> str:
-        idx = int(m.group(1))
-        return args[idx] if 0 <= idx < len(args) else ""
-
-    out = _SHORT_ARG_RE.sub(_short, out)
-
-    # 3) Context variables (both PRAISON_ and CLAUDE_ aliases)
-    replacements = {
+    # Context variables (both PRAISON_ and CLAUDE_ aliases)
+    context = {
         "${PRAISON_SKILL_DIR}": skill_dir or "",
         "${PRAISON_SESSION_ID}": session_id or "",
         "${CLAUDE_SKILL_DIR}": skill_dir or "",
         "${CLAUDE_SESSION_ID}": session_id or "",
     }
-    for ph, val in replacements.items():
-        out = out.replace(ph, val)
 
-    # 4) Full $ARGUMENTS expansion
-    if "$ARGUMENTS" in out:
-        out = out.replace("$ARGUMENTS", raw_args)
-    elif raw_args and not had_any_placeholder:
+    def _substitute(m: re.Match) -> str:
+        token = m.group(0)
+        if token in context:
+            return context[token]
+        if token == "$ARGUMENTS":
+            return raw_args
+        idx = int(m.group("indexed") or m.group("short"))
+        return args[idx] if idx < len(args) else ""
+
+    # One pass over the body, so placeholder-like text inside a substituted
+    # value (e.g. the argument "$100") is never expanded again.
+    out = _PLACEHOLDER_RE.sub(_substitute, body)
+
+    if raw_args and not had_any_placeholder:
         # Footer fallback so caller still sees the input (Claude Code parity)
         out = f"{out.rstrip()}\n\nARGUMENTS: {raw_args}"
 
