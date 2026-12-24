@@ -2660,11 +2660,9 @@ class WebSocketGateway:
             resolution = Resolution(
                 approved=approved,
                 reason=str(body.get("reason", "")),
-                # A standing grant is only valid together with an approval.
-                allow_always=approved and explicit_approval(body.get("allow_always", False)),
-                # An explicit scope opt-out uses the Boolean fields in the API.
-                scope_to_agent=body.get("scope_to_agent") is not False,
-                scope_to_args=body.get("scope_to_args", False) is not False,
+                allow_always=explicit_approval(body.get("allow_always", False)),
+                scope_to_agent=body.get("scope_to_agent", True),
+                scope_to_args=body.get("scope_to_args", False),
                 resolver=_resolve_operator_identity(request),
             )
 

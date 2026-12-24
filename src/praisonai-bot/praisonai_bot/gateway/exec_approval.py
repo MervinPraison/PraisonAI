@@ -138,6 +138,13 @@ class Resolution:
     # anonymous ``"gateway"`` attribution.
     resolver: Optional[str] = None
 
+    def __post_init__(self) -> None:
+        # Wire adapters can parse external verdicts before constructing a decision.
+        self.approved = self.approved is True
+        self.allow_always = self.approved and self.allow_always is True
+        self.scope_to_agent = self.scope_to_agent is not False
+        self.scope_to_args = self.scope_to_args is not False
+
 
 # ── Durable, scoped allow-list store ─────────────────────────────────
 
@@ -883,7 +890,7 @@ class ExecApprovalManager:
 
         approver = resolution.resolver or "gateway"
 
-        if resolution.allow_always and resolution.approved:
+        if resolution.allow_always is True and resolution.approved is True:
             # Scope the grant safely-by-default: to the requesting agent unless
             # the resolver explicitly widened it, and optionally to its
             # argument signature. ``ANY_AGENT`` (a global grant) is only used

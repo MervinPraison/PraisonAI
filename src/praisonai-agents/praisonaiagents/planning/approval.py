@@ -19,8 +19,6 @@ import sys
 from praisonaiagents._logging import get_logger
 from typing import Callable, Optional, Union, TYPE_CHECKING
 
-from ..approval.utils import explicit_approval
-
 if TYPE_CHECKING:
     from .plan import Plan
 
@@ -91,6 +89,8 @@ class ApprovalCallback:
 
                 result = run_coroutine_from_any_context(wait())
                 
+            from ..approval.utils import explicit_approval
+
             if explicit_approval(result):
                 plan.approve()
                 return True
@@ -129,6 +129,8 @@ class ApprovalCallback:
             if inspect.isawaitable(result):
                 result = await result
                 
+            from ..approval.utils import explicit_approval
+
             if explicit_approval(result):
                 plan.approve()
                 return True

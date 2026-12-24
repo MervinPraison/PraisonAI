@@ -70,25 +70,35 @@ def test_callback_backend_awaits_custom_approval_answer(timeout):
 
 
 @pytest.mark.parametrize("is_async", [False, True])
-def test_registry_needs_explicit_approval_from_custom_decision_object(is_async, monkeypatch):
-    """A backend may return its own decision object, which is never coerced."""
+@pytest.mark.parametrize("approved", [True, False, "false", None])
+def test_registry_needs_explicit_approval_from_custom_decision_object(is_async, approved, monkeypatch):
     monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
     asked = []
+    scope = "once" if approved is True else "session"
+    answer = SimpleNamespace(approved=approved, scope=scope, reason="From the backend")
 
     class Backend:
         async def request_approval(self, request):
             asked.append(request.tool_name)
-            return SimpleNamespace(approved="false", scope="session", reason="")
+            return answer
 
     registry = ApprovalRegistry()
     registry.set_backend(Backend())
+    def check(decision):
+        assert asked == ["deploy"]
+        assert decision.approved is (approved is True)
+        if isinstance(approved, bool):
+            assert decision is answer
+        assert registry.is_already_approved("deploy", {}, "ops") is (approved is True)
+        assert not registry._is_session_scoped("ops", "deploy", {})
+
     if is_async:
-        asyncio.run(registry.approve_async("ops", "deploy", {}, force=True))
+        async def approve():
+            check(await registry.approve_async("ops", "deploy", {}, force=True))
+
+        asyncio.run(approve())
     else:
-        registry.approve_sync("ops", "deploy", {}, force=True)
-    assert asked == ["deploy"]
-    assert not registry.is_already_approved("deploy", {}, "ops")
-    assert not registry._is_session_scoped("ops", "deploy", {})
+        check(registry.approve_sync("ops", "deploy", {}, force=True))
 
 
 @pytest.mark.parametrize("answer, approved", [
