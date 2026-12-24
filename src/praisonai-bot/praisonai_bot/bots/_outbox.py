@@ -513,6 +513,10 @@ class OutboundQueue:
                     self._mark_permanent_failure(
                         entry.id, "Max attempts exceeded"
                     )
+                    logger.error(
+                        "Gave up on queued message to %s after %d attempts: %s",
+                        entry.target, entry.attempts, entry.error,
+                    )
                     failed += 1
                     continue
             

@@ -8113,12 +8113,10 @@ class WebSocketGateway:
         if self._scheduled_outbox is not None:
             return self._scheduled_outbox
         try:
-            from pathlib import Path
             from praisonai_bot.bots import OutboundQueue
+            from praisonai_bot.scheduler._handoff import outbox_path
 
-            self._scheduled_outbox = OutboundQueue(
-                Path.home() / ".praisonai" / "state" / "gateway_outbox.sqlite"
-            )
+            self._scheduled_outbox = OutboundQueue(outbox_path())
         except Exception as e:  # pragma: no cover - defensive import/build guard
             logger.debug(
                 "OutboundQueue unavailable for scheduled delivery, falling back "
@@ -9128,6 +9126,11 @@ class WebSocketGateway:
             "clients": len(self._clients),
             "channels": channel_status,
             "last_inbound_at": self._last_inbound_ts,
+            # Other processes may add to ``scheduled_outbox``: the tick drains it.
+            "accepts_scheduled_results": bool(
+                self._scheduler_task and not self._scheduler_task.done()
+                and not self._draining
+            ),
         }
 
         # Issue #3518: expose a single, unified degraded-owner surface so an
@@ -9643,26 +9646,8 @@ class WebSocketGateway:
                 category=category, identity=identity, _delivery_source=source,
             )
 
-        # The ``scheduled_outbox`` is a single shared queue, so ``drain`` may
-        # process rows other than the one we just enqueued. The sender must use
-        # each *row's own* idempotency key (carried in its payload) rather than
-        # this call's ``idem`` — otherwise an older row would be sent under our
-        # key, poisoning the router's LRU so our real row is later suppressed as
-        # a duplicate and lost. Fall back to the row's ``target`` for any legacy
-        # payload written before this field existed.
-        async def _send(target: str, payload: Dict[str, Any], checkpoint) -> bool:
-            return await router.deliver(
-                target,
-                payload.get("text", ""),
-                idempotency_key=payload.get("idempotency_key") or target,
-                category=payload.get("category"),
-                identity=payload.get("identity"),
-                _outbox_progress=(payload, checkpoint),
-                _delivery_source=payload.get("source"),
-            )
-
         try:
-            await outbox.drain(_send, _checkpoint=True)
+            await self._drain_outbox(outbox, router)
         except Exception as e:  # pragma: no cover - defensive
             logger.debug(
                 "Outbox drain failed for %s, falling back to router: %s",
@@ -9680,6 +9665,45 @@ class WebSocketGateway:
         # and a re-fired job whose original already landed (suppressed duplicate,
         # issue #3231); any other status is a genuine miss for this key.
         return outbox.status_for(idem) == "sent"
+
+    async def _drain_outbox(self, outbox: Any, router: Any) -> None:
+        """Send every row that is due, each under its own key."""
+        # The ``scheduled_outbox`` is a single shared queue, so ``drain`` may
+        # process rows other than the one a caller just enqueued. The sender must
+        # use each *row's own* idempotency key (carried in its payload), never the
+        # caller's — otherwise an older row would be sent under that key,
+        # poisoning the router's LRU so the caller's row is later suppressed as
+        # a duplicate and lost. Fall back to the row's ``target`` for any legacy
+        # payload written before this field existed.
+        async def _send(target: str, payload: Dict[str, Any], checkpoint) -> bool:
+            return await router.deliver(
+                target,
+                payload.get("text", ""),
+                idempotency_key=payload.get("idempotency_key") or target,
+                category=payload.get("category"),
+                identity=payload.get("identity"),
+                _outbox_progress=(payload, checkpoint),
+                _delivery_source=payload.get("source"),
+            )
+
+        await outbox.drain(_send, _checkpoint=True)
+
+    async def _drain_scheduled_outbox(self) -> None:
+        """Send results left by other processes and retry earlier failures.
+
+        Runs in the scheduler task, so it never competes with
+        ``_deliver_scheduled_result`` for a row. The router logs failed sends.
+        """
+        from praisonai_bot.scheduler._handoff import outbox_path
+
+        try:
+            if self._scheduled_outbox is None and not outbox_path().exists():
+                return
+            router, outbox = self.delivery_router, self.scheduled_outbox
+            if router is not None and outbox is not None:
+                await self._drain_outbox(outbox, router)
+        except Exception:
+            logger.exception("Could not send queued scheduled results")
 
     def _build_run_policy(self) -> Optional[Any]:
         """Construct the unattended-run safety policy for scheduled jobs.
@@ -9863,6 +9887,7 @@ class WebSocketGateway:
             try:
                 while True:
                     try:
+                        await self._drain_scheduled_outbox()
                         executor._run_policy = self._build_run_policy()
                         await executor.tick_all()
                         failures = 0
