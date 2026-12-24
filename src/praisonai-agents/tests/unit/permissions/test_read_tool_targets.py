@@ -127,6 +127,14 @@ def test_all_path_arguments_are_checked(tmp_path):
     assert denied(run(agent, {"path": "main.py", "filepath": ".env"}))
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+def test_refusal_names_the_path_that_caused_it(tmp_path, is_async):
+    agent = make(tmp_path, {"read:config/*": "deny"}, named("read_multiple_files", "files"))
+    result = run(agent, {"files": ["main.py", "config/prod.env"]}, "read_multiple_files", is_async)
+    assert denied(result)
+    assert result["error"].endswith("blocked by permission policy for path 'config/prod.env'")
+
+
 @pytest.mark.parametrize("name,args", [
     ("code_read_file", {"path": ".env"}),
     ("read_multiple_files", {"files": [{"path": "main.py"}, {"path": ".env"}]}),

@@ -3210,11 +3210,12 @@ class ToolExecutionMixin:
         except Exception:  # noqa: BLE001 — fingerprint is best-effort scoping
             return str(function_name)
 
-    def _permission_manager_read_action(self, function_name, arguments, consume=True):
+    def _permission_manager_read_action(self, function_name, arguments, consume=True, only=None):
         """Return the ``PermissionManager`` action for the paths a read tool names.
 
         ``None`` without a manager, for tools that do not read files, and when
-        no rule, saved approval or secret-file default applies.
+        no rule, saved approval or secret-file default applies. *only* limits
+        the check to one of the paths.
         """
         manager = getattr(self, "_permission_manager", None)
         resolve = getattr(manager, "resolve_read_action", None)
@@ -3225,7 +3226,7 @@ class ToolExecutionMixin:
         if paths is None:
             return None
         return resolve(
-            paths, getattr(self, "name", None),
+            paths if only is None else [only], getattr(self, "name", None),
             read_file=function_name.endswith("read_file"),
             contents=function_name in READ_CONTENT_TOOLS,
             call_targets=(function_name, f"tool:{function_name}",
@@ -3491,10 +3492,18 @@ class ToolExecutionMixin:
                     return denied
             except Exception as e:
                 logger.debug("permission manager is_denied failed for %s: %s", target, e)
+        from ..approval.utils import read_tool_paths
         from ..permissions import PermissionAction
-        if self._permission_manager_read_action(
+        paths = read_tool_paths(function_name, arguments)
+        if paths and self._permission_manager_read_action(
             function_name, arguments, consume=False
         ) == PermissionAction.DENY:
+            for path in paths:
+                if self._permission_manager_read_action(
+                    function_name, arguments, consume=False, only=path
+                ) == PermissionAction.DENY:
+                    denied["error"] += f" for path '{path}'"
+                    break
             return denied
         return None
 
