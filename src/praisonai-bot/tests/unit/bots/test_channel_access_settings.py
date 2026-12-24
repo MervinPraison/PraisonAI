@@ -17,6 +17,7 @@ UUID_1, UUID_2 = "9b2f0c1e-0000-4000-8000-00000000000a", "9b2f0c1e-0000-4000-800
 def _isolated_home(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "fixture")  # else a gateway saves and exports a new one
     # Platform settings that a file may leave to the environment.
     for key, value in {"SLACK_APP_TOKEN": "xapp-t", "SIGNAL_ACCOUNT": "+1", "WHATSAPP_PHONE_NUMBER_ID": "1",
                        "WHATSAPP_VERIFY_TOKEN": "v"}.items():
@@ -846,7 +847,9 @@ MESSAGES = {  # mode -> (send, sender id and chat id of the run it starts)
     "whatsapp-web": [
         (lambda bot, u, c: _web_reaches_agent(bot, u.split("@")[0], c if "@g.us" in c else ""), u + JID, c or u + JID)
         for u in ("15550001", "15550002", "15550003") for c in ("", "g1@g.us", "g2@g.us")
-    ] + [(lambda bot, u, c: _web_reaches_agent(bot, "15557777", from_me=True), "15557777" + JID, "15557777" + JID)],
+    ] + [  # what the account itself writes: to itself, to a friend, to a group
+        (lambda bot, u, c: _web_reaches_agent(bot, u.split("@")[0], c, from_me=True), u + JID, c)
+        for u, c in (("15557777", "15557777" + JID), ("15550001", "15558888" + JID), ("15557777", "g1@g.us"))],
 }
 
 

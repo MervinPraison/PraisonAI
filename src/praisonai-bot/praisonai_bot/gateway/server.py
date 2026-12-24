@@ -12927,9 +12927,12 @@ class WebSocketGateway:
                 return access.is_signal_sender_allowed(channel, ids, group)
             if web:
                 chat = chat_id if "@g.us" in chat_id else ids[0]
-                return chat_id in getattr(bot, "_own_chats", ()) or (
-                    access.is_web_sender_allowed(channel, ids[0], chat)
-                )
+                sent_to = getattr(bot, "_own_messages", {}).get((sender, chat_id))
+                if sent_to == "":  # the account's chat with itself
+                    return True
+                if sent_to and not channel._respond_to_all:
+                    return False
+                return access.is_web_sender_allowed(channel, ids[0], sent_to or chat)
             if platform == "whatsapp":
                 return access.is_open_channel_sender_allowed(channel, ids[0], ids[0])
             if platform in ("telegram", "discord", "slack", "email", "agentmail"):

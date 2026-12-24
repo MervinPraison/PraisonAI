@@ -10,6 +10,14 @@ from praisonai_bot.bots._session import BotSessionManager
 from praisonai_bot.gateway.server import WebSocketGateway
 
 
+@pytest.fixture(autouse=True)
+def _isolated_gateway(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    # Without a token the gateway saves a new one in the home directory and exports it.
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "fixture")
+
+
 class _Controller:
     def __init__(self):
         self.reasons = []
@@ -170,10 +178,13 @@ def test_whatsapp_web_group_runs_follow_the_group_rule():
 
 
 def test_whatsapp_web_keeps_runs_in_the_accounts_own_chat_only():
-    own = "15557777@s.whatsapp.net"
-    gw, runs = _gateway_with_runs(own, "15557777:2@s.whatsapp.net")
-    gw._channel_bots["tg"]._own_chats = {own}  # the other run answers in a friend's chat
-    same = {"platform": "whatsapp", "mode": "web"}
+    own, friend = "15557777@s.whatsapp.net", "15558888@s.whatsapp.net"
+    gw, runs = _gateway_with_runs(own, "to a friend")
+    bot, run = gw._channel_bots["tg"], runs["to a friend"]
+    bot._session._run_origins[id(run)] = (run, own, friend)
+    bot._own_messages = {(own, own): "", (own, friend): friend}
+    # A user list that names the account does not open other people's chats to it.
+    same = {"platform": "whatsapp", "mode": "web", "allowed_numbers": ["15557777"]}
     assert gw._stop_revoked_runs(_cfg(**same, respond_to_all=True), _cfg(**same)) == 1
     assert runs[own].reasons == []
     assert gw._stop_revoked_runs(_cfg(**same), _cfg(**same, blocklist=["15557777"])) == 2
