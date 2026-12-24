@@ -398,3 +398,31 @@ def test_the_same_call_is_approved_once_with_and_without_a_limit(server, limit):
         assert approver.asked == ["write_file"] * 2
     finally:
         turn_limit.run_deadline.reset(bound)
+
+
+def test_code_left_behind_by_a_turn_starts_no_other_tool():
+    from types import SimpleNamespace
+    from praisonaiagents.tools import python_tools, tool_proxy
+    started, seen = [], {}
+
+    def first():
+        """First."""
+        started.append("first")
+
+    agent = Agent(name="t", instructions="x", llm=ROUTES["native"], tools=[first], output="silent")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(python_tools, "build_code_execution_tools", lambda **kw: seen.update(kw) or [])
+        agent._attach_code_execution_tools(
+            "unsafe", SimpleNamespace(code_tools=True, code_tools_allow=["first"]))
+
+    def call():
+        return tool_proxy._invoke_with_approval("first", first, (), {}, policy_hook=seen["policy_hook"])
+
+    call()
+    bound = turn_limit.run_deadline.set(time.monotonic())
+    try:
+        with pytest.raises(PermissionError, match="turn was stopped"):
+            call()
+    finally:
+        turn_limit.run_deadline.reset(bound)
+    assert started == ["first"]

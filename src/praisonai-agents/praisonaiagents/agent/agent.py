@@ -3548,6 +3548,8 @@ Summary:"""
             from ..tools.path_safety import read_filter
 
             def policy_hook(name, arguments):
+                if self._turn_is_over():  # code left behind by a cut turn may still be running
+                    return self._tool_not_started(name)["error"], arguments
                 if not self._is_bypass_mode():
                     deny = self._check_permission_manager_deny(name, arguments)
                     if isinstance(deny, dict):
