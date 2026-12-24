@@ -689,7 +689,9 @@ class Session:
             return found
         # Direct writes of a session without a named user, and older ones, name nobody or
         # the user in memory_config. Over-fetch: other users' records may rank ahead of them.
-        others = {None, ""} if self._user_named else {None, "", self.memory_config.get("user_id")}
+        others = {None, ""}
+        if not self._user_named:
+            others |= {self.memory_config.get("user_id")} - {self.user_id}
         unowned = [r for r in search(query, limit=limit * 10)
                    if (r.get("metadata") or {}).get("user_id") in others]
         if not self._user_named:

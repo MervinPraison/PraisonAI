@@ -58,15 +58,34 @@ def test_agent_of_a_named_session_recalls_only_that_users_records():
     agent = Session(session_id="S", user_id="ann").Agent(name="A")
     for one in (agent, agent.clone_for_channel()):
         assert one.user_id == "ann"
-        context = one._memory_instance.get_context("apple")
-        assert "of ann" in context and "of bob" not in context
+        memory = one._memory_instance
+        for context in (memory.get_context("apple"), str(memory.build_cache_optimized_context("apple"))):
+            assert "of ann" in context and "of bob" not in context
+
+
+def test_named_user_wins_over_the_config_in_every_context():
+    Session(session_id="S", user_id="ann").add_memory("apple pie recipe of ann")
+    session = Session(session_id="S", user_id="bob", memory_config={"user_id": "ann"})
+    session.add_memory("apple pie recipe of bob")
+    session.memory.store_entity("apple", "fruit", "owned by bob", "")
+    memory = session.memory
+    for context in (memory.get_context("apple"), str(memory.build_cache_optimized_context("apple"))):
+        assert "of bob" in context and "of ann" not in context
+    assert "owned by bob" in memory.search_entity("apple")[0]["text"]
+
+
+def test_config_naming_the_default_user_finds_each_record_once():
+    session = Session(session_id="S", memory_config={"user_id": "default_user"})
+    session.add_memory("apple pie recipe")
+    assert _texts(session, "apple") == ["apple pie recipe"]
 
 
 def test_structured_write_for_another_user_is_that_users_record():
     session = Session(session_id="S", user_id="ann")
     session.memory.store_short_term_structured("apple tart", user_id="bob", quality_score=9.0, auto_promote=False)
+    session.memory.store_short_term_structured("apple cake", {}, 9.0, "bob", False)
     assert _texts(session, "apple", "short") == []
-    assert _texts(Session(session_id="S", user_id="bob"), "apple", "short") == ["apple tart"]
+    assert sorted(_texts(Session(session_id="S", user_id="bob"), "apple", "short")) == ["apple cake", "apple tart"]
 
 
 def test_record_naming_another_user_keeps_that_user():

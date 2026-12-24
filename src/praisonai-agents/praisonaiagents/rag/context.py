@@ -191,7 +191,7 @@ def search_knowledge(
     Returns:
         List of search results (dicts or SearchResultItem objects)
     """
-    results = knowledge.search(query, **{k: v for k, v in scope.items() if v is not None})
+    results = knowledge.search(query=query, **{k: v for k, v in scope.items() if v is not None})
     if isinstance(results, dict):
         results = results.get("results")
     elif isinstance(getattr(results, "results", None), list):

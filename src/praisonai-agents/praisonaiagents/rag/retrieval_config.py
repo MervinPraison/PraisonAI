@@ -24,6 +24,10 @@ class CitationsMode(str, Enum):
     HIDDEN = "hidden"    # Include in metadata only, not in response text
 
 
+# Choosing any of these makes the AUTO policy conditional.
+_POLICY_FIELDS = ("policy", "auto_keywords", "auto_min_length")
+
+
 @dataclass
 class RetrievalConfig:
     """
@@ -124,11 +128,16 @@ class RetrievalConfig:
     def __new__(cls, *args, **kwargs):
         config = super().__new__(cls)
         # The field cannot tell a chosen AUTO from the default one.
-        config._policy_chosen = len(args) > 1 or not kwargs.keys().isdisjoint(
-            ("policy", "auto_keywords", "auto_min_length"))
+        config._policy_given = len(args) > 1 or not kwargs.keys().isdisjoint(_POLICY_FIELDS)
         return config
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in _POLICY_FIELDS and "_policy_chosen" in self.__dict__:
+            self._policy_chosen = True  # set after construction
+
     def __post_init__(self):
+        self._policy_chosen = self.__dict__.pop("_policy_given")
         if self.persist_path is None:
             from ..paths import get_project_data_dir
             self.persist_path = str(get_project_data_dir())
@@ -213,6 +222,7 @@ class RetrievalConfig:
             "embedder_provider": self.embedder_provider,
             "embedder_model": self.embedder_model,
             "embedder_config": self.embedder_config,
+            "auto_keywords": sorted(self.auto_keywords),
             "auto_min_length": self.auto_min_length,
             "policy_chosen": self._policy_chosen,
             "context_template": self.context_template,
@@ -365,10 +375,7 @@ class RetrievalConfig:
         elif self.policy == RetrievalPolicy.NEVER:
             return False
         else:  # AUTO
-            fields = self.__dataclass_fields__
-            chosen = (self._policy_chosen or self.auto_min_length != fields["auto_min_length"].default
-                      or self.auto_keywords != fields["auto_keywords"].default_factory())
-            return not chosen or self._needs_retrieval(query)
+            return not self._policy_chosen or self._needs_retrieval(query)
     
     def _needs_retrieval(self, query: str) -> bool:
         """Check if query needs retrieval based on heuristics."""

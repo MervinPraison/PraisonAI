@@ -319,7 +319,8 @@ class AutoRagAgent:
         context_pack = None
         
         # Determine if we should retrieve
-        kwargs["skip_retrieval"] = True  # decided here: the agent must not search again
+        if hasattr(self.agent, "_get_knowledge_context"):
+            kwargs["skip_retrieval"] = True  # decided here: the agent must not search again
         should_retrieve = self._should_retrieve(
             message,
             force_retrieval=force_retrieval,
