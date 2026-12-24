@@ -2256,7 +2256,15 @@ export class Agent {
     if (!this.cache) return;
     
     const cacheKey = this.cacheKeyFor(prompt, previousResult);
-    this.responseCache.set(cacheKey, { response, timestamp: Date.now() });
+    const now = Date.now();
+    // Oldest first, so the expired answers are at the front: drop them, or the
+    // cache of a long-lived agent only ever grows.
+    this.responseCache.delete(cacheKey);
+    for (const [key, { timestamp }] of this.responseCache) {
+      if ((now - timestamp) / 1000 < this.cacheTTL) break;
+      this.responseCache.delete(key);
+    }
+    this.responseCache.set(cacheKey, { response, timestamp: now });
   }
 
   /**
