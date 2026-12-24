@@ -181,7 +181,7 @@ class MemoryMixin:
             if owned is not None:
                 owned.append(msg)
 
-    def _add_to_chat_history_if_not_duplicate(self, role, content) -> bool:
+    def _add_to_chat_history_if_not_duplicate(self, role, content) -> Optional[dict]:
         """Thread-safe method to add messages to chat history only if not duplicate.
         
         Atomically checks for duplicate and adds message under the same lock to prevent TOCTOU races.
@@ -191,14 +191,14 @@ class MemoryMixin:
             content: Message content
             
         Returns:
-            bool: True if message was added, False if duplicate was detected
+            The message that was added, or None if it is a duplicate of the last one
         """
         with self._history_lock:
             # Check for duplicate within the same critical section
             if (self.chat_history and 
                 self.chat_history[-1].get("role") == role and 
                 self.chat_history[-1].get("content") == content):
-                return False
+                return None
             
             # Not a duplicate, add the message
             msg = {"role": role, "content": content}
@@ -206,20 +206,21 @@ class MemoryMixin:
             owned = _active_turn_owned.get()
             if owned is not None:
                 owned.append(msg)
-            return True
+            return msg
 
-    def _remove_unanswered_prompt(self, start, content):
-        """Remove a stream's own user message, added at ``start`` or later.
+    def _remove_unanswered_prompt(self, prompt):
+        """Remove a stream's own user message (None: it added none)."""
+        self._remove_from_chat_history((prompt,))
+
+    def _remove_from_chat_history(self, messages):
+        """Remove the entries a stream added, by identity.
 
         Everything else stays: another turn, or a deferred tool result, may have
-        added messages since.
+        added messages since, even one with the same text.
         """
+        own = {id(message) for message in messages}
         with self._history_lock:
-            for i in range(start, len(self.chat_history)):
-                message = self.chat_history[i]
-                if message.get("role") == "user" and message.get("content") == content:
-                    del self.chat_history[i]
-                    return
+            self.chat_history[:] = [m for m in self.chat_history if id(m) not in own]
 
     def _truncate_chat_history(self, length):
         """Thread-safe method to truncate chat history to specified length.
@@ -818,7 +819,7 @@ class MemoryMixin:
         tool_calls=None,
         tool_call_id: Optional[str] = None,
     ):
-        """Persist a message to the DB or session store.
+        """Persist a message to the DB or session store; True if it was written.
 
         Args:
             role: Message role ("user", "assistant", "system", "tool").
@@ -831,7 +832,7 @@ class MemoryMixin:
                 the assistant tool call it answers (Issue #3089).
         """
         if self._is_ephemeral():
-            return  # ephemeral() turns are never permanently stored
+            return False  # ephemeral() turns are never permanently stored
         # Try DB adapter first
         if self._db is not None:
             try:
@@ -860,10 +861,11 @@ class MemoryMixin:
                         )
             except Exception as e:
                 logger.warning(f"Failed to persist message to DB: {e}")
-            return
+                return False
+            return True
         
         # Fall back to session store (JSON-based)
-        self._store_messages([{
+        return self._store_messages([{
             "role": role, "content": content,
             "tool_calls": tool_calls, "tool_call_id": tool_call_id,
         }])
@@ -880,10 +882,10 @@ class MemoryMixin:
             )
 
     def _store_messages(self, messages):
-        """Add messages and the run stats to the session store."""
+        """Add messages and the run stats to the session store; True if they were written."""
         store, session_id = self._session_store, self._session_id
         if store is None or session_id is None:
-            return
+            return False
         from ..session.store import DefaultSessionStore
         # A custom store, or a subclass with its own add_message, sees every message.
         bulk = isinstance(store, DefaultSessionStore) and all(
@@ -903,8 +905,10 @@ class MemoryMixin:
                     self._auto_save_last_index = (
                         getattr(self, "_auto_save_last_index", 0) + len(messages)
                     )
+            return True
         except Exception as e:
             logger.warning(f"Failed to persist message to session store: {e}")
+            return False
 
     def _store_message(self, store, message):
         """Add one message; tool calls and results stay linked for resume (Issue #3089)."""
