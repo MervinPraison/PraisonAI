@@ -277,6 +277,12 @@ def apply_yaml_session_defaults(
     if not spec.session_id:
         return cli_session, cli_create_session
     if not cli_fork and not _wrapper_reuses_declared_sessions():
+        if not cli_create_session and not resolve_create_session(spec):
+            raise ValueError(
+                f"{file_path} asks to run only in the existing session "
+                f"'{spec.session_id}', which needs a newer praisonai package. "
+                "Run: pip install -U praisonai"
+            )
         logger.warning(
             "Session '%s' in %s is ignored: it needs a newer praisonai package. "
             "Run: pip install -U praisonai", spec.session_id, file_path,

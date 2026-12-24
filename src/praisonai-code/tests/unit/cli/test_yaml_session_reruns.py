@@ -217,6 +217,18 @@ def test_an_older_wrapper_runs_the_file_without_the_session(
     assert _apply(path, cli_session="job") == ("job", False)
 
 
+@pytest.mark.parametrize("setting", ["require_existing_session: true", "create_session: false"])
+def test_an_older_wrapper_does_not_drop_a_required_session(store, tmp_path, monkeypatch, setting):
+    path = tmp_path / "agents.yaml"
+    path.write_text(f"session_id: job\n{setting}\n" + TASKS)
+    monkeypatch.setattr(
+        "praisonai_code._wrapper_bridge.optional_wrapper_attr",
+        lambda *args: type("OldAdapter", (), {}),
+    )
+    with pytest.raises(ValueError, match="existing session 'job'.*pip install -U praisonai"):
+        _apply(path)
+
+
 @pytest.fixture
 def team(store, monkeypatch, tmp_path):
     """Run agents.yaml for real, with the model replaced by a recorder."""
