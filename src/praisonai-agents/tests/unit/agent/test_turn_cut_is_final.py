@@ -9,7 +9,7 @@ import pytest
 pytest.importorskip("litellm")
 
 from praisonaiagents.utils import turn_limit  # noqa: E402
-from tests.unit.agent.test_turn_time_limit import LIMIT, TOOL_LIMIT, Token, make, server  # noqa: E402,F401  (fixture)
+from tests.unit.agent.test_turn_time_limit import LIMIT, MODES, ROUTES, TOOL_LIMIT, Token, make, run, server  # noqa: E402,F401  (fixture)
 
 routes = pytest.mark.parametrize("route", ["native", "litellm"])
 
@@ -366,6 +366,16 @@ def test_a_spawned_team_member_does_not_inherit_the_limit(server):
 
     asyncio.run(main())
     assert seen == [None]
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_turn_cancelled_before_it_starts_says_so(server, route, mode):
+    agent, token = make(server, route), Token()
+    token._event.set()
+    out, _ = run(agent, mode, cancel_token=token)
+    assert isinstance(out, InterruptedError)
+    assert (agent.last_stop_reason, server.requests) == ("cancelled", 0)
 
 
 # Other callers of an agent that ran out of time.

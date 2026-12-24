@@ -7349,6 +7349,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _stream_cancel_token = self._turn_cancel_token(
             _stream_cancel_source, explicit=kwargs.get('cancel_token') is not None)
         if _stream_cancel_token is not None and _stream_cancel_token.is_set():
+            _note_stopped_turn(self, _stream_cancel_token)
             reason = getattr(_stream_cancel_token, "reason", None) or "cancelled before LLM call"
             raise InterruptedError(f"Agent stream cancelled: {reason}")
         # Once the caller sees text or a local tool starts, replay is unsafe.
