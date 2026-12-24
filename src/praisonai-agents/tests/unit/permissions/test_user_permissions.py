@@ -16,6 +16,8 @@ DENY_TXT = {"read:*.txt": "deny"}
 @pytest.fixture(autouse=True)
 def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    monkeypatch.setattr("praisonaiagents.permissions.manager.DEFAULT_PERMISSIONS_DIR", str(tmp_path / "perms"))
     monkeypatch.chdir(tmp_path)
     previous = set_user_permissions(None)
     yield
@@ -86,6 +88,63 @@ def test_file_rules_keep_default_denials_and_yield_to_same_user_pattern():
     agent = Agent(instructions="x")
     attach_file_permissions(agent, {}, {"permissions": DENY_TXT})
     assert not _denied(agent)
+
+
+def _built_with(rules, user):
+    """An agent whose constructor and file both hold *rules*, as the CLI builds it."""
+    set_user_permissions(user)
+    agent = Agent(name="a", instructions="x", approval={"permissions": rules})
+    attach_file_permissions(agent, {"permissions": rules}, {})
+    return agent
+
+
+def test_a_user_rule_replaces_the_same_pattern_of_the_constructor():
+    agent = _built_with({"read:*.txt": "deny", "read:*.md": "deny"}, {"read:*.txt": "allow", "read:*": "allow"})
+    for checked in (agent, agent.clone_for_channel()):
+        assert not _denied(checked)
+        assert _denied(checked, "a.md")  # another pattern: the stricter rule applies
+
+
+@pytest.mark.parametrize("rule", ["nope", {"action": "allow", "enabled": False}, {"action": "allow", "agent_name": "b"}])
+def test_a_user_rule_that_is_not_in_force_replaces_nothing(rule):
+    assert _denied(_built_with(DENY_TXT, {"read:*.txt": rule}))
+
+
+def test_a_saved_rule_stays_next_to_the_same_user_pattern():
+    PermissionManager().add_rule(PermissionRule(pattern="web:*", action=PermissionAction.ALLOW))
+    set_user_permissions({"web:*": "ask"})
+    agent = Agent(instructions="x")
+    attach_file_permissions(agent, {"permissions": {"web:*": "deny"}}, {})
+    assert agent._permission_manager.check("web:x").action == PermissionAction.ALLOW
+
+
+def test_rules_hold_when_the_permissions_folder_is_a_file(tmp_path):
+    (tmp_path / "perms").write_text("")
+    set_user_permissions(DENY_TXT)
+    agent = Agent(instructions="x")
+    # What the user saved there is unknown, so nothing else is permitted either.
+    assert _denied(agent) and _denied(agent, "a.md")
+
+
+def test_rules_hold_when_the_permissions_folder_cannot_be_created(monkeypatch, tmp_path):
+    def _refuse(path, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr("praisonaiagents.permissions.manager.os.makedirs", _refuse)
+    set_user_permissions(DENY_TXT)
+    manager = PermissionManager()
+    assert not (tmp_path / "perms").exists()
+    assert manager.check("read:a.txt").action == PermissionAction.DENY
+    manager.approve("web:x", True, scope="session")  # kept for this process
+    assert manager.check("web:x").action == PermissionAction.ALLOW
+
+
+def test_rules_hold_when_saved_approvals_cannot_be_read(tmp_path):
+    (tmp_path / "perms").mkdir()
+    (tmp_path / "perms" / "approvals.json").write_text("[1]")
+    set_user_permissions(DENY_TXT)
+    agent = Agent(instructions="x")
+    assert _denied(agent) and not _denied(agent, "a.md")
 
 
 def test_file_rules_must_be_a_mapping():
@@ -179,6 +238,7 @@ def test_a_piped_answer_is_read_for_every_ask_rule(source, is_async, pipe):
     assert _lookup(_lookup_agent(source), is_async) == "VALUE"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="a pipe cannot be polled on Windows")
 @pytest.mark.parametrize("source", ["user", "file"])
 @pytest.mark.parametrize("is_async", [False, True])
 def test_a_silent_pipe_is_not_waited_on_for_user_and_file_rules(source, is_async, pipe):
@@ -233,15 +293,18 @@ def test_a_user_deny_holds_over_a_saved_approval(tmp_path):
     assert manager.check("web:x").action == PermissionAction.ALLOW
 
 
+@pytest.mark.parametrize("one_time", [False, True])
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("mode", ["bypass", "accept_edits", "plan", "dont_ask", "default"])
-def test_a_user_deny_holds_in_every_permission_mode(mode, is_async):
+def test_a_user_deny_holds_in_every_permission_mode(mode, is_async, one_time):
     def lookup(q: str) -> str:
         """Look up."""
         return "VALUE"
 
     set_user_permissions({"lookup": "deny"})
     agent = Agent(instructions="x", tools=[lookup], approval={"permission_mode": mode})
+    if one_time:
+        agent._permission_manager.approve("lookup", True, scope="once")
     assert "blocked by permission policy" in _lookup(agent, is_async)
 
 

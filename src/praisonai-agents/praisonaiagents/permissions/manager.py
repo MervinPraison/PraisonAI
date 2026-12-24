@@ -231,13 +231,13 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
 
     Reads the agent's ``approval.permissions`` and ``permissions``, then the
     file's top-level ``permissions``; the first rule for a pattern counts. A
-    pattern the user set for this process keeps the user's action. Only rules
-    are added: the agent's approval backend and default denials stay as they are.
+    pattern the user set for this process keeps the user's action, also where the
+    agent was built with the file's rule. The agent's approval backend and default
+    denials stay as they are.
     """
     agent_config = agent_config if isinstance(agent_config, dict) else {}
     approval = agent_config.get("approval")
     rules: Dict[str, Any] = {}
-    user_rules = get_user_permissions()
     for block in (approval.get("permissions") if isinstance(approval, dict) else None,
                   agent_config.get("permissions"), file_config.get("permissions")):
         if not block:
@@ -245,7 +245,7 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
         if not isinstance(block, dict):
             raise ValueError("'permissions' must map patterns to allow, deny or ask, "
                              f"got {type(block).__name__}")
-        rules.update({p: a for p, a in block.items() if p not in rules and p not in user_rules})
+        rules.update({p: a for p, a in block.items() if p not in rules})
     if not rules:
         return
     manager = getattr(agent, "_permission_manager", None)
@@ -253,9 +253,16 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
         manager = agent._permission_manager = PermissionManager(
             agent_name=getattr(agent, "name", None), workspace_root=os.getcwd()
         )
+    # The user's valid rules for this agent; a rule that is not in force replaces nothing.
+    replaced = {r.pattern for r in manager._user_rules
+                if r.enabled and r.agent_name in (None, manager.agent_name)}.intersection(rules)
+    with manager._lock:
+        manager._rules = [r for r in manager._rules
+                          if r.pattern not in replaced or r.id not in manager._declared_ids]
     # Above rules from the command line, so a catch-all there cannot hide these.
     known = set(manager._declared_ids)
-    manager.load_rules_from_config(rules, priority_base=60)
+    manager.load_rules_from_config(
+        {p: a for p, a in rules.items() if p not in replaced}, priority_base=60)
     manager._host_ids |= manager._declared_ids - known
     agent._file_permissions = rules  # for ``clone_for_channel``
 
@@ -335,8 +342,11 @@ class PermissionManager:
             self._user_rules, self._rules = self._rules, []
             self._host_ids.update(r.id for r in self._user_rules)
 
-        # Ensure storage directory exists
-        os.makedirs(self.storage_dir, exist_ok=True)
+        # Ensure storage directory exists. Without it the rules above still hold.
+        try:
+            os.makedirs(self.storage_dir, exist_ok=True)
+        except OSError as e:
+            _warn_once("Cannot create the permissions folder, approvals will not be saved: %s", e)
         
         # Load persistent data
         self._load_rules()
@@ -457,10 +467,10 @@ class PermissionManager:
             try:
                 with open(path, "r") as f:
                     data = json.load(f)
-                self._approvals = [PersistentApproval.from_dict(a) for a in data]
+                approvals = [PersistentApproval.from_dict(a) for a in data]
                 # Filter out expired approvals
-                self._approvals = [a for a in self._approvals if a.is_valid()]
-            except (json.JSONDecodeError, IOError) as e:
+                self._approvals = [a for a in approvals if a.is_valid()]
+            except (OSError, ValueError, TypeError, AttributeError, RecursionError) as e:
                 logger.warning(f"Failed to load approvals: {e}")
     
     def _save_approvals(self):
