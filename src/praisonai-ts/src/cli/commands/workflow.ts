@@ -229,7 +229,8 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
         instructions: declared.instructions || declared.role ||
           'You are a helpful AI assistant executing one step of a workflow.',
         llm: declared.llm || config.model,
-        verbose: config.verbose,
+        // The steps' answers are shown as they stream; a quiet agent prints nothing.
+        verbose: config.verbose || outputFormat !== 'json',
       });
       const prompt = context.length
         ? `${context.join('\n\n')}\n\n${step.task}`

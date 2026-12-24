@@ -83,6 +83,11 @@ function circularReplacer() {
             }
             seen.add(value);
         }
+        // JSON.stringify(new Error('x')) is '{}': name, message and stack are not enumerable.
+        if (value instanceof Error) {
+            const { name, message, stack } = value;
+            return { ...value, name, message, stack };
+        }
         return value;
     };
 }
@@ -242,6 +247,8 @@ export class Logger {
     private static verbose: boolean = true;
     private static pretty: boolean = false;
     private static formatter: LogFormatter | null = null;
+    /** Runs in progress that asked for silence (see {@link Logger.mute}). */
+    private static mutes = 0;
 
     private static get level(): LogLevel {
         if (this._level === undefined) {
@@ -267,6 +274,20 @@ export class Logger {
 
     static setVerbose(verbose: boolean): void {
         this.verbose = verbose;
+    }
+
+    /**
+     * Silence everything but errors until the returned function is called. An
+     * agent with `verbose: false` uses it for each run, because `setVerbose` is
+     * shared and an agent made later may have turned output back on.
+     */
+    static mute(): () => void {
+        this.mutes++;
+        return () => { this.mutes--; };
+    }
+
+    private static get silent(): boolean {
+        return !this.verbose || this.mutes > 0;
     }
 
     static setPretty(pretty: boolean): void {
@@ -303,7 +324,7 @@ export class Logger {
             return;
         }
         // Errors always print; everything else honours setVerbose(false).
-        if (level < LogLevel.ERROR && !this.verbose) {
+        if (level < LogLevel.ERROR && this.silent) {
             return;
         }
 
@@ -332,7 +353,7 @@ export class Logger {
             if (level === LogLevel.WARN) {
                 await PrettyLogger.warning(labelled, context);
             } else if (level === LogLevel.ERROR) {
-                await PrettyLogger.error(labelled, context);
+                await PrettyLogger.error(labelled, context instanceof Error ? circularReplacer()('', context) : context);
             } else {
                 await PrettyLogger.info(labelled, context);
             }
@@ -372,7 +393,7 @@ export class Logger {
     }
 
     static async success(message: string, data?: unknown): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
             await PrettyLogger.success(message, data);
@@ -385,7 +406,7 @@ export class Logger {
     }
 
     static async startSpinner(text: string): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
             await PrettyLogger.startSpinner(text);
@@ -395,7 +416,7 @@ export class Logger {
     }
 
     static async updateSpinner(text: string): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
             await PrettyLogger.updateSpinner(text);
@@ -405,6 +426,7 @@ export class Logger {
     }
 
     static async stopSpinner(success: boolean = true): Promise<void> {
+        // Not `silent`: a spinner started before a mute must still stop.
         if (!this.verbose) return;
 
         if (this.pretty) {
@@ -415,7 +437,7 @@ export class Logger {
     }
 
     static async table(headers: string[], data: (string | number)[][]): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
             await PrettyLogger.table(headers, data);
@@ -426,7 +448,7 @@ export class Logger {
     }
 
     static async section(title: string, content: string): Promise<void> {
-        if (!this.verbose) return;
+        if (this.silent) return;
 
         if (this.pretty) {
             await PrettyLogger.section(title, content);
