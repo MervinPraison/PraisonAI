@@ -9,7 +9,7 @@
 use futures::StreamExt;
 use praisonai::llm::*;
 use praisonai::ToolDefinition;
-use serde_json::json;
+use serde_json::{json, Value};
 
 type Checked<T = String> = Result<T, Box<dyn std::error::Error>>;
 
@@ -103,7 +103,10 @@ pub async fn run(config: LlmConfig) -> usize {
     type IsRight = fn(&LlmResponse) -> bool;
     let calls: IsRight = |r| r.tool_calls.iter().any(|c| c.arguments().contains("Paris"));
     let is_cut: IsRight = |r| r.finish_reason.as_deref() == Some("length");
-    let in_france: IsRight = |r| r.content.replace([' ', '\n'], "") == r#"{"country":"France"}"#;
+    let in_france: IsRight = |r| {
+        let answer = serde_json::from_str::<Value>(&r.content).ok();
+        answer == Some(json!({"country": "France"}))
+    };
     let greets: IsRight = |r| r.content.to_lowercase().contains("hello");
     let no_effort = with(|c| c.reasoning_effort("none"));
     for (name, config, message, is_right) in [

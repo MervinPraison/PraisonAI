@@ -88,6 +88,8 @@ struct Item {
     parts: Vec<Part>,
     /// Whether `data` is whole.
     is_done: bool,
+    /// The number and ID it was finished under. A repeated start changes the others.
+    done_as: (Option<u64>, Option<String>),
     /// Whether this is a message that is not part of the answer.
     is_commentary: bool,
     /// What was reported of a tool call.
@@ -181,6 +183,7 @@ impl Item {
             index,
             parts,
             is_done: false,
+            done_as: (index, string(data.get("id"))),
             is_commentary: data["phase"] == "commentary",
             told: ToldCall::default(),
             data: match kind {
@@ -275,7 +278,8 @@ impl Item {
         let mut data = self.data;
         if self.is_done {
             if let Some(data) = data.as_object_mut() {
-                data.remove("status");
+                // A field may be left out, but not all of them may be null.
+                data.retain(|name, value| name != "status" && !value.is_null());
             }
             return data;
         }
@@ -380,15 +384,20 @@ impl Answer {
         let known = self.find(item.kind, event, &data["id"]);
         // Some use one `call_id` for all calls. Said twice, a call is the same.
         let is_other = |old: &Item| {
-            let [old_text, text] = [old, &item].map(|item| item.text(PartKind::Arguments));
-            item.kind == ItemKind::Call
-                && old.index != item.index
-                && old.id() != item.id()
-                && !text.is_empty()
-                && old_text != text
+            let [was, now] = [old, &item].map(|item| item.text(PartKind::Arguments));
+            let json = |text: &str| serde_json::from_str::<Value>(text).ok();
+            let is_same = was == now || json(&was).is_some_and(|was| Some(was) == json(&now));
+            old.done_as.0 != item.done_as.0
+                && old.done_as.1 != item.done_as.1
+                && !now.is_empty()
+                && !(is_same && old.field("name") == item.field("name"))
+        };
+        let is_new = |at: usize| {
+            let mut same = self.calls().filter(|old| old.call_id() == item.call_id());
+            item.kind == ItemKind::Call && is_other(&self.items[at]) && same.all(is_other)
         };
         match known {
-            Some(at) if self.items[at].is_done && !is_other(&self.items[at]) => {}
+            Some(at) if self.items[at].is_done && !is_new(at) => {}
             Some(at) if !self.items[at].is_done => self.items[at].finish(item),
             _ => {
                 item.is_done = true;
@@ -422,7 +431,7 @@ impl Answer {
         if let Some(error) = error_in(response) {
             return Err(failure_from_error(error, None));
         }
-        let cut = response["incomplete_details"]["reason"].as_str();
+        let cut = filled(&response["incomplete_details"]["reason"]);
         let reason = match status {
             Some("completed") | None if cut.is_none() => "stop",
             Some("completed" | "incomplete") | None => match cut {
@@ -467,6 +476,7 @@ impl Answer {
         for item in &mut self.items {
             item.is_done = true;
         }
+        self.keep_what_is_left_out(&streamed);
 
         let all_text = |items: &[Item], with_commentary: bool| -> String {
             let items = items.iter();
@@ -490,15 +500,29 @@ impl Answer {
         let mut calls: Vec<_> = calls.map(Some).collect();
         let mut next = calls.len();
         let ids: Vec<_> = self.calls().filter_map(|c| c.field("call_id")).collect();
+        let item_ids: Vec<_> = self.calls().filter_map(|c| c.field("id")).collect();
         let new = self.items.iter_mut().filter(|i| i.kind == ItemKind::Call);
         for (place, call) in new.enumerate() {
             let id = call.field("call_id");
             let id_of = |old: &Option<Item>| old.as_ref()?.field("call_id");
             let same = |old: &Option<Item>| id.is_some() && id_of(old) == id;
-            let at = calls.iter().position(same).or_else(|| {
-                let id = id_of(calls.get(place)?);
-                id.is_none_or(|id| !ids.contains(&id)).then_some(place)
-            });
+            let fits = |old: &Item| {
+                let names = [old, &*call].map(|call| call.field("name"));
+                old.field("call_id").is_none_or(|id| !ids.contains(&id))
+                    && (names.contains(&None) || names[0] == names[1])
+            };
+            let same_item = |old: &Option<Item>| {
+                let old = old.as_ref().filter(|old| fits(old));
+                old.is_some_and(|old| old.id().is_some() && old.id() == call.id())
+            };
+            let at_place = || {
+                let old = calls.get(place)?.as_ref()?;
+                let is_other = old.field("id").is_some_and(|id| item_ids.contains(&id));
+                (fits(old) && !is_other).then_some(place)
+            };
+            let at = (calls.iter().position(same))
+                .or_else(|| calls.iter().position(same_item))
+                .or_else(at_place);
             match at.and_then(|at| calls[at].take()) {
                 Some(old) => {
                     call.told = old.told;
@@ -519,6 +543,35 @@ impl Answer {
                     call.told.number = next;
                     next += 1;
                 }
+            }
+        }
+    }
+
+    /// Some leave out of the finished response what they said before.
+    fn keep_what_is_left_out(&mut self, streamed: &[Item]) {
+        for kind in [ItemKind::Message, ItemKind::Reasoning] {
+            let old: Vec<_> = streamed.iter().filter(|i| i.kind == kind).collect();
+            let new = self.items.iter_mut().filter(|i| i.kind == kind);
+            let new: Vec<_> = new.collect();
+            let may_go_by_place = old.len() == new.len();
+            for (place, new) in new.into_iter().enumerate() {
+                let same = |old: &&Item| new.id().is_some() && old.id() == new.id();
+                let at_place = || {
+                    let old = *old.get(place).filter(|_| may_go_by_place)?;
+                    (old.id().is_none() || new.id().is_none()).then_some(old)
+                };
+                let old = old.iter().copied().find(same).or_else(at_place);
+                let Some(old) = old.filter(|old| old.is_done) else {
+                    continue;
+                };
+                for name in ["id", "phase", "encrypted_content"] {
+                    // OpenAI says to use the one of the finished item.
+                    let is_better = name == "encrypted_content" || new.field(name).is_none();
+                    if let (true, Some(known)) = (is_better, old.field(name)) {
+                        new.data[name] = known.into();
+                    }
+                }
+                new.is_commentary = new.data["phase"] == "commentary";
             }
         }
     }
@@ -1927,6 +1980,39 @@ mod tests {
     }
 
     #[test]
+    fn notes_keep_what_the_end_leaves_out() {
+        let done = |at, item: &Value| event("output_item.done", at, json!({"item": item}));
+        let output = json!([
+            reasoning("r", &["a"], json!("secret")),
+            phase("commentary", "I look."),
+            call("a", "f", "{}"),
+        ]);
+        let note = |last: Value| {
+            let mut events: Vec<_> = (0..3).map(|at| done(at, &output[at])).collect();
+            events.push(end(&response(last)));
+            let reply = feed(&events).1.unwrap();
+            (reply.content, reply.tool_calls[0].extra_content.clone())
+        };
+        let whole = note(output.clone());
+        assert_eq!(whole.0, "");
+        for (at, name) in [(0, "encrypted_content"), (0, "id"), (1, "phase")] {
+            for left_out in [json!(null), json!("")] {
+                let mut last = output.clone();
+                last[at][name] = left_out;
+                assert_eq!(note(last), whole, "{name}");
+            }
+        }
+        // The finished item has the right one.
+        let mut last = output.clone();
+        last[0]["encrypted_content"] = json!("another");
+        assert_eq!(note(last), whole);
+        // Null is no list of texts, which is what the API expects there.
+        let mut last = output.clone();
+        last[0]["content"] = json!(null);
+        assert_eq!(note(last), whole);
+    }
+
+    #[test]
     fn different_calls_with_one_call_id_both_stay() {
         let done = |at, id: &str, arguments: &str| {
             let mut item = call("a", "f", arguments);
@@ -1965,6 +2051,70 @@ mod tests {
         assert!(read(&cancelled).is_err());
         let completed = json!({"type": "response.completed", "response": cancelled});
         assert!(feed(&[completed]).1.is_err());
+    }
+
+    #[test]
+    fn careless_calls_run_once_each_with_their_own_arguments() {
+        let [x1, x2] = [r#"{"x":1}"#, r#"{"x":2}"#];
+        let named = |id: Value, call_id: Value, name: &str, arguments: &str| {
+            let mut item = call("a", name, arguments);
+            item["id"] = id;
+            item["call_id"] = call_id;
+            item
+        };
+        let one =
+            |id: &str, name: &str, arguments: &str| named(json!(id), json!("a"), name, arguments);
+        let done = |at, item: Value| event("output_item.done", at, json!({ "item": item }));
+        let ran = |mut events: Vec<Value>, output: Value| {
+            events.push(end(&response(output)));
+            let (told, reply) = feed(&events);
+            let reply = reply.unwrap();
+            let calls = reply.tool_calls.iter();
+            let calls: Value = calls.map(|c| json!([c.name(), c.arguments()])).collect();
+            (calls, sum(&told).1.len())
+        };
+        let started = |calls: Value| {
+            let mut events = stream_of(&response(calls), OPENAI_ITSELF);
+            events.pop();
+            events
+        };
+        // One `call_id` for all calls.
+        let both = (json!([["f", x1], ["f", x2]]), 2);
+        let [a, b] = [one("fc_1", "f", x1), one("fc_2", "f", x2)];
+        assert_eq!(ran(started(json!([a, b])), json!([])), both);
+        let again = vec![done(0, a.clone()), done(1, b), done(0, a.clone())];
+        assert_eq!(ran(again, json!([])), both);
+        let names = vec![
+            done(0, one("fc_1", "f", "{}")),
+            done(1, one("fc_2", "g", "{}")),
+        ];
+        assert_eq!(
+            ran(names, json!([])),
+            (json!([["f", "{}"], ["g", "{}"]]), 2)
+        );
+        // The same call again: spaced differently, or without its `call_id`.
+        for (at, other) in [
+            (1, one("fc_2", "f", r#"{"x": 1}"#)),
+            (0, named(json!("fc_1"), json!(null), "f", x1)),
+        ] {
+            let again = vec![done(0, a.clone()), done(at, other)];
+            assert_eq!(ran(again, json!([])), (json!([["f", x1]]), 1));
+        }
+        // The end leaves out `call_id` and arguments, and has another order.
+        let start = started(json!([call("a", "f", x1), call("b", "g", x2)]));
+        let left = |id: &str, name: &str| named(json!(id), json!(null), name, "");
+        let output = json!([left("fc_b", "g"), left("fc_a", "f")]);
+        assert_eq!(ran(start, output), (json!([["g", x2], ["f", x1]]), 2));
+        // Only the second was streamed, without its start.
+        let piece = json!({"item_id": "fc_b", "delta": x2});
+        let start = vec![event("function_call_arguments.delta", 1, piece)];
+        let output = json!([call("a", "f", ""), call("b", "f", x2)]);
+        assert_eq!(ran(start, output), (json!([["f", "{}"], ["f", x2]]), 2));
+        // Not a reason.
+        let mut whole = response(json!([a]));
+        whole["incomplete_details"] = json!({"reason": ""});
+        let reason = read(&whole).unwrap().finish_reason;
+        assert_eq!(reason.as_deref(), Some("tool_calls"));
     }
 
     // --- over HTTP -----------------------------------------------------------

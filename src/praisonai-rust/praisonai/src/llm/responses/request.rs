@@ -62,6 +62,8 @@ pub(super) fn body(
     }
     let mut body = Map::new();
     body.insert("model".into(), wire_model(config, endpoint)?.into());
+    // The reply has the encrypted reasoning without asking for it in `include`,
+    // which OpenAI only still accepts and servers may refuse for other models.
     body.insert("store".into(), false.into());
     body.insert("input".into(), input.into());
     if !instructions.is_empty() {
