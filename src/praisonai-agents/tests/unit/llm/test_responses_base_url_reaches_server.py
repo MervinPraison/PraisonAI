@@ -426,3 +426,31 @@ def test_responses_style_schema_becomes_a_chat_schema():
     assert chat["response_format"] == {"type": "json_schema", "json_schema": schema}
     assert chat["max_tokens"] == 7
     assert not {"max_output_tokens", "text"} & set(chat)
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat", "iter_stream"])
+@pytest.mark.parametrize("retry", [False, True], ids=["answers", "retries"])
+def test_error_handling_model_hook_does_not_hide_the_fallback(missing_404, mode, retry):
+    """A hook that handles provider errors must not answer for a missing route."""
+    from praisonaiagents import Agent
+    from praisonaiagents.hooks import ModelResponse, wrap_model_call
+
+    @wrap_model_call
+    def guard(request, call_next):
+        try:
+            return call_next(request)
+        except Exception:
+            return call_next(request) if retry else ModelResponse(content="unavailable")
+
+    base, hits = missing_404
+    agent = Agent(name="a", instructions="x", llm="gpt-4o-mini", base_url=base, api_key="x",
+                  hooks=[guard], output="silent")
+    for _ in range(2):
+        if mode == "chat":
+            reply = agent.chat("hi")
+        elif mode == "achat":
+            reply = asyncio.run(agent.achat("hi"))
+        else:
+            reply = "".join(agent.iter_stream("hi"))
+        assert reply == "hello"
+    assert hits == ["/v1/responses", "/v1/chat/completions", "/v1/chat/completions"]

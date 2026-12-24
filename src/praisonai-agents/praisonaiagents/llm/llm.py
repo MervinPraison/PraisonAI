@@ -501,8 +501,11 @@ class _AgentRequestCancelled(InterruptedError, PraisonAIError):
     """An Agent turn stopped while waiting to submit a provider request."""
 
 
-class _ResponsesEndpointMissing(PraisonAIError):
-    """A custom base_url has no /responses route: send this turn to Chat Completions."""
+class _ResponsesEndpointMissing(InterruptedError, PraisonAIError):
+    """A custom base_url has no /responses route: send this turn to Chat Completions.
+
+    An ``InterruptedError``, so that model middleware may not retry or answer in its place.
+    """
 
 
 class LLMResponseError(Exception):
