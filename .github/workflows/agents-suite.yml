@@ -61,6 +61,9 @@ jobs:
         with:
           use-uv: "true"
           agents-extras: ".[llm,knowledge]"
+      - name: Remove the wrapper's build copy
+        # Guard tests scan src/praisonai; uv leaves a second copy in build/.
+        run: rm -rf src/praisonai/build
       - name: Run the unit suite
         working-directory: src/praisonai-agents
         run: |
