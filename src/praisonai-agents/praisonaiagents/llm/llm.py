@@ -35,7 +35,9 @@ from ..tools.call_executor import (
 )
 from ..tools.schema import build_tool_definition
 from ._helpers import inject_steering, tool_parse_error_message, usage_detail, usage_value
+from .error_classifier import is_hook_failure
 from .openai_client import _field, parse_tool_arguments, response_failed
+from ._model_middleware import around_completion, around_responses, around_responses_build
 
 logger = get_logger(__name__)
 
@@ -1902,12 +1904,14 @@ Respond with ONLY a valid JSON tool call in this format:
             return binding[1]
         return None
 
-    def _check_bound_request_cancelled(self):
+    def _bound_cancel_token(self):
         binding = _agent_request_limiter.get()
-        if binding is not None and binding[0] is self and binding[1] is not None:
-            cancel_token = binding[2]
-            if cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)():
-                raise _AgentRequestCancelled(getattr(cancel_token, "reason", None) or "user")
+        return binding[2] if binding is not None and binding[0] is self else None
+
+    def _check_bound_request_cancelled(self):
+        cancel_token = self._bound_cancel_token()
+        if cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)():
+            raise _AgentRequestCancelled(getattr(cancel_token, "reason", None) or "user")
 
     def _acquire_responses_request_limits(self):
         for limiter in (self._additional_request_limiter(), self._rate_limiter):
@@ -2260,6 +2264,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 type=StreamEventType.DELTA_TEXT, timestamp=time.perf_counter(), content=answer,
             ))
 
+    @around_completion
     def _completion_with_retry(self, **completion_params):
         """Execute litellm.completion with automatic retry on rate limit errors.
         
@@ -2349,6 +2354,7 @@ Respond with ONLY a valid JSON tool call in this format:
         if usage_chunk is not None:
             self._track_token_usage(usage_chunk, self._response_model_for_tracking(usage_chunk))
 
+    @around_completion
     async def _acompletion_with_retry(self, **completion_params):
         """Execute litellm.acompletion with automatic retry on rate limit errors.
         
@@ -6071,8 +6077,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 except BudgetExceededError:
                     raise
                 except Exception as e:
-                    if stream_committed:
-                        # The caller received text or a local tool may have run.
+                    if stream_committed or is_hook_failure(e) or isinstance(e, _AgentRequestCancelled):
+                        # The caller received text, a local tool may have run, a hook failed, or
+                        # the turn was cancelled.
                         raise
                     error_msg = str(e).lower()
                     
@@ -6334,6 +6341,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
     
     def _is_streaming_error_recoverable(self, error: Exception) -> bool:
         """Check if a streaming error is recoverable (e.g., malformed chunk vs connection error)."""
+        if is_hook_failure(error):
+            return False
         error_msg = str(error).lower()
         
         # JSON parsing errors are often recoverable (skip malformed chunk and continue)
@@ -8238,6 +8247,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         return False
 
+    @around_responses_build
     def _build_responses_params(
         self,
         messages: List[Dict[str, Any]],
@@ -8488,6 +8498,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             output = self._build_responses_params([message])["input"]
             request.complete(response, output)
 
+    @around_responses
     def _call_responses_api(self, **params) -> Any:
         """``litellm.responses()`` with retry, recorded on the replay trace."""
         span = _replay_llm_begin(self, params)
@@ -8542,6 +8553,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         return self._call_with_retry(call_responses, **params)
 
+    @around_responses
     async def _call_responses_api_async(self, **params) -> Any:
         """``litellm.aresponses()`` with retry, recorded on the replay trace."""
         span = _replay_llm_begin(self, params)
@@ -8710,6 +8722,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except Exception:
             logger.debug("Responses stream cleanup failed", exc_info=True)
 
+    @around_responses
     def _stream_responses_api(self, params: Dict[str, Any], *args: Any, **kwargs: Any) -> tuple:
         """Streamed ``litellm.responses()``, recorded on the replay trace."""
         span = _replay_llm_begin(self, params)
@@ -8741,6 +8754,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             except StopIteration as done:
                 return done.value
 
+    @around_responses
     def _stream_responses_api_events(self, params: Dict[str, Any], **kwargs: Any):
         """Generator form of :meth:`_stream_responses_api`: yields text deltas as
         they arrive and returns the same tuple; recorded on the replay trace."""
@@ -8932,6 +8946,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         self._remember_responses_continuation(request, state["final"], response_text, tool_calls)
         return response_text, tool_calls if tool_calls else None, state["final"]
 
+    @around_responses
     async def _stream_responses_api_async(self, params: Dict[str, Any], *args: Any, **kwargs: Any) -> tuple:
         """Async streamed ``litellm.aresponses()``, recorded on the replay trace."""
         span = _replay_llm_begin(self, params)

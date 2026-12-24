@@ -231,3 +231,20 @@ class TestGrepOutput:
             result = grep_search("hello", directory=tmpdir)
             
             assert "hello world" in result["matches"][0]["content"]
+
+    def test_grep_leaves_out_files_covered_by_read_rules(self, tmp_path):
+        """Grep and its count skip files that the agent's read rules cover."""
+        path_safety = pytest.importorskip("praisonaiagents.tools.path_safety")
+        if not hasattr(path_safety, "read_filter_scope"):
+            pytest.skip("the installed core has no read rules for searches")
+        from praisonai.tools.grep_tool import grep_count, grep_search
+
+        for name in ("open.py", "closed.py"):
+            (tmp_path / name).write_text("hello\n")
+        with path_safety.read_filter_scope(lambda path: not path.endswith("closed.py")):
+            result = grep_search("hello", directory=str(tmp_path))
+            counted = grep_count("hello", directory=str(tmp_path))
+        assert [os.path.basename(m["file"]) for m in result["matches"]] == ["open.py"]
+        assert counted["total"] == 1
+        assert result["files_skipped_by_read_rules"] == counted["files_skipped_by_read_rules"] == 1
+        assert "files_skipped_by_read_rules" not in grep_search("hello", directory=str(tmp_path))

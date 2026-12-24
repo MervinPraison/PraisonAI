@@ -10,6 +10,8 @@ Covers issue #2351:
 """
 
 import asyncio
+import sys
+import time
 
 import pytest
 from unittest.mock import AsyncMock
@@ -57,6 +59,19 @@ def test_strip_case_insensitive_and_attrs():
 def test_strip_trailing_unclosed_block():
     # Internal reasoning still streaming must not leak
     assert strip_reasoning_tags("Answer <think>still going") == "Answer "
+
+
+def test_strip_many_unclosed_tags_in_linear_time():
+    # Every streamed edit runs this on the whole buffer.
+    start = time.process_time()
+    assert strip_reasoning_tags("Hi " + "<think>" * 50_000) == "Hi "
+    assert strip_reasoning_tags("Hi" + "<think" * 50_000) == "Hi" + "<think" * 50_000
+    assert time.process_time() - start < 10  # generous; well under a second
+
+
+def test_strip_with_a_core_release_without_the_helper(monkeypatch):
+    monkeypatch.setitem(sys.modules, "praisonaiagents.utils.text_spans", None)
+    assert strip_reasoning_tags("Hi <think>a</think> there <THINK x>b") == "Hi  there "
 
 
 def test_strip_no_tags_passthrough():

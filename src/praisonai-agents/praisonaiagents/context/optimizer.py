@@ -4,7 +4,7 @@ Context Optimizer for PraisonAI Agents.
 Provides strategies for reducing context size when approaching limits.
 """
 
-import logging
+from praisonaiagents._logging import get_logger
 from typing import Dict, List, Any, Optional, Tuple
 from abc import ABC, abstractmethod
 from .models import ContextLedger, OptimizerStrategy, OptimizationResult
@@ -18,7 +18,7 @@ from .tokens import (
 from .compressor import ContextCompressor
 from ..llm.model_providers import DEFAULT_MODEL, default_auxiliary_model
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _skip_leading_tool_messages(

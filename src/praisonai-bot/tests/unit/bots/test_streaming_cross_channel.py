@@ -238,3 +238,104 @@ def test_fit_prefix_utf16_is_bounded():
     assert _fit_prefix("\U0001F600" * 5, 5, "utf16") == "\U0001F600" * 2
     assert _fit_prefix("abc", 10, "utf16") == "abc"
     assert _fit_prefix("abcdef", 3, "codepoints") == "abc"
+
+
+def _discord_streamer(channel, *, cached=True, **options):
+    """A Discord bot's streamer answering message 1 in *channel*."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    import discord
+
+    from praisonai_bot.bots._streaming import DraftStreamer, StreamingConfig
+
+    bot = DiscordBot(token="t", config=BotConfig(token="t"))
+    bot._client = SimpleNamespace(
+        get_channel=Mock(return_value=channel if cached else None),
+        fetch_channel=AsyncMock(return_value=channel),
+    )
+    question = Mock(spec=discord.Message, id=1, channel=SimpleNamespace(id=42), guild=None)
+    question.to_reference = lambda **kwargs: discord.MessageReference.from_message(question, **kwargs)
+    return DraftStreamer(
+        adapter=bot, channel_id="42", platform="discord",
+        config=StreamingConfig(mode=StreamingMode.DRAFT, **options),
+        **bot._reply_senders(question),
+    )
+
+
+def _discord_channel(**send):
+    """A channel whose ``send`` is a mock and whose messages can be edited."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    message = SimpleNamespace(id=7, edit=AsyncMock(), delete=AsyncMock())
+    send.setdefault("return_value", message)
+    return SimpleNamespace(
+        send=AsyncMock(**send), fetch_message=AsyncMock(return_value=message), message=message,
+    )
+
+
+@pytest.mark.asyncio
+async def test_discord_streamed_reply_points_at_the_question():
+    """Only the first message carries the reference, as in ``_send_long_message``."""
+    pytest.importorskip("discord")
+    channel = _discord_channel()
+    streamer = _discord_streamer(channel)
+    await streamer.start()
+    assert await streamer.finalize("\n\n".join("x" * 900 for _ in range(6)))
+
+    first, *rest = channel.send.await_args_list
+    reference = first.kwargs["reference"]
+    assert reference.message_id == 1
+    assert reference.fail_if_not_exists is False  # A deleted question does not block the answer.
+    assert rest and all(call.kwargs == {} for call in rest)
+
+
+@pytest.mark.asyncio
+async def test_discord_reply_keeps_its_reference_after_a_failed_preview():
+    """The final message replies to the question when the preview was not sent."""
+    from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+
+    pytest.importorskip("discord")
+    channel = _discord_channel()
+    channel.send.side_effect = [ValueError("rejected"), channel.message]
+    streamer = _discord_streamer(channel, stream_min_initial_chars=5)
+    await streamer.start()
+    await streamer.on_event(StreamEvent(type=StreamEventType.DELTA_TEXT, content="a preview long enough"))
+    assert await streamer.finalize("the answer")
+
+    preview, final = channel.send.await_args_list
+    assert final.args == ("the answer",)
+    assert preview.kwargs["reference"].message_id == final.kwargs["reference"].message_id == 1
+
+
+@pytest.mark.asyncio
+async def test_discord_reply_keeps_its_reference_when_the_final_edit_fails():
+    """The answer sent in place of a deleted preview still replies to the question."""
+    pytest.importorskip("discord")
+    channel = _discord_channel()
+    streamer = _discord_streamer(channel)
+    await streamer.start()
+    channel.fetch_message.side_effect = ValueError("preview was deleted")
+    assert await streamer.finalize("\n\n".join("x" * 900 for _ in range(6)))
+
+    preview, answer, *rest = channel.send.await_args_list
+    assert preview.kwargs["reference"].message_id == answer.kwargs["reference"].message_id == 1
+    assert rest and all(call.kwargs == {} for call in rest)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["finalize", "abort"])
+async def test_discord_streams_in_an_uncached_direct_message(finish):
+    """discord.py does not cache the channel of an incoming direct message."""
+    pytest.importorskip("discord")
+    channel = _discord_channel()
+    streamer = _discord_streamer(channel, cached=False)
+    await streamer.start()
+    if finish == "abort":
+        await streamer.abort()
+        channel.message.delete.assert_awaited_once()
+    else:
+        assert await streamer.finalize("the answer")
+        channel.message.edit.assert_awaited_once_with(content="the answer")
+    channel.send.assert_awaited_once()

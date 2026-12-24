@@ -73,7 +73,8 @@ _REDACT_KV_PATTERN = re.compile(
 
 # URL-borne secrets: userinfo (``scheme://user:pass@host``) and bot-token
 # path segments (``/bot<id>:<token>/``) carry credentials with no key name.
-_URL_USERINFO_PATTERN = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/?#\s]+@")
+# Matching from the ``://`` reads text without one only once.
+_URL_USERINFO_PATTERN = re.compile(r"(?<=[a-zA-Z0-9+.\-]://)[^/?#\s]+@")
 _URL_BOT_TOKEN_PATTERN = re.compile(r"/bot\d+:[A-Za-z0-9_\-]+")
 
 REDACTED_VALUE = "[REDACTED]"
@@ -259,6 +260,6 @@ def redact_string(text: str, enabled: bool = True) -> str:
         return text
     
     # Use pre-compiled patterns for better performance
-    text = _URL_USERINFO_PATTERN.sub(r'\1[REDACTED]@', text)
+    text = _URL_USERINFO_PATTERN.sub('[REDACTED]@', text)
     text = _URL_BOT_TOKEN_PATTERN.sub('/bot[REDACTED]', text)
     return _REDACT_KV_PATTERN.sub(r'\1\2\3[REDACTED]', text)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, replace
 import inspect
-import logging
+from praisonaiagents._logging import get_logger
 import math
 import os
 import threading
@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from ..config.feature_configs import PreCompactionMemoryFlushConfig
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)

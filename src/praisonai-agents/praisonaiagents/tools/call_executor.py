@@ -14,7 +14,7 @@ Design principles:
 import asyncio
 import concurrent.futures
 import inspect
-import logging
+from praisonaiagents._logging import get_logger
 import threading
 import time
 import uuid
@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from ..errors import ToolExecutionError
 from ..trace.context_events import copy_context_to_callable
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _probe_on_progress(execute_tool_fn: Callable) -> bool:

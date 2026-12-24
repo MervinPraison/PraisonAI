@@ -134,6 +134,28 @@ def is_shutdown_error(error: object) -> bool:
     return "cannot schedule new futures after" in str(error)
 
 
+def mark_hook_failure(error: BaseException) -> None:
+    """Record that a user's model hook raised ``error``, not the provider.
+
+    Sending the paid request again cannot help, whatever the error's type or text.
+    """
+    try:
+        error._praisonai_hook_failed = True
+    except (AttributeError, TypeError):  # a type that refuses new attributes
+        pass
+
+
+def is_hook_failure(error: Optional[BaseException]) -> bool:
+    """True if ``error``, or an error it replaced, was raised by a model hook."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if getattr(error, "_praisonai_hook_failed", False):
+            return True
+        seen.add(id(error))
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    return False
+
+
 def is_unverified_stream_error(exc: BaseException) -> bool:
     """True when OpenAI rejects ``stream=True`` for an unverified organization."""
     seen, cur = set(), exc
@@ -249,7 +271,7 @@ def classify_llm_error(
     # A refused connection means no server is listening: retrying the same
     # endpoint only delays the error (P-2/G-12), so it is not retryable. A
     # fallback to another model is still allowed.
-    if _is_connection_refused(exc):
+    if _is_connection_refused(exc) and not is_hook_failure(exc):
         return LLMErrorClassification(
             error_category="overloaded",
             is_retryable=False,
@@ -571,6 +593,8 @@ def classify_error(error: Exception) -> ErrorCategory:
         >>> classify_error(Exception("Invalid API key"))
         ErrorCategory.AUTH
     """
+    if is_hook_failure(error):
+        return ErrorCategory.PERMANENT
     # 1. Classify by exception type / status code first (stable across providers).
     typed = _classify_by_type_and_code(error)
     if typed is not None:
