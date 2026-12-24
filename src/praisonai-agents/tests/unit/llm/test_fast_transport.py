@@ -447,6 +447,33 @@ def test_redirect_to_an_undecidable_proxy_route_is_an_error_not_a_direct_send(se
     assert target.requests == []
 
 
+def test_a_request_reads_only_the_proxy_values_from_the_environment(clean_proxy_env, monkeypatch):
+    """The proxy check runs on every request, so its cost must not grow with the environment."""
+    monkeypatch.setenv("SOME_UNRELATED_SETTING", "x")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "a.test")
+    t = FastTransport()
+    assert t.env_reason("http://b.test/v1") is None  # parsed and cached
+    environ, read = type(_fast_transport.os.environ), []
+    real = environ.__getitem__
+    monkeypatch.setattr(environ, "__getitem__", lambda self, key: read.append(key) or real(self, key))
+    assert t.env_reason("http://b.test/v1") is None
+    assert "HTTP_PROXY" in read and "SOME_UNRELATED_SETTING" not in read
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="environment names have no case on Windows")
+def test_a_proxy_changed_mid_process_is_seen_whatever_its_case(clean_proxy_env, monkeypatch):
+    from urllib.parse import urlsplit
+    t, url = FastTransport(), urlsplit("http://b.test/v1")
+    assert t._route(url) is None
+    monkeypatch.setenv("Http_Proxy", "http://127.0.0.1:1")
+    assert t._route(url)[:2] == ("127.0.0.1", 1)
+    monkeypatch.setenv("Http_Proxy", "http://127.0.0.1:2")
+    assert t._route(url)[:2] == ("127.0.0.1", 2)
+    monkeypatch.delenv("Http_Proxy")
+    assert t._route(url) is None
+
+
 def test_async_session_keeps_no_cookies(server):
     srv = server(lambda r: ok(extra=b"set-cookie: sid=abc; Path=/\r\n"))
     t = FastTransport()

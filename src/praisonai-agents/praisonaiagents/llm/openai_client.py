@@ -6,9 +6,11 @@ supporting both synchronous and asynchronous operations.
 """
 
 import os
+import sys as _sys
 import base64
 import logging
 import mimetypes
+import re
 from praisonaiagents._logging import get_logger
 from ._helpers import (
     _RequestLimitCancelled, _StreamToolCalls, _captured_tool_turns,
@@ -19,13 +21,13 @@ import json
 import asyncio
 import threading
 from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, NoReturn, TYPE_CHECKING
-from pydantic import BaseModel, ConfigDict
 from dataclasses import dataclass, fields, is_dataclass
 from types import SimpleNamespace
 from datetime import date, time as datetime_time
 import inspect
 from pathlib import Path
 
+from .._lazy import LazyModule as _LazyModule, create_lazy_getattr as _create_lazy_getattr
 from ..errors import ToolExecutionError
 from ..secrets import redact_outbound
 from ..model_harness.guard import check_model_request
@@ -33,6 +35,54 @@ from ..tools.call_executor import _durable_iteration_kwargs
 from .model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
+
+# pydantic loads on first use: a plain text task never needs it, and it is a
+# large share of that task's first answer.
+if TYPE_CHECKING:
+    import pydantic as _pydantic
+    from pydantic import BaseModel, ConfigDict
+else:  # Hidden from type checkers: a visible __getattr__ makes them accept any name.
+    _pydantic = _LazyModule("pydantic")
+    __getattr__ = _create_lazy_getattr({
+        'BaseModel': ('pydantic', 'BaseModel'),
+        'ConfigDict': ('pydantic', 'ConfigDict'),
+    }, __name__, lock=False)
+
+
+def _loaded_base_model():
+    """``BaseModel`` for isinstance/issubclass, or ``()`` (matches nothing) while
+    pydantic is not loaded: no value can be a model before then."""
+    return getattr(_sys.modules.get("pydantic.main"), "BaseModel", ())
+
+
+def _responses_error_should_fallback(error: Exception) -> bool:
+    """Return False when Chat Completions cannot recover from a Responses error.
+
+    Authentication failures (401/403, invalid API key) fail the same way on
+    both OpenAI APIs. Falling back only doubles the error and hides the cause.
+    Compatibility and availability failures may still fall back.
+    """
+    from .error_classifier import _extract_status_code
+
+    status_code = _extract_status_code(error)
+    if status_code in (401, 403) or getattr(error, "code", None) == "invalid_api_key":
+        return False
+    if status_code not in (None, 400):
+        return True
+
+    # A 400 may carry an explicit provider credential error. Isolated digits
+    # in a request ID or other diagnostic text do not describe an HTTP status.
+    message = str(error)
+    if status_code is None and re.match(
+        r"(?:Error code:\s*|HTTP(?: status)?\s+)(?:401|403)\b", message, re.IGNORECASE
+    ):
+        return False
+    return not re.search(
+        r"\b(?:invalid_api_key|(?:invalid|incorrect) api key|authentication failed|unauthorized)\b",
+        message,
+        re.IGNORECASE,
+    )
+
 
 # Graceful "wrap-up" instruction injected when the step budget is nearly
 # exhausted, so the model produces a coherent final answer instead of being
@@ -180,10 +230,10 @@ from ..agent.tool_execution import (
 def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
     if isinstance(value, (date, datetime_time)):
         return value.isoformat()
-    if not isinstance(value, BaseModel) and not (is_dataclass(value) and not isinstance(value, type)):
+    if not isinstance(value, _loaded_base_model()) and not (is_dataclass(value) and not isinstance(value, type)):
         raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
     content = getattr(value, "content", None) if media else None
-    if isinstance(value, BaseModel):
+    if isinstance(value, _loaded_base_model()):
         if not isinstance(content, list) or not any(_is_binary_image(p) for p in content):
             return value.model_dump(mode="json")
         model_type = type(value)
@@ -207,7 +257,7 @@ def _contains_image_parts(parts: Any) -> bool:
 
 
 def _media_content_key(model_type: type, serialized: dict) -> str:
-    if issubclass(model_type, BaseModel) and model_type.model_config.get("serialize_by_alias"):
+    if issubclass(model_type, _loaded_base_model()) and model_type.model_config.get("serialize_by_alias"):
         field = model_type.model_fields.get("content")
         if field is not None and field.serialization_alias and field.serialization_alias in serialized:
             alias = field.serialization_alias
@@ -223,7 +273,7 @@ def _media_content_key(model_type: type, serialized: dict) -> str:
     return "content"
 
 
-def _dump_media_model(value: BaseModel) -> Any:
+def _dump_media_model(value: '_pydantic.BaseModel') -> Any:
     from pydantic_core import core_schema
 
     model_type = type(value)
@@ -240,7 +290,7 @@ def _dump_media_model(value: BaseModel) -> Any:
         return parts
 
     def encode_extra_content(candidate):
-        if isinstance(candidate, BaseModel) and candidate.model_extra and "content" in candidate.model_extra:
+        if isinstance(candidate, _loaded_base_model()) and candidate.model_extra and "content" in candidate.model_extra:
             return candidate.model_copy(update={"content": encode_images(candidate.model_extra["content"])})
         return candidate
 
@@ -298,7 +348,7 @@ def _dump_media_model(value: BaseModel) -> Any:
             return schema
 
     # Match model_dump() on Pydantic versions that predate serialize_by_alias.
-    by_alias = None if "serialize_by_alias" in ConfigDict.__annotations__ else False
+    by_alias = None if "serialize_by_alias" in _pydantic.ConfigDict.__annotations__ else False
     return MediaResult.__pydantic_serializer__.to_python(value, mode="json", by_alias=by_alias)
 
 
@@ -331,7 +381,7 @@ def _has_multimodal_tool_content(value: Any) -> bool:
 
 def _serialize_tool_result(value: Any) -> str:
     # Only the top-level result gets a separate media follow-up.
-    if isinstance(value, BaseModel) or is_dataclass(value):
+    if isinstance(value, _loaded_base_model()) or is_dataclass(value):
         value = _encode_structured_tool_result(value, media=True)
     from ..tools.result_encoding import serialize_tool_result
 
@@ -342,7 +392,7 @@ def _serialize_tool_result(value: Any) -> str:
 
 def _with_media_metadata(value: Any, serialized: str) -> Any:
     """Keep sibling fields and non-media entries alongside recognized parts."""
-    if not (is_dataclass(value) or isinstance(value, BaseModel)):
+    if not (is_dataclass(value) or isinstance(value, _loaded_base_model())):
         return value
     content = getattr(value, "content", None)
     if not isinstance(content, list) or not content:
@@ -413,17 +463,19 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
         key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS
     )
     if has_reasoning_params or bool(params.get("tools")) or "reasoning_effort" in params:
-        from .model_capabilities import is_gpt6_luna_model, is_reasoning_model
+        from .model_capabilities import (
+            _normalize_gpt6_reasoning_effort,
+            is_gpt6_luna_model,
+            is_reasoning_model,
+        )
+        effort = params.get("reasoning_effort")
+        if isinstance(effort, str):
+            effort = _normalize_gpt6_reasoning_effort(effort, model)
+            if effort is None:
+                params.pop("reasoning_effort")
+            else:
+                params["reasoning_effort"] = effort
         if is_gpt6_luna_model(model):
-            effort = params.get("reasoning_effort")
-            if isinstance(effort, str):
-                effort_lower = effort.strip().lower()
-                if effort_lower == "off":
-                    params["reasoning_effort"] = "none"
-                    effort = "none"
-                elif effort_lower == "minimal":
-                    params["reasoning_effort"] = "low"
-                    effort = "low"
             has_non_default_sampling = (
                 ("temperature" in params and params["temperature"] != 1.0)
                 or ("top_p" in params and params["top_p"] is not None and params["top_p"] != 1.0)
@@ -921,8 +973,8 @@ class OpenAIClient:
         prompt: Union[str, List[Dict]], 
         system_prompt: Optional[str] = None,
         chat_history: Optional[List[Dict]] = None,
-        output_json: Optional[BaseModel] = None,
-        output_pydantic: Optional[BaseModel] = None
+        output_json: Optional['_pydantic.BaseModel'] = None,
+        output_pydantic: Optional['_pydantic.BaseModel'] = None
     ) -> Tuple[List[Dict], Union[str, List[Dict]]]:
         """
         Build messages list for OpenAI completion.
@@ -1308,15 +1360,11 @@ class OpenAIClient:
         # Chat Completions takes ``reasoning_effort``; the Responses API takes
         # the same level as ``reasoning: {"effort": ...}``.
         reasoning_effort = kwargs.get("reasoning_effort")
+        if isinstance(reasoning_effort, str):
+            from .model_capabilities import _normalize_gpt6_reasoning_effort
+
+            reasoning_effort = _normalize_gpt6_reasoning_effort(reasoning_effort, model)
         if reasoning_effort:
-            if isinstance(reasoning_effort, str):
-                from .model_capabilities import is_gpt6_luna_model
-                if is_gpt6_luna_model(model):
-                    effort_lower = reasoning_effort.strip().lower()
-                    if effort_lower == "off":
-                        reasoning_effort = "none"
-                    elif effort_lower == "minimal":
-                        reasoning_effort = "low"
             params["reasoning"] = {"effort": reasoning_effort}
 
         # Chat Completions takes ``response_format``; the Responses API takes it
@@ -2337,6 +2385,12 @@ class OpenAIClient:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
                 if status == "failed":
                     raise
+                if not _responses_error_should_fallback(e):
+                    self.logger.error(
+                        "Responses API authentication failed: %s",
+                        redact_outbound(str(e)),
+                    )
+                    raise
                 self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions
 
@@ -2408,6 +2462,12 @@ class OpenAIClient:
             except Exception as e:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
                 if status == "failed":
+                    raise
+                if not _responses_error_should_fallback(e):
+                    self.logger.error(
+                        "Responses API authentication failed: %s",
+                        redact_outbound(str(e)),
+                    )
                     raise
                 self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions
@@ -2676,10 +2736,9 @@ class OpenAIClient:
                 )
             else:
                 # Process as regular non-streaming response
-                # An explicit non-streaming request has its own request budget.
-                # A display fallback must not open a second retry loop.
-                if display_fn and console and not followup_backoff:
+                if display_fn and console:
                     # When verbose (display_fn provided), use streaming for better UX
+                    response_stream = None
                     try:
                         Live = _get_rich_live()
                         with Live(display_fn("", start_time), console=console, refresh_per_second=4, transient=True) as live:
@@ -2712,6 +2771,11 @@ class OpenAIClient:
                     except InterruptedError:
                         raise
                     except Exception as e:
+                        # The agent retries a failed request itself. Fall back only for a
+                        # display fault, a broken stream or a server that rejects streaming.
+                        if (followup_backoff and response_stream is None and isinstance(e, _get_openai().APIError)
+                                and getattr(e, "status_code", None) not in (400, 404, 405, 406, 415, 422, 501)):
+                            raise
                         self.logger.error(f"Error in Live display for async non-streaming: {e}")
                         # Fallback to regular completion without display
                         final_response = await self.acreate_completion(
@@ -3003,7 +3067,9 @@ class OpenAIClient:
                     # Budget spent: ask the model to answer from the results so far.
                     kwargs["tool_choice"] = "none"
 
-                if followup_backoff:
+                # Either the SDK or the agent owns retrying the next request.
+                # Stacking both budgets retries the same follow-up too many times.
+                if followup_backoff and self.max_retries == 0:
                     kwargs["_wrap_create"] = _wrap_followup
                 iteration_count += 1
                 if iteration_count >= max_iterations:
@@ -3292,7 +3358,7 @@ class OpenAIClient:
     def parse_structured_output(
         self,
         messages: List[Dict[str, Any]],
-        response_format: BaseModel,
+        response_format: '_pydantic.BaseModel',
         model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         **kwargs
@@ -3327,7 +3393,7 @@ class OpenAIClient:
     async def aparse_structured_output(
         self,
         messages: List[Dict[str, Any]],
-        response_format: BaseModel,
+        response_format: '_pydantic.BaseModel',
         model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         **kwargs
@@ -3418,3 +3484,7 @@ def get_openai_client(api_key: Optional[str] = None, base_url: Optional[str] = N
             _global_client = OpenAIClient(api_key=api_key, base_url=base_url, max_retries=max_retries)
             _global_client_params = current_params
         return _global_client
+
+
+# Preserve wildcard exports while loading Pydantic on explicit use.
+__all__ = [name for name in globals() if not name.startswith("_")] + ["BaseModel", "ConfigDict"]

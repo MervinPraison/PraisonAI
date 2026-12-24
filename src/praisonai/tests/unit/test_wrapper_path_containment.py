@@ -105,6 +105,32 @@ def test_jobs_agent_file_defaults_to_cwd(box):
     assert validate_agent_file_path("inside.py") == "inside.py"
 
 
+def test_jobs_agent_file_checks_the_file_opened_within_the_root(box, monkeypatch):
+    from praisonai.jobs.path_validation import validate_agent_file_path
+
+    folder = box["ws"] / "folder"
+    (folder / "nested").mkdir(parents=True)
+    (folder / "assistant.yaml").write_text("name: assistant\n", encoding="utf-8")
+    (box["ws"] / "shortcut").symlink_to(folder / "nested", target_is_directory=True)
+    monkeypatch.setenv("PRAISONAI_JOBS_AGENT_ROOT", str(folder))
+    source = "shortcut/../assistant.yaml"
+
+    assert validate_agent_file_path(source) == source
+
+
+def test_jobs_agent_file_preserves_literal_variable_names(box, monkeypatch):
+    from praisonai.jobs.path_validation import validate_agent_file_path
+
+    monkeypatch.setenv("JOB_AGENT_NAME", "separate-agent")
+    literal_name = "${JOB_AGENT_NAME}.yaml"
+    literal_path = box["ws"] / literal_name
+    literal_path.write_text("name: literal-agent\n", encoding="utf-8")
+    (box["ws"] / "separate-agent.yaml").write_text("name: separate-agent\n", encoding="utf-8")
+
+    assert validate_agent_file_path(literal_name) == literal_name
+    assert validate_agent_file_path(str(literal_path)) == str(literal_path)
+
+
 # --- grep / glob tools: the cwd is the default root ------------------------
 
 

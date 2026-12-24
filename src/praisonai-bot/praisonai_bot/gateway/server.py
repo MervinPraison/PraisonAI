@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from praisonaiagents.scheduler.models import DeliveryTarget
     from praisonaiagents.scheduler.protocols import SessionActivityProtocol
 
+    from ._config_watch import ConfigWatch
+
 from praisonaiagents.agent.launch_security import token_matches
 from praisonaiagents.gateway import (
     GatewayConfig,
@@ -1211,14 +1213,13 @@ class WebSocketGateway:
               max_connections: 1000
               heartbeat_interval: 30
         """
-        import yaml
-        
+        from praisonai_bot.bots._config_compose import load_composed_yaml
+
         if not os.path.exists(config_path):
             logger.warning(f"Config file not found: {config_path}, using defaults")
             return cls()
-        
-        with open(config_path, "r", encoding="utf-8") as f:
-            raw = yaml.safe_load(f) or {}
+
+        raw = load_composed_yaml(config_path) or {}
         
         gateway_config = raw.get(section, {})
         if not gateway_config:
@@ -1231,14 +1232,10 @@ class WebSocketGateway:
                 return cls._substitute_env_vars(value)
             return value
         
-        # Build GatewayConfig with session configuration
-        from praisonaiagents.gateway.config import SessionConfig
-        
-        # Parse session configuration if present
-        session_config = SessionConfig()
+        session_values = {}
         if "session" in gateway_config:
             session_data = gateway_config["session"]
-            session_config = SessionConfig(
+            session_values = dict(
                 timeout=int(session_data.get("timeout", 3600)),
                 max_messages=int(session_data.get("max_messages", 1000)),
                 persist=bool(session_data.get("persist", True)),
@@ -1247,7 +1244,7 @@ class WebSocketGateway:
                 resume_window=int(session_data.get("resume_window", 86400)),
             )
         
-        config = GatewayConfig(
+        config_values = dict(
             host=_substitute(gateway_config.get("host", "127.0.0.1")),
             port=int(gateway_config.get("port", 8765)),
             auth_token=_substitute(gateway_config.get("auth_token")),
@@ -1279,8 +1276,29 @@ class WebSocketGateway:
             max_unauthorized_frames=int(
                 gateway_config.get("max_unauthorized_frames", 10)
             ),
-            session_config=session_config,
         )
+        # Forward the fields supported by this entry point so upgrading Core
+        # does not activate unrelated settings in existing Bot files.
+        from_dict = getattr(GatewayConfig, "from_dict", None)
+        if from_dict is not None:
+            config = from_dict({**config_values, "session_config": session_values})
+        else:
+            # Standalone Bot also supports Core releases predating from_dict.
+            origins = config_values["allowed_origins"]
+            if origins is None:
+                origins = []
+            elif isinstance(origins, str):
+                origins = [origins]
+            if not isinstance(origins, (list, tuple)) or any(
+                not isinstance(origin, str) or not origin.strip() for origin in origins
+            ):
+                raise ValueError("gateway.allowed_origins must contain non-empty origin strings")
+            if config_values["auth_token"] == "***":
+                raise ValueError("auth_token was redacted; supply its configured value")
+            config_values["allowed_origins"] = list(origins)
+            config = GatewayConfig(
+                **config_values, session_config=SessionConfig(**session_values)
+            )
 
         # Close-the-loop opt-in (#3297): the core ``GatewayConfig`` dataclass
         # deliberately does not carry these knobs (kept lightweight), and the
@@ -10262,13 +10280,12 @@ class WebSocketGateway:
             raw = copy.deepcopy(dict(config_path))
             config_path = "<in-memory config>"
         else:
-            import yaml
+            from praisonai_bot.bots._config_compose import load_composed_yaml
 
             if not os.path.exists(config_path):
                 raise FileNotFoundError(f"Gateway config not found: {config_path}")
 
-            with open(config_path, "r", encoding="utf-8") as f:
-                raw = yaml.safe_load(f)
+            raw = load_composed_yaml(config_path)
 
         if not raw or not isinstance(raw, dict):
             raise ValueError(f"Invalid gateway config: {config_path}")
@@ -10427,6 +10444,27 @@ class WebSocketGateway:
                             merged[name][key] = val
                 else:
                     merged[name] = validated_fields
+            display = raw.get("display")
+            if isinstance(display, dict) and display:
+                from praisonai_bot.bots._registry import resolve_adapter
+                from praisonai_bot.bots._streaming import channel_streaming_defaults
+
+                # Materialize defaults on each affected channel so a display
+                # edit is picked up by the normal per-channel reload diff.
+                for name, channel in merged.items():
+                    platform = channel.get("platform") or name
+                    defaults = channel_streaming_defaults(
+                        platform, channel.get("streaming"), display={"display": display},
+                    )
+                    if defaults is None:
+                        continue
+                    try:
+                        adapter = resolve_adapter(platform)
+                    except ValueError:
+                        logger.debug("Display policy skipped for unresolved channel %r", platform)
+                        continue
+                    if callable(getattr(adapter, "configure_streaming", None)):
+                        channel["streaming"] = defaults
             raw["channels"] = merged
 
         return raw
@@ -12042,15 +12080,14 @@ class WebSocketGateway:
                 continue
             init_kwargs[key] = value
 
-        streaming = None
-        if callable(getattr(adapter_cls, "configure_streaming", None)):
-            streaming = init_kwargs.pop("streaming", None)
+        supports_streaming = callable(getattr(adapter_cls, "configure_streaming", None))
+        streaming = init_kwargs.pop("streaming", None) if supports_streaming else None
         try:
             adapter = adapter_cls(**init_kwargs)
-            if streaming is not None:
-                from praisonai_bot.bots._streaming import StreamingConfig
-                config = StreamingConfig.from_dict(streaming) if isinstance(streaming, dict) else streaming
-                adapter.configure_streaming(config)
+            if supports_streaming:
+                from praisonai_bot.bots._streaming import configure_channel_streaming
+
+                configure_channel_streaming(adapter, channel_type, streaming, config)
             # Enforce the capability contract on the gateway construction path
             # too (parity with ``Bot._build_adapter``): a declared-but-unbacked
             # ``supports_*`` flag must fail here — recorded as a degraded
@@ -13773,15 +13810,20 @@ class WebSocketGateway:
         # "disabled" only when the watcher genuinely gives up — so silent
         # degradation is observable rather than assumed-working.
         self._reload_watcher_active = True
+        from ._config_watch import ConfigWatch
+
         try:
-            if await self._watch_config_event_driven(config_path, debounce=debounce):
+            watch = ConfigWatch(config_path)
+            if await self._watch_config_event_driven(
+                config_path, debounce=debounce, poll_interval=poll_interval, watch=watch,
+            ):
                 return
             logger.info(
                 "Config watcher: event-driven watching unavailable, "
                 "falling back to %.1fs polling", poll_interval,
             )
             await self._watch_config_polling(
-                config_path, poll_interval=poll_interval, debounce=debounce
+                config_path, poll_interval=poll_interval, debounce=debounce, watch=watch,
             )
         except asyncio.CancelledError:
             raise
@@ -13790,173 +13832,108 @@ class WebSocketGateway:
             # hot-reload is no longer active.
             self._reload_watcher_active = False
 
-    async def _config_settled(self, config_path: str, debounce: float = 1.0) -> bool:
-        """Return ``True`` once the config file's mtime has stopped changing.
+    async def _reload_watched_config(self, watch: "ConfigWatch", debounce: float) -> None:
+        stamps = watch.snapshot()
+        if stamps == watch.files:
+            return
 
-        Issue #2533: the event-driven watcher can wake mid-write. We sample the
-        mtime, wait a short quiet window, then re-sample; a stable mtime means
-        the write has completed and the file is safe to parse. A missing file
-        (mid ``rename``/truncate) counts as not-yet-settled so the caller re-arms
-        rather than treating it as a hard failure.
-        """
-        try:
-            first = os.path.getmtime(config_path)
-        except OSError:
-            return False
-        await asyncio.sleep(min(debounce, 0.5))
-        try:
-            second = os.path.getmtime(config_path)
-        except OSError:
-            return False
-        return first == second
+        # Keep sampling until the changed files have had a quiet window.
+        while True:
+            await asyncio.sleep(debounce)
+            current = watch.snapshot()
+            if stamps == current:
+                break
+            stamps = current
 
-    async def _watch_config_event_driven(self, config_path: str, debounce: float = 1.0) -> bool:
-        """Event-driven config watch using the optional ``watchdog`` package.
-
-        Returns ``True`` when it ran an event-driven watch loop (until the task
-        is cancelled), or ``False`` immediately when ``watchdog`` is not
-        installed / could not start an observer, so the caller can fall back to
-        polling.
-        """
+        watch.refresh()
         try:
-            from watchdog.observers import Observer  # type: ignore
+            await self.reload_config(watch.path)
+        except Exception as exc:
+            logger.error("Config reload failed, keeping last-known-good: %s", exc)
+            self._record_reload_status(
+                "failed", error="Config reload failed. See the gateway logs for details."
+            )
+
+    async def _watch_config_event_driven(
+        self, config_path: str, debounce: float = 1.0, *, poll_interval: float = 5.0,
+        watch: Optional["ConfigWatch"] = None,
+    ) -> bool:
+        """Watch the current YAML graph with watchdog, or return False to poll."""
+        try:
             from watchdog.events import FileSystemEventHandler  # type: ignore
+            from watchdog.observers import Observer  # type: ignore
         except Exception:
             return False
 
-        loop = asyncio.get_event_loop()
+        from ._config_watch import ConfigWatch
+
+        watch = watch or ConfigWatch(config_path)
+        loop = asyncio.get_running_loop()
         change_event = asyncio.Event()
-        watch_path = os.path.abspath(config_path)
-        watch_dir = os.path.dirname(watch_path) or "."
 
-        class _ConfigChangeHandler(FileSystemEventHandler):  # pragma: no cover - thin adapter
-            def _notify(self, event):
-                try:
-                    src = getattr(event, "src_path", "") or ""
-                    dest = getattr(event, "dest_path", "") or ""
-                    if os.path.abspath(src) == watch_path or (
-                        dest and os.path.abspath(dest) == watch_path
-                    ):
+        class ConfigChangeHandler(FileSystemEventHandler):
+            def on_any_event(self, event):
+                if event.event_type not in {"modified", "created", "deleted", "moved"}:
+                    return
+                files = watch.files
+                for path in (event.src_path, getattr(event, "dest_path", "")):
+                    if path and os.path.normcase(os.path.abspath(os.fsdecode(path))) in files:
                         loop.call_soon_threadsafe(change_event.set)
-                except Exception:
-                    pass
-
-            def on_modified(self, event):
-                self._notify(event)
-
-            def on_created(self, event):
-                self._notify(event)
-
-            def on_moved(self, event):
-                self._notify(event)
+                        break
 
         observer = Observer()
+        handler = ConfigChangeHandler()
+        subscriptions = {}
+
+        def sync_directories():
+            directories = {}
+            for directory in {os.path.dirname(path) for path in watch.files}:
+                if os.path.normcase(os.path.realpath(directory)) != directory:
+                    raise OSError(f"Config watch directory changed: {directory}")
+                info = os.stat(directory)
+                directories[directory] = (info.st_dev, info.st_ino)
+            for path, (identity, subscription) in tuple(subscriptions.items()):
+                if directories.get(path) != identity:
+                    observer.unschedule(subscription)
+                    del subscriptions[path]
+            for directory in directories.keys() - subscriptions.keys():
+                subscription = observer.schedule(handler, directory, recursive=False)
+                subscriptions[directory] = (directories[directory], subscription)
+
         try:
-            observer.schedule(_ConfigChangeHandler(), watch_dir, recursive=False)
+            sync_directories()
             observer.start()
-        except Exception as e:
-            logger.debug("Could not start watchdog observer: %s", e)
-            try:
-                observer.stop()
-            except Exception:
-                pass
-            return False
-
-        logger.info(
-            "Config watcher active (event-driven) for %s", config_path
-        )
-        try:
+            logger.info("Config watcher active (event-driven) for %s", config_path)
             while True:
-                await change_event.wait()
+                # Detect replacements of watched directories or dropped events
+                # without scanning any files outside the current graph.
+                if watch.snapshot() == watch.files:
+                    try:
+                        await asyncio.wait_for(change_event.wait(), timeout=poll_interval)
+                    except asyncio.TimeoutError:
+                        pass
                 change_event.clear()
-                # Debounce rapid consecutive writes: coalesce a burst of events
-                # by waiting for a quiet window before reloading.
-                await asyncio.sleep(debounce)
-                change_event.clear()
-                # Issue #2533: guard against partial/slow writes. A single slow
-                # write can still be in progress after the debounce window, so
-                # verify the file's mtime has settled before parsing. If it is
-                # still changing, skip this cycle and re-arm the event so the
-                # completed write is applied on the next quiet window rather
-                # than dropped after a parse failure.
-                if not await self._config_settled(config_path, debounce):
-                    change_event.set()
-                    continue
-                try:
-                    self.load_gateway_config(config_path)
-                    await self.reload_config(config_path)
-                except Exception as e:
-                    logger.error(
-                        "Config reload failed, keeping last-known-good: %s", e
-                    )
-        except asyncio.CancelledError:
-            raise
+                await self._reload_watched_config(watch, debounce)
+                sync_directories()
+        except Exception as exc:
+            logger.debug("Could not watch config with watchdog: %s", exc)
+            return False
         finally:
-            try:
-                observer.stop()
+            observer.stop()
+            if observer.is_alive():
                 observer.join(timeout=2.0)
-            except Exception:
-                pass
-        return True
 
-    async def _watch_config_polling(self, config_path: str, poll_interval: float = 5.0, debounce: float = 1.0) -> None:
-        """Poll the config file for changes and trigger hot-reload.
-        
-        Args:
-            config_path: Path to the config file
-            poll_interval: How often to check for changes (seconds)
-            debounce: Wait time after detecting change before reloading (seconds)
-        """
-        last_mtime: float = 0.0
-        last_known_good_config = None
-        pending_reload = False
-        
-        try:
-            last_mtime = os.path.getmtime(config_path)
-            # Store initial config as last-known-good
-            last_known_good_config = self.load_gateway_config(config_path)
-        except OSError as e:
-            logger.warning(f"Could not read initial config mtime: {e}")
-        except Exception as e:
-            logger.error(f"Could not load initial config: {e}")
+    async def _watch_config_polling(
+        self, config_path: str, poll_interval: float = 5.0, debounce: float = 1.0,
+        *, watch: Optional["ConfigWatch"] = None,
+    ) -> None:
+        """Poll the root and its current YAML dependencies for changes."""
+        from ._config_watch import ConfigWatch
 
+        watch = watch or ConfigWatch(config_path)
         while True:
             await asyncio.sleep(poll_interval)
-            try:
-                mtime = os.path.getmtime(config_path)
-                if mtime > last_mtime:
-                    if not pending_reload:
-                        logger.info(f"Config change detected, waiting {debounce}s for changes to settle...")
-                        pending_reload = True
-                    last_mtime = mtime
-                    
-                    # Wait for debounce period to handle rapid consecutive writes
-                    await asyncio.sleep(debounce)
-                    
-                    # Check if file was modified again during debounce
-                    current_mtime = os.path.getmtime(config_path)
-                    if current_mtime > last_mtime:
-                        # File still being written, skip this cycle
-                        continue
-                    
-                    pending_reload = False
-                    
-                    # Validate config before applying
-                    try:
-                        test_cfg = self.load_gateway_config(config_path)
-                        last_known_good_config = test_cfg
-                        await self.reload_config(config_path)
-                    except Exception as e:
-                        logger.error(f"Config reload failed, keeping last-known-good: {e}")
-                        # Could restore last_known_good_config here if needed
-                        
-            except asyncio.CancelledError:
-                break
-            except OSError as e:
-                # File might be temporarily unavailable during write
-                logger.debug(f"Config file temporarily unavailable: {e}")
-            except Exception as e:
-                logger.warning(f"Config watch error: {e}")
+            await self._reload_watched_config(watch, debounce)
 
     # Channel supervision control methods
     

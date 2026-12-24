@@ -256,3 +256,30 @@ def test_env_default_detected_for_every_catalogue_provider(clean_env, provider):
     # unchanged.
     if prefix:
         assert resolved.startswith(prefix)
+
+
+def test_credential_gate_avoids_ranking_when_model_is_unspecified(clean_env, tmp_path):
+    from praisonai_code.llm.credentials import ensure_configured_or_onboard
+
+    clean_env.chdir(tmp_path)
+    clean_env.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    clean_env.setenv("OPENAI_API_KEY", "test-key")
+    clean_env.setattr(
+        ModelCatalogue,
+        "best_available",
+        lambda *a, **kw: pytest.fail("read ranked model for credential check"),
+    )
+
+    assert ensure_configured_or_onboard(interactive=False) is None
+
+
+def test_legacy_config_captures_model_at_construction(clean_env, tmp_path):
+    from praisonai_code.cli.main import PraisonAI
+
+    clean_env.chdir(tmp_path)
+    clean_env.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    clean_env.setenv("MODEL_NAME", "gpt-during-construction")
+    praison = PraisonAI()
+    clean_env.setenv("MODEL_NAME", "gpt-later")
+
+    assert praison.config_list[0]["model"] == "gpt-during-construction"

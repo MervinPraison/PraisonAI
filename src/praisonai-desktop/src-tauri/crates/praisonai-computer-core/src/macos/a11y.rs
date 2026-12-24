@@ -93,6 +93,35 @@ pub fn should_prune_secure_scan_role(role: &str) -> bool {
     )
 }
 
+/// Returns `true` when an Accessibility node (`role` + optional `subrole`) is a true
+/// non-container leaf, menu, or native window-chrome control that can never enclose a
+/// password/credential input and therefore should not have its children queried during
+/// fast secure-rect scanning.
+///
+/// In addition to [`should_prune_secure_scan_role`], this prunes macOS window title-bar
+/// traffic-light buttons (`AXButton` with `AXCloseButton`, `AXMinimizeButton`,
+/// `AXZoomButton`, `AXFullScreenButton`, `AXToolbarButton`). On macOS 27, querying
+/// `AXChildren` on a process's own `NSWindow` zoom/fullscreen button returns
+/// `kAXErrorFailure (-25200)`, which otherwise causes false fail-closed scan truncation.
+pub fn should_prune_secure_scan_node(role: &str, subrole: Option<&str>) -> bool {
+    if should_prune_secure_scan_role(role) {
+        return true;
+    }
+    if role.trim() == "AXButton" {
+        if let Some(sr) = subrole.map(str::trim) {
+            return matches!(
+                sr,
+                "AXCloseButton"
+                    | "AXMinimizeButton"
+                    | "AXZoomButton"
+                    | "AXFullScreenButton"
+                    | "AXToolbarButton"
+            );
+        }
+    }
+    false
+}
+
 /// Classify whether an accessibility node represents a sensitive password/credential input.
 pub fn is_secure_a11y_node(role: &str, subrole: Option<&str>) -> bool {
     let lower_role = role.trim().to_ascii_lowercase();
@@ -523,7 +552,7 @@ trait SecureScanSource {
         let subrole = self.subrole(node);
         if self.had_read_failure()
             || is_secure_a11y_node(&role, subrole.as_deref())
-            || should_prune_secure_scan_role(&role)
+            || should_prune_secure_scan_node(&role, subrole.as_deref())
         {
             return (role, subrole, None);
         }
@@ -712,7 +741,7 @@ where
             continue;
         }
 
-        if should_prune_secure_scan_role(&role) {
+        if should_prune_secure_scan_node(&role, subrole.as_deref()) {
             continue;
         }
 
@@ -776,7 +805,7 @@ impl MacAxSecureScanSource {
         let subrole = self.subrole(node);
         if self.had_read_failure()
             || is_secure_a11y_node(&role, subrole.as_deref())
-            || should_prune_secure_scan_role(&role)
+            || should_prune_secure_scan_node(&role, subrole.as_deref())
         {
             return (role, subrole, None);
         }
@@ -966,6 +995,8 @@ impl SecureScanSource for MacAxSecureScanSource {
         // Batch [AXRole, AXSubrole, AXVisibleChildren] in one Mach IPC; only fetch
         // AXChildren lazily when AXVisibleChildren is absent/empty so huge AXTables
         // never pay for off-screen rows or false-fail when visible children succeeded.
+        // Role/subrole pruning runs BEFORE touching AXVisibleChildren/AXChildren so macOS 27
+        // window-chrome buttons (whose AXChildren returns kAXErrorFailure) never false-fail.
         let mut out_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         let err = unsafe {
             ax_ffi::AXUIElementCopyMultipleAttributeValues(
@@ -1021,7 +1052,7 @@ impl SecureScanSource for MacAxSecureScanSource {
 
             if self.had_read_failure()
                 || is_secure_a11y_node(&role, subrole.as_deref())
-                || should_prune_secure_scan_role(&role)
+                || should_prune_secure_scan_node(&role, subrole.as_deref())
             {
                 return (role, subrole, None);
             }
@@ -1102,12 +1133,35 @@ pub fn scan_secure_rects_macos_for_display(
 
     let deadline = Instant::now() + Duration::from_millis(SECURE_RECT_SCAN_DEADLINE_MS);
     let source = MacAxSecureScanSource::new(app_elem);
-    scan_secure_rects_bfs(
+    let first = scan_secure_rects_bfs(
         &source,
         display_bounds,
         MAX_SECURE_RECT_SCAN_NODES,
         || Instant::now() >= deadline,
-    )
+    );
+    // If a live DOM mutation / transient AX IPC error caused a fast read failure while
+    // plenty of deadline budget remains, retry once cleanly on a fresh scan before
+    // failing closed.
+    if first.truncated
+        && source.had_read_failure()
+        && deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(250)
+    {
+        std::thread::sleep(Duration::from_millis(15));
+        if let Some(retry_app) = ax_create_application(resolved_pid as libc::pid_t) {
+            ax_set_messaging_timeout(&retry_app, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
+            let retry_source = MacAxSecureScanSource::new(retry_app);
+            let retry = scan_secure_rects_bfs(
+                &retry_source,
+                display_bounds,
+                MAX_SECURE_RECT_SCAN_NODES,
+                || Instant::now() >= deadline,
+            );
+            if !retry.truncated {
+                return retry;
+            }
+        }
+    }
+    first
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2136,6 +2190,107 @@ mod tests {
                 "interactive/content role `{interactive}` should always be emitted"
             );
         }
+    }
+
+    #[test]
+    fn should_prune_secure_scan_node_prunes_macos_window_chrome_buttons_only() {
+        for subrole in [
+            "AXCloseButton",
+            "AXMinimizeButton",
+            "AXZoomButton",
+            "AXFullScreenButton",
+            "AXToolbarButton",
+        ] {
+            assert!(
+                should_prune_secure_scan_node("AXButton", Some(subrole)),
+                "window chrome button `{subrole}` should be pruned"
+            );
+        }
+        assert!(
+            !should_prune_secure_scan_node("AXButton", None),
+            "ordinary AXButton must never be pruned"
+        );
+        assert!(
+            !should_prune_secure_scan_node("AXButton", Some("AXSwitch")),
+            "non-chrome AXButton subrole must never be pruned"
+        );
+        assert!(
+            !should_prune_secure_scan_node("AXGroup", Some("AXZoomButton")),
+            "only AXButton chrome subroles are pruned"
+        );
+    }
+
+    #[test]
+    fn scan_secure_rects_bfs_prunes_window_chrome_buttons_before_reading_children() {
+        // Simulates macOS 27's NSWindow traffic-light zoom button whose AXChildren fails
+        // with kAXErrorFailure (-25200) if queried, alongside a real password field nested
+        // inside a regular AXButton that MUST still be scanned and discovered.
+        struct ChromeFailTree {
+            nodes: Vec<FakeAxNode>,
+            read_failed: std::cell::Cell<bool>,
+        }
+        impl SecureScanSource for ChromeFailTree {
+            type Node = usize;
+            fn nodes_equal(&self, a: &usize, b: &usize) -> bool {
+                a == b
+            }
+            fn focused_element(&self) -> Option<usize> {
+                None
+            }
+            fn focused_window(&self) -> Option<usize> {
+                Some(0)
+            }
+            fn main_window(&self) -> Option<usize> {
+                None
+            }
+            fn all_windows(&self) -> Option<Vec<usize>> {
+                Some(vec![0])
+            }
+            fn role(&self, node: &usize) -> String {
+                self.nodes[*node].role.to_string()
+            }
+            fn subrole(&self, node: &usize) -> Option<String> {
+                self.nodes[*node].subrole.map(str::to_string)
+            }
+            fn logical_bounds(&self, node: &usize) -> Option<(f64, f64, f64, f64)> {
+                self.nodes[*node].bounds
+            }
+            fn visible_children(&self, node: &usize) -> Option<Vec<usize>> {
+                if *node == 1 {
+                    self.read_failed.set(true);
+                    return None;
+                }
+                self.nodes[*node].visible_children.clone()
+            }
+            fn children(&self, node: &usize) -> Option<Vec<usize>> {
+                if *node == 1 {
+                    self.read_failed.set(true);
+                    return None;
+                }
+                self.nodes[*node].children.clone()
+            }
+            fn had_read_failure(&self) -> bool {
+                self.read_failed.get()
+            }
+        }
+
+        let mut zoom_btn = FakeAxNode::container("AXButton", vec![]);
+        zoom_btn.subrole = Some("AXZoomButton");
+        let tree = ChromeFailTree {
+            nodes: vec![
+                FakeAxNode::container("AXWindow", vec![1, 2]),
+                zoom_btn,
+                FakeAxNode::container("AXButton", vec![3]),
+                FakeAxNode::secure((100.0, 200.0, 300.0, 40.0)),
+            ],
+            read_failed: std::cell::Cell::new(false),
+        };
+        let res = scan_secure_rects_bfs(&tree, (0.0, 0.0, 1000.0, 1000.0), 64, || false);
+        assert!(
+            !res.truncated,
+            "AXZoomButton must be pruned before reading AXChildren so macOS 27 -25200 does not truncate"
+        );
+        assert_eq!(res.secure_rects.len(), 1);
     }
 
     #[test]

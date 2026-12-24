@@ -592,6 +592,10 @@ test('homebrew-cask job updates Casks/praisonai.rb safely for stable releases on
                'homebrew-cask zap must clean up ~/Library/Application Support/PraisonAI');
   assert.match(caskJob, /binary "#\{appdir\}\/PraisonAI\.app\/Contents\/MacOS\/praisonai-desktop"/,
                'homebrew-cask must expose the praisonai-desktop CLI binary symlink');
+  assert.match(caskJob, /depends_on macos: :ventura/,
+               'homebrew-cask must use symbol syntax depends_on macos: :ventura (string comparison is deprecated)');
+  assert.doesNotMatch(caskJob, /depends_on macos:\s*">=/,
+                      'homebrew-cask must not use deprecated string comparison format for depends_on macos');
   assert.match(caskJob, /Casks\/praisonai\.rb/,
                'homebrew-cask must write Casks/praisonai.rb');
   assert.match(caskJob, /git commit -m "chore\(cask\): bump praisonai to \$\{TAG\}"/,

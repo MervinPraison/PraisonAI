@@ -267,13 +267,13 @@ class EngineVersionStatus(unittest.TestCase):
         from unittest.mock import patch
 
         with patch("client.load_required_floors", return_value={
-            "praisonai": "4.9.10", "praisonaiagents": "1.9.10",
+            "praisonai": "4.9.11", "praisonaiagents": "1.9.11",
         }):
-            self.assertEqual(server._venv_status("4.9.10", "1.9.10"), "aligned")
+            self.assertEqual(server._venv_status("4.9.11", "1.9.11"), "aligned")
             self.assertEqual(server._venv_status("4.10.0", "1.10.0"), "aligned")
-            self.assertEqual(server._venv_status("4.9.9", "1.9.10"), "skew")
-            self.assertEqual(server._venv_status("4.9.10", "1.9.9"), "skew")
-            self.assertEqual(server._venv_status("4.9.10", "1.9.10rc1"), "unknown")
+            self.assertEqual(server._venv_status("4.9.10", "1.9.11"), "skew")
+            self.assertEqual(server._venv_status("4.9.11", "1.9.10"), "skew")
+            self.assertEqual(server._venv_status("4.9.11", "1.9.11rc1"), "unknown")
 
 
 class LeafStoreDeletion(unittest.TestCase):

@@ -195,24 +195,34 @@ class ToolsDoctor:
         
         return result
     
-    def diagnose_json(self) -> str:
+    def diagnose_json(self, result: Optional[Dict[str, Any]] = None) -> str:
         """
         Run diagnostics and return JSON output.
-        
+
+        Args:
+            result: Already-computed ``diagnose()`` output to render
+                instead of running the checks again.
+
         Returns:
             JSON string with diagnostic results
         """
-        result = self.diagnose()
+        if result is None:
+            result = self.diagnose()
         return json.dumps(result, indent=2)
-    
-    def diagnose_human(self) -> str:
+
+    def diagnose_human(self, result: Optional[Dict[str, Any]] = None) -> str:
         """
         Run diagnostics and return human-readable output.
-        
+
+        Args:
+            result: Already-computed ``diagnose()`` output to render
+                instead of running the checks again.
+
         Returns:
             Formatted string with diagnostic results
         """
-        result = self.diagnose()
+        if result is None:
+            result = self.diagnose()
         lines = []
         
         lines.append("=" * 60)

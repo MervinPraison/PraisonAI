@@ -194,8 +194,8 @@ class LocalProxy:
         self.sock.close()
 
 
-def tls_files(directory):
-    """``(ca.pem, server.pem, server.key)`` for 127.0.0.1/localhost, made with the openssl CLI."""
+def tls_files(directory, host="localhost"):
+    """``(ca.pem, server.pem, server.key)`` for 127.0.0.1 and ``host``, made with the openssl CLI."""
     import shutil
     import subprocess
     if not shutil.which("openssl"):
@@ -204,7 +204,7 @@ def tls_files(directory):
     d = str(directory)
     ext = f"{d}/ext.cnf"
     with open(ext, "w") as f:
-        f.write("subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=critical,CA:FALSE\n"
+        f.write(f"subjectAltName=IP:127.0.0.1,DNS:{host}\nbasicConstraints=critical,CA:FALSE\n"
                 "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
                 "authorityKeyIdentifier=keyid\nsubjectKeyIdentifier=hash\n")
     run = lambda *a: subprocess.run(["openssl", *a], check=True, capture_output=True)  # noqa: E731

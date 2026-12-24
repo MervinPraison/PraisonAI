@@ -3,7 +3,28 @@
 //! Provides auth profile management and automatic failover between
 //! LLM providers when rate limits or errors occur.
 //!
+//! [`FailoverProvider`] is the part to give to an agent. It uses a
+//! [`FailoverManager`], which keeps the state of each profile and can also be
+//! used alone.
+//!
 //! # Example
+//!
+//! ```rust,no_run
+//! use std::sync::Arc;
+//! use praisonai::{Agent, AuthProfile, FailoverManager, FailoverProvider, LlmConfig};
+//!
+//! # fn main() -> praisonai::Result<()> {
+//! let mut keys = FailoverManager::default();
+//! keys.add_profile(AuthProfile::new("main", "openai", "sk-..."));
+//! keys.add_profile(AuthProfile::new("spare", "openai", "sk-...").priority(1));
+//!
+//! let llm = FailoverProvider::from_profiles(keys, LlmConfig::new("gpt-6-luna"))?;
+//! let agent = Agent::new().llm_provider(Arc::new(llm)).build()?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # The manager alone
 //!
 //! ```rust,ignore
 //! use praisonai::{FailoverManager, AuthProfile, FailoverConfig};
@@ -20,9 +41,15 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::error::Result;
+use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
+use crate::llm::{printable_url, sanitize};
+
+mod provider;
+
+pub use provider::FailoverProvider;
 
 /// Status of an LLM provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,7 +82,10 @@ impl std::fmt::Display for ProviderStatus {
 }
 
 /// Authentication profile for an LLM provider.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug`, [`to_dict`](Self::to_dict) and serialized output leave out the API
+/// key, so a serialized profile needs its key added before it can be read back.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AuthProfile {
     /// Profile name for identification
     pub name: String,
@@ -86,6 +116,57 @@ pub struct AuthProfile {
     pub cooldown_until: Option<Instant>,
     /// Additional provider-specific configuration
     pub metadata: HashMap<String, String>,
+}
+
+/// Metadata is provider-specific and may hold secrets, so only names are shown.
+impl std::fmt::Debug for AuthProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured so that a new field cannot be forgotten here.
+        let Self {
+            name,
+            provider,
+            api_key: _,
+            base_url,
+            model,
+            priority,
+            rate_limit_rpm,
+            rate_limit_tpm,
+            status,
+            last_error,
+            last_error_time,
+            cooldown_until,
+            metadata,
+        } = self;
+        f.debug_struct("AuthProfile")
+            .field("name", name)
+            .field("provider", provider)
+            .field("api_key", &"[redacted]")
+            .field("base_url", &base_url.as_deref().map(printable_url))
+            .field("model", model)
+            .field("priority", priority)
+            .field("rate_limit_rpm", rate_limit_rpm)
+            .field("rate_limit_tpm", rate_limit_tpm)
+            .field("status", status)
+            .field("last_error", last_error)
+            .field("last_error_time", last_error_time)
+            .field("cooldown_until", cooldown_until)
+            .field("metadata", &metadata.keys())
+            .finish()
+    }
+}
+
+/// A point in time `wait` from now. Far beyond any useful wait it is capped,
+/// because adding to a clock panics when the result cannot be represented.
+fn after(wait: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(wait.min(MAX_WAIT)).unwrap_or(now)
+}
+
+const MAX_WAIT: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// A configured number of seconds. Negative and NaN count as 0.
+fn seconds(value: f64) -> Duration {
+    Duration::try_from_secs_f64(value.max(0.0)).map_or(MAX_WAIT, |wait| wait.min(MAX_WAIT))
 }
 
 impl AuthProfile {
@@ -159,18 +240,33 @@ impl AuthProfile {
 
     /// Mark this profile as rate limited.
     pub fn mark_rate_limited(&mut self, cooldown: Duration) {
-        self.status = ProviderStatus::RateLimited;
-        self.cooldown_until = Some(Instant::now() + cooldown);
-        self.last_error = Some("Rate limited".to_string());
-        self.last_error_time = Some(Instant::now());
+        self.bench(ProviderStatus::RateLimited, "Rate limited", cooldown);
     }
 
     /// Mark this profile as having an error.
     pub fn mark_error(&mut self, error: impl Into<String>, cooldown: Duration) {
-        self.status = ProviderStatus::Error;
-        self.cooldown_until = Some(Instant::now() + cooldown);
-        self.last_error = Some(error.into());
+        self.bench(ProviderStatus::Error, error, cooldown);
+    }
+
+    /// Note a failure and stay away for `cooldown`. A longer cooldown that is
+    /// already running is kept: a lost connection does not lift a rate limit.
+    /// A disabled profile stays disabled.
+    fn bench(&mut self, status: ProviderStatus, error: impl Into<String>, cooldown: Duration) {
+        if self.status != ProviderStatus::Disabled {
+            self.status = status;
+        }
+        self.cooldown_until = self.cooldown_until.max(Some(after(cooldown)));
+        // Some servers repeat the key in their messages.
+        let error = LlmFailure::new(LlmErrorKind::Server, error);
+        self.last_error = Some(sanitize(error, Some(&self.api_key)).message);
         self.last_error_time = Some(Instant::now());
+    }
+
+    /// Leave a cooldown behind. A disabled profile stays disabled.
+    fn recover(&mut self) {
+        if self.status != ProviderStatus::Disabled {
+            self.reset();
+        }
     }
 
     /// Reset this profile to available status.
@@ -187,15 +283,18 @@ impl AuthProfile {
         map.insert("name".to_string(), serde_json::json!(self.name));
         map.insert("provider".to_string(), serde_json::json!(self.provider));
         
-        // Mask API key
-        let masked_key = if self.api_key.len() > 4 {
-            format!("***{}", &self.api_key[self.api_key.len()-4..])
+        // Mask API key. The end is shown to tell keys apart, unless that would
+        // be a large part of the key.
+        let length = self.api_key.chars().count();
+        let masked_key = if length >= 12 {
+            let end: String = self.api_key.chars().skip(length - 4).collect();
+            format!("***{end}")
         } else {
             "****".to_string()
         };
         map.insert("api_key".to_string(), serde_json::json!(masked_key));
         
-        map.insert("base_url".to_string(), serde_json::json!(self.base_url));
+        map.insert("base_url".to_string(), serde_json::json!(self.base_url.as_deref().map(printable_url)));
         map.insert("model".to_string(), serde_json::json!(self.model));
         map.insert("priority".to_string(), serde_json::json!(self.priority));
         map.insert("rate_limit_rpm".to_string(), serde_json::json!(self.rate_limit_rpm));
@@ -207,11 +306,15 @@ impl AuthProfile {
 }
 
 /// Configuration for failover behavior.
+///
+/// Times that are negative or not a number count as 0 in a [`FailoverManager`]
+/// and are refused by [`FailoverProvider`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FailoverConfig {
-    /// Maximum retry attempts per request
+    /// How often one request goes through the profiles again, after every one
+    /// of them failed in a way that can pass
     pub max_retries: u32,
-    /// Base delay between retries (seconds)
+    /// Base delay before such a retry (seconds)
     pub retry_delay: f64,
     /// Whether to use exponential backoff
     pub exponential_backoff: bool,
@@ -221,7 +324,8 @@ pub struct FailoverConfig {
     pub cooldown_on_rate_limit: f64,
     /// Cooldown duration for errors (seconds)
     pub cooldown_on_error: f64,
-    /// Whether to rotate profiles on success
+    /// Whether profiles of equal priority take turns, one success each,
+    /// instead of the first taking all requests
     pub rotate_on_success: bool,
 }
 
@@ -243,6 +347,23 @@ impl FailoverConfig {
     /// Create a new config with defaults
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Refuse times that cannot be meant.
+    fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("retry_delay", self.retry_delay),
+            ("max_retry_delay", self.max_retry_delay),
+            ("cooldown_on_rate_limit", self.cooldown_on_rate_limit),
+            ("cooldown_on_error", self.cooldown_on_error),
+        ] {
+            if !(value.is_finite() && value >= 0.0) {
+                return Err(Error::config(format!(
+                    "failover {name} must be a number of seconds, 0 or more, not {value}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Set max retries
@@ -280,10 +401,18 @@ impl FailoverConfig {
         self.cooldown_on_error = seconds;
         self
     }
+
+    /// Let profiles of equal priority take turns
+    pub fn rotate_on_success(mut self, enabled: bool) -> Self {
+        self.rotate_on_success = enabled;
+        self
+    }
 }
 
 /// Callback type for failover events.
 pub type FailoverCallback = Box<dyn Fn(&AuthProfile, &AuthProfile) + Send + Sync>;
+
+type SharedCallback = Arc<dyn Fn(&AuthProfile, &AuthProfile) + Send + Sync>;
 
 /// Manages failover between multiple LLM auth profiles.
 ///
@@ -294,10 +423,10 @@ pub struct FailoverManager {
     pub config: FailoverConfig,
     /// Registered profiles
     profiles: Vec<AuthProfile>,
-    /// Current profile index
+    /// Successes so far, for taking turns
     current_index: usize,
-    /// Failover callbacks
-    callbacks: Vec<FailoverCallback>,
+    /// Failover callbacks. Shared, so that they can be called without a lock.
+    callbacks: Vec<SharedCallback>,
 }
 
 impl FailoverManager {
@@ -316,8 +445,10 @@ impl FailoverManager {
         Self::new(FailoverConfig::default())
     }
 
-    /// Add an auth profile.
+    /// Add an auth profile. It replaces one of the same name, since the name
+    /// is what failures are recorded under.
     pub fn add_profile(&mut self, profile: AuthProfile) {
+        self.remove_profile(&profile.name);
         self.profiles.push(profile);
         self.profiles.sort_by_key(|p| p.priority);
     }
@@ -350,55 +481,44 @@ impl FailoverManager {
     /// Get the next available profile.
     ///
     /// Returns profiles in priority order, skipping those that are
-    /// rate limited or in cooldown.
+    /// rate limited or in cooldown. If all are, it returns the one whose
+    /// cooldown ends first; `None` means that there is no enabled profile.
     pub fn get_next_profile(&mut self) -> Option<&AuthProfile> {
-        if self.profiles.is_empty() {
-            return None;
-        }
+        self.next_profile_except(|_| false)
+    }
 
-        // First, check if any cooldowns have expired
+    /// [`get_next_profile`](Self::get_next_profile) among the profiles whose
+    /// name is not to be skipped.
+    fn next_profile_except(&mut self, skip: impl Fn(&str) -> bool) -> Option<&AuthProfile> {
         let now = Instant::now();
         for profile in &mut self.profiles {
-            if let Some(cooldown_until) = profile.cooldown_until {
-                if now >= cooldown_until {
-                    profile.reset();
-                }
+            if profile.cooldown_until.is_some_and(|until| now >= until) {
+                profile.recover();
             }
         }
 
-        // Find first available profile
-        for profile in &self.profiles {
-            if profile.is_available() {
-                return Some(profile);
-            }
-        }
-
-        // If none available, return the one with shortest remaining cooldown
-        self.profiles
+        let mut enabled: Vec<&AuthProfile> = self
+            .profiles
             .iter()
-            .filter(|p| p.status != ProviderStatus::Disabled)
-            .min_by_key(|p| {
-                p.cooldown_until
-                    .map(|t| t.duration_since(now))
-                    .unwrap_or(Duration::ZERO)
-            })
+            .filter(|p| p.status != ProviderStatus::Disabled && !skip(&p.name))
+            .collect();
+        // No cooldown sorts first. The sort is stable, so priority decides
+        // between profiles without one.
+        enabled.sort_by_key(|p| p.cooldown_until);
+        let first = *enabled.first()?;
+        if !self.config.rotate_on_success || first.cooldown_until.is_some() {
+            return Some(first);
+        }
+        let equals = enabled
+            .iter()
+            .take_while(|p| p.cooldown_until.is_none() && p.priority == first.priority)
+            .count();
+        enabled.get(self.current_index % equals.max(1)).copied()
     }
 
     /// Mark a profile as failed.
     pub fn mark_failure(&mut self, profile_name: &str, error: &str, is_rate_limit: bool) {
-        let cooldown = if is_rate_limit {
-            Duration::from_secs_f64(self.config.cooldown_on_rate_limit)
-        } else {
-            Duration::from_secs_f64(self.config.cooldown_on_error)
-        };
-
-        if let Some(profile) = self.get_profile_mut(profile_name) {
-            if is_rate_limit {
-                profile.mark_rate_limited(cooldown);
-            } else {
-                profile.mark_error(error, cooldown);
-            }
-        }
+        self.record_failure(profile_name, error, is_rate_limit, None);
 
         // Notify callbacks
         let failed_profile = self.get_profile(profile_name).cloned();
@@ -411,29 +531,51 @@ impl FailoverManager {
         }
     }
 
+    /// Start a cooldown: as long as the provider asked for, or as configured.
+    fn record_failure(
+        &mut self,
+        profile_name: &str,
+        error: &str,
+        is_rate_limit: bool,
+        retry_after: Option<Duration>,
+    ) {
+        let (status, configured) = if is_rate_limit {
+            (ProviderStatus::RateLimited, self.config.cooldown_on_rate_limit)
+        } else {
+            (ProviderStatus::Error, self.config.cooldown_on_error)
+        };
+        // Zero comes from a date in the past, and says nothing.
+        let cooldown = retry_after
+            .filter(|wait| !wait.is_zero())
+            .unwrap_or_else(|| seconds(configured));
+        if let Some(profile) = self.get_profile_mut(profile_name) {
+            profile.bench(status, error, cooldown);
+        }
+    }
+
     /// Mark a profile as successful.
     pub fn mark_success(&mut self, profile_name: &str) {
+        self.current_index = self.current_index.wrapping_add(1);
         if let Some(profile) = self.get_profile_mut(profile_name) {
-            if profile.status != ProviderStatus::Available {
-                profile.reset();
-            }
+            profile.recover();
         }
     }
 
     /// Register a callback for failover events.
     pub fn on_failover(&mut self, callback: FailoverCallback) {
-        self.callbacks.push(callback);
+        self.callbacks.push(Arc::from(callback));
     }
 
     /// Calculate retry delay for an attempt.
     pub fn get_retry_delay(&self, attempt: u32) -> Duration {
         let delay = if self.config.exponential_backoff {
-            self.config.retry_delay * 2.0_f64.powi(attempt as i32)
+            // From 1024 on the power is infinite, and 0 times that is NaN.
+            self.config.retry_delay * 2.0_f64.powi(attempt.min(1023) as i32)
         } else {
             self.config.retry_delay
         };
 
-        Duration::from_secs_f64(delay.min(self.config.max_retry_delay))
+        seconds(delay.min(self.config.max_retry_delay))
     }
 
     /// Get failover manager status.
@@ -721,5 +863,122 @@ mod tests {
 
         let status = manager.status();
         assert_eq!(status.available_profiles, 2);
+    }
+
+    #[test]
+    fn no_time_setting_or_attempt_number_panics() {
+        let odd = [f64::NAN, f64::INFINITY, -1.0, 0.0, 1e300];
+        for value in odd {
+            let config = FailoverConfig::new()
+                .retry_delay(value)
+                .max_retry_delay(value)
+                .cooldown_on_rate_limit(value)
+                .cooldown_on_error(value);
+            let valid = value.is_finite() && value >= 0.0;
+            assert_eq!(config.validate().is_ok(), valid, "{value}");
+
+            let mut manager = FailoverManager::new(config);
+            manager.add_profile(AuthProfile::new("a", "openai", "k"));
+            manager.mark_failure("a", "e", true);
+            manager.mark_failure("a", "e", false);
+            assert!(manager.get_next_profile().is_some());
+            for attempt in [0, 1, 1023, 1024, u32::MAX] {
+                manager.get_retry_delay(attempt);
+            }
+        }
+        let mut profile = AuthProfile::new("a", "openai", "k");
+        profile.mark_rate_limited(Duration::MAX);
+        assert!(!profile.is_available());
+
+        let manager = FailoverManager::default();
+        assert_eq!(manager.get_retry_delay(u32::MAX), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_shorter_cooldown_does_not_end_a_longer_one() {
+        let mut profile = AuthProfile::new("a", "openai", "k");
+        profile.mark_rate_limited(Duration::from_secs(3600));
+        profile.mark_error("lost connection", Duration::ZERO);
+        assert!(!profile.is_available());
+    }
+
+    #[test]
+    fn a_disabled_profile_is_never_enabled_by_bookkeeping() {
+        let mut manager = FailoverManager::new(FailoverConfig::new().cooldown_on_error(0.0));
+        let mut profile = AuthProfile::new("off", "openai", "k");
+        profile.status = ProviderStatus::Disabled;
+        manager.add_profile(profile);
+        manager.mark_success("off");
+        assert!(manager.get_next_profile().is_none());
+        manager.mark_failure("off", "e", false);
+        assert!(manager.get_next_profile().is_none());
+        assert_eq!(manager.status().available_profiles, 0);
+    }
+
+    #[test]
+    fn with_all_in_cooldown_the_one_that_ends_first_is_next() {
+        let mut manager = FailoverManager::default();
+        manager.add_profile(AuthProfile::new("a", "openai", "k"));
+        manager.add_profile(AuthProfile::new("b", "openai", "k").priority(1));
+        manager.mark_failure("a", "busy", true);
+        manager.mark_failure("b", "down", false);
+        assert_eq!(manager.get_next_profile().unwrap().name, "b");
+        let next = manager.next_profile_except(|name| name == "b");
+        assert_eq!(next.unwrap().name, "a");
+        assert_eq!(manager.get_profile("a").unwrap().last_error.as_deref(), Some("busy"));
+    }
+
+    #[test]
+    fn equal_profiles_take_turns_when_asked_to() {
+        let mut manager = FailoverManager::new(FailoverConfig::new().rotate_on_success(true));
+        for (name, priority) in [("a", 0), ("b", 0), ("backup", 1)] {
+            manager.add_profile(AuthProfile::new(name, "openai", "k").priority(priority));
+        }
+        let mut order = Vec::new();
+        for _ in 0..4 {
+            let name = manager.get_next_profile().unwrap().name.clone();
+            manager.mark_success(&name);
+            order.push(name);
+        }
+        assert_eq!(order, ["a", "b", "a", "b"]);
+        manager.mark_failure("a", "e", false);
+        assert_eq!(manager.get_next_profile().unwrap().name, "b");
+        manager.mark_failure("b", "e", false);
+        assert_eq!(manager.get_next_profile().unwrap().name, "backup");
+    }
+
+    #[test]
+    fn a_name_has_one_profile() {
+        let mut manager = FailoverManager::default();
+        manager.add_profile(AuthProfile::new("a", "openai", "old"));
+        manager.add_profile(AuthProfile::new("a", "openai", "new"));
+        assert_eq!(manager.len(), 1);
+        assert_eq!(manager.get_profile("a").unwrap().api_key, "new");
+    }
+
+    #[test]
+    fn output_hides_secrets() {
+        let mut manager = FailoverManager::default();
+        manager.add_profile(
+            AuthProfile::new("a", "openai", "sk-secret-123456")
+                .base_url("https://me:hunter2@host/v1?key=q-secret")
+                .metadata("token", "m-secret"),
+        );
+        manager.mark_failure("a", "bad key sk-secret-123456", false);
+        let profile = manager.get_profile("a").unwrap();
+        let shown = format!(
+            "{profile:?} {} {:?}",
+            serde_json::to_string(&profile.to_dict()).unwrap(),
+            manager.status()
+        );
+        for secret in ["sk-secret", "hunter2", "q-secret", "m-secret"] {
+            assert!(!shown.contains(secret), "{secret}: {shown}");
+        }
+        assert!(shown.contains("***3456") && shown.contains("https://host/v1"));
+
+        // Cutting at a byte would panic here, and a short key would be shown.
+        let masked = |key: &str| AuthProfile::new("a", "o", key).to_dict()["api_key"].clone();
+        assert_eq!(masked("ключ-ключ-€€"), "***ч-€€");
+        assert_eq!(masked("12345"), "****");
     }
 }

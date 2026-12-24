@@ -2793,7 +2793,7 @@ def _get_agent(session_id: str = "default", tools: bool = True):
                 role="Assistant",
                 goal="Answer the user clearly and concisely.",
                 instructions=instructions,
-                llm=cfg["model"],
+                model=cfg["model"],
                 tools=agent_tools,
             )
         return _agents[key]

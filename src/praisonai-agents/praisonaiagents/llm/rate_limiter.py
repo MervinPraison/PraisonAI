@@ -302,6 +302,14 @@ class RateLimiter:
         Returns:
             True if token acquired, False if rate limit exceeded
         """
+        # Match acquire() without sleeping or spending a request slot
+        # while recorded API usage is still over budget.
+        if self.tokens_per_minute is not None:
+            with self._sync_api_tokens_lock:
+                self._refill_api_tokens()
+                if self._api_tokens < 0:
+                    return False
+
         if self.requests_per_minute is None:
             return True
 

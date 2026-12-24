@@ -411,6 +411,28 @@ class YAMLConfig(BaseModel):
     # PraisonAI Replay: record every run of this file (same as --save)
     save_replay: Optional[bool] = Field(default=None, description="Record a replay trace for each run (praisonai replay)")
 
+    # Run/session continuity (stripped before agent execution; wired by praisonai run)
+    session: Optional[str] = Field(
+        default=None,
+        description="Stable session id for this YAML run (alias: session_id)",
+    )
+    session_id: Optional[str] = Field(
+        default=None,
+        description="Stable session id; resume-or-create unless require_existing_session is true",
+    )
+    create_session: Optional[bool] = Field(
+        default=None,
+        description="When true, create session id if missing; default true when session id is set",
+    )
+    require_existing_session: Optional[bool] = Field(
+        default=None,
+        description="If true, error when session id is not already on disk (strict resume)",
+    )
+    run: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Optional nested session settings for praisonai run",
+    )
+
     @model_validator(mode='after')
     def validate_config_structure(self):
         """Validate overall configuration structure."""
@@ -655,5 +677,18 @@ def generate_agents_schema() -> Dict[str, Any]:
     if isinstance(defs, dict):
         _relax_agent_config_for_editor(defs)
     _allow_list_form_agents(schema)
+
+    # The editor schema can check a run-session block without changing the
+    # permissive runtime validator used for CLI overrides and older YAML.
+    props = schema["properties"]
+    session_keys = ("session", "session_id", "create_session", "require_existing_session")
+    props["run"]["anyOf"] = [
+        {
+            "type": "object",
+            "properties": {key: props[key] for key in session_keys},
+            "additionalProperties": False,
+        },
+        {"type": "null"},
+    ]
 
     return schema

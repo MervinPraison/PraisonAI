@@ -121,8 +121,13 @@ def test_stream_fallback_preserves_markdown_newlines_and_indentation_byte_for_by
 
 
 # 2. Reasoning model param normalization on initial + post-tool follow-up streams
-@pytest.mark.parametrize("model_name", ["gpt-6.2-sol", "o3"])
-def test_start_stream_normalizes_initial_and_followup_params_for_reasoning_models(model_name):
+@pytest.mark.parametrize(
+    "model_name, expected_effort",
+    [("gpt-6-luna", "none"), ("gpt-6.2-sol", None), ("o3", None)],
+)
+def test_start_stream_normalizes_initial_and_followup_params_for_reasoning_models(
+    model_name, expected_effort
+):
     def double(n: int) -> int:
         """Double a number."""
         return n * 2
@@ -144,10 +149,37 @@ def test_start_stream_normalizes_initial_and_followup_params_for_reasoning_model
     assert out == "8"
     assert len(recorder.requests) == 2
     for req in recorder.requests:
-        assert "temperature" not in req
-        assert "top_p" not in req
         assert "max_tokens" not in req
         assert req.get("max_completion_tokens") == 256
+        assert req.get("reasoning_effort") == expected_effort
+        if expected_effort is None:
+            assert "temperature" not in req
+            assert "top_p" not in req
+
+
+def test_start_stream_strips_sampling_for_gpt6_with_explicit_high_reasoning():
+    streams = [[_chunk(content="ok"), _chunk(finish_reason="stop")]]
+    agent, recorder = _make_streaming_agent("gpt-6.2-sol", streams)
+
+    out = "".join(
+        agent.start(
+            "think hard",
+            stream=True,
+            reasoning_effort="high",
+            temperature=0.7,
+            top_p=0.8,
+            max_tokens=128,
+        )
+    )
+
+    assert out == "ok"
+    assert len(recorder.requests) == 1
+    req = recorder.requests[0]
+    assert req.get("reasoning_effort") == "high"
+    assert "temperature" not in req
+    assert "top_p" not in req
+    assert "max_tokens" not in req
+    assert req.get("max_completion_tokens") == 128
 
 
 # 3. Reasoning deltas emitted to self.stream_emitter on initial + post-tool streams

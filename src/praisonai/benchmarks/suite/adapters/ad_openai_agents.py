@@ -2,7 +2,8 @@
 BASE_URL = None
 MODEL = "gpt-4o-mini"
 IMPORT = "import agents"
-UNSUPPORTED = {}
+UNSUPPORTED = {"many_threads": "this adapter shares one async client between agents, and an async client "
+               "belongs to a single event loop"}
 _m = {}
 
 

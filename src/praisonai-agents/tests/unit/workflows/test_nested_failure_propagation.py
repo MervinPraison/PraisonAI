@@ -18,6 +18,7 @@ import pytest
 from praisonaiagents import Workflow, WorkflowContext, StepResult
 from praisonaiagents.task.task import Task
 from praisonaiagents.workflows import loop, when, parallel, repeat, route
+from praisonaiagents.workflows.workflows import WorkflowStepError
 
 
 def _four_steps_with_a_raise_in_step_two():
@@ -163,8 +164,8 @@ def test_nested_stop_halts_the_outer_workflow(wrap):
 
 def test_parallel_fail_fast_does_not_mask_failure_with_typeerror():
     """A nested step surfaces its error as a string; the parallel fail_fast path
-    must not `raise ... from <str>` (which would itself raise TypeError). The run
-    must simply report failed."""
+    must not `raise ... from <str>` (which would itself raise TypeError). It must
+    raise WorkflowStepError, as it does for a plain failing branch."""
     def boom(ctx: WorkflowContext) -> StepResult:
         raise RuntimeError("boom")
 
@@ -172,6 +173,8 @@ def test_parallel_fail_fast_does_not_mask_failure_with_typeerror():
     wf = Workflow(steps=[parallel([loop(steps=inner, over="items")],
                                   on_failure="fail_fast")],
                   variables={"items": ["only"]})
-    result = wf.start("go")
+    with pytest.raises(WorkflowStepError) as exc:
+        wf.start("go")
 
-    assert result["status"] == "failed"
+    assert exc.value.errors == [{"step": 0, "error": "boom"}]
+    assert wf.status == "failed"

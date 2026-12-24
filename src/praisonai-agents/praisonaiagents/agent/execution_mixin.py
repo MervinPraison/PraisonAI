@@ -506,6 +506,7 @@ class ExecutionMixin:
         """
         import asyncio
         from .run_outcome import RunOutcome
+        from .chat_mixin import _record_turns, _turn_error
 
         enforce_budget = timeout is not None and timeout > 0
 
@@ -516,7 +517,8 @@ class ExecutionMixin:
         # ``failed`` rather than be misreported as a run-budget ``hard_timeout``.
         try:
             if enforce_budget:
-                task = asyncio.ensure_future(self.astart(prompt, **kwargs))
+                with _record_turns() as turns:  # the task copies this context
+                    task = asyncio.ensure_future(self.astart(prompt, **kwargs))
                 try:
                     done, _ = await asyncio.wait({task}, timeout=timeout)
                 except asyncio.CancelledError:
@@ -530,7 +532,8 @@ class ExecutionMixin:
                     return RunOutcome(reason="hard_timeout")
                 result = task.result()
             else:
-                result = await self.astart(prompt, **kwargs)
+                with _record_turns() as turns:
+                    result = await self.astart(prompt, **kwargs)
         except asyncio.CancelledError:
             # External cancellation of the awaiting task: honour asyncio
             # cancellation / host shutdown by propagating instead of converting
@@ -538,9 +541,9 @@ class ExecutionMixin:
             raise
         except Exception as exc:  # noqa: BLE001 - normalised into outcome
             return RunOutcome.from_exception(exc)
-        return self._outcome_for_result(result)
+        return self._outcome_for_result(result, _turn_error(turns, self))
 
-    def _outcome_for_result(self, result):
+    def _outcome_for_result(self, result, error=None):
         """Map a normally-returned run result into a canonical RunOutcome.
 
         A run that returned without raising is ``completed`` *unless* the core
@@ -548,7 +551,8 @@ class ExecutionMixin:
         the LLM ``finish_reason``/refusal signal — in which case the specific,
         actionable terminal reason (``content_filtered | refused |
         length_truncated``) is surfaced instead of a silent empty ``completed``.
-        A failed planned turn also keeps its failure classification. Other
+        A failed planned turn also keeps its failure classification, and a turn
+        that returned ``None`` because of an ``error`` is ``failed``. Other
         stop reasons (``completed``/``max_steps``/unknown) preserve the existing
         ``completed`` semantics.
         """
@@ -565,8 +569,8 @@ class ExecutionMixin:
             reason = None
         if reason in PROVIDER_BLOCK_REASONS:
             return RunOutcome(reason=reason, output=output)
-        if reason == _PLANNING_FAILED:
-            return RunOutcome.from_exception(self._last_error, output=output)
+        if reason == _PLANNING_FAILED or (result is None and error is not None):
+            return RunOutcome.from_exception(error or self._last_error, output=output)
         return RunOutcome.completed(output=output)
 
     def run(self, prompt: str, **kwargs: Any) -> Optional[Union[str, "BaseModel"]]:
@@ -646,11 +650,13 @@ class ExecutionMixin:
         it from exception identity.
         """
         from .run_outcome import RunOutcome
+        from .chat_mixin import _record_turns, _turn_error
         try:
-            result = executor()
+            with _record_turns() as turns:
+                result = executor()
         except BaseException as exc:  # noqa: BLE001 - normalised into outcome
             return RunOutcome.from_exception(exc)
-        return self._outcome_for_result(result)
+        return self._outcome_for_result(result, _turn_error(turns, self))
 
     def _delegate_to_backend(self, prompt: str, **kwargs) -> Optional[str]:
         """Delegate execution to external managed backend (e.g., ManagedAgentIntegration).
@@ -1989,8 +1995,10 @@ Write the complete compiled report:"""
         import concurrent.futures
         import inspect
         import threading
+        from .tool_execution import _hook_depth, _loop_tool_pool
 
         loop = asyncio.get_running_loop()
+        depth = _hook_depth.get()
         pending = set()
         pending_lock = threading.Lock()
         cancelled = False
@@ -2076,6 +2084,7 @@ Write the complete compiled report:"""
             return ToolResponse(tool_name=req.tool_name, result=result)
 
         def _run_chain():
+            _hook_depth.set(depth + 1)  # in this chain's own context copy, which its tasks inherit
             token = _hook_awaitable_resolver.set(_submit)
             try:
                 return manager.execute_tool_call(request, _final_handler)
@@ -2085,9 +2094,13 @@ Write the complete compiled report:"""
         # run_in_executor does not copy ContextVars (unlike asyncio.to_thread);
         # run the chain in a copy of the caller's context so hooked async tools
         # still see session identity, cancel state and the handoff chain.
+        # The chain blocks its thread until the tool is done, and the tool needs
+        # the default executor (policy checks), so it gets a pool of its own.
+        # A tool may run another agent's hooked tool on this loop: each nesting
+        # level has its own pool, so waiting outer chains never block inner ones.
         import contextvars
         try:
-            response = await loop.run_in_executor(None, contextvars.copy_context().run, _run_chain)
+            response = await loop.run_in_executor(_loop_tool_pool(f"hook{depth or ''}"), contextvars.copy_context().run, _run_chain)
         except asyncio.CancelledError:
             with pending_lock:
                 cancelled = True
@@ -2545,8 +2558,11 @@ Write the complete compiled report:"""
                     # pool (sync-path parity) instead of the shared default
                     # executor, so hung tools cannot starve asyncio.to_thread
                     # callers elsewhere in the process.
+                    # Without a timeout nothing is ever abandoned, so the call goes
+                    # to the loop's shared tool pool, which queues when full.
                     if not (tool_timeout and tool_timeout > 0) or not hasattr(self, "_submit_to_tool_pool"):
-                        return await asyncio.get_running_loop().run_in_executor(None, fn)
+                        from .tool_execution import _loop_tool_pool
+                        return await asyncio.get_running_loop().run_in_executor(_loop_tool_pool(), fn)
                     # spill=True: when every worker is busy the call runs at once
                     # on a counted overflow thread (executor is None) instead of
                     # queueing into its timeout; refused once that cap is hit.

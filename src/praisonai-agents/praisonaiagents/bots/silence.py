@@ -13,6 +13,7 @@ pair identities and drops the turn on a ``False`` verdict.
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections import deque
@@ -64,6 +65,48 @@ def is_intentional_silence_response(text: str | None) -> bool:
             return True
     
     return False
+
+
+# Wrapped narration of silence, e.g. ``*(silent)*``, ``(no response needed)``,
+# ``[no reply]``. A wrapper is required so bare prose such as "No comment"
+# stays a real answer.
+_SILENCE_NARRATION_RE = re.compile(
+    r"^[(\[*_]+\s*(?:silent|silence|staying\s+silent|"
+    r"no\s+(?:reply|response|comment)(?:\s+(?:needed|required))?)"
+    r"\s*\.?\s*[)\]*_]+\.?$",
+    re.IGNORECASE,
+)
+_SILENCE_GLYPHS = frozenset({"🔇", "🤐", ".", "…"})
+
+
+def is_hallucinated_silence(text: str | None) -> bool:
+    """Check if a reply is a model's narration of silence rather than content.
+
+    Matches only obvious placeholder shapes: a wrapped "silent"/"no response"
+    phrase, a bare silence emoji, or a lone ``.``/``…``. Terse real answers
+    ("done", "yes", "No comment") and explicit markers are not matched.
+
+    Examples:
+        >>> is_hallucinated_silence("*(silent)*")
+        True
+        >>> is_hallucinated_silence("(no response needed)")
+        True
+        >>> is_hallucinated_silence("🔇")
+        True
+        >>> is_hallucinated_silence(".")
+        True
+        >>> is_hallucinated_silence("done")
+        False
+        >>> is_hallucinated_silence("No comment")
+        False
+    """
+    if not text:
+        return False
+    stripped = text.strip()
+    return stripped in _SILENCE_GLYPHS or (
+        bool(_SILENCE_NARRATION_RE.fullmatch(stripped))
+        and not is_intentional_silence_response(stripped)
+    )
 
 
 def classify_final(text: str | None) -> str:

@@ -1037,8 +1037,10 @@ class SQLiteKanbanStore:
 
             return result.rowcount > 0
 
-    def release_claim(self, task_id: str, worker_id: str) -> bool:
-        """Release claim on task."""
+    def release_claim(
+        self, task_id: str, worker_id: str, *, run_id: Optional[int] = None
+    ) -> bool:
+        """Release a claim if it has not moved to a newer known attempt."""
         with self._get_connection() as conn:
             # Release claim and increment version for optimistic locking
             from datetime import timezone
@@ -1053,7 +1055,10 @@ class SQLiteKanbanStore:
                     status = CASE WHEN status = 'running' THEN 'ready' ELSE status END,
                     version = version + 1
                 WHERE id = ? AND claim_lock = ?
-            """, (datetime.now(timezone.utc).isoformat(), task_id, worker_id))
+                  AND (? IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM task_runs WHERE task_id = tasks.id AND id > ?
+                  ))
+            """, (datetime.now(timezone.utc).isoformat(), task_id, worker_id, run_id, run_id))
             
             if result.rowcount > 0:
                 self._log_event(conn, task_id, 'released', {'worker_id': worker_id})
@@ -1068,6 +1073,12 @@ class SQLiteKanbanStore:
         return is_process_running(pid)
 
     def reclaim_stale_claims(self, *, stale_timeout_seconds: int = 1800) -> List[str]:
+        """Return task IDs for reclaimed stale claims."""
+        return list(self.reclaim_stale_claims_with_runs(stale_timeout_seconds=stale_timeout_seconds))
+
+    def reclaim_stale_claims_with_runs(
+        self, *, stale_timeout_seconds: int = 1800
+    ) -> Dict[str, Optional[int]]:
         """Reclaim running tasks whose lease expired and whose worker is dead/stale.
 
         A task is reclaimed (returned to 'ready') when its lease (claim_expires)
@@ -1084,10 +1095,10 @@ class SQLiteKanbanStore:
             stale_timeout_seconds: Heartbeat staleness threshold.
 
         Returns:
-            List of task IDs that were reclaimed back to 'ready'.
+            Reclaimed task IDs mapped to the attempt ID held by the old claim.
         """
         from datetime import timezone, timedelta
-        reclaimed: List[str] = []
+        reclaimed: Dict[str, Optional[int]] = {}
         reclaim_details: Dict[str, Dict[str, Any]] = {}
         now = datetime.now(timezone.utc)
 
@@ -1146,7 +1157,7 @@ class SQLiteKanbanStore:
                 """, (now.isoformat(), row['id'], row['claim_lock'], row['version']))
 
                 if result.rowcount > 0:
-                    reclaimed.append(row['id'])
+                    reclaimed[row['id']] = row['current_run_id']
                     reason = 'dead' if not worker_alive else 'stale_heartbeat'
                     # Close the abandoned attempt in the same transaction, so a
                     # dispatcher that claims the task next can never have its
@@ -1235,6 +1246,7 @@ class SQLiteKanbanStore:
         from datetime import timezone
         outcome_value = outcome.value if isinstance(outcome, RunOutcome) else str(outcome)
         now = datetime.now(timezone.utc).isoformat()
+        unblocked_task = None
         with self._get_connection() as conn:
             cursor = conn.execute("SELECT * FROM task_runs WHERE id = ?", (run_id,))
             row = cursor.fetchone()
@@ -1251,14 +1263,19 @@ class SQLiteKanbanStore:
             new_summary = summary if summary is not None else run.summary
             new_error = error if error is not None else run.error
             new_metadata = metadata if metadata is not None else run.metadata
-            conn.execute("""
+            # A dispatcher or stale-claim sweep can finalize this run after
+            # our SELECT. Only the first terminal write may change its result.
+            update = conn.execute("""
                 UPDATE task_runs
                 SET outcome = ?, summary = ?, metadata = ?, error = ?, ended_at = ?
-                WHERE id = ?
+                WHERE id = ? AND (ended_at IS NULL OR ended_at = '')
             """, (
                 outcome_value, new_summary or '', json.dumps(new_metadata or {}),
                 new_error or '', now, run_id
             ))
+            if not update.rowcount:
+                winner = conn.execute("SELECT * FROM task_runs WHERE id = ?", (run_id,)).fetchone()
+                return TaskRun.from_row(dict(winner)) if winner else None
             # The attempt is no longer active: clear the task pointer, but only
             # if it still points at THIS run so a late close from an older run
             # cannot wipe a newer active attempt.
@@ -1267,18 +1284,188 @@ class SQLiteKanbanStore:
                 "WHERE id = ? AND current_run_id = ?",
                 (now, run.task_id, run_id)
             )
-            # Successful completion resets the failure counter
+            # Successful completion clears failures that predate this run while
+            # preserving failures recorded by newer attempts, and unblocks the
+            # task if it was auto-blocked solely due to the stale count.
             if outcome_value == RunOutcome.COMPLETED.value:
-                conn.execute(
-                    "UPDATE tasks SET consecutive_failures = 0, updated_at = ? WHERE id = ?",
-                    (now, run.task_id)
+                unblocked_task = self._reconcile_completed_run_failures(
+                    conn, run.task_id, run_id, now
                 )
             self._log_event(conn, run.task_id, 'run_closed', {
                 'run_id': run_id,
                 'outcome': outcome_value,
             })
             cursor = conn.execute("SELECT * FROM task_runs WHERE id = ?", (run_id,))
-            return TaskRun.from_row(dict(cursor.fetchone()))
+            closed_run = TaskRun.from_row(dict(cursor.fetchone()))
+
+        if unblocked_task is not None:
+            self._emit_hook(
+                'kanban_task_moved', run.task_id,
+                status=TaskStatus.READY.value,
+                from_status=TaskStatus.BLOCKED.value,
+                to_status=TaskStatus.READY.value,
+                assignee=unblocked_task.assignee or None,
+                task=unblocked_task.to_dict(),
+            )
+        return closed_run
+
+    @staticmethod
+    def _effective_max_retries(stored_limit: Any) -> int:
+        """Normalize a stored per-task retry limit, falling back to board default."""
+        try:
+            parsed = int(stored_limit) if stored_limit is not None else None
+        except (TypeError, ValueError):
+            parsed = None
+        return parsed if (parsed is not None and parsed >= 1) else DEFAULT_MAX_RETRIES
+
+    def _find_run_started_event_rowid(
+        self, conn: sqlite3.Connection, task_id: str, run_id: int
+    ) -> Optional[int]:
+        """Return the task_events rowid for a run's run_started event, if present."""
+        rows = conn.execute(
+            "SELECT rowid, data FROM task_events "
+            "WHERE task_id = ? AND event_type = 'run_started' "
+            "ORDER BY rowid DESC",
+            (task_id,),
+        ).fetchall()
+        for event_row in rows:
+            try:
+                payload = json.loads(event_row['data'])
+            except (TypeError, ValueError):
+                continue
+            if payload.get('run_id') == run_id:
+                return event_row['rowid']
+        return None
+
+    def _was_blocked_by_circuit_breaker(
+        self, conn: sqlite3.Connection, task_id: str, after_rowid: Optional[int]
+    ) -> bool:
+        """True when a post-run circuit break put the task into its current block."""
+        rows = conn.execute(
+            "SELECT rowid, event_type, data FROM task_events "
+            "WHERE task_id = ? AND event_type IN ("
+            "'created', 'updated', 'moved', 'promoted', "
+            "'claimed', 'reclaimed', 'circuit_broken'"
+            ") ORDER BY rowid DESC",
+            (task_id,),
+        ).fetchall()
+        circuit_break_rowid = None
+        for event_row in rows:
+            event_type = event_row['event_type']
+            if event_type == 'circuit_broken':
+                # Further failures can log this again while the task is blocked.
+                circuit_break_rowid = event_row['rowid']
+                continue
+
+            if event_type in ('created', 'updated', 'moved'):
+                status_key = 'new_status' if event_type == 'moved' else 'status'
+                payload = json.loads(event_row['data'])
+                if status_key not in payload:
+                    continue
+                if payload[status_key] == TaskStatus.BLOCKED.value:
+                    return False
+
+            # Claims, promotions and reclaims leave the task outside blocked.
+            # A release can only change running to ready, so it cannot change this test.
+            return circuit_break_rowid is not None and (
+                after_rowid is None or circuit_break_rowid > after_rowid
+            )
+        return False
+
+    @staticmethod
+    def _has_completed_run(
+        conn: sqlite3.Connection, task_id: str, run_id: int, *, include_current: bool = False
+    ) -> bool:
+        first_run_id = run_id if include_current else run_id + 1
+        return conn.execute(
+            "SELECT 1 FROM task_runs AS previous "
+            "JOIN task_runs AS later ON later.task_id = previous.task_id "
+            "WHERE previous.task_id = ? AND previous.id = ? AND later.id >= ? "
+            "AND later.outcome = ? LIMIT 1",
+            (task_id, run_id, first_run_id, RunOutcome.COMPLETED.value),
+        ).fetchone() is not None
+
+    def _reconcile_completed_run_failures(
+        self, conn: sqlite3.Connection, task_id: str, run_id: int, now: str
+    ) -> Optional[Task]:
+        """Reconcile consecutive_failures and stale circuit-breaker blocks on completion."""
+        if self._has_completed_run(conn, task_id, run_id):
+            return None
+
+        task_row = conn.execute(
+            "SELECT consecutive_failures, max_retries, status, current_run_id "
+            "FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if not task_row:
+            return None
+
+        current_failures = task_row['consecutive_failures'] or 0
+        start_rowid = self._find_run_started_event_rowid(conn, task_id, run_id)
+        if start_rowid is not None:
+            failure_events = conn.execute(
+                "SELECT data FROM task_events "
+                "WHERE task_id = ? "
+                "AND event_type IN ('failure_recorded', 'circuit_broken') "
+                "AND rowid > ?",
+                (task_id, start_rowid),
+            )
+            # The exit handler can record an older attempt after a successor
+            # starts. Events without a run ID still use their recorded order.
+            failure_run_ids = (json.loads(event['data']).get('run_id') for event in failure_events)
+            newer_failures = sum(
+                failure_run_id is None or failure_run_id > run_id
+                for failure_run_id in failure_run_ids
+            )
+        else:
+            newer_failures = conn.execute(
+                "SELECT COUNT(*) FROM task_runs "
+                "WHERE task_id = ? AND id > ? AND outcome IN (?, ?, ?)",
+                (
+                    task_id, run_id,
+                    RunOutcome.FAILED.value,
+                    RunOutcome.CRASHED.value,
+                    RunOutcome.GAVE_UP.value,
+                ),
+            ).fetchone()[0]
+
+        reconciled_failures = min(current_failures, newer_failures)
+        limit = self._effective_max_retries(task_row['max_retries'])
+        should_unblock = (
+            task_row['status'] == TaskStatus.BLOCKED.value
+            # close_run clears its own pointer before reconciliation. Any
+            # current attempt must finish before this task can return to ready.
+            and task_row['current_run_id'] is None
+            and reconciled_failures < current_failures
+            and reconciled_failures < limit
+            and self._was_blocked_by_circuit_breaker(conn, task_id, start_rowid)
+            and not conn.execute(
+                f"SELECT EXISTS ({self._UNFINISHED_PARENTS})",
+                (task_id,),
+            ).fetchone()[0]
+        )
+        if should_unblock:
+            conn.execute(
+                "UPDATE tasks SET consecutive_failures = ?, "
+                "status = ?, claim_lock = NULL, claim_expires = NULL, "
+                "worker_pid = NULL, last_heartbeat_at = NULL, "
+                "updated_at = ?, version = version + 1 "
+                "WHERE id = ?",
+                (reconciled_failures, TaskStatus.READY.value, now, task_id),
+            )
+            self._log_event(conn, task_id, 'moved', {
+                'old_status': TaskStatus.BLOCKED.value,
+                'new_status': TaskStatus.READY.value,
+                'reason': 'stale_circuit_break_reconciled',
+            })
+            return self._get_task_with_conn(task_id, conn)
+
+        if reconciled_failures != current_failures:
+            conn.execute(
+                "UPDATE tasks SET consecutive_failures = ?, updated_at = ? WHERE id = ?",
+                (reconciled_failures, now, task_id),
+            )
+        return None
 
     def get_runs(self, task_id: str) -> List[TaskRun]:
         """Return all attempts for a task, oldest first."""
@@ -1305,12 +1492,15 @@ class SQLiteKanbanStore:
             run_id, outcome, summary=summary, metadata=metadata, error=error
         )
 
-    def record_failure(self, task_id: str, *, error: Optional[str] = None) -> bool:
+    def record_failure(
+        self, task_id: str, *, error: Optional[str] = None, run_id: Optional[int] = None
+    ) -> bool:
         """Increment the consecutive-failure counter; auto-block at the limit.
 
         Args:
             task_id: Task that just failed an attempt.
             error: Optional last error to attach when auto-blocking.
+            run_id: ID of the failed attempt, when known to the caller.
 
         Returns:
             True if the task was circuit-broken (auto-blocked) by this call.
@@ -1318,8 +1508,11 @@ class SQLiteKanbanStore:
         from datetime import timezone
         now = datetime.now(timezone.utc).isoformat()
         with self._get_connection() as conn:
+            # Serialize the read and counter update with any concurrent successful close.
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.execute(
-                "SELECT consecutive_failures, max_retries, status FROM tasks WHERE id = ?",
+                "SELECT consecutive_failures, max_retries, status, claim_lock, current_run_id "
+                "FROM tasks WHERE id = ?",
                 (task_id,)
             )
             row = cursor.fetchone()
@@ -1331,18 +1524,31 @@ class SQLiteKanbanStore:
             # that already finished. Treat as a no-op (not circuit-broken).
             if (row['status'] or '') in ('done', 'archived'):
                 return False
+            if run_id is not None and self._has_completed_run(
+                conn, task_id, run_id, include_current=True
+            ):
+                return False
             failures = (row['consecutive_failures'] or 0) + 1
             # Normalize the persisted limit too: a task created before create-path
             # validation (or via migration) may carry max_retries=0/negative,
             # which would otherwise auto-block on the first failure. Fall back to
             # the board default for any non-positive / non-integer stored value.
-            stored_limit = row['max_retries']
-            try:
-                stored_limit = int(stored_limit) if stored_limit is not None else None
-            except (TypeError, ValueError):
-                stored_limit = None
-            limit = stored_limit if (stored_limit is not None and stored_limit >= 1) else DEFAULT_MAX_RETRIES
-            blocked = failures >= limit
+            limit = self._effective_max_retries(row['max_retries'])
+            current_run_id = row['current_run_id']
+            newer_worker_is_active = (
+                row['status'] == TaskStatus.RUNNING.value
+                and row['claim_lock']
+                and run_id is not None
+                and current_run_id is not None
+                and current_run_id > run_id
+                and conn.execute(
+                    "SELECT 1 FROM task_runs WHERE id = ? AND task_id = ?",
+                    (run_id, task_id),
+                ).fetchone() is not None
+            )
+            # Preserve the failure history, but let the in-flight successor
+            # settle before applying the circuit breaker to its claim.
+            blocked = failures >= limit and not newer_worker_is_active
             if blocked:
                 conn.execute("""
                     UPDATE tasks
@@ -1351,6 +1557,7 @@ class SQLiteKanbanStore:
                     WHERE id = ?
                 """, (failures, now, task_id))
                 self._log_event(conn, task_id, 'circuit_broken', {
+                    'run_id': run_id,
                     'consecutive_failures': failures,
                     'max_retries': limit,
                     'error': (error or '')[:500],
@@ -1361,6 +1568,7 @@ class SQLiteKanbanStore:
                     (failures, now, task_id)
                 )
                 self._log_event(conn, task_id, 'failure_recorded', {
+                    'run_id': run_id,
                     'consecutive_failures': failures,
                     'max_retries': limit,
                 })
