@@ -47,9 +47,10 @@ _NOT_TIE_RE = re.compile(r"\bnot\s+(?:a\s+)?(?:tie|tied|both)\b", re.IGNORECASE)
 # "A", "Output A", "agent_a", "A (name)", "Agent A is better". A bare letter must
 # stand alone so that prose such as "a close call" is not read as Output A.
 _WINNER_RE = re.compile(
-    r"(?:(?:output|agent|model)[\s_-]*([ab])(?![a-z0-9])|([ab])(?=\s*(?:$|[(,.:;–—-])))",
+    r"(?:(?:output|agent|model)[\s_-]*([ab])(?![a-z0-9])|([ab])(?=\s*(?:$|[(,.:;–—-]|are\b)))",
     re.IGNORECASE,
 )
+_JOIN_RE = re.compile(r"\s*(?:and\b|or\b|&|=+|/)\s*")
 
 
 def _parse_winner(value: str, agent_a_name: str, agent_b_name: str) -> str:
@@ -76,7 +77,12 @@ def _parse_winner(value: str, agent_a_name: str, agent_b_name: str) -> str:
         return "tie"
     label = _WINNER_RE.match(text)
     if label:
-        return f"agent_{(label.group(1) or label.group(2)).lower()}"
+        # "Output A and Output B are equal" names both, so neither wins.
+        joined = _JOIN_RE.match(text, label.end())
+        other = joined and _WINNER_RE.match(text, joined.end())
+        if other and other[other.lastindex] != label[label.lastindex]:
+            return "tie"
+        return f"agent_{label[label.lastindex]}"
     return "tie"
 
 
