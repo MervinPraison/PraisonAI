@@ -614,8 +614,11 @@ class MessageHookMixin:
         # blocklist is applied once, before hooks, pairing and commands.
         from ._channel_access import is_sender_blocked
 
-        sender_id = getattr(getattr(message, 'sender', None), 'user_id', '')
-        if is_sender_blocked(getattr(self, 'config', None), sender_id, getattr(self, 'platform', '')):
+        author = getattr(message, 'sender', None)
+        if is_sender_blocked(
+            getattr(self, 'config', None), getattr(author, 'user_id', ''),
+            getattr(self, 'platform', ''), getattr(author, 'username', None),
+        ):
             logger.debug("Message dropped: sender is on the channel blocklist")
             result["drop"] = True
             return result

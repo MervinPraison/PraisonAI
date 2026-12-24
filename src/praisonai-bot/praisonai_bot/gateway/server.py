@@ -11675,7 +11675,9 @@ class WebSocketGateway:
             return
         owner = getattr(getattr(bot, "config", None), "owner_user_id", None)
         if owner and platform:
-            self._owner_handles[key] = (platform, str(owner))
+            from praisonai_bot.bots._channel_access import bare_id
+
+            self._owner_handles[key] = (platform, bare_id(owner, platform))
         else:
             self._owner_handles.pop(key, None)
 

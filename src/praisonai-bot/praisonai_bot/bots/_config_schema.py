@@ -522,6 +522,10 @@ def _coerce_owner_user_id(v):
     return text or None
 
 
+# Ids as a list, a comma-separated string or one number.
+_IdList = str | int | list[str | int] | None
+
+
 class ChannelConfigSchema(BaseModel):
     """Schema for a single channel configuration.
 
@@ -578,8 +582,9 @@ class ChannelConfigSchema(BaseModel):
     # ``praisonai bot start`` CLI wire it into BotConfig from the same field.
     unknown_user_policy: Optional[str] = None
     owner_user_id: Optional[str] = None  # Owner user ID for pairing approvals
-    admin_users: Optional[str] = None  # Comma-separated list of admin user IDs
-    user_allowed_commands: Optional[str] = None  # Comma-separated list of allowed commands
+    # Admin user IDs and allowed commands, stored as a comma-separated string.
+    admin_users: _IdList = None
+    user_allowed_commands: _IdList = None
     routes: Dict[str, str] = Field(default_factory=dict)  # Context -> agent_id mapping
     routing: Optional[Dict[str, str]] = None  # Alias for routes
     bindings: List[Dict[str, Any]] = Field(default_factory=list)  # Priority-ordered route bindings (Issue #2225)
@@ -1168,10 +1173,6 @@ class OutboundHookSchema(BaseModel):
 GatewayServerSchema.model_rebuild()
 
 
-# Ids as a list, a comma-separated string or one number.
-_IdList = str | int | list[str | int] | None
-
-
 class GatewayConfigSchema(BaseModel):
     """Unified schema for gateway.yaml/bot.yaml configuration.
     
@@ -1389,6 +1390,16 @@ class GatewayConfigSchema(BaseModel):
                 declared_platform: ChannelConfigSchema(**channel_kwargs)
             }
             self._explicit_single_platform = declared_platform
+
+        else:
+            from ._channel_access import top_level_access
+
+            if ignored := top_level_access(vars(self)):
+                logger.warning(
+                    "Ignoring top-level %s: with `channels:` or `platforms:`, access "
+                    "settings belong under each channel (channels.<name>.<setting>).",
+                    ", ".join(ignored),
+                )
 
         # Migrate BotOS platforms format to channels
         if self.platforms and not self.channels:
