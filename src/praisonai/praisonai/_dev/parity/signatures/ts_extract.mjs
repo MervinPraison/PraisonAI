@@ -397,6 +397,8 @@ function collectDefaultsFrom(ts, fnLike, sf, param, classNode) {
   const unknown = new Set();
   const record = (name, value) => { if (value && !defaults.has(name)) defaults.set(name, value); };
   const markUnknown = (name) => { unknown.add(name); };
+  // Locals made by a call on members: `const m = resolve(config.model)` -> m: ['model'].
+  const resolved = new Map();
 
   // A property listed BEFORE the config is merged in is that member's default
   // (`{ x: 'high', ...config }`); one listed AFTER overwrites whatever the
@@ -420,6 +422,11 @@ function collectDefaultsFrom(ts, fnLike, sf, param, classNode) {
         if (name && operands.length > 1) {
           if (operands.length === 2) record(name, literalOf(ts, operands[1], sf));
           else record(name, { default: compact(operands.slice(1).map((o) => o.getText(sf)).join(kind === ts.SyntaxKind.QuestionQuestionToken ? ' ?? ' : ' || ')), default_kind: 'expr' });
+        } else if (operands.length > 1) {
+          // `m.name || fallback()`: a fallback for whatever the call was given.
+          let root = unwrap(ts, operands[0]);
+          while (ts.isPropertyAccessExpression(root)) root = unwrap(ts, root.expression);
+          if (ts.isIdentifier(root)) (resolved.get(root.text) || []).forEach(markUnknown);
         }
       }
     } else if (ts.isConditionalExpression(node)) {
@@ -477,6 +484,10 @@ function collectDefaultsFrom(ts, fnLike, sf, param, classNode) {
           objectMerge(lit.properties, i < cfgIndex ? lit.properties.length : -1);
         });
       }
+    } else if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name)
+      && ts.isCallExpression(unwrap(ts, node.initializer))) {
+      const members = unwrap(ts, node.initializer).arguments.map((arg) => configMember(ts, arg, paramName)).filter(Boolean);
+      if (members.length) resolved.set(node.name.text, members);
     } else if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.initializer)
       && node.initializer.text === paramName && ts.isObjectBindingPattern(node.name)) {
       for (const el of node.name.elements) {

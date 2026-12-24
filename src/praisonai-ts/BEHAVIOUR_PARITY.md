@@ -25,7 +25,7 @@ needs a test proving the option changes what the code does.
 | `Task.__init__` | 4 |
 | **Total** | **10** |
 
-Plus 17 options that work for some inputs and announce themselves for the rest.
+Plus 18 options that work for some inputs and announce themselves for the rest.
 
 ## The queue
 
@@ -54,12 +54,12 @@ add a test proving the option changes what the code does, and regenerate.
 |---|---|---|
 | `Agent` | `context` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent` | `guardrails` | `src/praisonai-ts/src/agent/simple.ts` |
+| `Agent` | `knowledge` | `src/praisonai-ts/src/agent/features/knowledge-input.ts` |
 | `Agent` | `knowledge` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent` | `memory` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent` | `reasoningEffort` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent` | `toolConfig` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent` | `web` | `src/praisonai-ts/src/agent/simple.ts` |
-| `Agent.chat` | `attachments` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent.chat` | `outputPydantic` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent.chat` | `seed` | `src/praisonai-ts/src/agent/simple.ts` |
 | `AgentTeam` | `context` | `src/praisonai-ts/src/agent/team-options.ts` |
@@ -68,4 +68,5 @@ add a test proving the option changes what the code does, and regenerate.
 | `AgentTeam` | `memory` | `src/praisonai-ts/src/agent/team-memory.ts` |
 | `AgentTeam` | `planning` | `src/praisonai-ts/src/agent/team-planning.ts` |
 | `ChromaMemory` | `ragDbPath` | `src/praisonai-ts/src/memory/adapters.ts` |
-| `Task` | `guardrails` | `src/praisonai-ts/src/agent/types.ts` |
+| `VideoAgent` | `video.transcribeAudio` | `src/praisonai-ts/src/agent/video.ts` |
+| `VisionAgent` | `vision.detail` | `src/praisonai-ts/src/agent/vision.ts` |

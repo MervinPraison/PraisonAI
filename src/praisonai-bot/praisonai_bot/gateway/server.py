@@ -11237,7 +11237,8 @@ class WebSocketGateway:
             # with the default ``deny`` policy SILENTLY DROPS unknown DMs, so the
             # old "accepts messages from everyone" text was misleading.
             if not config.allowed_users:
-                self._warn_empty_allowlist(channel_name, config.unknown_user_policy)
+                self._warn_empty_allowlist(
+                    channel_name, config.unknown_user_policy, bool(config.allowed_channels))
 
             try:
                 bot = self._create_bot(channel_type, token, default_agent, config, ch_cfg)
@@ -11364,7 +11365,9 @@ class WebSocketGateway:
             pass
 
     @staticmethod
-    def _warn_empty_allowlist(channel_name: str, unknown_user_policy: str) -> None:
+    def _warn_empty_allowlist(
+        channel_name: str, unknown_user_policy: str, listed_chats_only: bool = False
+    ) -> None:
         """Emit an accurate startup warning for an empty ``allowed_users``.
 
         Issue #2855: the previous "accepts messages from everyone" text was
@@ -11376,8 +11379,9 @@ class WebSocketGateway:
         if policy == "allow":
             logger.warning(
                 "Channel %r has no allowed_users and unknown_user_policy=allow "
-                "— bot accepts messages from everyone.",
+                "— bot accepts messages from everyone%s.",
                 channel_name,
+                " in the chats in allowed_channels" if listed_chats_only else "",
             )
         elif policy == "pair":
             logger.warning(
@@ -11707,7 +11711,9 @@ class WebSocketGateway:
             return
         owner = getattr(getattr(bot, "config", None), "owner_user_id", None)
         if owner and platform:
-            self._owner_handles[key] = (platform, str(owner))
+            from praisonai_bot.bots._channel_access import bare_id
+
+            self._owner_handles[key] = (platform, bare_id(owner, platform))
         else:
             self._owner_handles.pop(key, None)
 
@@ -12976,7 +12982,8 @@ class WebSocketGateway:
                 ids = getattr(bot, "_sender_ids", {}).get(sender) or ids
             elif platform == "whatsapp":  # Web runs carry the JID, the check takes its number
                 ids = [user_key(sender, platform) or sender]
-            if any(is_sender_blocked(channel.config, i, platform) for i in ids):
+            username = getattr(bot, "_usernames", {}).get(sender)
+            if any(is_sender_blocked(channel.config, i, platform, username) for i in ids):
                 return True, False
             return False, admits(ids, sender, chat_id)
 
@@ -13312,7 +13319,8 @@ class WebSocketGateway:
 
         # Warn if no allowlist is configured (Issue #2855: deny-aware message).
         if not config.allowed_users:
-            self._warn_empty_allowlist(channel_name, config.unknown_user_policy)
+            self._warn_empty_allowlist(
+                channel_name, config.unknown_user_policy, bool(config.allowed_channels))
         
         # Create the bot using the same pattern as start_channels
         try:

@@ -304,21 +304,30 @@ def _discover_config_files() -> List[Path]:
 
 
 def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
-    """Recursively merge ``override`` onto ``base`` (dicts recurse, else replace).
+    """Merge ``override`` onto ``base`` at every depth (dicts merge, else replace).
 
     Nested mappings are merged key-by-key so a higher-precedence layer can set a
     single nested key without discarding sibling keys from lower layers. Any
     non-dict value (including lists) at a given key replaces the base value.
 
+    Two mappings that meet again (YAML aliases, or a mapping that contains
+    itself) are merged once and share the result.
+
     Returns a new dict; inputs are not mutated.
     """
     result = dict(base)
-    for key, value in override.items():
-        existing = result.get(key)
-        if isinstance(existing, dict) and isinstance(value, dict):
-            result[key] = _deep_merge(existing, value)
-        else:
-            result[key] = value
+    merged = {(id(base), id(override)): result}
+    todo = [(override, result)]
+    for layer, target in todo:  # grows while it is read
+        for key, value in layer.items():
+            existing = target.get(key)
+            if isinstance(existing, dict) and isinstance(value, dict):
+                pair = (id(existing), id(value))
+                if pair not in merged:
+                    merged[pair] = dict(existing)
+                    todo.append((value, merged[pair]))
+                value = merged[pair]
+            target[key] = value
     return result
 
 

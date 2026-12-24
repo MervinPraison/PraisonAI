@@ -6,6 +6,8 @@
  */
 
 import { Agent } from './simple';
+import { notYetHonoured } from '../utils/parity-notice';
+import type { VideoFrame } from './features/video-frames';
 
 // ============================================================================
 // Configuration Types
@@ -81,6 +83,11 @@ const DEFAULT_VIDEO_CONFIG: Required<VideoConfig> = {
 /**
  * Agent for video analysis and processing.
  * 
+ * Chat models take pictures, not video files, so the agent sends still frames
+ * spread over the video (see `frameRate`, `maxFrames` and `maxDuration`). This
+ * needs the `ffmpeg` command; without it every method says so and throws.
+ * The sound is not sent.
+ * 
  * @example
  * ```typescript
  * import { VideoAgent } from 'praisonai';
@@ -113,6 +120,9 @@ export class VideoAgent {
       this.videoConfig = { ...DEFAULT_VIDEO_CONFIG };
     } else {
       this.videoConfig = { ...DEFAULT_VIDEO_CONFIG, ...config.video };
+      if (config.video.transcribeAudio) {
+        notYetHonoured('VideoAgent', 'video.transcribeAudio', 'Only pictures are sent; use AudioAgent for the sound.');
+      }
     }
 
     this.agent = new Agent({
@@ -140,19 +150,37 @@ You can analyze videos, describe their contents, identify actions and events, an
     }
   }
 
+  /** Send frames of the video with the prompt. */
+  private async watch(
+    prompt: string,
+    videoUrl: string
+  ): Promise<{ text: string; frames: VideoFrame[]; duration?: number }> {
+    const { extractVideoFrames } = await import('./features/video-frames');
+    const { frames, duration } = await extractVideoFrames(videoUrl, this.videoConfig);
+    const times = frames.map(frame => `${frame.timestamp}s`).join(', ');
+    const text = await this.agent.chat(
+      `${prompt}\n\nThe attached pictures are frames of the video, in order, taken at: ${times}. There is no sound.`,
+      undefined,
+      undefined,
+      { attachments: frames.map(frame => frame.url) }
+    );
+    return { text, frames, duration };
+  }
+
   /**
    * Analyze a video and return a detailed description.
+   * 
+   * @param videoUrl - URL or file path of the video
    */
   async analyze(videoUrl: string): Promise<VideoResult> {
     this.log(`Analyzing video: ${videoUrl}`);
 
-    const response = await this.agent.chat(
-      `Analyze this video in detail: ${videoUrl}`
-    );
+    const { text, frames, duration } = await this.watch('Analyze this video in detail.', videoUrl);
 
     return {
-      description: response,
-      metadata: { videoUrl, model: this.llm },
+      description: text,
+      duration,
+      metadata: { videoUrl, model: this.llm, frameTimestamps: frames.map(frame => frame.timestamp) },
     };
   }
 
@@ -162,11 +190,9 @@ You can analyze videos, describe their contents, identify actions and events, an
   async ask(question: string, videoUrl: string): Promise<string> {
     this.log(`Asking about video: ${question}`);
 
-    const response = await this.agent.chat(
-      `Looking at this video (${videoUrl}), ${question}`
-    );
+    const response = await this.watch(question, videoUrl);
 
-    return response;
+    return response.text;
   }
 
   /**
@@ -181,20 +207,19 @@ You can analyze videos, describe their contents, identify actions and events, an
    * Summarize a video.
    */
   async summarize(videoUrl: string): Promise<string> {
-    const response = await this.agent.chat(
-      `Provide a concise summary of this video: ${videoUrl}`
-    );
-    return response;
+    const response = await this.watch('Provide a concise summary of this video.', videoUrl);
+    return response.text;
   }
 
   /**
    * Extract key moments from a video.
    */
   async extractKeyMoments(videoUrl: string): Promise<string[]> {
-    const response = await this.agent.chat(
-      `List the key moments or events in this video (${videoUrl}). Return as a numbered list.`
+    const response = await this.watch(
+      'List the key moments or events in this video. Return as a numbered list.',
+      videoUrl
     );
-    return response.split('\n').filter(Boolean);
+    return response.text.split('\n').filter(Boolean);
   }
 }
 

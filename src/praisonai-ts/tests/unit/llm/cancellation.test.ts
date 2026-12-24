@@ -55,10 +55,10 @@ describe('AbortSignal cancellation', () => {
           completions: {
             create: async (_body: any, requestOptions?: any) => {
               seenRequestOptions = requestOptions;
-              // Minimal empty async iterable.
+              // The shortest finished stream.
               return {
                 async *[Symbol.asyncIterator]() {
-                  /* no chunks */
+                  yield { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] };
                 },
               };
             },

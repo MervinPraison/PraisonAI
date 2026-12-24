@@ -33,6 +33,12 @@ import { cleanJsonOutput } from './engine/task-output';
 export interface RunnerEntry {
   /** The originating Task, when the team was given one rather than a prompt string. */
   task?: Task;
+  /** The Task this one was fanned out from (itself otherwise): its references are the entry's. */
+  source?: Task;
+  /** The Tasks this entry waits for, with every reference resolved to what runs. */
+  dependencies?: Task[];
+  /** The input the task chose (`context` / `dependsOn` / `dependencies`), resolved the same way. */
+  chosen?: unknown[];
 }
 
 /** One step of a team's run plan, as indices into the team's task list. */
@@ -71,17 +77,60 @@ export function planRunSteps(entries: readonly RunnerEntry[]): RunStep[] {
   const byTask = new Map<Task, EntryPlan>();
   entries.forEach((entry, i) => { if (entry.task) byTask.set(entry.task, plans[i]); });
   entries.forEach((entry, i) => {
-    if (!entry.task) return;
-    for (const dependency of entry.task.dependencies) {
+    for (const dependency of dependenciesOf(entry)) {
       const plan = byTask.get(dependency);
       if (plan) plans[i].dependencies.push(plan);
     }
   });
 
-  return planTaskBatches(plans).map((batch) => ({
+  return planTaskBatches(runOrder(entries).map((index) => plans[index])).map((batch) => ({
     parallel: batch.parallel,
     indices: batch.tasks.map((plan) => plan.index),
   }));
+}
+
+function dependenciesOf(entry: RunnerEntry): readonly Task[] {
+  return entry.dependencies ?? entry.task?.dependencies ?? [];
+}
+
+/**
+ * The entries in an order that puts every task after the ones it depends on.
+ *
+ * Python parity: `AgentTeam._order_tasks_by_dependencies` -- a list already in
+ * order is unchanged, dependencies outside the team are ignored, and a cycle
+ * keeps the order given.
+ */
+export function runOrder(entries: readonly RunnerEntry[]): number[] {
+  const asGiven = entries.map((_, index) => index);
+  const byTask = new Map<Task, number>();
+  entries.forEach((entry, i) => { if (entry.task && !byTask.has(entry.task)) byTask.set(entry.task, i); });
+
+  // Iterative depth-first walk, so a long chain cannot exhaust the stack.
+  const order: number[] = [];
+  const state = new Map<number, 'open' | 'done'>();
+  const stack: Array<{ index: number; waitsFor: readonly Task[]; seen: number }> = [];
+  const open = (index: number): void => {
+    state.set(index, 'open');
+    stack.push({ index, waitsFor: dependenciesOf(entries[index]), seen: 0 });
+  };
+  for (const root of asGiven) {
+    if (state.has(root)) continue;
+    open(root);
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      if (top.seen === top.waitsFor.length) {
+        state.set(top.index, 'done');
+        order.push(top.index);
+        stack.pop();
+        continue;
+      }
+      const next = byTask.get(top.waitsFor[top.seen++]);
+      if (next === undefined || next === top.index || state.get(next) === 'done') continue;
+      if (state.get(next) === 'open') return asGiven;
+      open(next);
+    }
+  }
+  return order;
 }
 
 /**
@@ -190,7 +239,7 @@ export function decisionFrom(raw: string): string {
   return raw.trim().toLowerCase();
 }
 
-/** True when one of the task's declared dependencies ended the run failed. */
-export function dependenciesFailed(task: Task): boolean {
-  return task.dependencies.some((dependency) => dependency.status === 'failed');
+/** True when one of the entry's declared dependencies ended the run failed. */
+export function dependenciesFailed(entry: RunnerEntry): boolean {
+  return dependenciesOf(entry).some((dependency) => dependency.status === 'failed');
 }

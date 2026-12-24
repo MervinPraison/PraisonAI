@@ -398,6 +398,8 @@ class BotSessionManager:
         # id(controller) -> (controller, raw platform sender id, chat id). One entry
         # per run: two runs of one sender can share a key in ``_active_runs``.
         self._run_origins: Dict[int, Tuple[Any, str, str]] = {}
+        # The last ``cancel_runs_where()`` check: a turn that still waits is dropped too.
+        self._drop_turn: Optional[Callable[[str, str], bool]] = None
         # In-run progress liveness (Issue #2393): wall-clock timestamp of the
         # most recent real run progress (run start, streamed token/draft edit,
         # tool event). Channel health reads this via ``last_run_progress`` so a
@@ -2171,6 +2173,9 @@ class BotSessionManager:
                                 logger.debug("Failed to release claim on shed: %s", exc)
                         return rejection.message
                     try:
+                        if self._drop_turn and self._drop_turn(str(user_id), str(chat_id)):
+                            logger.info("Dropped a waiting message: its run was cancelled")
+                            raise InterruptedError("Run cancelled")
                         saved_history = agent.chat_history
                         storage_key = self._storage_key(user_id)
                         controller = None
@@ -3238,11 +3243,14 @@ class BotSessionManager:
     ) -> int:
         """Cancel active runs for which ``should_cancel(sender_id, chat_id)`` holds.
 
+        The check stays in force until the next call: a turn that waits for a
+        lock, a run slot or the debounce window is asked just before it starts.
         The sender is the raw platform id, also when the run is keyed by a
         linked identity or a profile. ``chat()`` raises ``InterruptedError`` for
         such a run, also when its agent still finishes with an answer. Returns
-        how many were cancelled.
+        how many active runs were cancelled.
         """
+        self._drop_turn = should_cancel
         cancelled = 0
         for key, (controller, sender_id, chat_id) in list(self._run_origins.items()):
             if should_cancel(sender_id, chat_id):
@@ -3607,6 +3615,12 @@ def build_session_manager(config, platform: str, *, run_control=None) -> BotSess
     Returns:
         Configured BotSessionManager instance
     """
+    # Every adapter builds its session here, so each start route reports these once.
+    from ._channel_access import warn_if_only_listed_chats, warn_unmatched_ids
+
+    warn_if_only_listed_chats(config, platform)
+    warn_unmatched_ids(config, platform)
+
     # Try to get the default session store. Sessions are durable by default;
     # a genuine store-init failure is recorded as a durability-degraded fact
     # (Issue #4339) — surfaced by ``gateway doctor`` / ``gateway status`` — not

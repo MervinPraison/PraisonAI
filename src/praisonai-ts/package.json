@@ -1,6 +1,6 @@
 {
   "name": "praisonai",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "description": "Open-source TypeScript and JavaScript AI agent framework for Node.js, on hosted or local models. The JavaScript SDK of PraisonAI.",
   "main": "dist/index.js",
   "module": "dist/esm/index.js",
@@ -30,11 +30,341 @@
       "require": "./dist/*/index.js",
       "default": "./dist/*/index.js"
     },
+    "./agent": {
+      "types": "./dist/agent/index.d.ts",
+      "import": "./dist/esm/agent/index.js",
+      "require": "./dist/agent/index.js",
+      "default": "./dist/agent/index.js"
+    },
+    "./agent/engine": {
+      "types": "./dist/agent/engine/index.d.ts",
+      "import": "./dist/esm/agent/engine/index.js",
+      "require": "./dist/agent/engine/index.js",
+      "default": "./dist/agent/engine/index.js"
+    },
     "./ai": {
       "types": "./dist/ai/index.d.ts",
       "import": "./dist/esm/ai/index.js",
       "require": "./dist/ai/index.js",
       "default": "./dist/ai/index.js"
+    },
+    "./approval": {
+      "types": "./dist/approval/index.d.ts",
+      "import": "./dist/esm/approval/index.js",
+      "require": "./dist/approval/index.js",
+      "default": "./dist/approval/index.js"
+    },
+    "./auto": {
+      "types": "./dist/auto/index.d.ts",
+      "import": "./dist/esm/auto/index.js",
+      "require": "./dist/auto/index.js",
+      "default": "./dist/auto/index.js"
+    },
+    "./bots": {
+      "types": "./dist/bots/index.d.ts",
+      "import": "./dist/esm/bots/index.js",
+      "require": "./dist/bots/index.js",
+      "default": "./dist/bots/index.js"
+    },
+    "./cache": {
+      "types": "./dist/cache/index.d.ts",
+      "import": "./dist/esm/cache/index.js",
+      "require": "./dist/cache/index.js",
+      "default": "./dist/cache/index.js"
+    },
+    "./cli": {
+      "types": "./dist/cli/index.d.ts",
+      "import": "./dist/esm/cli/index.js",
+      "require": "./dist/cli/index.js",
+      "default": "./dist/cli/index.js"
+    },
+    "./cli-backend": {
+      "types": "./dist/cli-backend/index.d.ts",
+      "import": "./dist/esm/cli-backend/index.js",
+      "require": "./dist/cli-backend/index.js",
+      "default": "./dist/cli-backend/index.js"
+    },
+    "./cli/config": {
+      "types": "./dist/cli/config/index.d.ts",
+      "import": "./dist/esm/cli/config/index.js",
+      "require": "./dist/cli/config/index.js",
+      "default": "./dist/cli/config/index.js"
+    },
+    "./cli/features": {
+      "types": "./dist/cli/features/index.d.ts",
+      "import": "./dist/esm/cli/features/index.js",
+      "require": "./dist/cli/features/index.js",
+      "default": "./dist/cli/features/index.js"
+    },
+    "./cli/output": {
+      "types": "./dist/cli/output/index.d.ts",
+      "import": "./dist/esm/cli/output/index.js",
+      "require": "./dist/cli/output/index.js",
+      "default": "./dist/cli/output/index.js"
+    },
+    "./cli/runtime": {
+      "types": "./dist/cli/runtime/index.d.ts",
+      "import": "./dist/esm/cli/runtime/index.js",
+      "require": "./dist/cli/runtime/index.js",
+      "default": "./dist/cli/runtime/index.js"
+    },
+    "./cli/spec": {
+      "types": "./dist/cli/spec/index.d.ts",
+      "import": "./dist/esm/cli/spec/index.js",
+      "require": "./dist/cli/spec/index.js",
+      "default": "./dist/cli/spec/index.js"
+    },
+    "./compute": {
+      "types": "./dist/compute/index.d.ts",
+      "import": "./dist/esm/compute/index.js",
+      "require": "./dist/compute/index.js",
+      "default": "./dist/compute/index.js"
+    },
+    "./conditions": {
+      "types": "./dist/conditions/index.d.ts",
+      "import": "./dist/esm/conditions/index.js",
+      "require": "./dist/conditions/index.js",
+      "default": "./dist/conditions/index.js"
+    },
+    "./config": {
+      "types": "./dist/config/index.d.ts",
+      "import": "./dist/esm/config/index.js",
+      "require": "./dist/config/index.js",
+      "default": "./dist/config/index.js"
+    },
+    "./context": {
+      "types": "./dist/context/index.d.ts",
+      "import": "./dist/esm/context/index.js",
+      "require": "./dist/context/index.js",
+      "default": "./dist/context/index.js"
+    },
+    "./db": {
+      "types": "./dist/db/index.d.ts",
+      "import": "./dist/esm/db/index.js",
+      "require": "./dist/db/index.js",
+      "default": "./dist/db/index.js"
+    },
+    "./decisions": {
+      "types": "./dist/decisions/index.d.ts",
+      "import": "./dist/esm/decisions/index.js",
+      "require": "./dist/decisions/index.js",
+      "default": "./dist/decisions/index.js"
+    },
+    "./display": {
+      "types": "./dist/display/index.d.ts",
+      "import": "./dist/esm/display/index.js",
+      "require": "./dist/display/index.js",
+      "default": "./dist/display/index.js"
+    },
+    "./embeddings": {
+      "types": "./dist/embeddings/index.d.ts",
+      "import": "./dist/esm/embeddings/index.js",
+      "require": "./dist/embeddings/index.js",
+      "default": "./dist/embeddings/index.js"
+    },
+    "./escalation": {
+      "types": "./dist/escalation/index.d.ts",
+      "import": "./dist/esm/escalation/index.js",
+      "require": "./dist/escalation/index.js",
+      "default": "./dist/escalation/index.js"
+    },
+    "./eval": {
+      "types": "./dist/eval/index.d.ts",
+      "import": "./dist/esm/eval/index.js",
+      "require": "./dist/eval/index.js",
+      "default": "./dist/eval/index.js"
+    },
+    "./events": {
+      "types": "./dist/events/index.d.ts",
+      "import": "./dist/esm/events/index.js",
+      "require": "./dist/events/index.js",
+      "default": "./dist/events/index.js"
+    },
+    "./frameworks": {
+      "types": "./dist/frameworks/index.d.ts",
+      "import": "./dist/esm/frameworks/index.js",
+      "require": "./dist/frameworks/index.js",
+      "default": "./dist/frameworks/index.js"
+    },
+    "./gateway": {
+      "types": "./dist/gateway/index.d.ts",
+      "import": "./dist/esm/gateway/index.js",
+      "require": "./dist/gateway/index.js",
+      "default": "./dist/gateway/index.js"
+    },
+    "./goal": {
+      "types": "./dist/goal/index.d.ts",
+      "import": "./dist/esm/goal/index.js",
+      "require": "./dist/goal/index.js",
+      "default": "./dist/goal/index.js"
+    },
+    "./guardrails": {
+      "types": "./dist/guardrails/index.d.ts",
+      "import": "./dist/esm/guardrails/index.js",
+      "require": "./dist/guardrails/index.js",
+      "default": "./dist/guardrails/index.js"
+    },
+    "./hooks": {
+      "types": "./dist/hooks/index.d.ts",
+      "import": "./dist/esm/hooks/index.js",
+      "require": "./dist/hooks/index.js",
+      "default": "./dist/hooks/index.js"
+    },
+    "./integrations": {
+      "types": "./dist/integrations/index.d.ts",
+      "import": "./dist/esm/integrations/index.js",
+      "require": "./dist/integrations/index.js",
+      "default": "./dist/integrations/index.js"
+    },
+    "./integrations/observability": {
+      "types": "./dist/integrations/observability/index.d.ts",
+      "import": "./dist/esm/integrations/observability/index.js",
+      "require": "./dist/integrations/observability/index.js",
+      "default": "./dist/integrations/observability/index.js"
+    },
+    "./integrations/vector": {
+      "types": "./dist/integrations/vector/index.d.ts",
+      "import": "./dist/esm/integrations/vector/index.js",
+      "require": "./dist/integrations/vector/index.js",
+      "default": "./dist/integrations/vector/index.js"
+    },
+    "./integrations/voice": {
+      "types": "./dist/integrations/voice/index.d.ts",
+      "import": "./dist/esm/integrations/voice/index.js",
+      "require": "./dist/integrations/voice/index.js",
+      "default": "./dist/integrations/voice/index.js"
+    },
+    "./knowledge": {
+      "types": "./dist/knowledge/index.d.ts",
+      "import": "./dist/esm/knowledge/index.js",
+      "require": "./dist/knowledge/index.js",
+      "default": "./dist/knowledge/index.js"
+    },
+    "./llm": {
+      "types": "./dist/llm/index.d.ts",
+      "import": "./dist/esm/llm/index.js",
+      "require": "./dist/llm/index.js",
+      "default": "./dist/llm/index.js"
+    },
+    "./llm/providers": {
+      "types": "./dist/llm/providers/index.d.ts",
+      "import": "./dist/esm/llm/providers/index.js",
+      "require": "./dist/llm/providers/index.js",
+      "default": "./dist/llm/providers/index.js"
+    },
+    "./llm/providers/ai-sdk": {
+      "types": "./dist/llm/providers/ai-sdk/index.d.ts",
+      "import": "./dist/esm/llm/providers/ai-sdk/index.js",
+      "require": "./dist/llm/providers/ai-sdk/index.js",
+      "default": "./dist/llm/providers/ai-sdk/index.js"
+    },
+    "./managed": {
+      "types": "./dist/managed/index.d.ts",
+      "import": "./dist/esm/managed/index.js",
+      "require": "./dist/managed/index.js",
+      "default": "./dist/managed/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp/index.d.ts",
+      "import": "./dist/esm/mcp/index.js",
+      "require": "./dist/mcp/index.js",
+      "default": "./dist/mcp/index.js"
+    },
+    "./memory": {
+      "types": "./dist/memory/index.d.ts",
+      "import": "./dist/esm/memory/index.js",
+      "require": "./dist/memory/index.js",
+      "default": "./dist/memory/index.js"
+    },
+    "./memory/learn": {
+      "types": "./dist/memory/learn/index.d.ts",
+      "import": "./dist/esm/memory/learn/index.js",
+      "require": "./dist/memory/learn/index.js",
+      "default": "./dist/memory/learn/index.js"
+    },
+    "./model-harness": {
+      "types": "./dist/model-harness/index.d.ts",
+      "import": "./dist/esm/model-harness/index.js",
+      "require": "./dist/model-harness/index.js",
+      "default": "./dist/model-harness/index.js"
+    },
+    "./observability": {
+      "types": "./dist/observability/index.d.ts",
+      "import": "./dist/esm/observability/index.js",
+      "require": "./dist/observability/index.js",
+      "default": "./dist/observability/index.js"
+    },
+    "./observability/adapters": {
+      "types": "./dist/observability/adapters/index.d.ts",
+      "import": "./dist/esm/observability/adapters/index.js",
+      "require": "./dist/observability/adapters/index.js",
+      "default": "./dist/observability/adapters/index.js"
+    },
+    "./os": {
+      "types": "./dist/os/index.d.ts",
+      "import": "./dist/esm/os/index.js",
+      "require": "./dist/os/index.js",
+      "default": "./dist/os/index.js"
+    },
+    "./planning": {
+      "types": "./dist/planning/index.d.ts",
+      "import": "./dist/esm/planning/index.js",
+      "require": "./dist/planning/index.js",
+      "default": "./dist/planning/index.js"
+    },
+    "./plugins": {
+      "types": "./dist/plugins/index.d.ts",
+      "import": "./dist/esm/plugins/index.js",
+      "require": "./dist/plugins/index.js",
+      "default": "./dist/plugins/index.js"
+    },
+    "./process": {
+      "types": "./dist/process/index.d.ts",
+      "import": "./dist/esm/process/index.js",
+      "require": "./dist/process/index.js",
+      "default": "./dist/process/index.js"
+    },
+    "./protocols": {
+      "types": "./dist/protocols/index.d.ts",
+      "import": "./dist/esm/protocols/index.js",
+      "require": "./dist/protocols/index.js",
+      "default": "./dist/protocols/index.js"
+    },
+    "./rag": {
+      "types": "./dist/rag/index.d.ts",
+      "import": "./dist/esm/rag/index.js",
+      "require": "./dist/rag/index.js",
+      "default": "./dist/rag/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime/index.d.ts",
+      "import": "./dist/esm/runtime/index.js",
+      "require": "./dist/runtime/index.js",
+      "default": "./dist/runtime/index.js"
+    },
+    "./session": {
+      "types": "./dist/session/index.d.ts",
+      "import": "./dist/esm/session/index.js",
+      "require": "./dist/session/index.js",
+      "default": "./dist/session/index.js"
+    },
+    "./skills": {
+      "types": "./dist/skills/index.d.ts",
+      "import": "./dist/esm/skills/index.js",
+      "require": "./dist/skills/index.js",
+      "default": "./dist/skills/index.js"
+    },
+    "./task": {
+      "types": "./dist/task/index.d.ts",
+      "import": "./dist/esm/task/index.js",
+      "require": "./dist/task/index.js",
+      "default": "./dist/task/index.js"
+    },
+    "./telemetry": {
+      "types": "./dist/telemetry/index.d.ts",
+      "import": "./dist/esm/telemetry/index.js",
+      "require": "./dist/telemetry/index.js",
+      "default": "./dist/telemetry/index.js"
     },
     "./tools": {
       "types": "./dist/tools/index.d.ts",
@@ -42,7 +372,46 @@
       "require": "./dist/tools/index.js",
       "default": "./dist/tools/index.js"
     },
+    "./tools/builtins": {
+      "types": "./dist/tools/builtins/index.d.ts",
+      "import": "./dist/esm/tools/builtins/index.js",
+      "require": "./dist/tools/builtins/index.js",
+      "default": "./dist/tools/builtins/index.js"
+    },
+    "./tools/registry": {
+      "types": "./dist/tools/registry/index.d.ts",
+      "import": "./dist/esm/tools/registry/index.js",
+      "require": "./dist/tools/registry/index.js",
+      "default": "./dist/tools/registry/index.js"
+    },
+    "./trace": {
+      "types": "./dist/trace/index.d.ts",
+      "import": "./dist/esm/trace/index.js",
+      "require": "./dist/trace/index.js",
+      "default": "./dist/trace/index.js"
+    },
+    "./workflows": {
+      "types": "./dist/workflows/index.d.ts",
+      "import": "./dist/esm/workflows/index.js",
+      "require": "./dist/workflows/index.js",
+      "default": "./dist/workflows/index.js"
+    },
     "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "package.json": [
+        "package.json"
+      ],
+      "dist/*": [
+        "dist/*",
+        "dist/*/index"
+      ],
+      "*": [
+        "dist/*",
+        "dist/*/index"
+      ]
+    }
   },
   "bin": {
     "praisonai-ts": "dist/cli/index.js"
@@ -116,8 +485,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",
-    "axios": "1.8.4",
-    "fast-xml-parser": "^4.5.1",
+    "fast-xml-parser": "^5.12.2",
     "openai": "^4.81.0"
   },
   "optionalDependencies": {
@@ -165,6 +533,7 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ]
 }
