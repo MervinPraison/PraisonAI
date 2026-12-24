@@ -61,3 +61,11 @@ def test_unknown_attribute_raises() -> None:
     except AttributeError:
         return
     raise AssertionError("expected AttributeError")
+
+
+def test_cli_command_module_still_exports_engine_names() -> None:
+    from praisonai.cli.commands.computer import ExecutionMode, detect_hardware_profile
+    from praisonai.computer.engine import latency, local_profiles
+
+    assert ExecutionMode is latency.ExecutionMode
+    assert detect_hardware_profile is local_profiles.detect_hardware_profile

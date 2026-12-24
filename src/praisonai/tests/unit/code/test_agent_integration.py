@@ -266,3 +266,13 @@ def multiply(a, b):
             # Run the file to verify it's valid Python
             result = code_execute_command(f"{sys.executable} calculator.py")
             assert "5" in result  # add(2, 3) = 5
+
+
+def test_code_tools_report_their_workspace(tmp_path, monkeypatch):
+    """The agent's read rules resolve paths where the code tools resolve them."""
+    from praisonai.code import agent_tools
+
+    monkeypatch.setattr(agent_tools, "_workspace_root", None)
+    agent_tools.set_workspace(str(tmp_path))
+    for tool in (agent_tools.code_read_file, agent_tools.code_list_files):
+        assert tool.read_root() == str(tmp_path)

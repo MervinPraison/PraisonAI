@@ -46,7 +46,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 
 ### `Agent.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:634`
+- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:644`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:198` (ctor `src/praisonai-ts/src/agent/simple.ts:1036`)
 - Counts: 42 python params: 29 exact, 8 camelCase, 2 alias, 3 flattened, 0 missing; 8 mismatches; 8 waived; 14 TS-only of 62
 
@@ -208,7 +208,7 @@ TS-only members: `dependencies`?
 
 ### `Agent.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1159`
+- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1148`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:2541`
 - Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 20 TS-only of 21
 
@@ -220,7 +220,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4987`
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5082`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:3633`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 2 TS-only of 19
 
@@ -280,7 +280,7 @@ TS-only members: `condition`?, `contextPolicy`?, `maxContextTokens`?, `maxContex
 
 ### `LLM.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:840`
+- Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:842`
 - TypeScript: `src/praisonai-ts/src/llm/index.ts:237` (ctor `src/praisonai-ts/src/llm/index.ts:417`)
 - Counts: 26 python params: 8 exact, 16 camelCase, 1 alias, 0 flattened, 1 missing; 1 mismatches; 2 waived; 1 TS-only of 26
 
@@ -335,7 +335,7 @@ TS-only members: `config`?, `id`?, `parent`?, `db`?, `ttl`?
 
 ### `tool()`
 
-- Python: `src/praisonai-agents/praisonaiagents/tools/decorator.py:263`
+- Python: `src/praisonai-agents/praisonaiagents/tools/decorator.py:264`
 - TypeScript: `src/praisonai-ts/src/tools/decorator.ts:57` (ctor `src/praisonai-ts/src/tools/decorator.ts:238`)
 - Counts: 13 python params: 5 exact, 7 camelCase, 1 alias, 0 flattened, 0 missing; 3 mismatches; 3 waived; 3 TS-only of 16
 

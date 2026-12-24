@@ -281,24 +281,45 @@ _REDACTED = "[REDACTED]"
 # Never register trivially short values — they would over-redact ordinary text.
 _MIN_REDACT_LEN = 4
 
+# Stand-ins for a local server that checks no key: ordinary words, not secrets.
+_PLACEHOLDER_VALUES = frozenset({"ollama", "lm-studio", "local", "not-needed", "empty", "none"})
+
+# A shorter value made of letters only may also be part of an ordinary word.
+_WORD_LEN = 12
+
 
 def register_secret_for_redaction(value: str) -> None:
     """Register a resolved secret value so :func:`redact_secrets` masks it."""
     if not value or not isinstance(value, str) or len(value) < _MIN_REDACT_LEN:
         return
+    if value.lower() in _PLACEHOLDER_VALUES:
+        return
     with _redaction_lock:
         _redaction_values.add(value)
+
+
+def _mask_value(text: str, secret: str) -> str:
+    """Mask ``secret`` everywhere, or as a whole word if it is short and all letters."""
+    if len(secret) >= _WORD_LEN or not secret.isalpha():
+        return text.replace(secret, _REDACTED)
+    import re
+
+    # The last letter of an escape (\n, \x3d, \u003d, %3D, a colour code) is not part of the word.
+    start = (r"(?:(?<![^\W\d_])|(?<=\\[a-z])|(?<=\\x[0-9a-fA-F]{2})|(?<=\\u[0-9a-fA-F]{4})"
+             r"|(?<=%[0-9a-fA-F]{2})|(?<=[\[;\d]m))")
+    return re.sub(start + re.escape(secret) + r"(?![^\W\d_])", _REDACTED, text)
 
 
 def redact_secrets(text: str) -> str:
     """Replace every registered secret value in ``text`` with ``[REDACTED]``."""
     if not text or not isinstance(text, str):
         return text
-    with _redaction_lock:
-        values = sorted(_redaction_values, key=len, reverse=True)
+    # An atomic copy, not the lock: this runs for every log record, also one
+    # logged by a finalizer or signal handler while this thread holds the lock.
+    values = sorted(_redaction_values.copy(), key=len, reverse=True)
     for secret in values:
         if secret in text:
-            text = text.replace(secret, _REDACTED)
+            text = _mask_value(text, secret)
     return text
 
 
@@ -335,9 +356,11 @@ _CREDENTIAL_SHAPE_PATTERNS = (
     r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b",
     # Bearer token in an Authorization-style value
     r"\bBearer\s+[A-Za-z0-9._-]{16,}\b",
-    # PEM private-key block
+    # PEM private-key block. It also ends at the next BEGIN line, so text with
+    # many unterminated blocks is scanned once, not once per block.
     r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"
-    r"[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----",
+    r"[\s\S]*?(?:-----END (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"
+    r"|(?=-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----))",
 )
 
 _credential_shape_re = None

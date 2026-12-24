@@ -25,13 +25,15 @@ Usage:
     )
 """
 
+import json
+import os
 import shutil
 import subprocess
 from praisonaiagents._logging import get_logger
 from typing import Optional, List
 
 from ..approval import require_approval
-from .path_safety import resolve_within_root
+from .path_safety import may_read, read_filter, resolve_within_root, skip_globs, with_skipped_note
 
 logger = get_logger(__name__)
 
@@ -53,7 +55,6 @@ def _workspace_spill_dir() -> Optional[str]:
     directory so the advertised retrieval path is reachable. Returns ``None`` to
     defer to ``_output_overflow``'s own resolution when the env var is set.
     """
-    import os
     if os.environ.get("PRAISONAI_TOOL_OUTPUT_DIR"):
         return None
     workspace = resolve_within_root(".")
@@ -72,6 +73,54 @@ def _bound_output(output: str, kind: str) -> str:
     from ._output_overflow import spill, bounded_with_pointer
     path = spill(output, kind, spill_dir=_workspace_spill_dir())
     return bounded_with_pointer(output, _MAX_OUTPUT_SIZE, path)
+
+
+def _exclude_unreadable(cmd: List[str], path: str) -> int:
+    """Make *cmd* leave out the files under *path* that read rules cover; return their number."""
+    def _files():
+        for folder, dirs, names in os.walk(path):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]  # as ast-grep does
+            yield from (os.path.join(folder, n) for n in names if not n.startswith("."))
+
+    globs, skipped = skip_globs(_files(), path)
+    for glob in globs:
+        cmd += ["--globs", glob]
+    return skipped
+
+
+def _run_sg(cmd: List[str], path: str, timeout: int) -> tuple:
+    """Run *cmd* on *path*; return the process, the number of files left out and the matches.
+
+    The matches are ``None`` when no read rules apply. Otherwise they are parsed
+    from JSON, whatever the caller shows, and each file is checked again: the
+    tree may have changed since the files to leave out were listed.
+    """
+    rules = read_filter.get() is not None
+    skipped = _exclude_unreadable(cmd, path)
+    if rules and '--json' not in cmd:
+        cmd.append('--json')
+    # `--` stops flag parsing so a path beginning with '-' is treated as a
+    # literal path rather than silently consumed as a flag.
+    result = subprocess.run(
+        [*cmd, '--', path], capture_output=True, text=True, timeout=timeout)
+    if not rules:
+        return result, skipped, None
+    return result, skipped, [
+        m for m in json.loads(result.stdout.strip() or "[]")
+        if os.path.isfile(m["file"]) and may_read(m["file"])]
+
+
+def _matches_as_text(matches: List[dict]) -> str:
+    """Render JSON matches as ``file:line:code``, below the diagnostic if a rule found them."""
+    lines = []
+    for m in matches:
+        first = m["range"]["start"]["line"] + 1
+        if "ruleId" in m:
+            note = f"\n  = {m['note']}" if m.get("note") else ""
+            lines.append(f"{m['file']}:{first}: {m.get('severity')}[{m['ruleId']}]: {m.get('message')}{note}")
+        lines += [f"{m['file']}:{n}:{code}" for n, code in enumerate(m["lines"].split("\n"), first)]
+    return "\n".join(dict.fromkeys(lines))
+
 
 def is_ast_grep_available() -> bool:
     """Check if ast-grep (sg) CLI is available.
@@ -134,6 +183,8 @@ def ast_grep_search(
     Returns:
         Search results as JSON string (if json_output=True) or plain text.
         Returns error message if ast-grep is not installed.
+        When read rules leave files out, the result says how many; in JSON a
+        last entry with an empty ``file`` holds that text.
         
     Example:
         # Find all function definitions
@@ -160,27 +211,23 @@ def ast_grep_search(
         
         if json_output:
             cmd.append('--json')
-        
-        # `--` stops flag parsing so a path beginning with '-' is treated as a
-        # literal path rather than silently consumed as a flag.
-        cmd.append('--')
-        cmd.append(safe_path)
-        
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        result, skipped, matches = _run_sg(cmd, safe_path, timeout=60)
         
         if result.returncode != 0 and result.stderr:
             return f"Error: {result.stderr}"
         
         output = result.stdout.strip()
+        if matches is not None and json_output:
+            if skipped:
+                note = with_skipped_note("", skipped).strip()
+                matches.append({"file": "", "lines": "", "text": note})
+            output, skipped = json.dumps(matches, indent=2, ensure_ascii=False), 0
+        elif matches is not None:
+            output = _matches_as_text(matches)
         if not output:
-            return "No matches found"
+            return with_skipped_note("No matches found", skipped)
         
-        return _bound_output(output, "ast_grep_search")
+        return with_skipped_note(_bound_output(output, "ast_grep_search"), skipped)
         
     except subprocess.TimeoutExpired:
         return "Error: Search timed out after 60 seconds"
@@ -340,28 +387,19 @@ def ast_grep_scan(
             if safe_rule is None:
                 return f"Error: rule_file '{rule_file}' is outside the workspace"
             cmd.extend(['--rule', safe_rule])
-        
-        # `--` stops flag parsing so a path beginning with '-' is treated as a
-        # literal path rather than silently consumed as a flag.
-        cmd.append('--')
-        cmd.append(safe_path)
-        
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
+        result, skipped, matches = _run_sg(cmd, safe_path, timeout=120)
         
         # scan returns non-zero if issues found, which is expected
         output = result.stdout.strip()
         if result.stderr and not output:
             return f"Error: {result.stderr}"
+        if matches is not None:
+            output = _matches_as_text(matches)
         
         if not output:
-            return "No issues found"
+            return with_skipped_note("No issues found", skipped)
         
-        return _bound_output(output, "ast_grep_scan")
+        return with_skipped_note(_bound_output(output, "ast_grep_scan"), skipped)
         
     except subprocess.TimeoutExpired:
         return "Error: Scan timed out after 120 seconds"

@@ -144,7 +144,8 @@ def delete_session(session_id: str, project_path: Optional[str] = None) -> bool:
     only counted when the store confirms removal (its ``delete_session`` returns
     ``True``), so an I/O failure is not reported as success. The legacy store is
     always swept too, so a shadow legacy record can't resurface a session the
-    CLI just reported as deleted. Returns True if anything was actually removed.
+    CLI just reported as deleted. Returns True only when the session is gone: a
+    swept legacy copy does not make up for a store that refused the delete.
     """
     deleted = False
     store = _store_for(session_id, project_path)
@@ -158,7 +159,7 @@ def delete_session(session_id: str, project_path: Optional[str] = None) -> bool:
     # duplicate legacy record that reappears via the fallback on the next
     # resolve (Issue #3133 zombie sessions).
     legacy_deleted = _legacy_delete(session_id)
-    return deleted or legacy_deleted
+    return deleted if store is not None else legacy_deleted
 
 
 def rename_session(

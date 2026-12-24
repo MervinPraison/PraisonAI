@@ -89,6 +89,48 @@ export class TextReader implements Reader {
 }
 
 /**
+ * Mark the lines that belong to fenced code blocks (``` or ~~~), also inside lists
+ * and blockquotes. A block ends at a fence at least as long as its opening one, or
+ * with its blockquote. Without either it runs to the end of the document, unless it
+ * is indented: that may be literal backticks in an indented code block.
+ */
+function findFencedCode(lines: string[]): boolean[] {
+    const quoteDepth = (prefix: string) => prefix.split('>').length - 1;
+    const isCode = lines.map(() => false);
+    const unclosed = new Set<string>(); // Do not search the whole document again for these
+
+    for (let start = 0; start < lines.length; start++) {
+        const open = lines[start].match(/^((?:[ \t>]|[-*+][ \t]|\d+[.)][ \t])*)(`{3,}(?=[^`]*$)|~{3,})/);
+        if (!open) continue;
+        const [, prefix, fence] = open;
+        const depth = quoteDepth(prefix);
+        // A quote marker may take one space of its own before the usual three of indentation
+        const literal = !/^(?: {0,3}>(?: {0,4}>)* {0,4}| {0,3})$/.test(prefix);
+
+        if (literal && unclosed.has(depth + fence)) continue;
+
+        let end = start + 1;
+        let closed = false;
+        for (; end < lines.length && !closed; end++) {
+            const [, inner, text] = lines[end].match(/^([ \t>]*)(.*)/)!;
+            if (quoteDepth(inner) < depth) break;
+            const run = text.trimEnd();
+            // A fence opened at the root cannot close on an indented code line.
+            const closingIndentFits = prefix !== '' || /^ {0,3}$/.test(inner);
+            closed = closingIndentFits && quoteDepth(inner) === depth
+                && run.length >= fence.length && run === fence[0].repeat(run.length);
+        }
+        if (!closed && literal) {
+            if (end === lines.length) unclosed.add(depth + fence);
+            continue;
+        }
+        isCode.fill(true, start, end);
+        start = end - 1;
+    }
+    return isCode;
+}
+
+/**
  * MarkdownReader - Markdown files
  */
 export class MarkdownReader implements Reader {
@@ -103,11 +145,15 @@ export class MarkdownReader implements Reader {
     }
 
     parse(content: string, source?: string): ParsedDocument {
-        const title = this.extractTitle(content) ?? source?.split('/').pop() ?? 'Untitled';
-        const headers = this.extractHeaders(content);
-        const links = this.extractLinks(content);
-        const sections = this.extractSections(content);
-        const plainText = this.stripMarkdown(content);
+        content = content.replace(/^\uFEFF/, ''); // A byte order mark would hide a first-line fence or title
+        const lines = content.split('\n');
+        const isCode = findFencedCode(lines);
+        const prose = lines.filter((_, index) => !isCode[index]).join('\n');
+        const title = this.extractTitle(prose) ?? source?.split('/').pop() ?? 'Untitled';
+        const headers = this.extractHeaders(prose);
+        const links = this.extractLinks(prose);
+        const sections = this.extractSections(lines, isCode);
+        const plainText = this.stripMarkdown(prose);
 
         return {
             id: randomUUID(),
@@ -141,13 +187,12 @@ export class MarkdownReader implements Reader {
         return Array.from(matches).map(m => m[2]);
     }
 
-    private extractSections(content: string): Array<{ title?: string; content: string; level?: number }> {
+    private extractSections(lines: string[], isCode: boolean[]): Array<{ title?: string; content: string; level?: number }> {
         const sections: Array<{ title?: string; content: string; level?: number }> = [];
-        const lines = content.split('\n');
         let currentSection: { title?: string; content: string; level?: number } = { content: '' };
 
-        for (const line of lines) {
-            const headerMatch = line.match(/^(#{1,6})\s+(.+)$/);
+        for (const [index, line] of lines.entries()) {
+            const headerMatch = !isCode[index] && line.match(/^(#{1,6})\s+(.+)\r?$/);
             if (headerMatch) {
                 if (currentSection.content.trim()) {
                     sections.push({ ...currentSection, content: currentSection.content.trim() });
@@ -175,10 +220,10 @@ export class MarkdownReader implements Reader {
             .replace(/\*\*(.+?)\*\*/g, '$1') // Bold
             .replace(/\*(.+?)\*/g, '$1') // Italic
             .replace(/`(.+?)`/g, '$1') // Inline code
-            .replace(/```[\s\S]*?```/g, '') // Code blocks
             .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1') // Links
-            .replace(/^\s*[-*+]\s+/gm, '') // Lists
-            .replace(/^\s*\d+\.\s+/gm, '') // Numbered lists
+            // `^` also matches inside \r\n, where `\s*` would remove the \n and join the lines
+            .replace(/(?<!\r(?=\n))^\s*[-*+]\s+/gm, '') // Lists
+            .replace(/(?<!\r(?=\n))^\s*\d+\.\s+/gm, '') // Numbered lists
             .replace(/^>\s+/gm, '') // Blockquotes
             .trim();
     }
