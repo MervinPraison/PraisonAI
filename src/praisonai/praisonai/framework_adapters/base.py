@@ -91,6 +91,9 @@ class BaseFrameworkAdapter(_CoreBaseFrameworkAdapter):
     # these contracts must fail before dispatch instead of silently ignoring
     # session or structured-stream flags.
     SUPPORTS_SESSION_CONTINUITY = False
+    # True when a session named in the YAML itself (``declared_session``) is
+    # restored without the tasks that are due again.
+    SUPPORTS_DECLARED_SESSION = False
     SUPPORTS_STREAM_BRIDGE = False
     # True when core enforces the per-tool timeout (via each agent's
     # ``tool_config``), so the wrapper must not wrap plain callables (#5650).

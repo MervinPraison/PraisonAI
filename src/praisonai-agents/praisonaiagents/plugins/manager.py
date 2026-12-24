@@ -248,6 +248,12 @@ class PluginManager:
         # Per-plugin option maps sourced from the unified project config,
         # delivered to each plugin's on_config hook. {plugin_name: options}.
         self._plugin_options: Dict[str, Dict[str, Any]] = {}
+        # True once options were set, so an empty map counts as "no grants".
+        self._options_set = False
+        # Conversation hooks each plugin's options grant: {plugin_name: {hook}}.
+        self._option_surfaces: Dict[str, frozenset] = {}
+        # Blocked conversation hooks already warned about: {plugin_name: {hook}}.
+        self._ungranted_hooks: Dict[str, set] = {}
         self._configuration_started = False
         self._lock = threading.RLock()  # Thread safety for multi-agent environments
         # Ephemeral, per-process suppression of external plugin discovery.
@@ -486,17 +492,35 @@ class PluginManager:
         """
         if not isinstance(options_by_name, dict):
             return
+        new_options = {
+            name: dict(opts)
+            for name, opts in options_by_name.items()
+            if isinstance(opts, dict)
+        }
+        # Parse grants here, not at dispatch, so a bad entry warns once.
+        new_surfaces = {
+            name: self._parse_surfaces(name, opts) for name, opts in new_options.items()
+        }
         with self._lock:
-            if replace:
-                self._plugin_options = {
-                    name: dict(opts)
-                    for name, opts in options_by_name.items()
-                    if isinstance(opts, dict)
-                }
-            else:
-                for name, opts in options_by_name.items():
-                    if isinstance(opts, dict):
-                        self._plugin_options[name] = dict(opts)
+            granted_before = {name: self._granted_surfaces(name) for name in self._plugins}
+            if not replace:
+                new_options = {**self._plugin_options, **new_options}
+                new_surfaces = {**self._option_surfaces, **new_surfaces}
+            self._plugin_options = new_options
+            self._options_set = True
+            self._option_surfaces = new_surfaces
+            self._ungranted_hooks.clear()
+            # The Agent runs already-wired hooks without rechecking grants, so
+            # rewire plugins whose grants changed.
+            rewire = [
+                name for name, granted in granted_before.items()
+                if granted != self._granted_surfaces(name)
+                and getattr(self._plugins[name], "_wired_into_registry", None) is not None
+            ]
+            for name in rewire:
+                self.unwire_from_hook_registry(name)
+            if rewire:
+                self.wire_into_hook_registry(self._hook_registry)
 
     def get_plugin_options(self, name: str) -> Dict[str, Any]:
         """Return the configured option map for a plugin (empty if none)."""
@@ -584,6 +608,7 @@ class PluginManager:
             self._requested.discard(name)
             self._needs_init.discard(name)
             self._initialized.discard(name)
+            self._ungranted_hooks.pop(name, None)
             del self._plugins[name]
             del self._enabled[name]
 
@@ -628,27 +653,65 @@ class PluginManager:
         """Check if a plugin is enabled."""
         return self._enabled.get(name, False)
 
-    def _granted_conversation_access(self, name: str) -> bool:
-        """Whether a plugin may receive conversation-content hooks.
+    def _granted_surfaces(self, name: str) -> frozenset:
+        """Conversation hooks a plugin may receive; none by default.
 
-        Least-privilege, safe-by-default: a plugin sees ``before_llm`` /
-        ``after_llm`` / ``before_agent`` / ``after_agent`` / ``message_received``
-        (which carry — and can rewrite — the user's prompt/messages) only when
-
-        - it is **first-party** (bundled in the framework), or
-        - the operator **granted** it in the per-plugin config options map via
-          ``allow_conversation: true`` (e.g. ``plugins.<name>.allow_conversation``).
-
-        Any other plugin — notably an auto-discovered ``praisonai.plugins``
-        entry point from an arbitrary pip package — is denied these hooks by
-        default while still receiving its tool/channel/utility hooks.
+        These hooks carry, and can rewrite, the user's prompt and messages.
+        First-party plugins and ``allow_conversation: true`` (legacy shorthand)
+        get every conversation hook. Otherwise only the hooks listed in
+        ``allow_surfaces`` (e.g. ``["after_llm"]``) are granted, so a grant
+        never silently widens when a plugin later requests a new surface.
+        ``allow_surfaces`` is ignored in project config files (``config/trust.py``).
         """
         plugin = self._plugins.get(name)
         if plugin is not None and _is_first_party(plugin):
-            return True
-        options = self._plugin_options.get(name) or {}
-        return options.get("allow_conversation") is True
-    
+            return CONVERSATION_HOOKS
+        return self._option_surfaces.get(name, frozenset())
+
+    @staticmethod
+    def _parse_surfaces(name: str, options: Dict[str, Any]) -> frozenset:
+        """Conversation hooks granted by one plugin's options; warns on bad entries."""
+        if options.get("allow_conversation") is True:
+            return CONVERSATION_HOOKS
+        surfaces = options.get("allow_surfaces")
+        if surfaces is None:
+            return frozenset()
+        if isinstance(surfaces, str):
+            surfaces = [surfaces]
+        if not isinstance(surfaces, (list, tuple, set, frozenset)):
+            logger.warning(
+                "Plugin %r: allow_surfaces must be a list of hook names, not %s; "
+                "ignored", name, type(surfaces).__name__,
+            )
+            return frozenset()
+        granted = set()
+        for surface in surfaces:
+            value = str(getattr(surface, "value", surface)).strip().lower()
+            hook = next((h for h in CONVERSATION_HOOKS if h.value == value), None)
+            if hook is None:
+                logger.warning(
+                    "Plugin %r: allow_surfaces entry %r is not a conversation "
+                    "hook; ignored", name, surface,
+                )
+            else:
+                granted.add(hook)
+        return frozenset(granted)
+
+    def _note_ungranted(self, name: str, hook: Any) -> None:
+        """Warn once that a plugin's conversation hook is blocked."""
+        hook = PluginHook(getattr(hook, "value", hook))
+        with self._lock:
+            dropped = self._ungranted_hooks.setdefault(name, set())
+            if hook in dropped:
+                return
+            dropped.add(hook)
+        logger.warning(
+            "Plugin %r requested conversation hook %r but is not granted; the "
+            "hook is inert. Grant it with plugins.%s.allow_surfaces: [%s] in "
+            "~/.praisonai/config.yaml",
+            name, hook.value, name, hook.value,
+        )
+
     def get_plugin(self, name: str) -> Optional[Plugin]:
         """Get a plugin by name."""
         return self._plugins.get(name)
@@ -795,7 +858,8 @@ class PluginManager:
             # Least-privilege gate: conversation-content hooks are default-deny
             # for third-party/ungranted plugins so a pip-installed dependency
             # cannot silently read or rewrite every user's prompt/messages.
-            if hook in CONVERSATION_HOOKS and not self._granted_conversation_access(name):
+            if hook in CONVERSATION_HOOKS and hook not in self._granted_surfaces(name):
+                self._note_ungranted(name, hook)
                 continue
             
             try:
@@ -1153,7 +1217,7 @@ class PluginManager:
                 if getattr(plugin, "_wired_into_registry", None) is registry:
                     # Avoid double-registration on repeated enable() calls
                     continue
-                allow_conversation = self._granted_conversation_access(name)
+                granted_surfaces = self._granted_surfaces(name)
                 hook_ids: List[str] = []
                 for event, func in _adapt_plugin_hooks(plugin):
                     # Same least-privilege gate as execute_hook(): never bridge
@@ -1161,7 +1225,8 @@ class PluginManager:
                     # runtime the Agent actually consults, so a third-party
                     # entry-point plugin cannot read/rewrite prompts even though
                     # its tool/channel hooks still wire in.
-                    if event in CONVERSATION_HOOKS and not allow_conversation:
+                    if event in CONVERSATION_HOOKS and event not in granted_surfaces:
+                        self._note_ungranted(name, event)
                         continue
                     hook_id = registry.register_function(
                         event=event,

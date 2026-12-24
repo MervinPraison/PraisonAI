@@ -13,6 +13,7 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.hooks import ModelResponse, after_model, before_model, wrap_model_call
+from praisonaiagents.llm.openai_client import OpenAIClient
 
 
 @pytest.fixture(autouse=True)
@@ -29,6 +30,15 @@ def _fake_completion(text: str):
         choices=[SimpleNamespace(message=SimpleNamespace(content=text, tool_calls=None))],
         usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
     )
+
+
+def _serve(monkeypatch, reply):
+    """Answer the native client's requests with ``reply(temperature)``."""
+    async def request(self, messages, temperature=None, **kwargs):
+        return reply(temperature)
+
+    monkeypatch.setattr(OpenAIClient, "acreate_completion", request)
+    monkeypatch.setattr(OpenAIClient, "process_stream_response_async", request)
 
 
 def test_observer_hook_preserves_none_temperature_and_receives_str_content(monkeypatch):
@@ -55,11 +65,11 @@ def test_observer_hook_preserves_none_temperature_and_receives_str_content(monke
 
     core_temps = []
 
-    def fake_core(messages, temperature=None, *args, **kwargs):
+    def reply(temperature):
         core_temps.append(temperature)
         return _fake_completion("original answer")
 
-    monkeypatch.setattr(agent, "_chat_completion_with_retry_core", fake_core)
+    _serve(monkeypatch, reply)
 
     out = agent.chat("hello", temperature=None)
     assert out == "original answer"
@@ -83,11 +93,7 @@ def test_sync_after_model_rewrite_returns_rewritten_string(monkeypatch):
         hooks=[rewrite],
         output="silent",
     )
-    monkeypatch.setattr(
-        agent,
-        "_chat_completion_with_retry_core",
-        lambda *args, **kwargs: _fake_completion("secret"),
-    )
+    _serve(monkeypatch, lambda temperature: _fake_completion("secret"))
 
     out = agent.chat("hello")
     assert out == "[REDACTED] secret"
@@ -107,11 +113,7 @@ def test_sync_wrap_model_call_short_circuit_returns_cached_string(monkeypatch):
         hooks=[cache_hit],
         output="silent",
     )
-    monkeypatch.setattr(
-        agent,
-        "_chat_completion_with_retry_core",
-        lambda *args, **kwargs: (core_called.append(True), _fake_completion("live"))[1],
-    )
+    _serve(monkeypatch, lambda temperature: (core_called.append(True), _fake_completion("live"))[1])
 
     out = agent.chat("hello")
     assert out == "from-cache"
@@ -137,11 +139,11 @@ async def test_async_observer_and_rewrite_preserve_temperature_and_str_content(m
         output="silent",
     )
 
-    async def fake_acore(messages, temperature=None, *args, **kwargs):
+    def reply(temperature):
         core_temps.append(temperature)
         return _fake_completion("hello")
 
-    monkeypatch.setattr(agent, "_achat_completion_with_retry_core", fake_acore)
+    _serve(monkeypatch, reply)
 
     out = await agent.achat("hi", temperature=None)
     assert out == "async:hello"
@@ -165,7 +167,7 @@ def test_middleware_does_not_publish_stop_reason_from_discarded_attempt(monkeypa
     accepted = _fake_completion("OK")
     accepted.choices[0].finish_reason = "stop"
     completions = iter([discarded, accepted])
-    monkeypatch.setattr(agent, "_chat_completion_with_retry_core", lambda *a, **kw: next(completions))
+    _serve(monkeypatch, lambda temperature: next(completions))
 
     assert agent.chat("hello", stream=False) == "OK"
     assert agent.last_stop_reason == "completed"
@@ -184,11 +186,7 @@ async def test_middleware_rewrite_preserves_selected_refusal(monkeypatch, as_asy
     selected.choices[0].finish_reason = "stop"
     selected.choices[0].message.refusal = "Refused"
 
-    async def async_core(*args, **kwargs):
-        return selected
-
-    monkeypatch.setattr(agent, "_chat_completion_with_retry_core", lambda *a, **kw: selected)
-    monkeypatch.setattr(agent, "_achat_completion_with_retry_core", async_core)
+    _serve(monkeypatch, lambda temperature: selected)
 
     result = await agent.achat("hello", stream=False) if as_async else agent.chat("hello", stream=False)
     assert result == "The provider declined the request."

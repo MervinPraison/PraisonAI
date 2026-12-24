@@ -854,7 +854,7 @@ def _run_print_code(
 
             accumulate_session_usage(resolved_session, model=model)
             # Auto-title from first exchange when unnamed (Issue #5141).
-            maybe_auto_title_session(resolved_session)
+            maybe_auto_title_session(resolved_session, background=True)
         except Exception:
             pass
 

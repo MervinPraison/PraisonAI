@@ -253,7 +253,7 @@ class OpenAIAdapter:
         Delegates to async method following protocol requirements for
         sync methods to be wrappers around the canonical async implementation.
         """
-        from ..utils.async_bridge import run_coroutine_on_thread_loop
+        from ._model_middleware import run_sync_turn
 
         # For streaming, explicitly disallow as it violates sync protocol contract
         if kwargs.get('stream', False):
@@ -268,9 +268,7 @@ class OpenAIAdapter:
         # its keep-alive pool) is not rebuilt every sync turn.
         if kwargs.get('rate_limiter') is not None:
             kwargs['_use_sync_rate_limiter'] = True
-        return run_coroutine_on_thread_loop(
-            self.achat_completion(messages, **kwargs), timeout=None
-        )
+        return run_sync_turn(self.achat_completion(messages, **kwargs), kwargs.get('_model_middleware'))
 
 
 class UnifiedLLMDispatcher:

@@ -364,7 +364,8 @@ def build_parameters_schema(
     *,
     skip: Optional[Set[str]] = None,
     skip_predicate: Optional[Callable[[str, Any], bool]] = None,
-    func_name: str = "unknown"
+    func_name: str = "unknown",
+    docstring: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a JSON Schema for function parameters from signature and type hints.
     
@@ -379,6 +380,7 @@ def build_parameters_schema(
         skip_predicate: Additional predicate to determine if a parameter should be skipped
                        Takes (param_name, param_type) and returns True to skip
         func_name: Function name for error logging
+        docstring: Docstring whose ``Args:`` section describes the parameters
         
     Returns:
         dict: JSON Schema with {"type": "object", "properties": {...}, "required": [...]}
@@ -392,6 +394,8 @@ def build_parameters_schema(
     # Default skip set
     if skip is None:
         skip = {"self", "cls"}
+    
+    param_descriptions = _parse_docstring_args(docstring)
     
     for param_name, _param in sig.parameters.items():
         # Skip explicitly excluded parameters
@@ -423,6 +427,9 @@ def build_parameters_schema(
             logger.debug(f"Could not generate schema for {func_name}.{param_name}: {e}")
             # Default to string type for parameters that fail schema generation
             prop_schema = {"type": "string"}
+        
+        if param_descriptions.get(param_name):
+            prop_schema["description"] = param_descriptions[param_name]
         
         schema["properties"][param_name] = prop_schema
         

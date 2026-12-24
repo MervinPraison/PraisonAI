@@ -1110,7 +1110,8 @@ You are a professional research analyst. When conducting research:
             except Exception as e:
                 retry_count += 1
                 if self.verbose:
-                    print(f"\n⚠️ Retry {retry_count}/{max_retries} failed: {e}")
+                    from ..secrets import redact_outbound
+                    print(f"\n⚠️ Retry {retry_count}/{max_retries} failed: {redact_outbound(str(e))}")
         
         # Final fallback: poll for completion
         if self.verbose:

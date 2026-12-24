@@ -8,6 +8,7 @@ All network operations are lazy and only performed when explicitly requested.
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -150,10 +151,16 @@ class TemplateRegistry:
                 file_path = temp_dir / contents["name"]
                 file_path.write_bytes(file_content)
                 
-        except Exception:
-            # Fallback to raw.githubusercontent.com
+        except Exception as exc:
+            # Fallback to raw.githubusercontent.com, without what a broken download left
+            shutil.rmtree(temp_dir)
+            temp_dir.mkdir()
             raw_url = f"{self.GITHUB_RAW_BASE}/{owner}/{repo}/{ref}/templates/{template_path}"
             self._fetch_raw_template(raw_url, temp_dir, template_path)
+            if not any(temp_dir.iterdir()):
+                raise ValueError(
+                    f"No template at templates/{template_path} in github:{owner}/{repo}@{ref} ({exc})"
+                ) from exc
         
         return temp_dir
     
@@ -204,8 +211,11 @@ class TemplateRegistry:
                 url = f"{base_url}/{filename}"
                 content = self._make_request(url)
                 (target_dir / filename).write_bytes(content)
-            except Exception:
-                continue
+            except Exception as exc:
+                # Any of these files may be missing, but a failed download is not a missing file
+                status = getattr(getattr(exc, "response", None), "status_code", getattr(exc, "code", None))
+                if status != 404:
+                    raise
     
     def fetch_http_template(self, url: str) -> Path:
         """

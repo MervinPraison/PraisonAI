@@ -17,6 +17,20 @@ from typing import Any, Dict, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
+
+def __getattr__(name: str) -> Any:
+    """Keep names that used to be imported here available, without loading the engine at start-up."""
+    if name == "ExecutionMode":
+        from praisonai.computer.engine.latency import ExecutionMode
+
+        return ExecutionMode
+    if name == "detect_hardware_profile":
+        from praisonai.computer.engine.local_profiles import detect_hardware_profile
+
+        return detect_hardware_profile
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 _ENV_KEY_NAMES: Sequence[str] = (
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",

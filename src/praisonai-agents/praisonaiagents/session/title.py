@@ -6,14 +6,14 @@ exchange in a conversation. Uses a lightweight model for fast generation.
 """
 
 import asyncio
-import logging
+from praisonaiagents._logging import get_logger
 import sys
 from typing import Optional
 from ..llm.model_providers import default_auxiliary_model
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
-__all__ = ["generate_title", "generate_title_async"]
+__all__ = ["generate_title", "generate_title_async", "resolve_title_model"]
 
 
 def _resolve_small_model(llm_model: Optional[str], primary_model: Optional[str]) -> str:
@@ -38,6 +38,9 @@ def _resolve_small_model(llm_model: Optional[str], primary_model: Optional[str])
         logger.debug("Could not read small_model from config; using %s",
                      primary_model or default_small_model, exc_info=True)
     return primary_model or default_small_model
+
+
+resolve_title_model = _resolve_small_model  # public name for other PraisonAI packages (G-22); the private name stays
 
 
 def _builtin_client(model: str):
@@ -118,8 +121,7 @@ def generate_title(
             primary_model=primary_model,
         ), timeout=None)
     except Exception:
-        import logging
-        logging.getLogger(__name__).debug("Title generation failed", exc_info=True)
+        logger.debug("Title generation failed", exc_info=True)
         return fallback_title
 
 
