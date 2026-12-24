@@ -37,7 +37,7 @@ def test_auto_detects_provider_from_available_key(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "g")
     assert _resolve_stt_model() == "groq/whisper-large-v3"
     monkeypatch.setenv("OPENAI_API_KEY", "o")
-    assert _resolve_stt_model() == "openai/whisper-1"
+    assert _resolve_stt_model() == "openai/gpt-transcribe"
 
 
 def test_no_provider_records_degraded_after_default_failure(tmp_path, monkeypatch):

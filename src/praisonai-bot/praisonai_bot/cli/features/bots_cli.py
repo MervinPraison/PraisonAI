@@ -143,7 +143,7 @@ class BotCapabilities:
     tts_model: Optional[str] = None  # TTS model (default: openai/tts-1)
     auto_tts: bool = False  # Auto-convert responses to speech
     stt: bool = False  # Enable STT tool
-    stt_model: Optional[str] = None  # STT model (default: openai/whisper-1)
+    stt_model: Optional[str] = None  # STT model (default: openai/gpt-transcribe)
     
     # Streaming
     stream: bool = False  # Enable progressive streaming responses
@@ -1455,7 +1455,7 @@ def _add_capability_args(parser) -> None:
     parser.add_argument("--tts-model", help="TTS model (default: openai/tts-1)")
     parser.add_argument("--auto-tts", action="store_true", help="Auto-convert all responses to speech")
     parser.add_argument("--stt", action="store_true", help="Enable STT tool for speech-to-text")
-    parser.add_argument("--stt-model", help="STT model (default: openai/whisper-1)")
+    parser.add_argument("--stt-model", help="STT model (default: openai/gpt-transcribe)")
 
 
 def _build_capabilities_from_args(args) -> BotCapabilities:

@@ -137,7 +137,7 @@ def stt_tool(
     Args:
         audio_path: Path to audio file to transcribe
         language: Language code (e.g., "en", "es", "fr")
-        model: STT model (default: "openai/whisper-1")
+        model: STT model (default: "openai/gpt-transcribe")
         
     Returns:
         Dict with:
