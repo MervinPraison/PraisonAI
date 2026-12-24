@@ -31,7 +31,7 @@ adapter already advertises. Adapters call it from their send paths.
 from __future__ import annotations
 
 import re
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 __all__ = [
     "format_for_dialect",
@@ -62,10 +62,26 @@ def escape_markdown_v2(text: str) -> str:
 
 # Inline markdown -> Slack mrkdwn conversions (order matters: bold before italic).
 _MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
-# The URL part is optional so that a "[" without a link is stepped over once;
-# callers leave such a match unchanged.
-_MD_LINK_RE = re.compile(r"\[([^\]]+)(?:\]\((https?://[^\s)]{1,8192})\))?")
+# The URL is optional so that a "[" without a link is stepped over once.
+_MD_LINK_RE = re.compile(r"\[([^\]]+)(?:\]\((https?://)(?=[^\s)]))?")
+_URL_END_RE = re.compile(r"[\s)]|\Z")
 _MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*)$", re.MULTILINE)
+
+
+def _render_links(text: str, render: Callable[[str, str], str]) -> str:
+    """Replace each ``[label](url)`` with ``render(label, url)``, reading each URL once."""
+    parts, pos, scan, end = [], 0, 0, 0
+    while m := _MD_LINK_RE.search(text, scan):
+        scan = m.end(1)
+        if not m.group(2):
+            continue
+        start = m.start(2)
+        if start >= end:  # else inside the run of characters that was just read
+            end = _URL_END_RE.search(text, start).start()
+        if text[end:end + 1] == ")":
+            parts += text[pos:m.start()], render(m.group(1), text[start:end])
+            pos = scan = end + 1
+    return "".join(parts) + text[pos:]
 
 
 def markdown_to_slack(text: str) -> str:
@@ -78,9 +94,7 @@ def markdown_to_slack(text: str) -> str:
     if not text:
         return ""
     # Links: [label](url) -> <url|label>
-    text = _MD_LINK_RE.sub(
-        lambda m: f"<{m.group(2)}|{m.group(1)}>" if m.group(2) else m.group(0), text
-    )
+    text = _render_links(text, lambda label, url: f"<{url}|{label}>")
     # Bold: **x** -> *x* (do before single-asterisk handling is unnecessary here)
     text = _MD_BOLD_RE.sub(lambda m: f"*{m.group(1)}*", text)
     # Headings: "# Title" -> "*Title*" (Slack has no headings)
@@ -135,7 +149,7 @@ def strip_markdown(text: str) -> str:
     """
     if not text:
         return ""
-    text = _MD_LINK_RE.sub(lambda m: m.group(1) if m.group(2) else m.group(0), text)
+    text = _render_links(text, lambda label, url: label)
     text = _STRIP_HEADING_RE.sub("", text)
     text = _STRIP_CODE_RE.sub(r"\1", text)
     text = _unwrap_emphasis(text, _BOLD_OPEN_RE)

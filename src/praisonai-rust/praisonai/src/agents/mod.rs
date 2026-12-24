@@ -29,6 +29,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -46,6 +47,20 @@ fn needs_await<T>(method: &str) -> Result<T> {
     Err(Error::unsupported(format!(
         "{method} cannot wait for the network; use {method}_async(..).await"
     )))
+}
+
+/// The LLM settings of an agent that wants one short answer.
+///
+/// `chosen` is the temperature that the user set, if any, and `usual` that of the
+/// agent. Claude takes none, and its provider refuses one rather than drop it, so
+/// there the usual one is left out. A temperature also keeps `gpt-6-luna` from
+/// reasoning, which could use up the small token limits of these agents.
+pub(crate) fn short_answer(model: &str, chosen: Option<f32>, usual: f32) -> LlmConfig {
+    let config = LlmConfig::new(model);
+    match chosen.or(llm::takes_temperature(&config).then_some(usual)) {
+        Some(temperature) => config.temperature(temperature),
+        None => config,
+    }
 }
 
 /// `Debug` for a config, without the API key and credentials in the URL.
@@ -1149,10 +1164,11 @@ impl CodeAgent {
 
     /// Write code for a description. Returns the code alone, without markdown.
     ///
-    /// Calls `model` at `OPENAI_BASE_URL` with `OPENAI_API_KEY`. Use
+    /// The name of the model picks the API and the key, as with
+    /// [`provider_for`](crate::llm::provider_for). Use
     /// [`generate_with`](Self::generate_with) for any other provider.
     pub async fn generate_async(&self, description: &str) -> Result<String> {
-        self.generate_with(&self.provider(), description).await
+        self.generate_with(&*self.provider(), description).await
     }
 
     /// [`generate_async`](Self::generate_async) with a given provider.
@@ -1197,7 +1213,7 @@ impl CodeAgent {
     /// Review code for bugs, security, performance and style, with the same
     /// provider as [`generate_async`](Self::generate_async).
     pub async fn review_async(&self, code: &str) -> Result<String> {
-        self.review_with(&self.provider(), code).await
+        self.review_with(&*self.provider(), code).await
     }
 
     /// [`review_async`](Self::review_async) with a given provider.
@@ -1221,8 +1237,8 @@ impl CodeAgent {
         instructions
     }
 
-    fn provider(&self) -> OpenAiProvider {
-        OpenAiProvider::new(LlmConfig::new(&self.model))
+    fn provider(&self) -> Arc<dyn LlmProvider> {
+        llm::provider_for(LlmConfig::new(&self.model))
     }
 }
 
@@ -1426,7 +1442,9 @@ impl VisionAgent {
             config.timeout,
         )?;
         // The usual chat request, which knows the parameters of each model,
-        // with the images added: a `Message` holds text only.
+        // with the images added: a `Message` holds text only. So this is always
+        // Chat Completions. What that API cannot do is reasoning beside tools,
+        // and there are none here.
         let chat = LlmConfig::new(endpoint.model(&self.model)?).max_tokens(config.max_tokens);
         let mut body = OpenAiProvider::new(chat).build_request_body(&[Message::user("")], None);
         let mut content = vec![json!({"type": "text", "text": prompt})];
@@ -1852,6 +1870,91 @@ impl RealtimeAgentBuilder {
 // TESTS
 // =============================================================================
 
+/// Which API an agent asks when nobody gives it a provider. That depends on the
+/// environment, so every case runs in a process of its own.
+#[cfg(test)]
+pub(crate) mod routing {
+    use super::*;
+    use crate::llm::test_server::{Reply, TestServer};
+
+    /// Set in those processes, to the model to use.
+    const MODEL: &str = "ROUTING_TEST_MODEL";
+
+    /// Run `ask` with a model for each API and check where its requests go.
+    /// Every request is answered with `answer`. Returns the bodies for further
+    /// checks, or `None` in the processes that only ask.
+    ///
+    /// `test` is the full name of the calling test. The base URLs are plain http
+    /// and the server is the proxy, so it sees requests for any host.
+    pub(crate) async fn bodies<F: std::future::Future<Output = ()>>(
+        test: &str,
+        answer: &str,
+        ask: impl FnOnce(String) -> F,
+    ) -> Option<Vec<Value>> {
+        if let Ok(model) = std::env::var(MODEL) {
+            ask(model).await;
+            return None;
+        }
+        let text = |kind: &str| json!([{"type": kind, "text": answer}]);
+        let responses = json!({"status": "completed", "output": [{
+            "type": "message", "role": "assistant", "content": text("output_text"),
+        }]});
+        let messages = json!({"content": text("text"), "stop_reason": "end_turn"});
+        let chat = json!({"choices": [
+            {"message": {"content": answer}, "finish_reason": "stop"},
+        ]});
+        let claude = "anthropic/claude-sonnet-5-6";
+        let mut bodies = Vec::new();
+        for (model, variable, base_url, path, reply) in [
+            ("gpt-6-luna", "OPENAI_BASE_URL", "http://api.openai.com/v1", "/responses", responses),
+            (claude, "ANTHROPIC_BASE_URL", "http://api.anthropic.com/v1", "/messages", messages),
+            ("gpt-6-luna", "OPENAI_BASE_URL", "http://gateway.test/v1", "/chat/completions", chat),
+        ] {
+            let server = TestServer::start([reply.clone(), reply].map(Reply::json)).await;
+            let proxy = server.base_url.trim_end_matches("/v1");
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", test]).env(MODEL, model);
+            for name in ["OPENAI_BASE_URL", "OPENAI_API_BASE", "NO_PROXY", "no_proxy"] {
+                child.env_remove(name);
+            }
+            // https as well, so that a wrong route cannot leave this machine.
+            for name in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+                child.env(name, proxy);
+            }
+            child.env("OPENAI_API_KEY", "test").env("ANTHROPIC_API_KEY", "test");
+            let output = child.env(variable, base_url).output().await.unwrap();
+            let shown = String::from_utf8_lossy(&output.stdout);
+            // A name that matches no test succeeds too.
+            let passed = output.status.success() && shown.contains("1 passed");
+            assert!(passed, "{model} at {base_url}: {shown}");
+
+            let expected = format!("post {base_url}{path} ");
+            let mut requests = server.requests();
+            assert!(!requests.is_empty(), "{model} at {base_url}");
+            for request in requests.drain(..) {
+                assert!(request.head.starts_with(&expected), "{}", request.head);
+                bodies.push(request.body);
+            }
+        }
+        Some(bodies)
+    }
+
+    /// Check the [`bodies`] of agents that ask in turn, with their usual
+    /// temperatures.
+    pub(crate) fn fit_a_short_answer(bodies: &[Value], usual: &[f32]) {
+        for (body, &usual) in bodies.iter().zip(usual.iter().cycle()) {
+            let is_luna = body["model"] == "gpt-6-luna";
+            let temperature = body.get("temperature").and_then(Value::as_f64);
+            assert_eq!(temperature.map(|t| t as f32), is_luna.then_some(usual), "{body}");
+            if is_luna {
+                // Else it can spend the whole token limit on reasoning.
+                let effort = body.get("reasoning_effort").unwrap_or(&body["reasoning"]["effort"]);
+                assert_eq!(effort, "none", "{body}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1965,6 +2068,17 @@ mod tests {
         assert_eq!(CodeAgent::default().model, "gpt-6-luna");
         let built = CodeAgent::new().build().unwrap();
         assert_eq!(built.model, "gpt-6-luna");
+    }
+
+    #[tokio::test]
+    async fn the_code_agent_asks_the_api_of_its_model() {
+        let test = "agents::tests::the_code_agent_asks_the_api_of_its_model";
+        routing::bodies(test, "x = 1", |model| async {
+            let agent = CodeAgent::new().model(model).build().unwrap();
+            assert_eq!(agent.generate_async("one").await.unwrap(), "x = 1");
+            assert_eq!(agent.review_async("x = 1").await.unwrap(), "x = 1");
+        })
+        .await;
     }
 
     #[test]

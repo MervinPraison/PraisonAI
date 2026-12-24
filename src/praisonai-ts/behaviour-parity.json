@@ -11,6 +11,11 @@
       "surface": "Agent"
     },
     {
+      "file": "src/praisonai-ts/src/agent/features/knowledge-input.ts",
+      "option": "knowledge",
+      "surface": "Agent"
+    },
+    {
       "file": "src/praisonai-ts/src/agent/simple.ts",
       "option": "knowledge",
       "surface": "Agent"
@@ -34,11 +39,6 @@
       "file": "src/praisonai-ts/src/agent/simple.ts",
       "option": "web",
       "surface": "Agent"
-    },
-    {
-      "file": "src/praisonai-ts/src/agent/simple.ts",
-      "option": "attachments",
-      "surface": "Agent.chat"
     },
     {
       "file": "src/praisonai-ts/src/agent/simple.ts",
@@ -81,9 +81,14 @@
       "surface": "ChromaMemory"
     },
     {
-      "file": "src/praisonai-ts/src/agent/types.ts",
-      "option": "guardrails",
-      "surface": "Task"
+      "file": "src/praisonai-ts/src/agent/video.ts",
+      "option": "video.transcribeAudio",
+      "surface": "VideoAgent"
+    },
+    {
+      "file": "src/praisonai-ts/src/agent/vision.ts",
+      "option": "vision.detail",
+      "surface": "VisionAgent"
     }
   ],
   "surfaces": {

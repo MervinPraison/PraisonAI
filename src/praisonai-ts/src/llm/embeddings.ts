@@ -7,20 +7,26 @@
 
 import type { EmbeddingProvider } from '../knowledge/rag';
 import { isAISDKAvailable, getPreferredBackend } from './backend-resolver';
+import { getEnv } from './openaiClientOptions';
+import { checkModelRequest } from '../model-harness/guard';
 
 export interface EmbeddingOptions {
   /** Model to use for embeddings (default: text-embedding-3-small) */
   model?: string;
   /**
    * Requested output dimensions. Forwarded to the provider (OpenAI
-   * `dimensions`, AI SDK `providerOptions.openai.dimensions`) for models that
-   * support truncation. Omit to use the model default; passing a value an
+   * `dimensions`, Google `outputDimensionality`) for models that support
+   * truncation. Omit to use the model default; passing a value an
    * unsupported model ignores is the provider's error to raise, not something
    * this layer silently drops.
    */
   dimensions?: number;
   /** Provider to use (default: openai) */
   provider?: string;
+  /** API key (default: the provider's environment variable) */
+  apiKey?: string;
+  /** Address of the embedding API (default: the provider's own) */
+  baseUrl?: string;
   /** Maximum retries (default: 2) */
   maxRetries?: number;
   /** Abort signal for cancellation */
@@ -49,7 +55,7 @@ export interface EmbeddingBatchResult {
 const DEFAULT_EMBEDDING_MODELS: Record<string, string> = {
   openai: 'text-embedding-3-small',
   anthropic: 'voyage-3', // Anthropic uses Voyage for embeddings
-  google: 'text-embedding-004',
+  google: 'gemini-embedding-2',
   cohere: 'embed-english-v3.0',
 };
 
@@ -57,7 +63,8 @@ const DEFAULT_EMBEDDING_MODELS: Record<string, string> = {
  * Get the default embedding model for a provider
  */
 export function getDefaultEmbeddingModel(provider: string = 'openai'): string {
-  return DEFAULT_EMBEDDING_MODELS[provider.toLowerCase()] || DEFAULT_EMBEDDING_MODELS.openai;
+  const id = provider.toLowerCase();
+  return DEFAULT_EMBEDDING_MODELS[AI_SDK_EMBEDDING_PROVIDERS[id] ?? id] || DEFAULT_EMBEDDING_MODELS.openai;
 }
 
 /**
@@ -85,15 +92,67 @@ export function parseEmbeddingModel(model: string): { provider: string; model: s
 }
 
 /**
+ * The model to use. A name without a prefix belongs to `options.provider`, when
+ * we know it, and gets that prefix if the name alone would say otherwise.
+ * Throws when an apiKey for that provider would go to another one.
+ */
+export function resolveEmbeddingModel(options: EmbeddingOptions): string {
+  const named = options.provider?.toLowerCase() ?? '';
+  const known = AI_SDK_EMBEDDING_PROVIDERS[named];
+  let model = options.model || getDefaultEmbeddingModel(known ?? options.provider);
+  if (known && !model.includes('/') && parseEmbeddingModel(model).provider !== known) model = `${known}/${model}`;
+
+  const { provider } = parseEmbeddingModel(model);
+  if (named && options.apiKey && !options.baseUrl && (known ?? named) !== (AI_SDK_EMBEDDING_PROVIDERS[provider] ?? provider)) {
+    throw new Error(
+      `The apiKey for provider '${options.provider}' was not sent: embedding model '${model}' goes to '${provider}'. ` +
+      `If '${options.provider}' is OpenAI-compatible, pass its baseUrl.`
+    );
+  }
+  return model;
+}
+
+/**
+ * Why the native client may not serve this call, if so. It speaks OpenAI's
+ * format and defaults to OpenAI's address and key, so a key or address given
+ * for another vendor must not be mixed with those, and another vendor's model
+ * goes there only when OPENAI_BASE_URL names a gateway that may have it.
+ */
+function nativeRefusal(model: string, backend: string, { apiKey, baseUrl }: EmbeddingOptions): Error | undefined {
+  const { provider } = parseEmbeddingModel(model);
+  const known = AI_SDK_EMBEDDING_PROVIDERS[provider];
+  if (known === 'openai') return undefined;
+  if (!apiKey && !baseUrl && (!known || getEnv('OPENAI_BASE_URL'))) return undefined;
+  if (baseUrl && (!known || backend === 'native')) return undefined;
+  return new Error(known
+    ? `The built-in embedding client does not support provider '${provider}'. Use the AI SDK: npm install ai @ai-sdk/${known}`
+    : `The built-in embedding client cannot use an apiKey for provider '${provider}'. ` +
+      `If the service is OpenAI-compatible, pass its baseUrl.`
+  );
+}
+
+/**
+ * The key for a client that would otherwise read OPENAI_API_KEY. That key is
+ * not for the server of another provider the call names, and a local one may
+ * need none.
+ */
+function openAIClientKey({ apiKey, baseUrl, provider }: EmbeddingOptions, modelProvider: string): string | undefined {
+  const vendor = AI_SDK_EMBEDDING_PROVIDERS[modelProvider] ?? 'openai';
+  const other = vendor !== 'openai' || (provider && AI_SDK_EMBEDDING_PROVIDERS[provider.toLowerCase()] !== 'openai');
+  return !apiKey && baseUrl && other ? 'not-needed' : apiKey;
+}
+
+/**
  * Embed a single text using AI SDK (preferred) or native provider
  */
 export async function embed(
   text: string,
   options: EmbeddingOptions = {}
 ): Promise<EmbeddingResult> {
-  const modelString = options.model || getDefaultEmbeddingModel(options.provider);
-  const { provider } = parseEmbeddingModel(modelString);
+  const modelString = resolveEmbeddingModel(options);
+  checkModelRequest(modelString);
   const preferredBackend = options.backend || getPreferredBackend();
+  const refusal = nativeRefusal(modelString, preferredBackend, options);
   
   // Try AI SDK first
   if (preferredBackend === 'ai-sdk' || preferredBackend === 'auto') {
@@ -103,7 +162,7 @@ export async function embed(
       try {
         return await embedWithAISDK(text, modelString, options);
       } catch (error: any) {
-        if (preferredBackend === 'ai-sdk' || options.abortSignal?.aborted) {
+        if (preferredBackend === 'ai-sdk' || options.abortSignal?.aborted || refusal) {
           throw error;
         }
         // Fall through to native
@@ -112,6 +171,7 @@ export async function embed(
   }
   
   // Fall back to native OpenAI
+  if (refusal) throw refusal;
   return await embedWithNative(text, modelString, options);
 }
 
@@ -126,8 +186,10 @@ export async function embedMany(
     return { embeddings: [] };
   }
   
-  const modelString = options.model || getDefaultEmbeddingModel(options.provider);
+  const modelString = resolveEmbeddingModel(options);
+  checkModelRequest(modelString);
   const preferredBackend = options.backend || getPreferredBackend();
+  const refusal = nativeRefusal(modelString, preferredBackend, options);
   
   // Try AI SDK first
   if (preferredBackend === 'ai-sdk' || preferredBackend === 'auto') {
@@ -137,7 +199,7 @@ export async function embedMany(
       try {
         return await embedManyWithAISDK(texts, modelString, options);
       } catch (error: any) {
-        if (preferredBackend === 'ai-sdk' || options.abortSignal?.aborted) {
+        if (preferredBackend === 'ai-sdk' || options.abortSignal?.aborted || refusal) {
           throw error;
         }
         // Fall through to native
@@ -146,6 +208,7 @@ export async function embedMany(
   }
   
   // Fall back to native OpenAI
+  if (refusal) throw refusal;
   return await embedManyWithNative(texts, modelString, options);
 }
 
@@ -160,10 +223,10 @@ async function embedWithAISDK(
   const { provider, model: modelId } = parseEmbeddingModel(model);
   
   // Dynamic import AI SDK
-  const ai = await import('ai');
+  const ai = await import(/* turbopackOptional: true */ 'ai');
   
   // Get the embedding model from the appropriate provider
-  const embeddingModel = await getAISDKEmbeddingModel(provider, modelId);
+  const embeddingModel = await getAISDKEmbeddingModel(provider, modelId, options);
   
   const result = await ai.embed({
     model: embeddingModel,
@@ -191,10 +254,10 @@ async function embedManyWithAISDK(
   const { provider, model: modelId } = parseEmbeddingModel(model);
   
   // Dynamic import AI SDK
-  const ai = await import('ai');
+  const ai = await import(/* turbopackOptional: true */ 'ai');
   
   // Get the embedding model from the appropriate provider
-  const embeddingModel = await getAISDKEmbeddingModel(provider, modelId);
+  const embeddingModel = await getAISDKEmbeddingModel(provider, modelId, options);
   
   const result = await ai.embedMany({
     model: embeddingModel,
@@ -226,7 +289,7 @@ const AI_SDK_EMBEDDING_PROVIDERS: Record<string, string> = {
 /**
  * Build the AI SDK `providerOptions` fragment that carries a requested
  * embedding dimension, or `{}` when none was requested. Only providers whose
- * models support dimension truncation (currently OpenAI) receive it; for the
+ * models support dimension truncation (OpenAI and Google) receive it; for the
  * rest the request is left off so the provider uses its native size.
  */
 function providerDimensionsOption(
@@ -236,10 +299,11 @@ function providerDimensionsOption(
   if (dimensions === undefined) {
     return {};
   }
-  if (provider === 'openai') {
-    return { providerOptions: { openai: { dimensions } } };
+  switch (AI_SDK_EMBEDDING_PROVIDERS[provider]) {
+    case 'openai': return { providerOptions: { openai: { dimensions } } };
+    case 'google': return { providerOptions: { google: { outputDimensionality: dimensions } } };
+    default: return {};
   }
-  return {};
 }
 
 /**
@@ -272,7 +336,11 @@ function providerDimensionsOption(
  * map) -- an environment where the CHAT path could never load a provider
  * either, because it has always gone through this same registry.
  */
-async function getAISDKEmbeddingModel(provider: string, modelId: string): Promise<any> {
+async function getAISDKEmbeddingModel(
+  provider: string,
+  modelId: string,
+  options: EmbeddingOptions
+): Promise<any> {
   const resolved = AI_SDK_EMBEDDING_PROVIDERS[provider.toLowerCase()];
   if (!resolved) {
     throw new Error(
@@ -282,9 +350,14 @@ async function getAISDKEmbeddingModel(provider: string, modelId: string): Promis
   }
 
   const { createAISDKProvider } = await import('./providers/ai-sdk/provider-map');
+  const { baseUrl } = options;
+  const apiKey = resolved === 'openai' ? openAIClientKey(options, resolved) : options.apiKey;
   let sdkProvider: any;
   try {
-    sdkProvider = await createAISDKProvider(resolved, {});
+    sdkProvider = await createAISDKProvider(resolved, {
+      ...(apiKey ? { apiKey } : {}),
+      ...(baseUrl ? { baseURL: baseUrl } : {}),
+    });
   } catch (error: unknown) {
     // Preserved verbatim: cohere is the one provider praisonai-ts does not
     // itself depend on, and "not installed" is actionable where the registry's
@@ -308,6 +381,15 @@ async function getAISDKEmbeddingModel(provider: string, modelId: string): Promis
   return factory.call(sdkProvider, modelId);
 }
 
+async function createNativeClient(options: EmbeddingOptions, provider: string) {
+  const OpenAI = (await import('openai')).default;
+  const { buildOpenAIClientOptions, resolveOpenAIApiKey } = await import('./openaiClientOptions');
+  return new OpenAI(buildOpenAIClientOptions({
+    apiKey: resolveOpenAIApiKey(openAIClientKey(options, provider), options.baseUrl),
+    baseURL: options.baseUrl,
+  }));
+}
+
 /**
  * Embed using native OpenAI client
  */
@@ -316,11 +398,9 @@ async function embedWithNative(
   model: string,
   options: EmbeddingOptions
 ): Promise<EmbeddingResult> {
-  const { model: modelId } = parseEmbeddingModel(model);
+  const { model: modelId, provider } = parseEmbeddingModel(model);
   
-  const OpenAI = (await import('openai')).default;
-  const { buildOpenAIClientOptions } = await import('./openaiClientOptions');
-  const client = new OpenAI(buildOpenAIClientOptions());
+  const client = await createNativeClient(options, provider);
   
   const response = await client.embeddings.create({
     model: modelId,
@@ -346,11 +426,9 @@ async function embedManyWithNative(
   model: string,
   options: EmbeddingOptions
 ): Promise<EmbeddingBatchResult> {
-  const { model: modelId } = parseEmbeddingModel(model);
+  const { model: modelId, provider } = parseEmbeddingModel(model);
   
-  const OpenAI = (await import('openai')).default;
-  const { buildOpenAIClientOptions } = await import('./openaiClientOptions');
-  const client = new OpenAI(buildOpenAIClientOptions());
+  const client = await createNativeClient(options, provider);
   
   const response = await client.embeddings.create({
     model: modelId,

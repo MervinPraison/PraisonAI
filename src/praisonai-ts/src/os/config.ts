@@ -60,6 +60,13 @@ export interface AgentOSConfig {
     /** Additional metadata for the app */
     metadata?: Record<string, any>;
 
+    /**
+     * Conversations (one per agent and `session_id`) kept in memory (default: 1000).
+     * Above that the least recently used one is dropped; an agent with a `db`
+     * loads it back from there, any other starts that conversation afresh.
+     */
+    maxSessions?: number;
+
     /** Optional API key for route protection (or set PRAISONAI_AGENTOS_API_KEY) */
     apiKey?: string;
 }
@@ -80,6 +87,7 @@ export const DEFAULT_AGENTOS_CONFIG: Required<Omit<AgentOSConfig, 'metadata'>> &
     logLevel: 'info',
     workers: 1,
     timeout: 60,
+    maxSessions: 1000,
     apiKey: '',
     metadata: {},
 };
@@ -96,6 +104,7 @@ export function mergeConfig(userConfig?: AgentOSConfig): Required<Omit<AgentOSCo
     const merged = {
         ...DEFAULT_AGENTOS_CONFIG,
         ...userConfig,
+        maxSessions: userConfig?.maxSessions ?? DEFAULT_AGENTOS_CONFIG.maxSessions,
         apiKey,
         metadata: {
             ...DEFAULT_AGENTOS_CONFIG.metadata,

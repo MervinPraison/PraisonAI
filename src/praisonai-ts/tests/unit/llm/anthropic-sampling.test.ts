@@ -47,6 +47,20 @@ describe('AnthropicProvider sampling parameter guard', () => {
     expect(anthropicRejectsSamplingParams('claude-3-5-sonnet-20241022')).toBe(false);
   });
 
+  it.each([
+    'claude-haiku-5-5', 'claude-fable-5', 'claude-fable-5-2', 'claude-mythos-5-2',
+    'claude-opus-5-6', 'claude-opus-4-7', 'anthropic/claude-opus-4-8', 'claude-opus-4-8-20260401',
+  ])('knows that %s rejects sampling parameters', (model) => {
+    expect(anthropicRejectsSamplingParams(model)).toBe(true);
+  });
+
+  it.each([
+    'claude-opus-4-6', 'claude-sonnet-4-6', 'claude-opus-4-1-20250805',
+    'claude-opus-4-20250514', 'claude-3-haiku-20240307', 'claude-instant-1.2', 'gpt-5-mini',
+  ])('knows that %s takes sampling parameters', (model) => {
+    expect(anthropicRejectsSamplingParams(model)).toBe(false);
+  });
+
   it('omits temperature, top_p, and top_k for claude-sonnet-5-5 across generateText, streamText, and generateObject', async () => {
     const bodies: any[] = [];
     jest.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
