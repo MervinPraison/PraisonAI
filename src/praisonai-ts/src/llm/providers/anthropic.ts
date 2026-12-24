@@ -20,18 +20,20 @@ import { getEnv } from '../openaiClientOptions';
 import { cutObjectError, readStreamChunk, untilFinished } from '../answer-outcome';
 import { readEventData } from '../sse';
 
-const CLAUDE_NO_SAMPLING_RE = /^claude-(?:(?:sonnet|opus)-)?5(?:$|[.-])/i;
+/** Major and minor version of a Claude model id; a date after them is not a version. */
+const CLAUDE_VERSION_RE = /^claude-(?:[a-z]+-)?(\d+)(?:[.-](\d{1,2})(?!\d))?/i;
 
 function bareAnthropicModel(model: string): string {
   return model.split('/').pop() ?? model;
 }
 
 /**
- * Claude 5 models (e.g. `claude-sonnet-5-5`, `claude-opus-5-5`) reject
- * sampling parameters (`temperature`, `top_p`, `top_k`).
+ * Claude models from 4.7 on, of every family (e.g. `claude-opus-4-8`,
+ * `claude-haiku-5-5`), reject sampling parameters (`temperature`, `top_p`, `top_k`).
  */
 export function anthropicRejectsSamplingParams(model: string): boolean {
-  return CLAUDE_NO_SAMPLING_RE.test(bareAnthropicModel(model));
+  const [, major, minor = 0] = CLAUDE_VERSION_RE.exec(bareAnthropicModel(model)) ?? [];
+  return Number(major) > 4 || (Number(major) === 4 && Number(minor) >= 7);
 }
 
 /** HTTP status for an error sent inside a stream, so it reads like any other API error. */
@@ -155,6 +157,7 @@ export class AnthropicProvider extends BaseProvider {
               system: systemPrompt,
               messages: self.formatMessages(messages),
               ...self.samplingParams(options),
+              stop_sequences: options.stop,
               tools: options.tools ? self.formatTools(options.tools) : undefined,
               stream: true,
             }),
@@ -324,8 +327,10 @@ export class AnthropicProvider extends BaseProvider {
     if (anthropicRejectsSamplingParams(this.modelId)) {
       return {};
     }
+    // Claude takes temperature or top_p, so a given top_p replaces the default temperature.
+    const temperature = options.temperature ?? (options.topP === undefined ? 0.7 : undefined);
     return {
-      temperature: options.temperature ?? 0.7,
+      ...(temperature !== undefined ? { temperature } : {}),
       ...(options.topP !== undefined ? { top_p: options.topP } : {}),
       ...(options.topK !== undefined ? { top_k: options.topK } : {}),
     };
@@ -340,19 +345,18 @@ export class AnthropicProvider extends BaseProvider {
 
   protected formatMessages(messages: Message[]): AnthropicMessage[] {
     const result: AnthropicMessage[] = [];
+    let previousRole: Message['role'] | undefined;
     
     for (const msg of messages) {
       if (msg.role === 'system') continue; // Handled separately
       
       if (msg.role === 'tool') {
-        // Tool results need to be part of user message in Anthropic
-        result.push({
-          role: 'user',
-          content: [{
-            type: 'tool_result',
-            tool_use_id: msg.tool_call_id || '',
-            content: msg.content || '',
-          }],
+        // Claude takes the results of parallel calls together, in one user message.
+        if (previousRole !== 'tool') result.push({ role: 'user', content: [] });
+        (result[result.length - 1].content as any[]).push({
+          type: 'tool_result',
+          tool_use_id: msg.tool_call_id || '',
+          content: msg.content || '',
         });
       } else if (msg.role === 'assistant' && msg.tool_calls) {
         const content: any[] = [];
@@ -381,6 +385,7 @@ export class AnthropicProvider extends BaseProvider {
             : msg.content || '',
         });
       }
+      previousRole = msg.role;
     }
     
     return result;

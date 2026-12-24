@@ -10,15 +10,15 @@ import type { AddressInfo } from 'node:net';
 import { embed, embedMany } from '../../../src/llm/embeddings';
 import * as root from '../../../src';
 
-interface Server { url: string; requests: http.IncomingMessage[]; status: number; close: () => Promise<unknown> }
+interface Server { url: string; requests: Array<http.IncomingMessage & { body?: any }>; status: number; close: () => Promise<unknown> }
 
 async function start(): Promise<Server> {
   const server = http.createServer((req, res) => {
     let raw = '';
     req.on('data', (chunk) => (raw += chunk));
     req.on('end', () => {
-      self.requests.push(req);
       const body = JSON.parse(raw);
+      self.requests.push(Object.assign(req, { body }));
       res.writeHead(self.status, { 'content-type': 'application/json' });
       if (self.status !== 200) return res.end('{"error":{"message":"refused"}}');
       if (req.url!.includes(':embedContent')) return res.end('{"embedding":{"values":[1,2]}}');
@@ -86,6 +86,14 @@ describe('embedding apiKey and baseUrl', () => {
     expect(named.requests).toHaveLength(1);
     expect(named.requests[0].url).toContain('gemini-embedding-2:embedContent');
     expect(named.requests[0].headers['x-goog-api-key']).toBe('my-key');
+  });
+
+  it.each([
+    ['google/gemini-embedding-2', 'outputDimensionality'],
+    ['oai/text-embedding-3-small', 'dimensions'],
+  ])('sends the size asked for to %s', async (model, field) => {
+    await embed('a', { model, dimensions: 256, backend: 'ai-sdk', ...given() });
+    expect(named.requests[0].body[field]).toBe(256);
   });
 
   it('reports the model that was asked, also for a provider alias', async () => {

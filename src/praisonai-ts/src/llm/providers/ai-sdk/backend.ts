@@ -31,6 +31,7 @@ import { timerDelay } from '../../../utils/timers';
 import { parseModelString, createAISDKProvider, validateProviderApiKey, getMissingApiKeyMessage } from './provider-map';
 import { toAISDKPrompt, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage } from './adapter';
 import { getAISDKVersion } from './version';
+import { anthropicRejectsSamplingParams } from '../anthropic';
 import { isOpenAIHost } from '../../openaiClientOptions';
 import { checkModelRequest } from '../../../model-harness/guard';
 import {
@@ -106,7 +107,6 @@ async function applyAISDKPrompt(
 const stripModelPrefix = (modelId: string): string => modelId.split('/').pop() ?? modelId;
 const isOpenAIGpt6Luna = (modelId: string): boolean => /^gpt-6-luna(?:$|-)/i.test(stripModelPrefix(modelId));
 const isOpenAIReasoning = (modelId: string): boolean => /^(gpt-5|gpt-6|o1|o3|o4)(?:$|[.-])/i.test(stripModelPrefix(modelId));
-const isAnthropicNoSampling = (modelId: string): boolean => /^claude-(?:sonnet-5|opus-5|5)(?:$|-)/i.test(stripModelPrefix(modelId));
 
 function mergeOpenAIProviderOptions(
   callOptions: Record<string, unknown>,
@@ -118,10 +118,10 @@ function mergeOpenAIProviderOptions(
 
 /**
  * Apply model-specific call option compatibility for Vercel AI SDK providers
- * (Anthropic 5.x sampling rejection, OpenAI gpt-6-luna / reasoning models).
+ * (Claude 4.7+ sampling rejection, OpenAI gpt-6-luna / reasoning models).
  */
 function applyModelCompatCallOptions(callOptions: Record<string, unknown>, modelId: string): void {
-  if (isAnthropicNoSampling(modelId)) {
+  if (anthropicRejectsSamplingParams(modelId)) {
     delete callOptions.temperature;
     delete callOptions.topP;
     delete callOptions.topK;
@@ -559,8 +559,9 @@ export function createAISDKBackend(
   return new AISDKBackend(modelString, config);
 }
 
-const cancelledError = (cause: unknown): AISDKError =>
-  new AISDKError('Request cancelled by caller', 'CANCELLED', false, cause);
+/** Named as fetch names it, like a cancelled request on every other path. */
+const cancelledError = (cause: unknown): AISDKError => Object.assign(
+  new AISDKError('Request cancelled by caller', 'CANCELLED', false, cause), { name: 'AbortError' });
 
 const failedAnswerError = (partialText = ''): AISDKError =>
   withPartialText(
