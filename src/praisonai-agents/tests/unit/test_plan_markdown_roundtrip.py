@@ -110,7 +110,7 @@ def test_storage_round_trip_keeps_multi_line_step_descriptions(tmp_path):
     storage = PlanStorage(base_path=str(tmp_path))
     plan = Plan(name="N", steps=[
         PlanStep(
-            id="a", description="Do A\n1. sub detail\n\n  - Agent: nobody\n## Steps\n2. more",
+            id="a", description="Do A\n1. sub detail\n\n  - Agent: nobody\n- ID: example\n## Steps\n2. more",
             agent="Dev",
         ),
         PlanStep(id="b", description="Do B", dependencies=["a"]),

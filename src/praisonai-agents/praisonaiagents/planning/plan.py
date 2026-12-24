@@ -289,8 +289,9 @@ class Plan:
                 details[-1].append(line)
 
         for step, lines in zip(steps, details):
-            # Whatever to_markdown wrote above the ID continues the description.
-            id_at = next((i for i, line in enumerate(lines) if line.startswith("   - ID: ")), None)
+            # Whatever to_markdown wrote above the ID continues the description,
+            # even a line that looks like an ID, so the last one counts.
+            id_at = max((i for i, line in enumerate(lines) if line.startswith("   - ID: ")), default=None)
             if id_at is not None:
                 step.id = lines[id_at][len("   - ID: "):].strip()
                 has_ids = True
