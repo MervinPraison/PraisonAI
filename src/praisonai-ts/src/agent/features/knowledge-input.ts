@@ -70,7 +70,7 @@ export function resolveKnowledgeInput(knowledge: unknown): ResolvedKnowledge | u
 
 function hitText(hit: any): string {
   if (typeof hit === 'string') return hit;
-  const text = hit?.text ?? hit?.memory ?? hit?.content ?? hit?.document?.content;
+  const text = hit?.text ?? hit?.memory ?? hit?.content ?? hit?.excerpt ?? hit?.document?.content;
   return typeof text === 'string' ? text : '';
 }
 
