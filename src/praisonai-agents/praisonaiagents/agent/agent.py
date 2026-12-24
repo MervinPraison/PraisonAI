@@ -4256,7 +4256,9 @@ Summary:"""
                     )) or AutonomyResult(
                         success=False,
                         output=str(e),
-                        completion_reason="error",
+                        completion_reason="interrupted" if (
+                            isinstance(e, InterruptedError) and interrupt.is_set()
+                        ) else "error",
                         iterations=iterations,
                         stage=stage,
                         actions=actions_taken,

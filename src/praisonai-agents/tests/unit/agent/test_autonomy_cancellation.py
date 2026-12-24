@@ -87,6 +87,35 @@ def test_task_cancel_raises_cancelled_error(slow_stub):
         asyncio.run(go())
 
 
+@pytest.mark.parametrize("raises", [False, True])
+def test_astart_cancel_token_stops_the_iterative_loop(raises, monkeypatch):
+    """The loop and the turns that it starts both see the caller's token."""
+    from praisonaiagents.agent.interrupt import InterruptController
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
+    agent = Agent(
+        name="c", instructions="hi", model="gpt-4o-mini", output="silent",
+        autonomy={"mode": "iterative", "max_iterations": 5, "completion_promise": "DONE"},
+    )
+    token = InterruptController()
+    seen = []
+
+    async def achat(prompt, **kwargs):
+        token.request("stop")
+        turn = agent._turn_cancel_token(agent.interrupt_controller, explicit=False)
+        seen.append(turn is not None and turn.is_set())
+        if raises:
+            turn.check()
+        return f"step {len(seen)}"
+
+    monkeypatch.setattr(agent, "achat", achat)
+    result = asyncio.run(agent.astart("work", stream=True, cancel_token=token))
+    assert seen == [True]
+    assert result.completion_reason == "interrupted"
+    assert result.output.endswith(": stop")
+    assert result.success is False
+
+
 def test_sync_keyboard_interrupt_still_returns_result(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
     agent = _agent()
@@ -111,14 +140,16 @@ def test_start_status_thread_is_daemon(monkeypatch):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             # Thread drops _target after run(); record it now.
-            created.append((getattr(kwargs.get("target"), "__name__", None), self))
+            # The target itself, or what a copied context runs.
+            called = (kwargs.get("target"), *kwargs.get("args", ()))
+            created.append(([getattr(c, "__name__", None) for c in called], self))
 
     monkeypatch.setattr(threading, "Thread", _Recording)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
     agent = Agent(name="d", instructions="hi", llm="gpt-4o-mini")
     monkeypatch.setattr(agent, "chat", lambda prompt, **kwargs: "ok")
     assert agent.start("hi", stream=False) == "ok"
-    chat_threads = [t for name, t in created if name == "run_chat"]
+    chat_threads = [t for names, t in created if "run_chat" in names]
     assert chat_threads, "verbose TTY path did not start the chat thread"
     assert all(t.daemon for t in chat_threads)
 

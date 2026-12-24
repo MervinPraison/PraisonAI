@@ -2768,6 +2768,7 @@ class OpenAIClient:
         # Structured stop reason (unified with the sync/LiteLLM paths).
         _set_stop_reason("completed")
         _wrapup_injected = False
+        _answer_only = False
         from ._continuation import OutputContinuation, is_structured
         # Schema-enforced output cannot be continued as a text suffix.
         _continuation = OutputContinuation(False if is_structured(kwargs.get("response_format")) else output_continuation)
@@ -2966,7 +2967,7 @@ class OpenAIClient:
                     # Narrative display is optional - log for debugging
                     get_logger(__name__).debug(f"Narrative display failed: {e}")
             
-            if tool_calls and execute_tool_fn:
+            if tool_calls and execute_tool_fn and not _answer_only:
                 # G2: Second cancel check before dispatching tools so a /stop
                 # mid-iteration skips running them.
                 if _is_cancelled():
@@ -3163,6 +3164,11 @@ class OpenAIClient:
                 iteration_count += 1
                 if iteration_count >= max_iterations:
                     _set_stop_reason("max_steps")
+                    # The model has not seen these results: ask once more for an
+                    # answer, without tools (as LLM._finalise_on_limit does).
+                    _answer_only = True
+                    max_iterations += 1
+                    kwargs["tool_choice"] = "none"
             else:
                 # No tool calls, we're done -- unless the output-token limit cut
                 # the answer off, in which case ask the model to continue (bounded).

@@ -3602,6 +3602,7 @@ class ToolExecutionMixin:
             return None
         agent_name = getattr(self, "name", None)
         targets = [function_name]
+        run = {}
         if arguments:
             try:
                 from ..approval.utils import build_call_target, build_permission_target
@@ -3623,6 +3624,40 @@ class ToolExecutionMixin:
                     scoped_target = build_call_target(function_name, normalized_args)
                 if scoped_target and scoped_target != function_name:
                     targets.append(scoped_target)
+                if function_name == "execute_command" and isinstance(arguments, dict):
+                    # Judge the call ``ShellTools.execute_command`` will run:
+                    # names are cleaned and fold case in one pass over the raw
+                    # arguments, so the same one wins as in
+                    # ``_cast_arguments``; quotes, ``env`` and ``cwd`` resolve
+                    # through the executor's own helpers. ``acp_execute_command``
+                    # is not included: it resolves and contains cwd itself.
+                    from ..tools import shell_tools
+                    from ..permissions.command_parser import expand_nested_home
+                    call = {
+                        k.strip().rstrip('=').strip().lower(): v
+                        for k, v in arguments.items() if isinstance(k, str)
+                    }
+                    env = _coerce_value(call.get("env"), typing.Dict[str, str])
+                    env = run["env"] = {
+                        k: v for k, v in (env.items() if isinstance(env, dict) else ())
+                        if isinstance(k, str) and isinstance(v, str)
+                    }
+                    command, cwd = call.get("command"), call.get("cwd")
+                    if isinstance(command, str):
+                        command = shell_tools._strip_command_quotes(command)
+                        # A list such as PATH must not read as one path here.
+                        values = {
+                            k: v.replace("/", "") if shell_tools._is_path_list(v) else v
+                            for k, v in env.items()
+                        }
+                        command = shell_tools._expandvars(command, values).strip()
+                        run["also"] = [f"bash:{command}"]
+                        if "~" in command and env.get("HOME"):
+                            run["also"].append(f"bash:{expand_nested_home(command, env['HOME'])}")
+                    if cwd and isinstance(cwd, str):
+                        cwd = shell_tools._resolve_cwd(cwd, shell_tools._build_subprocess_env(env))
+                        # Follow symlinks before ``..``, as the OS does.
+                        run["cwd"] = os.path.realpath(cwd)
             except Exception as e:  # noqa: BLE001
                 logger.debug(
                     "could not build argument-scoped permission target for %s: %s",
@@ -3635,14 +3670,19 @@ class ToolExecutionMixin:
         from ..approval.utils import read_tool_paths
         is_read = read_tool_paths(function_name) is not None
         call = self._read_call("resolve_read_action", function_name, arguments) if is_read else None
-        # The one-time approvals of a read are used up when its paths are resolved.
-        preview = {} if call is None else {"consume": False}
-        for target in targets:
-            try:
-                if manager.is_denied(target, agent_name, **preview):
-                    return denied
-            except Exception as e:
-                logger.debug("permission manager is_denied failed for %s: %s", target, e)
+        if call is not None:  # its one-time approvals are used up when its paths are resolved
+            run["consume"] = False
+        try:
+            # A manager of another type may only have ``is_denied``.
+            judge = getattr(manager, "is_call_denied", None)
+            refused = judge(targets, agent_name, **run) if judge else any(
+                manager.is_denied(t, agent_name) for t in targets
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Permission check failed for %s, refusing it: %s", function_name, e)
+            refused = True
+        if refused:
+            return denied
         if call is not None:
             from ..permissions import PermissionAction
             resolve, paths, context = call
