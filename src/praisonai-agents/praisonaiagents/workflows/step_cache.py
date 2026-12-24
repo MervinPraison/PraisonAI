@@ -176,7 +176,9 @@ def _step_cache_keys(
     payload = {
         "step": _identify(step),
         "definition": _definition(step),
-        "previous": previous_output if isinstance(previous_output, str) else str(previous_output),
+        # A handler can distinguish an absent result from the literal "None".
+        # Tag it before deriving both keys so legacy lookup cannot alias them.
+        "previous": [type(previous_output).__name__, str(previous_output)],
         "input": input_text,
         # Tag each variable with its type so True and "True" (or 1 and "1") do
         # not collapse to the same key and serve one call's answer to another.
