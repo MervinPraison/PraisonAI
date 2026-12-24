@@ -16,6 +16,12 @@ from typer.testing import CliRunner
 from praisonai_code.cli.commands.agents import app
 
 
+@pytest.fixture(autouse=True)
+def no_tool_policy(monkeypatch):
+    monkeypatch.delenv("ALLOWED_TOOLS", raising=False)
+    monkeypatch.delenv("HERMES_ONLY_TOOLS", raising=False)
+
+
 @pytest.fixture
 def model(tmp_path, monkeypatch):
     """A fake OpenAI endpoint; yields the requests it got and its status code."""
@@ -70,7 +76,6 @@ def model(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_BASE", url)
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("no_proxy", "127.0.0.1")
-    monkeypatch.delenv("ALLOWED_TOOLS", raising=False)
     monkeypatch.chdir(tmp_path)
     yield Model
     server.shutdown()
@@ -114,6 +119,27 @@ def test_run_exits_non_zero_when_the_model_call_fails(model):
     assert "RESULT:" not in result.output
 
 
+@pytest.mark.parametrize("status", [200, 401])
+def test_json_mode_prints_one_json_document(model, monkeypatch, capfd, status):
+    from praisonai_code.cli.output import console
+
+    model.status = status
+    monkeypatch.setattr(console, "_output_controller", console.OutputController(mode=console.OutputMode.JSON))
+
+    with pytest.raises(SystemExit) as exc:
+        app(["run", "-a", "a:Writer:no_such_tool", "-t", "hi", "-m", "gpt-4o-mini"])
+
+    out, err = capfd.readouterr()
+    assert "no_such_tool" in err
+    if status == 200:
+        assert exc.value.code == 0
+        assert json.loads(out)["result"] == "reply 1"
+    else:
+        assert exc.value.code == 1
+        assert out == ""
+        assert "bad key" in err
+
+
 @pytest.mark.parametrize("args, code", [
     (["--task", "hi"], 2),
     (["--agent", "a:Role"], 2),
@@ -133,3 +159,20 @@ def test_one_missing_tool_does_not_drop_the_others():
     tools = MultiAgentHandler(verbose=False)._load_tools(["no_such_tool", "read_file", "write_file"])
 
     assert [tool.__name__ for tool in tools] == ["read_file", "write_file"]
+
+
+def test_a_tool_that_is_not_allowed_is_not_even_looked_up(monkeypatch):
+    from praisonai_code.cli.features.agents import MultiAgentHandler
+    from praisonai_code.tool_resolver import ToolResolver
+
+    looked_up = []
+    resolve = ToolResolver.resolve
+    monkeypatch.setattr(
+        ToolResolver, "resolve", lambda self, name, *a, **kw: looked_up.append(name) or resolve(self, name, *a, **kw)
+    )
+    monkeypatch.setenv("ALLOWED_TOOLS", "read_file")
+
+    tools = MultiAgentHandler(verbose=False)._load_tools(["write_file", "read_file"])
+
+    assert [tool.__name__ for tool in tools] == ["read_file"]
+    assert looked_up == ["read_file"]
