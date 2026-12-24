@@ -28,7 +28,8 @@ def templates_create(
     typer.echo(
         "Error: 'praisonai templates create' is not available. "
         f"Add a TEMPLATE.yaml under .praison/templates/{name}/ instead, "
-        f"then run it with 'praisonai templates run {name}'.",
+        f"then run it with 'praisonai templates run {name}' "
+        "(needs the full package: pip install praisonai).",
         err=True,
     )
     raise typer.Exit(1)
