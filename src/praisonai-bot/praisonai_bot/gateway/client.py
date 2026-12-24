@@ -632,7 +632,7 @@ class GatewayClient:
     async def _receive_loop(self) -> None:
         """Receive messages from WebSocket."""
         try:
-            while self._ws and not self._ws.closed:
+            while self._ws and not getattr(self._ws, "closed", False):
                 message = await self._ws.recv()
                 data = json.loads(message)
 
@@ -789,7 +789,7 @@ class GatewayClient:
         interval = interval_ms / 1000.0
         silence_deadline = interval * 2
         try:
-            while self._running and self._ws is not None and not self._ws.closed:
+            while self._running and self._ws is not None and not getattr(self._ws, "closed", False):
                 await asyncio.sleep(interval)
                 if time.monotonic() - self._last_recv > silence_deadline:
                     logger.warning(
