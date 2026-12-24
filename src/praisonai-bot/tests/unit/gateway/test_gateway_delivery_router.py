@@ -139,6 +139,36 @@ async def test_scheduled_telegram_resumes_after_confirmed_chunks(tmp_path, monke
     assert attempts == ["first part one", "second part two", "third part three", "third part three"]
 
 
+@pytest.mark.parametrize(
+    "text, chunk",
+    [("```\n" + "`" * 200, "```\n\n```"), ("report" + "\n" * 200, "report")],
+    ids=["empty fence", "trailing blank lines"],
+)
+def test_scheduled_delivery_sends_the_only_chunk_of_an_over_cap_text(text, chunk):
+    """The chunk is sent, not the original text, also by a retry after a restart."""
+    path = _fresh_outbox_path()
+    delivery = SimpleNamespace(
+        channel="telegram", channel_id="-100123", thread_id=None,
+        session_id="cron_job1",
+    )
+    first, second = _RecordingBot(), _RecordingBot(fail_times=1)
+    restarted = _RecordingBot()
+    for bot in (first, second, restarted):
+        bot.platform_capabilities = SimpleNamespace(
+            max_message_length=100, length_unit="codepoints"
+        )
+
+    asyncio.run(_make_gateway_with_bot(first)._deliver_scheduled_result(delivery, text))
+    assert first.sends == [("-100123", chunk, None)]
+
+    gw = _make_gateway_with_bot(second, outbox_path=path)
+    asyncio.run(gw._deliver_scheduled_result(delivery, text))
+    assert second.sends == []
+    gw = _make_gateway_with_bot(restarted, outbox_path=path)
+    asyncio.run(gw._deliver_scheduled_result(delivery, text))
+    assert restarted.sends == [("-100123", chunk, None)]
+
+
 def test_scheduled_delivery_dedupes_refired_job():
     """A re-fired job (same target + same text) does not double-post."""
     bot = _RecordingBot()

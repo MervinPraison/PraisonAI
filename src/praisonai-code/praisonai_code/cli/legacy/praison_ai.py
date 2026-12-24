@@ -405,7 +405,7 @@ class PraisonAI:
         
         # Preserve project session flags set by ``praison run`` before parse_args()
         if preserved_args and getattr(preserved_args, 'cli_project_sessions', False):
-            for attr in ('auto_save', 'resume_session', 'cli_project_sessions'):
+            for attr in ('auto_save', 'resume_session', 'declared_session', 'cli_project_sessions'):
                 if hasattr(preserved_args, attr):
                     setattr(args, attr, getattr(preserved_args, attr))
 
@@ -472,7 +472,10 @@ class PraisonAI:
             
             # Handle schedule command
             if args.command == "schedule":
-                from ..features.agent_scheduler import AgentSchedulerHandler
+                from praisonai_code._wrapper_bridge import import_wrapper_module
+                AgentSchedulerHandler = import_wrapper_module(
+                    'praisonai.cli.features.agent_scheduler'
+                ).AgentSchedulerHandler
                 # Check for subcommands (start, list, stop, logs, restart)
                 subcommand = unknown_args[0] if unknown_args and not unknown_args[0].startswith('-') else None
                 
@@ -1713,9 +1716,8 @@ class PraisonAI:
             
             elif args.command == 'wizard':
                 # Wizard command - interactive project setup
-                from ..features.wizard import handle_wizard_command
-                exit_code = handle_wizard_command(unknown_args)
-                sys.exit(exit_code)
+                from ..features.wizard import OnboardingWizard
+                sys.exit(0 if OnboardingWizard().run() else 1)
             
             elif args.command == 'migrate':
                 # Migrate command - config migration between formats
@@ -2159,6 +2161,8 @@ class PraisonAI:
             # continuity as single-agent prompt runs.
             if resume_session:
                 cli_config['resume_session'] = resume_session
+                if getattr(self.args, 'declared_session', False):
+                    cli_config['declared_session'] = True
             if auto_save:
                 cli_config['auto_save'] = auto_save
             

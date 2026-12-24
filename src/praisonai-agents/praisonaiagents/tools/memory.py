@@ -19,6 +19,7 @@ Usage:
 """
 
 from typing import Optional, List, Dict, Any
+from ..memory.scope import get_memory_user_id
 from .injected import Injected, AgentState, get_current_state
 
 
@@ -44,20 +45,24 @@ def store_memory(
     if not memory:
         return "Memory is not configured for this agent. Enable memory=True to use memory tools."
 
+    # Tag the record with the person this turn belongs to, as recall filters it.
+    user_id = get_memory_user_id()
+    scope = {"metadata": {"user_id": user_id}} if user_id else {}
+
     try:
         if memory_type == "short_term":
             if hasattr(memory, "store_short_term"):
-                memory.store_short_term(content)
+                memory.store_short_term(content, **scope)
             elif hasattr(memory, "add_short_term"):
-                memory.add_short_term(content)
+                memory.add_short_term(content, **scope)
             else:
                 return "Memory backend does not support short-term storage."
         else:
             # Default to long_term
             if hasattr(memory, "store_long_term"):
-                memory.store_long_term(content)
+                memory.store_long_term(content, **scope)
             elif hasattr(memory, "add_long_term"):
-                memory.add_long_term(content)
+                memory.add_long_term(content, **scope)
             else:
                 return "Memory backend does not support long-term storage."
 
@@ -89,11 +94,13 @@ def search_memory(
         return "Memory is not configured for this agent. Enable memory=True to use memory tools."
 
     results: List[str] = []
+    user_id = get_memory_user_id()
+    scope = {"user_id": user_id} if user_id else {}
 
     try:
         # Search long-term memory first (most important)
         if hasattr(memory, "search_long_term"):
-            lt_results = memory.search_long_term(query, limit=limit)
+            lt_results = memory.search_long_term(query, limit=limit, **scope)
             if lt_results:
                 for item in lt_results:
                     text = _extract_text(item)
@@ -102,7 +109,7 @@ def search_memory(
 
         # Also check short-term memory
         if hasattr(memory, "search_short_term"):
-            st_results = memory.search_short_term(query, limit=limit)
+            st_results = memory.search_short_term(query, limit=limit, **scope)
             if st_results:
                 for item in st_results:
                     text = _extract_text(item)
@@ -111,7 +118,7 @@ def search_memory(
 
         # Fallback: try generic search method
         if not results and hasattr(memory, "search"):
-            generic_results = memory.search(query, limit=limit)
+            generic_results = memory.search(query, limit=limit, **scope)
             if generic_results:
                 for item in generic_results:
                     text = _extract_text(item)
