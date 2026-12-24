@@ -245,6 +245,23 @@ def test_background_work_does_not_inherit_the_limit(server):
     assert asyncio.run(job()) == "pong"
 
 
+def test_background_work_goes_on_after_the_team_that_submitted_it_returned(server):
+    """``astart()`` and parallel steps set their stop when they return, finished or not."""
+    from praisonaiagents.agent import chat_mixin
+    from praisonaiagents.background import BackgroundRunner
+    agent = make(server, "native")
+
+    async def main():
+        with chat_mixin._stop_scope():
+            task = await BackgroundRunner().submit_agent(agent, "a long job")
+            await asyncio.sleep(0)
+        await task._future
+        return task
+
+    task = asyncio.run(main())
+    assert (task.error, task.result) == (None, "late")
+
+
 def test_a_spawned_team_member_does_not_inherit_the_limit(server):
     from praisonaiagents import AgentTeam, Task
     agent, seen = make(server, "native"), []
