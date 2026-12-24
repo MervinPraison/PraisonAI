@@ -42,25 +42,17 @@ def list_schemas(catalogue) -> List[Dict[str, Any]]:
 def _field(spec: Dict[str, Any]) -> Dict[str, Any]:
     name = str(spec["name"])
     label = str(spec.get("label") or name)
-    value = spec.get("default")
+    # Text, because the classic dashboard shows a numeric 0 as an empty box.
+    value = "" if spec.get("default") is None else str(spec["default"])
     kind = spec.get("type", "str")
     if kind == "int":
-        # No default: show an empty box, so a missing value is reported, not sent as 0.
-        return ui.number_input(label, value="" if value is None else value, name=name)
+        return ui.number_input(label, value=value, name=name)
     if kind == "choice":
-        return ui.select_input(
-            label,
-            options=list(spec.get("choices") or []),
-            value="" if value is None else str(value),
-            name=name,
-        )
+        return ui.select_input(label, options=list(spec.get("choices") or []), value=value, name=name)
     if kind == "time":
-        return ui.time_input(label, value=None if value is None else str(value), name=name)
+        return ui.time_input(label, value=value or None, name=name)
     return ui.text_input(
-        label,
-        value="" if value is None else str(value),
-        placeholder=str(spec.get("description") or ""),
-        name=name,
+        label, value=value, placeholder=str(spec.get("description") or ""), name=name,
     )
 
 
@@ -111,25 +103,24 @@ def build_automations(
     return ui.layout(blocks)
 
 
-def _parse_submission(schema: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
+def _parse_submission(bp: Any, data: Dict[str, Any]) -> Dict[str, Any]:
     """Submitted form values as slot values, typed the way ``resolve_slots`` expects."""
     values: Dict[str, Any] = {}
-    for spec in schema["fields"]:
-        name = spec["name"]
-        raw = data.get(name)
-        if raw is None or (raw == "" and spec["default"] is None):
+    for slot in bp.slots:
+        raw = data.get(slot.name)
+        if raw is None or (raw == "" and slot.default is None):
             continue  # nothing entered: resolve_slots reports it if required
-        if spec["type"] == "int":
+        if slot.type == "int":
             try:
                 if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
                     raise ValueError(raw)
-                values[name] = int(raw)
+                values[slot.name] = int(raw)
             except (TypeError, ValueError):
-                raise ValueError(f"'{spec['label']}' must be a whole number") from None
+                raise ValueError(f"'{slot.label or slot.name}' must be a whole number") from None
         else:
-            # A form posts text; give a non-text choice (YAML ``choices: [15, 30]``) its type back.
+            # A form posts text; give a non-text choice (a YAML number or date) its type back.
             text = str(raw)
-            values[name] = next((c for c in spec["choices"] or [] if str(c) == text), text)
+            values[slot.name] = next((c for c in slot.choices or [] if str(c) == text), text)
     return values
 
 
@@ -154,12 +145,12 @@ async def _handle_action(data: Dict[str, Any]) -> Dict[str, Any]:
                          "so nothing was scheduled."}
 
     name = str(data.get("blueprint") or "")
-    schema = catalogue.form_schema(name)
-    if schema is None:
+    bp = catalogue.get_blueprint(name)
+    if bp is None:
         return {"error": f"Blueprint '{name}' not found." if name else "Blueprint not specified."}
 
     try:
-        values = _parse_submission(schema, data)
+        values = _parse_submission(bp, data)
     except ValueError as exc:
         return {"error": str(exc)}
     # Writes the schedule store on disk: keep it off the event loop.

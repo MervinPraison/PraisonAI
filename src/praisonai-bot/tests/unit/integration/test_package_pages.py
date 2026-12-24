@@ -187,45 +187,50 @@ def test_automations_page_renders_a_form_per_blueprint():
     form = forms[names.index("morning-brief")]
     children = {c.get("name"): c for c in form["children"]}
     assert children["hour"]["type"] == "number_input"
-    assert children["hour"]["value"] == 8
+    assert children["hour"]["value"] == "8"
+    # A numeric 0 would show as an empty box on the classic dashboard.
+    assert children["minute"]["value"] == "0"
     assert children["weekdays"]["type"] == "select_input"
     assert "mon-fri" in children["weekdays"]["options"]
     assert children["focus"]["type"] == "select_input"
 
 
-def _schema(*fields):
+def _catalogue(*fields):
     from praisonai.scheduler.blueprint_catalogue import BlueprintCatalogue
     from praisonaiagents.scheduler.blueprint_defs import Blueprint, BlueprintSlot
 
     catalogue = BlueprintCatalogue()
     catalogue.register_blueprint(Blueprint(name="x", slots=[BlueprintSlot(**f) for f in fields]))
-    return catalogue.form_schema("x")
+    return catalogue
 
 
 def test_automations_int_field_without_a_default_starts_empty():
-    count, hour = _schema({"name": "count", "type": "int"},
-                          {"name": "hour", "type": "int", "default": 0})["fields"]
+    (count,) = _catalogue({"name": "count", "type": "int"}).form_schema("x")["fields"]
     assert automations._field(count)["value"] == ""
-    assert automations._field(hour)["value"] == 0
 
 
 def test_automations_submission_keeps_what_the_user_entered():
-    schema = _schema(
+    import datetime
+
+    day = datetime.date(2026, 1, 1)  # how YAML reads a bare 2026-01-01
+    catalogue = _catalogue(
         {"name": "count", "type": "int"},
         {"name": "hour", "type": "int", "default": 8},
         {"name": "keywords", "default": "urgent"},
         {"name": "focus"},
         {"name": "every", "type": "choice", "choices": [15, 30], "default": 15},
+        {"name": "start", "type": "choice", "choices": [day], "default": day},
     )
+    bp = catalogue.get_blueprint("x")
     parse = automations._parse_submission
     # A cleared text field stays cleared; untouched required fields are left to resolve_slots.
-    assert parse(schema, {"count": "", "hour": "9", "keywords": "", "focus": "", "every": "30"}) == {
-        "hour": 9, "keywords": "", "every": 30,
-    }
-    assert parse(schema, {"hour": 9.0}) == {"hour": 9}
+    assert parse(bp, {
+        "count": "", "hour": "9", "keywords": "", "focus": "", "every": "30", "start": "2026-01-01",
+    }) == {"hour": 9, "keywords": "", "every": 30, "start": day}
+    assert parse(bp, {"hour": 9.0}) == {"hour": 9}
     for bad in ("", "9.5", 9.5, True, "x", float("inf")):
         with pytest.raises(ValueError, match="'hour' must be a whole number"):
-            parse(schema, {"hour": bad})
+            parse(bp, {"hour": bad})
 
 
 @pytest.fixture
