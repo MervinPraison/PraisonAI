@@ -2,8 +2,16 @@ import { startModelServer, type ModelServer } from '../../helpers/http-model-ser
 import { inspect } from 'node:util';
 import {
   Agent, AgentTeam, CohereReranker, JobsClient, OCRAgent, OpenAIVoiceProvider, PineconeVectorStore, QdrantVectorStore,
-  RealtimeAgent, WeaviateVectorStore,
+  RealtimeAgent, SlackBot, WeaviateVectorStore,
 } from '../../../src/index';
+import { NeonPostgresAdapter } from '../../../src/db/postgres';
+import { UpstashRedisAdapter } from '../../../src/db/redis';
+import { MCPClient } from '../../../src/mcp';
+import { MCPServer } from '../../../src/mcp/server';
+import { LangSmithObservabilityAdapter } from '../../../src/observability/adapters/external/langsmith';
+import { HTTPSink } from '../../../src/telemetry/integration';
+import { MCP } from '../../../src/tools/mcp';
+import { MCPHttpStreaming } from '../../../src/tools/mcpHttpStreaming';
 import { BaseLLM } from '../../../src/llm';
 import { OpenAIService } from '../../../src/llm/openai';
 import { AnthropicProvider } from '../../../src/llm/providers/anthropic';
@@ -33,7 +41,16 @@ it.each<[string, () => object]>([
   ['GoogleProvider without retries', () => new GoogleProvider('gemini-x', { apiKey: KEY }).withMaxRetries(0)],
   ['AISDKBackend without retries', () => new AISDKBackend('openai/gpt-x', { providers: { openai: { apiKey: KEY } } }).withMaxRetries(0)],
   ['BaseLLM', () => new BaseLLM({ model: 'gpt-6-luna', apiKey: KEY })],
-  ['RealtimeAgent', () => new RealtimeAgent({ apiKey: KEY })],
+  ['RealtimeAgent', () => new RealtimeAgent({ apiKey: KEY, headers: { Authorization: KEY } })],
+  ['MCP', () => new MCP('http://127.0.0.1:9/mcp', 'http-streaming', false, { headers: { Authorization: KEY } })],
+  ['MCPHttpStreaming', () => new MCPHttpStreaming('http://127.0.0.1:9/mcp', false, { headers: { Authorization: KEY } })],
+  ['MCPClient', () => new MCPClient({ serverUrl: 'http://127.0.0.1:9', apiKey: KEY })],
+  ['MCPServer', () => new MCPServer({ authToken: KEY })],
+  ['HTTPSink', () => new HTTPSink({ endpoint: 'http://127.0.0.1:9', headers: { Authorization: KEY } })],
+  ['LangSmithObservabilityAdapter', () => new LangSmithObservabilityAdapter({ name: 'langsmith', apiKey: KEY })],
+  ['UpstashRedisAdapter', () => new UpstashRedisAdapter({ url: 'http://127.0.0.1:9', token: KEY })],
+  ['NeonPostgresAdapter', () => new NeonPostgresAdapter({ connectionString: `postgres://u:${KEY}@127.0.0.1/db` })],
+  ['SlackBot', () => new SlackBot({ botToken: KEY })],
   ['OCRAgent', () => new OCRAgent({ apiKey: KEY, ocr: { apiKey: KEY } })],
   ['OpenAIVoiceProvider', () => new OpenAIVoiceProvider({ apiKey: KEY })],
   ['CohereReranker', () => new CohereReranker({ apiKey: KEY })],

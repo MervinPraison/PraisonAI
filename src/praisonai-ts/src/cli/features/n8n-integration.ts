@@ -2,6 +2,7 @@
  * N8N Integration - Webhook triggers and workflow export for n8n
  */
 import { requireBindToken, tokenMatches } from '../../utils/bind-guard';
+import { setHidden } from '../../utils/hidden';
 
 export interface N8NConfig {
   baseUrl?: string;
@@ -51,6 +52,7 @@ export class N8NIntegration {
       webhookPath: config.webhookPath || '/webhook',
       ...config
     };
+    setHidden(this, { config: this.config });
   }
 
   /**

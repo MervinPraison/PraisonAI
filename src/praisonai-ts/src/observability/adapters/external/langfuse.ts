@@ -15,6 +15,7 @@ import type {
 } from '../../types';
 import { MemoryObservabilityAdapter } from '../memory';
 import { optionalImport } from '../../../utils/optional-import';
+import { setHidden } from '../../../utils/hidden';
 
 // Type stub for langfuse (optional dependency)
 type LangfuseClient = {
@@ -47,12 +48,12 @@ export class LangfuseObservabilityAdapter implements ObservabilityAdapter {
   
   private client: any;
   private memory: MemoryObservabilityAdapter;
-  private config: ObservabilityToolConfig;
+  private config!: ObservabilityToolConfig;
   private traces: Map<string, any> = new Map();
   private spans: Map<string, any> = new Map();
   
   constructor(config?: ObservabilityToolConfig) {
-    this.config = config || { name: 'langfuse' };
+    setHidden(this, { config: config || { name: 'langfuse' } });
     this.memory = new MemoryObservabilityAdapter({ maxTraces: 100 });
   }
   
