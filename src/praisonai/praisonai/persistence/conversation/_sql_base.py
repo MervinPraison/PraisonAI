@@ -36,6 +36,7 @@ class _SQLConversationStoreBase(ConversationStore):
     _float_type: str = "DOUBLE PRECISION"
     _param: str = "%s"   # postgres/mysql=%s; sqlite=?
     _serverless_hosts: tuple = ()
+    _auto_touch_updated_at: bool = True
     
     @abstractmethod
     def _connect(self) -> Any:
@@ -136,10 +137,8 @@ class _SQLConversationStoreBase(ConversationStore):
         ]
     
     def _decode_json_value(self, value: Any) -> Any:
-        """Decode JSON value, handling both string and already-decoded objects."""
-        if value is None:
-            return None
-        return json.loads(value) if isinstance(value, str) else value
+        """Decode a JSON column: text, bytes (some drivers) or an already-decoded object."""
+        return json.loads(value) if isinstance(value, (str, bytes, bytearray)) else value
 
     # =========================================================================
     # Initialization
@@ -315,7 +314,8 @@ class _SQLConversationStoreBase(ConversationStore):
     def update_session(self, session: ConversationSession) -> ConversationSession:
         """Update an existing session."""
         def update_session_row(conn):
-            session.updated_at = _time.time()
+            if self._auto_touch_updated_at:
+                session.updated_at = _time.time()
             sql = f"""
                 UPDATE {self.sessions_table} 
                 SET user_id = {self._param}, agent_id = {self._param}, name = {self._param},
