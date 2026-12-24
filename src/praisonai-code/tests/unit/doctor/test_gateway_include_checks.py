@@ -12,6 +12,7 @@ pytest.importorskip("praisonai_bot.bots._config_compose")
 def layered(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PRAISONAI_ENV_FILE", str(tmp_path / "no.env"))
     monkeypatch.delenv("PRAISONAI_BOT_CONFIG", raising=False)
     monkeypatch.delenv("INCLUDED_TOKEN_X", raising=False)
     monkeypatch.setattr(gateway_checks, "skip_if_no_wrapper", lambda *a, **k: None)

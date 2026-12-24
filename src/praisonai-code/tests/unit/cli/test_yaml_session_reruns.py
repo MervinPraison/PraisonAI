@@ -1,5 +1,6 @@
 """A session declared in agents YAML is reused by runs that still do their tasks."""
 
+import importlib
 import logging
 import sys
 import types
@@ -171,7 +172,8 @@ def test_the_framework_name_decides_without_the_wrapper_registry(
     store, tmp_path, monkeypatch, lookup
 ):
     monkeypatch.setattr(
-        "praisonai_code._wrapper_bridge.optional_wrapper_attr", lambda *args: lookup
+        "praisonai_code._wrapper_bridge.optional_wrapper_attr",
+        lambda module, name: lookup if name == "adapter_capability" else None,
     )
     path = tmp_path / "agents.yaml"
     path.write_text("session_id: job\n" + TASKS)
@@ -182,7 +184,8 @@ def test_the_framework_name_decides_without_the_wrapper_registry(
 def test_the_registry_is_only_loaded_when_it_decides(store, tmp_path, monkeypatch):
     loaded = []
     monkeypatch.setattr(
-        "praisonai_code._wrapper_bridge.optional_wrapper_attr", lambda *args: loaded.append(args)
+        "praisonai_code._wrapper_bridge.optional_wrapper_attr",
+        lambda module, name: loaded.append(name) if name == "adapter_capability" else None,
     )
     path = tmp_path / "agents.yaml"
     path.write_text("run: {max: 3}\nsession: {reset: daily}\n" + TASKS)
@@ -263,6 +266,12 @@ def team(store, monkeypatch, tmp_path):
     async def acompletion(self, messages, **kwargs):
         return completion(self, messages)
 
+    def no_embedding(*args, **kwargs):
+        raise RuntimeError("no embedding model in this test")
+
+    # A session turns shared memory on, which looks for an embedding model.
+    package = importlib.import_module("praisonaiagents.embedding")
+    monkeypatch.setattr(package, "embedding", no_embedding, raising=False)
     monkeypatch.setattr(LLM, "get_response", llm_answer)
     monkeypatch.setattr(LLM, "get_response_async", allm_answer)
     monkeypatch.setattr(OpenAIClient, "create_completion", completion)

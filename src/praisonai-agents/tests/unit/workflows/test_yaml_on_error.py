@@ -1,6 +1,7 @@
 """YAML ``on_error`` reaches the step, as ``Task(on_error=...)`` does in Python."""
 
 import asyncio
+import threading
 
 import pytest
 
@@ -69,10 +70,13 @@ def _run(workflow, async_mode=False):
 
 def _second_call_fails(monkeypatch):
     calls = []
+    lock = threading.Lock()
 
     def reply(self, prompt, **kwargs):
-        calls.append(prompt)
-        return None if len(calls) == 2 else f"answer {len(calls)}"
+        with lock:  # parallel loops call from several threads
+            calls.append(prompt)
+            number = len(calls)
+        return None if number == 2 else f"answer {number}"
 
     monkeypatch.setattr(Agent, "chat", reply)
     return calls
