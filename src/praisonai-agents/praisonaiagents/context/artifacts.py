@@ -501,7 +501,7 @@ _JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[^\s\[\]{}:,"]+')
 _COLON = re.compile(r"\s*:")
 _CONSTANTS = ("null", "true", "false")
 _JSON_PART = re.compile(_JSON_TOKEN.pattern + r"|[\[\]{}]")
-# A list under such a key holds tokenizer output or scopes, not credentials.
+# A list under such a key holds tokenizer output or scopes, not credentials: only custom patterns apply.
 _READABLE_LIST_KEY = re.compile(r'(?:token|auth|authorization|bearer)"$', re.IGNORECASE)
 
 
@@ -535,23 +535,26 @@ def _mask_tokens(text: str, mask_text: Any, keys: bool) -> str:
 def _mask_fields(text: str, mask_field: Any) -> str:
     """Apply ``mask_field`` to each value of a JSON text together with its key.
 
-    The items of a list count as values of the list's key.
+    The items of a list count as values of the list's key; ``mask_field`` is told
+    when that key is one of a list that is readable by default.
     """
-    key, outer = "", []  # the key of the next value, and those of the open lists and objects
+    key, readable = "", False  # the key of the next value, and whether that is an item of a readable list
+    outer: List[Any] = []  # the same for the open lists and objects
 
     def part(match: "re.Match") -> str:
-        nonlocal key
+        nonlocal key, readable
         raw = match[0]
         if raw in ("[", "{"):
-            outer.append(key)
-            if raw == "{" or _READABLE_LIST_KEY.search(key):
+            outer.append((key, readable))
+            if raw == "{":
                 key = ""
+            readable = _READABLE_LIST_KEY.search(key) is not None
         elif raw in ("]", "}"):
-            key = outer.pop()
+            key, readable = outer.pop()
         elif _is_key(text, match):
-            key = raw
+            key, readable = raw, False
         elif key and raw != '""' and raw not in _CONSTANTS:
-            return mask_field(key, raw)
+            return mask_field(key, raw, readable)
         return raw
 
     return _JSON_PART.sub(part, text)
@@ -636,10 +639,12 @@ def redact_content(content: Any, patterns: Optional[Sequence[str]] = None) -> An
     """
     from ..secrets import redact_outbound
 
-    compiled = []
+    compiled, own = [], []  # ``own``: those that are not default patterns
     for pattern in DEFAULT_SECRET_PATTERNS if patterns is None else patterns:
         try:
             compiled.append(re.compile(pattern, re.IGNORECASE))
+            if pattern not in DEFAULT_SECRET_PATTERNS:
+                own.append(compiled[-1])
         except re.error:
             logger.warning("Invalid regex pattern: %s", pattern)
 
@@ -662,9 +667,11 @@ def redact_content(content: Any, patterns: Optional[Sequence[str]] = None) -> An
             value = regex.sub(lambda m: m[0] if _in_mask(m) else _MASK, value)
         return value
 
-    def mask_field(key: str, raw: str) -> str:
+    def mask_field(key: str, raw: str, readable: bool) -> str:
         if custom:
-            return _JSON_TOKEN.findall(_mask_matches(f"{key}: {raw}", compiled))[-1]
+            return _JSON_TOKEN.findall(_mask_matches(f"{key}: {raw}", own if readable else compiled))[-1]
+        if readable:
+            return raw
         if key not in secret_keys:
             probe = '"Xx0Xx0Xx0"'
             secret_keys[key] = not redact_outbound(f"{key}: {probe}", assignments=True).endswith(probe)

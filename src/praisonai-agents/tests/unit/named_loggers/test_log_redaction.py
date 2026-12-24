@@ -315,6 +315,8 @@ def test_extra_data_is_masked_in_a_copy(caplog, registered):
     plain = {"component": "memory", "ids": [1, 2]}
     get_logger("log_redaction_test", extra_data=plain).error("x")
     assert caplog.records[-1].extra_data is plain
+    get_logger("log_redaction_test", extra_data={"password": " two words"}).error("x")
+    assert caplog.records[-1].extra_data == {"password": "[REDACTED]"}
 
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="exception groups")

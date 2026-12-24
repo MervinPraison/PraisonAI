@@ -395,6 +395,12 @@ def test_redact_outbound_keeps_examples_in_replies(text):
     (f'password: Optional[str] = "{FAKE}"', 'password: Optional[str] = "[REDACTED]"'),
     ('{"password": 12345, "n": 1}', '{"password": "[REDACTED]", "n": 1}'),
     ('{\\"password\\": 12345}', '{\\"password\\": \\"[REDACTED]\\"}'),
+    ('{"password": " two words", "n": 1}', '{"password": "[REDACTED]", "n": 1}'),
+    ('{\\"password\\": \\" two words\\"}', '{\\"password\\": \\"[REDACTED]\\"}'),
+    (f"can't log in as \"bob\": password=' {FAKE}'", "can't log in as \"bob\": password='[REDACTED]'"),
+    (f'user="bob", password=" {FAKE}"', 'user="bob", password="[REDACTED]"'),
+    ("Authorization: Bearer abcdefgh", "Authorization: Bearer [REDACTED]"),
+    ("Proxy-Authorization: Basic dXNlcg for host", "Proxy-Authorization: Basic [REDACTED] for host"),
 ])
 def test_assignments_are_masked_on_request(text, expected):
     assert redact_outbound(text, assignments=True) == expected
@@ -411,7 +417,8 @@ def test_assignments_are_masked_on_request(text, expected):
     "Missing secret: OPENAI_API_KEY", "Invalid token: must be set", "the 'password=' field is", "PWD=/home/me",
     "PWD=C:\\work", '{"token": "\u2581beautiful"}', '{"ask": ["Enter password: ", 5], "id": "x"}', 'print("token: ", tok, "x")',
     'headers = {"Authorization": f"Bearer {api_key}"}', "api_key=litellm.api_key", "password: SecretStr | None = None",
-    "api_key: Final = load(name)",
+    "api_key: Final = load(name)", 'print("password: " + value + " ok")', '["say \\"hi\\", password: " , 5, "x"]',
+    'password="  "', "Authorization: denied", "Missing authorization: Bearer token needed",
 ])
 def test_assignments_keep_usage_data_placeholders_and_code(text):
     assert redact_outbound(text, assignments=True) == text
@@ -426,5 +433,6 @@ def test_redaction_time_grows_linearly():
         redact_outbound(text, assignments=True)
         return time.perf_counter() - start
 
-    for unit in ("password", "password= ", 'password="\\', "token: ", "eyJaaaaaaaaa.", "://a:b", "://a:b@", "a", " "):
+    for unit in ("password", "password= ", 'password="\\', "token: ", "eyJaaaaaaaaa.", "://a:b", "://a:b@", "a", " ",
+                 'password=" b"', '\\"', "password=' b"):
         assert seconds(unit, 400_000) < 40 * seconds(unit, 40_000) + 0.2, unit

@@ -6,7 +6,7 @@ import time
 import pytest
 
 from praisonaiagents.context.artifact_store import FileSystemArtifactStore
-from praisonaiagents.context.artifacts import ArtifactMetadata, redact_content
+from praisonaiagents.context.artifacts import DEFAULT_SECRET_PATTERNS, ArtifactMetadata, redact_content
 from praisonaiagents.secrets import register_secret_for_redaction
 
 GHO = "gho_" + "a1B2" * 9
@@ -264,3 +264,12 @@ def test_custom_patterns_apply_to_list_items_with_their_key():
     content = {"pin": [1234, ["56"], {"id": 7}], "ids": [1234]}
     assert redact_content(content, [r'"pin": "?\d+']) == {
         "pin": ["[REDACTED]", ["[REDACTED]"], {"id": 7}], "ids": [1234]}
+
+
+def test_custom_patterns_apply_to_lists_that_are_readable_by_default():
+    content = {"auth": ["1234", ["56"], "read"], "token": ["the", "78"], "ids": ["1234"]}
+    masked = {"auth": ["[REDACTED]", ["[REDACTED]"], "read"], "token": ["the", "78"], "ids": ["1234"]}
+    rule = r'"auth": "[0-9]+'
+    assert redact_content(content, [rule]) == masked
+    # The default patterns still leave such lists readable when a rule is added to them.
+    assert redact_content(content, [*DEFAULT_SECRET_PATTERNS, rule]) == masked

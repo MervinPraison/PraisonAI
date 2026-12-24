@@ -404,7 +404,7 @@ _ASSIGNMENT_PATTERN = r"""(?ix)
 # Values that stand for a credential: empty, a template, a variable or a type.
 # Also what follows a string that ends in ``password: "``, such as ``", 5]``.
 _PLACEHOLDER_PATTERN = (
-    r"(?is)\W*|\s.*|[,)\]}][\s,)\]}].*|[,)\]}]?\\n.*|<.*>"
+    r"(?is)\W*|[,)\]}][\s,)\]}].*|[,)\]}]?\\n.*|<.*>"
     r"|(?:(?:bearer|basic|token|bot|key) )?(?:\{.*\}|%[srd(].*)|\[\w+\].*|\*\*.*|\$\w+|\$[{(].*|x{3,}|your[ _-].*"
     r"|(?:self|cls|os|sys|env|args|config|cfg|settings|options|request|process)\.[a-z_].*"
     r"|[a-z_.]+[._](?:key|token|password)|password|passwd|pass|pwd|secret|token|key|api-?key|null|nil|undefined|true|false"
@@ -421,6 +421,26 @@ def _is_placeholder(value: str) -> bool:
     return value.lower() in _PLACEHOLDER_VALUES or bool(re.fullmatch(_PLACEHOLDER_PATTERN, value))
 
 
+def _follows_a_string(match, group: str) -> bool:
+    """Whether the quote before the value ends a string: ``"password: " + x``, ``'password=' field``.
+
+    Then the last such quote before the name opens that string. The search stops
+    at the quote of the previous value at the latest, so it stays linear.
+    """
+    import re
+
+    if re.search(r"""["']""", match["sep"]):  # ``"password": "``: the name has its own quotes
+        return False
+    text, quote, end = match.string, match["q"] if group == "quoted" else match["eq"], match.start()
+    start = text.rfind(quote, 0, end)
+    while start > 0 and text[start - 1] == "\\":  # an escaped quote does not open the string
+        start = text.rfind(quote, 0, start)
+    return start >= 0 and "\n" not in text[start:end] and bool(
+        re.search(r"(?:^|[\s(\[{,:=+])[bruf]{0,2}\Z", text[max(0, start - 3):start], re.IGNORECASE)
+        and not text[start + len(quote)].isspace()
+    )
+
+
 def _mask_url_password(match) -> str:
     # ``postgres:postgres`` and the like are the defaults of examples.
     return match[0] if match[3] == match[2] or _is_placeholder(match[3]) else match[1] + _REDACTED
@@ -432,11 +452,16 @@ def _mask_assignment(match) -> str:
 
     group = "bare" if match["bare"] else "quoted" if match["q"] else "escaped"
     value, key, sep = match[group], match["key"].lower(), match["sep"]
-    if _is_placeholder(value):
+    if _is_placeholder(value.strip()):
         return match[0]
+    if value[0].isspace() and _follows_a_string(match, group):
+        return match[0]
+    # ``Authorization: Bearer abc``: what follows the scheme is a credential, also if it is a word.
+    has_scheme = key == "authorization" and re.search(r"(?i)[a-z]{5}[ \t]+\Z", sep)
     if key == "token" and (len(value) < 6 or re.fullmatch(_MEASURE_PATTERN, value)):
         return match[0]
-    if key in ("token", "authorization") and ":" in sep and re.fullmatch(r"\W{0,2}[^\W\d_]{1,15}\W?", value):
+    if key in ("token", "authorization") and not has_scheme and ":" in sep and re.fullmatch(
+            r"\W{0,2}[^\W\d_]{1,15}\W?", value):
         return match[0]  # a word: ``"token": "beautiful"``, ``unexpected token: identifier``
     if key == "pwd" and re.match(r"[/~.]|[A-Za-z]:(?:\\|\Z)", value):  # the working directory
         return match[0]
@@ -447,7 +472,7 @@ def _mask_assignment(match) -> str:
         if sep[-1] in " \t":
             # ``password= user=x`` has no value; ``token: must be set`` is a sentence.
             if re.fullmatch(r"[A-Za-z_]\w*(?:=[^=].*|:)", value) or (
-                ":" in sep and value.isalpha() and re.match(r"[ \t][A-Za-z]", after)
+                ":" in sep and not has_scheme and value.isalpha() and re.match(r"[ \t][A-Za-z]", after)
             ):
                 return match[0]
     # The bare value of a quoted key, ``"password": 1234``, becomes a string: valid JSON.
