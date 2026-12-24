@@ -34,4 +34,9 @@ describe('PineconeVectorStore content', () => {
     expect(stored[0].metadata).toEqual({ source: 'faq' });
     expect((await find())[0]).toMatchObject({ metadata: { source: 'faq' }, content: undefined });
   });
+
+  it("keeps a caller's own _content field", async () => {
+    await save({ content: 'Refunds take 5 days', metadata: { _content: 7 } });
+    expect((await find())[0]).toMatchObject({ content: 'Refunds take 5 days', metadata: { _content: 7 } });
+  });
 });
