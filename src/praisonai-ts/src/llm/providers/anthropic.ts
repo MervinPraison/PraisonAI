@@ -16,6 +16,7 @@ import type {
   ToolCall,
 } from './types';
 import { getEnv } from '../openaiClientOptions';
+import { checkModelRequest } from '../../model-harness/guard';
 
 const CLAUDE_NO_SAMPLING_RE = /^claude-(?:(?:sonnet|opus)-)?5(?:$|[.-])/i;
 
@@ -127,6 +128,7 @@ export class AnthropicProvider extends BaseProvider {
     
     return {
       async *[Symbol.asyncIterator]() {
+        checkModelRequest(self.modelId);
         const response = await fetch(`${self.baseUrl}/v1/messages`, {
           method: 'POST',
           headers: {

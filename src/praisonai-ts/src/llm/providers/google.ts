@@ -17,6 +17,7 @@ import type {
   TokenUsage,
 } from './types';
 import { getEnv } from '../openaiClientOptions';
+import { checkModelRequest } from '../../model-harness/guard';
 
 interface GeminiContent {
   role: 'user' | 'model';
@@ -114,6 +115,7 @@ export class GoogleProvider extends BaseProvider {
     
     return {
       async *[Symbol.asyncIterator]() {
+        checkModelRequest(self.modelId);
         const response = await fetch(
           `${self.baseUrl}/models/${self.modelId}:streamGenerateContent?key=${self.apiKey}&alt=sse`,
           {

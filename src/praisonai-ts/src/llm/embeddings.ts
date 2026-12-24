@@ -7,6 +7,7 @@
 
 import type { EmbeddingProvider } from '../knowledge/rag';
 import { isAISDKAvailable, getPreferredBackend } from './backend-resolver';
+import { checkModelRequest } from '../model-harness/guard';
 
 export interface EmbeddingOptions {
   /** Model to use for embeddings (default: text-embedding-3-small) */
@@ -92,6 +93,7 @@ export async function embed(
   options: EmbeddingOptions = {}
 ): Promise<EmbeddingResult> {
   const modelString = options.model || getDefaultEmbeddingModel(options.provider);
+  checkModelRequest(modelString);
   const { provider } = parseEmbeddingModel(modelString);
   const preferredBackend = options.backend || getPreferredBackend();
   
@@ -127,6 +129,7 @@ export async function embedMany(
   }
   
   const modelString = options.model || getDefaultEmbeddingModel(options.provider);
+  checkModelRequest(modelString);
   const preferredBackend = options.backend || getPreferredBackend();
   
   // Try AI SDK first

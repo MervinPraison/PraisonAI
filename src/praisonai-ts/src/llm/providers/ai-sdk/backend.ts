@@ -30,6 +30,7 @@ import { AISDKError, SAFE_DEFAULTS } from './types';
 import { parseModelString, createAISDKProvider, validateProviderApiKey, getMissingApiKeyMessage } from './provider-map';
 import { toAISDKPrompt, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage } from './adapter';
 import { getAISDKVersion } from './version';
+import { checkModelRequest } from '../../../model-harness/guard';
 import { createStandardMiddleware, createAttributionMiddleware, composeMiddleware, type AISDKMiddleware } from './middleware';
 
 /**
@@ -223,6 +224,7 @@ export class AISDKBackend implements LLMProvider {
    * Generate text (non-streaming)
    */
   async generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
+    checkModelRequest(this.modelId);
     await this.ensureInitialized();
     
     const ai = await getAIModule();
@@ -327,6 +329,7 @@ export class AISDKBackend implements LLMProvider {
    * Stream text generation
    */
   async streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>> {
+    checkModelRequest(this.modelId);
     await this.ensureInitialized();
     
     const ai = await getAIModule();
@@ -447,6 +450,7 @@ export class AISDKBackend implements LLMProvider {
    * Generate structured object output
    */
   async generateObject<T = unknown>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
+    checkModelRequest(this.modelId);
     await this.ensureInitialized();
     
     const ai = await getAIModule();

@@ -1,6 +1,7 @@
 import OpenAI from 'openai';
 import { buildOpenAIClientOptions, resolveOpenAIApiKey, getEnv } from './openaiClientOptions';
 import { Logger } from '../utils/logger';
+import { checkModelRequest } from '../model-harness/guard';
 import type { ChatCompletionTool, ChatCompletionToolChoiceOption, ChatCompletionMessageParam, ChatCompletionReasoningEffort } from 'openai/resources/chat/completions';
 
 // The API-key check lives in getOpenAIClient(), where the client is actually
@@ -254,6 +255,7 @@ export class OpenAIService {
 
     // Lazy initialization of client
     private async getClient(): Promise<OpenAI> {
+        checkModelRequest(this.model);
         if (!this.client) {
             // When explicit credentials/transport are supplied, build a
             // dedicated client so they are honoured instead of the shared

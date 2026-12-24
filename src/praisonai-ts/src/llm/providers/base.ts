@@ -14,6 +14,7 @@ import type {
   Message,
   ToolDefinition,
 } from './types';
+import { checkModelRequest } from '../../model-harness/guard';
 
 export abstract class BaseProvider implements LLMProvider {
   abstract readonly providerId: string;
@@ -52,6 +53,7 @@ export abstract class BaseProvider implements LLMProvider {
   ): Promise<T> {
     let lastError: Error | undefined;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      checkModelRequest(this.modelId);
       try {
         return await fn();
       } catch (error: any) {
