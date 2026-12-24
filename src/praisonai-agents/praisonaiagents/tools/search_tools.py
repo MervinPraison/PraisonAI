@@ -32,10 +32,12 @@ import shutil
 import subprocess
 import fnmatch
 import logging
+from itertools import islice
 from pathlib import Path
 from typing import List, Optional
 
-from .path_safety import resolve_within_root
+from ._ripgrep import rg_matches, rg_skip_args
+from .path_safety import may_read, read_filter, resolve_within_root, with_skipped_note
 
 logger = logging.getLogger(__name__)
 
@@ -201,7 +203,11 @@ def _python_grep(pattern, root, glob, case_insensitive, max_results):
     lines: List[str] = []
     count = 0
     truncated = False
+    skipped = 0
     for full in _iter_files(root, glob, ignore_matcher):
+        if not may_read(full):
+            skipped += 1
+            continue
         try:
             with open(full, "r", encoding="utf-8", errors="ignore") as fh:
                 for lineno, line in enumerate(fh, start=1):
@@ -218,25 +224,31 @@ def _python_grep(pattern, root, glob, case_insensitive, max_results):
             break
 
     if not lines:
-        return "No matches found."
+        return with_skipped_note("No matches found.", skipped)
     if truncated:
         lines.append(_truncation_hint(max_results, max_results, "matches"))
-    return "\n".join(lines)
+    return with_skipped_note("\n".join(lines), skipped, partial=truncated)
+
+
+def _match_line(path: str, number: int, text: str) -> str:
+    name = os.fsencode(_relpath(path)).decode("utf-8", "replace")
+    return f"{name}:{number}:" + ("binary file matches" if "\0" in text else text)
+
+
+def _relpath(path: str) -> str:
+    try:
+        return os.path.relpath(path)
+    except ValueError:  # on another drive
+        return path
 
 
 def _relativize(line: str) -> str:
     """Rewrite a ``file:line:match`` entry to use a workspace-relative path."""
     head, sep, rest = line.partition(":")
-    if not sep:
-        return line
-    try:
-        return os.path.relpath(head) + sep + rest
-    except ValueError:
-        return line
+    return _relpath(head) + sep + rest if sep else line
 
 
-def _cap_rg_output(stdout: str, max_results: int) -> str:
-    lines = [_relativize(ln) for ln in stdout.splitlines() if ln]
+def _cap_rg_output(lines: List[str], max_results: int) -> str:
     if not lines:
         return "No matches found."
     if len(lines) > max_results:
@@ -294,16 +306,24 @@ def grep(
             argv.append("-i")
         if glob:
             argv += ["--glob", glob]
-        argv += ["--", pattern, safe]
+        rules = read_filter.get() is not None
         try:
+            skip, skipped, partial = rg_skip_args(rg, safe, ["--glob", glob] if glob else [])
+            if rules:
+                argv.append("--json")  # which file a match is in is then unambiguous
+            argv += [*skip, "--", pattern, safe]
             proc = subprocess.run(
-                argv, capture_output=True, text=True, timeout=30, check=False)
+                argv, capture_output=True, text=not rules, timeout=30, check=False)
             # rg exit code 1 == no matches (not an error); >1 == real error.
             if proc.returncode not in (0, 1):
                 logger.debug("ripgrep failed (%s); falling back to python grep: %s",
-                             proc.returncode, proc.stderr.strip())
+                             proc.returncode, proc.stderr)
                 return _python_grep(pattern, safe, glob, case_insensitive, max_results)
-            return _cap_rg_output(proc.stdout, max_results)
+            if rules:
+                lines = [_match_line(*m) for m in islice(rg_matches(proc.stdout), max_results + 1)]
+            else:
+                lines = [_relativize(ln) for ln in proc.stdout.splitlines() if ln]
+            return with_skipped_note(_cap_rg_output(lines, max_results), skipped, partial)
         except (subprocess.SubprocessError, OSError) as exc:
             logger.debug("ripgrep invocation error; falling back: %s", exc)
 

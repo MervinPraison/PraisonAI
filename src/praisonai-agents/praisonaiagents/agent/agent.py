@@ -3551,17 +3551,32 @@ Summary:"""
         #   in the tool-capable modes.
         policy_hook = None
         if code_tools and code_execution_mode in _tool_capable:
+            from ..permissions import PermissionAction
+            from ..tools.path_safety import read_filter
+
             def policy_hook(name, arguments):
                 if not self._is_bypass_mode():
                     deny = self._check_permission_manager_deny(name, arguments)
                     if isinstance(deny, dict):
                         return deny.get("error", "denied by permission policy"), arguments
+                    # A read that needs approval asks here too, as on the direct path.
+                    if self._permission_manager_read_action(name, arguments) == PermissionAction.ASK:
+                        decision = self._resolve_approval_decision(name, arguments, sticky=False)
+                        if decision.approved is not True:
+                            return (decision.reason or "approval denied") \
+                                + self._read_refusal_hint(name, arguments), arguments
+                        if decision.modified_args:
+                            arguments = decision.modified_args
+                            deny = self._check_permission_manager_deny(name, arguments)
+                            if isinstance(deny, dict):
+                                return deny.get("error"), arguments
                 verdict = self._check_tool_policy_and_guardrails(name, arguments)
                 if isinstance(verdict, dict):
                     return verdict.get("error", "denied by policy"), arguments
                 # ``verdict`` is ``(None, rewritten_args)`` when allowed; hand the
                 # possibly-rewritten args back so the proxy dispatches with them.
                 _, rewritten = verdict
+                read_filter.set(self._read_filter_for(name, rewritten))
                 return None, rewritten
 
         # An unknown code_mode raises out of here rather than silently

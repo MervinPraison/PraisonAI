@@ -2239,8 +2239,8 @@ Write the complete compiled report:"""
         """Internal async tool execution implementation"""
         from ..errors import ToolExecutionError
         from .tool_execution import (
-            _CALLER_ERROR_TYPES, _class_tool_arguments, _class_tool_method, _raised_retry_verdict,
-            _with_tool_idempotency_key,
+            _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments, _class_tool_method,
+            _raised_retry_verdict, _with_tool_idempotency_key,
         )
         _holder = _model_facing_holder.get()
         if _holder is not None:
@@ -2259,7 +2259,7 @@ Write the complete compiled report:"""
 
             # Check if approval is required for this tool (protocol-driven)
             try:
-                with work_clock_paused():
+                with work_clock_paused(), _checking_tools(self, tools_override):
                     result = await self._check_tool_approval_async(function_name, arguments)
                 if isinstance(result, dict):
                     return result  # Error dict
@@ -2464,7 +2464,16 @@ Write the complete compiled report:"""
                 from ..approval import get_approval_registry
                 _approval_scope = getattr(self, "_approval_scope_id", None) or getattr(self, "name", None)
 
+                from ..tools.path_safety import read_filter_scope
+                _filter_for = getattr(self, "_read_filter_for", None)
+                with _checking_tools(self, tools_override):
+                    _read_filter = _filter_for(function_name, arguments) if _filter_for else None
+
                 async def _invoke():
+                    with read_filter_scope(_read_filter):
+                        return await _invoke_in_scope()
+
+                async def _invoke_in_scope():
                     # Set the tool-progress channel and active approval scope BEFORE
                     # dispatch so both propagate into the executor thread via contextvars,
                     # mirroring the sync execute_tool path.
