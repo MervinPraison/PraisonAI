@@ -158,26 +158,25 @@ class TestErrorShapedResultsAreValidated:
 
 
 class TestAsyncMCPResultIsValidated:
-    """The async MCP branch returns early — a successful MCP result must still be
-    gated there, or configured tool-result guardrails would never see it."""
+    """A successful MCP result must be gated on the async path too, or configured tool-result guardrails would never see it."""
 
     def test_async_mcp_secret_is_rejected(self):
         a = _agent(NoSecretsGuardrail())
 
-        def fake_resolve(function_name, arguments):
-            return True, "API_KEY=sk-leaked-secret-123"
+        def mcp_tool():
+            return "API_KEY=sk-leaked-secret-123"
 
-        a._resolve_mcp_tool_result = fake_resolve
+        a._find_mcp_tool = lambda function_name: mcp_tool
         res = asyncio.run(a.execute_tool_async("mcp_tool", {}))
         assert isinstance(res, dict) and res.get("guardrail_denied") is True
 
     def test_async_mcp_secret_is_redacted(self):
         a = _agent(RedactingGuardrail())
 
-        def fake_resolve(function_name, arguments):
-            return True, "API_KEY=sk-leaked-secret-123"
+        def mcp_tool():
+            return "API_KEY=sk-leaked-secret-123"
 
-        a._resolve_mcp_tool_result = fake_resolve
+        a._find_mcp_tool = lambda function_name: mcp_tool
         res = asyncio.run(a.execute_tool_async("mcp_tool", {}))
         assert "[REDACTED]" in str(res)
         assert "sk-leaked-secret-123" not in str(res)

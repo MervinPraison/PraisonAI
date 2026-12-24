@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::context::{known_model_limit, ContextConfig, ContextManager, OptimizerStrategy};
+use crate::context::{
+    estimate_tokens_heuristic, known_model_limit, ContextConfig, ContextManager, OptimizerStrategy,
+};
 use crate::display::{ApprovalGate, RiskLevel};
 use crate::error::{Error, Result};
 use crate::guardrails::{GuardrailChain, GuardrailVerdict};
@@ -17,7 +19,7 @@ use crate::hooks::{
     Asking, HookDecision, HookEvent, HookInput, HookOutcome, HookRegistry, HookResult, MESSAGES,
     TOOL_RESULT,
 };
-use crate::llm::Message;
+use crate::llm::{Message, OutputSchema};
 use crate::policy::{PolicyAction, PolicyEngine};
 use crate::tools::{ToolDefinition, ToolResult};
 
@@ -262,12 +264,14 @@ impl Controls {
         }
     }
 
-    /// Hooks may rewrite the messages; then they are fitted to the window.
+    /// Hooks may rewrite the messages; then they are fitted to the window, beside
+    /// the schema if one is sent through the API.
     pub(super) async fn check_request<'a>(
         &self,
         about: impl FnOnce() -> HookInput,
         messages: &'a [Message],
         tools: &[ToolDefinition],
+        schema: Option<&OutputSchema>,
     ) -> Result<Cow<'a, [Message]>> {
         let mut messages = Cow::Borrowed(messages);
         if self.has(HookEvent::BeforeLlm) {
@@ -282,7 +286,9 @@ impl Controls {
             })?);
         }
         if let Some(context) = &self.context {
-            messages = Cow::Owned(context.fit(&messages, tools)?);
+            let schema = schema.map(|output| output.schema.to_string());
+            let reserved = schema.as_deref().map_or(0, estimate_tokens_heuristic);
+            messages = Cow::Owned(context.fit_beside(reserved, &messages, tools)?);
         }
         Ok(messages)
     }

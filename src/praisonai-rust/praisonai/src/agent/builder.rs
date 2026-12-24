@@ -13,7 +13,7 @@ use crate::display::{ApprovalGate, Approver, RiskLevel};
 use crate::error::{Error, Result};
 use crate::guardrails::GuardrailChain;
 use crate::hooks::HookRegistry;
-use crate::llm::{LlmConfig, LlmProvider, OpenAiProvider};
+use crate::llm::{provider_for, LlmConfig, LlmProvider, OutputSchema};
 use crate::memory::Memory;
 use crate::policy::PolicyEngine;
 use crate::skills::{generate_skills_xml, SkillProperties};
@@ -74,6 +74,7 @@ pub struct AgentBuilder {
     context: Option<ContextConfig>,
     session_id: Option<String>,
     skills: Option<String>,
+    output_schema: Option<OutputSchema>,
 }
 
 impl AgentBuilder {
@@ -94,6 +95,7 @@ impl AgentBuilder {
             context: None,
             session_id: None,
             skills: None,
+            output_schema: None,
         }
     }
 
@@ -288,6 +290,28 @@ impl AgentBuilder {
         self
     }
 
+    /// Demand answers that are JSON of this schema, from every run. For one run,
+    /// and to get a Rust value, see
+    /// [`Agent::execute_structured`](super::Agent::execute_structured).
+    ///
+    /// The content of such a run is the JSON text. It is asked for through the
+    /// model's API if that can enforce a schema, else in the instructions of the
+    /// request, and checked here in both cases. A wrong answer is sent back with
+    /// what is wrong, up to `max_retries` of the
+    /// [output guardrails](Self::output_guardrails) (3 without any; both share
+    /// them) and within `max_iterations`. Then, or if the answer is cut off, the
+    /// run fails with [`Error::InvalidOutput`] and stores nothing.
+    ///
+    /// Output guardrails and `AfterAgent` hooks see only answers that match. If
+    /// one of them changes the answer, it is checked again, and the run fails if
+    /// it no longer matches: that includes a guardrail's fallback text.
+    ///
+    /// `build` refuses a schema with [unsupported keywords](OutputSchema).
+    pub fn output_schema(mut self, schema: OutputSchema) -> Self {
+        self.output_schema = Some(schema);
+        self
+    }
+
     /// Ask for approval before each call of this tool.
     ///
     /// Without an [`approver`](Self::approver) the callback set with
@@ -361,6 +385,9 @@ impl AgentBuilder {
         if self.limits.output == 0 {
             return Err(Error::config("tool_output_limit must be at least 1"));
         }
+        if let Some(schema) = &self.output_schema {
+            schema.check()?;
+        }
         // An injected provider brings its own model settings.
         if self.provider.is_none() {
             let llm = &self.llm_config;
@@ -390,8 +417,8 @@ impl AgentBuilder {
     /// # Errors
     ///
     /// `Error::Config` for settings that cannot work, such as a blank model, a
-    /// temperature outside 0 to 2, a limit of zero, two tools of one name, or an
-    /// invalid policy rule; `Error::Unsupported` for memory or context settings
+    /// temperature outside 0 to 2, a limit of zero, two tools of one name, an
+    /// invalid policy rule, or an output schema that cannot be checked; `Error::Unsupported` for memory or context settings
     /// that have no implementation.
     pub fn build(mut self) -> Result<Agent> {
         self.validate()?;
@@ -407,7 +434,7 @@ impl AgentBuilder {
         // Create LLM provider
         let llm = self
             .provider
-            .unwrap_or_else(|| Arc::new(OpenAiProvider::new(self.llm_config)));
+            .unwrap_or_else(|| provider_for(self.llm_config));
 
         // Fails on duplicate names and on names that providers reject.
         let mut tools = ToolRegistry::new();
@@ -441,6 +468,7 @@ impl AgentBuilder {
                 config: self.config,
                 limits: self.limits,
                 controls: self.controls,
+                output_schema: self.output_schema.map(Arc::new),
             }),
         })
     }

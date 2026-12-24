@@ -9,16 +9,20 @@
 //! - `cancelling`: a dropped run leaves nothing behind
 //! - `concurrency`: many runs, many runtimes
 //! - `safeguards`: one bad part does not spoil the rest
+//! - `structured`: answers that must match a JSON schema
 //! - `orchestration`: teams, flows and sessions on top
+//! - `anthropic`: the tool loop over Anthropic's Messages API
 
 #[path = "../support/mod.rs"]
 mod support;
 
+mod anthropic;
 mod cancelling;
 mod concurrency;
 mod faults;
 mod orchestration;
 mod safeguards;
+mod structured;
 mod turns;
 
 use std::future::Future;

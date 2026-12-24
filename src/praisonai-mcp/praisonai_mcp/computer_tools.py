@@ -698,7 +698,7 @@ def register_computer_mcp_tools(
             approved = False
             if callable(mode_approval_cb):
                 try:
-                    approved = bool(mode_approval_cb(previous_mode, norm))
+                    approved = mode_approval_cb(previous_mode, norm) is True
                 except Exception as exc:
                     logger.warning(
                         "mode_approval_cb failed for %r -> %r: %s",

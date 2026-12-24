@@ -77,8 +77,10 @@ def test_async_tool_guardrail_offloaded_to_thread():
             seen["policy_thread"] = threading.current_thread().name
             return None, arguments
 
-        def _resolve_mcp_tool_result(self, function_name, arguments):
-            return True, "raw"
+        def _find_mcp_tool(self, function_name):
+            def t():
+                return "raw"
+            return t
 
         def _normalize_mcp_result(self, result):
             return result
@@ -91,7 +93,7 @@ def test_async_tool_guardrail_offloaded_to_thread():
 
     async def _run():
         seen["loop_thread"] = threading.current_thread().name
-        # Reaches the result-guardrail gate via the MCP early-return branch.
+        # Reaches the result-guardrail gate through an MCP-backed tool.
         return await agent._execute_tool_async_impl("t", {})
 
     result = asyncio.run(_run())
