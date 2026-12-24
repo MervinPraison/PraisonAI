@@ -89,6 +89,12 @@ export class TextReader implements Reader {
 }
 
 /**
+ * Fenced code blocks (``` or ~~~), also inside lists and blockquotes. The closing
+ * fence is at least as long as the opening one; an unclosed block runs to the end.
+ */
+const FENCED_CODE = /^(?:[ \t>]|[-*+][ \t]|\d+[.)][ \t])*(`{3,}|~{3,})[^`\n]*\n[\s\S]*?(?:^[ \t>]*\1[`~]*[ \t]*$|$(?![\s\S]))/gm;
+
+/**
  * MarkdownReader - Markdown files
  */
 export class MarkdownReader implements Reader {
@@ -103,10 +109,12 @@ export class MarkdownReader implements Reader {
     }
 
     parse(content: string, source?: string): ParsedDocument {
-        const title = this.extractTitle(content) ?? source?.split('/').pop() ?? 'Untitled';
-        const headers = this.extractHeaders(content);
-        const links = this.extractLinks(content);
-        const sections = this.extractSections(content);
+        // Blank out code but keep its line breaks, so prose keeps its line numbers.
+        const prose = content.replace(FENCED_CODE, block => block.replace(/[^\n]+/g, ''));
+        const title = this.extractTitle(prose) ?? source?.split('/').pop() ?? 'Untitled';
+        const headers = this.extractHeaders(prose);
+        const links = this.extractLinks(prose);
+        const sections = this.extractSections(content, prose);
         const plainText = this.stripMarkdown(content);
 
         return {
@@ -141,13 +149,14 @@ export class MarkdownReader implements Reader {
         return Array.from(matches).map(m => m[2]);
     }
 
-    private extractSections(content: string): Array<{ title?: string; content: string; level?: number }> {
+    private extractSections(content: string, prose: string): Array<{ title?: string; content: string; level?: number }> {
         const sections: Array<{ title?: string; content: string; level?: number }> = [];
         const lines = content.split('\n');
+        const proseLines = prose.split('\n');
         let currentSection: { title?: string; content: string; level?: number } = { content: '' };
 
-        for (const line of lines) {
-            const headerMatch = line.match(/^(#{1,6})\s+(.+)$/);
+        for (const [index, line] of lines.entries()) {
+            const headerMatch = proseLines[index].match(/^(#{1,6})\s+(.+)$/);
             if (headerMatch) {
                 if (currentSection.content.trim()) {
                     sections.push({ ...currentSection, content: currentSection.content.trim() });
@@ -171,11 +180,11 @@ export class MarkdownReader implements Reader {
 
     private stripMarkdown(content: string): string {
         return content
+            .replace(FENCED_CODE, '') // Code blocks, before any rule that would alter the fences
             .replace(/^#{1,6}\s+/gm, '') // Headers
             .replace(/\*\*(.+?)\*\*/g, '$1') // Bold
             .replace(/\*(.+?)\*/g, '$1') // Italic
             .replace(/`(.+?)`/g, '$1') // Inline code
-            .replace(/```[\s\S]*?```/g, '') // Code blocks
             .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1') // Links
             .replace(/^\s*[-*+]\s+/gm, '') // Lists
             .replace(/^\s*\d+\.\s+/gm, '') // Numbered lists

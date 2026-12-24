@@ -1,0 +1,59 @@
+import { MarkdownReader } from '../../../src/knowledge/readers';
+
+describe('MarkdownReader fenced code', () => {
+  const parse = (...lines: string[]) => new MarkdownReader().parse(lines.join('\n'), 'docs/guide.md');
+
+  it('does not read code as the title, headers, links or plain text', () => {
+    const doc = parse(
+      'Intro.',
+      '',
+      '```bash',
+      '# install deps',
+      'npm install # [x](http://in-code)',
+      '```',
+      '',
+      '# Real *Title*',
+      '',
+      'Run `npm test`, see [docs](http://docs).',
+    );
+
+    expect(doc.title).toBe('Real *Title*');
+    expect(doc.metadata.headers).toEqual(['Real *Title*']);
+    expect(doc.metadata.links).toEqual(['http://docs']);
+    expect(doc.content.split(/\n+/)).toEqual(['Intro.', 'Real Title', 'Run npm test, see docs.']);
+    // Sections still carry the original code.
+    expect(doc.sections).toEqual([
+      { content: 'Intro.\n\n```bash\n# install deps\nnpm install # [x](http://in-code)\n```' },
+      { title: 'Real *Title*', level: 1, content: 'Run `npm test`, see [docs](http://docs).' },
+    ]);
+  });
+
+  it('uses the file name when the only "# " line is a code comment', () => {
+    expect(parse('```bash', '# install deps', '```').title).toBe('guide.md');
+  });
+
+  it.each([
+    ['tilde fence', ['~~~sh', '# code', '~~~']],
+    ['longer fence around a shorter one', ['````md', '```', '# code', '```', '# code', '````']],
+    ['fence in a list item', ['- ```sh', '  # code', '# code', '  ```']],
+    ['numbered step', ['1. Install:', '   ```sh', '# code', '   ```']],
+    ['Windows line endings', ['```sh\r', '# code\r', '```\r']],
+  ])('ends the block at its own closing fence: %s', (_, block) => {
+    const doc = parse(...block, '# After', 'Text.');
+
+    expect(doc.metadata.headers).toEqual(['After']);
+    expect(doc.content).toMatch(/After\nText\.$/);
+    expect(doc.content).not.toContain('code');
+  });
+
+  it('treats an unclosed fence as code to the end of the document', () => {
+    const doc = parse('# Title', '', '```sh', '# code');
+
+    expect(doc.metadata.headers).toEqual(['Title']);
+    expect(doc.content).toBe('Title');
+  });
+
+  it('keeps triple-backtick inline code as text', () => {
+    expect(parse('```inline``` code', '# Title').metadata.headers).toEqual(['Title']);
+  });
+});
