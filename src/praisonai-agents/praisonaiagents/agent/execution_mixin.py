@@ -1886,9 +1886,9 @@ Write the complete compiled report:"""
                     _loop_detection.record_tool_outcome(
                         _ld_history, function_name, arguments, _result, _ld_config
                     )
-            # Sync parity: a successful tool is progress, not a doom loop.
+            # A successful tool is progress, not a doom loop, also when it returns None.
             tracker = getattr(self, '_doom_loop_tracker', None)
-            if tracker is not None and _result is not None and not (
+            if tracker is not None and not (
                 isinstance(_result, dict) and _result.get("error")
             ):
                 tracker.mark_progress(f"tool:{function_name}")

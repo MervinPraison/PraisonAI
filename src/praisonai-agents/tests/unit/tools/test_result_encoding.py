@@ -237,6 +237,17 @@ def test_async_execution_returns_the_raw_value_like_sync(stub):
     assert asyncio.run(agent.execute_tool_async("nothing", {})) is None
 
 
+def test_async_none_result_still_counts_as_progress(stub):
+    def save():
+        """Save, returning nothing."""
+
+    agent = Agent(name="m", instructions="hi", tools=[save], llm="gpt-4o-mini", output="silent", autonomy=True)
+    marked = []
+    agent._doom_loop_tracker.mark_progress = marked.append
+    assert asyncio.run(agent.execute_tool_async("save", {})) is None
+    assert marked == ["tool:save"]
+
+
 def test_adapter_error_dict_keeps_its_prose():
     from praisonaiagents.llm.adapters import DefaultAdapter
 
