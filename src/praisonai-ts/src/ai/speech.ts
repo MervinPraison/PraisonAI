@@ -4,6 +4,8 @@
  * Provides speech generation and transcription utilities.
  */
 
+import { checkModelRequest } from '../model-harness/guard';
+
 // ============================================================================
 // Types
 // ============================================================================
@@ -97,6 +99,7 @@ export interface TranscriptionSegment {
  * ```
  */
 export async function generateSpeech(options: GenerateSpeechOptions): Promise<GenerateSpeechResult> {
+  checkModelRequest(options.model);
   const [provider, model] = parseModel(options.model);
   
   switch (provider) {
@@ -215,6 +218,7 @@ async function generateSpeechAISDK(options: GenerateSpeechOptions): Promise<Gene
  * ```
  */
 export async function transcribe(options: TranscribeOptions): Promise<TranscribeResult> {
+  checkModelRequest(options.model);
   const [provider, model] = parseModel(options.model);
   
   switch (provider) {

@@ -128,7 +128,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
         # Per-command authorization, shared with Telegram/Slack so privileged
         # commands (e.g. /learn) can be restricted consistently across channels.
-        self._command_policy = build_command_access_policy(self.config)
+        self._command_policy = build_command_access_policy(self.config, "discord")
         # Use helper to build session manager
         from ._session import build_session_manager
         self._session: BotSessionManager = build_session_manager(
@@ -378,7 +378,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     model_name = parts[1] if len(parts) > 1 else None
                     response = handle_model_command(
                         self._session, user_id, model_name, self._agent,
-                        trusted_operator=user_id in self._command_policy.admin_users,
+                        trusted_operator=self._command_policy.is_admin(user_id),
                     )
                     await message.reply(response)
                     return
@@ -1400,7 +1400,8 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             # Defer the interaction
             await interaction.response.defer()
             if not is_sender_allowed(
-                self, interaction.user.id, getattr(interaction, "channel_id", "")
+                self, interaction.user.id, getattr(interaction, "channel_id", ""),
+                getattr(interaction.user, "name", None),
             ):
                 return
             

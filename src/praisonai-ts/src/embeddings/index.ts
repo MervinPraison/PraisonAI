@@ -9,6 +9,8 @@
  * - Embedding result types
  */
 
+import type { EmbeddingOptions } from '../llm/embeddings';
+
 // ============================================================================
 // Embedding Result Types
 // ============================================================================
@@ -22,6 +24,7 @@ export interface EmbeddingResult {
   model: string;
   dimensions: number;
   usage?: {
+    tokens?: number;
     promptTokens: number;
     totalTokens: number;
   };
@@ -35,6 +38,7 @@ export interface BatchEmbeddingResult {
   model: string;
   dimensions: number;
   usage?: {
+    tokens?: number;
     promptTokens: number;
     totalTokens: number;
   };
@@ -47,19 +51,12 @@ export interface BatchEmbeddingResult {
 /**
  * Embedding configuration.
  */
-export interface EmbeddingConfig {
-  model?: string;
-  dimensions?: number;
+export interface EmbeddingConfig extends EmbeddingOptions {
   apiKey?: string;
   baseUrl?: string;
 }
 
-const DEFAULT_CONFIG: EmbeddingConfig = {
-  model: 'text-embedding-3-small',
-  dimensions: 1536,
-};
-
-let _globalConfig: EmbeddingConfig = { ...DEFAULT_CONFIG };
+let _globalConfig: EmbeddingConfig = {};
 
 /**
  * Set global embedding configuration.
@@ -87,76 +84,32 @@ export function getDimensions(model?: string): number {
 }
 
 // ============================================================================
-// Sync Embedding Functions
+// Embedding Functions
 // ============================================================================
+
+/** Token counts in both spellings; an embedding request has no output tokens. */
+function toUsage(usage?: { tokens: number }): EmbeddingResult['usage'] {
+  return usage && { tokens: usage.tokens, promptTokens: usage.tokens, totalTokens: usage.tokens };
+}
 
 /**
  * Generate embedding for a single text.
- * Python parity: praisonaiagents/knowledge
- */
-export function embed(text: string, config?: EmbeddingConfig): EmbeddingResult {
-  const cfg = { ..._globalConfig, ...config };
-  const dimensions = getDimensions(cfg.model);
-  
-  // Embedding requires a network call, so it cannot be done synchronously.
-  // This function previously returned random vectors, which made every
-  // similarity search silently meaningless rather than failing.
-  throw new Error(
-    `Cannot embed synchronously (model '${cfg.model ?? 'text-embedding-3-small'}', ` +
-      `${dimensions} dims). Use the async embedder instead:\n` +
-      "  import { embed } from 'praisonai/llm/embeddings';\n" +
-      '  const { embedding } = await embed(text, { model });'
-  );
-}
-
-/**
- * Alias for embed.
- * Python parity: praisonaiagents/knowledge
- */
-export function embedding(text: string, config?: EmbeddingConfig): EmbeddingResult {
-  return embed(text, config);
-}
-
-/**
- * Generate embeddings for multiple texts.
- * Python parity: praisonaiagents/knowledge
- */
-export function embeddings(texts: string[], config?: EmbeddingConfig): BatchEmbeddingResult {
-  const cfg = { ..._globalConfig, ...config };
-  const dimensions = getDimensions(cfg.model);
-  
-  // Same reason as embed(): a real embedding needs the network.
-  throw new Error(
-    `Cannot embed ${texts.length} text(s) synchronously (model ` +
-      `'${cfg.model ?? 'text-embedding-3-small'}', ${dimensions} dims). ` +
-      "Use the async embedder instead:\n" +
-      "  import { embedMany } from 'praisonai/llm/embeddings';\n" +
-      '  const vectors = await embedMany(texts, { model });'
-  );
-}
-
-// ============================================================================
-// Async Embedding Functions
-// ============================================================================
-
-/**
- * Async generate embedding for a single text.
  *
- * Delegates to the real network-backed embedder in `../llm/embeddings`
- * (AI SDK preferred, native OpenAI fallback) rather than the throwing sync
- * placeholder. `model` is the only field that maps across; the returned
+ * Delegates to the network-backed embedder in `../llm/embeddings` (AI SDK
+ * preferred, native OpenAI fallback), loaded on first use. The returned
  * `dimensions` is the real vector length, not a lookup.
  *
  * Python parity: praisonaiagents/knowledge
  */
 export async function aembed(text: string, config?: EmbeddingConfig): Promise<EmbeddingResult> {
   const cfg = { ..._globalConfig, ...config };
-  const { embed: embedAsync } = await import('../llm/embeddings');
-  const { embedding } = await embedAsync(text, { model: cfg.model });
+  const { embed: embedAsync, getDefaultEmbeddingModel } = await import('../llm/embeddings');
+  const { embedding, usage } = await embedAsync(text, cfg);
   return {
     embedding,
-    model: cfg.model ?? 'text-embedding-3-small',
+    model: cfg.model ?? getDefaultEmbeddingModel(cfg.provider),
     dimensions: embedding.length,
+    usage: toUsage(usage),
   };
 }
 
@@ -169,23 +122,30 @@ export async function aembedding(text: string, config?: EmbeddingConfig): Promis
 }
 
 /**
- * Async generate embeddings for multiple texts.
- *
- * Delegates to the real `embedMany` in `../llm/embeddings` rather than the
- * throwing sync placeholder.
+ * Generate embeddings for multiple texts in one request.
  *
  * Python parity: praisonaiagents/knowledge
  */
 export async function aembeddings(texts: string[], config?: EmbeddingConfig): Promise<BatchEmbeddingResult> {
   const cfg = { ..._globalConfig, ...config };
-  const { embedMany } = await import('../llm/embeddings');
-  const { embeddings: vectors } = await embedMany(texts, { model: cfg.model });
+  const { embedMany, getDefaultEmbeddingModel } = await import('../llm/embeddings');
+  const { embeddings: vectors, usage } = await embedMany(texts, cfg);
   return {
     embeddings: vectors,
-    model: cfg.model ?? 'text-embedding-3-small',
+    model: cfg.model ?? getDefaultEmbeddingModel(cfg.provider),
     dimensions: vectors[0]?.length ?? getDimensions(cfg.model),
+    usage: toUsage(usage),
   };
 }
+
+/** Same as aembed(): an embedding needs the network, so this returns a promise too. */
+export const embed = aembed;
+
+/** Alias for embed. */
+export const embedding = aembedding;
+
+/** Same as aembeddings(). */
+export const embeddings = aembeddings;
 
 // ============================================================================
 // Utility Functions

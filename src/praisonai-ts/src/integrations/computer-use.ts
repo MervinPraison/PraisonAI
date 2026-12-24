@@ -244,10 +244,12 @@ export class ComputerUseClient {
 
   /**
    * Get tools for use with an agent.
+   * An Agent takes them as a list: `tools: Object.values(computer.getTools())`.
    */
   getTools(): Record<string, any> {
     return {
       computer_screenshot: {
+        name: 'computer_screenshot',
         description: 'Take a screenshot of the current screen',
         parameters: { type: 'object', properties: {} },
         execute: async () => {
@@ -256,6 +258,7 @@ export class ComputerUseClient {
         },
       },
       computer_click: {
+        name: 'computer_click',
         description: 'Click at specific coordinates on the screen',
         parameters: {
           type: 'object',
@@ -272,6 +275,7 @@ export class ComputerUseClient {
         },
       },
       computer_type: {
+        name: 'computer_type',
         description: 'Type text using the keyboard',
         parameters: {
           type: 'object',
@@ -286,6 +290,7 @@ export class ComputerUseClient {
         },
       },
       computer_key: {
+        name: 'computer_key',
         description: 'Press a key or key combination (e.g., "Enter", "Control+C")',
         parameters: {
           type: 'object',
@@ -300,6 +305,7 @@ export class ComputerUseClient {
         },
       },
       computer_scroll: {
+        name: 'computer_scroll',
         description: 'Scroll the screen',
         parameters: {
           type: 'object',
@@ -319,6 +325,7 @@ export class ComputerUseClient {
         },
       },
       computer_execute: {
+        name: 'computer_execute',
         description: 'Execute a shell command (requires approval)',
         parameters: {
           type: 'object',

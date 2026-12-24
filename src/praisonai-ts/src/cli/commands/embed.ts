@@ -90,10 +90,11 @@ async function textCommand(args: string[], options: EmbedOptions, outputFormat: 
   }
 
   try {
-    const { embed, embedMany, getDefaultEmbeddingModel, isAISDKAvailable } = await import('../../llm');
+    const { embed, embedMany, isAISDKAvailable } = await import('../../llm');
+    const { resolveEmbeddingModel } = await import('../../llm/embeddings');
     
     const startTime = Date.now();
-    const model = options.model || getDefaultEmbeddingModel(options.provider);
+    const model = resolveEmbeddingModel({ model: options.model, provider: options.provider });
     const aiSdkAvailable = await isAISDKAvailable();
     
     let result: { embeddings: number[][]; usage?: { tokens: number } };
@@ -194,10 +195,11 @@ async function fileCommand(args: string[], options: EmbedOptions, outputFormat: 
     }
     
     const content = fs.readFileSync(absolutePath, 'utf-8');
-    const { embed, getDefaultEmbeddingModel, isAISDKAvailable } = await import('../../llm');
+    const { embed, isAISDKAvailable } = await import('../../llm');
+    const { resolveEmbeddingModel } = await import('../../llm/embeddings');
     
     const startTime = Date.now();
-    const model = options.model || getDefaultEmbeddingModel(options.provider);
+    const model = resolveEmbeddingModel({ model: options.model, provider: options.provider });
     const aiSdkAvailable = await isAISDKAvailable();
     
     const result = await embed(content, { 
@@ -280,7 +282,8 @@ async function queryCommand(args: string[], options: EmbedOptions, outputFormat:
   }
 
   try {
-    const { embed, cosineSimilarity, getDefaultEmbeddingModel } = await import('../../llm');
+    const { embed, cosineSimilarity } = await import('../../llm');
+    const { resolveEmbeddingModel } = await import('../../llm/embeddings');
     
     // Load embeddings data
     const data = JSON.parse(fs.readFileSync(dataFile, 'utf-8'));
@@ -291,8 +294,9 @@ async function queryCommand(args: string[], options: EmbedOptions, outputFormat:
       throw new Error('No embeddings found in data file');
     }
     
-    // Embed the query
-    const model = options.model || data.model || getDefaultEmbeddingModel(options.provider);
+    // Embed the query with the model that made the file, which names its own provider
+    const model = (!options.model && data.model)
+      || resolveEmbeddingModel({ model: options.model, provider: options.provider });
     const queryResult = await embed(query, { model, backend: options.backend });
     
     // Calculate similarities
@@ -341,7 +345,8 @@ async function modelsCommand(args: string[], options: EmbedOptions, outputFormat
     { provider: 'openai', model: 'text-embedding-3-small', dimensions: 1536, description: 'Fast, cost-effective' },
     { provider: 'openai', model: 'text-embedding-3-large', dimensions: 3072, description: 'Higher quality' },
     { provider: 'openai', model: 'text-embedding-ada-002', dimensions: 1536, description: 'Legacy model' },
-    { provider: 'google', model: 'text-embedding-004', dimensions: 768, description: 'Google embedding' },
+    { provider: 'google', model: 'gemini-embedding-2', dimensions: 3072, description: 'Google, latest' },
+    { provider: 'google', model: 'gemini-embedding-001', dimensions: 3072, description: 'Google, text only' },
     { provider: 'cohere', model: 'embed-english-v3.0', dimensions: 1024, description: 'Cohere English' },
     { provider: 'cohere', model: 'embed-multilingual-v3.0', dimensions: 1024, description: 'Cohere Multilingual' },
   ];

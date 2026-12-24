@@ -24,8 +24,8 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Approval | 1 | 10 | 4882 |
 | ✅ Audio | 2 | 12 | 1012 |
 | ✅ Auto Generation | 5 | 12 | 4208 |
-| ✅ Autonomy | 3 | 7 | 3080 |
-| ✅ Bots | 7 | 42 | 18252 |
+| ✅ Autonomy | 3 | 7 | 3111 |
+| ✅ Bots | 7 | 42 | 18256 |
 | ✅ Budget | 1 | 1 | 287 |
 | ✅ CLI | 5 | 127 | 41266 |
 | ✅ Chunking | 2 | 1 | 295 |
@@ -39,11 +39,11 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Embeddings | 6 | 23 | 2078 |
 | ✅ Evaluation | 1 | 9 | 3824 |
 | ✅ Events | 1 | 2 | 795 |
-| ✅ Execution | 3 | 5 | 1886 |
+| ✅ Execution | 3 | 5 | 1889 |
 | ✅ Failover | 2 | 1 | 576 |
 | ✅ Files | 2 | 7 | 2720 |
 | ✅ Flow | 1 | 3 | 811 |
-| ✅ Gateway | 7 | 110 | 43989 |
+| ✅ Gateway | 7 | 110 | 44084 |
 | ✅ Guardrails | 5 | 5 | 2973 |
 | ✅ Handoffs | 11 | 6 | 3011 |
 | ✅ Hooks | 2 | 9 | 5572 |

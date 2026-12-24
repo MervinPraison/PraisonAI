@@ -32,6 +32,7 @@
 import { randomUUID } from '../utils/uuid';
 import type { Request } from '@modelcontextprotocol/sdk/types.js';
 import { listAllTools } from '../utils/mcp-pagination';
+import { timerDelay } from '../utils/timers';
 
 /**
  * MCP Transport types
@@ -146,8 +147,8 @@ export class MCPClient {
             command: config.command ?? '',
             args: config.args ?? [],
             env: config.env ?? {},
-            timeout: config.timeout ?? 30000,
-            requestTimeout: config.requestTimeout ?? 60000,
+            timeout: timerDelay(config.timeout ?? 30000),
+            requestTimeout: timerDelay(config.requestTimeout ?? 60000),
             verbose: config.verbose ?? false,
             apiKey: config.apiKey ?? '',
         };

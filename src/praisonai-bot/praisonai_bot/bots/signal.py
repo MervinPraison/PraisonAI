@@ -128,10 +128,10 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._poll_interval = max(0.2, float(poll_interval))
 
         # DM allowlist: ``allowed_users`` adds to the config's own list.
-        listed = self.config.allowed_users
+        listed = self.config.allowed_users or []
         if more := [u for u in user_ids({"allowed_users": allowed_users}) if u not in listed]:
             self.config = replace(self.config, allowed_users=[*listed, *more])
-        warn_if_nobody_matches(self.config.allowed_users, "signal")
+        warn_if_nobody_matches(self.config.allowed_users or [], "signal")
         # Sender -> every id of that account, so a config reload can judge its runs.
         self._sender_ids: Dict[str, List[str]] = {}
 

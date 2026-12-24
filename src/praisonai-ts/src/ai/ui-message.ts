@@ -5,6 +5,8 @@
  * Compatible with AI SDK v6's UIMessage format for seamless integration.
  */
 
+import { randomUUID } from '../utils/uuid';
+
 // ============================================================================
 // Core Types
 // ============================================================================
@@ -276,7 +278,7 @@ export async function convertToModelMessages(
  */
 export function convertToUIMessages(
   messages: ModelMessage[],
-  generateId: () => string = () => crypto.randomUUID()
+  generateId: () => string = () => randomUUID()
 ): UIMessage[] {
   const uiMessages: UIMessage[] = [];
 
@@ -369,7 +371,7 @@ export function createTextMessage(
   id?: string
 ): UIMessage {
   return {
-    id: id || crypto.randomUUID(),
+    id: id || randomUUID(),
     role,
     parts: [{ type: 'text', text, state: 'done' }],
   };
@@ -380,7 +382,7 @@ export function createTextMessage(
  */
 export function createSystemMessage(text: string, id?: string): UIMessage {
   return {
-    id: id || crypto.randomUUID(),
+    id: id || randomUUID(),
     role: 'system',
     parts: [{ type: 'text', text, state: 'done' }],
   };

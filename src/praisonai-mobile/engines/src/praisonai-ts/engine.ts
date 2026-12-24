@@ -84,6 +84,13 @@ export interface ConversationHistory {
   messages(): readonly HistoryMessage[];
 }
 
+/** Stop reasons of a turn that ended before its answer was complete. */
+const UNFINISHED: Readonly<Record<string, string>> = {
+  max_steps: "the agent stopped after reaching its step limit",
+  length_truncated: "the answer was cut off at the model's token limit",
+  content_filtered: "the provider's content filter stopped the answer",
+};
+
 /** Capabilities, stated against what the engine can REPORT. */
 export const PRAISONAI_TS_CAPABILITIES: EngineCapabilities = {
   streaming: true,
@@ -221,16 +228,12 @@ export function createPraisonTsEngine(options: PraisonEngineOptions): AgentEngin
         return;
       }
 
-      if (agent.lastStopReason === "max_steps") {
+      const unfinished = UNFINISHED[agent.lastStopReason ?? ""];
+      if (unfinished) {
         // Real output may exist, but the turn did not finish. Reporting it as a
         // normal answer is how a truncated run looks complete.
         terminated = true;
-        yield {
-          type: "error",
-          msgId,
-          kind: "internal",
-          message: "the agent stopped after reaching its step limit",
-        };
+        yield { type: "error", msgId, kind: "internal", message: unfinished };
         return;
       }
 

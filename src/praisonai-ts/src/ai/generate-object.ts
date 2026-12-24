@@ -6,6 +6,7 @@
 
 import type { Message } from './types';
 import { requireAISDK } from './load-ai-sdk';
+import { checkModelRequest } from '../model-harness/guard';
 
 export interface GenerateObjectOptions<T = unknown> {
   /** Model to use */
@@ -81,6 +82,7 @@ export interface StreamObjectResult<T = unknown> {
  * Resolve model string to AI SDK model instance
  */
 async function resolveModel(modelString: string) {
+  checkModelRequest(modelString);
   let provider = 'openai';
   let modelId = modelString;
   

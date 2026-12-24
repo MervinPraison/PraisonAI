@@ -57,6 +57,8 @@ export async function executeRun(args: string[], options: AgentsOptions): Promis
 
   try {
     // Create agents from definitions or use defaults
+    // Pretty output shows the answers as they stream; a quiet agent prints nothing.
+    const verbose = config.verbose || outputFormat === 'pretty';
     let agentList: Agent[];
     
     if (options.agents) {
@@ -66,7 +68,7 @@ export async function executeRun(args: string[], options: AgentsOptions): Promis
           instructions,
           name: `Agent_${i + 1}`,
           llm: config.model,
-          verbose: config.verbose
+          verbose
         })
       );
     } else {
@@ -78,13 +80,13 @@ export async function executeRun(args: string[], options: AgentsOptions): Promis
           instructions: 'Research the assigned topic thoroughly.',
           name: 'Researcher',
           llm: config.model,
-          verbose: config.verbose
+          verbose
         }),
         new Agent({
           instructions: 'Summarize and write a clear report based on the research provided.',
           name: 'Writer',
           llm: config.model,
-          verbose: config.verbose
+          verbose
         })
       ];
     }

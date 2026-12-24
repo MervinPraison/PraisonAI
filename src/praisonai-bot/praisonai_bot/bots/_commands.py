@@ -44,13 +44,16 @@ class CommandAccessPolicy:
         """Initialize command access policy.
         
         Args:
-            admin_users: Set of user IDs who can run any command
+            admin_users: Set of user IDs who can run any command. An empty set
+                means no admins (privileged commands are restricted); None
+                means not configured
             user_allowed_commands: Set of commands regular users can run.
                 None means all commands allowed (backward compatibility)
             platform: Channel platform; phone ids compare by their digits
         """
         self.platform = platform
         self.admin_users = admin_users or set()
+        self._admins_written = admin_users is not None
         self.user_allowed_commands = user_allowed_commands
 
     @property
@@ -60,8 +63,14 @@ class CommandAccessPolicy:
         When False the policy is permissive (legacy behaviour); when True the
         privileged-command guard applies.
         """
-        return bool(self.admin_users) or self.user_allowed_commands is not None
+        return bool(self.admin_users) or self._admins_written or self.user_allowed_commands is not None
     
+    def is_admin(self, user_id: str) -> bool:
+        """Whether *user_id* is one of ``admin_users``, in any form an id is written."""
+        from ._channel_access import is_listed
+
+        return is_listed(user_id, self.admin_users, self.platform)
+
     def can_run(self, user_id: str, command: str) -> bool:
         """Check if user can run a specific command.
         
@@ -72,10 +81,8 @@ class CommandAccessPolicy:
         Returns:
             True if user can run the command
         """
-        from ._channel_access import is_listed
-
         # Admins can run any command
-        if is_listed(user_id, self.admin_users, self.platform):
+        if self.is_admin(user_id):
             return True
         
         # Always-allowed commands are available to everyone
@@ -107,7 +114,7 @@ class CommandAccessPolicy:
         Returns:
             Set of command names the user can run
         """
-        if user_id in self.admin_users:
+        if self.is_admin(user_id):
             return all_commands
         
         if self.user_allowed_commands is None:
@@ -363,7 +370,7 @@ class CommandRegistry:
             lines.append(f"Username: {username}")
         
         if policy:
-            if user_id in policy.admin_users:
+            if policy.is_admin(user_id):
                 lines.append("Role: Admin (all commands available)")
             else:
                 lines.append("Role: User")
@@ -700,10 +707,9 @@ def build_command_access_policy(config: Any, platform: str = "") -> CommandAcces
     Returns:
         A configured CommandAccessPolicy.
     """
-    from ._channel_access import access_setting, split_ids
+    from ._channel_access import access_setting, admin_ids, split_ids, warn_unmatched_ids
 
-    admin_users = set(split_ids(access_setting(config, "admin_users")))
-
+    warn_unmatched_ids(config, platform)
     user_allowed_commands: Optional[Set[str]] = None
     allowed_raw = access_setting(config, "user_allowed_commands")
     if allowed_raw is not None:
@@ -712,7 +718,7 @@ def build_command_access_policy(config: Any, platform: str = "") -> CommandAcces
         user_allowed_commands = set(split_ids(allowed_raw))
 
     return CommandAccessPolicy(
-        admin_users=admin_users,
+        admin_users=admin_ids(config, platform),
         user_allowed_commands=user_allowed_commands,
         platform=platform,
     )
