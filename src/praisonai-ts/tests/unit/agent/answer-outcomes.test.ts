@@ -112,3 +112,25 @@ it('reports an answer that stopped with an error', async () => {
   await expect(agent.chat('hi')).rejects.toThrow('stopped with an error');
   expect(agent.lastStopReason).toBe('error');
 });
+
+describe('lastStopReason of a run that rejects', () => {
+  const agentWith = (extra: object) =>
+    new Agent({ instructions: 'x', verbose: false, llm: 'gpt-4o-mini', apiKey: 'test', baseURL: `${origin}/v1`, ...extra });
+  beforeEach(() => { mode = 'stop'; });
+
+  it('is error when a guardrail rejects the answer', async () => {
+    const agent = agentWith({ guardrails: () => [false, 'no'] });
+    await expect(agent.start('hi')).rejects.toThrow('blocked the response');
+    expect(agent.lastStopReason).toBe('error');
+  });
+
+  it('is error when the run stops before the model call, also after a good run', async () => {
+    let block = false;
+    const agent = agentWith({ hooks: { agent_start: () => (block ? null : undefined) } });
+    await agent.start('hi');
+    expect(agent.lastStopReason).toBe('completed');
+    block = true;
+    await expect(agent.start('hi')).rejects.toThrow('blocked by an agent_start hook');
+    expect(agent.lastStopReason).toBe('error');
+  });
+});

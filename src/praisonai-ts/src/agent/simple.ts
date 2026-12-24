@@ -2806,11 +2806,18 @@ export class Agent {
     // drift away from the turn machinery as entry points are added. A turn
     // that throws leaves the previous result in place rather than clearing it.
     const link = linkAbortSignal(signal ?? this.signal);
+    this.lastStopReason = null;
     try {
       const result = await Logger.duringRun(this.verbose, () =>
         this.runTurnUnrecorded(prompt, previousResult, onToken, link.signal, onEvent, options));
       this._lastResult = result;
       return result;
+    } catch (error) {
+      // The model call itself was fine, or never made: a guardrail, rule, hook or reflection ended the run.
+      if (!this.lastStopReason || this.lastStopReason === 'completed') {
+        this.lastStopReason = link.signal.aborted ? 'cancelled' : 'error';
+      }
+      throw error;
     } finally {
       link.unlink();
     }
