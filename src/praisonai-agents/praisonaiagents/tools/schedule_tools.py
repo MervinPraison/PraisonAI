@@ -179,6 +179,20 @@ def schedule_add(
 
         sched = parse_schedule(schedule, tz=tz or None)
 
+        if until:
+            # An unparseable ``until`` is treated as already elapsed at fire
+            # time (fail safe), so the job would be retired without ever
+            # running. Reject it here, where the caller can still fix it.
+            from datetime import datetime
+            from ..scheduler.due import localize_wall_clock
+
+            try:
+                localize_wall_clock(datetime.fromisoformat(until), tz or None)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid ISO 8601 timestamp for 'until': {until!r}"
+                ) from exc
+
         delivery = None
         origin = None
         
