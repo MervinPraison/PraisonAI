@@ -90,9 +90,10 @@ export class TextReader implements Reader {
 
 /**
  * Fenced code blocks (``` or ~~~), also inside lists and blockquotes. The closing
- * fence is at least as long as the opening one; an unclosed block runs to the end.
+ * fence is at least as long as the opening one. An unclosed block runs to the end,
+ * unless it is indented: that may be literal backticks in an indented code block.
  */
-const FENCED_CODE = /^(?:[ \t>]|[-*+][ \t]|\d+[.)][ \t])*(([`~])\2{2,})[^`\n]*\n[\s\S]*?(?:^[ \t>]*\1\2*[ \t]*$|$(?![\s\S]))/gm;
+const FENCED_CODE = /^(?:[ \t>]|[-*+][ \t]|\d+[.)][ \t])*(([`~])\2{2,})(?!\2)[^`\n]*\n[\s\S]*?^[ \t>]*\1\2*[ \t]*$|^ {0,3}(?:`{3,}|~{3,})[^`\n]*\n[\s\S]*/gm;
 
 /**
  * MarkdownReader - Markdown files

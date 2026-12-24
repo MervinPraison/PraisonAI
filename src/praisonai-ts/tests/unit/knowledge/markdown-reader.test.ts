@@ -56,6 +56,17 @@ describe('MarkdownReader fenced code', () => {
     expect(doc.content).toBe('Title');
   });
 
+  it('does not read an indented literal fence as an unclosed block', () => {
+    const doc = parse('    ```', '', '# Title', 'Text.');
+
+    expect(doc.title).toBe('Title');
+    expect(doc.content).toMatch(/Title\nText\.$/);
+  });
+
+  it('does not close a fence on a shorter one', () => {
+    expect(parse('~~~~', '~~~', '# code').metadata.headers).toEqual([]);
+  });
+
   it('keeps triple-backtick inline code as text', () => {
     expect(parse('```inline``` code', '# Title').metadata.headers).toEqual(['Title']);
   });
