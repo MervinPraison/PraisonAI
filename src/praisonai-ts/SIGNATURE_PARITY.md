@@ -46,7 +46,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 
 ### `Agent.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:635`
+- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:644`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:198` (ctor `src/praisonai-ts/src/agent/simple.ts:1036`)
 - Counts: 42 python params: 29 exact, 8 camelCase, 2 alias, 3 flattened, 0 missing; 8 mismatches; 8 waived; 14 TS-only of 62
 
@@ -220,7 +220,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5044`
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5082`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:3633`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 2 TS-only of 19
 
