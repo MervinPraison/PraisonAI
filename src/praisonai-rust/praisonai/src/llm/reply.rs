@@ -300,12 +300,12 @@ fn first_choice(body: &Value) -> Option<&Value> {
     body.get("choices")?.get(0)
 }
 
-fn array(value: Option<&Value>) -> &[Value] {
+pub(super) fn array(value: Option<&Value>) -> &[Value] {
     value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
 /// A string field, `None` when absent, blank or of another type.
-fn string(value: Option<&Value>) -> Option<String> {
+pub(super) fn string(value: Option<&Value>) -> Option<String> {
     let text = value?.as_str()?;
     (!text.trim().is_empty()).then(|| text.to_string())
 }
@@ -323,7 +323,7 @@ fn text(value: Option<&Value>) -> String {
 }
 
 /// Tool arguments are a JSON string by contract, a JSON value in practice.
-fn arguments(value: Option<&Value>) -> String {
+pub(super) fn arguments(value: Option<&Value>) -> String {
     match value {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(text)) => text.clone(),
@@ -331,14 +331,18 @@ fn arguments(value: Option<&Value>) -> String {
     }
 }
 
-/// Token counts, or `None` if the server sent none: unknown is not zero.
 fn usage(body: &Value) -> Option<Usage> {
-    let usage = body.get("usage")?;
+    token_counts(body.get("usage")?, "prompt_tokens", "completion_tokens")
+}
+
+/// Token counts, or `None` if the server sent none: unknown is not zero.
+/// `prompt` and `completion` are the names of two of them.
+pub(super) fn token_counts(usage: &Value, prompt: &str, completion: &str) -> Option<Usage> {
     let count = |name: &str| {
         let count = usage.get(name)?.as_u64()?;
         Some(u32::try_from(count).unwrap_or(u32::MAX))
     };
-    let (prompt, completion) = (count("prompt_tokens"), count("completion_tokens"));
+    let (prompt, completion) = (count(prompt), count(completion));
     let total = count("total_tokens");
     prompt.or(completion).or(total)?;
     let (prompt, completion) = (prompt.unwrap_or(0), completion.unwrap_or(0));

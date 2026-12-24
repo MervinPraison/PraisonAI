@@ -77,8 +77,8 @@ def test_concurrent_learned_rules_are_not_lost(tmp_path):
     assert len(rules) == threads * per_thread
 
 
-def test_learned_rule_is_deduplicated(tmp_path):
+def test_learned_rule_is_saved_once_with_the_latest_answer(tmp_path):
     cfg = PolicyConfig(rules_file=str(tmp_path / "r.rules"))
     assert cfg.save_learned_rule("tool:ls", "allow")
     assert cfg.save_learned_rule("tool:ls", "deny")
-    assert cfg.load_learned_rules() == [{"resource": "tool:ls", "action": "allow"}]
+    assert cfg.load_learned_rules() == [{"resource": "tool:ls", "action": "deny"}]
