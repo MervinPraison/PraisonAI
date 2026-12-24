@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 # A gateway started much later must not send old news.
 _PENDING_TTL = 24 * 3600
+# Finished rows only stop a crashed job from being queued twice.
+_FINISHED_TTL = 7 * 24 * 3600
 # A running gateway that has not announced its channels by now does not read this queue.
 _STARTUP_GRACE = 60
 
@@ -146,19 +148,13 @@ class SQLiteHandoff:
             route = self._bound(name)
         payload = json.dumps(dict(target=target.to_dict(), text=text, media=list(media or ()),
                                   authored_by=authored_by))
+        now = time.time()
         with self._db() as db:
+            db.execute("DELETE FROM deliveries WHERE status!='pending' AND created_at < ?", (now - _FINISHED_TTL,))
             return db.execute("""
                 INSERT INTO deliveries(key, channel, payload, created_at) VALUES (?, ?, ?, ?)
                 ON CONFLICT(key) DO NOTHING
-            """, (key, route, payload, time.time())).rowcount == 1
-
-    def _reserve_direct(self, key: str, channel: str, owner: str) -> bool:
-        """Claim the same key as queued delivery before calling a direct sender."""
-        with self._db() as db:
-            return db.execute("""
-                INSERT INTO deliveries(key, channel, owner, status) VALUES (?, ?, ?, 'unknown')
-                ON CONFLICT(key) DO NOTHING
-            """, (key, channel, owner)).rowcount == 1
+            """, (key, route, payload, now)).rowcount == 1
 
     def status(self, key: str) -> Optional[str]:
         if not self.path.is_file():

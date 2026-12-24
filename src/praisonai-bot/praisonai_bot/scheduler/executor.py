@@ -1742,10 +1742,9 @@ class ScheduledAgentExecutor:
     async def _dispatch_delivery(
         self, delivery: "DeliveryTarget", text: str, authored_by: str = "agent",
         *, job: Optional["ScheduleJob"] = None,
-    ) -> Union[bool, str, None]:
+    ) -> Union[bool, str]:
         """Return True for sent, False for rejected, or ``"queued"`` for the gateway to send.
 
-        None means an earlier attempt already claimed this occurrence.
         Incident notices omit job because their state transitions require a
         synchronous acknowledgement. Live handlers keep their existing contract.
         """
@@ -1793,60 +1792,44 @@ class ScheduledAgentExecutor:
             except (TypeError, ValueError):  # pragma: no cover - builtins
                 pass
 
-        # Only a spent claim can be retried with the same timestamp after a crash.
-        claimed = getattr(job, "_run_counted", False) and job.last_run_at is not None
-        retryable = claimed and getattr(job, "_retiring", 0) != 0
-        if offer or retryable:
+        if offer:
             import sqlite3
 
             from ..gateway.port_utils import resolve_state_dir
             from ._handoff import SQLiteHandoff
 
             queue = SQLiteHandoff(resolve_state_dir())
+            # A crashed one-shot is claimed again with the same timestamp.
+            claimed = getattr(job, "_run_counted", False) and job.last_run_at is not None
             key = f"{job.id}:{job.last_run_at!r}" if claimed else uuid.uuid4().hex
-            if offer:
-                home = os.getenv(f"{channel.upper()}_HOME_CHANNEL", "").strip()
-                # The platform's home chat may belong to a different account.
-                use_home = home and not delivery.channel_id and not account
-                target = replace(delivery, channel_id=home) if use_home else delivery
-                try:
-                    status = await asyncio.to_thread(
-                        queue._offer, target, text, key, authored_by, standalone=sender is not None,
-                    )
-                except (sqlite3.Error, OSError) as exc:
-                    if sender is None:
-                        raise RuntimeError(f"Cannot queue for the gateway in {queue.path}: {exc}") from exc
-                    logger.warning("Cannot use the delivery queue; sending job '%s' directly", job.id, exc_info=True)
-                    status = None
-                if status is not None:
-                    return {"pending": "queued", "delivered": True}.get(status)
+            home = os.getenv(f"{channel.upper()}_HOME_CHANNEL", "").strip()
+            # The platform's home chat may belong to a different account.
+            use_home = home and not delivery.channel_id and not account
+            target = replace(delivery, channel_id=home) if use_home else delivery
+            try:
+                status = await asyncio.to_thread(
+                    queue._offer, target, text, key, authored_by, standalone=sender is not None,
+                )
+            except (sqlite3.Error, OSError) as exc:
+                if sender is None:
+                    raise RuntimeError(f"Cannot queue for the gateway in {queue.path}: {exc}") from exc
+                logger.warning("Cannot use the delivery queue; sending job '%s' directly", job.id, exc_info=True)
+                status = None
+            if status == "pending":
+                return "queued"
+            if status in ("delivered", "suppressed"):
+                return True
+            if status is not None:
+                raise RuntimeError(
+                    f"An earlier attempt left this result to the gateway, which recorded it as '{status}'. "
+                    "It is not sent again, to avoid sending it twice"
+                )
 
         if sender is None:
             raise RuntimeError(f"no live adapter and no standalone sender for channel {channel!r}")
-        if retryable:
-            owner = uuid.uuid4().hex
-            try:
-                if not await asyncio.to_thread(queue._reserve_direct, key, channel, owner):
-                    return None
-            except (sqlite3.Error, OSError) as exc:
-                # Busy or full: an earlier claim may still be there. A missing or
-                # damaged file holds no readable claim, so waiting cannot help.
-                readable = isinstance(exc, (sqlite3.OperationalError, OSError)) and os.path.isfile(queue.path)
-                if readable:
-                    raise
-                logger.warning("Cannot use the delivery queue; sending job '%s' without a claim", job.id, exc_info=True)
-                retryable = False
-
         result = sender(delivery, text, **kwargs)
-        if inspect.isawaitable(result):
+        if inspect.isawaitable(result):  # plugin senders may be sync (#6099)
             result = await result
-        if retryable:
-            outcome = "failed" if result is False else "delivered"
-            try:
-                await asyncio.to_thread(queue.settle, key, outcome, owner=owner)
-            except Exception:
-                # The committed reservation still prevents replay.
-                logger.warning("Cannot record direct delivery outcome for %s", key, exc_info=True)
         return result is not False
 
     def _incident_tracker(self) -> Optional[Any]:

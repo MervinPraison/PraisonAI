@@ -87,58 +87,53 @@ async def test_resident_gateway_beats_http_and_live_handler_still_wins(home, mon
     sender.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("first", ["live", "standalone", "queued", "no_attempt"])
-async def test_one_shot_retry_shares_delivery_record(home, monkeypatch, first):
+def claim_one_shot(home, target):
+    """One-shot job as claimed by a first run, and a function that claims it again after a crash."""
     from praisonaiagents.scheduler.store import FileScheduleStore
 
     store = FileScheduleStore(str(home))
-    job = ScheduleJob(name="once", schedule=Schedule(kind="every", every_seconds=60),
-                      delete_after_run=True, message="report", delivery=DeliveryTarget.parse("relay:room"))
-    store.add(job)
-    original, = store.claim_due(123.0, owner_id="first", lease_seconds=1)
-    queue = SQLiteHandoff(home)
-    key = f"{job.id}:{original.last_run_at!r}"
-
-    async def check_reserved(*args):
-        assert queue.status(key) == "unknown"
-        return True
-
-    send = AsyncMock(side_effect=check_reserved)
-    live = ScheduledAgentExecutor(Mock(), Mock(), delivery_handler=send)
-    worker = ScheduledAgentExecutor(Mock(), Mock())
-    monkeypatch.setattr(_standalone_sender, "resolve_standalone_sender",
-                        lambda _, **k: send if first == "standalone" else None)
-    if first != "no_attempt":
-        executor = live if first == "live" else worker
-        await executor._dispatch_delivery(original.delivery, "report", job=original)
-        assert queue.status(key) == ("pending" if first == "queued" else "delivered")
-
-    # Simulate a crash before mark_run, then reclaim the same occurrence.
-    retry, = FileScheduleStore(str(home)).claim_due(125.0, owner_id="next")
-    monkeypatch.setattr(_standalone_sender, "resolve_standalone_sender", lambda _, **k: None)
-    executor = worker if first in ("live", "standalone") else live
-    await executor._dispatch_delivery(retry.delivery, "report", job=retry)
-    gateway = WebSocketGateway()
-    gateway._channel_bots["relay"] = Mock(send_message=send)
-    await gateway._drain_handoff(SQLiteHandoff(home))
-    send.assert_awaited_once()
-    assert queue.status(key) == "delivered"
+    store.add(ScheduleJob(name="once", schedule=Schedule(kind="every", every_seconds=60),
+                          delete_after_run=True, message="report", delivery=DeliveryTarget.parse(target)))
+    first, = store.claim_due(123.0, owner_id="first", lease_seconds=1)
+    return first, lambda: FileScheduleStore(str(home)).claim_due(125.0, owner_id="next")[0]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("live", [True, False])
-async def test_one_shot_reservation_failure_prevents_send(home, monkeypatch, live):
-    job = job_for("relay:room")
-    job._retiring = 1
-    send = AsyncMock(return_value=True)
-    monkeypatch.setattr(_standalone_sender, "resolve_standalone_sender", lambda _, **k: send)
-    monkeypatch.setattr(SQLiteHandoff, "_db", Mock(side_effect=sqlite3.OperationalError("disk full")))
+async def test_one_shot_killed_while_sending_is_sent_after_restart(home, telegram, live):
+    """Direct sends keep the job store's rule: a crashed one-shot runs once more."""
+    first, again = claim_one_shot(home, "telegram:123")
+    send = AsyncMock(return_value=True) if live else telegram
     executor = ScheduledAgentExecutor(Mock(), lambda _: SimpleNamespace(chat=lambda text: "news"),
                                       delivery_handler=send if live else None)
-    result = await executor._execute_one(job)
-    assert result.delivery_error == "disk full"
-    send.assert_not_called()
+    send.side_effect = asyncio.CancelledError  # nothing after the send runs, as when killed
+    with pytest.raises(asyncio.CancelledError):
+        await executor._execute_one(first)
+    send.side_effect = None
+    result = await executor._execute_one(again())
+    assert result.delivered and result.delivery_error is None
+    assert send.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome, error", [
+    ("pending", None), ("delivered", None), ("suppressed", None),
+    ("failed", "'failed'"), ("unknown", "'unknown'"),
+])
+async def test_queued_one_shot_is_queued_once_and_reports_a_loss(home, outcome, error):
+    first, again = claim_one_shot(home, "relay:room")
+    assert (await news_executor()._execute_one(first)).queued
+    queue = SQLiteHandoff(home)
+    row = queue.claim_next(owner="gateway", channels=["relay"])
+    queue.settle(row["key"], outcome, owner="gateway")
+
+    result = await news_executor()._execute_one(again())
+    assert result.queued == (outcome == "pending")
+    assert result.delivered == (outcome in ("delivered", "suppressed"))
+    assert error in result.delivery_error if error else result.delivery_error is None
+    left = queue.claim_next(owner="gateway", channels=["relay"])
+    assert bool(left) == (outcome == "pending")
+    assert queue.claim_next(owner="gateway", channels=["relay"]) is None
 
 
 @pytest.mark.asyncio
@@ -561,12 +556,9 @@ async def test_token_keeps_saved_account_and_origin_brings_its_own(home, telegra
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("one_shot", [False, True])
-async def test_damaged_database_does_not_stop_offline_send(home, telegram, one_shot):
+async def test_damaged_database_does_not_stop_offline_send(home, telegram):
     SQLiteHandoff(home).path.write_bytes(b"not a database" * 100)
-    job = job_for("telegram:123")
-    job._retiring = int(one_shot)
-    result = await news_executor()._execute_one(job)
+    result = await news_executor()._execute_one(job_for("telegram:123"))
     assert result.delivered and result.delivery_error is None
     telegram.assert_awaited_once()
     # A channel that needs the gateway cannot be queued, and says why.
@@ -575,9 +567,7 @@ async def test_damaged_database_does_not_stop_offline_send(home, telegram, one_s
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("one_shot", [False, True])
-async def test_unusable_state_folder_does_not_stop_a_direct_send(home, telegram, one_shot):
-    """No queue file can exist there, so no earlier claim can be missed."""
+async def test_unusable_state_folder_does_not_stop_a_direct_send(home, telegram):
     import shutil
 
     folder = SQLiteHandoff(home).path.parent
@@ -585,12 +575,10 @@ async def test_unusable_state_folder_does_not_stop_a_direct_send(home, telegram,
     folder.write_text("not a folder")
     live = AsyncMock(return_value=True)
     for handler, sender in ((None, telegram), (live, live)):
-        job = job_for("telegram:123")
-        job._retiring = int(one_shot)
         executor = ScheduledAgentExecutor(
             Mock(), lambda _: SimpleNamespace(chat=lambda text: "news"), delivery_handler=handler,
         )
-        result = await executor._execute_one(job)
+        result = await executor._execute_one(job_for("telegram:123"))
         assert result.delivered and result.delivery_error is None
         sender.assert_awaited_once()
 
@@ -691,6 +679,20 @@ def test_old_results_expire_instead_of_being_sent(home, monkeypatch):
     queue.enqueue(DeliveryTarget.parse("relay:room"), "new", idempotency_key="new")
     assert queue.claim_next(owner="gateway", channels=["relay"])["text"] == "new"
     assert queue.status("old") == queue.status("other") == "expired"
+
+
+def test_finished_rows_are_removed_after_a_week(home, monkeypatch):
+    queue, target = SQLiteHandoff(home), DeliveryTarget.parse("relay:room")
+    now = time.time()
+    monkeypatch.setattr(_handoff.time, "time", lambda: now - _handoff._FINISHED_TTL - 1)
+    for key in ("sent", "crashed", "waiting"):
+        queue.enqueue(target, "old", idempotency_key=key)
+    queue.settle(queue.claim_next(owner="gateway", channels=["relay"])["key"], "delivered", owner="gateway")
+    queue.claim_next(owner="gateway", channels=["relay"])
+    monkeypatch.setattr(_handoff.time, "time", lambda: now)
+    queue.enqueue(target, "new", idempotency_key="new")
+    assert queue.status("sent") is queue.status("crashed") is None
+    assert queue.status("waiting") == queue.status("new") == "pending"
 
 
 def test_idle_poll_takes_no_write_lock(home):
