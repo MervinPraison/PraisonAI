@@ -5,7 +5,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
-import { flushBeforeExit } from '../utils/exit-flush';
+import { flushBeforeExit, type ExitFlush } from '../utils/exit-flush';
 import { getLogger } from '../utils/logger';
 import { timerDelay } from '../utils/timers';
 
@@ -115,7 +115,7 @@ export class FileSessionStore implements ISessionStore {
     private defaultTTL?: number;
     private autoSaveInterval?: number;
     private saveTimer?: NodeJS.Timeout;
-    private cancelExitSave?: () => void;
+    private exitSave?: ExitFlush;
     private dirty: boolean = false;
     private saveQueue: Promise<void> = Promise.resolve();
     private pendingSaves: number = 0;
@@ -138,8 +138,13 @@ export class FileSessionStore implements ISessionStore {
             }, timerDelay(this.autoSaveInterval));
             // A forgotten close() must neither hang the program nor lose its last changes.
             this.saveTimer.unref?.();
-            this.cancelExitSave = flushBeforeExit(() => (this.dirty ? this.save() : undefined));
+            this.exitSave = flushBeforeExit(() => (this.dirty ? this.save() : undefined));
         }
+    }
+
+    private changed(): void {
+        this.dirty = true;
+        this.exitSave?.arm();
     }
 
     async load(): Promise<void> {
@@ -225,7 +230,7 @@ export class FileSessionStore implements ISessionStore {
 
         if (session.expiresAt && Date.now() > session.expiresAt) {
             this.sessions.delete(id);
-            this.dirty = true;
+            this.changed();
             return null;
         }
 
@@ -238,12 +243,12 @@ export class FileSessionStore implements ISessionStore {
         }
         session.updatedAt = Date.now();
         this.sessions.set(session.id, session);
-        this.dirty = true;
+        this.changed();
     }
 
     async delete(id: string): Promise<boolean> {
         const result = this.sessions.delete(id);
-        if (result) this.dirty = true;
+        if (result) this.changed();
         return result;
     }
 
@@ -254,7 +259,7 @@ export class FileSessionStore implements ISessionStore {
         for (const [id, session] of this.sessions) {
             if (session.expiresAt && now > session.expiresAt) {
                 this.sessions.delete(id);
-                this.dirty = true;
+                this.changed();
             } else {
                 sessions.push(session);
             }
@@ -265,13 +270,13 @@ export class FileSessionStore implements ISessionStore {
 
     async clear(): Promise<void> {
         this.sessions.clear();
-        this.dirty = true;
+        this.changed();
     }
 
     async close(): Promise<void> {
         if (this.saveTimer) {
             clearInterval(this.saveTimer);
-            this.cancelExitSave?.();
+            this.exitSave?.cancel();
         }
         await this.saveQueue;
         if (this.dirty) {

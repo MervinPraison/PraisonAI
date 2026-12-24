@@ -2,7 +2,7 @@
  * Telemetry - Usage tracking and analytics
  */
 
-import { flushBeforeExit } from '../utils/exit-flush';
+import { flushBeforeExit, type ExitFlush } from '../utils/exit-flush';
 import { timerDelay } from '../utils/timers';
 
 /** A server that does not answer must not hold up the end of the program. */
@@ -33,7 +33,7 @@ export class TelemetryCollector {
   private batchSize: number;
   private flushInterval: number;
   private flushTimer?: NodeJS.Timeout;
-  private cancelExitFlush?: () => void;
+  private exitFlush?: ExitFlush;
   private userId?: string;
   private sessionId: string;
 
@@ -71,6 +71,7 @@ export class TelemetryCollector {
     };
 
     this.events.push(event);
+    this.exitFlush?.arm();
 
     if (this.events.length >= this.batchSize) {
       this.flush();
@@ -186,14 +187,14 @@ export class TelemetryCollector {
     this.flushTimer = setInterval(() => this.flush(), timerDelay(this.flushInterval));
     // Telemetry must not keep a finished program running
     this.flushTimer.unref?.();
-    this.cancelExitFlush = flushBeforeExit(() => this.flush());
+    this.exitFlush = flushBeforeExit(() => this.flush());
   }
 
   private stopFlushTimer(): void {
     if (this.flushTimer) {
       clearInterval(this.flushTimer);
       this.flushTimer = undefined;
-      this.cancelExitFlush?.();
+      this.exitFlush?.cancel();
     }
   }
 
