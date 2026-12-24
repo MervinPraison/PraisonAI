@@ -240,6 +240,15 @@ function evaluateCondition(condition: string, input: any, context: any): boolean
       const [left, right] = condition.split('!==').map(s => s.trim());
       return getNestedValue(evalContext, left) !== parseValue(right);
     }
+    // Check >= and <= first: splitting them on '>' or '<' leaves '= 80' as the right side.
+    if (condition.includes('>=')) {
+      const [left, right] = condition.split('>=').map(s => s.trim());
+      return getNestedValue(evalContext, left) >= parseValue(right);
+    }
+    if (condition.includes('<=')) {
+      const [left, right] = condition.split('<=').map(s => s.trim());
+      return getNestedValue(evalContext, left) <= parseValue(right);
+    }
     if (condition.includes('>')) {
       const [left, right] = condition.split('>').map(s => s.trim());
       return getNestedValue(evalContext, left) > parseValue(right);

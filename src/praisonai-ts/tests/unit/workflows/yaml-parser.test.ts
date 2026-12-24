@@ -230,6 +230,35 @@ describe('createWorkflowFromYAML', () => {
     expect(workflow.stepCount).toBe(1);
   });
 
+  it.each([
+    ['score > 80', 'completed'],
+    ['score > 90', 'skipped'],
+    ['score >= 80', 'completed'],
+    ['score >= 90', 'completed'],
+    ['score >= 91', 'skipped'],
+    ['score < 95', 'completed'],
+    ['score < 90', 'skipped'],
+    ['score <= 95', 'completed'],
+    ['score <= 90', 'completed'],
+    ['score <= 89', 'skipped'],
+  ])('should run a step conditioned on "%s" as %s when score is 90', async (condition, status) => {
+    const definition = parseYAMLWorkflow(`
+name: conditional
+steps:
+  - name: publish
+    type: agent
+    agent: writer
+    condition: ${condition}
+`);
+    const writer = { chat: jest.fn().mockResolvedValue('published') };
+    const { workflow } = createWorkflowFromYAML(definition, { writer });
+
+    const { results } = await workflow.run('draft', { variables: { score: 90 } });
+
+    expect(results[0].status).toBe(status);
+    expect(writer.chat).toHaveBeenCalledTimes(status === 'completed' ? 1 : 0);
+  });
+
   it('should handle condition steps', () => {
     const definition: YAMLWorkflowDefinition = {
       name: 'conditional-workflow',
