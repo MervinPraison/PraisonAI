@@ -200,6 +200,34 @@ def test_agents_calling_each_other_under_gather_all_answer(size):
     _run_async(main)
 
 
+def test_a_cycle_is_found_after_another_gather_child_failed():
+    a, b = Bot("a"), Bot("b")
+
+    async def main():
+        failed, outcomes = asyncio.Event(), []
+
+        async def ask(other):
+            await failed.wait()
+            await asyncio.sleep(0)
+            try:
+                outcomes.append(await other.achat())
+            except turn_lock.AgentTurnDeadlockError as e:
+                outcomes.append(e)
+
+        async def fail():
+            await asyncio.sleep(0)
+            raise ValueError("sibling")
+
+        turns = [asyncio.ensure_future(x.achat(lambda y=y: ask(y))) for x, y in ((a, b), (b, a))]
+        with pytest.raises(ValueError):
+            await asyncio.gather(*turns, fail())
+        failed.set()  # the other two go on without a time limit
+        await asyncio.wait(turns)
+        assert len(_refusals(outcomes)) == 1
+
+    _run_async(main)
+
+
 def test_the_default_model_client_marks_the_thread_of_a_sync_tool():
     """OpenAIClient drives chat() on an event loop and runs its sync tools in worker threads."""
     from praisonaiagents.llm.openai_client import OpenAIClient
