@@ -127,6 +127,11 @@ def test_warning_names_the_backend_that_runs_instead():
         Agent(instructions="t", runtime="rust", backend=_RegisteredRuntime())
 
 
+def test_cli_backend_deprecation_does_not_send_users_to_runtime():
+    with pytest.warns(DeprecationWarning, match="cli_backend.*v2.0.0. It has no replacement yet: 'runtime=' does not run"):
+        Agent(instructions="t", cli_backend=_RegisteredRuntime())
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [

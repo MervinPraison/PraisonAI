@@ -276,7 +276,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         "auto_save": None,              # -> memory=MemoryConfig(auto_save="name")
         "rate_limiter": None,           # -> execution=ExecutionConfig(rate_limiter=obj)
         "verification_hooks": None,     # -> autonomy=AutonomyConfig(verification_hooks=[...])
-        "cli_backend": None,            # -> runtime=
+        "cli_backend": None,            # no replacement yet
         "retrieval_config": None,       # RAG tuning, merged into the knowledge= config
     }
 
@@ -824,8 +824,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 - None: Use local execution (default)
                 When provided, agent can delegate execution to managed infrastructure
                 for long-running tasks or when local resources are constrained.
-            cli_backend: **DEPRECATED** CLI backend for delegating full turns. Use 'runtime' parameter instead.
-                This parameter is deprecated in favor of model-scoped runtime configuration.
+            cli_backend: **DEPRECATED** CLI backend for delegating full turns.
+                It has no replacement yet: ``runtime`` does not run a CLI backend.
                 Will emit deprecation warning when used.
             runtime: Model-scoped runtime configuration with capability validation. Accepts:
                 - bool: False=disabled, True=basic capability validation
@@ -2321,7 +2321,7 @@ Your Role: {self.role}
                 "cli_backend",
                 since="1.0.0",
                 removal="2.0.0",
-                alternative="use 'runtime=' instead for model-scoped runtime configuration. For migration assistance, run: praisonai doctor fix --execute",
+                alternative="It has no replacement yet: 'runtime=' does not run a CLI backend.",
                 stacklevel=3
             )
             self._cli_backend = self._resolve_cli_backend(cli_backend)
