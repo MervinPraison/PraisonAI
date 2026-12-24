@@ -535,9 +535,12 @@ def serve_rag(
     output = get_output_controller()
     
     try:
-        from .rag import rag_serve
-        # Call the existing rag serve function
-        rag_serve(host=host, port=port, collection=collection)
+        from praisonai_code._wrapper_bridge import import_wrapper_module
+
+        _mod = import_wrapper_module("praisonai.cli.commands.rag")
+        _mod._run_rag_server(host=host, port=port, collection=collection)
+    except typer.Exit:
+        raise
     except ImportError as e:
         output.print_error(f"RAG module not available: {e}")
         raise typer.Exit(4)
