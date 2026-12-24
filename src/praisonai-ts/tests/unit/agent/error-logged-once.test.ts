@@ -38,6 +38,18 @@ describe('a failed model call', () => {
     expect(logged).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['plain', {}],
+    ['with tools', { tools }],
+  ])('is not one: nobody reads the stream any more (%s)', async (_name, extra) => {
+    server.setScript(() => ({ text: 'one two three four five six', gapMs: 20 }));
+    const settled = jest.spyOn(Logger, 'duringRun');
+    for await (const _token of agent({ stream: true, ...extra }).stream('hi')) break;
+    await expect(settled.mock.results[0].value).rejects.toThrow('cancelled');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(logged).not.toHaveBeenCalled();
+  });
+
   it('is logged once when cancelled', async () => {
     server.setScript(() => ({ hang: true }));
     const controller = new AbortController();

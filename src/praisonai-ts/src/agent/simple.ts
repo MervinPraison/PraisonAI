@@ -4,7 +4,7 @@ import { isSchemaObject, toJsonSchema as convertSchema, toToolParameters } from 
 import { OpenAIService } from '../llm/openai';
 import { timerDelay } from '../utils/timers';
 import { Logger } from '../utils/logger';
-import { logErrorOnce } from '../utils/log-once';
+import { expectAbort, logErrorOnce } from '../utils/log-once';
 import type { ChatCompletionTool } from 'openai/resources/chat/completions';
 import type { DbAdapter, DbMessage, DbRun } from '../db/types';
 import type { LLMProvider } from '../llm/providers/types';
@@ -3836,7 +3836,11 @@ export class Agent {
       // billing) rather than running to completion detached.
       cancelled = true;
       controller.unlink();
-      controller.abort();
+      if (!controller.signal.aborted) {
+        controller.abort();
+        // Not reading on is a choice, not a failure to report.
+        expectAbort(controller.signal.reason);
+      }
     }
   }
 
