@@ -2042,6 +2042,20 @@ class BotSessionManager:
                 logger.debug("Failed to register outbound messenger: %s", e)
                 _clear_messenger = None  # type: ignore[assignment]
 
+        # Issue #7862: with an identity resolver, scope long-term memory to the
+        # same unified id that keys the session so memory follows the person
+        # across platforms. No resolver -> unbound, the agent's own scope.
+        _memory_scope = None
+        if self._identity_resolver is not None:
+            try:
+                from praisonaiagents.memory.scope import memory_user_scope
+
+                _memory_scope = memory_user_scope(self._storage_key(user_id))
+                _memory_scope.__enter__()
+            except Exception as e:  # pragma: no cover — defensive
+                logger.debug("Failed to bind memory user scope: %s", e)
+                _memory_scope = None
+
         # Initialize result variable
         result: Optional[str] = None
         claim_ctx = None
@@ -2623,6 +2637,11 @@ class BotSessionManager:
                     _clear_ctx(ctx_token)
                 except Exception as e:
                     logger.debug("Failed to clear task-local session context for ctx_token=%r: %s", ctx_token, e)
+            if _memory_scope is not None:
+                try:
+                    _memory_scope.__exit__(None, None, None)
+                except Exception as e:  # pragma: no cover — defensive
+                    logger.debug("Failed to reset memory user scope: %s", e)
             # Issue #2372: clear the per-turn outbound messenger so it never
             # leaks into an unrelated subsequent call sharing the same task.
             if messenger_token is not None and _clear_messenger is not None:
