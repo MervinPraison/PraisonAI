@@ -1356,22 +1356,19 @@ Write the complete compiled report:"""
                             current_status[0] = "Sending to LLM..."
                             
                             # Check for steering messages before starting chat
+                            chat_prompt = prompt
                             if hasattr(self, '_check_steering_messages'):
                                 try:
                                     steering_msg = self._check_steering_messages()
                                     if steering_msg:
                                         # Inject steering message into prompt with clear separator
-                                        prompt_with_steering = f"{prompt}\n\n{steering_msg}"
+                                        chat_prompt = f"{prompt}\n\n{steering_msg}"
                                         current_status[0] = "Processing steering guidance..."
-                                        result_holder[0] = self.chat(prompt_with_steering, **kwargs)
-                                    else:
-                                        result_holder[0] = self.chat(prompt, **kwargs)
                                 except Exception as e:
                                     logger.warning(f"Steering check failed, continuing without steering: {e}")
                                     current_status[0] = "Steering failed, proceeding normally..."
-                                    result_holder[0] = self.chat(prompt, **kwargs)
-                            else:
-                                result_holder[0] = self.chat(prompt, **kwargs)
+                            # Outside the ``try``: a failed or stopped turn is not run again.
+                            result_holder[0] = self.chat(chat_prompt, **kwargs)
                                 
                             current_status[0] = "Finalizing response..."
                         except Exception as e:

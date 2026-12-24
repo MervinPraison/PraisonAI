@@ -262,6 +262,21 @@ def test_background_work_goes_on_after_the_team_that_submitted_it_returned(serve
     assert (task.error, task.result) == (None, "late")
 
 
+@pytest.mark.parametrize("steering", [None, "be brief"])
+def test_start_in_a_terminal_runs_a_cut_turn_once(server, monkeypatch, steering):
+    """The animated status line once took a failed turn for a failed steering check."""
+    import sys
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    agent = make(server, "native")
+    agent.verbose, agent.max_execution_time, server.mode = True, LIMIT, "silent"
+    chat, prompts = agent.chat, []
+    agent._check_steering_messages = lambda: steering
+    agent.chat = lambda prompt, **kw: (prompts.append(prompt), chat(prompt, **kw))[1]
+    with pytest.raises(InterruptedError):
+        agent.start("go", output="verbose")
+    assert prompts == ["go" if steering is None else "go\n\nbe brief"]
+
+
 def test_a_spawned_team_member_does_not_inherit_the_limit(server):
     from praisonaiagents import AgentTeam, Task
     agent, seen = make(server, "native"), []
