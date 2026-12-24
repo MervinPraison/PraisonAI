@@ -41,6 +41,7 @@ from .workflow_configs import (
 )
 from ..task.task import Task
 from ..llm.model_providers import default_auxiliary_model
+from ..secrets import redact_outbound
 
 logger = get_logger(__name__)
 
@@ -325,6 +326,61 @@ def _step_output_text(step: Any, output: Any) -> str:
     return json.dumps(output, ensure_ascii=False, default=str)
 
 
+def _closing_bracket(text: str, start: int) -> Optional[int]:
+    """Return the index after the bracket closing the one at ``start``, if any."""
+    expected = []
+    for token in re.finditer(r'"(?:[^"\\]|\\.)*"|[{}\[\]]', text[start:]):
+        if token.group() in "{[":
+            expected.append("}" if token.group() == "{" else "]")
+        elif token.group() in "}]":
+            if token.group() != expected.pop():
+                return None
+            if not expected:
+                return start + token.end()
+    return None
+
+
+def _holds_object(value: Any) -> bool:
+    return isinstance(value, dict) or (isinstance(value, list) and any(map(_holds_object, value)))
+
+
+def _find_embedded_json(text: str) -> Any:
+    """Return the first complete JSON value holding an object in ``text``.
+
+    Falls back to the first non-empty plain list, so a citation such as ``[1]``
+    does not win over the real payload, and then to an empty ``{}`` or ``[]``.
+    Malformed JSON is skipped as a whole rather than searched for inner
+    fragments.
+    """
+    decoder = json.JSONDecoder()
+    fallback = None
+    unclosed = False
+    bracket = re.compile(r"[{\[]")
+    match = bracket.search(text)
+    while match:
+        start = match.start()
+        try:
+            value, end = decoder.raw_decode(text, start)
+            holds_object = _holds_object(value)
+        except json.JSONDecodeError as e:
+            # Once one bracket is unclosed, later ones are not worth a rescan.
+            end = None if unclosed else _closing_bracket(text, start)
+            if end is None:
+                unclosed = True
+                end = max(e.pos, start + 1)
+                if text[start] == "{" or text[start + 1:end].strip():
+                    break  # Cut-off JSON: what follows is part of it.
+        except RecursionError:
+            break
+        else:
+            if value and holds_object:
+                return value
+            if fallback is None or (value and not fallback):
+                fallback = value
+        match = bracket.search(text, end)
+    return fallback
+
+
 def _parse_json_output(output: Any, step_name: str = "step") -> Any:
     """
     Parse JSON from LLM output if it's a string.
@@ -354,7 +410,7 @@ def _parse_json_output(output: Any, step_name: str = "step") -> Any:
         pass
     
     # Try extracting from markdown code block
-    json_match = re.search(r'```(?:json)?\s*\n?([\s\S]*?)\n?```', output)
+    json_match = re.search(r'```(?:json)?([\s\S]*?)```', output)
     if json_match:
         try:
             parsed = json.loads(json_match.group(1).strip())
@@ -365,17 +421,9 @@ def _parse_json_output(output: Any, step_name: str = "step") -> Any:
             pass
     
     # Try finding JSON object/array in text
-    # Look for {...} or [...]
-    for pattern in [r'(\{[^}]+\})', r'(\[[^\]]+\])']:
-        match = re.search(pattern, output)
-        if match:
-            try:
-                parsed = json.loads(match.group(1))
-                if isinstance(parsed, dict):
-                    parsed = _extract_from_schema_echo(parsed)
-                return parsed
-            except json.JSONDecodeError:
-                continue
+    embedded = _find_embedded_json(output)
+    if embedded is not None:
+        return _extract_from_schema_echo(embedded) if isinstance(embedded, dict) else embedded
     
     # Return original if can't parse
     logger.debug(f"Could not parse JSON from step '{step_name}' output")
@@ -2510,7 +2558,7 @@ class AgentFlow:
                     if not is_retryable:
                         # Non-retryable error - break out of retry loop immediately
                         if verbose:
-                            print(f"❌ {step.name} failed with non-retryable error: {e}")
+                            print(f"❌ {step.name} failed with non-retryable error: {redact_outbound(str(e))}")
                         break
                     
                     retry_count += 1
@@ -2658,7 +2706,8 @@ class AgentFlow:
                     logger.warning("Could not cache workflow step '%s'", step.name)
             
             if verbose:
-                print(f"✅ {step.name}: {str(output)}")
+                shown = redact_outbound(str(output)) if step_failed else str(output)
+                print(f"✅ {step.name}: {shown}")
             
             # Handle early stop
             if stop:
@@ -3746,7 +3795,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 self.status = "failed"
             if getattr(normalized, 'on_error', 'stop') == 'stop':
                 if verbose:
-                    print(f"🛑 Step '{normalized.name}' failed (on_error='stop'): {step_error}")
+                    print(f"🛑 Step '{normalized.name}' failed (on_error='stop'): {redact_outbound(str(step_error))}")
                 return {
                     "step": normalized.name,
                     "output": output if output is not None or produced_nothing else previous_output,
@@ -3759,7 +3808,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             # on_error == "continue": the run is still marked failed above, but we
             # keep going. Do not pass the exception text on as real output.
             if verbose:
-                print(f"⚠️ Step '{normalized.name}' failed (on_error='continue'): {step_error}")
+                print(f"⚠️ Step '{normalized.name}' failed (on_error='continue'): {redact_outbound(str(step_error))}")
             return {
                 "step": normalized.name,
                 "output": output,
@@ -3799,7 +3848,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         """
         backoff_seconds = 2 ** (retry_count - 1)
         if verbose:
-            print(f"🔄 {step.name} failed (attempt {retry_count}/{max_retries}), retrying in {backoff_seconds}s: {error}")
+            print(f"🔄 {step.name} failed (attempt {retry_count}/{max_retries}), retrying in {backoff_seconds}s: {redact_outbound(str(error))}")
         time.sleep(backoff_seconds)
 
     def _apply_step_policies(self, step, run_body, all_variables, verbose):

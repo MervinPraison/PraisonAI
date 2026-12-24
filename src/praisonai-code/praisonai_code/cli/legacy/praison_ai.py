@@ -1366,8 +1366,9 @@ class PraisonAI:
             
             elif args.command == 'templates':
                 # Templates command - manage and run templates/recipes
-                from ..features.templates import handle_templates_command
-                exit_code = handle_templates_command(unknown_args)
+                from praisonai_code._wrapper_bridge import import_wrapper_module
+                _templates_mod = import_wrapper_module('praisonai.cli.features.templates')
+                exit_code = _templates_mod.handle_templates_command(unknown_args)
                 sys.exit(exit_code)
             
             elif args.command == 'recipe':

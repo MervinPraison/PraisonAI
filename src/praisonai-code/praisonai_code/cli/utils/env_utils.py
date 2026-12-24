@@ -162,11 +162,12 @@ def _resolve_match(match: "re.Match[str]", base_dir: Optional[Path]) -> str:
     return _resolve_directive(match.group(2), match.group(3), base_dir)
 
 
-def interpolate(value: Any, base_dir: Optional[Path] = None) -> Any:
+def interpolate(value: Any, base_dir: Optional[Path] = None, _memo: Optional[Dict[int, Any]] = None) -> Any:
     """Interpolate ``${VAR}``, ``{env:VAR}`` and ``{file:./path}`` in a value.
 
     Applied uniformly across config/YAML surfaces so secrets and reused prompt
-    text can live outside tracked config files. Recurses into dicts and lists.
+    text can live outside tracked config files. Recurses into dicts and lists;
+    a node that YAML aliases share, or that contains itself, is copied once.
 
     Args:
         value: Value to interpolate (string, dict, list, or any type).
@@ -190,11 +191,16 @@ def interpolate(value: Any, base_dir: Optional[Path] = None) -> Any:
             lambda m: _resolve_match(m, base_dir),
             value,
         )
-    elif isinstance(value, dict):
-        return {k: interpolate(v, base_dir) for k, v in value.items()}
-    elif isinstance(value, list):
-        return [interpolate(item, base_dir) for item in value]
-    return value
+    if not isinstance(value, (dict, list)):
+        return value
+    memo = {} if _memo is None else _memo
+    if id(value) not in memo:
+        out = memo[id(value)] = {} if isinstance(value, dict) else []  # stored first: it may contain itself
+        if isinstance(value, dict):
+            out.update((k, interpolate(v, base_dir, memo)) for k, v in value.items())
+        else:
+            out.extend(interpolate(item, base_dir, memo) for item in value)
+    return memo[id(value)]
 
 
 def load_env_file(env_path: Optional[Path] = None, override: bool = False) -> Dict[str, str]:

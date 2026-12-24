@@ -286,7 +286,10 @@ impl Reply {
 }
 
 fn is_object(text: &str) -> bool {
-    serde_json::from_str::<serde_json::Map<String, Value>>(text).is_ok()
+    // Checked first: arguments that are still growing are asked about with every
+    // fragment, and parsing all of them each time adds up.
+    text.trim_end().ends_with('}')
+        && serde_json::from_str::<serde_json::Map<String, Value>>(text).is_ok()
 }
 
 pub(super) fn invalid(message: impl Into<String>) -> LlmFailure {
@@ -578,6 +581,20 @@ mod tests {
         let (_, reply) = stream(&[call(json!({"function": f("f")})), call(late_id)]);
         let calls = reply.unwrap().tool_calls;
         assert_eq!((calls.len(), calls[0].id.as_str()), (1, "a"));
+    }
+
+    #[test]
+    fn a_name_in_every_fragment_does_not_split_a_call() {
+        let call = |arguments: &str| {
+            let function = json!({"name": "f", "arguments": arguments});
+            json!({"delta": {"tool_calls": [{"index": 0, "function": function}]}})
+        };
+        // A `}` that does not end the arguments, and a space after the one that does.
+        let fragments = ["{\"a\":", "{\"b\":1}", ",\"c\":\"}\"", "} ", "{\"a\":2}"];
+        let (_, reply) = stream(&fragments.map(call));
+        let calls = reply.unwrap().tool_calls;
+        let arguments: Vec<_> = calls.iter().map(|c| c.arguments()).collect();
+        assert_eq!(arguments, ["{\"a\":{\"b\":1},\"c\":\"}\"} ", "{\"a\":2}"]);
     }
 
     #[test]

@@ -93,16 +93,7 @@ impl Wire for Messages {
             "Invalid `signature` in `thinking` block",
             "blocks in the latest assistant message cannot be modified",
         ],
-        change: |_, body| {
-            let removed = remove_thinking(body);
-            if removed {
-                tracing::warn!(
-                    "the conversation changed before earlier thinking of the model, so the \
-                     request is sent without that thinking"
-                );
-            }
-            removed
-        },
+        change: |_, body| remove_thinking(body),
     }];
 
     const SENT_ONCE_MORE: &'static [&'static str] = &[SCHEMA_FAILED];
@@ -145,7 +136,9 @@ impl Wire for Messages {
         } else {
             MAX_TOKENS_WHOLE
         });
-        let mut body = json!({"model": model, "max_tokens": max_tokens, "messages": messages});
+        let mut body = json!({"model": model, "max_tokens": max_tokens});
+        // Moved in: `json!` would copy the conversation.
+        body["messages"] = messages.into();
         if !system.is_empty() {
             body["system"] = system.into();
         }
@@ -241,7 +234,11 @@ fn conversation(messages: &[Message]) -> Result<(String, Vec<Value>), LlmFailure
         return Err(refused("the last message of the user is blank"));
     }
     let turns = turns.into_iter();
-    let turns = turns.map(|(role, content)| json!({"role": role, "content": content}));
+    let turns = turns.map(|(role, content)| {
+        let mut turn = json!({"role": role});
+        turn["content"] = content.into();
+        turn
+    });
     Ok((system.join("\n\n"), turns.collect()))
 }
 
@@ -285,7 +282,9 @@ fn tool_use(call: &ToolCall) -> Result<Value, LlmFailure> {
             call.name()
         ))
     })?;
-    Ok(json!({"type": "tool_use", "id": wire_id(&call.id), "name": call.name(), "input": input}))
+    let mut wire = json!({"type": "tool_use", "id": wire_id(&call.id), "name": call.name()});
+    wire["input"] = input.into();
+    Ok(wire)
 }
 
 /// The blocks of an earlier reply, in the order in which they came, as far as
@@ -393,7 +392,8 @@ fn tool(tool: &ToolDefinition) -> Value {
     let mut schema = tool.parameters.as_object().cloned().unwrap_or_default();
     // Required, and often left out by tools without parameters.
     schema.entry("type").or_insert_with(|| "object".into());
-    let mut wire = json!({"name": tool.name, "input_schema": schema});
+    let mut wire = json!({"name": tool.name});
+    wire["input_schema"] = schema.into();
     if !tool.description.trim().is_empty() {
         wire["description"] = json!(tool.description);
     }
@@ -750,8 +750,9 @@ mod tests {
 
     fn prepare(config: LlmConfig, request: LlmRequest<'_>, stream: bool) -> (String, Value) {
         let path = Messages::path(&config, stream).join("/");
-        let call = AnthropicProvider::new(config).0.prepare(request, stream);
-        (path, call.unwrap().body)
+        let provider = AnthropicProvider::new(config);
+        let call = provider.0.prepare(request, stream);
+        (path, call.unwrap().body().unwrap())
     }
 
     /// The turns that are sent for these messages.
@@ -762,7 +763,8 @@ mod tests {
 
     fn refusal_of(config: LlmConfig, messages: &[Message]) -> String {
         let provider = AnthropicProvider::new(config);
-        let result = provider.0.prepare(LlmRequest::new(messages, None), false);
+        let result = (provider.0.prepare(LlmRequest::new(messages, None), false))
+            .and_then(|call| call.body());
         let failure = result.err().expect("should be refused");
         assert_eq!(failure.kind, InvalidRequest);
         failure.message
@@ -953,7 +955,10 @@ mod tests {
             schema,
         };
         let request = LlmRequest::new(&hi, None).with_output(&output);
-        let failure = provider.0.prepare(request, false).err().unwrap();
+        let failure = (provider.0.prepare(request, false))
+            .and_then(|call| call.body())
+            .err()
+            .unwrap();
         assert_eq!(failure.kind, InvalidRequest);
         assert!(failure.message.contains("#/properties/n/minimum"));
     }

@@ -29,6 +29,7 @@ therefore keep all state in a closure that is unreachable from any attribute.
 import logging
 from typing import Any, Callable, Dict, Iterable, Optional, Protocol, runtime_checkable
 
+from .path_safety import read_filter_scope
 from .registry import ToolRegistry, get_registry
 
 logger = logging.getLogger(__name__)
@@ -200,6 +201,7 @@ def _run_policy_hook(
     return rewritten
 
 
+@read_filter_scope(None)  # a policy hook may set the filter for this call
 def _invoke_with_approval(
     name: str,
     tool: Any,
