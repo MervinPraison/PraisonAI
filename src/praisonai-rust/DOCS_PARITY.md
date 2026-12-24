@@ -51,19 +51,19 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Image | 4 | 1 | 85 |
 | ✅ Jobs | 11 | 1 | 233 |
 | ✅ Knowledge | 12 | 1 | 150 |
-| ✅ LLM | 15 | 1 | 241 |
+| ✅ LLM | 16 | 1 | 241 |
 | ✅ Loops | 7 | 1 | 134 |
 | ✅ MCP | 12 | 1 | 200 |
 | ✅ Memory | 11 | 1 | 273 |
 | ✅ OCR | 5 | 1 | 70 |
 | ✅ Optimizer | 1 | 1 | 317 |
-| ✅ Output | 4 | 1 | 120 |
+| ✅ Output | 5 | 1 | 120 |
 | ✅ Parallel Execution | 4 | 1 | 115 |
 | ✅ Planning | 10 | 1 | 193 |
 | ✅ Plugins | 11 | 1 | 62 |
 | ✅ Process | 2 | 1 | 257 |
 | ✅ Prompts | 4 | 1 | 80 |
-| ✅ Providers | 3 | 1 | 87 |
+| ✅ Providers | 6 | 1 | 87 |
 | ✅ Query | 5 | 1 | 57 |
 | ✅ RAG | 6 | 1 | 78 |
 | ✅ Realtime | 3 | 1 | 87 |

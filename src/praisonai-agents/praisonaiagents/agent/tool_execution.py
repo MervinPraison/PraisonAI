@@ -564,6 +564,38 @@ def _normalize_multimodal_result(result: Any) -> Optional[List[Dict[str, Any]]]:
     return None
 
 
+def _with_additional_context(result: Any, context: str) -> Any:
+    """Add an AFTER_TOOL hook's ``additional_context`` to a tool result.
+
+    A deferred handle and image parts keep their type: the message builders
+    recognise them by it.
+    """
+    from ..tools.call_executor import DeferredToolResult
+    if isinstance(result, str):
+        return f"{result}\n\n{context}"
+    if isinstance(result, dict):
+        result.setdefault("_additional_context", context)
+        return result
+    multimodal = _normalize_multimodal_result(result) is not None
+    if multimodal and isinstance(result, list):
+        return [*result, {"type": "text", "text": context}]
+    if isinstance(result, DeferredToolResult):
+        return dataclasses.replace(result, note=f"{result.note}\n\n{context}")
+    if multimodal:
+        from copy import copy
+        from ..tools.base import ToolResult
+
+        if isinstance(result, ToolResult):
+            with_context = copy(result)
+            with_context.content = [*result.content, {"type": "text", "text": context}]
+            if result.output is not None and all(p["type"] in ("text", "file") for p in _coerce_parts(result.content)):
+                with_context.output = f"{result.output}\n\n{context}"  # sent as text, not as parts
+            return with_context
+        logger.debug("AFTER_TOOL additional_context cannot be added to a %s", type(result).__name__)
+        return result
+    return {"value": result, "_additional_context": context}
+
+
 def _coerce_parts(raw_parts: List[Any]) -> List[Dict[str, Any]]:
     """Normalize assorted part shapes (incl. MCP) into the canonical schema."""
     parts: List[Dict[str, Any]] = []
@@ -1704,6 +1736,15 @@ class ToolExecutionMixin:
             logger.debug(f"Tool truncation skipped: {e}")
         return result
 
+    @staticmethod
+    def _tool_args_refusal(function_name, verdict):
+        """The model-facing refusal for a ``ToolValidatorProtocol`` verdict, or None if valid."""
+        if verdict is None or getattr(verdict, 'valid', True):
+            return None
+        errors = "; ".join(getattr(verdict, 'errors', []) or ["validation failed"])
+        logger.warning(f"Tool {function_name} args rejected by validator: {errors}")
+        return f"Tool arguments rejected: {errors}"
+
     def _execute_tool_with_context(self, function_name, arguments, state, tool_call_id=None):
         """Execute tool within injection context, with optional output truncation.
         
@@ -1748,9 +1789,22 @@ class ToolExecutionMixin:
                 _event.agent_id = self.name
                 _stream_emitter.emit(_event)
         
+        def _emit_end(_result):
+            """Close the trace span and the stream lifecycle, also for a refused call."""
+            # Stringify only when tracing is on: the default emitter is a NoOp.
+            _duration_ms = (_time.time() - _tool_start_time) * 1000
+            if _trace_emitter.enabled:
+                _trace_emitter.tool_call_end(self.name, function_name, str(_result) if _result else None, _duration_ms)
+            if _stream_emitter is not None and _stream_emitter.has_callbacks:
+                for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
+                    _stream_emitter.emit(self._tool_stream_event(
+                        _event_type, function_name, arguments, tool_call_id, _result, _duration_ms,
+                    ))
+
         blocked_result = None
         try:
             # Check for steering messages before tool execution
+            _refusal = None
             if hasattr(self, '_check_steering_messages'):
                 try:
                     steering_msg = self._check_steering_messages()
@@ -1759,9 +1813,12 @@ class ToolExecutionMixin:
                         # (SteeringMixin formats HIGH/URGENT as "[URGENT USER GUIDANCE]" and INTERRUPT as "[INTERRUPT USER GUIDANCE]")
                         if "[URGENT USER GUIDANCE]" in steering_msg or "[INTERRUPT USER GUIDANCE]" in steering_msg:
                             logger.info(f"Tool {function_name} execution interrupted by high-priority steering")
-                            return f"Tool execution interrupted by user guidance: {steering_msg}"
+                            _refusal = f"Tool execution interrupted by user guidance: {steering_msg}"
                 except Exception as e:
                     logger.warning(f"Steering check failed, continuing with tool execution: {e}")
+            if _refusal is not None:
+                _emit_end(_refusal)
+                return _refusal
             
             # Trigger BEFORE_TOOL hook (only build the input if a hook is actually registered)
             from ..hooks import HookEvent, BeforeToolInput
@@ -1778,7 +1835,9 @@ class ToolExecutionMixin:
                 tool_hook_results = self._hook_runner.execute_sync(HookEvent.BEFORE_TOOL, before_tool_input, target=function_name)
                 if self._hook_runner.is_blocked(tool_hook_results):
                     logger.warning(f"Tool {function_name} execution blocked by BEFORE_TOOL hook")
-                    return f"Execution of {function_name} was blocked by security policy."
+                    _refusal = f"Execution of {function_name} was blocked by security policy."
+                    _emit_end(_refusal)
+                    return _refusal
                 
                 # Update arguments if modified by hooks
                 for res in tool_hook_results:
@@ -1869,16 +1928,17 @@ class ToolExecutionMixin:
             # Zero overhead when not set. Users wire via `agent._tool_validator = MyValidator()`.
             _validator = getattr(self, '_tool_validator', None)
             if _validator is not None:
+                from ..hooks.middleware import _resolve
                 try:
-                    _vres = _validator.validate_args(function_name, arguments)
-                    if _vres is not None and not getattr(_vres, 'valid', True):
-                        _errs = "; ".join(getattr(_vres, 'errors', []) or ["validation failed"])
-                        logger.warning(
-                            f"Tool {function_name} args rejected by validator: {_errs}"
-                        )
-                        return f"Tool arguments rejected: {_errs}"
+                    _refusal = self._tool_args_refusal(
+                        function_name, _resolve(_validator.validate_args(function_name, arguments))
+                    )
                 except Exception as _ve:  # noqa: BLE001 — never break tool exec on validator bug
-                    logger.debug(f"Tool validator raised; skipping validation: {_ve}")
+                    logger.warning(f"Tool validator raised; skipping validation: {_ve}")
+                else:
+                    if _refusal is not None:
+                        _emit_end(_refusal)
+                        return _refusal
 
             # Check if loop guard blocked execution
             if blocked_result is not None:
@@ -2202,22 +2262,8 @@ class ToolExecutionMixin:
             if result and not _is_multimodal_result:
                 result = self._truncate_tool_result(function_name, result, tool_call_id)
             
-            # Emit tool call end event (truncation handled by context_events.py)
-            # Only stringify the result if the emitter is actually enabled; the
-            # default emitter is a disabled NoOp, so str(result) would otherwise
-            # re-serialise the whole structure for nothing on every tool call.
-            _duration_ms = (_time.time() - _tool_start_time) * 1000
-            if _trace_emitter.enabled:
-                _trace_emitter.tool_call_end(self.name, function_name, str(result) if result else None, _duration_ms)
-            
-            # Emit TOOL_CALL_RESULT to stream_emitter (for AIUI/AG-UI consumers)
-            # Zero overhead when no callbacks registered
-            if _stream_emitter is not None and _stream_emitter.has_callbacks:
-                for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
-                    _stream_emitter.emit(self._tool_stream_event(
-                        _event_type, function_name, arguments, tool_call_id, result, _duration_ms,
-                    ))
-            
+            _emit_end(result)
+
             # Trigger AFTER_TOOL hook
             from ..hooks import HookEvent, AfterToolInput
             
@@ -2276,12 +2322,7 @@ class ToolExecutionMixin:
                 # neutral additional_context channel would be silently dropped.
                 extra_context = self._hook_runner.aggregate_context(after_tool_results)
                 if extra_context:
-                    if isinstance(result, str):
-                        result = f"{result}\n\n{extra_context}"
-                    elif isinstance(result, dict):
-                        result.setdefault("_additional_context", extra_context)
-                    else:
-                        result = {"value": result, "_additional_context": extra_context}
+                    result = _with_additional_context(result, extra_context)
                     # Mirror any model-facing annotation onto the compact view so
                     # it survives the context-economy swap at the end.
                     _model_facing_annotations.append(extra_context)
@@ -2866,7 +2907,7 @@ class ToolExecutionMixin:
                                 reason="Turn no longer live (stopped or superseded)",
                             )
                     try:
-                        if getattr(decision, "approved", False):
+                        if getattr(decision, "approved", False) is True:
                             approval_registry.mark_approved(
                                 tool_name, tool_args, agent_name_for_registry, scope_id
                             )
@@ -3056,7 +3097,7 @@ class ToolExecutionMixin:
                 **self._doom_loop_backend_kwargs(),
                 liveness=self._current_turn_liveness(),
             )
-            return bool(getattr(decision, "approved", False))
+            return getattr(decision, "approved", False) is True
         except Exception as e:  # noqa: BLE001 — fail closed to the block path
             logger.debug(
                 "doom_loop approval routing failed for %s (%s); blocking",
@@ -3114,7 +3155,7 @@ class ToolExecutionMixin:
                 **self._doom_loop_backend_kwargs(),
                 liveness=self._current_turn_liveness(),
             )
-            return bool(getattr(decision, "approved", False))
+            return getattr(decision, "approved", False) is True
         except Exception as e:  # noqa: BLE001 — fail closed to the block path
             logger.debug(
                 "doom_loop async approval routing failed for %s (%s); blocking",
@@ -3473,7 +3514,7 @@ class ToolExecutionMixin:
 
         decision = self._resolve_approval_decision(function_name, arguments, is_async=False)
         
-        if not decision.approved:
+        if decision.approved is not True:
             error_msg = f"Tool execution denied: {decision.reason}"
             logger.warning(error_msg)
             feedback = getattr(decision, "feedback", None)
@@ -3528,7 +3569,7 @@ class ToolExecutionMixin:
         decision_coro = self._resolve_approval_decision(function_name, arguments, is_async=True)
         decision = await decision_coro
         
-        if not decision.approved:
+        if decision.approved is not True:
             error_msg = f"Tool execution denied: {decision.reason}"
             logger.warning(error_msg)
             feedback = getattr(decision, "feedback", None)
@@ -4161,7 +4202,12 @@ class ToolExecutionMixin:
         # _normalize_mcp_result) into a native {"error": ..., "timeout": True}
         # dict so they participate in retry/doom-loop/circuit handling instead of
         # looking like a successful string result.
-        found, result = self._resolve_mcp_tool_result(function_name, arguments)
+        try:
+            found, result = self._resolve_mcp_tool_result(function_name, arguments)
+        except Exception as e:
+            # Reported like any other raised tool error, as on the async path.
+            logger.error(f"Error executing tool {function_name}: {e}")
+            return {"error": str(e), "_praison_retryable": _raised_retry_verdict(e)}
         if found:
             return self._normalize_mcp_result(result)
 
@@ -4440,72 +4486,68 @@ class ToolExecutionMixin:
         return res
 
     def _resolve_mcp_tool_result(self, function_name, arguments):
-        """Resolve an MCP-backed tool and return ``(found, result)``.
+        """Run an MCP-backed tool; ``(found, result)``, or ``(False, None)`` when none matches."""
+        tool = self._find_mcp_tool(function_name)
+        return (False, None) if tool is None else (True, tool(**arguments))
+
+    def _find_mcp_tool(self, function_name):
+        """The MCP-backed tool for ``function_name`` as a plain callable, or ``None``.
 
         Shared by the sync (``_execute_tool_impl``) and async
         (``_execute_tool_async_impl``) paths so an MCP tool call behaves
-        identically regardless of chat()/achat(). Returns ``(False, None)``
-        when no MCP tool matches. The ``result`` may be awaitable (the async
-        caller awaits it); the sync caller normalizes/returns it directly.
+        identically regardless of chat()/achat(). Nothing is called here, so the
+        async path can put its breaker, loop guard and timeout around the call.
+        The callable may return an awaitable, which the async caller awaits.
         """
         MCP = _loaded_mcp_class()
         if MCP is None:
-            return False, None
+            return None
 
-        def _execute_mcp_tool(mcp_instance, func_name, args):
-            found, result = _call_mcp_tool(mcp_instance, func_name, args)
-            if found:
+        def _lookup(mcp_instance):
+            permitted = getattr(mcp_instance, "_tool_permitted", None)
+            if permitted is not None and not permitted(function_name):
+                return None  # filtered out by allowed_tools/disabled_tools
+            for transport in ("sse", "http_stream", "websocket"):
+                if getattr(mcp_instance, f"is_{transport}", False):
+                    client = getattr(mcp_instance, f"{transport}_client", None)
+                    for tool in getattr(client, "tools", ()):
+                        if tool.name == function_name:
+                            return tool
+            if hasattr(mcp_instance, 'runner'):
+                for tool in mcp_instance.runner.tools:
+                    if getattr(tool, 'name', None) == function_name:
+                        return lambda **arguments: mcp_instance._call_stdio_tool(function_name, arguments)
+            return None
+
+        def _find(mcp_instance):
+            call = _lookup(mcp_instance)
+            if call is None:
+                return None
+
+            def run(**arguments):
                 # An MCP server is a third party: fence its output as external.
                 from ..tools.trust import add_external_tool
-                add_external_tool(func_name)
-            return found, result
-
-        def _call_mcp_tool(mcp_instance, func_name, args):
-            permitted = getattr(mcp_instance, "_tool_permitted", None)
-            if permitted is not None and not permitted(func_name):
-                return False, None  # filtered out by allowed_tools/disabled_tools
-            if hasattr(mcp_instance, 'is_sse') and mcp_instance.is_sse:
-                if hasattr(mcp_instance, 'sse_client'):
-                    for tool in mcp_instance.sse_client.tools:
-                        if tool.name == func_name:
-                            return True, tool(**args)
-            if hasattr(mcp_instance, 'is_http_stream') and mcp_instance.is_http_stream:
-                if hasattr(mcp_instance, 'http_stream_client'):
-                    for tool in mcp_instance.http_stream_client.tools:
-                        if tool.name == func_name:
-                            return True, tool(**args)
-            if hasattr(mcp_instance, 'is_websocket') and mcp_instance.is_websocket:
-                if hasattr(mcp_instance, 'websocket_client'):
-                    for tool in mcp_instance.websocket_client.tools:
-                        if tool.name == func_name:
-                            return True, tool(**args)
-            if hasattr(mcp_instance, 'runner'):
-                for mcp_tool in mcp_instance.runner.tools:
-                    if hasattr(mcp_tool, 'name') and mcp_tool.name == func_name:
-                        return True, mcp_instance._call_stdio_tool(func_name, args)
-            return False, None
+                add_external_tool(function_name)
+                return call(**arguments)
+            run.__name__ = function_name
+            return run
 
         # Per-turn ``tools=`` take precedence (same order as _dispatch_tools):
         # a same-named per-turn callable must win over the agent's MCP tool.
         for tool in self._turn_scope_tools():
             if isinstance(tool, MCP):
-                found, result = _execute_mcp_tool(tool, function_name, arguments)
-                if found:
-                    return True, result
+                found = _find(tool)
+                if found is not None:
+                    return found
             elif function_name in (getattr(tool, "name", None), getattr(tool, "__name__", None)):
-                return False, None  # native dispatch runs the per-turn tool
+                return None  # native dispatch runs the per-turn tool
 
-        if isinstance(self.tools, MCP):
-            found, result = _execute_mcp_tool(self.tools, function_name, arguments)
-            if found:
-                return True, result
-        if isinstance(self.tools, (list, tuple)):
-            for tool in self.tools:
-                if isinstance(tool, MCP):
-                    found, result = _execute_mcp_tool(tool, function_name, arguments)
-                    if found:
-                        return True, result
-        return False, None
+        for tool in self.tools if isinstance(self.tools, (list, tuple)) else (self.tools,):
+            if isinstance(tool, MCP):
+                found = _find(tool)
+                if found is not None:
+                    return found
+        return None
 
     def _self_repair_tool_name(self, function_name):
         """Case/separator-insensitive re-match of a hallucinated tool name.
@@ -4768,7 +4810,7 @@ class ToolExecutionMixin:
                     completed_ids.append(tid)
                     try:
                         decision = task.result()
-                        if decision.approved:
+                        if decision.approved is True:
                             approved_items.append((tid, info, decision))
                         else:
                             denied_items.append((tid, info, decision))
@@ -4818,7 +4860,7 @@ class ToolExecutionMixin:
         """Number of approval requests still waiting."""
         return len(self._pending_approvals)
     
-    def _handle_bridge_tool_call(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None) -> Any:
+    def _handle_bridge_tool_call(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, execute=None) -> Any:
         """
         Handle bridge tool calls (tool_search, tool_describe, tool_call).
         
@@ -4829,6 +4871,7 @@ class ToolExecutionMixin:
             function_name: Bridge tool name
             arguments: Arguments passed to bridge tool
             tool_call_id: Optional tool call ID
+            execute: Runs the unwrapped call (default ``execute_tool``; the async path passes its own)
             
         Returns:
             Result of bridge tool execution or unwrapped real tool call
@@ -4906,7 +4949,7 @@ class ToolExecutionMixin:
                     return f"Tool '{real_function_name}' is not available for execution"
                 
                 # Recursively execute the real tool (this will go through normal execution path)
-                return self.execute_tool(real_function_name, real_arguments, tool_call_id)
+                return (execute or self.execute_tool)(real_function_name, real_arguments, tool_call_id)
                 
             except ImportError:
                 return "Tool search module not available"
@@ -5086,7 +5129,7 @@ class ToolExecutionMixin:
         """
         # Check error dict first
         if error_dict and isinstance(error_dict, dict):
-            error_msg = error_dict.get("error", "").lower()
+            error_msg = str(error_dict.get("error") or "").lower()
             if "timeout" in error_msg or "timed out" in error_msg:
                 return "timeout"
             elif ("rate" in error_msg and "limit" in error_msg) or "too many requests" in error_msg:

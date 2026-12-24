@@ -40,7 +40,7 @@ async def test_responses_stream_releases_transport(mode, shape, exit_kind, monke
 
     class Stream:
         def __init__(self):
-            self.events = iter([event])
+            self.events = iter([event, {'type': 'response.completed', 'response': {'status': 'completed', 'output': []}}])
             if shape == 'litellm':
                 self.response = response
             elif mode == 'sync':

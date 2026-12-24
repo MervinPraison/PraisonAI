@@ -122,6 +122,21 @@ class TestApprovalFlowAsync:
         decision = asyncio.run(backend.request_approval(self._make_request()))
         assert decision.approved is False
 
+    def test_string_false_is_a_denial(self):
+        """A webhook that encodes denial as the string 'false' must not approve."""
+        from praisonai.bots._webhook_approval import WebhookApproval
+
+        backend = WebhookApproval(webhook_url="https://example.com", timeout=5, poll_interval=0.1)
+
+        async def mock_http(method, url, payload=None, **kwargs):
+            if method == "POST":
+                return {"approved": "false", "reason": "reviewer denied"}
+            return {"status": "pending"}
+
+        backend._http_request = mock_http
+        decision = asyncio.run(backend.request_approval(self._make_request()))
+        assert decision.approved is False
+
     def test_poll_approved(self):
         """POST returns no decision, poll finds approval."""
         from praisonai.bots._webhook_approval import WebhookApproval

@@ -281,7 +281,7 @@ def _invoke_with_approval(
         decision = run_coroutine_from_any_context(
             request_approval(name, dict(effective_kwargs))
         )
-        if not decision.approved:
+        if decision.approved is not True:
             raise PermissionError(
                 f"Execution of {name} denied: {decision.reason}"
             )
