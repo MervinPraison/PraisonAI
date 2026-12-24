@@ -1946,6 +1946,13 @@ Respond with ONLY a valid JSON tool call in this format:
         from ..utils.turn_limit import call
         return call(self._check_bound_request_cancelled, func, *args, **kwargs)
 
+    def _sleep_in_turn(self, seconds):
+        """Sleep before a retry, but wake when the turn must stop."""
+        if self._turn_token() is None:
+            return time.sleep(seconds)
+        from ..utils.turn_limit import sleep
+        return sleep(self._check_bound_request_cancelled, seconds)
+
     async def _ain_turn(self, awaitable):
         """Async twin of :meth:`_in_turn`; a stopped step is cancelled."""
         if self._turn_token() is None:
@@ -1976,7 +1983,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 delay = _sdk_retry_delay(error, attempt) if attempt < retries else None
                 if delay is None:
                     raise
-            self._in_turn(time.sleep, delay)
+            self._sleep_in_turn(delay)
         return LimitedStream(self._check_bound_request_cancelled, result) if params.get("stream") else result
 
     async def _asend_in_turn(self, func, *args, **params):
@@ -2067,7 +2074,7 @@ Respond with ONLY a valid JSON tool call in this format:
                         )
                     except ImportError:
                         pass
-                    self._in_turn(time.sleep, network_delay)
+                    self._sleep_in_turn(network_delay)
                     continue
 
                 # Blocking credential refresh runs inline in the sync path.
@@ -2107,7 +2114,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     if self._rate_limiter is not None:
                         self._in_turn(self._rate_limiter.wait_for_retry, retry_delay)
                     else:
-                        self._in_turn(time.sleep, retry_delay)
+                        self._sleep_in_turn(retry_delay)
                     attempt += 1
                 else:
                     logger.error(f"Rate limit exceeded after {self._max_retries + 1} attempts")

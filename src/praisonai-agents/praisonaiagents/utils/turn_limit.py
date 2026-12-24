@@ -21,13 +21,17 @@ logger = get_logger(__name__)
 run_deadline = contextvars.ContextVar("praisonai_run_deadline", default=None)
 
 _POLL_SECONDS = 0.05
+_LONGEST_WAIT = 1_000_000  # sockets and locks cannot wait much longer on every platform
 _END = object()
 
 
 def time_left(token=None):
-    """Seconds until ``token``'s deadline, or this context's; None without a limit."""
+    """Seconds until ``token``'s deadline, or this context's; None without a limit, or a far one."""
     deadline = run_deadline.get() if token is None else getattr(token, "deadline", None)
-    return max(0.0, deadline - time.monotonic()) if isinstance(deadline, (int, float)) else None
+    if not isinstance(deadline, (int, float)):
+        return None
+    left = max(0.0, deadline - time.monotonic())
+    return left if left <= _LONGEST_WAIT else None
 
 
 def tool_limit(configured):
@@ -35,7 +39,7 @@ def tool_limit(configured):
     left = time_left()
     if left is None:
         return configured
-    left = round(left, 3) or 0.001  # 0 would mean "no timeout"
+    left = math.ceil(left * 1000) / 1000 or 0.001  # 0 would mean "no timeout"; rounded down, a retry fits in
     return min(left, configured) if configured and configured > 0 else left
 
 
@@ -106,6 +110,33 @@ def call(check, fn, /, *args, **kwargs):
     return box["result"]
 
 
+def sleep(check, seconds):
+    """Sleep, but raise as soon as ``check`` does. Needs no thread."""
+    end = time.monotonic() + seconds
+    check()
+    while (left := end - time.monotonic()) > 0:
+        time.sleep(min(left, _POLL_SECONDS))
+        check()
+
+
+async def _aclose(stream):
+    """Close an async stream. LiteLLM's ``close()`` does not reach the connection, its ``aclose()`` does."""
+    try:
+        aclose = getattr(stream, "aclose", None)
+        closing = aclose() if callable(aclose) else _close(stream)
+        if hasattr(closing, "__await__"):
+            await closing
+    except Exception:
+        logger.debug("Closing an abandoned stream failed", exc_info=True)
+
+
+async def _abandon(task):
+    """Wait for a cancelled ``task``; close the stream it returned if it finished anyway."""
+    await asyncio.wait({task})
+    if not task.cancelled() and task.exception() is None:
+        await _aclose(task.result())
+
+
 async def acall(check, awaitable):
     """Await ``awaitable``, but cancel it and raise as soon as ``check`` does."""
     task = asyncio.ensure_future(awaitable)
@@ -115,7 +146,8 @@ async def acall(check, awaitable):
             check()
     except BaseException:
         task.cancel()
-        await asyncio.wait({task}, timeout=1)
+        # A second cancel ends this wait, not the clean-up.
+        await asyncio.wait({asyncio.ensure_future(_abandon(task))}, timeout=1)
         raise
     return task.result()
 
@@ -182,17 +214,17 @@ class LimitedStream:
             self._reader = _Reader(self._stream)
         try:
             chunk, error = self._reader.next(self._check)
+            if error is not None:
+                self._check()  # a read cut by the limit is the limit, not a provider error
+                raise error
         except BaseException:
             self._ended = True
             self._reader.close()
             raise
-        if error is None and chunk is not _END:
-            return chunk
-        self._ended = True
-        if error is None:
+        if chunk is _END:
+            self._ended = True
             raise StopIteration
-        self._check()  # a read cut by the limit is the limit, not a provider error
-        raise error
+        return chunk
 
     def close(self):
         """Close the stream. An asynchronous one returns its awaitable."""
@@ -219,16 +251,8 @@ class LimitedStream:
         except BaseException:
             self._ended = True
             # A second cancel ends this wait, not the closing.
-            await asyncio.wait({asyncio.ensure_future(self._aclose())}, timeout=1)
+            await asyncio.wait({asyncio.ensure_future(_aclose(self._stream))}, timeout=1)
             raise
-
-    async def _aclose(self):
-        try:
-            closing = _close(self._stream)
-            if hasattr(closing, "__await__"):
-                await closing
-        except Exception:
-            logger.debug("Closing an abandoned stream failed", exc_info=True)
 
     def __getattr__(self, name):
         return getattr(self._stream, name)
