@@ -151,7 +151,6 @@ class HierarchicalSummarizer:
         result.total_files = len(files)
         
         # Forget this corpus's earlier build, so deleted files do not linger.
-        self._hierarchy.pop(corpus_path, None)
         for path in self._corpus_nodes(corpus_path):
             del self._hierarchy[path]
         if corpus_path not in self._built:
@@ -206,8 +205,7 @@ class HierarchicalSummarizer:
             List of relevant chunks with paths
         """
         # Load hierarchy if not in memory, unless a build here already covers it
-        inside = os.path.join(corpus_path, "")
-        built = any(inside.startswith(os.path.join(root, "")) for root in self._built)
+        built = any(self._covers(root, corpus_path) for root in self._built)
         if not built and corpus_path not in self._hierarchy:
             cached = self._load_hierarchy(corpus_path)
             if cached:
@@ -240,10 +238,20 @@ class HierarchicalSummarizer:
         
         return results
     
+    @staticmethod
+    def _covers(corpus_path: str, folder: str) -> bool:
+        """Whether _collect_files(corpus_path) looks into folder: hidden ones are skipped."""
+        root, inner = os.path.join(corpus_path, ""), os.path.join(folder, "")
+        return inner.startswith(root) and not any(
+            part.startswith(".") for part in inner[len(root):].split(os.sep)
+        )
+    
     def _corpus_nodes(self, corpus_path: str) -> Dict[str, SummaryNode]:
-        """In-memory nodes below corpus_path; other corpora share the same map."""
-        prefix = os.path.join(corpus_path, "")
-        return {p: n for p, n in self._hierarchy.items() if p.startswith(prefix)}
+        """In-memory nodes of corpus_path; other corpora share the same map."""
+        return {
+            path: node for path, node in self._hierarchy.items()
+            if self._covers(corpus_path, os.path.dirname(path) if node.level == 1 else path)
+        }
     
     def _collect_files(self, corpus_path: str) -> List[str]:
         """Collect all indexable files in corpus."""

@@ -121,3 +121,20 @@ def test_nested_query_ignores_an_older_snapshot_from_another_run(corpora, tmp_pa
     later = HierarchicalSummarizer(persist_path=persist)
     later.build_hierarchy(docs, force=True)
     assert _query(later, sub) == []
+
+
+@pytest.mark.parametrize("same_run", [True, False])
+def test_hidden_corpus_is_not_covered_by_its_parent(summarizer, corpora, tmp_path, same_run):
+    docs = corpora[0]
+    notes = os.path.join(docs, ".notes")
+    os.mkdir(notes)
+    page = os.path.join(notes, "page.md")
+    with open(page, "w") as f:
+        f.write("alpha")
+    summarizer.build_hierarchy(notes)
+    if not same_run:
+        summarizer = HierarchicalSummarizer(persist_path=str(tmp_path / "summaries"))
+    summarizer.build_hierarchy(docs, force=True)
+
+    assert _query(summarizer, notes) == [page]
+    assert _query(summarizer, docs) == _files(docs)
