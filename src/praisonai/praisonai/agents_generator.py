@@ -1697,6 +1697,14 @@ class AgentsGenerator:
                 "an adapter that declares SUPPORTS_SESSION_CONTINUITY = True."
             )
 
+        if cli_config.get("declared_session") and not getattr(
+            adapter, "SUPPORTS_DECLARED_SESSION", False
+        ):
+            self.logger.warning(
+                "Framework %r restores the session named in the YAML as it was "
+                "saved, so tasks it already finished may be skipped.", adapter_name,
+            )
+
         output_mode = cli_config.get("output") or cli_config.get("output_format")
         if output_mode == "stream-json" and not getattr(
             adapter, "SUPPORTS_STREAM_BRIDGE", False

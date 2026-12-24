@@ -405,7 +405,7 @@ class PraisonAI:
         
         # Preserve project session flags set by ``praison run`` before parse_args()
         if preserved_args and getattr(preserved_args, 'cli_project_sessions', False):
-            for attr in ('auto_save', 'resume_session', 'cli_project_sessions'):
+            for attr in ('auto_save', 'resume_session', 'declared_session', 'cli_project_sessions'):
                 if hasattr(preserved_args, attr):
                     setattr(args, attr, getattr(preserved_args, attr))
 
@@ -2159,6 +2159,8 @@ class PraisonAI:
             # continuity as single-agent prompt runs.
             if resume_session:
                 cli_config['resume_session'] = resume_session
+                if getattr(self.args, 'declared_session', False):
+                    cli_config['declared_session'] = True
             if auto_save:
                 cli_config['auto_save'] = auto_save
             
