@@ -1268,6 +1268,7 @@ class YAMLWorkflowParser:
             agent_or_step = self._parse_agent_step({
                 "agent": agent_id, "action": step_data.get("action"),
                 "on_error": step_data.get("on_error"),
+                "max_retries": step_data.get("max_retries"),
             })
 
         # Check for step: syntax (nested form)
@@ -1282,17 +1283,19 @@ class YAMLWorkflowParser:
             elif isinstance(step_def, str):
                 # step: agent_name shorthand
                 if step_def in self._agents:
-                    agent_or_step = self._parse_agent_step(
-                        {"agent": step_def, "on_error": step_data.get("on_error")}
-                    )
+                    agent_or_step = self._parse_agent_step({
+                        "agent": step_def, "on_error": step_data.get("on_error"),
+                        "max_retries": step_data.get("max_retries"),
+                    })
         
         # Check for step inside loop config
         if 'step' in loop_config:
             step_def = loop_config['step']
             if isinstance(step_def, str) and step_def in self._agents:
-                agent_or_step = self._parse_agent_step(
-                    {"agent": step_def, "on_error": step_data.get("on_error")}
-                )
+                agent_or_step = self._parse_agent_step({
+                    "agent": step_def, "on_error": step_data.get("on_error"),
+                    "max_retries": step_data.get("max_retries"),
+                })
         
         # Check for include at step level (include inside loop)
         if agent_or_step is None and 'include' in step_data:
@@ -1340,6 +1343,7 @@ class YAMLWorkflowParser:
             agent = self._parse_agent_step({
                 "agent": agent_id, "action": step_data.get("action"),
                 "on_error": step_data.get("on_error"),
+                "max_retries": step_data.get("max_retries"),
             })
 
             # Get repeat parameters

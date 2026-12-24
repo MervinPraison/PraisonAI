@@ -266,3 +266,22 @@ def test_repeat_starts_from_the_input_again_after_a_failed_iteration(monkeypatch
     _run(_parse("  - agent: worker\n    repeat: {until: never, max_iterations: 4}\n"
                 "    on_error: continue\n"), async_mode)
     assert calls == ["go", "answer 1", "go", "answer 3"]
+
+
+@pytest.mark.parametrize("step", [
+    "{repeat: {max_iterations: 2}, agent: worker",
+    "{loop: {over: items}, agent: worker",
+    "{loop: {over: items}, step: worker",
+    "{loop: {over: items, step: worker}",
+])
+def test_loop_and_repeat_steps_keep_their_retry_budget(monkeypatch, step):
+    calls = []
+
+    def fail(self, prompt, **kwargs):
+        calls.append(prompt)
+        raise RuntimeError("no answer")
+
+    monkeypatch.setattr(Agent, "chat", fail)
+    monkeypatch.setattr(Workflow, "_retry_backoff", staticmethod(lambda *args: None))
+    _run(_parse(f"  - {step}, max_retries: 0, on_error: continue}}\n"))
+    assert len(calls) == (2 if "repeat" in step else 3)
