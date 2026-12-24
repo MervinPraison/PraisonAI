@@ -378,16 +378,49 @@ def test_all_texts_of_an_error_are_checked(caplog, registered):
         assert registered not in text and "[REDACTED]" in text
 
 
-def test_an_unreadable_note_does_not_stop_the_masking(caplog, registered):
-    class Unreadable(str):
-        def __str__(self):
-            raise RuntimeError
+class _Unreadable(str):
+    def __str__(self):
+        raise RuntimeError
 
-    error = ValueError(f"bad {registered}")
-    error.__notes__ = [Unreadable("a"), f"at {registered}"]
-    get_logger("log_redaction_test").error("failed", exc_info=error)
+
+class _NoLength(list):
+    def __len__(self):
+        raise RuntimeError
+
+
+class _Proxy(Exception):
+    def __getattr__(self, name):
+        raise KeyError(name)
+
+
+class _NoText(Exception):
+    @property
+    def exceptions(self):
+        raise RuntimeError
+
+
+@pytest.mark.parametrize("kind,notes", [
+    (ValueError, [_Unreadable("a"), "at {0}"]), (ValueError, _NoLength(["at {0}"])), (_Proxy, None), (_NoText, None),
+])
+def test_unreadable_parts_do_not_stop_the_masking(kind, notes, caplog, registered):
+    error = kind(f"bad {registered}")
+    if notes is not None:
+        error.__notes__ = type(notes)(n if type(n) is _Unreadable else n.format(registered) for n in notes)
+    get_logger("log_redaction_test").error("failed", exc_info=error, extra={"extra_data": {"k": registered}},
+                                           stack_info=True)
+    record = caplog.records[-1]
+    assert registered not in logging.Formatter().format(record)
+    assert record.extra_data == {"k": "[REDACTED]"}
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception groups")
+def test_a_value_of_many_lines_is_masked_in_a_group(caplog, monkeypatch):
+    value = "first-line-x1\nsecond-line-x2"
+    monkeypatch.setattr("praisonaiagents.secrets._redaction_values", {value})
+    get_logger("log_redaction_test").error(
+        "failed", exc_info=ExceptionGroup("g", [ValueError(f"bad {value}")]))  # noqa: F821
     text = logging.Formatter().format(caplog.records[-1])
-    assert registered not in text and "[REDACTED]" in text
+    assert "second-line" not in text and "ValueError: bad [REDACTED]" in text
 
 
 @pytest.mark.parametrize("line", ["raise ValueError('plain') if '{0}' else None", "x = '{0}'; y = 1\n    raise ValueError('plain')"])

@@ -4,6 +4,7 @@ This module consolidates all logging configuration in one place to avoid duplica
 """
 
 import os
+import re
 import sys
 import linecache
 import logging
@@ -356,7 +357,7 @@ def _error_text(error: Optional[BaseException]) -> str:
     """
     lines = []
     for item in _error_tree(error):
-        notes = getattr(item, "__notes__", None) or ()
+        notes = getattr(item, "__notes__", ())
         lines += [f"{type(item).__module__}.{type(item).__qualname__}: {_as_text(item)}",
                   *map(_as_text, notes if isinstance(notes, (list, tuple)) else [notes])]
         if isinstance(item, SyntaxError):  # printed with the line it is about
@@ -405,38 +406,57 @@ def _masked_exc_info(exc_info: tuple) -> Optional[tuple]:
         return None
 
 
+def _redact_exception(record: logging.LogRecord) -> None:
+    from .secrets import redact_outbound
+
+    try:
+        errors, source = _error_text(record.exc_info[1]), _source_text(record.exc_info[1])
+        in_errors, in_source = _mask(errors) != errors, redact_outbound(source) != source
+        if not in_errors and not in_source:
+            return
+    except Exception:  # an error whose attributes cannot be read
+        in_errors = in_source = True
+    masked_info = None if in_source else _masked_exc_info(record.exc_info)
+    try:
+        text = logging.Formatter().formatException(masked_info or record.exc_info)
+        if not masked_info:
+            if in_errors:  # without the margin of a group, which cuts a value of many lines
+                text = _mask(re.sub(r"(?m)^ *\| ", "", text))
+            else:
+                text = redact_outbound(text)
+    except Exception:
+        text = f"{record.exc_info[0].__name__}: <unreadable>"
+    # Formatters print the cached text rather than exc_info.
+    record.exc_info, record.exc_text = masked_info, text
+
+
 def _redact_record(record: logging.LogRecord) -> bool:
     """Logger filter that masks credentials in a record; it never drops one.
 
     Provider and tool errors can echo an API key. Records without a credential
     pass through untouched.
     """
-    try:
-        from .secrets import redact_outbound
+    from .secrets import redact_outbound
 
+    try:
         message = record.getMessage()
         masked = _mask(message)
         if masked != message:
             record.msg, record.args = masked, ()
-        if record.exc_info and record.exc_info[0] is not None:
-            errors, source = _error_text(record.exc_info[1]), _source_text(record.exc_info[1])
-            in_errors, in_source = _mask(errors) != errors, redact_outbound(source) != source
-            if in_errors or in_source:
-                masked_info = None if in_source else _masked_exc_info(record.exc_info)
-                text = logging.Formatter().formatException(masked_info or record.exc_info)
-                if not masked_info:
-                    text = _mask(text) if in_errors else redact_outbound(text)
-                # Formatters print the cached text rather than exc_info.
-                record.exc_info, record.exc_text = masked_info, text
-        if record.stack_info:
-            record.stack_info = redact_outbound(record.stack_info)
+    except Exception:
+        pass  # a malformed record is reported by its handler, as usual
+    if isinstance(record.exc_info, tuple) and record.exc_info[0] is not None:
+        _redact_exception(record)
+    if record.stack_info:
+        record.stack_info = redact_outbound(record.stack_info)
+    try:
         extra = getattr(record, "extra_data", None)
         if extra:
             masked_extra = _mask_values(extra)
             if masked_extra != extra:  # the logger's own dict stays as it is
                 record.extra_data = masked_extra
     except Exception:
-        return True  # a malformed record is reported by its handler, as usual
+        record.extra_data = {"extra_data": "<unreadable>"}
     return True
 
 

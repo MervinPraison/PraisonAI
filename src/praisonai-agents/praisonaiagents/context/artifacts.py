@@ -617,15 +617,16 @@ def _mask_matches(text: str, compiled: Sequence["re.Pattern"], masked: Optional[
     tokens: List[Any] = []
     hits: Dict[int, List[Any]] = {}  # token index -> matched spans
     ready: Dict[int, str] = {}  # token index -> the value as ``masked`` has it
-    hidden: Dict[int, List[Any]] = {}  # token index -> the spans that ``masked`` does not show
+    hidden: Dict[int, List[Any]] = {}  # token index -> the spans that ``masked`` surely does not show
     if masked not in (None, text):
         tokens = list(_JSON_TOKEN.finditer(text))
         for i, match in enumerate(_JSON_TOKEN.finditer(masked)):
             raw, first = tokens[i][0], tokens[i].start()
             if match[0] != raw:
                 spans = _hidden_spans(raw, match[0]) if raw[0] == '"' else [(0, len(raw))]
-                hidden[i] = [(first + start, first + end) for start, end in spans]
-                hits[i], ready[i] = list(hidden[i]), match[0]
+                hits[i], ready[i] = [(first + start, first + end) for start, end in spans], match[0]
+                if _mask_spans(raw, spans) == match[0]:  # otherwise ``masked`` may show a part of them
+                    hidden[i] = list(hits[i])
 
     def is_hidden(i: int, start: int, end: int) -> bool:
         """Whether ``masked`` hides all that the match covers inside the quotes of the value."""

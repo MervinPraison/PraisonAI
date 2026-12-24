@@ -305,6 +305,20 @@ def test_registered_values_stay_masked_next_to_custom_patterns(values, text, pat
     assert redact_content({"a": text}, [pattern]) == {"a": "[REDACTED]"}
 
 
+def test_a_match_is_masked_when_its_place_is_unclear(monkeypatch):
+    values = {"pre\\node-12suf1", "tailSecret9", 'pin \\"77\\" x', 'db pin "77" x1'}
+    monkeypatch.setattr("praisonaiagents.secrets._redaction_values", values)
+    content = {"a": "pre\\node-12suf1node-12tailSecret9", "status": "closed"}
+    assert "node-12" not in redact_content(content, [r'node-\d+(?=[^}]*"status": "closed")'])["a"]
+    assert "77" not in redact_content({"a": 'db pin "77" x1pin "77" xtailSecret9'})["a"]
+
+
+def test_a_registered_value_is_masked_next_to_escaped_letters(monkeypatch):
+    monkeypatch.setattr("praisonaiagents.secrets._redaction_values", {'\\"k\\": \\"hi\\"', "tailSecret9"})
+    assert "hi" not in redact_content({"a": '{"k": "hi", "z": "\u00e9 tailSecret9"}'})["a"]
+    assert redact_content({"a": '{"z": "\u00e9 tailSecret9", "n": 1}'}) == {"a": r'{"z": "\u00e9 [REDACTED]", "n": 1}'}
+
+
 def test_a_registered_value_that_is_json_is_masked(monkeypatch):
     value = json.dumps({"credential": FAKE, "zone": 7})
     monkeypatch.setattr("praisonaiagents.secrets._redaction_values", {value, '{"' + FAKE + '": null}'})

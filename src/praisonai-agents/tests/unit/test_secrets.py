@@ -372,6 +372,9 @@ FAKE = "x1" * 4
     ("postgres://" + f"bob:{FAKE}'z@db/app", "postgres://bob:[REDACTED]@db/app"),
     ("postgres://" + f"o'brien:{FAKE}@db/app", "postgres://o'brien:[REDACTED]@db/app"),
     ("'postgres://" + f"bob:{FAKE}@db',me@example.com", "'postgres://bob:[REDACTED]@db',me@example.com"),
+    ("smtp://" + f"bob@example.com:{FAKE}@smtp.example.com:587", "smtp://bob@example.com:[REDACTED]@smtp.example.com:587"),
+    ("postgres://" + f"bob:$a{FAKE}@db", "postgres://bob:[REDACTED]@db"),
+    ("don't: postgres://" + f"bob:{FAKE}'!x@db", "don't: postgres://bob:[REDACTED]@db"),
     ("postgres://" + "app:!!$$@db/app", "postgres://app:[REDACTED]@db/app"),
     ("postgres://" + "app:db_password@prod.example.com/app", "postgres://app:[REDACTED]@prod.example.com/app"),
 ])
@@ -388,6 +391,9 @@ def test_redact_outbound_masks_jwts_and_url_passwords(text, expected):
     "http://localhost:8080 and me@example.com", "[a](http://h:8080)(mailto:me@example.com)",
     "'http://h:8080',me@example.com", f"'postgres://bob:{FAKE}',me@example.com", "'http://h',b:c@example.com",
     "postgres://" + "u:***@h", "postgres://" + "u:...@h", "postgres://" + "u:$PW@h", "postgres://" + "u:@h",
+    "postgresql://" + "%(user)s:%(password)s@%(host)s/%(db)s", "postgres://" + "u:\u2026@h", "postgres://" + "u:---@h",
+    "{'site':'see http://example.com','mail':'me@example.com'}", "'DB=postgres://'+user+':'+password+'@'+host",
+    r"See http://example.com:\nme@example.com", "ssh://git@example.com:22,me@example.com",
 ])
 def test_redact_outbound_keeps_examples_in_replies(text):
     assert redact_outbound(text) == text
