@@ -78,10 +78,22 @@ export function sharedAgents(branches: readonly unknown[]): Set<object> {
   return shared;
 }
 
-/** Let what runs on `to` continue the conversations of `from`. */
+/** Let an included flow, run on `to`, continue the conversations of `from`. What it writes is its own until {@link mergeIncluded}. */
 export function shareFork(from: object, to: object): void {
   const fork = forks.get(from);
-  if (fork) forks.set(to, fork);
+  if (fork) forks.set(to, { ...fork, written: new Set() });
+}
+
+/** Note that `ctx.set()` wrote `key`. Only counts inside an iteration or branch. */
+export function noteWrite(context: WorkflowContext, key: string): void {
+  forks.get(context)?.written.add(key);
+}
+
+/** Write the variables of an included flow that finished back to the context that included it. */
+export function mergeIncluded(context: WorkflowContext, included: WorkflowContext | undefined): void {
+  if (!included) return;
+  Object.assign(context.metadata, included.metadata);
+  for (const key of forks.get(included)?.written ?? []) noteWrite(context, key);
 }
 
 /**

@@ -1,6 +1,7 @@
 /** A finished program ends by itself, without losing what background timers would have written. */
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { spawn } from 'child_process';
+import { randomUUID } from 'crypto';
 import { mkdtemp, readFile, rm } from 'fs/promises';
 import { createServer, type Server } from 'http';
 import type { AddressInfo } from 'net';
@@ -107,9 +108,13 @@ describe('a finished program ends by itself', () => {
   it.each([
     ['while the last save runs', `add('early'); process.once('beforeExit', () => setTimeout(add, 100, 'late'));`, ['early', 'late']],
     ['by a beforeExit listener', `process.once('beforeExit', () => add('late'));`, ['late']],
+    ['by a beforeExit listener that awaits first', `process.once('beforeExit', async () => {
+      for (let i = 0; i < 20; i++) await null;
+      add('late');
+    });`, ['late']],
   ])('and still saves what is added %s', async (_name, event, ids) => {
     names();
-    const file = join(dir, `${ids.length}.json`);
+    const file = join(dir, `${randomUUID()}.json`);
     const result = await run(late(event), { FILE: file, URL: url });
     expect(result).toMatchObject({ code: 0, stderr: '' });
     expect(JSON.parse(await readFile(file, 'utf-8')).map((session: any) => session.id)).toEqual(ids);
@@ -124,5 +129,37 @@ describe('a finished program ends by itself', () => {
       hub.event('first');`);
     expect(result).toMatchObject({ code: 0, stderr: '' });
     expect(result.exitMs).toBeLessThan(2000);
+  }, 15000);
+
+  const countRuns = `
+      let runs = 0;
+      process.prependListener('beforeExit', () => { runs++; });
+      process.on('exit', () => process.stderr.write(String(runs)));`;
+
+  it('without a second beforeExit when there is nothing to save', async () => {
+    const result = await run(late(countRuns), { FILE: join(dir, 'clean.json'), URL: url });
+    expect(result).toMatchObject({ code: 0, stderr: '1' });
+    expect(result.exitMs).toBeLessThan(1000);
+  }, 15000);
+
+  it('even when a store and telemetry keep changing each other', async () => {
+    const result = await run(late(`${countRuns}
+      let n = 0;
+      hub.addSink({ name: 'store', type: 'custom', send: async () => { await null; add('again' + n++); } });
+      hub.event('first');`), { FILE: join(dir, 'cycle.json'), URL: url });
+    expect(result.code).toBe(0);
+    expect(Number(result.stderr)).toBeLessThanOrEqual(11);
+    expect(result.exitMs).toBeLessThan(2000);
+  }, 15000);
+
+  it('and leaves process.exit() to a listener that calls it after an await', async () => {
+    const file = join(dir, 'exit.json');
+    const result = await run(late(`
+      hub.addSink({ name: 'sync', type: 'custom', send: async records => { process.stderr.write(records[0].name); } });
+      hub.event('sent');
+      process.once('beforeExit', async () => { await null; store.set(createStoredSession()); process.exit(4); });`),
+      { FILE: file, URL: url });
+    expect(result).toMatchObject({ code: 4, stderr: 'sent' });
+    await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
   }, 15000);
 });

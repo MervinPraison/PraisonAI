@@ -23,7 +23,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 
 | Surface | Params | Exact | camelCase | Alias | Flattened | Missing | Mismatches | Waived | TS-only / TS total |
 |---|---|---|---|---|---|---|---|---|---|
-| `Agent.__init__` | 42 | 29 | 8 | 2 | 3 | 0 | 7 | 7 | 14 / 62 |
+| `Agent.__init__` | 42 | 29 | 8 | 2 | 3 | 0 | 8 | 8 | 14 / 62 |
 | `AgentTeam.__init__` | 24 | 20 | 3 | 0 | 0 | 1 | 1 | 2 | 3 / 26 |
 | `Task.__init__` | 62 | 31 | 31 | 0 | 0 | 0 | 8 | 8 | 2 / 65 |
 | `Agent.start` | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 20 / 21 |
@@ -40,7 +40,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 | `PraisonAIError.__init__` | 6 | 2 | 4 | 0 | 0 | 0 | 1 | 1 | 1 / 7 |
 | `FileTracker.__init__` | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 / 1 |
 | `Knowledge.__init__` | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 / 2 |
-| **Total (17 surfaces)** | 228 | 123 | 92 | 8 | 3 | 2 | 29 | 31 | 86 / 320 |
+| **Total (17 surfaces)** | 228 | 123 | 92 | 8 | 3 | 2 | 30 | 32 | 86 / 320 |
 
 ## Surfaces
 
@@ -48,7 +48,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:635`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:190` (ctor `src/praisonai-ts/src/agent/simple.ts:1133`)
-- Counts: 42 python params: 29 exact, 8 camelCase, 2 alias, 3 flattened, 0 missing; 7 mismatches; 7 waived; 14 TS-only of 62
+- Counts: 42 python params: 29 exact, 8 camelCase, 2 alias, 3 flattened, 0 missing; 8 mismatches; 8 waived; 14 TS-only of 62
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -58,7 +58,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 | `backstory` | positional | null | `Optional[str]` | exact | `backstory` | `config.instructions` | `string` | default mismatch (waived) |
 | `instructions` | positional | null | `Optional[str]` | exact | `instructions` | unknown | `string` | default mismatch (waived) |
 | `llm` | positional | null | `Optional[Union[str, Any]]` | exact | `llm` | undefined | `AgentModelInput` | ok (type differs) |
-| `model` | positional | null | `Optional[Union[str, Any]]` | exact | `model` | undefined | `AgentModelInput` | ok (type differs) |
+| `model` | positional | null | `Optional[Union[str, Any]]` | exact | `model` | unknown | `AgentModelInput` | default mismatch (waived) |
 | `base_url` | positional | null | `Optional[str]` | alias | `baseURL` | undefined | `string` | ok |
 | `api_key` | positional | null | `Optional[str]` | camelCase | `apiKey` | undefined | `string` | ok |
 | `auth` | positional | null | `Optional[str]` | exact | `auth` | undefined | `string` | ok |
@@ -221,7 +221,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 ### `Agent.chat`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5044`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:3832`
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:3851`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 2 TS-only of 19
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -468,6 +468,7 @@ TS-only members: none
 | `Agent.__init__.caching` | Both SDKs default to NO caching, by different routes. Python's `caching=None` resolves to `CachingConfig(enabled=True)` and assigns `self.cache = True`, but `Agent.cache` is written and never read anywhere in praisonaiagents, so the default caches nothing; TS defaults `cache` to false, which its response cache honours. Aligning the literal would turn caching ON in TS and diverge from Python's observable behaviour, so the difference is deliberate. Pinned by tests/unit/agent/parity-waiver-gaps.test.ts ("caching default"). | praisonai-ts |  |  |
 | `Agent.__init__.goal` | Same value, resolved at a different moment. TS stores `config.goal \|\| config.instructions` (or "Help the user with their tasks") in the constructor; Python's `self.goal = goal or instructions` (agent.py) produces the identical string in the body. | praisonai-ts |  |  |
 | `Agent.__init__.instructions` | TypeScript computes it across three branches -- the given value, else role/goal/backstory joined, else a fallback sentence -- so the extractor reports no single default rather than guessing. Python's None resolves the same way in its body. | praisonai-ts |  |  |
+| `Agent.__init__.model` | Both SDKs resolve the same default model when the caller omits it. OPENAI_MODEL_NAME precedes PRAISONAI_MODEL, followed by the same provider credential scan and fallback. | praisonai-ts |  |  |
 | `Agent.__init__.name` | TS generates `Agent_<random>`; Python leaves `name` None for an instruction-only agent and uses "Agent" otherwise. Neither is a stable contract (every unnamed Python agent collides on "Agent", and `Handoff` on a None-named Python agent raises AttributeError), and TS exposes no name-keyed lookup like Python's `AgentTeam.get_agent_details`. The one place the random name used to reach the model -- the handoff tool name -- is now sanitised by `defaultHandoffToolName`. | praisonai-ts |  |  |
 | `Agent.__init__.output` | Genuine divergence, newly visible: Python's output=None resolves the silent preset (verbose, markdown and stream all false) while TypeScript defaults markdown and stream to true and verbose to PRAISON_VERBOSE. Aligning them changes default behaviour for every existing caller, so it needs a product decision, not a quiet edit. Flattened rows were never compared until the comparator was fixed, which is why this sat unseen. | praisonai-ts |  |  |
 | `Agent.__init__.role` | Same value, resolved at a different moment. TS now stores `config.role \|\| 'Assistant'` in the constructor, matching Python's `self.role = role or "Assistant"`, so `agent.role` reads back the same string on both sides. The system-prompt TEXT built from role/goal/ backstory still differs between the two SDKs -- that is a separate, untracked gap, not covered by this waiver. | praisonai-ts |  |  |
@@ -475,7 +476,7 @@ TS-only members: none
 | `AgentTeam.__init__.process` | TS treats an undefined process as sequential, the Python default. NOTE (verified, out of scope for this key): the accepted DOMAIN differs -- TS implements `process: "parallel"` with Promise.all, which Python rejects with a ValueError, and TS validates nothing, so a typo runs sequentially instead of raising. | praisonai-ts |  |  |
 | `GoalEngineer.__init__.auto_decompose` | The constructor only overrides `autoDecompose` when it is supplied; the default lives on GoalConfig, exactly as Python's None does. The extractor reports no default rather than inventing one, which is the correct reading. | praisonai-ts |  |  |
 | `GoalEngineer.__init__.max_criteria` | The constructor only overrides `maxCriteria` when it is supplied; the default lives on GoalConfig, exactly as Python's None does. The extractor reports no default rather than inventing one, which is the correct reading. | praisonai-ts |  |  |
-| `GoalEngineer.__init__.model` | A real divergence: TypeScript calls resolveDefaultModel() eagerly while Python leaves model None and resolves it later. The other four GoalEngineer options genuinely agree -- maxCriteria 5, threshold 8.0, autoDecompose true, verbose false on both sides -- they are only 'unknown' because the constructor forwards non-null options into GoalConfig, which the extractor rightly will not constant-fold across files. | praisonai-ts |  |  |
+| `GoalEngineer.__init__.model` | A real divergence, of the same shape already waived for Agent.__init__.model: TypeScript calls resolveDefaultModel() eagerly while Python leaves model None and resolves it later. The other four GoalEngineer options genuinely agree -- maxCriteria 5, threshold 8.0, autoDecompose true, verbose false on both sides -- they are only 'unknown' because the constructor forwards non-null options into GoalConfig, which the extractor rightly will not constant-fold across files. | praisonai-ts |  |  |
 | `GoalEngineer.__init__.threshold` | The constructor only overrides `threshold` when it is supplied; the default lives on GoalConfig, exactly as Python's None does. The extractor reports no default rather than inventing one, which is the correct reading. | praisonai-ts |  |  |
 | `GoalEngineer.__init__.verbose` | The constructor only overrides `verbose` when it is supplied; the default lives on GoalConfig, exactly as Python's None does. The extractor reports no default rather than inventing one, which is the correct reading. | praisonai-ts |  |  |
 | `Handoff.__init__.tool_description_override` | Same derived string, built at a different moment. `defaultHandoffToolDescription` now produces Python's `Transfer task to <name> (<role>) - <goal>` exactly (it previously said "Transfer conversation to <name>", which the model saw). Only the moment of derivation differs. | praisonai-ts |  |  |

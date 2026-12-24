@@ -56,6 +56,8 @@ export const MODEL_ALIASES: Record<string, string> = {
   'text-embedding-3-small': 'openai/text-embedding-3-small',
   'text-embedding-3-large': 'openai/text-embedding-3-large',
   'text-embedding-004': 'google/text-embedding-004',
+  'gemini-embedding-001': 'google/gemini-embedding-001',
+  'gemini-embedding-2': 'google/gemini-embedding-2',
   
   // Image models
   'dall-e-3': 'openai/dall-e-3',

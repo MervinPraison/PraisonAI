@@ -11,6 +11,26 @@ import { Handoff } from '../../../src/agent/handoff';
 // The repo-wide openai mock would answer without a request being made.
 jest.unmock('openai');
 
+/** Node 18 has no async store, so seeds of overlapping runs cannot be told apart there. */
+const itWithStore = 'getBuiltinModule' in process ? it : it.skip;
+
+/** Asks the drivers, not the SDK: a broken adapter has to fail these tests, not skip them. */
+const hasSqlite = [
+  () => new (require('better-sqlite3'))(':memory:'),
+  () => new (require('node:sqlite').DatabaseSync)(':memory:'),
+].some((open) => {
+  try {
+    open().close();
+    return true;
+  } catch {
+    return false;
+  }
+});
+if (!hasSqlite && process.env.PRAISONAI_REQUIRE_SQLITE === '1') {
+  throw new Error('PRAISONAI_REQUIRE_SQLITE=1 but neither better-sqlite3 nor node:sqlite can open a database');
+}
+const describeSqlite = hasSqlite ? describe : describe.skip;
+
 interface ModelCall { messages: Array<{ role: string; content: any }>; tools?: any[] }
 
 let model: http.Server;
@@ -185,7 +205,7 @@ describe('AgentOS sessions', () => {
     expect(texts(calls[1])).toEqual(['earlier', 'hello']);
   });
 
-  describe('agents that share one SQLite file', () => {
+  describeSqlite(`agents that share one SQLite file${hasSqlite ? '' : ' -- SKIPPED, NOT PASSED (no usable SQLite driver)'}`, () => {
     let dir: string;
     let stores: Array<{ disconnect(): Promise<void> }>;
     beforeEach(() => {
@@ -248,7 +268,7 @@ describe('AgentOS sessions', () => {
     });
   });
 
-  it('a copy sends its own seed', async () => {
+  itWithStore('a copy sends its own seed', async () => {
     const agent = newAgent();
     const seeds = [1, 2, 3];
     await Promise.all(seeds.map((seed) => forkAgent(agent).chat(`s${seed}`, undefined, undefined, { seed })));

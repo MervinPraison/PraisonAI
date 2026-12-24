@@ -6,7 +6,7 @@ import { randomUUID } from '../utils/uuid';
 import { timerDelay } from '../utils/timers';
 import { Loop, type LoopConfig } from './loop';
 import {
-  chatInScope, effectiveWorkers, forkContext, mergeForks, noteStepAgent, runPool, shareFork, sharedAgents,
+  chatInScope, effectiveWorkers, forkContext, mergeForks, mergeIncluded, noteStepAgent, noteWrite, runPool, shareFork, sharedAgents,
 } from './loop-scope';
 import { Repeat } from './repeat';
 import {
@@ -379,7 +379,7 @@ function createContext(workflowId: string): WorkflowContext {
   const stepResults = new Map<string, StepResult>();
   const metadata: Record<string, any> = {};
 
-  return {
+  const context: WorkflowContext = {
     workflowId,
     stepResults,
     metadata,
@@ -389,8 +389,10 @@ function createContext(workflowId: string): WorkflowContext {
     },
     set(key: string, value: any): void {
       metadata[key] = value;
+      noteWrite(context, key);
     },
   };
+  return context;
 }
 
 /**
@@ -1028,7 +1030,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     const nested = await workflow.run(recipeInput ?? '', nestedOptions);
 
     // Merge nested variables back into the parent (Python: {**all_variables, **result.variables}).
-    Object.assign(context.metadata, nested.context?.metadata ?? {});
+    mergeIncluded(context, nested.context);
 
     const failed = nested.results.find(r => r.status === 'failed');
     return {

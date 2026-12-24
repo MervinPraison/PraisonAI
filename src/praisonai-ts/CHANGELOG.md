@@ -19,8 +19,8 @@ upgrade.
 - `start()` and `stream()` remember the conversation, as `chat()` does.
 - An answer that was cut short, blocked, cancelled or failed is reported as
   such, never as a complete or empty answer. `lastStopReason` says which.
-- With a `db`, a question and its answer are saved together after the turn. A
-  failed or cancelled turn leaves nothing behind.
+- With a `db`, a question and its answer are saved after the turn, one after the
+  other. A failed or cancelled turn leaves nothing behind.
 - A reflection model from OpenAI uses `OPENAI_API_KEY` when the agent's own
   `apiKey` is for another provider.
 - The model object or `Knowledge` object you pass to an Agent is the one it
@@ -44,6 +44,8 @@ upgrade.
   limit, cycle check and context policy take effect. A tool policy also covers the
   target's `web` and `toolsets` tools from the first handoff on.
 - A loop's `onError` is called for each failed item, also inside a flow.
+- In parallel branches and loops, a value that an included workflow sets back to
+  its starting value is kept.
 
 ### Tools and MCP
 
@@ -86,7 +88,8 @@ upgrade.
 ### Other fixes
 
 - Jobs scheduled weeks ahead run when they are due, not at once.
-- Programs that use telemetry exit when their work is done.
+- Programs that use telemetry exit when their work is done, and what is added
+  to telemetry or a session while they end is still saved.
 - Cache keys that differ only in special characters stay separate.
 - Safer defaults and stricter input checks in several features.
 - The README and the main JavaScript docs pages were corrected.
@@ -117,10 +120,12 @@ Each entry says what is different and what to do if you relied on the old way.
 **Teams, workflows and handoffs**
 
 - An answer that a task's guardrail or reviewer rejects is written again, 3 tries
-  in all, or as many as `maxRetries` on the task or the team's `execution` asks for.
-  Then the task is `failed` and the run stops: `start()` returns `''` for it, and
-  `task.result` is `null`. Nothing is thrown, so check the task's `status`.
-  `maxRetries: 0` throws at the first rejection.
+  in all. `maxRetries` on the task sets another number. On the team's `execution`
+  it can only raise it. Then the task is `failed`: `start()` returns `''` for it,
+  `task.result` is `null`, and nothing is thrown, so check the task's `status`.
+  The run stops there, unless the task has `skipOnFailure` or another `onError`,
+  or the team is hierarchical. A task with `maxRetries: 0` throws at the first
+  rejection, unless it has `skipOnFailure` or `onError: 'continue'`.
 - A guardrail written as text is judged by a model, one extra call for each try. A
   guardrail that returns `[true, 'text']` replaces the answer with that text.
 - `humanInput: true` waits for a person. Set an approval backend for programs
@@ -144,7 +149,9 @@ Each entry says what is different and what to do if you relied on the old way.
   to continue a conversation. The 1,000 used most recently stay in
   memory (`config.maxSessions`); give the agent a `db` to keep the rest. They are
   saved under `<agent name>:<session_id>`, so agents that share a `db` keep
-  separate conversations. Give each agent a name.
+  separate conversations. Give each agent its own name and keep it. Chats saved
+  before were one conversation for all visitors, under the agent's own
+  `sessionId`, and are not continued. They stay in the database.
 - `createRouteHandler({ agent })` treats every request as its own conversation and
   answers in JSON. Send `messages` to continue a conversation, and set
   `streaming: true` for a stream.
@@ -174,7 +181,16 @@ Each entry says what is different and what to do if you relied on the old way.
   `backend`, `apiKey`, `baseUrl`, `maxRetries`, `headers` and `abortSignal`. Only
   `model` was used before.
 - An `apiKey` for an embedding provider that is not supported throws. If the
-  service is OpenAI-compatible, pass its `baseUrl` too.
+  service is OpenAI-compatible, pass its `baseUrl` too. With `backend: 'ai-sdk'`,
+  also leave the prefix off the model name.
+- `praisonai-ts embed --provider` uses that provider. `gemini` used OpenAI before:
+  leave the option out to keep that.
+- Embedding models of Google and Cohere need the AI SDK (`npm install ai
+  @ai-sdk/google`). Without it they were sent to OpenAI, which does not have them.
+  With `OPENAI_BASE_URL` set they still go to that server.
+- Google's default embedding model is `gemini-embedding-2`, because Google shut
+  down `text-embedding-004`. Its vectors have 3072 numbers, not 768, so embed
+  stored texts again.
 - The arXiv tools and LangSmith delivery use Node's built-in `fetch`, which does
   not read `HTTPS_PROXY` by default. Behind a proxy, set `NODE_USE_ENV_PROXY=1`
   (Node 22.21 or later, or Node 24).

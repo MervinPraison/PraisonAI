@@ -7,6 +7,7 @@
 
 import type { EmbeddingProvider } from '../knowledge/rag';
 import { isAISDKAvailable, getPreferredBackend } from './backend-resolver';
+import { getEnv } from './openaiClientOptions';
 import { checkModelRequest } from '../model-harness/guard';
 
 export interface EmbeddingOptions {
@@ -54,7 +55,7 @@ export interface EmbeddingBatchResult {
 const DEFAULT_EMBEDDING_MODELS: Record<string, string> = {
   openai: 'text-embedding-3-small',
   anthropic: 'voyage-3', // Anthropic uses Voyage for embeddings
-  google: 'text-embedding-004',
+  google: 'gemini-embedding-2',
   cohere: 'embed-english-v3.0',
 };
 
@@ -92,13 +93,14 @@ export function parseEmbeddingModel(model: string): { provider: string; model: s
 
 /**
  * The model to use. A name without a prefix belongs to `options.provider`, when
- * we know it. Throws when an apiKey for that provider would go to another one.
+ * we know it, and gets that prefix if the name alone would say otherwise.
+ * Throws when an apiKey for that provider would go to another one.
  */
-function resolveEmbeddingModel(options: EmbeddingOptions): string {
+export function resolveEmbeddingModel(options: EmbeddingOptions): string {
   const named = options.provider?.toLowerCase() ?? '';
   const known = AI_SDK_EMBEDDING_PROVIDERS[named];
   let model = options.model || getDefaultEmbeddingModel(known ?? options.provider);
-  if (known && !model.includes('/')) model = `${known}/${model}`;
+  if (known && !model.includes('/') && parseEmbeddingModel(model).provider !== known) model = `${known}/${model}`;
 
   const { provider } = parseEmbeddingModel(model);
   if (named && options.apiKey && !options.baseUrl && (known ?? named) !== (AI_SDK_EMBEDDING_PROVIDERS[provider] ?? provider)) {
@@ -113,18 +115,19 @@ function resolveEmbeddingModel(options: EmbeddingOptions): string {
 /**
  * Why the native client may not serve this call, if so. It speaks OpenAI's
  * format and defaults to OpenAI's address and key, so a key or address given
- * for another vendor must not be mixed with those.
+ * for another vendor must not be mixed with those, and another vendor's model
+ * goes there only when OPENAI_BASE_URL names a gateway that may have it.
  */
 function nativeRefusal(model: string, backend: string, { apiKey, baseUrl }: EmbeddingOptions): Error | undefined {
   const { provider } = parseEmbeddingModel(model);
   const known = AI_SDK_EMBEDDING_PROVIDERS[provider];
-  if (known === 'openai' || (!apiKey && !baseUrl)) return undefined;
+  if (known === 'openai') return undefined;
+  if (!apiKey && !baseUrl && (!known || getEnv('OPENAI_BASE_URL'))) return undefined;
   if (baseUrl && (!known || backend === 'native')) return undefined;
-  return new Error(
-    `The built-in embedding client cannot use an apiKey or baseUrl for provider '${provider}'. ` +
-    (known
-      ? `Use the AI SDK: npm install ai @ai-sdk/${known}`
-      : `If the service is OpenAI-compatible, pass its baseUrl.`)
+  return new Error(known
+    ? `The built-in embedding client does not support provider '${provider}'. Use the AI SDK: npm install ai @ai-sdk/${known}`
+    : `The built-in embedding client cannot use an apiKey for provider '${provider}'. ` +
+      `If the service is OpenAI-compatible, pass its baseUrl.`
   );
 }
 

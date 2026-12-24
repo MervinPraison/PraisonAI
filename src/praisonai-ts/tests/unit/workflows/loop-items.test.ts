@@ -3,7 +3,7 @@
  * an agent once per item, as on the Loops page of the docs.
  */
 import { startTeamModelServer, type TeamModelServer } from '../agent/team-model-server';
-import { Agent, AgentFlow, If, Loop, Parallel, Task, loop, type LoopResult, type WorkflowContext } from '../../../src/index';
+import { Agent, AgentFlow, If, Include, Loop, Parallel, Task, loop, type LoopResult, type WorkflowContext } from '../../../src/index';
 
 const items = ['x', 'y', 'z'];
 /** Lets the others run first, in a different order each time. */
@@ -55,6 +55,36 @@ describe('a parallel loop in a flow', () => {
     expect((await flow(new Parallel(branches))).context.metadata.mode).toBe('old');
     // A branch that does not write the value leaves it alone.
     expect((await flow(new Parallel([branches[0], async () => 'nothing']))).context.metadata.mode).toBe('new');
+  });
+
+  describe('with an included workflow, where the last branch or item wins too', () => {
+    const write = (value: string) => async (_: unknown, ctx: WorkflowContext) => { ctx.set('mode', value); };
+    const writeItem = async (_: unknown, ctx: WorkflowContext) => { ctx.set('mode', ctx.metadata.item); };
+    const nothing = async () => 'nothing';
+    const fail = async () => { throw new Error('bad'); };
+    const include = (...steps: any[]) => new Include(null, new AgentFlow({ name: 'included', steps }));
+    const loopOf = (step: any) => new Loop(step, { over: 'modes', parallel: true, maxWorkers: 2 });
+    const mode = async (step: Loop | Parallel) => (await new AgentFlow('flow').addStep(step)
+      .run('go', { variables: { mode: 'old', modes: ['new', 'old'] } })).context.metadata.mode;
+
+    it.each<[string, any, string]>([
+      ['writes the value from before', include(write('old')), 'old'],
+      ['includes one that writes it', include(include(write('old'))), 'old'],
+      ['writes it in branches of its own', include(new Parallel([nothing, write('old')])), 'old'],
+      ['writes it in a loop of its own', include(loopOf(writeItem)), 'old'],
+      ['writes nothing', include(nothing), 'new'],
+      ['includes one that writes nothing', include(include(nothing)), 'new'],
+      ['has branches that write nothing', include(new Parallel([nothing, nothing])), 'new'],
+      // What it wrote is dropped with it, so it must not count as a write of the old value.
+      ['throws after it wrote', include(write('other'), new Parallel([fail], null, 'fail_all')), 'new'],
+    ])('%s', async (_name, included, expected) => {
+      expect(await mode(new Parallel([write('new'), included], 1))).toBe(expected);
+    });
+
+    it('in a loop with several workers', async () => {
+      expect(await mode(loopOf(include(writeItem)))).toBe('old');
+      expect(await mode(loopOf(include(new If('{{item}} == new', [writeItem], [nothing]))))).toBe('new');
+    });
   });
 
   it.each([false, true])('reports each item that failed to onError (parallel: %s)', async (parallel) => {

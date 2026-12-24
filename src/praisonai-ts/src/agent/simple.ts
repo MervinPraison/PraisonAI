@@ -2717,7 +2717,8 @@ export class Agent {
    * One turn of the agent's conversation: restore the saved session, run the
    * turn, then keep it in history and in the session. Every public entry point
    * -- start(), chat(), stream(), streamEvents() -- goes through here, so they
-   * all remember the same conversation. A turn that fails is not kept.
+   * all remember the same conversation. A turn that fails or is cancelled is
+   * not kept.
    *
    * A run marked with a `RunScope` (a team task, a handoff) is not part of this
    * agent's conversation and leaves no trace in it.
@@ -2798,12 +2799,12 @@ export class Agent {
     // `chat_mixin.py`: the `self.backend is not None` branch returns before
     // `_chat_impl`).
     if (this._managedBackend) {
-      return this.delegateTurnToBackend(this._managedBackend, prompt, previousResult, onToken, options);
+      return this.delegateTurnToBackend(this._managedBackend, prompt, previousResult, onToken, signal, options);
     }
     // Same for a model-scoped runtime: it owns the turn (Python
     // `unified_execution_mixin`: runtime routing precedes the local loop).
     if (this._runtime) {
-      return this.delegateTurnToRuntime(this._runtime, prompt, previousResult, onToken, options);
+      return this.delegateTurnToRuntime(this._runtime, prompt, previousResult, onToken, signal, options);
     }
     const turn = await this.prepareTurn(prompt, previousResult, options);
     // Token sink: when a caller (e.g. stream()) supplies onToken, tokens go
@@ -2830,10 +2831,15 @@ export class Agent {
         () => !abortSignal?.aborted && turn.transcript.canRepeatModelCall(),
         abortSignal,
       );
-      const reflected = await this.applyReflection(turn, response, signal);
+      let reflected = response;
       try {
-        return await this.finishTurn(turn.userPrompt, reflected, turn);
+        reflected = await this.applyReflection(turn, response, signal);
+        return await this.finishTurn(turn.userPrompt, reflected, turn, abortSignal);
       } catch (e) {
+        if (abortSignal?.aborted) {
+          this.lastStopReason = 'cancelled';
+          throw cancelledOr(e, abortSignal, reflected);
+        }
         const isRetry = e instanceof GuardrailRetry;
         if (!isRetry || attempt >= this.maxGuardrailRetries) {
           // Budget spent (or never granted): report it the way this agent
@@ -2964,6 +2970,7 @@ export class Agent {
     prompt: string,
     previousResult: string | undefined,
     onToken: ((token: string) => void) | undefined,
+    signal: AbortSignal | undefined,
     options?: AgentChatOptions,
   ): Promise<string> {
     if (previousResult) prompt = prompt.replace('{{previous}}', () => previousResult);
@@ -2988,11 +2995,12 @@ export class Agent {
     this.lastStopReason = null;
     try {
       const response = await delegateToBackend(backend, prompt, delegation, onToken);
+      if (signal?.aborted) throw cancelledOr(undefined, signal, response);
       this.lastStopReason = 'completed';
       return response;
     } catch (error) {
-      this.lastStopReason = 'error';
-      throw error;
+      this.lastStopReason = signal?.aborted ? 'cancelled' : 'error';
+      throw cancelledOr(error, signal);
     }
   }
 
@@ -3007,6 +3015,7 @@ export class Agent {
     prompt: string,
     previousResult: string | undefined,
     onToken: ((token: string) => void) | undefined,
+    signal: AbortSignal | undefined,
     options?: AgentChatOptions,
   ): Promise<string> {
     if (previousResult) prompt = prompt.replace('{{previous}}', () => previousResult);
@@ -3024,14 +3033,15 @@ export class Agent {
         taskId: opts.taskId,
         config: opts.config,
       });
+      if (signal?.aborted) throw cancelledOr(undefined, signal, response);
       // The builtin runtime answers in one piece, so a streaming caller still
       // gets its text rather than nothing at all.
       if (response) onToken?.(response);
       this.lastStopReason = 'completed';
       return response;
     } catch (error) {
-      this.lastStopReason = 'error';
-      throw error;
+      this.lastStopReason = signal?.aborted ? 'cancelled' : 'error';
+      throw cancelledOr(error, signal);
     }
   }
 
@@ -3214,16 +3224,25 @@ export class Agent {
     }
   }
 
-  private async finishTurn(prompt: string, response: string, { task, toolsUsed }: PreparedTurn): Promise<string> {
+  private async finishTurn(
+    prompt: string,
+    response: string,
+    { task, toolsUsed }: PreparedTurn,
+    signal: AbortSignal | undefined,
+  ): Promise<string> {
     // A `templates.response` that DOES carry {response} is a wrapper around
     // the answer rather than an instruction to the model.
     let final = this.applyRules(applyResponseTemplate(this._templates, response));
     final = await this.applyOutputGuardrails(final);
+    if (signal?.aborted) throw cancelledOr(undefined, signal, response);
     const completed = await this.runHook(
       'agent_complete',
       withTaskContext({ agent: this.name, prompt, response: final }, task)
     );
     if (completed && typeof completed.response === 'string') final = completed.response;
+    // From here on the turn is kept (context, memory, history, session): the
+    // last point where a cancelled one can still leave nothing behind.
+    if (signal?.aborted) throw cancelledOr(undefined, signal, response);
     if (this.contextManager) {
       this.contextManager.addUser(prompt);
       this.contextManager.addAssistant(final);

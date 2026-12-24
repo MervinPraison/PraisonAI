@@ -7,12 +7,12 @@
         "camelCase": 8,
         "exact": 29,
         "flattened": 3,
-        "mismatches": 7,
+        "mismatches": 8,
         "missing": 0,
         "params": 42,
         "ts_only": 14,
         "ts_total": 62,
-        "waived": 7
+        "waived": 8
       },
       "params": [
         {
@@ -192,7 +192,10 @@
           "canonical": "model",
           "default": null,
           "default_kind": "literal",
-          "gap": null,
+          "gap": {
+            "detail": "default differs: python=null typescript=unknown (TS `model`)",
+            "kind": "default"
+          },
           "kind": "positional",
           "match": "exact",
           "name": "model",
@@ -200,7 +203,7 @@
           "ts": {
             "canonical": "model",
             "default": null,
-            "default_kind": null,
+            "default_kind": "unknown",
             "kind": "property",
             "name": "model",
             "required": false,
@@ -211,7 +214,7 @@
           "ts_name": "model",
           "type_class": "union",
           "type_text": "Optional[Union[str, Any]]",
-          "waived": null,
+          "waived": "Agent.__init__.model",
           "warnings": [
             "type differs: python union (Optional[Union[str, Any]]) vs typescript object (AgentModelInput)"
           ]
@@ -1845,7 +1848,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:3832",
+        "location": "src/praisonai-ts/src/agent/simple.ts:3851",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -7480,13 +7483,13 @@
     "camelCase": 92,
     "exact": 123,
     "flattened": 3,
-    "mismatches": 29,
+    "mismatches": 30,
     "missing": 2,
     "params": 228,
     "surfaces": 17,
     "ts_only": 86,
     "ts_total": 320,
-    "waived": 31
+    "waived": 32
   },
   "waivers": [
     {
@@ -7516,6 +7519,13 @@
       "key": "Agent.__init__.instructions",
       "owner": "praisonai-ts",
       "reason": "TypeScript computes it across three branches -- the given value, else role/goal/backstory joined, else a fallback sentence -- so the extractor reports no single default rather than guessing. Python's None resolves the same way in its body."
+    },
+    {
+      "expires": null,
+      "issue": null,
+      "key": "Agent.__init__.model",
+      "owner": "praisonai-ts",
+      "reason": "Both SDKs resolve the same default model when the caller omits it. OPENAI_MODEL_NAME precedes PRAISONAI_MODEL, followed by the same provider credential scan and fallback."
     },
     {
       "expires": null,
@@ -7571,7 +7581,7 @@
       "issue": null,
       "key": "GoalEngineer.__init__.model",
       "owner": "praisonai-ts",
-      "reason": "A real divergence: TypeScript calls resolveDefaultModel() eagerly while Python leaves model None and resolves it later. The other four GoalEngineer options genuinely agree -- maxCriteria 5, threshold 8.0, autoDecompose true, verbose false on both sides -- they are only 'unknown' because the constructor forwards non-null options into GoalConfig, which the extractor rightly will not constant-fold across files."
+      "reason": "A real divergence, of the same shape already waived for Agent.__init__.model: TypeScript calls resolveDefaultModel() eagerly while Python leaves model None and resolves it later. The other four GoalEngineer options genuinely agree -- maxCriteria 5, threshold 8.0, autoDecompose true, verbose false on both sides -- they are only 'unknown' because the constructor forwards non-null options into GoalConfig, which the extractor rightly will not constant-fold across files."
     },
     {
       "expires": null,

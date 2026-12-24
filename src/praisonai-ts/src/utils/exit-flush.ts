@@ -14,8 +14,6 @@ let listening = false;
 let rounds = 0;
 
 function flushAll(): void {
-  listening = false;
-  rounds++;
   const flushes = [...pending];
   // Once each: a flush that keeps failing must not keep the process alive.
   pending.clear();
@@ -23,6 +21,20 @@ function flushAll(): void {
     // Losing buffered data is not worth failing an otherwise finished program.
     void (async () => flush())().catch(() => {});
   }
+}
+
+function onBeforeExit(): void {
+  // After the other listeners, so that what they add is included.
+  process.nextTick(() => {
+    rounds++;
+    flushAll();
+    // And after their promise callbacks, which run before the next tick. An
+    // immediate would give a program with nothing to save a second `beforeExit`.
+    queueMicrotask(() => process.nextTick(() => {
+      listening = false;
+      flushAll();
+    }));
+  });
 }
 
 /**
@@ -37,8 +49,7 @@ export function flushBeforeExit(flush: Flush): ExitFlush {
     pending.add(flush);
     if (listening) return;
     listening = true;
-    // After the other listeners, so that what they add is included.
-    process.once('beforeExit', () => process.nextTick(flushAll));
+    process.once('beforeExit', onBeforeExit);
   };
   arm();
   return { arm, cancel: () => { active = false; pending.delete(flush); } };

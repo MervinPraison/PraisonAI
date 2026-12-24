@@ -81,18 +81,18 @@ describe('embedding apiKey and baseUrl', () => {
     expect((await embed('a', { baseUrl: named.url, backend: 'native' })).embedding).toEqual([1, 2]);
   });
 
-  it.each([{ provider: 'google' }, { provider: 'gemini' }, { model: 'google/text-embedding-004' }])('%j sends them to Google\'s format', async (which) => {
+  it.each([{ provider: 'google' }, { provider: 'gemini' }, { model: 'google/gemini-embedding-2' }])('%j sends them to Google\'s format', async (which) => {
     expect((await embed('a', { ...which, ...given() })).embedding).toEqual([1, 2]);
     expect(named.requests).toHaveLength(1);
-    expect(named.requests[0].url).toContain('text-embedding-004:embedContent');
+    expect(named.requests[0].url).toContain('gemini-embedding-2:embedContent');
     expect(named.requests[0].headers['x-goog-api-key']).toBe('my-key');
   });
 
   it('reports the model that was asked, also for a provider alias', async () => {
     const which = { provider: 'gemini', ...given() };
-    expect((await root.embed('a', which)).model).toBe('text-embedding-004');
-    expect((await root.embeddings(['a'], which)).model).toBe('text-embedding-004');
-    expect(named.requests.every((r) => r.url!.includes('text-embedding-004'))).toBe(true);
+    expect((await root.embed('a', which)).model).toBe('gemini-embedding-2');
+    expect((await root.embeddings(['a'], which)).model).toBe('gemini-embedding-2');
+    expect(named.requests.every((r) => r.url!.includes('gemini-embedding-2'))).toBe(true);
   });
 
   it('never hands another vendor\'s key, or ours, to the wrong server when that vendor fails', async () => {

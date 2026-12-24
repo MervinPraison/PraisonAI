@@ -26,6 +26,9 @@ const start = (label: string, verbose: boolean) => {
   return { model, run: () => agent.chat('go') };
 };
 
+/** Node 18 has no async store to tell runs apart; the last test covers what it does instead. */
+const itWithStore = 'getBuiltinModule' in process ? it : it.skip;
+
 let lines: string[];
 beforeEach(() => {
   lines = [];
@@ -36,7 +39,7 @@ afterEach(() => {
   Logger.setVerbose(true);
 });
 
-it.each([['quiet', 'loud'], ['loud', 'quiet']])('keeps overlapping runs apart (%s starts first)', async (...order) => {
+itWithStore.each([['quiet', 'loud'], ['loud', 'quiet']])('keeps overlapping runs apart (%s starts first)', async (...order) => {
   const agents = { quiet: start('quiet', false), loud: start('loud', true) } as Record<string, ReturnType<typeof start>>;
   const runs: Promise<string>[] = [];
   for (const name of order) {
@@ -66,7 +69,7 @@ it('keeps two quiet runs silent until the last one ends, then prints again', asy
   expect(lines).toEqual(['later']);
 });
 
-it('an agent called from a tool of another agent follows its own setting', async () => {
+itWithStore('an agent called from a tool of another agent follows its own setting', async () => {
   for (const [outer, inner] of [[true, false], [false, true]]) {
     lines = [];
     const nested = start('inner', inner);

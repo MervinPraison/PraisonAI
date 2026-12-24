@@ -9,6 +9,11 @@ jest.mock('dns', () => {
   const actual = jest.requireActual('dns');
   return { ...actual, lookup: jest.fn(actual.lookup) };
 });
+jest.mock('zlib', () => {
+  const actual = jest.requireActual('zlib');
+  const spied = ['unzipSync', 'inflateRawSync', 'brotliDecompressSync'].map((name) => [name, jest.fn(actual[name])]);
+  return { ...actual, ...Object.fromEntries(spied) };
+});
 
 describe('knowledge from a URL', () => {
   let server: http.Server;
@@ -25,6 +30,8 @@ describe('knowledge from a URL', () => {
       if (req.url === '/gzip') { res.writeHead(200, { 'content-encoding': 'gzip' }); res.end(zlib.gzipSync('packed café')); return; }
       if (req.url === '/deflate') { res.writeHead(200, { 'content-encoding': 'deflate' }); res.end(zlib.deflateSync('packed café')); return; }
       if (req.url === '/raw') { res.writeHead(200, { 'content-encoding': 'deflate' }); res.end(zlib.deflateRawSync('packed café')); return; }
+      if (req.url === '/br') { res.writeHead(200, { 'content-encoding': 'br' }); res.end(zlib.brotliCompressSync('packed café')); return; }
+      if (req.url === '/cut') { res.writeHead(200, { 'content-encoding': 'gzip' }); res.end(zlib.gzipSync('packed café').subarray(0, 20)); return; }
       if (req.url === '/missing') { res.writeHead(404); res.end('no'); return; }
       if (req.url === '/endless') { res.writeHead(500); res.write('oops'); res.on('close', () => hits.push('closed')); return; }
       res.writeHead(200, { 'content-type': 'text/html' });
@@ -67,9 +74,22 @@ describe('knowledge from a URL', () => {
     (dns.lookup as unknown as jest.Mock).mockImplementationOnce(((_h: string, _o: any, cb: any) =>
       cb(null, [{ address: '127.0.0.1', family: 4 }])) as any);
     expect((await safeFetchText(origin.replace('127.0.0.1', 'localhost'))).status).toBe(200);
-    for (const packed of ['gzip', 'deflate', 'raw']) {
+    for (const packed of ['gzip', 'deflate', 'raw', 'br']) {
       expect((await safeFetchText(`${origin}/${packed}`)).text).toBe('packed café');
     }
+  });
+
+  it('unpacks a compressed page without holding up other work', async () => {
+    process.env.ALLOW_LOCAL_CRAWL = 'true';
+    for (const packed of ['gzip', 'deflate', 'raw', 'br']) await safeFetchText(`${origin}/${packed}`);
+    for (const blocking of [zlib.unzipSync, zlib.inflateRawSync, zlib.brotliDecompressSync]) {
+      expect(blocking).not.toHaveBeenCalled();
+    }
+  });
+
+  it('reports a compressed page that is cut short', async () => {
+    process.env.ALLOW_LOCAL_CRAWL = 'true';
+    await expect(new Knowledge().add(`${origin}/cut`)).rejects.toThrow(/unexpected end of file/);
   });
 
   it('reports HTTP errors, endless redirects and redirects to other schemes', async () => {

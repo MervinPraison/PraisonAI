@@ -13,6 +13,7 @@ import * as dns from 'dns';
 import * as http from 'http';
 import * as https from 'https';
 import * as net from 'net';
+import { promisify } from 'util';
 import * as zlib from 'zlib';
 
 const MAX_REDIRECTS = 5;
@@ -131,9 +132,9 @@ async function readText(response: http.IncomingMessage): Promise<string> {
   const encoding = String(response.headers['content-encoding'] ?? '').trim().toLowerCase();
   if (body.length === 0) return '';
   // Some servers send `deflate` without its zlib header.
-  if (encoding === 'deflate' && (body[0] & 15) !== 8) return decode(zlib.inflateRawSync(body));
-  if (encoding === 'gzip' || encoding === 'x-gzip' || encoding === 'deflate') return decode(zlib.unzipSync(body));
-  if (encoding === 'br') return decode(zlib.brotliDecompressSync(body));
+  if (encoding === 'deflate' && (body[0] & 15) !== 8) return decode(await promisify(zlib.inflateRaw)(body));
+  if (encoding === 'gzip' || encoding === 'x-gzip' || encoding === 'deflate') return decode(await promisify(zlib.unzip)(body));
+  if (encoding === 'br') return decode(await promisify(zlib.brotliDecompress)(body));
   return decode(body);
 }
 

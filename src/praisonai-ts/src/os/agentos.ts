@@ -30,6 +30,9 @@
  * conversation for a `session_id`, also in a shared `db`, where it is saved
  * under `<agent name>:<session_id>`. Name your agents and keep the names: a
  * renamed agent starts afresh, and agents without a name share theirs.
+ * An Agent of your own on that `db` joins the conversation when its `sessionId`
+ * is that id. For a separate one, choose a `sessionId` that does not start with
+ * the name of a served agent and a colon.
  * 
  * @example With Teams and Flows
  * ```typescript

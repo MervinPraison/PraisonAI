@@ -213,7 +213,14 @@ describe('guardrails', () => {
 
 describe('humanInput', () => {
   const manager = getApprovalManager();
-  afterEach(() => setApprovalManager(manager));
+  const terminal = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  // Run from a terminal, an answer without a reviewer would wait for a person to type.
+  beforeEach(() => { Object.defineProperty(process.stdin, 'isTTY', { value: undefined, configurable: true }); });
+  afterEach(() => {
+    setApprovalManager(manager);
+    if (terminal) Object.defineProperty(process.stdin, 'isTTY', terminal);
+    else delete (process.stdin as any).isTTY;
+  });
   const review = (verdict: (output: string) => boolean, asked: string[] = []) => {
     const person = new ApprovalManager();
     person.onApprovalRequest(async (request) => {

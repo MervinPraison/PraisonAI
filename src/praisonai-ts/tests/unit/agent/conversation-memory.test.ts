@@ -12,6 +12,7 @@ import { AgentTeam } from '../../../src/agent/team';
 import { Heartbeat } from '../../../src/agent/heartbeat';
 import { Workflow } from '../../../src/workflows';
 import { SqliteDbAdapter } from '../../../src/db/sqlite-adapter';
+import { registerRuntime, unregisterRuntime } from '../../../src/runtime';
 
 const lastUser = (body: any): string => body.messages.filter((m: any) => m.role === 'user').pop().content;
 
@@ -89,6 +90,145 @@ describe('conversation memory', () => {
     for await (const _ of a.stream('left')) break;
     await expect(a.start('failed')).rejects.toThrow();
     expect(a.getHistory()).toEqual([]);
+  });
+
+  describe('a cancelled turn', () => {
+    /** Reads events until `pending` has begun, then leaves. */
+    const leave = async (events: AsyncIterable<unknown>, pending: Promise<unknown>) => {
+      for await (const _ of events) { await pending; break; }
+    };
+    type Way = (a: Agent, stop: AbortController, pending: Promise<unknown>) => Promise<unknown>;
+    const BY_SIGNAL: Record<string, Way> = {
+      'chat() signal': (a, stop) => a.chat('q', undefined, stop.signal),
+      'start() signal': (a, stop) => a.start('q', undefined, () => undefined, stop.signal),
+      'stream() signal': async (a, stop) => { for await (const _ of a.stream('q', { signal: stop.signal })); },
+      'streamEvents() signal': async (a, stop) => {
+        for await (const e of a.streamEvents('q', { signal: stop.signal })) if (e.type === 'error') throw e.error;
+      },
+    };
+    const BY_LEAVING: Record<string, Way> = {
+      'leaving stream()': (a, _stop, pending) => leave(a.stream('q'), pending),
+      'leaving streamEvents()': (a, _stop, pending) => leave(a.streamEvents('q'), pending),
+    };
+
+    /** Stops one turn while the model, the guardrail or the hook is at work; that step then ends well. */
+    async function cancelDuring(step: 'model' | 'guardrail' | 'hook', way: Way, verdict: unknown = true, extra: Partial<SimpleAgentConfig> = {}) {
+      let began!: () => void;
+      const pending = new Promise<void>((done) => { began = done; });
+      let release!: () => void;
+      const released = new Promise<void>((done) => { release = done; });
+      const wait = async (name: string) => { if (name === step) { began(); await released; } };
+      await server.close();
+      server = await startTinyChatServer(() => {
+        if (step !== 'model') return { text: 'a' };
+        began();
+        return { text: 'a', delayMs: 400 };
+      });
+      const db = new SqliteDbAdapter({ filename: ':memory:' });
+      const memory = { search: async () => [], add: jest.fn(async () => undefined) };
+      const completed = jest.fn();
+      const a = agent({
+        db, sessionId: 's', memory: memory as any,
+        guardrails: async () => { await wait('guardrail'); return verdict as boolean; },
+        hooks: { agent_complete: async () => { completed(); await wait('hook'); return undefined as any; } },
+        ...extra,
+      });
+      const stop = new AbortController();
+      const outcome = way(a, stop, pending).then(() => undefined, (error) => error);
+      await pending;
+      stop.abort();
+      if (way === BY_LEAVING['leaving stream()'] || way === BY_LEAVING['leaving streamEvents()']) await outcome;
+      release();
+      const error = await outcome;
+      await new Promise((done) => setTimeout(done, 20)); // a reader that left does not wait for the turn
+      return { a, error, completed, rows: await db.getMessages('s'), remembered: memory.add.mock.calls.length };
+    }
+
+    const nothingKept = async ({ a, rows, remembered }: Awaited<ReturnType<typeof cancelDuring>>) => {
+      expect(a.lastStopReason).toBe('cancelled');
+      expect(a.getHistory()).toEqual([]);
+      expect(a.getResult()).toBeNull();
+      expect(rows).toEqual([]);
+      expect(remembered).toBe(0);
+    };
+
+    describe.each(['model', 'guardrail', 'hook'] as const)('while the %s is pending', (step) => {
+      it.each(Object.entries(BY_SIGNAL))('by the %s is reported and leaves nothing behind', async (_name, way) => {
+        const run = await cancelDuring(step, way);
+        expect(run.error).toMatchObject({ name: 'AbortError', code: 'CANCELLED' });
+        expect(run.completed).toHaveBeenCalledTimes(step === 'hook' ? 1 : 0);
+        await nothingKept(run);
+      });
+      if (step === 'model') return;
+      it.each(Object.entries(BY_LEAVING))('by %s leaves nothing behind', async (_name, way) => {
+        await nothingKept(await cancelDuring(step, way));
+      });
+    });
+
+    it('is cancelled, not blocked, when the guardrail then rejects, and the model is not asked again', async () => {
+      const run = await cancelDuring('guardrail', BY_SIGNAL['chat() signal'], false, { maxGuardrailRetries: 2 });
+      expect(run.error).toMatchObject({ code: 'CANCELLED' });
+      expect(server.requests).toHaveLength(1);
+      await nothingKept(run);
+    });
+
+    it('follows the signal of the agent, and is not cached', async () => {
+      const stop = new AbortController();
+      const db = new SqliteDbAdapter({ filename: ':memory:' });
+      const a = agent({ db, sessionId: 's', cache: true, signal: stop.signal, guardrails: async () => { stop.abort(); return true; } });
+      await expect(a.chat('q')).rejects.toMatchObject({ code: 'CANCELLED' });
+      await expect(a.chat('q')).rejects.toMatchObject({ code: 'CANCELLED' });
+      expect(await db.getMessages('s')).toEqual([]);
+    });
+
+    it('by a timeout signal is reported with the timeout as its cause', async () => {
+      const a = agent({ guardrails: () => new Promise((done) => setTimeout(() => done(true), 150)) });
+      await expect(a.chat('q', undefined, AbortSignal.timeout(75))).rejects.toMatchObject({
+        code: 'CANCELLED', cause: { name: 'TimeoutError' },
+      });
+      expect(a.lastStopReason).toBe('cancelled');
+      expect(a.getHistory()).toEqual([]);
+    });
+
+    it('during a reflection is cancelled', async () => {
+      const stop = new AbortController();
+      await server.close();
+      server = await startTinyChatServer((_body, i) => { if (i === 1) stop.abort(); return { text: 'a' }; });
+      const a = agent({ reflection: true });
+      await expect(a.chat('q', undefined, stop.signal)).rejects.toMatchObject({ code: 'CANCELLED' });
+      expect(a.lastStopReason).toBe('cancelled');
+      expect(a.getHistory()).toEqual([]);
+    });
+
+    it('on a named runtime leaves nothing behind', async () => {
+      const stop = new AbortController();
+      registerRuntime('stopped-runtime', () => ({
+        runtimeName: 'stopped-runtime', runtimeVersion: '1', capabilities: () => [], supports: () => true,
+        runTurn: async () => { stop.abort(); return { content: 'a', metadata: {}, error: null }; },
+      }) as any);
+      try {
+        const a = agent({ runtime: 'stopped-runtime' });
+        await expect(a.chat('q', undefined, stop.signal)).rejects.toMatchObject({ code: 'CANCELLED' });
+        expect(a.lastStopReason).toBe('cancelled');
+        expect(a.getHistory()).toEqual([]);
+      } finally {
+        unregisterRuntime('stopped-runtime');
+      }
+    });
+
+    it('on a managed backend leaves nothing behind', async () => {
+      const backend = {
+        execute: async () => 'ab',
+        async *stream() { yield 'a'; await new Promise((done) => setTimeout(done, 5)); yield 'b'; },
+      };
+      const db = new SqliteDbAdapter({ filename: ':memory:' });
+      const a = agent({ backend, db, sessionId: 's' } as any);
+      for await (const _ of a.stream('q')) break;
+      await new Promise((done) => setTimeout(done, 40));
+      expect(a.lastStopReason).toBe('cancelled');
+      expect(a.getHistory()).toEqual([]);
+      expect(await db.getMessages('s')).toEqual([]);
+    });
   });
 
   it.each(Object.entries(ENTRY_POINTS))('%s() saves nothing of a failed turn', async (_name, turn) => {
