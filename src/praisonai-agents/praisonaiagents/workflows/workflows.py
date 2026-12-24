@@ -325,15 +325,30 @@ def _step_output_text(step: Any, output: Any) -> str:
     return json.dumps(output, ensure_ascii=False, default=str)
 
 
+def _closing_bracket(text: str, start: int) -> Optional[int]:
+    """Return the index after the bracket closing the one at ``start``, if any."""
+    depth = 0
+    for token in re.finditer(r'"(?:[^"\\]|\\.)*"|[{}\[\]]', text[start:]):
+        if token.group() in "{[":
+            depth += 1
+        elif token.group() in "}]":
+            depth -= 1
+            if depth == 0:
+                return start + token.end()
+    return None
+
+
 def _find_embedded_json(text: str) -> Any:
     """Return the first complete JSON value holding an object in ``text``.
 
     Falls back to the first non-empty plain list, so a citation such as ``[1]``
-    does not win over the real payload. Malformed JSON is skipped as a whole
-    rather than searched for inner fragments.
+    does not win over the real payload, and then to an empty ``{}`` or ``[]``.
+    Malformed JSON is skipped as a whole rather than searched for inner
+    fragments.
     """
     decoder = json.JSONDecoder()
-    first_list = None
+    fallback = None
+    unclosed = False
     bracket = re.compile(r"[{\[]")
     match = bracket.search(text)
     while match:
@@ -341,15 +356,22 @@ def _find_embedded_json(text: str) -> Any:
         try:
             value, end = decoder.raw_decode(text, start)
         except json.JSONDecodeError as e:
-            end = max(e.pos, start + 1)
+            # Once one bracket is unclosed, later ones are not worth a rescan.
+            end = None if unclosed else _closing_bracket(text, start)
+            if end is None:
+                unclosed = True
+                end = max(e.pos, start + 1)
+                if text[start + 1:end].strip():
+                    break  # Cut-off JSON: what follows is part of it.
         except RecursionError:
             break
         else:
             if value and (isinstance(value, dict) or any(isinstance(v, dict) for v in value)):
                 return value
-            first_list = first_list or value or None
+            if fallback is None or (value and not fallback):
+                fallback = value
         match = bracket.search(text, end)
-    return first_list
+    return fallback
 
 
 def _parse_json_output(output: Any, step_name: str = "step") -> Any:

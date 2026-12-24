@@ -134,6 +134,10 @@ class TestJsonInsideProse:
             ('Result: {"text": "a } b", "n": 1}', {"text": "a } b", "n": 1}),
             ('See [1] and {topic}: {"a": 1}', {"a": 1}),
             ('Tags: ["x", "y"].', ["x", "y"]),
+            ("No rows: [ ]", []),
+            ('Unused: {}. Tags: ["x"]', ["x"]),
+            ('Bad: {"a": [{"b": 1},, 2]} Fixed: {"a": 1}', {"a": 1}),
+            ('Sad :[ but here: {"a": 1}', {"a": 1}),
             ('Result: {"items": [{"a": 1}, {"a": 2}]}', [{"a": 1}, {"a": 2}]),
         ],
     )
@@ -151,6 +155,8 @@ class TestJsonInsideProse:
         [
             'Cut off: [{"a": 1}, {"b": 2}, {"c"',
             'Broken: {"a": {"b": 1}, "tags": ["x", "y"],}',
+            'Broken: {"rows": [{"id": 1},, {"id": 2}]}',
+            'Cut off: {"rows": [{"id": 1},, {"id": 2}',
             "No JSON here [see note]",
             pytest.param("Deep: " + "[" * 100_000, id="deeply-nested"),
         ],
