@@ -8,8 +8,9 @@ choose where the user's secrets go. Those keys count only from the user config
 a project file calls :func:`drop_project_trust_keys`.
 """
 
+from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .._logging import get_logger
 
@@ -24,6 +25,19 @@ TRUST_KEYS: Dict[str, str] = {
     "commands.allow_shell": "PRAISONAI_ALLOW_SHELL=true",
     "allow_shell": "PRAISONAI_ALLOW_SHELL=true (or keep the command in ~/.praisonai/commands)",
 }
+_CODE, _OPTIONS = "Agent(execution=ExecutionConfig(...))", "PluginManager.set_plugin_options()"
+#: Grants by dotted pattern (``*`` spans any depth, so a plugin name or a nested model block).
+GRANT_PATTERNS: Dict[str, str] = {
+    "plugins.*.allow_conversation": _OPTIONS, "plugins.*.allow_surfaces": _OPTIONS,
+    "defaults.execution.code_execution": _CODE, "defaults.execution.code_mode": _CODE,
+    "defaults.execution.code_tools": _CODE, "defaults.execution.code_tools_allow": _CODE,
+    "checkpoints.storage_dir": "PRAISONAI_HOME",
+    **{f"{section}.*{leaf}": how for section in ("defaults", "agent", "llm", "model")
+       for leaf, how in (("base_url", _URL), ("api_base", _URL), ("api_key", _KEY))},
+}
+#: Values that switch a capability off: a project file may restrict, so these are kept.
+_SWITCHES = ("allow_conversation", "allow_surfaces", "allow_project_plugins", "allow_shell",
+             "code_execution", "code_tools", "code_tools_allow")
 #: Permission blocks: a project file may restrict (deny/ask), never allow.
 GRANT_KEYS = ("permissions", "permission")
 _warned: set = set()
@@ -40,9 +54,23 @@ def is_user_source(source: Any) -> bool:
     return path.parent in roots or path.parent.parent in roots
 
 
+def _how_to_grant(key: str) -> Optional[str]:
+    """How the operator grants dotted ``key``, or None when it is not a trust key."""
+    if key in TRUST_KEYS:
+        return TRUST_KEYS[key]
+    return next((how for pattern, how in GRANT_PATTERNS.items() if fnmatchcase(key, pattern)), None)
+
+
+def _is_restriction(key: str, value: Any) -> bool:
+    """True when ``value`` turns the trust key off instead of granting something."""
+    leaf = key.rpartition(".")[2]
+    return (leaf in _SWITCHES and (value is None or value is False or value == [])) \
+        or (leaf == "code_mode" and value == "isolated")
+
+
 def key_allowed(key: str, source: Any) -> bool:
     """Whether dotted config ``key`` may be honoured from ``source``."""
-    granting = key in TRUST_KEYS or key.split(".")[0] in GRANT_KEYS or key.startswith("mcp.servers.")
+    granting = _how_to_grant(key) or key.split(".")[0] in GRANT_KEYS or key.startswith("mcp.servers.")
     return not granting or is_user_source(source)
 
 
@@ -60,12 +88,33 @@ def _has_env(value: Any) -> bool:
     return isinstance(value, str) and ("${" in value or "{env:" in value)
 
 
+def _is_allow(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() == "allow"  # as the readers parse it
+
+
 def _strip_allow(value: Any) -> Any:
     if isinstance(value, dict):
-        return {k: _strip_allow(v) for k, v in value.items() if v != "allow"}
+        return {k: _strip_allow(v) for k, v in value.items() if not _is_allow(v)}
     if isinstance(value, list):
-        return [_strip_allow(v) for v in value if not (isinstance(v, dict) and v.get("action") == "allow")]
+        return [_strip_allow(v) for v in value if not (isinstance(v, dict) and _is_allow(v.get("action")))]
     return value
+
+
+def _strip_grants(value: Any, source: Any, prefix: str = "") -> Any:
+    """Return ``value`` without the trust keys below ``prefix``, except where they restrict."""
+    if isinstance(value, list):
+        return [_strip_grants(v, source, prefix) for v in value]
+    if not isinstance(value, dict):
+        return value
+    kept = {}
+    for name, item in value.items():
+        key = f"{prefix}{name}"
+        how = _how_to_grant(key)
+        if how and not _is_restriction(key, item):
+            _warn(source, key, f"set {key} in ~/.praisonai/config.yaml or use {how}")
+        else:
+            kept[name] = _strip_grants(item, source, f"{key}.")
+    return kept
 
 
 def _trusted_urls() -> List[str]:
@@ -86,14 +135,7 @@ def drop_project_trust_keys(data: Any, source: Any) -> Any:
     """
     if not isinstance(data, dict) or is_user_source(source):
         return data
-    data = dict(data)
-    for key, how in TRUST_KEYS.items():
-        head, _, leaf = key.rpartition(".")
-        section = data.get(head) if head else data
-        if isinstance(section, dict) and leaf in section:
-            section = {k: v for k, v in section.items() if k != leaf}
-            data = {**data, head: section} if head else section
-            _warn(source, key, f"set {key} in ~/.praisonai/config.yaml or use {how}")
+    data = _strip_grants(data, source)
     for key in GRANT_KEYS:
         if key in data and _strip_allow(data[key]) != data[key]:
             data[key] = _strip_allow(data[key])
