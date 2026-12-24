@@ -333,11 +333,17 @@ export class GoogleProvider extends BaseProvider {
 
   protected formatTools(tools: ToolDefinition[]): any[] {
     return [{
-      functionDeclarations: tools.map(tool => ({
-        name: tool.name,
-        description: tool.description || `Function ${tool.name}`,
-        parameters: tool.parameters || { type: 'object', properties: {} },
-      })),
+      functionDeclarations: tools.map(tool => {
+        const schema = tool.parameters || { type: 'object', properties: {} };
+        // `parameters` takes Gemini's own schema format, with types in capitals;
+        // `parametersJsonSchema` takes JSON Schema. A request may use only one.
+        const field = schema.type === 'OBJECT' ? 'parameters' : 'parametersJsonSchema';
+        return {
+          name: tool.name,
+          description: tool.description || `Function ${tool.name}`,
+          [field]: schema,
+        };
+      }),
     }];
   }
 
