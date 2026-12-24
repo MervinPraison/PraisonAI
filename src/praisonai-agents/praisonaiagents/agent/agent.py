@@ -33,6 +33,7 @@ from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
 from ..goal.loop import GoalLoopMixin
+from ..llm.error_classifier import is_hook_failure
 from ..llm.model_providers import DEFAULT_MODEL
 
 # Module-level logger for thread safety errors and debugging
@@ -59,6 +60,15 @@ _llm_module = None
 _RULES_NOTICE_SEEN: set[tuple[tuple[str, ...], int]] = set()
 _hooks_module = None
 _stream_emitter_class = None
+
+# Scope of agents that were given no user_id.
+_DEFAULT_USER_ID = "praison"
+
+
+def _knowledge_scope(agent) -> Dict[str, Any]:
+    """Ids that every knowledge read and write of ``agent`` is scoped to."""
+    return {"user_id": agent.user_id, "agent_id": agent.agent_id}
+
 
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
 
@@ -276,7 +286,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         "auto_save": None,              # -> memory=MemoryConfig(auto_save="name")
         "rate_limiter": None,           # -> execution=ExecutionConfig(rate_limiter=obj)
         "verification_hooks": None,     # -> autonomy=AutonomyConfig(verification_hooks=[...])
-        "cli_backend": None,            # -> runtime=
+        "cli_backend": None,            # no replacement yet
         "retrieval_config": None,       # RAG tuning, merged into the knowledge= config
     }
 
@@ -824,12 +834,13 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 - None: Use local execution (default)
                 When provided, agent can delegate execution to managed infrastructure
                 for long-running tasks or when local resources are constrained.
-            cli_backend: **DEPRECATED** CLI backend for delegating full turns. Use 'runtime' parameter instead.
-                This parameter is deprecated in favor of model-scoped runtime configuration.
+            cli_backend: **DEPRECATED** CLI backend for delegating full turns.
+                It has no replacement yet: ``runtime`` does not run a CLI backend.
                 Will emit deprecation warning when used.
             runtime: Model-scoped runtime configuration with capability validation. Accepts:
                 - bool: False=disabled, True=basic capability validation
-                - str: Runtime ID ("claude-code", "praisonai", "native", "plugin-harness") 
+                - str: "native" or "praisonai", the normal Python engine. No other name selects
+                  an engine yet: it only affects the capability check, and warns.
                 - Dict[str, Any]: Runtime config with required_capabilities, preferred_runtime, config_overrides, etc.
                 - AgentRuntimeConfig: Pre-configured runtime instance (model-scoped)
                 - RuntimeConfig: Configuration with capability requirements and preferences
@@ -1946,7 +1957,8 @@ Your Role: {self.role}
         self._agent_id = None
 
         # Store user_id
-        self.user_id = user_id or "praison"
+        self.user_id = user_id or _DEFAULT_USER_ID
+        self._user_named = bool(user_id)
         self.reasoning_steps = reasoning_steps
         self.plan_mode = plan_mode  # Read-only mode for planning
         self.planning = planning  # Enable planning mode
@@ -2157,6 +2169,7 @@ Your Role: {self.role}
             elif isinstance(retrieval_config, dict):
                 self._retrieval_config = RetrievalConfig.from_dict(retrieval_config)
         
+        self._knowledge_lock = threading.RLock()  # Sources are ingested once
         # Check if knowledge parameter has any values
         if not knowledge:
             self.knowledge = None
@@ -2320,7 +2333,7 @@ Your Role: {self.role}
                 "cli_backend",
                 since="1.0.0",
                 removal="2.0.0",
-                alternative="use 'runtime=' instead for model-scoped runtime configuration. For migration assistance, run: praisonai doctor fix --execute",
+                alternative="It has no replacement yet: 'runtime=' does not run a CLI backend.",
                 stacklevel=3
             )
             self._cli_backend = self._resolve_cli_backend(cli_backend)
@@ -2332,6 +2345,7 @@ Your Role: {self.role}
             # Perform capability validation if enabled
             if self._runtime_config and hasattr(self._runtime_config, 'validate_on_creation') and self._runtime_config.validate_on_creation:
                 self._validate_runtime_capabilities()
+            self._warn_if_runtime_not_used()
         
         # Runtime resolver for per-turn resolution
         self._runtime_resolver = None  # Will be initialized on first use
@@ -2460,7 +2474,7 @@ Your Role: {self.role}
             elif k == "_Agent__hook_runner":
                 # Holds locks; rebuilt lazily on first use.
                 object.__setattr__(result, k, None)
-            elif k in ("_Agent__cache_lock",):
+            elif k in ("_Agent__cache_lock", "_knowledge_lock"):
                 object.__setattr__(result, k, threading.RLock())
             elif k in ("_cost_lock", "_auto_save_lock"):
                 object.__setattr__(result, k, threading.Lock())
@@ -2508,7 +2522,10 @@ Your Role: {self.role}
         try:
             cfg = getattr(mem_inst, 'cfg', None)
             if cfg is not None:
-                return type(mem_inst)(cfg)
+                fresh = type(mem_inst)(cfg)
+                if getattr(mem_inst, "owner_id", None):
+                    fresh.owner_id = mem_inst.owner_id  # set on the instance, not in cfg
+                return fresh
         except Exception:
             logger.debug("Could not build a fresh %s for the clone", type(mem_inst).__name__, exc_info=True)
         logger.warning(
@@ -2698,6 +2715,8 @@ Your Role: {self.role}
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
+        # Memory and knowledge are scoped to the user.
+        clone.user_id, clone._user_named = self.user_id, self._user_named
         # Team autonomy and runtime registration can change the live hook list.
         clone._verification_hooks = list(self._verification_hooks or [])
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
@@ -2789,10 +2808,12 @@ Your Role: {self.role}
             return states[key]
         return baseline
     
-    def _append_to_chat_history(self, message: dict):
+    def _append_to_chat_history(self, *messages: dict):
         """Thread-safe append to chat history using proper locking.
 
-        Also records the appended message into the current turn's per-turn
+        Several messages stay together: no other turn's message lands between them.
+
+        Also records the appended messages into the current turn's per-turn
         ownership tracker (when one is active) so a failing turn's rollback
         removes only its own messages by identity and never a concurrent
         turn's. This is the append path every real chat()/achat() turn uses,
@@ -2801,10 +2822,10 @@ Your Role: {self.role}
         """
         from .memory_mixin import _active_turn_owned
         with self._history_lock.lock():
-            self._history_lock.value.append(message)
+            self._history_lock.value.extend(messages)
             owned = _active_turn_owned.get()
             if owned is not None:
-                owned.append(message)
+                owned.extend(messages)
     
     def _replace_chat_history(self, new_history: List[Dict[str, Any]], *, previous_history=None):
         """Replace history, retaining messages appended since a supplied snapshot."""
@@ -3536,17 +3557,32 @@ Summary:"""
         #   in the tool-capable modes.
         policy_hook = None
         if code_tools and code_execution_mode in _tool_capable:
+            from ..permissions import PermissionAction
+            from ..tools.path_safety import read_filter
+
             def policy_hook(name, arguments):
                 if not self._is_bypass_mode():
                     deny = self._check_permission_manager_deny(name, arguments)
                     if isinstance(deny, dict):
                         return deny.get("error", "denied by permission policy"), arguments
+                    # A read that needs approval asks here too, as on the direct path.
+                    if self._permission_manager_read_action(name, arguments) == PermissionAction.ASK:
+                        decision = self._resolve_approval_decision(name, arguments, sticky=False)
+                        if decision.approved is not True:
+                            return (decision.reason or "approval denied") \
+                                + self._read_refusal_hint(name, arguments), arguments
+                        if decision.modified_args:
+                            arguments = decision.modified_args
+                            deny = self._check_permission_manager_deny(name, arguments)
+                            if isinstance(deny, dict):
+                                return deny.get("error"), arguments
                 verdict = self._check_tool_policy_and_guardrails(name, arguments)
                 if isinstance(verdict, dict):
                     return verdict.get("error", "denied by policy"), arguments
                 # ``verdict`` is ``(None, rewritten_args)`` when allowed; hand the
                 # possibly-rewritten args back so the proxy dispatches with them.
                 _, rewritten = verdict
+                read_filter.set(self._read_filter_for(name, rewritten))
                 return None, rewritten
 
         # An unknown code_mode raises out of here rather than silently
@@ -4228,7 +4264,9 @@ Summary:"""
                     )) or AutonomyResult(
                         success=False,
                         output=str(e),
-                        completion_reason="error",
+                        completion_reason="interrupted" if (
+                            isinstance(e, InterruptedError) and interrupt.is_set()
+                        ) else "error",
                         iterations=iterations,
                         stage=stage,
                         actions=actions_taken,
@@ -5588,7 +5626,11 @@ Summary:"""
 
     def _ensure_knowledge_processed(self):
         """Ensure knowledge is initialized and processed when first accessed."""
-        if not self._knowledge_processed and self._knowledge_sources:
+        if self._knowledge_processed or not self._knowledge_sources:
+            return
+        with self._knowledge_lock:
+            if self._knowledge_processed:
+                return  # A concurrent caller ingested them while we waited
             # Initialize Knowledge with config from retrieval_config
             from praisonaiagents.knowledge import Knowledge
             
@@ -5689,75 +5731,47 @@ Summary:"""
         if not self.knowledge:
             return "", None
         
+        rag = self.rag
+        scope = _knowledge_scope(self)
         # Use RAG pipeline for token-aware context building (DRY - single path)
-        if use_rag and self.rag:
+        if use_rag and rag:
             try:
-                context_pack = self.rag.retrieve(query, user_id=self.user_id, agent_id=self.agent_id)
+                context_pack = rag.retrieve(query, **scope)
                 return context_pack.context, context_pack.citations
             except Exception as e:
                 logger.warning(f"RAG retrieve failed, falling back to basic retrieval: {e}")
         
-        # Fallback: basic retrieval with token-aware formatting
-        try:
-            from praisonaiagents.rag.context import build_context
-            
-            search_results = self.knowledge.search(query, agent_id=self.agent_id)
-            if not search_results:
-                return "", None
-            
-            # Normalize results format (filter out None values, handle None metadata)
-            # Normalize results format (filter out None values, handle None metadata)
-            if hasattr(search_results, "results") and isinstance(getattr(search_results, "results"), list):
-                search_results = getattr(search_results, "results")
-            elif isinstance(search_results, dict) and 'results' in search_results:
-                search_results = search_results['results']
-                
-            if isinstance(search_results, list):
-                results = []
-                for r in search_results:
-                    if r is None:
-                        continue
-                    if isinstance(r, dict):
-                        text = r.get('memory', '') or r.get('text', '') or ''
-                        metadata = r.get('metadata') or {}
-                    else:
-                        text = getattr(r, 'text', None) or getattr(r, 'memory', None) or ''
-                        metadata = getattr(r, 'metadata', None)
-                        if metadata is None:
-                            metadata = {}
-                    
-                    if text:
-                        results.append({"text": str(text), "metadata": metadata})
-            else:
-                results = [{"text": str(search_results), "metadata": {}}] if search_results else []
-            
-            # Use token-aware context building (same as RAG pipeline)
-            max_tokens = 4000
-            if self._retrieval_config:
-                max_tokens = self._retrieval_config.max_context_tokens
-            
-            context, _ = build_context(results, max_tokens=max_tokens)
-            return context, None
-            
-        except ImportError:
-            # Fallback to simple concatenation if RAG context module not available
-            search_results = self.knowledge.search(query, agent_id=self.agent_id)
-            if not search_results:
-                return "", None
-            
-            if isinstance(search_results, dict) and 'results' in search_results:
-                # CRITICAL: Handle None results and get 'memory' field safely
-                parts = []
-                for result in search_results['results']:
-                    if result is not None:
-                        memory = result.get('memory', '') or ''
-                        if memory:
-                            parts.append(memory)
-                knowledge_content = "\n".join(parts)
-            else:
-                knowledge_content = "\n".join(search_results) if isinstance(search_results, list) else str(search_results)
-            
-            return knowledge_content, None
+        # Fallback: the same search (scope, limits, reranking) without citations
+        from praisonaiagents.rag.context import build_context, search_knowledge
+        
+        config = rag.config if rag else self._retrieval_config
+        while True:
+            try:
+                results = search_knowledge(
+                    self.knowledge, query,
+                    top_k=config.top_k if config else 5,
+                    min_score=config.min_score if config else 0.0,
+                    **scope,
+                )
+                break
+            except TypeError as e:
+                unsupported = [k for k in scope if f"unexpected keyword argument '{k}'" in str(e)]
+                if not unsupported:
+                    raise
+            if unsupported == ["user_id"] and not self._user_named and self.user_id == _DEFAULT_USER_ID:
+                del scope["user_id"]  # nobody chose a user, so there is none to scope by
+                continue
+            # Never retry with a wider scope than the caller's.
+            logger.warning(
+                "Knowledge store cannot scope a search by %s; answering without retrieved context.",
+                unsupported[0],
+            )
+            return "", None
+        if rag:
+            results = rag._rerank(query, results)
+        max_tokens = self._retrieval_config.max_context_tokens if self._retrieval_config else 4000
+        context, _ = build_context(results, max_tokens=max_tokens)
+        return context, None
     
     def retrieve(self, query: str, **kwargs) -> "ContextPack":
         """
@@ -5789,8 +5803,7 @@ Summary:"""
         if not self.rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
-        kwargs.setdefault('user_id', self.user_id)
-        kwargs.setdefault('agent_id', self.agent_id)
+        kwargs = {**_knowledge_scope(self), **kwargs}
         
         return self.rag.retrieve(query, **kwargs)
     
@@ -5825,8 +5838,7 @@ Summary:"""
         if not self.rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
-        kwargs.setdefault('user_id', self.user_id)
-        kwargs.setdefault('agent_id', self.agent_id)
+        kwargs = {**_knowledge_scope(self), **kwargs}
         
         return self.rag.query(question, **kwargs)
     
@@ -5861,8 +5873,7 @@ Summary:"""
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
         # Pass agent context
-        kwargs.setdefault('user_id', self.user_id)
-        kwargs.setdefault('agent_id', self.agent_id)
+        kwargs = {**_knowledge_scope(self), **kwargs}
         
         return self.rag.query(question, **kwargs)
     
@@ -5927,7 +5938,7 @@ Answer:"""
         try:
             if os.path.exists(knowledge_item):
                 # It's a file path
-                self.knowledge.add(knowledge_item, user_id=self.user_id, agent_id=self.agent_id)
+                self.knowledge.add(knowledge_item, **_knowledge_scope(self))
             elif knowledge_item.startswith("http://") or knowledge_item.startswith("https://"):
                 # It's a URL. URL knowledge ingestion is not yet implemented in the
                 # core SDK, so warn instead of silently dropping the source. Log only
@@ -5944,7 +5955,7 @@ Answer:"""
                 )
             else:
                 # It's a string content
-                self.knowledge.store(knowledge_item, user_id=self.user_id, agent_id=self.agent_id)
+                self.knowledge.store(knowledge_item, **_knowledge_scope(self))
         except Exception as e:
             logger.error(f"Error processing knowledge item: {knowledge_item}, error: {e}")
 
@@ -6201,27 +6212,34 @@ Answer:"""
             # build a coroutine object (never running its body), which then
             # crashes GuardrailResult.from_tuple and is misreported as a
             # validation failure.
-            if asyncio.iscoroutinefunction(self._guardrail_fn):
-                from ..utils.async_bridge import run_coroutine_from_any_context
-                result = run_coroutine_from_any_context(self._guardrail_fn(task_output))
-            else:
-                result = self._guardrail_fn(task_output)
+            with self._bind_model_middleware() as model_hooks:
+                if asyncio.iscoroutinefunction(self._guardrail_fn):
+                    from ..utils.async_bridge import run_coroutine_from_any_context
+                    result = run_coroutine_from_any_context(self._guardrail_fn(task_output))
+                else:
+                    result = self._guardrail_fn(task_output)
 
             # Convert the result to a GuardrailResult (mirroring Task._process_guardrail)
-            if isinstance(result, GuardrailResult):
-                return result
-            return GuardrailResult.from_tuple(result)
+            if not isinstance(result, GuardrailResult):
+                result = GuardrailResult.from_tuple(result)
+            if not result.success and model_hooks is not None and model_hooks.failures:
+                raise model_hooks.failures[0]  # another answer would fail the same way
+            return result
 
         except GuardrailRetry as e:
             # Deliberate rejection with a message meant for the model. Keep the
             # author's wording verbatim - it is fed back into the conversation
             # by _apply_guardrail_with_retry - rather than wrapping it as an
             # internal validation *error*.
+            if is_hook_failure(e):
+                raise
             logger.warning(f"Agent {self.name}: Guardrail asked for a retry: {e.feedback}")
             return GuardrailResult(success=False, result=None, error=e.feedback)
 
         except Exception as e:
             logger.error(f"Agent {self.name}: Error in guardrail validation: {e}")
+            if is_hook_failure(e):
+                raise
             # On error, return failure
             return GuardrailResult(
                 success=False,
@@ -6248,7 +6266,8 @@ Answer:"""
         if getattr(fn, "_praison_output_only", False):
             return True, prompt, None
         try:
-            is_valid, result = fn.validate_input(prompt, agent_name=self.name)
+            with self._bind_model_middleware():
+                is_valid, result = fn.validate_input(prompt, agent_name=self.name)
             if is_valid:
                 return True, (result if isinstance(result, str) else prompt), None
             return False, None, (result if isinstance(result, str) else "Input blocked by guardrail")
@@ -6737,6 +6756,36 @@ Answer:"""
         # Validate capabilities
         validate_capabilities(runtime_matrix, required_set, runtime_name)
     
+    def _warn_if_runtime_not_used(self):
+        """Warn when ``runtime=`` names an engine that will not run the turns.
+
+        No turn reads the name, registered or not: it only picks the capability
+        set that ``required_capabilities`` is validated against.
+        """
+        from ..config.parse_utils import canonical_preset_key
+
+        name = getattr(self._runtime_config, 'preferred_runtime', None)
+        # "praisonai" is the registry's id for the normal Python engine.
+        if not name or canonical_preset_key(name) in ("native", "praisonai"):
+            return
+        if self.backend is not None:
+            engine = "the configured backend="
+        elif self._cli_backend is not None:
+            engine = "the configured cli_backend="
+        else:
+            engine = "the normal Python engine"
+        import warnings
+        # Not warn_deprecated_param(): it warns once per process, not per agent,
+        # and would call runtime= itself deprecated.
+        warnings.warn(
+            f"Agent {self.name!r}: runtime={name!r} does not select an engine; "
+            f"{engine} runs instead. The name is only used to check "
+            "required_capabilities. A later release will refuse it. Remove it or "
+            "use runtime='native'.",
+            FutureWarning,
+            stacklevel=3,
+        )
+
     def _get_runtime_resolver(self):
         """Get or create runtime resolver instance (lazy initialization)."""
         if self._runtime_resolver is None:

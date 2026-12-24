@@ -19,13 +19,6 @@ from .._registry import PluginRegistry
 
 logger = logging.getLogger(__name__)
 
-# Cool-down for transient availability-probe failures. A durable "not installed"
-# result is cached for the whole process, but a probe that raises for a transient
-# reason (racing entry-point scan, network healthcheck timeout at boot, config
-# write in flight) is only cached this long before the next call reprobes.
-_NEG_CACHE_TTL = 60.0
-
-
 def _praisonai_loader():
     from .praisonai_adapter import PraisonAIAdapter
     return PraisonAIAdapter
@@ -483,11 +476,12 @@ def adapter_capability(
 
 
 def framework_option_help() -> str:
-    """Help text for CLI --framework options (registry-driven)."""
+    """Help text for a CLI ``--framework`` option.
+
+    Not used by PraisonAI itself; kept so that existing imports keep working.
+    """
     try:
         names = list_framework_choices(include_unavailable=True)
     except ImportError:
-        return "Framework: praisonai, crewai, autogen"
-    if names:
-        return "Framework: " + ", ".join(names)
-    return "Framework: praisonai, crewai, autogen"
+        names = []
+    return "Framework: " + ", ".join(names or FrameworkAdapterRegistry.DEFAULT_PRIORITY)

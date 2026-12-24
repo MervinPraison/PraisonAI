@@ -1205,7 +1205,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:634",
+        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:644",
         "resolved_class": "Agent"
       },
       "ts_only": [
@@ -1817,7 +1817,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4938",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5076",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1896,7 +1896,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1135",
+        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1152",
         "resolved_class": "ExecutionMixin"
       },
       "ts_only": [
@@ -2754,7 +2754,7 @@
           "PraisonAIAgents",
           "Agents"
         ],
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:921",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:952",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -2892,7 +2892,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:2962",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:3041",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -3806,7 +3806,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:429",
+        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:540",
         "resolved_class": "Handoff"
       },
       "ts_only": [
@@ -4721,7 +4721,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:825",
+        "location": "src/praisonai-agents/praisonaiagents/llm/llm.py:853",
         "resolved_class": "LLM"
       },
       "ts_only": [
@@ -7420,7 +7420,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/tools/decorator.py:263"
+        "location": "src/praisonai-agents/praisonaiagents/tools/decorator.py:264"
       },
       "ts_only": [
         {

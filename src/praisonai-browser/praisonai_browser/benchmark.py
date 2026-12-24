@@ -538,7 +538,9 @@ class BrowserBenchmark:
         import csv
         scenarios = []
         
-        with open(csv_path, 'r', newline='', encoding='utf-8') as f:
+        # utf-8-sig: spreadsheet "CSV UTF-8" exports start with a BOM, which
+        # would otherwise be glued to the first header ("\ufeffname").
+        with open(csv_path, 'r', newline='', encoding='utf-8-sig') as f:
             reader = csv.DictReader(f)
             for row in reader:
                 scenarios.append(BrowserTestCase(

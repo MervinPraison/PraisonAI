@@ -86,6 +86,10 @@ jobs:
       working-directory: src/praisonai-bot
       run: python -m pytest tests/unit/gateway/test_pid_lock_windows.py -q
 
+    - name: Test MCP stdio probe on Windows
+      working-directory: src/praisonai-mcp
+      run: python -m pytest tests/unit/test_probe_windows_command.py tests/mcp_server/test_connect.py -k "resolve_argv or batch or verify_stdio" -q
+
     # ==================== AGENT FEATURES ====================
     - name: Test Agent instantiation
       run: |

@@ -9,6 +9,8 @@ from typing import List, Optional
 
 import typer
 
+from praisonai_bot.cli.commands.pairing import app as pairing_app
+
 app = typer.Typer(
     help="Manage the PraisonAI Gateway server",
     no_args_is_help=True,
@@ -1243,9 +1245,10 @@ def gateway_doctor(
         if config_health.repair and config_health.repair.message:
             config_fix_report = config_health.repair.message
 
-    extension_results = [
+    # Built-in checks have their own lines below, except for one that failed.
+    listed_results = [
         result for result in health_results
-        if not result.check_id.startswith("core/gateway/")
+        if result.error or not result.check_id.startswith("core/gateway/")
     ]
     health_failed = any(
         finding.severity == "error"
@@ -1266,7 +1269,7 @@ def gateway_doctor(
             f"{summary['checksRun']} run, {summary['repaired']} repaired, "
             f"{summary['validated']} validated"
         )
-        for result in extension_results:
+        for result in listed_results:
             for finding in result.residual_findings:
                 hint = f"; fix: {finding.fix_description}" if finding.fix_description else ""
                 print(
@@ -1711,8 +1714,8 @@ def _edit_channel(
 ) -> None:
     """Run one validated channel edit, mapping failures to CLI exits (#6079)."""
     import os
-    import yaml
 
+    from praisonai_bot.bots._config_compose import load_composed_yaml
     from praisonai_bot.gateway.admin import _editable_channels, edit_gateway_channel
 
     # ``gateway channels --config X <cmd>`` applies to the subcommand too.
@@ -1720,8 +1723,11 @@ def _edit_channel(
     if not os.path.exists(config):
         print(f"Error: Config file not found: {config}")
         raise typer.Exit(1)
-    with open(config) as fh:
-        exists = name in _editable_channels(yaml.safe_load(fh) or {})
+    try:
+        exists = name in _editable_channels(load_composed_yaml(config) or {})
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        raise typer.Exit(1) from exc
     if must_exist and not exists:
         print(f"Error: channel {name!r} is not configured in {config}")
         raise typer.Exit(1)
@@ -2366,6 +2372,9 @@ approvals_app = typer.Typer(
 )
 app.add_typer(approvals_app, name="approvals")
 
+# The same commands as `praisonai pairing`: a running gateway re-reads that store.
+app.add_typer(pairing_app, name="pair")
+
 _HOST_OPT = typer.Option("127.0.0.1", "--host", help="Gateway host (token sent only to loopback)")
 _PORT_OPT = typer.Option(None, "--port", help="Gateway port (default: GATEWAY_PORT or 8765)")
 
@@ -3009,6 +3018,7 @@ Manage the gateway server: praisonai gateway <command>
   [green]logs[/green]        Show daemon service logs
   [green]mint-link[/green]   Generate a one-time magic link (options: --ttl, --host, --port)
   [green]approvals[/green]   List / approve / deny parked tool approvals
+  [green]pair[/green]        List / approve / revoke chat user pairings (list --pending: waiting requests)
 
 [bold]Production Start Flags:[/bold]
   --reliability {production,default,off}  --max-concurrent-runs N  --queue-depth N

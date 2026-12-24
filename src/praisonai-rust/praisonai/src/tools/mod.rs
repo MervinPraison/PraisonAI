@@ -6,23 +6,31 @@
 //! # Example
 //!
 //! ```rust,ignore
-//! use praisonai_core::{tool, Tool};
+//! use praisonai::{tool, ToolRegistry};
 //!
 //! #[tool(description = "Search the web")]
 //! async fn search(query: String) -> String {
 //!     format!("Results for: {}", query)
 //! }
+//!
+//! let mut registry = ToolRegistry::new();
+//! registry.try_register(SearchTool)?;
 //! ```
+
+#[doc(hidden)]
+pub mod macro_support;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
 
 /// Result of a tool execution
+///
+/// `success` decides which of the other fields counts: `value` when it is
+/// `true`, `error` when it is `false`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResult {
     /// The tool name
@@ -73,6 +81,9 @@ pub trait Tool: Send + Sync {
     fn parameters_schema(&self) -> Value;
 
     /// Execute the tool with the given arguments
+    ///
+    /// Return `Err` when the tool failed. A value is always reported to the
+    /// model as a success, whatever it says.
     async fn execute(&self, args: Value) -> Result<Value>;
 
     /// Get the tool definition for LLM function calling
@@ -83,6 +94,50 @@ pub trait Tool: Send + Sync {
             parameters: self.parameters_schema(),
         }
     }
+}
+
+/// A shared tool is a tool, so one instance can serve several agents, and an
+/// `Arc<dyn Tool>` can be registered like any other tool.
+#[async_trait]
+impl<T: Tool + ?Sized> Tool for Arc<T> {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn description(&self) -> &str {
+        (**self).description()
+    }
+
+    fn parameters_schema(&self) -> Value {
+        (**self).parameters_schema()
+    }
+
+    async fn execute(&self, args: Value) -> Result<Value> {
+        (**self).execute(args).await
+    }
+
+    // Forwarded too, or an override would be lost.
+    fn definition(&self) -> ToolDefinition {
+        (**self).definition()
+    }
+}
+
+/// Check that providers will accept this tool name.
+///
+/// OpenAI allows `^[a-zA-Z0-9_-]{1,64}$` and rejects the whole request
+/// otherwise, so a bad name is better reported when the agent is built.
+pub fn validate_tool_name(name: &str) -> Result<()> {
+    const MAX_LEN: usize = 64;
+    let valid = (1..=MAX_LEN).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if valid {
+        return Ok(());
+    }
+    Err(Error::config(format!(
+        "invalid tool name {name:?}: use 1 to {MAX_LEN} ASCII letters, digits, `_` or `-`"
+    )))
 }
 
 /// Tool definition for LLM function calling
@@ -97,9 +152,13 @@ pub struct ToolDefinition {
 }
 
 /// Registry for managing tools
+///
+/// Tools keep the order in which they were registered. Tool definitions lead
+/// the prompt, so a changing order would defeat provider prompt caching.
 #[derive(Default)]
 pub struct ToolRegistry {
-    tools: HashMap<String, Arc<dyn Tool>>,
+    // A linear scan: registries are small, and a model call dwarfs it.
+    tools: Vec<(String, Arc<dyn Tool>)>,
 }
 
 impl ToolRegistry {
@@ -109,32 +168,76 @@ impl ToolRegistry {
     }
 
     /// Register a tool
+    ///
+    /// A tool with the same name is replaced and the new one takes its place in
+    /// the order. Use [`try_register`](Self::try_register) to reject
+    /// duplicates and names that providers refuse.
     pub fn register(&mut self, tool: impl Tool + 'static) {
         let name = tool.name().to_string();
-        self.tools.insert(name, Arc::new(tool));
+        let tool = Arc::new(tool);
+        match self.tools.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, slot)) => {
+                tracing::warn!(tool = %name, "replacing an already registered tool");
+                *slot = tool;
+            }
+            None => self.tools.push((name, tool)),
+        }
+    }
+
+    /// Register a tool, failing on anything that would break later: a name that
+    /// providers refuse, a name already taken, or a definition that does not
+    /// match the tool.
+    pub fn try_register(&mut self, tool: impl Tool + 'static) -> Result<()> {
+        let name = tool.name();
+        validate_tool_name(name)?;
+        if self.has(name) {
+            return Err(Error::config(format!(
+                "a tool named {name:?} is already registered"
+            )));
+        }
+        let definition = tool.definition();
+        if definition.name != name {
+            return Err(Error::config(format!(
+                "tool {name:?} is defined to the model as {:?}, so its calls could not be routed",
+                definition.name
+            )));
+        }
+        if !definition.parameters.is_object() {
+            return Err(Error::config(format!(
+                "the parameter schema of tool {name:?} must be a JSON object"
+            )));
+        }
+        self.register(tool);
+        Ok(())
     }
 
     /// Get a tool by name
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools.get(name).cloned()
+        self.tools
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, tool)| tool.clone())
     }
 
     /// Check if a tool exists
     pub fn has(&self, name: &str) -> bool {
-        self.tools.contains_key(name)
+        self.tools.iter().any(|(known, _)| known == name)
     }
 
-    /// List all tool names
+    /// List all tool names, in registration order
     pub fn list(&self) -> Vec<&str> {
-        self.tools.keys().map(|s| s.as_str()).collect()
+        self.tools.iter().map(|(name, _)| name.as_str()).collect()
     }
 
-    /// Get all tool definitions
+    /// Get all tool definitions, in registration order
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        self.tools.values().map(|t| t.definition()).collect()
+        self.tools.iter().map(|(_, t)| t.definition()).collect()
     }
 
     /// Execute a tool by name
+    ///
+    /// A tool that fails gives `Ok` with `success: false`, so the
+    /// model can be told. `Err` means there is no such tool.
     pub async fn execute(&self, name: &str, args: Value) -> Result<ToolResult> {
         match self.get(name) {
             Some(tool) => match tool.execute(args).await {
@@ -244,5 +347,102 @@ mod tests {
         let registry = ToolRegistry::new();
         assert!(registry.is_empty());
         assert_eq!(registry.len(), 0);
+    }
+
+    fn echo(name: &str, reply: &'static str) -> impl Tool {
+        FunctionTool::new(
+            name,
+            "Echo",
+            serde_json::json!({"type": "object"}),
+            move |_| async move { Ok(Value::from(reply)) },
+        )
+    }
+
+    #[tokio::test]
+    async fn registry_keeps_order_and_replaces_in_place() {
+        let names = ["zeta", "alpha", "mid", "beta", "omega", "gamma"];
+        let mut registry = ToolRegistry::new();
+        for name in names {
+            registry.register(echo(name, "old"));
+        }
+        registry.register(echo("mid", "new"));
+
+        assert_eq!(registry.list(), names);
+        let defined: Vec<_> = registry.definitions().into_iter().map(|d| d.name).collect();
+        assert_eq!(defined, names);
+        assert_eq!(registry.len(), names.len());
+        let result = registry.execute("mid", Value::Null).await.unwrap();
+        assert_eq!(result.value, "new");
+    }
+
+    #[test]
+    fn try_register_rejects_what_would_fail_later() {
+        let mut registry = ToolRegistry::new();
+        registry.try_register(echo("ok-name_1", "a")).unwrap();
+
+        assert!(registry.try_register(echo("ok-name_1", "b")).is_err());
+        for bad in ["", "web search", "fs.read", "søk", &"a".repeat(65)] {
+            assert!(registry.try_register(echo(bad, "x")).is_err(), "{bad:?}");
+        }
+        let no_schema = FunctionTool::new("t", "d", Value::Null, |v| async move { Ok(v) });
+        assert!(registry.try_register(no_schema).is_err());
+        assert!(registry.try_register(echo(&"a".repeat(64), "x")).is_ok());
+        assert_eq!(registry.len(), 2);
+    }
+
+    struct Renamed;
+
+    #[async_trait]
+    impl Tool for Renamed {
+        fn name(&self) -> &str {
+            "internal"
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn parameters_schema(&self) -> Value {
+            serde_json::json!({})
+        }
+        async fn execute(&self, args: Value) -> Result<Value> {
+            Ok(args)
+        }
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "public".to_string(),
+                description: String::new(),
+                parameters: self.parameters_schema(),
+            }
+        }
+    }
+
+    #[test]
+    fn shared_tool_registers_and_keeps_its_definition() {
+        let shared: Arc<dyn Tool> = Arc::new(echo("shared", "x"));
+        let mut first = ToolRegistry::new();
+        let mut second = ToolRegistry::new();
+        first.try_register(shared.clone()).unwrap();
+        second.register(shared);
+        assert!(first.has("shared") && second.has("shared"));
+
+        let renamed: Arc<dyn Tool> = Arc::new(Renamed);
+        assert_eq!(Tool::definition(&renamed).name, "public");
+        let error = first.try_register(renamed).unwrap_err();
+        assert!(error.to_string().contains("routed"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn failing_tool_is_a_failed_result_and_unknown_tool_is_an_error() {
+        let mut registry = ToolRegistry::new();
+        registry.register(FunctionTool::new(
+            "boom",
+            "Fail",
+            serde_json::json!({}),
+            |_| async { Err(Error::tool("no disk")) },
+        ));
+
+        let result = registry.execute("boom", Value::Null).await.unwrap();
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("no disk"));
+        assert!(registry.execute("missing", Value::Null).await.is_err());
     }
 }

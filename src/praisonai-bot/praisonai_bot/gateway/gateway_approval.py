@@ -185,11 +185,26 @@ class GatewayApprovalBackend:
                 future, timeout=self._timeout,
             )
         except asyncio.CancelledError:
-            self.manager.remove(request_id)
+            # Settle the durable row before re-raising so a cancelled turn does
+            # not leave a permanently pending approval in the store.
+            self.manager.resolve(
+                request_id,
+                Resolution(approved=False, reason="cancelled",
+                           resolver="gateway:cancel"),
+                system=True,
+            )
+            await self.manager.flush()
             raise
         except asyncio.TimeoutError:
-            # Clean up the dangling request from the manager
-            self.manager.remove(request_id)
+            # Settle the durable row as a terminal denial (fail-closed) so a
+            # restart cannot resurrect a timed-out approval.
+            self.manager.resolve(
+                request_id,
+                Resolution(approved=False, reason="timeout",
+                           resolver="gateway:timeout"),
+                system=True,
+            )
+            await self.manager.flush()
             logger.warning(
                 "Approval timeout for request %s (tool=%s) — DENIED",
                 request_id, request.tool_name,

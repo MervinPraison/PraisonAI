@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from typing import Any, Dict, Iterable, Optional
 
@@ -34,12 +35,23 @@ from ._approval_base import (
     DurableApprovalMixin,
     classify_keyword,
     classify_with_llm,
+    enforce_deny_only,
+    format_arguments,
     is_authorized_actor,
     normalize_approvers,
     sync_wrapper,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _escape_markdown(text: Any) -> str:
+    """Return *text* for a message with ``parse_mode="Markdown"``, outside of code.
+
+    Telegram refuses the whole message if a ``_`` or ``*`` has no counterpart, as
+    in the agent name ``research_agent``.
+    """
+    return re.sub(r"([_*`\[])", r"\\\1", str(text))
 
 
 class TelegramApproval(DurableApprovalMixin):
@@ -155,6 +167,7 @@ class TelegramApproval(DurableApprovalMixin):
             # 1. Send approval message with inline keyboard
             text = self._build_message_text(request)
             keyboard = self._build_inline_keyboard(request)
+            _, deny_only = format_arguments(request)
 
             try:
                 post_data = await self._telegram_api("sendMessage", {
@@ -178,6 +191,7 @@ class TelegramApproval(DurableApprovalMixin):
                 decision = await self._poll_for_callback(
                     chat_id, message_id, request=request, session=session,
                 )
+                decision = enforce_deny_only(decision, deny_only)
 
                 # 3. Update original message with result
                 await self._update_message(
@@ -212,15 +226,9 @@ class TelegramApproval(DurableApprovalMixin):
         }
         emoji = risk_emoji.get(request.risk_level, "⚪")
 
-        args_lines = []
-        for key, value in request.arguments.items():
-            val_str = str(value)
-            if len(val_str) > 100:
-                val_str = val_str[:97] + "..."
-            args_lines.append(f"  `{key}`: `{val_str}`")
-        args_text = "\n".join(args_lines) if args_lines else "  _(none)_"
+        args_text, _ = format_arguments(request)
 
-        agent_line = f"\n*Agent:* {request.agent_name}" if request.agent_name else ""
+        agent_line = f"\n*Agent:* {_escape_markdown(request.agent_name)}" if request.agent_name else ""
 
         return (
             f"🔒 *Tool Approval Required*\n\n"
@@ -232,10 +240,12 @@ class TelegramApproval(DurableApprovalMixin):
 
     def _build_inline_keyboard(self, request) -> Dict[str, Any]:
         """Build Telegram InlineKeyboardMarkup JSON."""
+        _, deny_only = format_arguments(request)
+        approve = [] if deny_only else [{"text": "✅ Approve", "callback_data": "approve"}]
         return {
             "inline_keyboard": [
                 [
-                    {"text": "✅ Approve", "callback_data": "approve"},
+                    *approve,
                     {"text": "❌ Deny", "callback_data": "deny"},
                 ]
             ]
@@ -430,7 +440,7 @@ class TelegramApproval(DurableApprovalMixin):
             f"*Tool:* `{request.tool_name}`\n"
             f"*Decision:* {status_text}"
             + (f" by user {approver}" if decision.approver else "")
-            + (f"\n*Reason:* {reason}" if reason else "")
+            + (f"\n*Reason:* {_escape_markdown(reason)}" if reason else "")
         )
 
         try:

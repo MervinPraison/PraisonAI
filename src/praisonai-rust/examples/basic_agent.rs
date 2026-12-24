@@ -1,6 +1,6 @@
 //! Basic agent example
 //!
-//! Run with: cargo run --example basic_agent
+//! Run with: OPENAI_API_KEY=your_key cargo run -p praisonai --example basic_agent
 
 use praisonai::Agent;
 

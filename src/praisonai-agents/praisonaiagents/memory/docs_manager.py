@@ -151,7 +151,7 @@ class DocsManager:
     def _load_doc_file(self, file_path: Path, scope: str = "workspace") -> Optional[Doc]:
         """Load a single doc file."""
         try:
-            content = file_path.read_text(encoding="utf-8")
+            content = file_path.read_text(encoding="utf-8-sig")
             frontmatter, doc_content = self._parse_frontmatter(content)
             
             name = file_path.stem

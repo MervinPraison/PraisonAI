@@ -10,7 +10,7 @@ PraisonAI Rust SDK is a **high-performance, agentic AI framework** for Rust. It 
 
 ### Core Philosophy
 
-```
+```text
 Simpler than competitors • Type-safe • Zero-cost abstractions • Blazing fast
 ```
 
@@ -31,8 +31,8 @@ Simpler than competitors • Type-safe • Zero-cost abstractions • Blazing fa
 
 ### 2.1 Canonical Paths
 
-```
-/Users/praison/praisonai-package/
+```text
+<repository>/
 ├── src/
 │   └── praisonai-rust/           # Rust SDK workspace (THIS DIRECTORY)
 │       ├── Cargo.toml            # Workspace configuration
@@ -56,10 +56,13 @@ Simpler than competitors • Type-safe • Zero-cost abstractions • Blazing fa
 │       │       ├── parity/       # Python-parity surface (config loader, param resolver, …)
 │       │       ├── specialized_agents.rs
 │       │       ├── presets.rs    # Config presets
-│       │       ├── display.rs
+│       │       ├── display.rs    # Display callbacks, approval
+│       │       ├── jobs.rs       # Client for the Jobs server
+│       │       ├── sse.rs        # Event-stream parser
 │       │       ├── config.rs     # Configuration structs
 │       │       └── error.rs      # Error types
-│       │   └── tests/integration_tests.rs
+│       │   ├── tests/            # Integration tests
+│       │   └── examples/         # Runs against a real model
 │       │
 │       ├── praisonai-derive/     # Proc-macro crate
 │       │   ├── Cargo.toml
@@ -69,20 +72,21 @@ Simpler than competitors • Type-safe • Zero-cost abstractions • Blazing fa
 │       │   ├── Cargo.toml
 │       │   └── src/
 │       │       ├── main.rs
-│       │       └── commands/     # chat, run, prompt commands
+│       │       ├── output.rs     # stdout for answers, stderr for the rest
+│       │       └── commands/     # chat, run, prompt, jobs commands
+│       │   └── tests/            # Run the built binary against local servers
 │       │
 │       └── examples/             # Example code
 │
-/Users/praison/praisonai-package/examples/rust/    # Main examples directory
-/Users/praison/PraisonAIDocs/docs/rust/            # Documentation (Mintlify)
+Documentation site: the PraisonAIDocs repository, docs/rust/ (Mintlify)
 ```
 
 ### 2.2 Crate Hierarchy
 
-```
+```text
 ┌─────────────────────────────────────────────────────────────────┐
 │                   praisonai-cli (Binary)                        │
-│           chat • run • prompt • workflow commands               │
+│           chat • run • prompt • jobs commands                   │
 ├─────────────────────────────────────────────────────────────────┤
 │                     praisonai (Core Library)                    │
 │      Agent • Tools • Workflows • Memory • LLM • Config          │
@@ -106,61 +110,45 @@ Simpler than competitors • Type-safe • Zero-cost abstractions • Blazing fa
 
 ### 3.1 Key Modules (praisonai crate)
 
-| Module | Lines | Purpose |
-|--------|-------|---------|
-| `agent/` | ~530 | Agent struct, AgentBuilder, execution loop |
-| `tools/` | ~250 | Tool trait, ToolRegistry, ToolResult, FunctionTool |
-| `llm/` | ~520 | LlmProvider trait, OpenAiProvider, Message, Role |
-| `memory/` | ~270 | Memory trait, InMemoryAdapter, conversation history |
-| `workflows/` | ~460 | AgentTeam, AgentFlow, Route, Parallel, Loop, Repeat |
-| `knowledge/` | ~1,100 | Knowledge types |
-| `rag/` | ~830 | RAG types |
-| `mcp/` | ~820 | MCP transport and security config |
-| `guardrails/` | ~770 | Guardrails |
-| `session/` | ~630 | Sessions |
-| `hooks/` | ~610 | Hooks |
-| `parity/` | ~5,900 | Python-parity surface |
-| `specialized_agents.rs` | ~1,100 | Specialized agent types |
-| `presets.rs` | ~1,100 | Config presets |
-| `config.rs` | ~1,240 | MemoryConfig, HooksConfig, OutputConfig, ExecutionConfig |
-| `error.rs` | ~140 | Error enum with thiserror |
+"Works" means that tests run the behaviour, not only the types.
 
-The crate is about 32,000 lines (snapshot 2026-11). Refresh with `wc -l praisonai/src/<module>/*.rs`.
+| Module | Purpose | State |
+|--------|---------|-------|
+| `agent/` | `Agent`, `AgentBuilder`; the loop (`run.rs`), its controls (`controls.rs`), events, agent as a tool | Works |
+| `tools/` | `Tool`, `ToolRegistry`, `FunctionTool`; runtime half of `#[tool]` | Works |
+| `llm/` | `LlmProvider`, `OpenAiProvider`, `AnthropicProvider`, `GeminiProvider`, `MockLlmProvider`; the HTTP transport, also used by `embedding/` | Works |
+| `failover/` | `FailoverProvider`: several models or keys behind one `LlmProvider` | Works |
+| `sse.rs` | Event-stream parser for `llm/` and `mcp/` | Works |
+| `memory/` | `MemoryAdapter`, in-process conversation history | Works; no long-term backend |
+| `workflows/`, `handoff/`, `task/` | `AgentTeam`, `AgentFlow`, `Handoff`, `Task` | Works |
+| `hooks/`, `policy/`, `guardrails/`, `display.rs` | Hooks, policy rules, guardrails, approval | Works, wired into the agent |
+| `mcp/` | Client (stdio, Streamable HTTP) and stdio server | Works |
+| `session/` | Conversations on disk, shared with the Python SDK | Works |
+| `context/` | Fit a conversation into a token budget | Works |
+| `embedding/`, `knowledge/`, `rag/` | Embeddings API, in-memory vector store, retrieval and answers | Works |
+| `skills/` | Loads `SKILL.md` files | Works |
+| `jobs.rs` | Client for the Jobs server | Works |
+| `agents/`, `specialized_agents.rs`, `eval/` | Media and research agents, evaluators | Partly; the rest returns `Error::Unsupported` |
+| `bots/`, `gateway/`, `sandbox/`, `protocols/` | Traits and types to implement | No implementation |
+| `bus/`, `conditions/`, `planning/`, `plugins/`, `streaming/`, `telemetry/`, `thinking/`, `trace/` | Building blocks to use directly | Not used by the agent on its own |
+| `parity/`, `presets.rs`, `config.rs` | Names and settings of the Python SDK | Mostly types; a setting has an effect only where a doc comment says so |
 
 ### 3.2 Trait-Driven Design
 
-Core SDK uses Rust traits for all extension points:
+Every extension point is a trait; implementations are injected.
 
-```rust
-// Pattern: Traits define WHAT, implementations provide HOW
+| Trait | Module | Give it to an agent with |
+|-------|--------|--------------------------|
+| `Tool` | `tools` | `.tool(..)`, `.tools(..)` |
+| `LlmProvider` | `llm` | `.llm_provider(Arc<dyn LlmProvider>)` |
+| `MemoryAdapter` | `memory` | `.with_memory(Memory)` |
+| `Hook` | `hooks` | `.hooks(Arc<HookRegistry>)` |
+| `Guardrail`, `AsyncGuardrail` | `guardrails` | `.input_guardrails(..)`, `.output_guardrails(..)` |
+| `Approver` | `display` | `.approver(..)` |
+| `SessionStore` | `session` | `Session::load_from(id, store)` |
+| `EmbeddingProvider` | `embedding` | `KnowledgeBuilder::embedding_provider(..)` |
 
-/// Tool trait for agent capabilities
-#[async_trait]
-pub trait Tool: Send + Sync {
-    fn name(&self) -> &str;
-    fn description(&self) -> &str;
-    fn parameters_schema(&self) -> serde_json::Value;
-    async fn execute(&self, args: serde_json::Value) -> Result<Value>;
-}
-
-/// LLM provider trait for model abstraction
-#[async_trait]
-pub trait LlmProvider: Send + Sync {
-    fn model(&self) -> &str;
-    async fn chat(
-        &self,
-        messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
-    ) -> Result<LlmResponse>;
-}
-
-/// Memory adapter trait for persistence
-pub trait MemoryAdapter: Send + Sync {
-    async fn store(&mut self, message: Message) -> Result<()>;
-    async fn history(&self) -> Result<Vec<Message>>;
-    async fn clear(&mut self) -> Result<()>;
-}
-```
+Section 8 has complete implementations.
 
 ### 3.3 Core Dependencies
 
@@ -170,7 +158,7 @@ pub trait MemoryAdapter: Send + Sync {
 tokio = { version = "1.49", features = ["full"] } # Async runtime (1.49+: runtime::Id)
 async-trait = "0.1"                                # Async trait support
 serde = { version = "1", features = ["derive"] }  # Serialization
-serde_json = "1"                                   # JSON
+serde_json = { version = "1", features = ["float_roundtrip"] }  # JSON, floats as in Python
 serde_yaml = "0.9"                                 # YAML config
 thiserror = "2"                                    # Error handling
 anyhow = "1"                                       # Error context
@@ -178,7 +166,7 @@ clap = { version = "4", features = ["derive"] }   # CLI parsing
 tracing = "0.1"                                    # Logging
 uuid = { version = "1", features = ["v4"] }       # Session IDs
 reqwest = { version = "0.12", default-features = false, features = [
-    "json", "stream", "charset", "http2", "macos-system-configuration",
+    "json", "stream", "multipart", "charset", "http2", "macos-system-configuration",
     "rustls-tls-native-roots", "rustls-tls-webpki-roots",
 ] }                                                # HTTP client (rustls, no OpenSSL; trusts the system store plus the bundled Mozilla roots)
 ```
@@ -189,89 +177,88 @@ reqwest = { version = "0.12", default-features = false, features = [
 
 ### 4.1 Agent
 
-The primary struct for creating AI agents:
-
-```rust
-use praisonai::{Agent, AgentBuilder, AgentConfig};
-
-// Agent fields (internal)
-pub struct Agent {
-    id: String,              // Unique agent ID (UUID)
-    name: String,            // Agent name
-    instructions: String,    // System prompt
-    llm: Arc<dyn LlmProvider>, // LLM backend
-    tools: Arc<RwLock<ToolRegistry>>, // Registered tools
-    memory: Arc<RwLock<Memory>>,      // Conversation memory
-    config: AgentConfig,     // Configuration
-}
-
+```rust,ignore
 impl Agent {
-    // Create a builder
     pub fn new() -> AgentBuilder;
-    
-    // One-liner creation
     pub fn simple(instructions: impl Into<String>) -> Result<Self>;
-    
-    // Chat (main entry point)
-    pub async fn chat(&self, prompt: &str) -> Result<String>;
-    
-    // Aliases for chat
-    pub async fn start(&self, prompt: &str) -> Result<String>;
-    pub async fn run(&self, task: &str) -> Result<String>;
-    
-    // Tool management
+
+    // One loop behind all of these.
+    pub async fn chat(&self, prompt: &str) -> Result<String>;       // the text
+    pub async fn start(&self, prompt: &str) -> Result<String>;      // same as chat
+    pub async fn run(&self, task: &str) -> Result<String>;          // same as chat
+    pub async fn execute(&self, prompt: &str) -> Result<RunOutput>; // plus finish reason, usage, tool calls
+    pub fn execute_stream(&self, prompt: &str) -> AgentEventStream; // the same, as it happens
+    // The answer as a `T`, checked against a JSON schema.
+    pub async fn execute_structured<T>(&self, prompt: &str, schema: &OutputSchema) -> Result<(T, RunOutput)>;
+
     pub async fn add_tool(&self, tool: impl Tool + 'static);
-    pub async fn tool_count(&self) -> usize;
-    
-    // Memory management
+    pub async fn try_add_tool(&self, tool: impl Tool + 'static) -> Result<()>; // refuses duplicates
     pub async fn clear_memory(&self) -> Result<()>;
     pub async fn history(&self) -> Result<Vec<Message>>;
-    
-    // Getters
-    pub fn id(&self) -> &str;
-    pub fn name(&self) -> &str;
-    pub fn instructions(&self) -> &str;
-    pub fn model(&self) -> &str;
+    // id(), name(), instructions(), model(), tool_count()
 }
 ```
 
+Rules of the loop:
+
+- Tool calls of one reply run at the same time, up to `max_parallel_tools` (default 5). Results keep the order of the calls.
+- A tool that is unknown, gets unusable arguments, fails, times out or panics is reported to the model; the run goes on.
+- History changes only when a run succeeds, and then by the whole turn. Dropping the future cancels the run.
+- More than `max_iterations` model calls (default 10) is `Error::MaxIterations`, which holds what was done.
+- With an output schema, answers are checked here even if the provider enforces it. A wrong one goes back to the model, and calls that already ran are not repeated (the model can still ask for new ones, under the same controls); after `max_retries` of the output guardrails, on the last iteration, or if it was cut off, the run fails with `Error::InvalidOutput`. Order: schema, guardrails, `AfterAgent` hooks, and the schema again if they changed the answer.
+
 ### 4.2 AgentBuilder
 
-Builder pattern for Agent configuration:
+Builder pattern for Agent configuration (not all methods are listed):
 
-```rust
-pub struct AgentBuilder {
-    name: String,
-    instructions: String,
-    model: String,
-    tools: ToolRegistry,
-    memory_config: MemoryConfig,
-    config: AgentConfig,
-}
-
+```rust,ignore
 impl AgentBuilder {
     pub fn new() -> Self;
     pub fn name(self, name: impl Into<String>) -> Self;
     pub fn instructions(self, instructions: impl Into<String>) -> Self;
     pub fn model(self, model: impl Into<String>) -> Self;
     pub fn tool(self, tool: impl Tool + 'static) -> Self;
-    pub fn memory(self, config: MemoryConfig) -> Self;
-    pub fn build(self) -> Result<Agent>;
+    pub fn llm_provider(self, provider: Arc<dyn LlmProvider>) -> Self; // brings its own model settings
+    pub fn with_memory(self, memory: Memory) -> Self;
+    pub fn max_iterations(self, max: usize) -> Self;            // default 10
+    pub fn tool_timeout(self, limit: Duration) -> Self;         // default: no limit
+    pub fn max_parallel_tools(self, max: usize) -> Self;        // default 5
+    pub fn stream(self, enabled: bool) -> Self;                 // false for servers that cannot stream
+    pub fn memory(self, enabled: bool) -> Self;
+    pub fn memory_config(self, config: MemoryConfig) -> Self;
+    pub fn llm_config(self, config: LlmConfig) -> Self;         // timeouts, retries, sampling
+
+    // Controls. All are off by default and deny when they cannot decide.
+    pub fn hooks(self, hooks: Arc<HookRegistry>) -> Self;
+    pub fn policy(self, policy: Arc<PolicyEngine>) -> Self;     // runs after all hooks
+    pub fn input_guardrails(self, guardrails: GuardrailChain) -> Self;
+    pub fn output_guardrails(self, guardrails: GuardrailChain) -> Self;
+    pub fn require_approval(self, tool: impl Into<String>, risk: RiskLevel) -> Self;
+    pub fn approver(self, approver: impl Approver + 'static) -> Self;
+    pub fn context_config(self, config: ContextConfig) -> Self; // trim requests, not history
+    pub fn output_schema(self, schema: OutputSchema) -> Self;   // answers are JSON that matches
+
+    pub fn build(self) -> Result<Agent>;                        // rejects settings that cannot work
 }
 ```
+
+`Agent::as_tool(self: Arc<Self>, name, description)` gives an agent to another one as a tool.
+New controls go into `agent/controls.rs`, called from the seams at the top of `agent/run.rs`.
 
 ### 4.3 AgentTeam
 
 Multi-agent orchestration:
 
-```rust
+```rust,ignore
 use praisonai::{AgentTeam, Process};
 
 pub struct AgentTeam {
     agents: Vec<Arc<Agent>>,
     process: Process,
     verbose: bool,
-    context: WorkflowContext,
+    max_parallel: usize,
+    manager: Option<Arc<Agent>>,
+    // ...
 }
 
 #[derive(Default)]
@@ -279,13 +266,15 @@ pub enum Process {
     #[default]
     Sequential,  // Execute agents one after another
     Parallel,    // Execute agents concurrently
-    Hierarchical, // Manager-based execution
+    Hierarchical, // A manager delegates to the agents; needs `.manager(agent)`
 }
 
 impl AgentTeam {
     pub fn new() -> AgentTeamBuilder;
     pub async fn start(&self, task: &str) -> Result<String>;
     pub async fn run(&self, task: &str) -> Result<String>;  // Alias
+    // The outcome plus what each agent did, also when one failed
+    pub async fn execute(&self, task: &str) -> WorkflowRun;
     pub fn len(&self) -> usize;
     pub fn is_empty(&self) -> bool;
 }
@@ -295,7 +284,7 @@ impl AgentTeam {
 
 Advanced workflow patterns:
 
-```rust
+```rust,ignore
 use praisonai::{AgentFlow, Route, Parallel, Loop, Repeat, FlowStep};
 
 // Route: Conditional branching
@@ -310,11 +299,10 @@ pub struct Parallel {
     pub agents: Vec<Arc<Agent>>,
 }
 
-// Loop: Conditional iteration
+// Loop: one run per item
 pub struct Loop {
-    pub condition: Box<dyn Fn(&str) -> bool + Send + Sync>,
     pub agent: Arc<Agent>,
-    pub max_iterations: usize,
+    pub items: Vec<String>,
 }
 
 // Repeat: Fixed iteration
@@ -336,272 +324,161 @@ impl AgentFlow {
     pub fn step(self, step: FlowStep) -> Self;
     pub fn agent(self, agent: Agent) -> Self;
     pub async fn run(&self, input: &str) -> Result<String>;
+    pub async fn execute(&self, input: &str) -> WorkflowRun;
 }
 ```
 
 ### 4.5 Tool & ToolRegistry
 
-Tool abstraction and management:
-
-```rust
-use praisonai::{Tool, ToolRegistry, ToolResult, ToolDefinition};
-
+```rust,ignore
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
-    fn parameters_schema(&self) -> Value;
-    async fn execute(&self, args: Value) -> Result<Value>;
-    fn definition(&self) -> ToolDefinition;  // Has default impl
-}
-
-pub struct ToolResult {
-    pub name: String,
-    pub value: Value,
-    pub success: bool,
-    pub error: Option<String>,
-}
-
-pub struct ToolRegistry {
-    tools: HashMap<String, Arc<dyn Tool>>,
+    fn parameters_schema(&self) -> Value;             // JSON Schema
+    async fn execute(&self, args: Value) -> Result<Value>; // Err when it failed
+    fn definition(&self) -> ToolDefinition { .. }
 }
 
 impl ToolRegistry {
     pub fn new() -> Self;
-    pub fn register(&mut self, tool: impl Tool + 'static);
+    pub fn register(&mut self, tool: impl Tool + 'static);     // replaces, with a warning
+    pub fn try_register(&mut self, tool: impl Tool + 'static) -> Result<()>;
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>>;
     pub fn has(&self, name: &str) -> bool;
-    pub fn list(&self) -> Vec<&str>;
+    pub fn list(&self) -> Vec<&str>;                           // in order of registration
     pub fn definitions(&self) -> Vec<ToolDefinition>;
     pub async fn execute(&self, name: &str, args: Value) -> Result<ToolResult>;
-    pub fn len(&self) -> usize;
-    pub fn is_empty(&self) -> bool;
 }
 ```
 
 ### 4.6 Message & LlmProvider
 
-LLM abstraction:
-
-```rust
-use praisonai::{Message, Role, LlmProvider, LlmResponse, LlmConfig};
-
-#[derive(Clone, Serialize, Deserialize)]
-pub enum Role {
-    System,
-    User,
-    Assistant,
-    Tool,
+```rust,ignore
+#[async_trait]
+pub trait LlmProvider: Send + Sync {
+    async fn chat(&self, messages: &[Message], tools: Option<&[ToolDefinition]>) -> Result<LlmResponse>;
+    async fn chat_stream(..) -> Result<Box<dyn Stream<Item = Result<String>> + Send + Unpin>>;
+    async fn chat_events(..) -> Result<LlmEventStream> { .. } // default: one `chat` call
+    // What agents call. The defaults pass on to `chat` and `chat_events`.
+    async fn respond(&self, request: LlmRequest<'_>) -> Result<LlmResponse> { .. }
+    async fn respond_events(&self, request: LlmRequest<'_>) -> Result<LlmEventStream> { .. }
+    fn supports_output_schema(&self, request: &LlmRequest<'_>) -> bool { false } // if not, agents ask for the JSON in words
+    fn model(&self) -> &str;
 }
 
-#[derive(Clone, Serialize, Deserialize)]
 pub struct Message {
-    pub role: Role,
+    pub role: Role,                        // System, User, Assistant, Tool
     pub content: String,
     pub tool_call_id: Option<String>,
     pub tool_calls: Option<Vec<ToolCall>>,
 }
-
-impl Message {
-    pub fn system(content: impl Into<String>) -> Self;
-    pub fn user(content: impl Into<String>) -> Self;
-    pub fn assistant(content: impl Into<String>) -> Self;
-    pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self;
-}
-
-pub struct LlmConfig {
-    pub model: String,
-    pub api_key: Option<String>,
-    pub base_url: Option<String>,
-    pub temperature: f32,
-    pub max_tokens: Option<u32>,
-}
 ```
+
+An agent picks its provider with `provider_for(config)`: `anthropic/…` and `gemini/…` (or `google/…`) models use the vendor's own API, all others and every model behind a configured base URL use `OpenAiProvider`. A new model API is one file with a `Wire` (`llm/driver.rs`), which has the retries, deadlines and streaming.
+
+`LlmConfig` (for all of them, or `AgentBuilder::llm_config`) has the model, key, base URL, sampling options, and:
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `timeout` | 600 s | One attempt: the whole reply, or the headers of a stream |
+| `connect_timeout` | 10 s | Opening the connection |
+| `stream_idle_timeout` | 300 s | Silence between two chunks |
+| `max_retries` | 2 | Repeats after rate limits, server errors, timeouts and lost connections |
+
+### 4.7 Errors
+
+`Error` is `#[non_exhaustive]`; match with a `_` arm. Failed model calls carry a type, so callers do not parse messages:
+
+- `error.llm_failure()` gives the `LlmFailure`: `kind`, `status`, `code`, `retry_after`, `request_id`.
+- `error.is_retryable()` says whether the same call can succeed later.
+- `error.partial_run()` gives what a run did before `Error::MaxIterations`, `Error::InvalidOutput`, or a failure after tools had started.
+- `Error::Unsupported` means that there is no implementation, and names what to use instead.
 
 ---
 
 ## 5. Configuration Types
 
-### 5.1 MemoryConfig
+Read by the agent:
 
-```rust
-use praisonai::config::MemoryConfig;
+| Type | Set with |
+|------|----------|
+| `MemoryConfig` (`use_short_term`, `max_messages`; long-term memory and other providers need `with_memory`, `build` refuses them) | `.memory_config(..)` |
+| `LlmConfig` | `.llm_config(..)` |
+| `ContextConfig` | `.context_config(..)` |
 
-pub struct MemoryConfig {
-    pub use_short_term: bool,  // Default: true
-    pub use_long_term: bool,   // Default: false
-    pub provider: String,      // Default: "memory"
-    pub max_messages: usize,   // Default: 100
-}
-
-impl MemoryConfig {
-    pub fn new() -> Self;
-    pub fn with_long_term(self) -> Self;
-    pub fn provider(self, provider: impl Into<String>) -> Self;
-    pub fn max_messages(self, max: usize) -> Self;
-}
-```
-
-### 5.2 ExecutionConfig
-
-```rust
-use praisonai::config::ExecutionConfig;
-
-pub struct ExecutionConfig {
-    pub max_iterations: usize, // Default: 10
-    pub timeout_secs: u64,     // Default: 300
-    pub stream: bool,          // Default: true
-}
-
-impl ExecutionConfig {
-    pub fn new() -> Self;
-    pub fn max_iterations(self, max: usize) -> Self;
-    pub fn timeout(self, secs: u64) -> Self;
-    pub fn no_stream(self) -> Self;
-}
-```
-
-### 5.3 OutputConfig
-
-```rust
-use praisonai::config::OutputConfig;
-
-pub struct OutputConfig {
-    pub mode: String,          // "silent", "verbose", "json"
-    pub file: Option<String>,  // Output file path
-}
-
-impl OutputConfig {
-    pub fn new() -> Self;
-    pub fn silent(self) -> Self;
-    pub fn verbose(self) -> Self;
-    pub fn json(self) -> Self;
-    pub fn file(self, path: impl Into<String>) -> Self;
-}
-```
-
-### 5.4 HooksConfig
-
-```rust
-use praisonai::config::HooksConfig;
-
-pub struct HooksConfig {
-    pub enabled: bool,
-}
-
-impl HooksConfig {
-    pub fn new() -> Self;
-    pub fn enabled(self) -> Self;
-}
-```
+`config.rs` has more, such as `ExecutionConfig`, `OutputConfig` and `HooksConfig`. They mirror the Python SDK for code that reads configuration, and **an agent does not read them**. Use `.max_iterations(..)`, `.tool_timeout(..)`, `.hooks(..)` and so on.
 
 ---
 
 ## 6. API Usage Examples
 
-### 6.1 One-Liner (Simplest)
+The examples in this file and in the README are compiled by `cargo test --doc` (`documents` in `lib.rs`), except blocks marked `ignore`. See the README for tools, streaming, limits, controls, sessions and MCP.
 
-```rust
-use praisonai::Agent;
+### 6.1 One Agent
 
-// Equivalent to Python: Agent(instructions="Be helpful")
-let agent = Agent::simple("Be helpful")?;
-let response = agent.chat("Hello!").await?;
-```
-
-### 6.2 Builder Pattern (More Control)
-
-```rust
-use praisonai::Agent;
-
-let agent = Agent::new()
-    .name("assistant")
-    .instructions("You are a helpful AI assistant")
-    .model("gpt-6-luna")
-    .build()?;
-
-let response = agent.chat("What is 2+2?").await?;
-// Also available: agent.start() and agent.run() as aliases
-```
-
-### 6.3 With Tools
-
-```rust
-use praisonai::{Agent, tool};
+```rust,no_run
+use praisonai::{tool, Agent};
 
 #[tool(description = "Search the web for information")]
 async fn search(query: String) -> String {
-    format!("Results for: {}", query)
+    format!("Results for: {query}")
 }
 
-let agent = Agent::new()
-    .instructions("Use search to help users find information")
-    .tool(search)
-    .build()?;
+# async fn demo() -> praisonai::Result<()> {
+let simple = Agent::simple("Be helpful")?;
+println!("{}", simple.chat("Hello!").await?);
 
-let response = agent.chat("Find info about Rust").await?;
+let agent = Agent::new()
+    .name("assistant")
+    .instructions("Use search to help users find information")
+    .model("gpt-6-luna")
+    .tool(SearchTool::new()) // generated by the macro from `search`
+    .build()?;
+println!("{}", agent.chat("Find info about Rust").await?);
+# Ok(())
+# }
 ```
 
-### 6.4 Multi-Agent Team
+### 6.2 Team and Flow
 
-```rust
-use praisonai::{Agent, AgentTeam, Process};
+```rust,no_run
+use praisonai::workflows::FlowStep;
+use praisonai::{Agent, AgentFlow, AgentTeam, Parallel, Process, Repeat, Route};
+use std::sync::Arc;
 
-// Build team with builder pattern
+# async fn demo() -> praisonai::Result<()> {
 let team = AgentTeam::new()
     .agent(Agent::simple("Research topics thoroughly")?)
     .agent(Agent::simple("Write engaging content")?)
-    .agent(Agent::simple("Edit for clarity")?)
-    .process(Process::Sequential)  // or Parallel, Hierarchical
+    .process(Process::Sequential) // or Parallel, or Hierarchical with .manager(..)
     .build();
-
-let result = team.start("Write about AI safety").await?;
-```
-
-### 6.5 Workflow Patterns (AgentFlow)
-
-```rust
-use praisonai::{Agent, AgentFlow, FlowStep, Route, Parallel, Repeat};
-use std::sync::Arc;
+println!("{}", team.start("Write about AI safety").await?);
 
 let agent = Arc::new(Agent::simple("Be helpful")?);
-
-// Simple agent step
-let result = AgentFlow::new()
-    .agent(Agent::simple("Process the input")?)
-    .run("Hello").await?;
-
-// Route based on condition
 let flow = AgentFlow::new()
+    .agent(Agent::simple("Process the input")?)
     .step(FlowStep::Route(Route {
         condition: Box::new(|input| input.contains("urgent")),
         if_true: Arc::clone(&agent),
-        if_false: None,
-    }));
-
-// Parallel execution
-let flow = AgentFlow::new()
+        if_false: None, // passes the input on
+    }))
     .step(FlowStep::Parallel(Parallel {
-        agents: vec![agent1, agent2, agent3],
-    }));
-
-// Repeat N times
-let flow = AgentFlow::new()
-    .step(FlowStep::Repeat(Repeat {
-        agent: Arc::clone(&agent),
-        times: 3,
-    }));
-
-let result = flow.run("Input prompt").await?;
+        agents: vec![Arc::clone(&agent), Arc::clone(&agent)],
+    }))
+    .step(FlowStep::Repeat(Repeat { agent, times: 3 }));
+println!("{}", flow.run("Input prompt").await?);
+# Ok(())
+# }
 ```
 
-### 6.6 Progressive Disclosure Summary
+### 6.3 Progressive Disclosure Summary
 
 | Level | Code | Use Case |
 |-------|------|----------|
 | **Simplest** | `Agent::simple("instructions")?` | Quick prototyping |
 | **Basic** | `Agent::new().instructions(...).build()?` | Most apps |
-| **With Tools** | `Agent::new()...tool(fn).build()?` | Tool-using agents |
+| **With Tools** | `Agent::new()...tool(SearchTool::new()).build()?` | Tool-using agents |
 | **Team** | `AgentTeam::new().agent(...).build()` | Multi-agent |
 | **Flows** | `AgentFlow::new().step(...)` | Complex patterns |
 
@@ -624,9 +501,17 @@ praisonai-rust run workflow.yaml
 # Single prompt
 praisonai-rust "What is 2+2?"
 
-# With specific model
+# With specific model (before or after the subcommand)
 praisonai-rust --model gpt-6-luna "Explain quantum computing"
+
+# Only JSON that matches a schema on stdout, or exit code 1
+praisonai-rust --output-schema city.json "The largest city of Japan"
+
+# Jobs server
+praisonai-rust jobs --help
 ```
+
+Answers go to stdout; prompts, logs, warnings and errors go to stderr. `println!` and `eprintln!` panic on a closed pipe, so use `output.rs`. Exit codes: 0 success, 1 failure, 2 wrong usage, 130 after Ctrl-C.
 
 ### 7.2 CLI Commands Structure
 
@@ -635,6 +520,7 @@ praisonai-rust --model gpt-6-luna "Explain quantum computing"
 | `chat` | `commands/chat.rs` | Interactive chat session |
 | `run` | `commands/run.rs` | Run workflow from YAML |
 | `prompt` | `commands/prompt.rs` | Single prompt execution |
+| `jobs` | `commands/jobs.rs` | Submit and manage runs on a Jobs server |
 
 ### 7.3 YAML Workflow Format
 
@@ -644,20 +530,23 @@ agents:
   - name: researcher
     role: Research Assistant
     instructions: Find accurate information
-    tools:
-      - web_search
   - name: writer
     role: Content Writer
     instructions: Write clear, engaging content
 
-workflow:
-  - step: research
+steps:
+  - name: research
     agent: researcher
-    task: Research the topic
-  - step: write
+    action: Research the Rust borrow checker
+  - name: write
     agent: writer
-    task: Write article based on research
+    action: Write an article based on the research
 ```
+
+- Steps run in order; each gets the output of the one before. With `process: parallel` they run together and do not see each other.
+- `workflow`, `step` and `task` are accepted for `steps`, `name` and `action` of a step. Agents may have a `model`; the default is `--model`.
+- Without steps, every agent runs once.
+- Errors, reported before any model call: unknown keys, agents and process values, agents defined twice, `tools` (the CLI has none to offer) and `process: hierarchical` (the file cannot name a manager).
 
 ---
 
@@ -665,36 +554,33 @@ workflow:
 
 ### 8.1 Custom Tools
 
+Use `#[tool]` where possible. Return a `Result` if the tool can fail. By hand:
+
 ```rust
-// Using #[tool] macro (recommended)
-use praisonai::tool;
+use praisonai::{async_trait, Error, Result, Tool};
+use serde_json::{json, Value};
 
-#[tool(description = "Calculate mathematical expressions")]
-async fn calculate(expression: String) -> String {
-    // Implementation
-    format!("Result: {}", expression)
-}
-
-// Manual implementation
-use praisonai::tools::{Tool, ToolResult};
-use async_trait::async_trait;
-
-struct MyTool;
+struct Echo;
 
 #[async_trait]
-impl Tool for MyTool {
-    fn name(&self) -> &str { "my_tool" }
-    fn description(&self) -> &str { "Does something useful" }
-    fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+impl Tool for Echo {
+    fn name(&self) -> &str {
+        "echo"
+    }
+    fn description(&self) -> &str {
+        "Returns its input"
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
             "type": "object",
-            "properties": {
-                "input": { "type": "string" }
-            }
+            "properties": { "input": { "type": "string" } },
+            "required": ["input"]
         })
     }
-    async fn execute(&self, args: serde_json::Value) -> Result<Value> {
-        Ok(serde_json::json!("Result"))
+    async fn execute(&self, args: Value) -> Result<Value> {
+        // A value is always reported to the model as a success, so fail with `Err`.
+        let input = args["input"].as_str().ok_or_else(|| Error::tool("`input` is missing"))?;
+        Ok(json!(input))
     }
 }
 ```
@@ -702,55 +588,67 @@ impl Tool for MyTool {
 ### 8.2 Custom LLM Providers
 
 ```rust
-use praisonai::llm::{LlmProvider, Message, LlmResponse, ToolDefinition};
-use async_trait::async_trait;
+use praisonai::{async_trait, LlmProvider, LlmResponse, Message, Result, ToolDefinition};
 
-struct MyProvider {
-    api_key: String,
-    model: String,
-}
+struct MyProvider;
 
 #[async_trait]
 impl LlmProvider for MyProvider {
     fn model(&self) -> &str {
-        &self.model
+        "my-model"
     }
-    
     async fn chat(
         &self,
         messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
+        _tools: Option<&[ToolDefinition]>,
     ) -> Result<LlmResponse> {
-        // Call your LLM API
-        todo!()
+        // Call the API here. Return `LlmFailure` for failures, so that callers can react.
+        Ok(LlmResponse {
+            content: format!("{} messages received", messages.len()),
+            tool_calls: Vec::new(),
+            finish_reason: Some("stop".to_string()),
+            usage: None,
+            ..Default::default()
+        })
     }
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>> {
+        let text = self.chat(messages, tools).await?.content;
+        Ok(Box::new(futures::stream::iter([Ok(text)])))
+    }
+    // Override `chat_events` too if the API can stream; agents use that one.
 }
 ```
 
 ### 8.3 Custom Memory Adapters
 
 ```rust
-use praisonai::memory::{MemoryAdapter, Message};
-use async_trait::async_trait;
+use praisonai::{async_trait, MemoryAdapter, Message, Result};
 
-struct RedisMemory {
-    client: redis::Client,
-}
+#[derive(Default)]
+struct VecMemory(Vec<Message>);
 
 #[async_trait]
-impl MemoryAdapter for RedisMemory {
-    async fn store(&mut self, message: Message) -> Result<()> {
-        // Store in Redis
-        todo!()
+impl MemoryAdapter for VecMemory {
+    async fn store_short_term(&mut self, message: Message) -> Result<()> {
+        self.0.push(message);
+        Ok(())
     }
-    async fn history(&self) -> Result<Vec<Message>> {
-        // Retrieve from Redis
-        todo!()
+    async fn search_short_term(&self, query: &str, limit: usize) -> Result<Vec<Message>> {
+        let found = self.0.iter().filter(|m| m.content.contains(query));
+        Ok(found.take(limit).cloned().collect())
     }
-    async fn clear(&mut self) -> Result<()> {
-        // Clear Redis keys
-        todo!()
+    async fn get_short_term(&self) -> Result<Vec<Message>> {
+        Ok(self.0.clone())
     }
+    async fn clear_short_term(&mut self) -> Result<()> {
+        self.0.clear();
+        Ok(())
+    }
+    // Override `store_turn` with a transaction if storing can fail halfway.
 }
 ```
 
@@ -771,42 +669,13 @@ impl MemoryAdapter for RedisMemory {
 
 ### 9.2 Error Handling
 
-```rust
-// Use thiserror for library error types
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("Agent error: {0}")]
-    Agent(String),
-    
-    #[error("LLM error: {0}")]
-    Llm(String),
-    
-    #[error("Tool error: {0}")]
-    Tool(String),
-    
-    #[error("Configuration error: {0}")]
-    Config(String),
-    
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
-    
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
-}
-
-// Use anyhow for application code
-use anyhow::{Context, Result};
-
-fn load_config() -> Result<Config> {
-    let content = fs::read_to_string("config.yaml")
-        .context("Failed to read config file")?;
-    Ok(serde_yaml::from_str(&content)?)
-}
-```
+- Library: return `crate::error::Error` (thiserror). Add a typed variant only if callers must tell it apart. Never return an invented result; use `Error::unsupported("...what to use instead")`.
+- Library code does not panic on input: no `unwrap`, `expect` or indexing on external data.
+- Applications and the CLI: `anyhow` with context that names the file, step or setting.
 
 ### 9.3 Naming Conventions
 
-```rust
+```rust,ignore
 // Structs: PascalCase
 pub struct AgentBuilder { }
 pub struct ToolRegistry { }
@@ -850,6 +719,9 @@ cargo test -p praisonai
 cargo test -p praisonai-derive
 cargo test -p praisonai-cli
 
+# Only the documentation examples, README and this file included
+cargo test -p praisonai --doc
+
 # With output
 cargo test -- --nocapture
 
@@ -859,49 +731,35 @@ cargo test test_agent_builder
 
 ### 10.2 Test Structure
 
-```
+```text
 praisonai/src/<module>/mod.rs     # Inline tests with #[cfg(test)], next to the code
 praisonai/src/config.rs           # Inline tests
-praisonai/tests/integration_tests.rs   # Integration tests
+praisonai/tests/*.rs                   # Integration tests, one binary per topic
+praisonai-cli/tests/*.rs               # Run the built binary against local servers
 praisonai/examples/real_agent_test.rs  # Real LLM run (needs OPENAI_API_KEY)
 ```
 
-CI runs `cargo test --workspace` on every PR that touches `src/praisonai-rust/` (`.github/workflows/praisonai-rust-tests.yml`). It does not run `cargo fmt --check` or `cargo clippy`; run those locally before every PR.
+CI runs `cargo test --workspace` on Linux, macOS and Windows, and `cargo clippy -- -D warnings` for `praisonai-cli` and `praisonai-derive`, on every PR that touches `src/praisonai-rust/` (`.github/workflows/praisonai-rust-tests.yml`). `praisonai` still has Clippy warnings, so check there that you add none. CI does not run `cargo fmt --check`, because some files are not formatted; do not reformat them along with other changes.
 
 ### 10.3 Example Test
 
+Tests never call a real model. Inject `MockLlmProvider` (first in, first out), or use a server on 127.0.0.1.
+
 ```rust
-#[cfg(test)]
-mod tests {
-    use super::*;
+use praisonai::{Agent, MockLlmProvider, Role};
+use std::sync::Arc;
 
-    #[test]
-    fn test_agent_builder_defaults() {
-        let agent = Agent::new().build().unwrap();
-        assert_eq!(agent.name(), "Agent");
-        assert_eq!(agent.model(), "gpt-6-luna");
-    }
+#[tokio::main] // `#[tokio::test]` in a test
+async fn main() -> praisonai::Result<()> {
+    let model = Arc::new(MockLlmProvider::new());
+    model.add_response("4");
+    let agent = Agent::new().llm_provider(model.clone()).build()?;
 
-    #[tokio::test]
-    async fn test_agent_chat() {
-        let agent = Agent::new()
-            .instructions("Be helpful")
-            .build()
-            .unwrap();
-        // Mock the LLM provider for testing
-    }
-    
-    #[test]
-    fn test_memory_config_builder() {
-        let config = MemoryConfig::new()
-            .with_long_term()
-            .provider("chroma")
-            .max_messages(50);
-        
-        assert!(config.use_long_term);
-        assert_eq!(config.provider, "chroma");
-        assert_eq!(config.max_messages, 50);
-    }
+    assert_eq!(agent.chat("What is 2+2?").await?, "4");
+    // What the model was sent: the instructions and the question.
+    assert_eq!(model.requests()[0][0].role, Role::System);
+    assert_eq!(agent.history().await?.len(), 2);
+    Ok(())
 }
 ```
 
@@ -944,7 +802,9 @@ cargo publish -p praisonai-cli
 
 ### 11.3 Version Bumping
 
-The version lives once, in `[workspace.package]` of the workspace `Cargo.toml`; the three crates use `version.workspace = true`. When releasing, bump it there and update the version of the `praisonai` and `praisonai-derive` dependencies wherever a crate names them.
+The version lives once, in `[workspace.package]` of the workspace `Cargo.toml`; the three crates use `version.workspace = true`. When releasing, bump it there and update the version of the `praisonai` and `praisonai-derive` dependencies wherever a crate names them, and in the README.
+
+Code generated by `#[tool]` calls into `praisonai::tools::macro_support`. If that interface changes, bump the minor version (while below 1.0): Cargo would otherwise pair an older `praisonai` with the newer macro, and user code would not compile.
 
 ---
 
@@ -952,18 +812,20 @@ The version lives once, in `[workspace.package]` of the workspace `Cargo.toml`; 
 
 Every feature implemented must have a corresponding CLI representation:
 
-```rust
+```rust,ignore
 // Pattern: If you add an API, add a CLI command
 // Feature: Agent memory
 // API: agent.clear_memory().await?
-// CLI: praisonai-rust memory clear --session <id>
+// CLI: /clear in `praisonai-rust chat`
 ```
 
 | Feature | API | CLI Equivalent |
 |---------|-----|----------------|
 | Chat | `agent.chat(prompt)` | `praisonai-rust chat` |
 | Run workflow | `team.start(task)` | `praisonai-rust run workflow.yaml` |
-| Single prompt | `agent.run(task)` | `praisonai-rust "prompt"` |
+| Single prompt | `agent.execute_stream(prompt)` | `praisonai-rust "prompt"` |
+| Structured output | `.output_schema(schema)` | `praisonai-rust --output-schema file.json "prompt"` |
+| Jobs | `JobsClient` | `praisonai-rust jobs` |
 
 ---
 
@@ -972,8 +834,8 @@ Every feature implemented must have a corresponding CLI representation:
 For every feature/change, verify:
 
 - [ ] **Tests pass**: `cargo test`
-- [ ] **Clippy clean**: `cargo clippy -- -D warnings`
-- [ ] **Formatted**: `cargo fmt --check`
+- [ ] **Clippy**: no new warnings (`cargo clippy --workspace --all-targets`)
+- [ ] **Formatted**: the lines you changed; not `cargo fmt --all`, which would reformat unrelated files
 - [ ] **No heavy imports in core**: Check `praisonai/src/lib.rs`
 - [ ] **Async-safe**: No blocking operations in async code
 - [ ] **Multi-agent safe**: Thread-safe with `Send + Sync` bounds
@@ -988,24 +850,27 @@ For every feature/change, verify:
 
 All public APIs must have doc comments with:
 - Description
-- Example (runnable with `cargo test --doc`)
+- Example (`rust` or `rust,no_run`, checked by `cargo test --doc`)
 - Errors section if fallible
 
-```rust
+```rust,ignore
 /// Creates an agent with the given instructions.
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust,no_run
 /// use praisonai::Agent;
 ///
+/// # async fn demo() -> praisonai::Result<()> {
 /// let agent = Agent::simple("Be helpful")?;
 /// let response = agent.chat("Hello").await?;
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// # Errors
 ///
-/// Returns error if LLM provider is unavailable.
+/// `Error::Config` for settings that cannot work. The model is not contacted.
 pub fn simple(instructions: impl Into<String>) -> Result<Self>
 ```
 
@@ -1027,7 +892,7 @@ graph LR
 
 Documentation should make users feel: *"With just a few lines of code, I can do this!"*
 
-```rust
+```rust,ignore
 // 3 lines to chat with AI
 let agent = Agent::simple("Be helpful")?;
 let response = agent.chat("Hello").await?;
@@ -1051,14 +916,14 @@ Design features so that:
 
 ## 16. Quick Reference
 
-### 12.1 Core Imports
+### 16.1 Core Imports
 
 ```rust
 // Most common
-use praisonai::{Agent, AgentTeam, tool};
+use praisonai::{tool, Agent, AgentEvent, AgentTeam, RunOutput};
 
 // Configuration
-use praisonai::config::{MemoryConfig, OutputConfig, ExecutionConfig, HooksConfig};
+use praisonai::{ContextConfig, LlmConfig, MemoryConfig};
 
 // Workflows
 use praisonai::workflows::{AgentFlow, Route, Parallel, Loop, Repeat, Process, StepResult, WorkflowContext};
@@ -1067,35 +932,41 @@ use praisonai::workflows::{AgentFlow, Route, Parallel, Loop, Repeat, Process, St
 use praisonai::tools::{Tool, ToolRegistry, ToolResult, ToolDefinition};
 
 // LLM
-use praisonai::llm::{LlmProvider, LlmConfig, Message, Role, LlmResponse};
+use praisonai::llm::{AnthropicProvider, GeminiProvider, LlmProvider, LlmResponse, Message, MockLlmProvider, OpenAiProvider, Role};
 
 // Memory
 use praisonai::memory::{Memory, MemoryAdapter, ConversationHistory};
 
 // Errors
-use praisonai::error::{Error, Result};
+use praisonai::error::{Error, LlmErrorKind, Result};
 
-// Prelude (all common types)
-use praisonai::prelude::*;
 ```
 
-### 12.2 File Locations
+`praisonai::prelude::*` has the common types.
+
+### 16.2 File Locations
 
 | What | Where |
 |------|-------|
 | Agent struct | `praisonai/src/agent/mod.rs` |
 | AgentBuilder | `praisonai/src/agent/builder.rs` |
+| Agent loop | `praisonai/src/agent/run.rs` |
+| Hooks, guardrails, approval in the loop | `praisonai/src/agent/controls.rs` |
 | Tool trait | `praisonai/src/tools/mod.rs` |
 | ToolRegistry | `praisonai/src/tools/mod.rs` |
 | #[tool] macro | `praisonai-derive/src/lib.rs` |
 | LlmProvider | `praisonai/src/llm/mod.rs` |
-| OpenAiProvider | `praisonai/src/llm/mod.rs` |
+| OpenAiProvider | `praisonai/src/llm/openai.rs` |
+| AnthropicProvider | `praisonai/src/llm/anthropic.rs`, its schema rules in `anthropic/schema.rs` |
+| GeminiProvider | `praisonai/src/llm/gemini.rs` |
+| Provider for a model name | `praisonai/src/llm/route.rs` |
 | AgentTeam | `praisonai/src/workflows/mod.rs` |
 | AgentFlow | `praisonai/src/workflows/mod.rs` |
 | MemoryConfig | `praisonai/src/config.rs` |
 | Error types | `praisonai/src/error.rs` |
 | CLI main | `praisonai-cli/src/main.rs` |
 | CLI commands | `praisonai-cli/src/commands/` |
+| CLI output | `praisonai-cli/src/output.rs` |
 
 ---
 
@@ -1103,25 +974,16 @@ use praisonai::prelude::*;
 
 Current implementation status tracked in `FEATURE_PARITY_TRACKER.json`.
 
-| Feature | Status | Notes |
-|---------|--------|-------|
-| Agent (basic) | ✅ Complete | `Agent::new()`, `Agent::simple()` |
-| Agent.chat() | ✅ Complete | With tool call loop |
-| Agent.start() | ✅ Complete | Alias for chat |
-| Agent.run() | ✅ Complete | Alias for chat |
-| #[tool] macro | ✅ Complete | Proc-macro in derive crate |
-| ToolRegistry | ✅ Complete | Register, execute, list |
-| AgentTeam | ✅ Complete | Sequential, Parallel, Hierarchical |
-| AgentFlow | ✅ Complete | Route, Parallel, Loop, Repeat |
-| WorkflowContext | ✅ Complete | Variables, results |
-| Memory | ✅ Basic | In-memory adapter |
-| MemoryConfig | ✅ Complete | Short-term, long-term, provider |
-| ExecutionConfig | ✅ Complete | Max iterations, timeout, stream |
-| OutputConfig | ✅ Complete | Silent, verbose, json, file |
-| CLI | ✅ Complete | chat, run, prompt commands |
-| MCP Support | 🟡 Types present | `mcp/`; behaviour not verified against Python |
-| RAG/Knowledge | 🟡 Types present | `rag/`, `knowledge/`; behaviour not verified against Python |
-| Specialized Agents | 🟡 Types present | `specialized_agents.rs`; behaviour not verified against Python |
+What works is in the module table in section 3.1. Known gaps:
+
+| Feature | State |
+|---------|-------|
+| Long-term memory | No backend. `build` refuses `with_long_term()` |
+| Structured output | JSON schemas of the keywords listed at `OutputSchema`; none are derived from Rust types |
+| Image input in messages | Not implemented; `VisionAgent` has its own calls |
+| Video, deep research, realtime voice, running code | `Error::Unsupported` |
+| Bots, gateway, sandbox | Traits only |
+| CLI tools | None; `tools` in a workflow file is an error |
 
 `PARITY.md` (generated) reports 66.3% parity, 146 gaps. It measures only whether a symbol of the same name is exported, not whether it works: an exported item that returns "not yet implemented" still counts. Do not mark a feature ✅ Complete here without a test that runs it.
 
@@ -1131,26 +993,24 @@ Current implementation status tracked in `FEATURE_PARITY_TRACKER.json`.
 
 | Variable | Purpose | Default |
 |----------|---------|---------|
-| `OPENAI_API_KEY` | OpenAI API authentication | Required |
+| `OPENAI_API_KEY` | API key; also sent to a custom base URL, unless `api_key` is set (an empty one sends none) | Needed for OpenAI itself |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` | The same for `AnthropicProvider`, which reads no `OPENAI_` variable | Needed for Anthropic itself |
 | `OPENAI_BASE_URL` | OpenAI-compatible API base URL (falls back to legacy `OPENAI_API_BASE`, then `https://api.openai.com/v1`); an explicit `base_url` wins | - |
-| `RUST_LOG` | Tracing log filter | - |
+| `GOOGLE_API_KEY`, `GEMINI_API_KEY` | API key for `GeminiProvider`; the first one set wins | Needed for Google itself |
+| `PRAISONAI_EMBEDDING_MODEL` | Embedding model, unless set in code | - |
+| `PRAISONAI_PLUGINS` | Plugins switch of the config loader in `parity/` | - |
+| `PRAISONAI_JOBS_API_KEY` | CLI only: key for `jobs` | - |
+| `RUST_LOG` | CLI log filter; logs go to stderr | `warn`, or debug for this project with `-v` |
 
-The model is set in code or with the CLI `--model` flag. The crate reads no `PRAISONAI_*` environment variable.
+The model is set in code or with the CLI `--model` flag.
 
 ---
 
 ## 19. Performance Optimizations
 
-The Rust SDK includes several performance optimizations:
+The release profile of the workspace (used for the CLI) optimises for size and speed: `lto = true`, `codegen-units = 1`, `strip = true`.
 
-```toml
-# Cargo.toml release profile
-[profile.release]
-lto = true           # Link-time optimization
-codegen-units = 1    # Single codegen unit for better optimization
-strip = true         # Strip debug symbols
-panic = "abort"      # Abort on panic (smaller binary)
-```
+Panics unwind. `panic = "abort"` would make the binary about 10% smaller, but then one panicking tool or hook ends the process instead of being reported to the model. Library users choose their own profile; Cargo ignores those of dependencies.
 
 ---
 

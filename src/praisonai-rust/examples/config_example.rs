@@ -1,68 +1,43 @@
 //! Configuration options example
 //!
+//! Shows the settings an agent uses. Builds the agent without calling a model.
+//!
 //! Run with: cargo run -p praisonai --example config_example
 
-use praisonai::{Agent, ExecutionConfig, MemoryConfig, OutputConfig};
+use std::time::Duration;
+
+use praisonai::{Agent, LlmConfig, MemoryConfig};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    println!("=== PraisonAI Configuration Examples ===\n");
-
-    // 1. Output Configuration
-    println!("1. Output Configuration:");
-    let output_silent = OutputConfig::new().silent();
-    let output_verbose = OutputConfig::new().verbose();
-    let output_json = OutputConfig::new().json().file("output.json");
-
-    println!("   - Silent mode: {}", output_silent.mode);
-    println!("   - Verbose mode: {}", output_verbose.mode);
-    println!(
-        "   - JSON mode: {}, file: {:?}",
-        output_json.mode, output_json.file
-    );
-
-    // 2. Execution Configuration
-    println!("\n2. Execution Configuration:");
-    let exec_config = ExecutionConfig::new()
-        .max_iterations(5)
-        .timeout(60)
-        .no_stream();
-
-    println!("   - Max iterations: {}", exec_config.max_iterations);
-    println!("   - Timeout: {} seconds", exec_config.timeout_secs);
-    println!("   - Streaming: {}", exec_config.stream);
-
-    // 3. Memory Configuration
-    println!("\n3. Memory Configuration:");
-    let mem_config = MemoryConfig::new()
-        .with_long_term()
-        .provider("sqlite")
-        .max_messages(100);
-
-    println!("   - Short-term: {}", mem_config.use_short_term);
-    println!("   - Long-term: {}", mem_config.use_long_term);
-    println!("   - Provider: {}", mem_config.provider);
-    println!("   - Max messages: {}", mem_config.max_messages);
-
-    // 4. Agent with all configurations
-    println!("\n4. Creating Agent with Custom Config:");
     let agent = Agent::new()
         .name("configured-agent")
         .instructions("You are a configured assistant.")
-        .model("gpt-6-luna")
-        .temperature(0.5)
-        .max_tokens(1000)
+        // The model and how to reach it
+        .llm_config(
+            LlmConfig::new("gpt-6-luna")
+                .temperature(0.5)
+                .max_tokens(1000)
+                .timeout(Duration::from_secs(60))
+                .max_retries(3),
+        )
+        // One run
         .max_iterations(3)
-        .verbose(true)
+        .max_parallel_tools(2)
+        .tool_timeout(Duration::from_secs(20))
+        // `execute_stream` gets each reply in one piece
         .stream(false)
+        // The conversation
         .memory_config(MemoryConfig::new().max_messages(20))
         .build()?;
 
-    println!("   - Name: {}", agent.name());
-    println!("   - Model: {}", agent.model());
-    println!("   - Agent ID: {}", agent.id());
+    println!("Name: {}", agent.name());
+    println!("Model: {}", agent.model());
+    println!("Agent ID: {}", agent.id());
 
-    println!("\n=== All configurations demonstrated successfully! ===");
+    // Settings that cannot work are refused here, not at the first model call.
+    let error = Agent::new().max_iterations(0).build().unwrap_err();
+    println!("Refused: {error}");
 
     Ok(())
 }

@@ -167,6 +167,54 @@ def truncate_context(
     return truncated + suffix
 
 
+def search_knowledge(
+    knowledge: Any,
+    query: str,
+    *,
+    top_k: int,
+    min_score: float = 0.0,
+    **scope: Any,
+) -> List[ResultItem]:
+    """
+    Search ``knowledge`` within the caller's scope and limits.
+
+    The one place that turns a retrieval request into a store search, so every
+    path applies the same scope (user_id, agent_id, run_id), filters and limits.
+
+    Args:
+        knowledge: Knowledge instance to search
+        query: Search query
+        top_k: Maximum number of results, sent to the store as ``limit``
+        min_score: Drop results scored below this (0 keeps everything)
+        **scope: Scope ids, filters and backend options; None values are not sent
+
+    Returns:
+        List of search results (dicts or SearchResultItem objects)
+    """
+    options = {"limit": top_k, **{k: v for k, v in scope.items() if v is not None}}
+    while True:
+        try:
+            results = knowledge.search(query=query, **options)
+            break
+        except TypeError as e:
+            # A custom store may lack these; the scope ids are never dropped here.
+            extra = [k for k in ("limit", "rerank") if k in options and f"unexpected keyword argument '{k}'" in str(e)]
+            if not extra:
+                raise
+            del options[extra[0]]
+    if isinstance(results, dict):
+        results = results.get("results")
+    elif isinstance(getattr(results, "results", None), list):
+        results = results.results
+    if not results:
+        return []
+    if not isinstance(results, (list, tuple)):
+        results = [{"text": str(results), "metadata": {}}]
+    if min_score > 0:
+        results = [r for r in results if (_extract_value(r, "score") or 0) >= min_score]
+    return list(results[:top_k])
+
+
 def build_context(
     results: List[ResultItem],
     max_tokens: int = 4000,

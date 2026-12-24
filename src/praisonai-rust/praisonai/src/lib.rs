@@ -4,22 +4,22 @@
 //!
 //! # Quick Start
 //!
-//! ```rust,ignore
-//! use praisonai::{Agent, tool};
+//! ```rust,no_run
+//! use praisonai::{tool, Agent};
 //!
 //! #[tool(description = "Search the web")]
 //! async fn search(query: String) -> String {
-//!     format!("Results for: {}", query)
+//!     format!("Results for: {query}")
 //! }
 //!
 //! #[tokio::main]
-//! async fn main() -> anyhow::Result<()> {
+//! async fn main() -> praisonai::Result<()> {
 //!     let agent = Agent::new()
 //!         .instructions("You are a helpful assistant")
-//!         .build();
-//!     
-//!     let response = agent.chat("Hello!").await?;
-//!     println!("{}", response);
+//!         .tool(SearchTool::new())
+//!         .build()?;
+//!
+//!     println!("{}", agent.chat("Hello!").await?);
 //!     Ok(())
 //! }
 //! ```
@@ -44,6 +44,7 @@
 
 pub mod agent;
 pub mod agents;
+mod blocking;
 pub mod bots;
 pub mod bus;
 pub mod conditions;
@@ -54,6 +55,7 @@ pub mod embedding;
 pub mod error;
 pub mod eval;
 pub mod failover;
+mod fsutil;
 pub mod gateway;
 pub mod guardrails;
 pub mod handoff;
@@ -73,7 +75,9 @@ pub mod sandbox;
 pub mod session;
 pub mod skills;
 pub mod specialized_agents;
+mod sse;
 pub mod streaming;
+mod sync;
 pub mod task;
 pub mod telemetry;
 pub mod thinking;
@@ -85,7 +89,10 @@ pub mod workflows;
 pub mod parity;
 
 // Re-export core types for simple API
-pub use agent::{Agent, AgentBuilder, AgentConfig};
+pub use agent::{
+    delegation_chain, Agent, AgentBuilder, AgentConfig, AgentEvent, AgentEventStream, AgentTool,
+    RunOutput, ToolCallRecord,
+};
 pub use config::{
     // Feature configs
     AutonomyConfig,
@@ -114,10 +121,14 @@ pub use config::{
     WebConfig,
     WebSearchProvider,
 };
-pub use error::{Error, Result};
-pub use hooks::{HookDecision, HookEvent, HookInput, HookRegistry, HookResult, HookRunner};
+pub use error::{AgentFailure, Error, LlmErrorKind, LlmFailure, Result};
+pub use hooks::{
+    Hook, HookDecision, HookEvent, HookInput, HookOutcome, HookRegistry, HookResult, HookRunner,
+};
 pub use llm::{
-    LlmConfig, LlmProvider, LlmResponse, Message, MockLlmProvider, Role, ToolCall, Usage,
+    AnthropicProvider, GeminiProvider, LlmConfig, LlmEvent, LlmEventStream, LlmProvider,
+    LlmRequest, LlmResponse, Message, MockLlmProvider, OpenAiProvider, OpenAiResponsesProvider,
+    OutputSchema, Role, ToolCall, Usage,
 };
 pub use memory::{ConversationHistory, Memory, MemoryAdapter};
 pub use session::{
@@ -125,15 +136,16 @@ pub use session::{
     SessionStore,
 };
 pub use task::{OnError, Task, TaskBuilder, TaskConfig, TaskOutput, TaskStatus, TaskType};
-pub use tools::{Tool, ToolRegistry, ToolResult};
+pub use tools::{validate_tool_name, FunctionTool, Tool, ToolDefinition, ToolRegistry, ToolResult};
 pub use workflows::{
     AgentFlow, AgentTeam, Loop, Parallel, Process, Repeat, Route, StepResult, WorkflowContext,
+    WorkflowRun,
 };
 
 // Handoff system
 pub use handoff::{
-    ContextPolicy, Handoff, HandoffChain, HandoffConfig, HandoffFilters, HandoffInputData,
-    HandoffResult,
+    BoundHandoff, ContextPolicy, Handoff, HandoffChain, HandoffConfig, HandoffFilters, HandoffInputData,
+    HandoffResult, HandoffTool,
 };
 
 // Context management
@@ -144,7 +156,7 @@ pub use context::{
 
 // Plugin system
 pub use plugins::{
-    FunctionPlugin, Plugin, PluginHook, PluginInfo, PluginManager, PluginType,
+    connect_plugins, FunctionPlugin, Plugin, PluginHook, PluginInfo, PluginManager, PluginType,
 };
 
 // Event bus
@@ -164,13 +176,14 @@ pub use agents::{
 pub use rag::{
     build_context, deduplicate_chunks, estimate_tokens, get_model_context_window, truncate_context,
     Citation, CitationsMode, ContextChunk, ContextPack, RAGBuilder, RAGConfig, RAGResult,
-    RetrievalConfig, RetrievalResult, RetrievalStrategy, TokenBudget, RAG,
+    RetrievalConfig, RetrievalResult, RetrievalStrategy, TokenBudget, NO_CONTEXT_ANSWER, RAG,
 };
 
 // MCP integration
 pub use mcp::{
     ConnectionStatus, MCPBuilder, MCPCall, MCPCallResult, MCPConfig, MCPContent, MCPPrompt,
-    MCPResource, MCPServer, MCPTool, SecurityConfig, TransportConfig, TransportType, MCP,
+    MCPRemoteTool, MCPResource, MCPServer, MCPTool, SecurityConfig, TransportConfig,
+    TransportType, MCP,
 };
 
 // Protocol system
@@ -193,7 +206,7 @@ pub use knowledge::{
 
 // Streaming system
 pub use streaming::{
-    AsyncStreamCallback, StreamCallback, StreamCollector, StreamEvent, StreamEventType,
+    AsyncStreamCallback, StreamCallback, StreamCollector, StreamConverter, StreamEvent, StreamEventType,
     StreamHandler, StreamMetrics, ToolCallData,
 };
 
@@ -201,7 +214,7 @@ pub use streaming::{
 pub use guardrails::{
     AsyncGuardrail, BlocklistGuardrail, FunctionGuardrail, Guardrail, GuardrailAction as GuardrailsAction,
     GuardrailChain, GuardrailConfig as GuardrailsConfig, GuardrailResult as GuardrailsResult,
-    LengthGuardrail, PatternGuardrail,
+    GuardrailVerdict, LengthGuardrail, LlmGuardrail, PatternGuardrail,
 };
 
 // Thinking system
@@ -247,7 +260,7 @@ pub use policy::{
 
 // Trace system
 pub use trace::{
-    ConsoleExporter, ContextEvent, ContextEventType, ContextListSink, ContextNoOpSink,
+    AgentRunRecorder, ConsoleExporter, ContextEvent, ContextEventType, ContextListSink, ContextNoOpSink,
     ContextTraceEmitter, ContextTraceSinkProtocol, JsonFileExporter, Span, SpanEvent, SpanKind,
     SpanStatus, TraceContext, TraceExporter, Tracer,
 };
@@ -255,12 +268,12 @@ pub use trace::{
 // Embedding system
 pub use embedding::{
     cosine_similarity, get_dimensions, EmbeddingAgent, EmbeddingAgentBuilder, EmbeddingConfig,
-    EmbeddingResult, EmbeddingUsage, SimilarityResult,
+    EmbeddingProvider, EmbeddingResult, EmbeddingUsage, SimilarityResult,
 };
 
 // Failover system
 pub use failover::{
-    AuthProfile, FailoverConfig, FailoverManager, FailoverStatus, ProviderStatus,
+    AuthProfile, FailoverConfig, FailoverManager, FailoverProvider, FailoverStatus, ProviderStatus,
 };
 
 // Gateway system
@@ -277,7 +290,7 @@ pub use sandbox::{
 
 // Conditions system
 pub use conditions::{
-    evaluate_condition, ClosureCondition, ConditionProtocol, DictCondition, ExpressionCondition,
+    evaluate_condition, try_evaluate_condition, ClosureCondition, ConditionProtocol, DictCondition, ExpressionCondition,
     If, RoutingConditionProtocol,
 };
 
@@ -295,7 +308,8 @@ pub use context::{
 // Display system
 pub use display::{
     // Types
-    ApprovalDecision, ColorPalette, DisplayEvent, DisplayType, RiskLevel,
+    ApprovalDecision, ApprovalGate, ApprovalRequest, Approver, CallbackApprover, ColorPalette,
+    DisplayEvent, DisplayType, RiskLevel,
     // Callback types (re-exported for convenience)
     // Functions
     add_approval_callback, add_display_callback, callback_count, clean_display_content,
@@ -430,6 +444,16 @@ pub use parity::{
 
 // Re-export the tool macro from praisonai-derive
 pub use praisonai_derive::tool;
+
+// Needed to implement the async traits (`Tool`, `LlmProvider`, ...)
+pub use async_trait::async_trait;
+
+/// Compiles the examples of the README and of AGENTS.md as doc tests. Not in the
+/// published package, which does not have these files (see `build.rs`).
+#[cfg(all(doctest, in_workspace))]
+#[doc = include_str!("../../README.md")]
+#[doc = include_str!("../../AGENTS.md")]
+mod documents {}
 
 /// Prelude module for convenient imports
 pub mod prelude {

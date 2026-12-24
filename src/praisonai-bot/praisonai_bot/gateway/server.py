@@ -22,6 +22,7 @@ import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import chain
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set, Tuple, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
@@ -57,6 +58,9 @@ from praisonaiagents.gateway.protocols import (
     HealthPressure,
     evaluate_pressure,
 )
+
+# The oldest supported core does not have this event yet.
+GATEWAY_DRAINING = getattr(EventType, "GATEWAY_DRAINING", "gateway_draining")
 
 # Live deltas a full /ws client buffer may shed instead of evicting the
 # client (Issue #7727). Tool-call argument deltas stay reliable because
@@ -2654,12 +2658,15 @@ class WebSocketGateway:
                     {"error": "request_id is required"}, status_code=400,
                 )
 
+            from ..bots._approval_base import explicit_approval
+
+            approved = explicit_approval(body.get("approved", False))
             resolution = Resolution(
-                approved=bool(body.get("approved", False)),
+                approved=approved,
                 reason=str(body.get("reason", "")),
-                allow_always=bool(body.get("allow_always", False)),
-                scope_to_agent=bool(body.get("scope_to_agent", True)),
-                scope_to_args=bool(body.get("scope_to_args", False)),
+                allow_always=explicit_approval(body.get("allow_always", False)),
+                scope_to_agent=body.get("scope_to_agent", True),
+                scope_to_args=body.get("scope_to_args", False),
                 resolver=_resolve_operator_identity(request),
             )
 
@@ -3288,7 +3295,14 @@ class WebSocketGateway:
             # uvicorn's rewrite would let a caller forge the peer (#6428).
             proxy_headers=False,
         )
-        self._server = uvicorn.Server(config)
+        self._server = server = uvicorn.Server(config)
+
+        async def announce_and_shutdown(sockets: Any = None) -> None:
+            # SIGTERM and SIGINT end here without ``stop()`` (Issue #8066).
+            await self._announce_drain()
+            await uvicorn.Server.shutdown(server, sockets)
+
+        server.shutdown = announce_and_shutdown
         
         # Clear shutdown state so a stopped-then-restarted instance reports
         # ready again instead of being stuck reporting "draining".
@@ -4515,6 +4529,20 @@ class WebSocketGateway:
                 except Exception as e:
                     logger.error(f"Failed to persist timed-out session {session.session_id}: {e}")
 
+    async def _announce_drain(self) -> None:
+        """Tell connected clients the shutdown is planned, not a crash (Issue #8066)."""
+        async def announce() -> None:
+            await self.broadcast(GatewayEvent(type=GATEWAY_DRAINING, data={"reason": "shutdown"}))
+            # The sockets may close next, so let the queued frames go out first.
+            await asyncio.gather(
+                *[conn._queue.join() for conn in self._client_conns.values() if not conn._closed]
+            )
+
+        try:
+            await asyncio.wait_for(announce(), timeout=1.0)
+        except Exception as e:
+            logger.debug("Drain notice not delivered to every client: %s", e)
+
     async def stop(self, drain_timeout: float = 10.0, grace: Optional[float] = None) -> None:
         """Stop the gateway server with graceful drain.
         
@@ -4556,6 +4584,8 @@ class WebSocketGateway:
 
             sd_notify("STOPPING=1")
 
+        await self._announce_drain()
+
         # Gracefully drain active sessions before closing
         await self._drain_active_sessions(reason="shutdown", timeout=drain_timeout)
 
@@ -4569,7 +4599,7 @@ class WebSocketGateway:
         for client_id, ws in list(self._clients.items()):
             await self._teardown_client_conn(client_id)
             try:
-                await ws.close()
+                await ws.close(code=1012)  # Service Restart, as uvicorn sends on SIGTERM
             except Exception:
                 pass
         
@@ -4811,6 +4841,7 @@ class WebSocketGateway:
                     EventType.MESSAGE.value,
                     EventType.ERROR.value,
                     EventType.MESSAGE_ABORT.value,
+                    GATEWAY_DRAINING,
                 ],
             }
             
@@ -10398,7 +10429,8 @@ class WebSocketGateway:
                     from praisonaiagents.bots.admission import expand_access_groups
 
                     try:
-                        cdef[key] = expand_access_groups(cdef[key], access_groups)
+                        # [""]: the list was written but names nobody.
+                        cdef[key] = expand_access_groups(cdef[key], access_groups) or [""]
                     except ValueError as exc:
                         raise ValueError(
                             f"Gateway config validation failed ({config_path}):\n"
@@ -10643,8 +10675,8 @@ class WebSocketGateway:
         - temperature: LLM temperature (optional, uses SDK default)
         - base_url: Custom LLM endpoint URL (optional)
         - api_key: API key for LLM provider (optional)
-        - max_budget / max_execution_time: the SDK's per-agent spend (USD) and
-          per-turn time (seconds) limits (optional)
+        - max_budget / max_execution_time / max_steps: the SDK's per-agent
+          spend (USD), per-turn time (seconds) and per-turn step limits (optional)
 
         Args:
             agents_cfg: The ``agents`` section of the config.
@@ -10785,7 +10817,7 @@ class WebSocketGateway:
             # Python-built config gets the same errors.
             from praisonai_bot.bots._config_schema import AgentConfigSchema
 
-            limit_keys = ("max_budget", "max_execution_time")
+            limit_keys = ("max_budget", "max_execution_time", "max_steps")
             limits = {k: agent_def[k] for k in limit_keys if agent_def.get(k) is not None}
             if limits:
                 try:
@@ -11074,6 +11106,7 @@ class WebSocketGateway:
             channels_cfg: The ``channels`` section of gateway.yaml.
         """
         from praisonaiagents.bots import BotConfig
+        from praisonai_bot.bots._channel_access import channel_access_kwargs
 
         for channel_name, ch_cfg in channels_cfg.items():
             channel_type = ch_cfg.get("platform", channel_name).lower()
@@ -11116,16 +11149,6 @@ class WebSocketGateway:
                 logger.warning(f"Default agent '{default_agent_id}' not found for channel '{channel_name}', skipping")
                 continue
 
-            # Extract allowlist configuration from channel config  
-            _raw_allowed = ch_cfg.get("allowed_users") or []
-            if isinstance(_raw_allowed, str):
-                # Env-expanded string like "12345,67890"; split on commas.
-                _raw_allowed = [s.strip() for s in _raw_allowed.split(",") if s.strip()]
-
-            _raw_channels = ch_cfg.get("allowed_channels") or []
-            if isinstance(_raw_channels, str):
-                _raw_channels = [s.strip() for s in _raw_channels.split(",") if s.strip()]
-
             # Extract group policy setting
             group_policy = ch_cfg.get("group_policy", "mention_only")
             mention_required = (group_policy == "mention_only")
@@ -11141,23 +11164,11 @@ class WebSocketGateway:
 
             config_kwargs = dict(
                 token=token,
-                allowed_users=list(_raw_allowed),
-                allowed_channels=list(_raw_channels),
                 mention_required=mention_required,
                 group_policy=group_policy,
                 auto_approve_tools=auto_approve_tools,
             )
-
-            # Issue #2855: wire the inbound admission policy from gateway.yaml so
-            # operators can open DMs (``allow``), enable pairing (``pair``), or
-            # keep the secure default (``deny``). Without this, an empty
-            # allowlist silently drops unknown users regardless of YAML.
-            _raw_uup = ch_cfg.get("unknown_user_policy")
-            if isinstance(_raw_uup, str) and _raw_uup.strip():
-                config_kwargs["unknown_user_policy"] = _raw_uup.strip().lower()
-            _raw_owner = ch_cfg.get("owner_user_id")
-            if _raw_owner is not None and str(_raw_owner).strip():
-                config_kwargs["owner_user_id"] = str(_raw_owner).strip()
+            config_kwargs.update(channel_access_kwargs(ch_cfg))
 
             # Issue #5062: bot-to-bot inbound opt-in + loop guard. When a channel
             # accepts bot-authored messages, the core BotLoopGuard auto-breaks a
@@ -12349,12 +12360,16 @@ class WebSocketGateway:
             # dispatches its own turn (Issue #6717).
             await _handle_message(update, context)
 
-        async def _accept_inbound(update: Update):
+        async def _accept_inbound(update: Update, command: str = ""):
             from praisonai_bot.bots.telegram import process_inbound_telegram_message
 
             message = await process_inbound_telegram_message(update, bot)
             if message:
                 self._record_channel_inbound(name)
+                user_id = message.sender.user_id if message.sender else "unknown"
+                if command and not bot._command_policy.can_run(user_id, command):
+                    await update.message.reply_text(f"⛔ You are not permitted to run /{command}")
+                    return None
             return message
 
         async def _handle_message(update: Update, context: Any):
@@ -12637,7 +12652,7 @@ class WebSocketGateway:
         async def handle_status(update: Update, context: Any):
             if not update.message:
                 return
-            if not await _accept_inbound(update):
+            if not await _accept_inbound(update, "status"):
                 return
             await update.message.reply_text(bot._format_status())
 
@@ -12648,7 +12663,7 @@ class WebSocketGateway:
         async def _handle_new(update: Update, context: Any):
             if not update.message:
                 return
-            message = await _accept_inbound(update)
+            message = await _accept_inbound(update, "new")
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -12889,6 +12904,138 @@ class WebSocketGateway:
 
         return plan
 
+    def _channel_gate(
+        self, name: str, ch_cfg: Dict[str, Any]
+    ) -> Callable[[str, str], Tuple[bool, bool]]:
+        """The access check of a channel configured with ``ch_cfg`` (#7957).
+
+        Maps a run's ``(sender, chat_id)`` to ``(blocked, admitted)`` by asking
+        the functions that the platform's message handler asks. Platforms whose
+        handler has no such check admit everyone who is not on ``blocklist``.
+        """
+        from praisonaiagents.bots import BotConfig
+        from praisonai_bot.bots import _unknown_user as access
+        from praisonai_bot.bots._channel_access import (
+            channel_access_kwargs, is_sender_blocked, user_key,
+        )
+
+        bot = self._channel_bots.get(name)
+        store = getattr(bot, "_pairing_store", None) or self.pairing_store
+        # A reload can change the platform, so each config has its own rule.
+        platform = str(ch_cfg.get("platform") or name).lower()
+
+        def is_paired(user_id: str, channel_type: str) -> bool:
+            try:
+                return store.is_paired(user_id, channel_type)
+            except Exception as e:
+                logger.warning("Pairing lookup failed on channel '%s': %s", name, e)
+                return False
+
+        settings = channel_access_kwargs(ch_cfg)
+        if platform in ("telegram", "discord", "slack"):
+            # Their message handlers do not exempt the owner.
+            settings.pop("owner_user_id", None)
+        channel = SimpleNamespace(
+            config=BotConfig(**settings),
+            platform=platform,
+            _pairing_store=SimpleNamespace(is_paired=is_paired),
+        )
+        web = platform == "whatsapp" and str(ch_cfg.get("mode")).lower().strip() == "web"
+        if web:
+            channel._respond_to_all = ch_cfg.get("respond_to_all")
+            channel._allowed_groups = {g.strip() for g in ch_cfg.get("allowed_groups") or ()}
+            channel._allowed_numbers = [
+                *(ch_cfg.get("allowed_numbers") or ()), *channel.config.allowed_users
+            ]
+
+        def admits(ids: List[str], sender: str, chat_id: str) -> bool:
+            if platform == "signal":
+                group = "" if chat_id == sender else chat_id
+                return access.is_signal_sender_allowed(channel, ids, group)
+            if web:
+                chat = chat_id if "@g.us" in chat_id else ids[0]
+                sent_to = getattr(bot, "_own_messages", {}).get((sender, chat_id))
+                if sent_to == "":  # the account's chat with itself
+                    return True
+                if sent_to and not channel._respond_to_all:
+                    return False
+                return access.is_web_sender_allowed(channel, ids[0], sent_to or chat)
+            if platform == "whatsapp":
+                return access.is_open_channel_sender_allowed(channel, ids[0], ids[0])
+            if platform in ("telegram", "discord", "slack", "email", "agentmail"):
+                return access.is_sender_allowed(channel, sender, chat_id)
+            return True
+
+        def gate(sender: str, chat_id: str) -> Tuple[bool, bool]:
+            ids = [sender]
+            if platform == "signal":  # one account has a number and a UUID
+                ids = getattr(bot, "_sender_ids", {}).get(sender) or ids
+            elif platform == "whatsapp":  # Web runs carry the JID, the check takes its number
+                ids = [user_key(sender, platform) or sender]
+            if any(is_sender_blocked(channel.config, i, platform) for i in ids):
+                return True, False
+            return False, admits(ids, sender, chat_id)
+
+        return gate
+
+    def _access_revoked(
+        self, name: str, old_ch: Dict[str, Any], new_ch: Dict[str, Any]
+    ) -> Callable[[str, str], bool]:
+        """Whether a reload takes away the access of a run's ``(sender, chat_id)`` (#7957).
+
+        True when the sender is newly on ``blocklist``, or was admitted under
+        the old config and is not under the new one.
+        """
+        old_gate, new_gate = self._channel_gate(name, old_ch), self._channel_gate(name, new_ch)
+
+        def revoked(sender: str, chat_id: str) -> bool:
+            was_blocked, was_admitted = old_gate(sender, chat_id)
+            blocked, admitted = new_gate(sender, chat_id)
+            return (blocked and not was_blocked) or (was_admitted and not admitted)
+
+        return revoked
+
+    def _stop_revoked_runs(
+        self, old_cfg: Dict[str, Any], new_cfg: Dict[str, Any]
+    ) -> int:
+        """Cancel in-flight runs of users a reload just revoked (#7957).
+
+        Runs before a reload drains channels, so a drain window cannot let a
+        now-unauthorised requester's turn keep calling tools or reply. A channel
+        that is removed or disabled serves nobody, so all its runs stop. Uses
+        the same controllers as ``/stop``. Returns runs cancelled.
+        """
+        old_channels = (old_cfg or {}).get("channels") or {}
+        new_channels = (new_cfg or {}).get("channels") or {}
+        cancelled = 0
+        for name, old_ch in old_channels.items():
+            bot = self._channel_bots.get(name)
+            session = getattr(bot, "_session", None) or getattr(
+                bot, "_session_mgr", None
+            )
+            new_ch = new_channels.get(name)
+            if session is None or not isinstance(old_ch, dict) or new_ch == old_ch:
+                continue
+            try:
+                if not isinstance(new_ch, dict) or new_ch.get("enabled") is False:
+                    def revoked(sender: str, chat_id: str) -> bool:
+                        return True
+                else:
+                    revoked = self._access_revoked(name, old_ch, new_ch)
+                stopped = session.cancel_runs_where(revoked, reason="access_revoked")
+            except Exception as e:
+                logger.warning(
+                    "Failed to stop revoked runs on channel '%s': %s", name, e
+                )
+                continue
+            if stopped:
+                cancelled += stopped
+                logger.info(
+                    "Stopped %d in-flight run(s) on channel '%s': access revoked",
+                    stopped, name,
+                )
+        return cancelled
+
     def apply_hot_reload(
         self, paths: Set[str], new_config: Dict[str, Any]
     ) -> None:
@@ -13062,6 +13209,7 @@ class WebSocketGateway:
             ch_cfg: Channel configuration
         """
         from praisonaiagents.bots import BotConfig
+        from praisonai_bot.bots._channel_access import channel_access_kwargs
         
         channel_type = ch_cfg.get("platform", channel_name).lower()
         token = ch_cfg.get("token", "")
@@ -13100,15 +13248,6 @@ class WebSocketGateway:
             logger.warning(f"Default agent '{default_agent_id}' not found for channel '{channel_name}', skipping")
             return
         
-        # Extract configuration (same as in start_channels)
-        _raw_allowed = ch_cfg.get("allowed_users") or []
-        if isinstance(_raw_allowed, str):
-            _raw_allowed = [s.strip() for s in _raw_allowed.split(",") if s.strip()]
-        
-        _raw_channels = ch_cfg.get("allowed_channels") or []
-        if isinstance(_raw_channels, str):
-            _raw_channels = [s.strip() for s in _raw_channels.split(",") if s.strip()]
-        
         group_policy = ch_cfg.get("group_policy", "mention_only")
         mention_required = (group_policy == "mention_only")
         
@@ -13123,21 +13262,11 @@ class WebSocketGateway:
         
         config_kwargs = dict(
             token=token,
-            allowed_users=list(_raw_allowed),
-            allowed_channels=list(_raw_channels),
             mention_required=mention_required,
             group_policy=group_policy,
             auto_approve_tools=auto_approve_tools,
         )
-
-        # Issue #2855: wire the inbound admission policy on hot-reload too, so a
-        # reloaded channel honours the same YAML knobs as start_channels().
-        _raw_uup = ch_cfg.get("unknown_user_policy")
-        if isinstance(_raw_uup, str) and _raw_uup.strip():
-            config_kwargs["unknown_user_policy"] = _raw_uup.strip().lower()
-        _raw_owner = ch_cfg.get("owner_user_id")
-        if _raw_owner is not None and str(_raw_owner).strip():
-            config_kwargs["owner_user_id"] = str(_raw_owner).strip()
+        config_kwargs.update(channel_access_kwargs(ch_cfg))
 
         # Issue #5062: honour bot-to-bot opt-in + loop guard on hot-reload too.
         _apply_bot_loop_config(config_kwargs, ch_cfg)
@@ -13581,6 +13710,8 @@ class WebSocketGateway:
             # channels up. If channel start raises OR every configured channel
             # fails to start, restore the previous working config so the gateway
             # is never left down.
+            # Issue #7957: stop revoked users' runs so the drain can't finish them.
+            self._stop_revoked_runs(self._loaded_config, new_cfg)
             # Issue #2533: drain in-flight turns before bouncing all channels.
             await self.stop_channels(drain_timeout=self._reload_drain_timeout)
 
@@ -13645,6 +13776,9 @@ class WebSocketGateway:
                     self._register_rooms_from_config(new_cfg.get("rooms"))
                 logger.info("Agents reloaded")
             
+            # Issue #7957: stop revoked users' runs before any channel drains.
+            self._stop_revoked_runs(self._loaded_config, new_cfg)
+
             # Restart specific channels
             channels_cfg = new_cfg.get("channels", {})
             for channel_name in plan.restart_channels:

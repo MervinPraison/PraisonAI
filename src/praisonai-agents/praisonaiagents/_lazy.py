@@ -138,7 +138,8 @@ class LazyModule:
 def create_lazy_getattr(
     mapping: Dict[str, Tuple[str, str]],
     module_name: str = 'unknown',
-    cache: Optional[Dict[str, Any]] = None
+    cache: Optional[Dict[str, Any]] = None,
+    lock: bool = True,
 ) -> Callable[[str], Any]:
     """
     Create a __getattr__ function for lazy loading module attributes.
@@ -149,6 +150,9 @@ def create_lazy_getattr(
         mapping: Dict mapping attribute names to (module_path, attr_name) tuples
         module_name: Name of the module (for error messages)
         cache: Optional cache dict (creates new one if None)
+        lock: False resolves without the shared lock. Use it when other modules
+            import these names while they are being imported themselves: the shared
+            lock could then deadlock with a thread that holds it and waits for them.
     
     Returns:
         A __getattr__ function suitable for use in a module
@@ -174,7 +178,10 @@ def create_lazy_getattr(
         # Check if it's in our mapping
         if name in mapping:
             module_path, attr_name = mapping[name]
-            value = lazy_import(module_path, attr_name, _cache)
+            if lock:
+                value = lazy_import(module_path, attr_name, _cache)
+            else:
+                value = getattr(importlib.import_module(module_path), attr_name)
             _cache[name] = value
             return value
         

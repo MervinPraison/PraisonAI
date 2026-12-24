@@ -29,6 +29,7 @@ therefore keep all state in a closure that is unreachable from any attribute.
 import logging
 from typing import Any, Callable, Dict, Iterable, Optional, Protocol, runtime_checkable
 
+from .path_safety import read_filter_scope
 from .registry import ToolRegistry, get_registry
 
 logger = logging.getLogger(__name__)
@@ -200,6 +201,7 @@ def _run_policy_hook(
     return rewritten
 
 
+@read_filter_scope(None)  # a policy hook may set the filter for this call
 def _invoke_with_approval(
     name: str,
     tool: Any,
@@ -281,7 +283,7 @@ def _invoke_with_approval(
         decision = run_coroutine_from_any_context(
             request_approval(name, dict(effective_kwargs))
         )
-        if not decision.approved:
+        if decision.approved is not True:
             raise PermissionError(
                 f"Execution of {name} denied: {decision.reason}"
             )
@@ -541,6 +543,8 @@ def _pump_bridge(process, allowed, registry, timeout, max_output_size, policy_ho
     import json
     import threading
 
+    from .url_safety import keep_egress_policy
+
     outcome: Dict[str, Any] = {}
     captured_stdout: list = []
     policy_error: list = []
@@ -582,7 +586,8 @@ def _pump_bridge(process, allowed, registry, timeout, max_output_size, policy_ho
             logger.debug("Isolated code bridge stopped reading child output "
                          "early", exc_info=True)
 
-    driver = threading.Thread(target=_drive, daemon=True)
+    # Tool calls run on this thread, under the caller's egress policy.
+    driver = threading.Thread(target=keep_egress_policy(_drive), daemon=True)
     driver.start()
     driver.join(timeout=timeout)
     if driver.is_alive():

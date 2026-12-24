@@ -4,7 +4,9 @@ This module consolidates all logging configuration in one place to avoid duplica
 """
 
 import os
+import sys
 import logging
+import traceback
 from typing import Any, Dict, List, Optional, Union
 
 # ========================================================================
@@ -105,6 +107,28 @@ def _configure_loggers():
 # ========================================================================
 _litellm_configured = False
 
+def _guard_litellm_stream_finalizer(litellm):
+    """Keep litellm's stream finalizer from crashing Python 3.11 and older.
+
+    There, garbage collection can run inside ``ContextVar.set()``. A finalizer that
+    sets a context variable then frees the map in use: a segmentation fault. litellm's
+    does so even with its correlation logging off, when it has nothing to restore.
+    """
+    if sys.version_info >= (3, 12):
+        return
+    try:
+        from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+        original = CustomStreamWrapper.__del__
+    except (ImportError, AttributeError):
+        return
+
+    def __del__(self):
+        if getattr(litellm, "request_correlation_in_logs", True):
+            original(self)
+
+    CustomStreamWrapper.__del__ = __del__
+
+
 def configure_litellm():
     """Configure litellm after it's imported.
     
@@ -127,6 +151,7 @@ def configure_litellm():
         if hasattr(litellm, 'set_verbose'):
             litellm.set_verbose = False
         
+        _guard_litellm_stream_finalizer(litellm)
         _litellm_configured = True
             
     except (ImportError, AttributeError):
@@ -214,7 +239,9 @@ class StructuredFormatter(logging.Formatter):
         }
 
         # Include exception info if present
-        if record.exc_info:
+        if record.exc_text:
+            log_data["exc_info"] = record.exc_text
+        elif record.exc_info:
             log_data["exc_info"] = self.formatException(record.exc_info)
         if record.stack_info:
             log_data["stack_info"] = self.formatStack(record.stack_info)
@@ -274,6 +301,59 @@ class _ExtraDataAdapter(logging.LoggerAdapter):
         return msg, kwargs
 
 
+def _masked_exc_info(exc_info: tuple) -> Optional[tuple]:
+    """The same exception with masked messages, chained errors included, or None.
+
+    The stand-ins carry a message and a traceback only, no other attributes.
+    """
+    from .secrets import redact_outbound
+
+    copies: Dict[int, BaseException] = {}
+
+    def copy(error: Optional[BaseException]) -> Optional[BaseException]:
+        if error is None or id(error) in copies:
+            return copies.get(id(error))
+        message = redact_outbound(str(error))
+        masked = copies[id(error)] = type(error).__new__(type(error), message)
+        masked.args = (message,)
+        masked.__cause__, masked.__context__ = copy(error.__cause__), copy(error.__context__)
+        masked.__suppress_context__ = error.__suppress_context__
+        return masked.with_traceback(error.__traceback__)
+
+    kind, error, tb = exc_info
+    try:
+        masked = (kind, copy(error), tb)
+        write = logging.Formatter().formatException
+        return masked if write(masked) == redact_outbound(write(exc_info)) else None
+    except Exception:  # a type that cannot be built from a message alone
+        return None
+
+
+def _redact_record(record: logging.LogRecord) -> bool:
+    """Logger filter that masks credentials in a record; it never drops one.
+
+    Provider and tool errors can echo an API key. Records without a credential
+    pass through untouched.
+    """
+    try:
+        from .secrets import redact_outbound
+
+        message = record.getMessage()
+        masked = redact_outbound(message)
+        if masked != message:
+            record.msg, record.args = masked, ()
+        if record.exc_info and record.exc_info[0] is not None:
+            # The exception texts, chained ones included, without stack frames.
+            errors = "".join(traceback.format_exception(*record.exc_info, limit=0))
+            if redact_outbound(errors) != errors:
+                # Formatters print the cached text rather than exc_info.
+                text = logging.Formatter().formatException(record.exc_info)
+                record.exc_info, record.exc_text = _masked_exc_info(record.exc_info), redact_outbound(text)
+    except Exception:
+        return True  # a malformed record is reported by its handler, as usual
+    return True
+
+
 def get_logger(
     name: Optional[str] = None,
     *,
@@ -281,8 +361,8 @@ def get_logger(
 ) -> Union[logging.Logger, logging.LoggerAdapter]:
     """Get a logger with consistent naming convention for PraisonAI modules.
     
-    This function ensures all loggers follow the 'praisonaiagents.<module>' pattern
-    and provides optional structured logging support.
+    This function ensures all loggers follow the 'praisonaiagents.<module>' pattern,
+    masks credentials in what they log, and provides optional structured logging support.
     
     Args:
         name: Logger name. If None, uses the calling module's __name__.
@@ -327,6 +407,7 @@ def get_logger(
             name = f'praisonaiagents.{name}'
 
     base_logger = logging.getLogger(name)
+    base_logger.addFilter(_redact_record)
 
     # Wrap with adapter when extra structured data is requested
     if extra_data:

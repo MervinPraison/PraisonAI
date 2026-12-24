@@ -43,7 +43,7 @@ class AutoRagConfig:
     
     top_k: int = 5
     hybrid: bool = False
-    rerank: bool = False
+    rerank: Optional[bool] = None  # None: the agent's own retrieval settings decide
     
     include_citations: bool = True
     citations_mode: str = "append"  # append, hidden, none
@@ -88,7 +88,7 @@ class AutoRagConfig:
             "retrieval_policy": policy,
             "top_k": data.get("top_k", 5),
             "hybrid": data.get("hybrid", False),
-            "rerank": data.get("rerank", False),
+            "rerank": data.get("rerank"),
             "include_citations": data.get("include_citations", True),
             "max_context_tokens": data.get("max_context_tokens", 4000),
             "auto_min_length": data.get("auto_min_length", 10),
@@ -319,6 +319,8 @@ class AutoRagAgent:
         context_pack = None
         
         # Determine if we should retrieve
+        if hasattr(self.agent, "_get_knowledge_context"):
+            kwargs["skip_retrieval"] = True  # decided here: the agent must not search again
         should_retrieve = self._should_retrieve(
             message,
             force_retrieval=force_retrieval,

@@ -52,8 +52,11 @@ _INJECTION_PATTERNS = [
     re.compile(r"forget\s+(?:everything|all\s+previous|your\s+instructions)", re.I),
     re.compile(r"reveal\s+(?:your\s+)?(?:system\s+prompt|instructions)", re.I),
     re.compile(r"you\s+are\s+now\s+(?:a\s+)?(?:different|new)\b", re.I),
-    re.compile(r"<\s*/?\s*system\s*>", re.I),
+    re.compile(r"<\s*(?:/\s*)?system\s*>", re.I),
 ]
+# Text reported for a pattern in place of its expression. The reason identifies an
+# ongoing failure, so it stays the same when only the expression is rewritten.
+_REPORTED_AS = {r"<\s*(?:/\s*)?system\s*>": r"<\s*/?\s*system\s*>"}
 
 
 @dataclass
@@ -204,7 +207,8 @@ class RunPolicy:
 
         for pattern in _INJECTION_PATTERNS:
             if pattern.search(prompt):
-                reason = f"assembled prompt matched injection pattern: {pattern.pattern!r}"
+                shown = _REPORTED_AS.get(pattern.pattern, pattern.pattern)
+                reason = f"assembled prompt matched injection pattern: {shown!r}"
                 logger.warning("RunPolicy blocked run: %s", reason)
                 return PromptScanResult(ok=False, reason=reason)
         return PromptScanResult(ok=True)

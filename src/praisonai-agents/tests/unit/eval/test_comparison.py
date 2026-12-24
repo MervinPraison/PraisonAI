@@ -77,6 +77,130 @@ Summary: A wins on accuracy
         assert result["confidence"] == 1.0
         assert "accuracy" in result["scores"]
 
+def _judge(text, criteria=("accuracy",), names=("concise", "detailed")):
+    grader = ComparisonGrader()
+    with patch.object(ComparisonGrader, "_make_llm_call", return_value=text):
+        return grader.compare_outputs("in", "out a", "out b", *names, list(criteria))
+
+
+class TestComparisonParsing:
+    """Judges rarely return the requested format verbatim."""
+
+    @pytest.mark.parametrize("a, b, confidence", [
+        ("9", "2", "8"),
+        ("9/10", "2/10", "8/10"),
+        ("[9]", "[2]", "[8]"),
+        ("**9**", "**2**", "**8**"),
+        ("9 (strong)", "2 (weak)", "8 (high)"),
+    ])
+    @pytest.mark.parametrize("label", ["{}:", "**{}:**", "- **{}**:", "### {}:"])
+    def test_decorated_fields(self, label, a, b, confidence):
+        fields = [
+            ("Criterion", "Accuracy"), ("Output A Score", a), ("Output B Score", b),
+            ("Reasoning", "A is right"), ("Overall Winner", "A"),
+            ("Confidence", confidence), ("Summary", "A wins"),
+        ]
+        result = _judge("\n".join(f"{label.format(k)} {v}" for k, v in fields))
+
+        assert result["scores"] == {"accuracy": {"concise": 9.0, "detailed": 2.0}}
+        assert result["reasoning"] == {"accuracy": "A is right"}
+        assert result["winner"] == "agent_a"
+        assert result["confidence"] == 8.0
+        assert result["summary"] == "A wins"
+
+    @pytest.mark.parametrize("requested, line", [
+        ("accuracy", "**Criterion:** **Accuracy**"),
+        ("accuracy", "Criterion: [Accuracy]"),
+        ("[Accuracy]", "Criterion: [accuracy]"),
+    ])
+    def test_decorated_criterion_name(self, requested, line):
+        result = _judge(f"{line}\nOutput A Score: 9\nOutput B Score: 2", criteria=(requested,))
+
+        assert result["scores"] == {requested.lower(): {"concise": 9.0, "detailed": 2.0}}
+
+    def test_unrequested_criterion_keeps_the_other_scores(self):
+        result = _judge(
+            "Criterion: accuracy\nOutput A Score: 9\nOutput B Score: 2\nReasoning: ok\n"
+            "Criterion: tone\nOutput A Score: 1\nOutput B Score: 10\nReasoning: extra\n"
+            "Overall Winner: A\nConfidence: 8"
+        )
+
+        assert result["scores"] == {"accuracy": {"concise": 9.0, "detailed": 2.0}}
+        assert result["reasoning"] == {"accuracy": "ok"}
+        assert result["winner"] == "agent_a"
+
+    @pytest.mark.parametrize("text, expected", [
+        ("A", "agent_a"),
+        ("[B]", "agent_b"),
+        ("Output A", "agent_a"),
+        ("agent_b", "agent_b"),
+        ("A (concise)", "agent_a"),
+        ("Output B (detailed)", "agent_b"),
+        ("Agent A is better", "agent_a"),
+        ("detailed", "agent_b"),
+        ("Tie", "tie"),
+        ("A tie", "tie"),
+        ("Both", "tie"),
+        ("A/B", "tie"),
+        ("Output A and Output B are equal", "tie"),
+        ("Output B and Output A are equal", "tie"),
+        ("Output A (concise) and Output B (detailed) are equal", "tie"),
+        ("Output A and B are equal", "tie"),
+        ("Output A or Output B", "tie"),
+        ("Output A & Output B", "tie"),
+        ("Output A = Output B", "tie"),
+        ("Output A/Output B", "tie"),
+        ("Output A (short answer) and Output B (long answer) are equal", "tie"),
+        ("Output A and B have equal scores", "tie"),
+        ("Output A and Output B are close, but Output A wins on accuracy", "agent_a"),
+        ("Output A and Output B are close, but Output B is better", "agent_b"),
+        ("Output A and Output B are equal, but neither is good", "tie"),
+        ("Output A is better than Output B", "agent_a"),
+        ("Output B and a clear margin", "agent_b"),
+        ("a close call", "tie"),
+        ("unclear", "tie"),
+    ])
+    def test_winner(self, text, expected):
+        assert _judge(f"Overall Winner: {text}")["winner"] == expected
+
+    @pytest.mark.parametrize("names", [(None, None), (None, "detailed")])
+    def test_unnamed_agents(self, names):
+        assert _judge("Overall Winner: A\nConfidence: 8", names=names)["winner"] == "agent_a"
+        assert _judge("Overall Winner:", names=names)["winner"] == "tie"
+
+    def test_winner_name_is_not_read_as_a_label_or_tie(self):
+        names = ("agent_beta", "Katie")
+        assert _judge("Overall Winner: agent_beta", names=names)["winner"] == "agent_a"
+        assert _judge("Overall Winner: Katie", names=names)["winner"] == "agent_b"
+
+        names = ("Both Labs", "Output A Research")
+        assert _judge("Overall Winner: A (Both Labs)", names=names)["winner"] == "agent_a"
+        assert _judge("Overall Winner: Both Labs", names=names)["winner"] == "agent_a"
+        assert _judge("Overall Winner: Output A Research", names=names)["winner"] == "agent_b"
+        assert _judge("Overall Winner: Output A", names=names)["winner"] == "agent_a"
+        assert _judge("Overall Winner: Both", names=names)["winner"] == "tie"
+
+    @pytest.mark.parametrize("names, text, expected", [
+        (("Both Labs", "Output A Research"), "Output A Research (higher accuracy)", "agent_b"),
+        (("gpt-4", "gpt-4 - pro"), "gpt-4 - pro: clearer", "agent_b"),
+        (("gpt", "gpt-4"), "gpt - shorter", "agent_a"),
+        (("_agent_b", "detailed"), "_agent_b", "agent_a"),
+        (("concise", "detailed"), "_detailed_", "agent_b"),
+        (("Tie", "detailed"), "Tie", "tie"),
+        (("concise", "detailed"), "A, not both", "agent_a"),
+        (("concise", "detailed"), "Agent B - not a tie", "agent_b"),
+        (("concise", "detailed"), "Concise, tied with Detailed", "tie"),
+        (("concise", "detailed"), "Concise (not tied, both were clear)", "agent_a"),
+        (("concise", "detailed"), "_Output B_", "agent_b"),
+    ])
+    def test_winner_with_names_and_remarks(self, names, text, expected):
+        assert _judge(f"Overall Winner: {text}", names=names)["winner"] == expected
+
+    def test_missing_score_falls_back_to_the_middle(self):
+        result = _judge("Criterion: accuracy\nOutput A Score: 9")
+        assert result["scores"]["accuracy"] == {"concise": 9.0, "detailed": 5.0}
+
+
 class TestComparisonEval:
     """Test the ComparisonEval class."""
     

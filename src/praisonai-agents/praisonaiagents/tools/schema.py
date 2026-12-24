@@ -364,7 +364,8 @@ def build_parameters_schema(
     *,
     skip: Optional[Set[str]] = None,
     skip_predicate: Optional[Callable[[str, Any], bool]] = None,
-    func_name: str = "unknown"
+    func_name: str = "unknown",
+    docstring: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a JSON Schema for function parameters from signature and type hints.
     
@@ -379,6 +380,7 @@ def build_parameters_schema(
         skip_predicate: Additional predicate to determine if a parameter should be skipped
                        Takes (param_name, param_type) and returns True to skip
         func_name: Function name for error logging
+        docstring: Docstring whose ``Args:`` section describes the parameters
         
     Returns:
         dict: JSON Schema with {"type": "object", "properties": {...}, "required": [...]}
@@ -392,6 +394,8 @@ def build_parameters_schema(
     # Default skip set
     if skip is None:
         skip = {"self", "cls"}
+    
+    param_descriptions = _parse_docstring_args(docstring)
     
     for param_name, _param in sig.parameters.items():
         # Skip explicitly excluded parameters
@@ -424,6 +428,9 @@ def build_parameters_schema(
             # Default to string type for parameters that fail schema generation
             prop_schema = {"type": "string"}
         
+        if param_descriptions.get(param_name):
+            prop_schema["description"] = param_descriptions[param_name]
+        
         schema["properties"][param_name] = prop_schema
         
         # Check if required using existing logic
@@ -441,13 +448,28 @@ def _parse_docstring_args(docstring: Optional[str]) -> Dict[str, str]:
     if not docstring:
         return param_descriptions
 
-    param_section = re.split(r'\s*Args:\s*', docstring)
+    param_section = re.split(r'\s*Args:[^\S\n]*', docstring)
     if len(param_section) > 1:
-        for line in param_section[1].split('\n'):
-            line = line.strip()
-            if line and ':' in line:
+        # The Args block ends where the next Google-style section starts, so
+        # "Returns:\n    dict: ..." is not read as a parameter named "dict".
+        # A header nested in an argument's description is indented deeper.
+        next_section = re.compile(
+            r'(Returns?|Yields?|Raises|Examples?|Notes?|Warnings?|See Also|Attributes)\s*:\s*$')
+        args_indent = None
+        for raw_line in param_section[1].split('\n'):
+            line = raw_line.strip()
+            if not line:
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip())
+            if args_indent is None:
+                args_indent = indent
+            if indent < args_indent and next_section.match(line):
+                break
+            if ':' in line:
                 param_name, param_desc = line.split(':', 1)
-                param_descriptions[param_name.strip()] = param_desc.strip()
+                # Google style may name the type: "city (str): Name of the city."
+                param_name = param_name.split('(', 1)[0].strip()
+                param_descriptions[param_name] = param_desc.strip()
     return param_descriptions
 
 

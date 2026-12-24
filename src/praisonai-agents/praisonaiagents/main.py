@@ -5,9 +5,10 @@ import logging
 import threading
 import contextvars
 from praisonaiagents._logging import get_logger
-from typing import List, Optional, Dict, Any, Union, Literal, Type
-from pydantic import BaseModel, ConfigDict
+from typing import List, Optional, Dict, Any, Union, Literal, Type, TYPE_CHECKING
 import asyncio
+
+from ._lazy import create_lazy_getattr
 
 logger = logging.getLogger(__name__)
 
@@ -426,7 +427,7 @@ def display_instruction(message: str, console=None, agent_name: str = None, agen
     if get_logger().getEffectiveLevel() == logging.DEBUG:
         _safe_console_print(console, Panel.fit(Text(message, style="bold blue"), title="Instruction", border_style="cyan"))
 
-def display_tool_call(message: str, console=None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, elapsed_time: float = None, success: bool = True):
+def display_tool_call(message: str, console=None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, elapsed_time: float = None, success: bool = True, notify: bool = True, agent_name: str = None):
     """Display tool call information in PraisonAI's unique timeline format.
     
     Uses ▸ prefix, inline timing [X.Xs], and status icons ✓/✗ for a clean,
@@ -440,6 +441,8 @@ def display_tool_call(message: str, console=None, tool_name: str = None, tool_in
         tool_output: Output from the tool (if available)
         elapsed_time: Time taken for tool execution in seconds
         success: Whether the tool call succeeded
+        notify: False when the caller fires the ``tool_call`` callback itself
+        agent_name: The agent that ran the tool, for the callback
     """
     logger.debug(f"display_tool_call called with message: {repr(message)}")
     if not message or not message.strip():
@@ -449,15 +452,17 @@ def display_tool_call(message: str, console=None, tool_name: str = None, tool_in
     logger.debug(f"Cleaned message in display_tool_call: {repr(message)}")
     
     # Execute synchronous callbacks (always, even when console is None)
-    execute_sync_callback(
-        'tool_call',
-        message=message,
-        tool_name=tool_name,
-        tool_input=tool_input,
-        tool_output=tool_output,
-        elapsed_time=elapsed_time,
-        success=success,
-    )
+    if notify:
+        execute_sync_callback(
+            'tool_call',
+            message=message,
+            tool_name=tool_name,
+            tool_input=tool_input,
+            tool_output=tool_output,
+            elapsed_time=elapsed_time,
+            success=success,
+            agent_name=agent_name,
+        )
     
     # Only print if console is provided (verbose mode)
     if console is not None:
@@ -507,7 +512,8 @@ def display_error(message: str, console=None):
         console = Console()
     from .secrets import redact_outbound
     # Provider errors can echo the API key (e.g. a 401 body); never render it.
-    message = redact_outbound(_clean_display_content(str(message)))
+    # Mask before cleaning, which can cut a long message inside the key.
+    message = _clean_display_content(redact_outbound(str(message)))
 
     # Execute synchronous callbacks
     execute_sync_callback('error', message=message)
@@ -710,7 +716,8 @@ async def adisplay_error(message: str, console=None):
     Console, Panel, Text, _Md = _rich()
     if console is None:
         console = Console()
-    message = _clean_display_content(str(message))
+    from .secrets import redact_outbound
+    message = _clean_display_content(redact_outbound(str(message)))  # as display_error
     
     # Execute callbacks
     await execute_callback('error', message=message)
@@ -749,12 +756,20 @@ def clean_triple_backticks(text: str) -> str:
         cleaned = cleaned[:-3].strip()
     return cleaned
 
-class ReflectionOutput(BaseModel):
-    reflection: str
-    satisfactory: Literal["yes", "no"]
-
 # Re-export the single canonical TaskOutput so main.TaskOutput and
 # output.models.TaskOutput are the SAME class. Previously two near-identical
 # classes both named TaskOutput existed, which broke guardrail validation
 # (GuardrailResult expected one class while agents produced the other).
-from .output.models import TaskOutput
+# Resolved on first use: a plain text task needs none of these, and pydantic is
+# a large share of its first answer. Code in this module must import them itself.
+if TYPE_CHECKING:
+    from pydantic import BaseModel, ConfigDict
+    from .output._legacy_reflection import ReflectionOutput
+    from .output.models import TaskOutput
+else:  # Hidden from type checkers: a visible __getattr__ makes them accept any name.
+    __getattr__ = create_lazy_getattr({
+        'TaskOutput': ('praisonaiagents.output.models', 'TaskOutput'),
+        'ReflectionOutput': ('praisonaiagents.output._legacy_reflection', 'ReflectionOutput'),
+        'BaseModel': ('pydantic', 'BaseModel'),
+        'ConfigDict': ('pydantic', 'ConfigDict'),
+    }, __name__, lock=False)

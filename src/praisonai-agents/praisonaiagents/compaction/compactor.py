@@ -6,7 +6,7 @@ Manages context window by compacting messages when needed.
 
 import re
 import threading
-import logging
+from praisonaiagents._logging import get_logger
 from typing import List, Dict, Any, Optional, Callable, Awaitable, Tuple
 import asyncio
 
@@ -15,7 +15,7 @@ from .strategy import CompactionStrategy
 from .result import CompactionResult
 from .protocols import ToolResultPrunerProtocol, MessageFormatterProtocol, SummaryBuilderProtocol
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 # Cache for the one-time offline-safe tiktoken probe (see estimate_tokens).
@@ -773,11 +773,10 @@ class ContextCompactor:
         the larger older region, with tool-call pairs kept intact. It never
         mutates the transcript.
         """
-        other_messages = [
-            message
-            for message in messages
-            if not (self.preserve_system and message.get("role") == "system")
-        ]
+        preserved, other_messages = self._split_preserved_system(messages)
+        if self.strategy == CompactionStrategy.TRUNCATE and not self.preserve_system:
+            # _truncate may drop any message, earlier summaries included.
+            preserved, other_messages = [], list(messages)
         count_cut = max(0, len(other_messages) - self.preserve_recent)
 
         # TRUNCATE and sliding strategies can discard additional messages to
@@ -804,15 +803,8 @@ class ContextCompactor:
         # Token-budget boundary: mirror the sliding window's kept-from-the-end
         # accounting (system messages count toward the budget) so we also cover
         # older messages that budget-constrained truncation would drop.
-        system_tokens = (
-            self.count_total_tokens(
-                [m for m in messages if m.get("role") == "system"]
-            )
-            if self.preserve_system
-            else 0
-        )
         budget_kept = 0
-        running = system_tokens
+        running = self.count_total_tokens(preserved)
         for message in reversed(other_messages):
             running += self.count_message_tokens(message)
             if running <= self.target_tokens:
@@ -828,6 +820,44 @@ class ContextCompactor:
             other_messages, max(count_cut, budget_cut)
         )
         return list(other_messages[:cut])
+
+    def _split_preserved_system(
+        self, messages: List[Dict[str, Any]]
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Split into (preserved system messages, remaining messages).
+
+        When ``preserve_system`` is False, system messages are ordinary
+        messages: they compete for the recent/budget window like any other
+        turn instead of being always kept verbatim or always dropped,
+        matching ``_truncate`` and ``preview_older_slice``. Summaries written
+        by an earlier pass stay preserved: summarizing them again would cut
+        them to an excerpt and lose the facts they carry.
+        """
+        preserved, other = [], []
+        for msg in messages:
+            keep = msg.get("role") == "system" and (
+                self.preserve_system or self._is_generated_summary(msg)
+            )
+            (preserved if keep else other).append(msg)
+        return preserved, other
+
+    def _is_generated_summary(self, message: Dict[str, Any]) -> bool:
+        """Whether a system message is a summary written by an earlier pass.
+
+        A summary restored from a session has lost its ``_compacted`` tag, so
+        the text it starts with is checked too.
+        """
+        content = message.get("content")
+        return bool(message.get("_compacted")) or (
+            isinstance(content, str)
+            and content.startswith((
+                "[Previous conversation summary]",
+                "[Iterative conversation summary",
+                "[Compacted conversation history",
+                # An empty prefix would match every message.
+                self.config.compaction_prefix or "[Previous conversation summary]",
+            ))
+        )
 
     def _truncate(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Truncate oldest messages."""
@@ -898,16 +928,10 @@ class ContextCompactor:
     
     def _sliding_window(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Keep a sliding window of recent messages."""
-        result = []
-        
-        # Keep system messages
-        for msg in messages:
-            if self.preserve_system and msg.get("role") == "system":
-                result.append(msg)
-        
-        # Add messages from end until we hit target. Track the boundary index
+        # Preserved system messages (if any) sit outside the window; the
+        # rest compete for the budget from the end. Track the boundary index
         # into non_system so we can snap it to keep tool pairs together.
-        non_system = [m for m in messages if m.get("role") != "system"]
+        result, non_system = self._split_preserved_system(messages)
         
         kept = 0
         window: List[Dict[str, Any]] = []
@@ -932,8 +956,7 @@ class ContextCompactor:
         result = []
         
         # Keep system messages
-        system_msgs = [m for m in messages if m.get("role") == "system"]
-        other_msgs = [m for m in messages if m.get("role") != "system"]
+        system_msgs, other_msgs = self._split_preserved_system(messages)
         
         result.extend(system_msgs)
         
@@ -989,8 +1012,7 @@ class ContextCompactor:
         result = []
         
         # Separate system and other messages
-        system_msgs = [m for m in messages if m.get("role") == "system"]
-        other_msgs = [m for m in messages if m.get("role") != "system"]
+        system_msgs, other_msgs = self._split_preserved_system(messages)
         
         result.extend(system_msgs)
         
@@ -1083,8 +1105,7 @@ class ContextCompactor:
         summary_written = False
         
         # Keep system messages
-        system_msgs = [m for m in messages if m.get("role") == "system"]
-        other_msgs = [m for m in messages if m.get("role") != "system"]
+        system_msgs, other_msgs = self._split_preserved_system(messages)
         
         result.extend(system_msgs)
         
@@ -1206,8 +1227,7 @@ class ContextCompactor:
         summary_written = False
         
         # Keep system messages
-        system_msgs = [m for m in messages if m.get("role") == "system"]
-        other_msgs = [m for m in messages if m.get("role") != "system"]
+        system_msgs, other_msgs = self._split_preserved_system(messages)
         
         result.extend(system_msgs)
         
