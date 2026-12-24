@@ -6,6 +6,7 @@ behaviour the docs or docstrings promise; where the right behaviour is still an
 open product choice there is no test here.
 """
 
+import logging
 
 import pytest
 
@@ -80,3 +81,49 @@ def test_tool_error_cause_reaches_the_model(stub, mode, route):
 
     assert _turn(_agent(route, stub, tools=[lookup]), mode) == "hello"
     assert "card declined" in _tool_outputs()[-1]
+
+
+# --- gates around a model call --------------------------------------------------
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_before_model_rewrite_reaches_the_request(stub, mode, route):
+    """The model receives the messages as ``before_model`` left them."""
+    from praisonaiagents.hooks import before_model
+
+    @before_model
+    def redact(request):
+        for message in request.messages:
+            if isinstance(message.get("content"), str):
+                message["content"] = message["content"].replace("s3cret", "[redacted]")
+        return request
+
+    assert _turn(_agent(route, stub, hooks=[redact]), mode, "my key is s3cret") == "hello"
+    assert "[redacted]" in str(REQUESTS[0][1])
+    assert "s3cret" not in str(REQUESTS)
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_after_model_sees_the_answer(stub, mode, route):
+    from praisonaiagents.hooks import after_model
+    seen = []
+
+    @after_model
+    def observe(response):
+        seen.append(response.content)
+        return response
+
+    assert _turn(_agent(route, stub, hooks=[observe]), mode) == "hello"
+    assert "hello" in seen
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_output_guardrail_rewrites_or_warns_on_stream(stub, mode, route, caplog):
+    """Tokens already streamed cannot be validated: that path says so instead (guardrails docs)."""
+    def shout(output):
+        return True, output.raw.upper()
+
+    agent = _agent(route, stub, guardrails=shout)
+    with caplog.at_level(logging.WARNING):
+        result = _turn(agent, mode)
+    warned = "output guardrail is not applied to streamed responses" in caplog.text
+    assert (result, warned) == (("hello", True) if mode == "stream" else ("HELLO", False))
