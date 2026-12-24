@@ -69,7 +69,8 @@ export class HTTPStreamingTransport implements Transport {
   }
 
   setProtocolVersion(version: string): void {
-    this.inner?.setProtocolVersion(version);
+    // Added in version 1.13 of the MCP SDK.
+    this.inner?.setProtocolVersion?.(version);
   }
 
   async close(): Promise<void> {
