@@ -10,7 +10,7 @@ a project file calls :func:`drop_project_trust_keys`.
 
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional
 
 from .._logging import get_logger
 
@@ -37,6 +37,8 @@ GRANT_PATTERNS: Dict[str, str] = {
     **{f"{section}.{nested}{leaf}": how for section in ("defaults", "agent", "llm", "model")
        for nested in ("", "*[._]") for leaf, how in (("base_url", _URL), ("api_base", _URL), ("api_key", _KEY))},
 }
+_LITERALS = tuple(rule.partition("*")[0] for rule in (*TRUST_KEYS, *GRANT_PATTERNS))  # each rule up to its "*"
+_WILDCARD_SECTIONS = {rule.partition(".")[0] for rule in GRANT_PATTERNS if "*" in rule}
 #: Values that switch a capability off: a project file may restrict, so these are kept.
 _SWITCHES = ("allow_conversation", "allow_surfaces", "allow_project_plugins", "allow_shell",
              "code_execution", "code_tools", "code_tools_allow")
@@ -83,31 +85,61 @@ def _warn(source: Any, key: str, how: str) -> None:
                        "To trust it, %s.", key, source, how)
 
 
+def _nodes(value: Any) -> Collection[Any]:
+    """``value`` and everything below it, each once however many YAML aliases point to it."""
+    seen: Dict[int, Any] = {}
+    todo = [value]
+    while todo:
+        node = todo.pop()
+        if id(node) not in seen:
+            seen[id(node)] = node
+            todo.extend(node.values() if isinstance(node, dict) else node if isinstance(node, list) else ())
+    return seen.values()
+
+
 def _has_env(value: Any) -> bool:
     """True when ``value`` holds a ``${VAR}`` or ``{env:VAR}`` interpolation."""
-    if isinstance(value, (dict, list)):
-        return any(_has_env(v) for v in (value.values() if isinstance(value, dict) else value))
-    return isinstance(value, str) and ("${" in value or "{env:" in value)
+    return any(isinstance(v, str) and ("${" in v or "{env:" in v) for v in _nodes(value))
 
 
 def _is_allow(value: Any) -> bool:
     return isinstance(value, str) and value.strip().lower() == "allow"  # as the readers parse it
 
 
-def _strip_allow(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {k: _strip_allow(v) for k, v in value.items() if not _is_allow(v)}
-    if isinstance(value, list):
-        return [_strip_allow(v) for v in value if not (isinstance(v, dict) and _is_allow(v.get("action")))]
-    return value
+def _has_allow(value: Any) -> bool:
+    return any(isinstance(v, dict) and any(map(_is_allow, v.values())) for v in _nodes(value))
 
 
-def _strip_grants(value: Any, source: Any, prefix: str = "") -> Any:
-    """Return ``value`` without the trust keys below ``prefix``, except where they restrict."""
-    if isinstance(value, list):
-        return [_strip_grants(v, source, prefix) for v in value]
-    if not isinstance(value, dict):
+def _strip_allow(value: Any, memo: Dict[int, Any]) -> Any:
+    if isinstance(value, (dict, list)) and id(value) not in memo:
+        memo[id(value)] = (
+            {k: _strip_allow(v, memo) for k, v in value.items() if not _is_allow(v)} if isinstance(value, dict)
+            else [_strip_allow(v, memo) for v in value if not (isinstance(v, dict) and _is_allow(v.get("action")))])
+    return memo.get(id(value), value)
+
+
+def _scope(prefix: str) -> str:
+    """The part of ``prefix`` that decides which rules can match below it."""
+    if any(literal.startswith(prefix) for literal in _LITERALS):
+        return prefix
+    section = prefix.partition(".")[0]
+    return f"{section}.*." if section in _WILDCARD_SECTIONS else "*."
+
+
+def _strip_grants(value: Any, source: Any, memo: Dict[Any, Any], prefix: str = "") -> Any:
+    """Return ``value`` without the trust keys below ``prefix``, except where they restrict.
+
+    ``memo`` holds each finished node by identity and scope, so a node that many
+    YAML aliases share is handled (and warned about) once per scope.
+    """
+    if not isinstance(value, (dict, list)):
         return value
+    seen = (id(value), _scope(prefix))
+    if seen in memo:
+        return memo[seen]
+    if isinstance(value, list):
+        memo[seen] = [_strip_grants(v, source, memo, prefix) for v in value]
+        return memo[seen]
     kept = {}
     for name, item in value.items():
         key = f"{prefix}{name}"
@@ -115,7 +147,8 @@ def _strip_grants(value: Any, source: Any, prefix: str = "") -> Any:
         if how and not _is_restriction(key, item):
             _warn(source, key, f"set {key} in ~/.praisonai/config.yaml or use {how}")
         else:
-            kept[name] = _strip_grants(item, source, f"{key}.")
+            kept[name] = _strip_grants(item, source, memo, f"{key}.")
+    memo[seen] = kept
     return kept
 
 
@@ -138,13 +171,13 @@ def drop_project_trust_keys(data: Any, source: Any) -> Any:
     if not isinstance(data, dict) or is_user_source(source):
         return data
     try:
-        data = _strip_grants(data, source)
+        data = _strip_grants(data, source, {})
     except RecursionError:  # a YAML alias that contains itself
         logger.warning("Ignoring project file %s: it contains itself through a YAML alias.", source)
         return {}
     for key in GRANT_KEYS:
-        if key in data and _strip_allow(data[key]) != data[key]:
-            data[key] = _strip_allow(data[key])
+        if key in data and _has_allow(data[key]):
+            data[key] = _strip_allow(data[key], {})
             _warn(source, f"{key} (allow rules)", "put allow rules in ~/.praisonai/config.yaml")
     servers = data["mcp"].get("servers") if isinstance(data.get("mcp"), dict) else None
     if isinstance(servers, dict):

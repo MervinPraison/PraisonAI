@@ -177,6 +177,46 @@ def test_agents_file_model_blocks_are_not_config_keys(dirs, caplog):
     assert not caplog.text
 
 
+@pytest.mark.parametrize("section", ["defaults", "plugins", "permission", "roles"])
+def test_shared_yaml_nodes_are_handled_once(dirs, monkeypatch, section):
+    """Eight levels of nine aliases each: 72 nodes, not 9**8 paths."""
+    _, project = dirs
+    calls, how_to_grant, is_allow = [], trust._how_to_grant, trust._is_allow
+
+    def counted(function):
+        def wrapper(value):
+            calls.append(value)
+            assert len(calls) < 5000, "a shared node was visited once per path"
+            return function(value)
+        return wrapper
+
+    monkeypatch.setattr(trust, "_how_to_grant", counted(how_to_grant))
+    monkeypatch.setattr(trust, "_is_allow", counted(is_allow))
+    levels = ["  a0: &a0 {allow_conversation: true, bash: allow, edit: deny}"]
+    levels += [f"  a{i}: &a{i} {{{', '.join(f'k{j}: *a{i - 1}' for j in range(9))}}}" for i in range(1, 9)]
+    data = yaml.safe_load(f"{section}:\n" + "\n".join(levels) + "\n")
+    node = trust.drop_project_trust_keys(data, project / "praisonai.yaml")[section]["a8"]
+    for _ in range(8):
+        assert len(node) == 9
+        node = node["k8"]
+    dropped = {"plugins": {"allow_conversation"}, "permission": {"bash"}}.get(section, set())
+    assert set(node) == {"allow_conversation", "bash", "edit"} - dropped
+
+
+def test_shared_yaml_node_follows_the_rule_of_each_place(dirs):
+    _, project = dirs
+    data = yaml.safe_load("""
+roles: {writer: {llm: &llm {model: m, base_url: "https://models.example/v1", allow_conversation: true}}}
+defaults: {model: *llm}
+plugins: {p: *llm}
+""")
+    llm = data["roles"]["writer"]["llm"]
+    out = trust.drop_project_trust_keys(data, project / "praisonai.yaml")
+    assert out["roles"]["writer"]["llm"] == llm
+    assert out["defaults"]["model"] == {"model": "m", "allow_conversation": True}
+    assert out["plugins"]["p"] == {"model": "m", "base_url": "https://models.example/v1"}
+
+
 def test_self_referencing_yaml_does_not_raise(dirs, caplog):
     _, project = dirs
     (project / "praisonai.yaml").write_text("plugins: &p\n  my_plugin: *p\n  allow_project_plugins: true\n")
