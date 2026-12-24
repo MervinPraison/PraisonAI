@@ -85,6 +85,44 @@ it, so check `history()` before you repeat a prompt. If a memory of your own fai
 halfway, part of a turn can stay; override `MemoryAdapter::store_turn` with a
 transaction to prevent that.
 
+## Answers as JSON
+
+`execute_structured` returns the answer as a Rust value. The answer is checked
+against the schema, whether or not the model's API enforces it:
+
+```rust,no_run
+use praisonai::{Agent, OutputSchema};
+use serde_json::json;
+
+#[derive(Debug, serde::Deserialize)] // needs the `serde` crate
+struct City {
+    name: String,
+    population: u64,
+}
+
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    let schema = OutputSchema::new("city", json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "population": {"type": "integer"}
+        },
+        "required": ["name", "population"],
+        "additionalProperties": false
+    }));
+    let agent = Agent::simple("Be exact")?;
+    let question = "The largest city of Japan";
+    let (city, _run) = agent.execute_structured::<City>(question, &schema).await?;
+    println!("{city:?}");
+    Ok(())
+}
+```
+
+A wrong answer goes back to the model up to three times; then the run fails with
+`Error::InvalidOutput`. `.output_schema(schema)` on the builder does the same for
+every run, streamed ones too, and returns the JSON as text.
+
 ## Limits, retries and errors
 
 ```rust,no_run
@@ -127,8 +165,14 @@ Cargo ignores the profiles of dependencies, so this is your binary's choice.
 
 ## Other models, failover and tests
 
-Any `LlmProvider` can be injected. `FailoverProvider` moves on to the next model
-when one is down:
+The model name picks the API. `.model("anthropic/claude-opus-5-6")` uses
+Anthropic's with `ANTHROPIC_API_KEY`, `.model("gemini/gemini-3.5-flash")` uses
+Google's with `GOOGLE_API_KEY` or `GEMINI_API_KEY`, and any other name uses
+OpenAI's. With a base URL set, also by `OPENAI_BASE_URL`, every model is asked
+for at that OpenAI-compatible server.
+
+Any other `LlmProvider` can be injected. `FailoverProvider` moves on to the next
+model when one is down:
 
 ```rust,no_run
 use praisonai::{Agent, FailoverProvider, LlmConfig, OpenAiProvider};
@@ -310,6 +354,7 @@ cargo install praisonai-cli
 praisonai-rust "What is 2+2?"        # one prompt
 praisonai-rust chat                  # a conversation
 praisonai-rust run workflow.yaml     # a workflow
+praisonai-rust --output-schema city.json "The largest city of Japan"  # only JSON that matches
 ```
 
 `-m/--model` and `-v/--verbose` work before and after a subcommand. Answers go to

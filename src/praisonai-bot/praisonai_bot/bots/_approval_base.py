@@ -14,6 +14,18 @@ import logging
 import time
 from typing import Any, Iterable, List, Optional, Set, Tuple, Union
 
+try:
+    from praisonaiagents.approval.utils import explicit_approval
+except ImportError:
+    # Core 1.9.12 and older, which the dependency floor admits, lack these
+    # helpers. Same rules as core: only an explicit approval counts.
+    _TRUE_TOKENS = {"true", "yes", "1", "on", "approve", "approved"}
+
+    def explicit_approval(value: Any) -> bool:
+        if isinstance(value, str):
+            return value.strip().lower() in _TRUE_TOKENS
+        return isinstance(value, (int, float)) and value == 1
+
 logger = logging.getLogger(__name__)
 
 # Single source of truth for the human-in-the-loop wait window shared by the
@@ -169,7 +181,7 @@ async def classify_with_llm(
             raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
         result = _json.loads(raw)
         return {
-            "approved": bool(result.get("approved", False)),
+            "approved": explicit_approval(result.get("approved", False)),
             "reason": str(result.get("reason", text)),
             "modified_args": result.get("modified_args", {}),
         }

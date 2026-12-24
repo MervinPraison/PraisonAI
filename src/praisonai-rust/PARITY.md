@@ -1,6 +1,6 @@
 # Rust Feature Parity Tracker
 
-> **Python Features:** 433 | **Rust Features:** 726 | **Parity:** 66.3%
+> **Python Features:** 433 | **Rust Features:** 731 | **Parity:** 66.3%
 
 > [!IMPORTANT]
 > **What this measures:** whether a matching *exported symbol name* exists in the
@@ -15,7 +15,7 @@
 | Metric | Count |
 |--------|-------|
 | Python Core Features | 433 |
-| Rust Features | 726 |
+| Rust Features | 731 |
 | **Actual Gap Count** | **146** |
 | Language Limitations (N/A) | 4 |
 | **Parity** | **66.3%** |
@@ -59,6 +59,7 @@
 - ✅ `AgentTeamBuilder`
 - ✅ `AgentTool`
 - ✅ `Agents`
+- ✅ `AnthropicProvider`
 - ✅ `ApiStats`
 - ✅ `ApprovalCallback`
 - ✅ `ApprovalDecision`
@@ -205,6 +206,7 @@
 - ✅ `GatewayMessage`
 - ✅ `GatewayProtocol`
 - ✅ `GatewaySessionProtocol`
+- ✅ `GeminiProvider`
 - ✅ `Guardrail`
 - ✅ `GuardrailAction`
 - ✅ `GuardrailChain`
@@ -289,6 +291,7 @@
 - ✅ `LlmMessage`
 - ✅ `LlmProtocol`
 - ✅ `LlmProvider`
+- ✅ `LlmRequest`
 - ✅ `LlmResponse`
 - ✅ `Loop`
 - ✅ `MCP`
@@ -341,6 +344,7 @@
 - ✅ `Output`
 - ✅ `OutputConfig`
 - ✅ `OutputPreset`
+- ✅ `OutputSchema`
 - ✅ `PARITY_AUTONOMY_PRESETS`
 - ✅ `PARITY_WORKING_FRAMES`
 - ✅ `PARITY_WORKING_PHASES`
@@ -689,6 +693,7 @@
 - ✅ `phone_rule`
 - ✅ `profanity_rule`
 - ✅ `prompt_with_handoff_instructions`
+- ✅ `provider_for`
 - ✅ `publish`
 - ✅ `record_event`
 - ✅ `register_approval_callback`
