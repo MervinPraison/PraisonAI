@@ -945,6 +945,22 @@ def parse_command(cmd: str, *, dialect: str = DIALECT_POSIX) -> List[ShellOp]:
         return [_fallback_op(cmd, dialect)]
 
 
+def expand_nested_home(cmd: str, home: str) -> str:
+    """Write *home* for each ``~`` that a POSIX shell started by *cmd* expands.
+
+    A ``~`` at the start of a word is left alone: the executor expands it.
+    """
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        return cmd
+    if not any(_basename(w) in _POSIX_SHELLS for w in words):
+        return cmd
+    return shlex.join(
+        re.sub(r"(?<=[\s'\"=:;&|(<>])~(?=[/\s'\";&|)]|$)", lambda _: home, w) for w in words
+    )
+
+
 def _fallback_op(cmd: str, dialect: str = DIALECT_POSIX) -> ShellOp:
     """Build a single ShellOp representing the whole command (legacy path)."""
     tokens = cmd.split()
