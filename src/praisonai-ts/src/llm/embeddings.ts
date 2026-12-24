@@ -15,8 +15,8 @@ export interface EmbeddingOptions {
   model?: string;
   /**
    * Requested output dimensions. Forwarded to the provider (OpenAI
-   * `dimensions`, AI SDK `providerOptions.openai.dimensions`) for models that
-   * support truncation. Omit to use the model default; passing a value an
+   * `dimensions`, Google `outputDimensionality`) for models that support
+   * truncation. Omit to use the model default; passing a value an
    * unsupported model ignores is the provider's error to raise, not something
    * this layer silently drops.
    */
@@ -289,7 +289,7 @@ const AI_SDK_EMBEDDING_PROVIDERS: Record<string, string> = {
 /**
  * Build the AI SDK `providerOptions` fragment that carries a requested
  * embedding dimension, or `{}` when none was requested. Only providers whose
- * models support dimension truncation (currently OpenAI) receive it; for the
+ * models support dimension truncation (OpenAI and Google) receive it; for the
  * rest the request is left off so the provider uses its native size.
  */
 function providerDimensionsOption(
@@ -299,10 +299,11 @@ function providerDimensionsOption(
   if (dimensions === undefined) {
     return {};
   }
-  if (provider === 'openai') {
-    return { providerOptions: { openai: { dimensions } } };
+  switch (AI_SDK_EMBEDDING_PROVIDERS[provider]) {
+    case 'openai': return { providerOptions: { openai: { dimensions } } };
+    case 'google': return { providerOptions: { google: { outputDimensionality: dimensions } } };
+    default: return {};
   }
-  return {};
 }
 
 /**
