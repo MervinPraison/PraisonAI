@@ -48,6 +48,14 @@ _EVIDENCE_GUIDANCE = (
     "event they do not show, and label anything unproven as an assumption."
 )
 
+_REVIEW_GUIDANCE = (
+    "When reviewing a proposed rule, filter, or removal, evaluate each "
+    "affected entry against the source data: list any valid entries that "
+    "would be lost and do not endorse discarding them. If the original files "
+    "are still available in the workspace, say which entries must be checked "
+    "there instead of calling the information irrecoverable."
+)
+
 
 def _build_agent_instructions(config: ACPConfig) -> str:
     """Compose the default agent instructions for the configured capabilities.
@@ -56,7 +64,12 @@ def _build_agent_instructions(config: ACPConfig) -> str:
     unsaved code or unrun tests as if it had saved or executed them when the
     corresponding tools were filtered out by read-only mode.
     """
-    parts = [_DEFAULT_AGENT_INSTRUCTIONS, _TEST_GUIDANCE, _EVIDENCE_GUIDANCE]
+    parts = [
+        _DEFAULT_AGENT_INSTRUCTIONS,
+        _TEST_GUIDANCE,
+        _EVIDENCE_GUIDANCE,
+        _REVIEW_GUIDANCE,
+    ]
     if not config.can_write():
         parts.append(
             "File writes are disabled in this session, so you cannot save or "

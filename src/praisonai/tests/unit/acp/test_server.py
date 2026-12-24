@@ -89,6 +89,17 @@ class TestACPServer:
             "execute_command", "internet_search",
         }
 
+    def test_instructions_require_careful_review_of_filters(self, monkeypatch):
+        server = ACPServer(config=ACPConfig(read_only=True))
+        tools = self._fake_tools()
+        monkeypatch.setattr(server, "_load_workspace_tools", lambda _workspace: tools)
+
+        instructions = server._get_agent().instructions
+
+        assert "list any valid entries" in instructions
+        assert "original files" in instructions
+        assert "instead of calling the information irrecoverable" in instructions
+
     def test_permission_flags_control_write_shell_and_network_tools(self, monkeypatch):
         config = ACPConfig(
             read_only=False,
