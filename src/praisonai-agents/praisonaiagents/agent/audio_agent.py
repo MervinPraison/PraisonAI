@@ -7,6 +7,7 @@ Follows the Agent() class patterns:
 - Lazy imports for LiteLLM (zero overhead until first use)
 - Async-safe with both sync and async methods
 """
+import logging
 import os
 from ._media_agent_helpers import _MediaAgentHelpers
 import warnings
@@ -16,6 +17,8 @@ from pathlib import Path
 
 # Filter out Pydantic warning about fields
 warnings.filterwarnings("ignore", "Valid config keys have changed in V2", UserWarning)
+
+logger = logging.getLogger(__name__)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # AudioConfig - Configuration dataclass following feature_configs.py patterns
@@ -79,7 +82,8 @@ class AudioAgent(_MediaAgentHelpers):
         - MiniMax: `minimax/speech-01`
     
     STT Providers:
-        - OpenAI: `openai/whisper-1`
+        - OpenAI: `openai/gpt-transcribe`
+          (`openai/whisper-1` is legacy; retires February 26, 2027)
         - Azure: `azure/whisper`
         - Groq: `groq/whisper-large-v3`
         - Deepgram: `deepgram/nova-2`
@@ -94,7 +98,7 @@ class AudioAgent(_MediaAgentHelpers):
         agent.speech("Hello world!", output="hello.mp3")
         
         # Speech-to-Text
-        agent = AudioAgent(llm="openai/whisper-1")
+        agent = AudioAgent(llm="openai/gpt-transcribe")
         text = agent.transcribe("audio.mp3")
         print(text)
         ```
@@ -102,7 +106,7 @@ class AudioAgent(_MediaAgentHelpers):
     
     # Default models
     DEFAULT_TTS_MODEL = "openai/tts-1"
-    DEFAULT_STT_MODEL = "openai/whisper-1"
+    DEFAULT_STT_MODEL = "openai/gpt-transcribe"
     
     def __init__(
         self,
@@ -125,7 +129,7 @@ class AudioAgent(_MediaAgentHelpers):
         Args:
             name: Agent name for identification
             instructions: Optional instructions
-            llm: Model name (e.g., "openai/tts-1", "openai/whisper-1")
+            llm: Model name (e.g., "openai/tts-1", "openai/gpt-transcribe")
             model: Alias for llm= parameter
             base_url: Custom API endpoint URL
             api_key: API key for the provider
@@ -282,6 +286,32 @@ class AudioAgent(_MediaAgentHelpers):
     # ─────────────────────────────────────────────────────────────────────────
     # Speech-to-Text (STT / Transcription)
     # ─────────────────────────────────────────────────────────────────────────
+
+    def _transcription_options(
+        self, model, language, temperature, use_config_temperature, kwargs
+    ) -> Dict[str, Any]:
+        """Build model-specific transcription options without changing async defaults."""
+        options = {}
+        selected_language = language or self._audio_config.language
+        is_gpt_transcribe = model.rsplit("/", 1)[-1].startswith("gpt-transcribe")
+
+        if is_gpt_transcribe:
+            if selected_language and "languages" not in kwargs:
+                options["languages"] = [selected_language]
+            if "response_format" not in kwargs:
+                options["response_format"] = "json"
+            if temperature is not None or self._audio_config.temperature != 0.0:
+                logger.warning("Ignoring temperature because %s does not support it", model)
+        else:
+            if selected_language:
+                options["language"] = selected_language
+            if temperature is not None:
+                options["temperature"] = temperature
+            elif use_config_temperature and self._audio_config.temperature != 0.0:
+                options["temperature"] = self._audio_config.temperature
+
+        options.update(kwargs)
+        return options
     
     def transcribe(
         self,
@@ -306,7 +336,7 @@ class AudioAgent(_MediaAgentHelpers):
             
         Example:
             ```python
-            agent = AudioAgent(llm="openai/whisper-1")
+            agent = AudioAgent(llm="openai/gpt-transcribe")
             text = agent.transcribe("audio.mp3")
             print(text)
             ```
@@ -321,17 +351,9 @@ class AudioAgent(_MediaAgentHelpers):
         else:
             params["file"] = file
         
-        if language:
-            params["language"] = language
-        elif self._audio_config.language:
-            params["language"] = self._audio_config.language
-            
-        if temperature is not None:
-            params["temperature"] = temperature
-        elif self._audio_config.temperature != 0.0:
-            params["temperature"] = self._audio_config.temperature
-        
-        params.update(kwargs)
+        params.update(self._transcription_options(
+            model, language, temperature, True, kwargs
+        ))
         
         if self.verbose:
             self.console.print(f"[cyan]Transcribing with {model}...[/cyan]")
@@ -367,15 +389,9 @@ class AudioAgent(_MediaAgentHelpers):
         else:
             params["file"] = file
         
-        if language:
-            params["language"] = language
-        elif self._audio_config.language:
-            params["language"] = self._audio_config.language
-            
-        if temperature is not None:
-            params["temperature"] = temperature
-        
-        params.update(kwargs)
+        params.update(self._transcription_options(
+            model, language, temperature, False, kwargs
+        ))
         
         response = await self.litellm.atranscription(**params)
         

@@ -35,6 +35,21 @@ class SpeechResult:
         return path
 
 
+def _hint_options(model: str, language: Optional[str], temperature: Optional[float]) -> Dict[str, Any]:
+    """Language and temperature in the form ``model`` accepts.
+
+    ``gpt-transcribe`` takes a ``languages`` list in place of ``language``, and
+    has no use for the default temperature of 0.
+    """
+    options: Dict[str, Any] = {}
+    is_gpt_transcribe = model.rsplit("/", 1)[-1].startswith("gpt-transcribe")
+    if language:
+        options.update({'languages': [language]} if is_gpt_transcribe else {'language': language})
+    if temperature is not None and not (is_gpt_transcribe and temperature == 0):
+        options['temperature'] = temperature
+    return options
+
+
 def transcribe(
     audio: Union[str, bytes, BinaryIO],
     model: str = "gpt-transcribe",
@@ -90,14 +105,11 @@ def transcribe(
             'timeout': timeout,
         }
         
-        if language:
-            call_kwargs['language'] = language
+        call_kwargs.update(_hint_options(model, language, temperature))
         if prompt:
             call_kwargs['prompt'] = prompt
         if response_format:
             call_kwargs['response_format'] = response_format
-        if temperature is not None:
-            call_kwargs['temperature'] = temperature
         if timestamp_granularities:
             call_kwargs['timestamp_granularities'] = timestamp_granularities
         if api_key:
@@ -164,14 +176,11 @@ async def atranscribe(
             'timeout': timeout,
         }
         
-        if language:
-            call_kwargs['language'] = language
+        call_kwargs.update(_hint_options(model, language, temperature))
         if prompt:
             call_kwargs['prompt'] = prompt
         if response_format:
             call_kwargs['response_format'] = response_format
-        if temperature is not None:
-            call_kwargs['temperature'] = temperature
         if timestamp_granularities:
             call_kwargs['timestamp_granularities'] = timestamp_granularities
         if api_key:
