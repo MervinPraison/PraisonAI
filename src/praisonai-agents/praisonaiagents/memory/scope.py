@@ -1,7 +1,7 @@
 """The person a gateway turn belongs to, for long-term memory.
 
 A gateway that recognises one person across platforms binds their id for the
-turn. It applies to every agent in the turn, sub-agents included, and wins over
+turn (in a shared group session, the group's id). It applies to every agent in the turn, sub-agents included, and wins over
 ``MemoryConfig.user_id``; pass ``metadata={"user_id": ...}`` to write elsewhere.
 ``FileMemory`` keeps one directory per instance and does not filter by user.
 """

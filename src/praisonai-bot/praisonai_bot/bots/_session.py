@@ -2043,14 +2043,17 @@ class BotSessionManager:
                 _clear_messenger = None  # type: ignore[assignment]
 
         # Issue #7862: with an identity resolver, long-term memory follows the
-        # person across platforms. Not read from the session context: its unified
-        # id is also set without a resolver, where memory stays the agent's own.
+        # person across platforms, as the session does. A shared group session
+        # (per_chat) keeps memories of its own: its transcript mixes speakers, and
+        # a fact told in private must not surface in the group, nor the reverse.
+        # Not read from the session context: its unified id is also set without a
+        # resolver, where memory stays the agent's own.
         _memory_scope = None
         if self._identity_resolver is not None:
             try:
                 from praisonaiagents.memory.scope import memory_user_scope
 
-                _memory_scope = memory_user_scope(self._storage_key(user_id))
+                _memory_scope = memory_user_scope(self._storage_key(user_id, **route))
                 _memory_scope.__enter__()
             except ImportError:
                 # Core 1.9.12 and older, which the dependency floor admits,

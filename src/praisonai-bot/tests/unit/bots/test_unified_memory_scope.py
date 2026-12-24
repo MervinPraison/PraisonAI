@@ -50,6 +50,23 @@ async def test_no_resolver_keeps_agent_memory_scope():
     assert agent.seen == ["agent-own-scope"]
 
 
+@pytest.mark.asyncio
+async def test_shared_group_session_keeps_memories_of_its_own():
+    """A per_chat transcript mixes speakers: nothing from it is filed under one of them."""
+    agent = ScopeRecordingAgent()
+    slack = BotSessionManager(platform="slack", identity_resolver=_linked_resolver(), session_scope="per_chat")
+
+    await slack.chat(agent, "U1", "hi", chat_id="C1")
+    await slack.chat(agent, "U2", "hi", chat_id="C1")
+    await slack.chat(agent, "U1", "hi", chat_id="C2")
+    await slack.chat(agent, "U1", "hi", chat_id="D1")  # a direct message
+
+    first, second, other_group, direct = agent.seen
+    assert first == second != other_group
+    assert not {first, other_group} & {"alice-global", "bob-global", "agent-own-scope"}
+    assert direct == "alice-global"
+
+
 def _linked_resolver():
     from praisonaiagents.session.identity import InMemoryIdentityResolver
 
