@@ -214,6 +214,16 @@ def test_file_rules_apply_next_to_cli_options(built, tmp_path, monkeypatch, name
     assert _all_deny(built), result.output
 
 
+@pytest.mark.parametrize("options", [[], ["--approval", "console"], ["--deny", "bash:x"]], ids=" ".join)
+def test_inline_rules_stay_ahead_of_the_agents_own(built, tmp_path, monkeypatch, options):
+    (tmp_path / "work/agents.yaml").write_text(AGENTS.replace("    role: A", """\
+    permissions: {"read:*": allow, "read:notes.txt": allow}
+    approval: {permissions: {"read:notes.txt": deny}}
+    role: A"""))
+    result = _invoke(monkeypatch, ["run", *options, "agents.yaml"])
+    assert _all_deny(built), result.output
+
+
 INLINE_RULE = AGENTS.replace("    role: A", '    approval: {permissions: {"read:*.txt": deny}}\n    role: A')
 AGENT_RULE = AGENTS.replace("    role: A", '    permissions: {"read:*.txt": deny}\n    role: A')
 

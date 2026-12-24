@@ -1062,10 +1062,10 @@ class AgentsGenerator:
                 for name, agent_config in (*roles.items(), *agents.items()):
                     declared = agent_config.get('approval')
                     if isinstance(declared, dict) and declared.get('permissions'):
-                        agent_config['permissions'] = {
-                            **permission_rules(agent_config.get('permissions'), f"{name}.permissions"),
-                            **permission_rules(declared['permissions'], f"{name}.approval.permissions"),
-                        }
+                        inline = permission_rules(declared['permissions'], f"{name}.approval.permissions")
+                        own = permission_rules(agent_config.get('permissions'), f"{name}.permissions")
+                        # The first rule that matches decides, so the inline ones stay first.
+                        agent_config['permissions'] = {**inline, **own, **inline}
 
             # Apply to 'roles' section (canonical format)
             for role_name, role_config in roles.items():
