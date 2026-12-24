@@ -956,12 +956,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         reply_to: Optional[str] = None,
         thread_id: Optional[str] = None,
     ) -> BotMessage:
-        """Send a text message via WhatsApp Cloud API."""
-        try:
-            import aiohttp
-        except ImportError:
-            raise ImportError("aiohttp is required for WhatsApp bot")
-
+        """Send a text message via WhatsApp Web or the Cloud API, by mode."""
         text = content if isinstance(content, str) else json.dumps(content)
 
         # Split long messages (WhatsApp limit: 4096 chars)
@@ -969,6 +964,24 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         chunks = [text[i:i + max_len] for i in range(0, len(text), max_len)]
 
         sent_msg = None
+        if getattr(self, "_mode", "cloud") == "web":
+            for chunk in chunks:
+                await self._rate_limiter.acquire(to)
+                # The adapter logs a failed send and returns no id.
+                msg_id = self._web_adapter and await self._web_adapter.send_message(to, chunk)
+                if not msg_id:
+                    raise RuntimeError("WhatsApp Web did not send the message (see the log)")
+                sent_msg = BotMessage(
+                    message_id=msg_id, content=chunk, message_type=MessageType.TEXT,
+                    sender=self._bot_user, channel=BotChannel(channel_id=to, channel_type="dm"),
+                )
+            return sent_msg or BotMessage(content=text)
+
+        try:
+            import aiohttp
+        except ImportError:
+            raise ImportError("aiohttp is required for WhatsApp bot")
+
         for chunk in chunks:
             url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
             headers = {
