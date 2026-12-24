@@ -155,6 +155,45 @@ def test_run_repeated_after_a_crash_is_sent_once(tmp_path, monkeypatch, second):
     assert bot.sent == [("15550100", "done")]
 
 
+def test_run_sent_by_a_crashed_gateway_is_not_handed_over_again(tmp_path, monkeypatch, live):
+    """Another process may claim the one-shot that the dead gateway had already sent."""
+    store = FileScheduleStore(str(tmp_path / "jobs.json"))
+    store.add(_job(delete_after_run=True))
+    bot = _Bot("whatsapp")
+    monkeypatch.setattr(ScheduleRunner, "mark_run", lambda *a, **k: None)
+    now = time.time() + 10
+    _tick(_gateway(whatsapp=bot), store, now, "done")
+    store = FileScheduleStore(str(tmp_path / "jobs.json"))
+    (job,) = store.claim_due(now + 10, "cron", lease_seconds=1)
+    result = asyncio.run(_run_with(live(_gateway(whatsapp=bot)), job))
+    assert result.delivered is True
+    assert bot.sent == [("15550100", "done")]
+
+
+def test_send_that_times_out_is_not_repeated_on_every_tick(monkeypatch):
+    """The timed-out message may have arrived, so six hours must not bring hundreds of copies."""
+    sent, clock = [], [time.time()]
+
+    class _TimesOut(_Bot):
+        async def send_message(self, channel_id, text, thread_id=None):
+            sent.append(text)
+            raise TimeoutError("read timed out")
+
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    gw = _gateway(whatsapp=_TimesOut("whatsapp"))
+    gw._scheduled_outbox = None  # the gateway's own settings
+
+    async def scenario():
+        await gw._deliver_scheduled_result(DeliveryTarget.parse("whatsapp:1"), "x", run_key="r")
+        for _ in range(7 * 60):
+            clock[0] += 60
+            await gw._drain_scheduled_outbox()
+
+    asyncio.run(scenario())
+    assert 10 < len(sent) < 60
+    assert [row.status for row in _rows()] == ["permanent_failure"]
+
+
 @pytest.mark.parametrize("bots", [
     {}, {"telegram": _Bot("telegram")}, {"telegram": _Bot("telegram", running=False)},
 ])
@@ -242,7 +281,7 @@ def test_crash_between_hand_over_and_send_loses_and_doubles_nothing(live, monkey
     # The one-shot itself is claimed again too, by the gateway or by another process.
     for executor in (_executor(delivery_handler=successor._deliver_scheduled_result), _executor()):
         again = asyncio.run(executor._execute_one(_one_shot(2)))
-        assert "already gave this result" in again.delivery_error
+        assert "already left this result" in again.delivery_error
     assert bot.sent == []
 
     asyncio.run(successor._drain_scheduled_outbox())

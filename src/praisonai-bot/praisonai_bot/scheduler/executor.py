@@ -1760,7 +1760,7 @@ class ScheduledAgentExecutor:
         is asked to send it (see :mod:`._handoff`).
         """
         if job is not None:
-            from ._handoff import hand_over, handed_over_before
+            from ._handoff import hand_over, handed_over_before, run_key
 
             if await handed_over_before(job):
                 return True
@@ -1768,9 +1768,8 @@ class ScheduledAgentExecutor:
             kwargs = {}
             if authored_by != "agent":
                 kwargs["authored_by"] = authored_by
-            # The claim sets ``last_run_at``; a run repeated after a crash keeps it.
-            if getattr(job, "last_run_at", None):
-                kwargs["run_key"] = f"{job.id}:{job.last_run_at!r}"
+            if job is not None and run_key(job):
+                kwargs["run_key"] = run_key(job)
             if kwargs:
                 try:
                     accepted = inspect.signature(self._deliver).parameters

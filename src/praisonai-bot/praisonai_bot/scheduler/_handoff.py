@@ -71,24 +71,30 @@ def _route(delivery: Any) -> Tuple[Optional[str], str]:
     return ":".join(str(part) for part in (head, chat, delivery.thread_id) if part), ""
 
 
-def _job_key(job: Any) -> str:
-    """A key per run. A one-shot claimed again after a crash gets the same key."""
-    if getattr(job, "_retiring", 0) and job.last_run_at:
-        return f"handoff:{job.id}:{job.last_run_at!r}"
+def run_key(job: Any) -> Optional[str]:
+    """Name of the claimed run: the claim sets ``last_run_at``, a repeat after a crash keeps it."""
+    claimed_at = getattr(job, "last_run_at", None)
+    return f"{job.id}:{claimed_at!r}" if claimed_at else None
+
+
+def _outbox_key(job: Any) -> str:
+    """The gateway's own key for this run, so whoever repeats a one-shot finds its row."""
+    if getattr(job, "_retiring", 0) and run_key(job):
+        return f"sched:{run_key(job)}"
     return f"handoff:{uuid.uuid4().hex}"
 
 
 async def handed_over_before(job: Any) -> bool:
-    """Whether a crashed attempt of this one-shot already reached the gateway.
+    """Whether a crashed attempt of this one-shot, here or in the gateway, is in its outbox.
 
     Returns ``True`` once the gateway sent it and raises while it has not, so
     the retry never sends a second copy.
     """
     if getattr(job, "_retiring", 0) != 2 or not outbox_path().exists():
         return False
-    status = await asyncio.to_thread(lambda: _open_outbox().status_for(_job_key(job)))
+    status = await asyncio.to_thread(lambda: _open_outbox().status_for(_outbox_key(job)))
     if status not in (None, "sent"):
-        raise RuntimeError(f"an earlier attempt already gave this result to the gateway (status: {status})")
+        raise RuntimeError(f"an earlier attempt already left this result with the gateway (status: {status})")
     return status == "sent"
 
 
@@ -98,7 +104,7 @@ async def hand_over(delivery: Any, text: str, job: Any = None) -> bool:
     Returns ``True`` once the gateway confirms the send. Raises when the gateway
     has the result but has not sent it yet; the caller must not send it again.
     """
-    key = _job_key(job)
+    key = _outbox_key(job)
     try:
         route, reason = await asyncio.to_thread(_route, delivery)
         if route is None:

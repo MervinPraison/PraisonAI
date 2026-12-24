@@ -8114,9 +8114,14 @@ class WebSocketGateway:
             return self._scheduled_outbox
         try:
             from praisonai_bot.bots import OutboundQueue
+            from praisonai_bot.bots._resilience import BackoffPolicy
             from praisonai_bot.scheduler._handoff import outbox_path
 
-            self._scheduled_outbox = OutboundQueue(outbox_path())
+            # Every tick drains this queue for hours. A send that times out may
+            # still have arrived, so a failing row is tried ever less often.
+            self._scheduled_outbox = OutboundQueue(
+                outbox_path(), backoff=BackoffPolicy(max_ms=15 * 60_000),
+            )
         except Exception as e:  # pragma: no cover - defensive import/build guard
             logger.debug(
                 "OutboundQueue unavailable for scheduled delivery, falling back "
@@ -9478,9 +9483,9 @@ class WebSocketGateway:
             # ``session_id`` (``cron_<job.id>`` for scheduled runs) is folded
             # into the idempotency key so a crash-and-resume that re-fires the
             # same job run to the same target is deduplicated in-process.
-            idem = (
+            idem = f"sched:{run_key}" if run_key else (
                 f"sched:{channel}:{channel_id}:{session_id or ''}:"
-                f"{run_key or _delivery_text_digest(text)}"
+                f"{_delivery_text_digest(text)}"
             )
             # The router now preserves the thread segment end-to-end, so a
             # threaded delivery routes through the SHARED router directly (its
