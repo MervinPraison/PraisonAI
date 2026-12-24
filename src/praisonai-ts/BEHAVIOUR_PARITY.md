@@ -25,7 +25,7 @@ needs a test proving the option changes what the code does.
 | `Task.__init__` | 4 |
 | **Total** | **10** |
 
-Plus 18 options that work for some inputs and announce themselves for the rest.
+Plus 17 options that work for some inputs and announce themselves for the rest.
 
 ## The queue
 
@@ -58,7 +58,6 @@ add a test proving the option changes what the code does, and regenerate.
 | `Agent` | `knowledge` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent` | `memory` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent` | `reasoningEffort` | `src/praisonai-ts/src/agent/simple.ts` |
-| `Agent` | `toolConfig` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent` | `web` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent.chat` | `outputPydantic` | `src/praisonai-ts/src/agent/simple.ts` |
 | `Agent.chat` | `seed` | `src/praisonai-ts/src/agent/simple.ts` |
