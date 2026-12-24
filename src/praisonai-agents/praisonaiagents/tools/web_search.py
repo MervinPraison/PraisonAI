@@ -282,8 +282,11 @@ def _search_brave(query: str, max_results: int = 5, extra_snippets: bool = True)
     }
     
     check_egress_host("api.search.brave.com", purpose="web_search")
-    response = requests.get(url, headers=headers, params=params, timeout=10)
+    # Only the host above was checked, so do not follow a redirect to another one.
+    response = requests.get(url, headers=headers, params=params, timeout=10, allow_redirects=False)
     response.raise_for_status()
+    if 300 <= response.status_code < 400:
+        raise RuntimeError(f"Brave Search answered with a redirect ({response.status_code})")
     data = response.json()
     
     results = []

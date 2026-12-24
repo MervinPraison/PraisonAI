@@ -130,7 +130,8 @@ def egress_policy_scope(engine):
 
     Covers tools that check URLs through this module, and Brave search. Not
     covered: search and crawl provider libraries (Tavily, Exa, You.com,
-    DuckDuckGo), MCP connections, shell commands and model calls.
+    DuckDuckGo), MCP connections, shell commands and model calls. A redirect
+    inside the Crawl4AI browser is checked after the browser followed it.
     """
     if engine is None or not _governs_network(engine):
         yield

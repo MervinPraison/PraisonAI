@@ -168,8 +168,12 @@ def test_brave_search_checks_the_policy(monkeypatch):
 
     def get(url, **kwargs):
         sent.append(url)
-        return types.SimpleNamespace(raise_for_status=lambda: None, json=lambda: {})
+        assert kwargs["allow_redirects"] is False
+        return types.SimpleNamespace(
+            raise_for_status=lambda: None, json=lambda: {}, status_code=status
+        )
 
+    status = 200
     monkeypatch.setitem(sys.modules, "requests", types.SimpleNamespace(get=get))
     with egress_policy_scope(_engine(allow_hosts=["docs.mycorp.com"])):
         with pytest.raises(EgressBlockedError):
@@ -177,7 +181,10 @@ def test_brave_search_checks_the_policy(monkeypatch):
     assert sent == []
     with egress_policy_scope(_engine(allow_hosts=["api.search.brave.com"])):
         assert web_search._search_brave("q") == []
-    assert len(sent) == 1
+        status = 302
+        with pytest.raises(RuntimeError, match="redirect"):
+            web_search._search_brave("q")
+    assert len(sent) == 2
 
 
 def test_isolated_code_tool_calls_keep_the_policy():
