@@ -39,9 +39,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
-from praisonaiagents.rooms import (
-    Room, RoomConfig, RoomEvent, RoundRobinRoomPlanner, bind_room_execution_policy, extract_mentions,
-)
+from praisonaiagents import rooms as core_rooms
+from praisonaiagents.rooms import Room, RoomConfig, RoomEvent, RoundRobinRoomPlanner, extract_mentions
 
 logger = logging.getLogger(__name__)
 
@@ -327,7 +326,12 @@ class GatewayRoom:
             policy = getattr(self.config, "execution_policy", None)
             try:
                 # Room-wide limits on this member's own clone, for this turn only.
-                with bind_room_execution_policy(policy, agent):
+                binding = (
+                    contextlib.nullcontext()
+                    if policy is None
+                    else core_rooms.bind_room_execution_policy(policy, agent)
+                )
+                with binding:
                     if blocking or not hasattr(agent, "achat"):
                         # Sync path: already on an executor thread (see ``chat``),
                         # so call ``agent.chat`` directly rather than binding the
@@ -583,6 +587,12 @@ def _validate_voices(name: str, voices: Any, roster: Sequence[str]) -> Dict[str,
     return {str(k): str(v) for k, v in voices.items()}
 
 
+def _parse_room_config(name: str, data: Dict[str, Any]) -> RoomConfig:
+    if data.get("execution_policy") is not None and not hasattr(core_rooms, "bind_room_execution_policy"):
+        raise ValueError(f"Room {name!r}: execution_policy requires a newer praisonaiagents")
+    return RoomConfig.from_dict(name, data)
+
+
 def build_rooms(
     rooms_cfg: Optional[Mapping[str, Any]],
     agents: Mapping[str, Any],
@@ -595,7 +605,7 @@ def build_rooms(
     """
     rooms: Dict[str, GatewayRoom] = {}
     for name, data in (rooms_cfg or {}).items():
-        config = RoomConfig.from_dict(str(name), data or {})
+        config = _parse_room_config(str(name), data or {})
         missing = [a for a in config.roster if a not in agents]
         if missing:
             logger.warning(

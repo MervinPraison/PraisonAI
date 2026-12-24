@@ -460,6 +460,26 @@ def test_build_rooms_rejects_unknown_execution_policy_key():
         build_rooms({"standup": {"roster": ["a"], "execution_policy": {"approval_mode": "manual"}}}, {})
 
 
+def test_older_core_runs_ordinary_rooms_and_rejects_configured_execution_policy(monkeypatch):
+    from praisonaiagents import rooms as core_rooms
+    from praisonai_bot.bots._config_schema import validate_gateway_config
+
+    monkeypatch.delattr(core_rooms, "bind_room_execution_policy", raising=False)
+    agents = {"researcher": FakeAgent("researcher")}
+    ordinary = {"standup": {"roster": ["researcher"]}}
+    assert "**researcher**" in build_rooms(ordinary, agents)["room:standup"].chat("hello")
+
+    guarded = {"standup": {"roster": ["researcher"], "execution_policy": {"max_iterations": 2}}}
+    with pytest.raises(ValueError, match="execution_policy requires a newer praisonaiagents"):
+        build_rooms(guarded, agents)
+    with pytest.raises(ValueError, match="execution_policy requires a newer praisonaiagents"):
+        validate_gateway_config({
+            "agents": {"researcher": {}},
+            "rooms": guarded,
+            "channels": {"telegram": {"token": "x", "routes": {"group": "room:standup"}}},
+        })
+
+
 def test_room_through_session_manager_persists_transcript():
     from praisonai_bot.bots._session import BotSessionManager
 
