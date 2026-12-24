@@ -10679,8 +10679,8 @@ class WebSocketGateway:
         - temperature: LLM temperature (optional, uses SDK default)
         - base_url: Custom LLM endpoint URL (optional)
         - api_key: API key for LLM provider (optional)
-        - max_budget / max_execution_time: the SDK's per-agent spend (USD) and
-          per-turn time (seconds) limits (optional)
+        - max_budget / max_execution_time / max_steps: the SDK's per-agent
+          spend (USD), per-turn time (seconds) and per-turn step limits (optional)
 
         Args:
             agents_cfg: The ``agents`` section of the config.
@@ -10821,7 +10821,7 @@ class WebSocketGateway:
             # Python-built config gets the same errors.
             from praisonai_bot.bots._config_schema import AgentConfigSchema
 
-            limit_keys = ("max_budget", "max_execution_time")
+            limit_keys = ("max_budget", "max_execution_time", "max_steps")
             limits = {k: agent_def[k] for k in limit_keys if agent_def.get(k) is not None}
             if limits:
                 try:

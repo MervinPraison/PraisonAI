@@ -106,6 +106,19 @@
           ],
           "default": null,
           "title": "Max Execution Time"
+        },
+        "max_steps": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Steps"
         }
       },
       "title": "AgentConfigSchema",

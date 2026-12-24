@@ -41,7 +41,7 @@ class SttConfig:
         echo_transcripts: Echo the recognised text back to the user.
         language: Optional forced language code (``"en"``, ``"es"`` …).
         model: Optional STT model override. Its provider prefix picks the
-            provider (``openai/whisper-1``, ``groq/whisper-large-v3`` …). When
+            provider (``openai/gpt-transcribe``, ``groq/whisper-large-v3`` …). When
             unset, the first provider with a credential in the environment is
             used.
     """
@@ -131,7 +131,7 @@ def resolve_stt_config(config: Any) -> SttConfig:
 # Cloud STT providers tried, in order, when no ``stt.model`` is configured
 # (Issue #7628): the first one whose credential is present wins.
 _STT_MODELS_BY_KEY = (
-    ("OPENAI_API_KEY", "openai/whisper-1"),
+    ("OPENAI_API_KEY", "openai/gpt-transcribe"),
     ("GROQ_API_KEY", "groq/whisper-large-v3"),
 )
 
