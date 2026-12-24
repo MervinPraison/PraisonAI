@@ -29,6 +29,7 @@ class AgentTurnDeadlockError(RuntimeError, PraisonAIError):
 class _Turn:
     place = None  # the thread or task it runs in now; None once it has ended
     wants = None  # the lock it waits for
+    lent = False  # whether a worker or task may run as it
 
     @contextmanager
     def here(self):
@@ -133,6 +134,7 @@ def awaited(work):
     turn = _blocked_turn()
     if turn is None:
         return work
+    turn.lent = True
     if not asyncio.iscoroutine(work):
         return turn.here()(work)
 
@@ -274,7 +276,7 @@ def serial_stream_turn(method):
         def step(call, *values):
             """Run ``call`` as this turn. Plain code: it runs for every chunk."""
             nonlocal turn
-            place = turn.place = _place()
+            turn.place = _place()
             ids = _turn_ids.get()
             token, ids_token = _turn.set(turn), _turn_ids.set({**ids, id(self): run_id})
             try:
@@ -282,9 +284,9 @@ def serial_stream_turn(method):
             finally:
                 _turn_ids.reset(ids_token)
                 _turn.reset(token)
-                if turn.place is not place:  # a worker is left behind: not our wait
-                    turn = _owners[lock] = _Turn()
                 turn.place = None
+                if turn.lent:  # a worker may be left behind, or start late: not our wait
+                    turn = _owners[lock] = _Turn()
 
         with _waiting(self, lock):
             lock.acquire()
@@ -308,11 +310,13 @@ def serial_stream_turn(method):
                     return stop.value
                 sent = yield chunk
         finally:
-            step(gen.close)
-            _owners.pop(lock, None)
-            # Not reset(token): streams can end out of order, and a token
-            # restore would drop or revive another agent's mark.
-            _held.set(_held.get() - {id(self)})
-            lock.release()
+            try:
+                step(gen.close)
+            finally:
+                _owners.pop(lock, None)
+                # Not reset(token): streams can end out of order, and a token
+                # restore would drop or revive another agent's mark.
+                _held.set(_held.get() - {id(self)})
+                lock.release()
 
     return wrapper

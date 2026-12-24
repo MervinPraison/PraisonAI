@@ -1065,3 +1065,70 @@ def test_a_stream_is_one_turn_and_looks_for_a_cycle_only_inside_another(monkeypa
     calls.clear()
     b.chat(lambda: list(a.stream(None, None)))
     assert calls.count("_blocked_turn") > 3  # for b, for a, and for each step of a
+
+
+@pytest.mark.parametrize("ends", ["after the stream", "inside a later step"])
+def test_a_worker_that_starts_after_its_stream_step_is_not_a_wait_of_the_stream(ends):
+    """The step ended before a busy pool started its worker, so the stream does not wait for it."""
+    a, b = Bot("a"), Bot("b")
+    b_busy, b_calls, started, end = (threading.Event() for _ in range(4))
+    left = []
+
+    def worker():
+        started.set()
+        assert end.wait(LIMIT)
+
+    def leave_a_worker():
+        left.append((contextvars.copy_context(), turn_lock.awaited(b.chat if ends == "after the stream" else worker)))
+        return "left"
+
+    def b_calls_a():
+        b_busy.set()
+        assert b_calls.wait(LIMIT)
+        return a.chat()
+
+    def refused():
+        end.set()
+        done()
+        b_calls.set()
+        _pause()  # b waits for a, so a must not wait for b
+        with pytest.raises(turn_lock.AgentTurnDeadlockError):
+            b.chat()
+        return "refused"
+
+    b_turn = _start(lambda: b.chat(b_calls_a))
+    assert b_busy.wait(LIMIT)
+    stream = a.stream(leave_a_worker, None if ends == "after the stream" else refused)
+    # In its own context: the stream may end on another thread.
+    assert contextvars.copy_context().run(next, stream) == "left"
+    context, work = left[0]
+    done = _start(lambda: context.run(work))
+    if ends == "after the stream":
+        _pause()  # the worker waits for b
+        b_calls.set()
+        _pause()  # b waits for a
+        assert list(stream) == ["a"]
+        assert done() == ["b"]
+    else:
+        assert started.wait(LIMIT)
+        rest = _start(lambda: list(stream))  # on a thread: it hung here
+        assert rest() == [["refused"]]
+    assert b_turn() == ["a"]
+
+
+def test_a_stream_whose_cleanup_raises_frees_its_agent():
+    class Broken(Bot):
+        @turn_lock.serial_stream_turn
+        def stream(self):
+            try:
+                yield 1
+            finally:
+                raise ValueError("cleanup")
+
+    a = Broken("a")
+    stream = a.stream()
+    next(stream)
+    with pytest.raises(ValueError, match="cleanup"):
+        stream.close()
+    assert id(a) not in turn_lock._held.get()
+    assert _start(a.chat)() == ["a"]
