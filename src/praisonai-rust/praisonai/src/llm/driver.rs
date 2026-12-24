@@ -190,6 +190,7 @@ impl<W: Wire> Driver<W> {
             &path.iter().map(String::as_str).collect::<Vec<_>>(),
             self.config.api_key.as_deref(),
             self.config.connect_timeout,
+            self.config.http2,
         )?;
         if let (true, Some((name, value))) = (stream, W::STREAM_QUERY) {
             endpoint.add_query(name, value);
@@ -256,15 +257,17 @@ impl<W: Wire> Driver<W> {
                 Err(failure) if failure.kind == LlmErrorKind::InvalidRequest => failure,
                 result => return result,
             };
-            let named = |fallback: &Fallback| {
+            let sign = |fallback: &Fallback| {
                 let message = &failure.message;
-                fallback.signs.iter().any(|sign| message.contains(*sign))
+                fallback.signs.iter().find(|sign| message.contains(**sign))
             };
             let mut body = build(&changes)?;
             let before = changes.len();
             for repair in W::REPAIRS {
-                if named(repair) && change(repair, &mut body) {
-                    tracing::warn!("the request is sent again, changed: {}", failure.message);
+                let Some(sign) = sign(repair) else { continue };
+                if change(repair, &mut body) {
+                    // Not the whole message, which can quote the conversation.
+                    tracing::warn!("the request was refused ({sign}) and is sent again, changed");
                     changes.push(repair);
                 }
             }
@@ -272,7 +275,7 @@ impl<W: Wire> Driver<W> {
             // what is changed below is changed for good.
             if changes.len() == before {
                 for (fallback, needed) in W::FALLBACKS.iter().zip(&self.needed) {
-                    if named(fallback) && change(fallback, &mut body) {
+                    if sign(fallback).is_some() && change(fallback, &mut body) {
                         needed.store(true, Ordering::Relaxed);
                         changes.push(fallback);
                     }
@@ -485,6 +488,15 @@ mod tests {
     use super::*;
     use crate::llm::{LlmProvider, Message, OpenAiProvider};
 
+    /// Whether this is a request with all of its body.
+    fn is_whole(request: &[u8]) -> bool {
+        let request = String::from_utf8_lossy(request).to_lowercase();
+        request.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+            let length = head.split("content-length: ").nth(1).unwrap();
+            body.len() == length.lines().next().unwrap().parse::<usize>().unwrap()
+        })
+    }
+
     #[tokio::test]
     async fn a_connection_is_used_again_after_a_streamed_reply() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -495,7 +507,7 @@ mod tests {
             let mut received = vec![0; 64 * 1024];
             loop {
                 let mut length = 0;
-                while !received[..length].ends_with(b"}") {
+                while !is_whole(&received[..length]) {
                     match connection.read(&mut received[length..]).await.unwrap() {
                         0 => return,
                         more => length += more,

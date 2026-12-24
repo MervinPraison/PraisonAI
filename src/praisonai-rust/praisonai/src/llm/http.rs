@@ -28,31 +28,35 @@ pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// example between `#[tokio::test]` cases, or `block_on` in a fresh runtime).
 /// Cloning a client is cheap (it is an `Arc`).
 ///
-/// Only HTTP/1.1 is used, so every call in flight has a connection of its own.
-/// Over HTTP/2 all of them share one, and servers usually allow about 100 at a
-/// time there. The others would wait for a free place, with their time limit
-/// running. So a program needs one open file for each call at the same time.
+/// Without `http2` every call in flight has a connection of its own, see
+/// [`LlmConfig::http2`](super::LlmConfig::http2).
 ///
 /// A connection that nobody uses is closed after 4 seconds: many servers close
 /// theirs after 5, and a request that meets the close halfway fails.
 ///
 /// It sets a connect timeout only, which belongs to the client and so to the
-/// cache key: callers bound the request itself.
-pub(crate) fn http_client(connect_timeout: Duration) -> reqwest::Result<reqwest::Client> {
-    type Key = (Option<tokio::runtime::Id>, Duration);
+/// cache key, like `http2`: callers bound the request itself.
+pub(crate) fn http_client(
+    connect_timeout: Duration,
+    http2: bool,
+) -> reqwest::Result<reqwest::Client> {
+    type Key = (Option<tokio::runtime::Id>, Duration, bool);
     static CLIENTS: once_cell::sync::Lazy<Mutex<HashMap<Key, reqwest::Client>>> =
         once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 
     let runtime = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
-    let key = (runtime, connect_timeout);
+    let key = (runtime, connect_timeout, http2);
     if let Some(c) = CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(c.clone());
     }
     // Build outside the lock: loading the root store can take a while. A
     // failed build is returned, not cached, so a later call can retry.
-    let built = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder();
+    if !http2 {
+        builder = builder.http1_only();
+    }
+    let built = builder
         .connect_timeout(connect_timeout)
-        .http1_only()
         .pool_idle_timeout(Duration::from_secs(4))
         .redirect(same_server_only())
         .build()?;
@@ -432,28 +436,38 @@ mod tests {
         assert!(map.len() <= MAX_CACHED_CLIENTS);
     }
 
-    // HTTP/2 would put all calls on one connection, where most of a crowd waits.
     #[tokio::test]
-    async fn https_servers_are_not_offered_http2() {
+    async fn https_servers_are_offered_http2_only_on_request() {
+        use crate::llm::{LlmConfig, LlmProvider, Message, OpenAiProvider};
         use tokio::io::AsyncReadExt;
-        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("https://{}/", server.local_addr().unwrap());
-        let client = http_client(DEFAULT_CONNECT_TIMEOUT).unwrap();
-        let hello = async {
-            let (mut connection, _) = server.accept().await.unwrap();
-            let mut header = [0; 5];
-            connection.read_exact(&mut header).await.unwrap();
-            let mut hello = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
-            connection.read_exact(&mut hello).await.unwrap();
-            hello
-        };
-        // Protocols are offered in clear text, each after its length.
-        let both = async { tokio::join!(client.get(url).send(), hello).1 };
-        let hello = tokio::time::timeout(Duration::from_secs(10), both).await;
-        let hello = hello.unwrap();
-        let offers = |name: &[u8]| hello.windows(name.len()).any(|part| part == name);
-        assert!(offers(b"\x08http/1.1"));
-        assert!(!offers(b"\x02h2"));
+        for http2 in [false, true] {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("https://{}/v1", server.local_addr().unwrap());
+            let mut config = LlmConfig::new("m")
+                .api_key("k")
+                .base_url(url)
+                .max_retries(0);
+            if http2 {
+                config = config.http2(true);
+            }
+            let hello = async {
+                let (mut connection, _) = server.accept().await.unwrap();
+                let mut header = [0; 5];
+                connection.read_exact(&mut header).await.unwrap();
+                let mut hello = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+                connection.read_exact(&mut hello).await.unwrap();
+                hello
+            };
+            // Protocols are offered in clear text, each after its length.
+            let provider = OpenAiProvider::new(config);
+            let messages = [Message::user("Hi")];
+            let both = async { tokio::join!(provider.chat(&messages, None), hello).1 };
+            let hello = tokio::time::timeout(Duration::from_secs(10), both).await;
+            let hello = hello.unwrap();
+            let offers = |name: &[u8]| hello.windows(name.len()).any(|part| part == name);
+            assert!(offers(b"\x08http/1.1"));
+            assert_eq!(offers(b"\x02h2"), http2);
+        }
     }
 
     #[tokio::test]
@@ -465,7 +479,7 @@ mod tests {
         let moved = Reply::new("307 Temporary Redirect", &location, "");
         let within = Reply::new("307 Temporary Redirect", "Location: /v1/y\r\n", "");
         let server = TestServer::start([moved, within, ok()]).await;
-        let client = http_client(DEFAULT_CONNECT_TIMEOUT).unwrap();
+        let client = http_client(DEFAULT_CONNECT_TIMEOUT, false).unwrap();
         let ask = || {
             let request = client.post(format!("{}/x", server.base_url));
             request.header("x-goog-api-key", "secret").body("{}").send()

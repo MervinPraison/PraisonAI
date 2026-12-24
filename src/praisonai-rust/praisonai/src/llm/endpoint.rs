@@ -37,7 +37,8 @@ impl Endpoint {
         api_key: Option<&str>,
         connect_timeout: Duration,
     ) -> Result<Self, LlmFailure> {
-        Self::of(&OPENAI, base_url, path, api_key, connect_timeout)
+        // Few calls at a time, so the server may choose HTTP/2.
+        Self::of(&OPENAI, base_url, path, api_key, connect_timeout, true)
     }
 
     /// Check the settings. Fails before any network use.
@@ -47,6 +48,7 @@ impl Endpoint {
         path: &[&str],
         api_key: Option<&str>,
         connect_timeout: Duration,
+        http2: bool,
     ) -> Result<Self, LlmFailure> {
         let url = api_url(&service.base_url(base_url), path)?;
         let key = service.key(api_key);
@@ -77,7 +79,7 @@ impl Endpoint {
             warn_if_unencrypted(&url);
         }
         Ok(Self {
-            client: http_client(connect_timeout).map_err(transport_failure)?,
+            client: http_client(connect_timeout, http2).map_err(transport_failure)?,
             service,
             url,
             headers,

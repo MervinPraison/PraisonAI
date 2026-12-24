@@ -913,7 +913,7 @@ mod tests {
             [false, true, true],
             [false, false, true],
             [false, false, false],
-            // A new attempt. The refused schema is of one conversation only.
+            // A new attempt, which does not know that the schema was refused.
             [true, false, false],
             [true, false, false],
         ];

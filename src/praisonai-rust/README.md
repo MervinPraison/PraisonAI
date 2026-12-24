@@ -164,8 +164,10 @@ default; a profile of yours with `panic = "abort"` ends the process instead.
 Cargo ignores the profiles of dependencies, so this is your binary's choice.
 
 Every model call in flight has a connection of its own. For about 1,000 or more
-at the same time, raise the limit on open files (`ulimit -n`), which is often 1,024. The server has
-to accept HTTP/1.1; one that speaks only HTTP/2 needs a proxy in front of it.
+at the same time, raise the limit on open files (`ulimit -n`), which is often 1,024.
+Or set `LlmConfig::http2(true)`: the calls then share a connection where the server
+speaks HTTP/2, and most servers answer about 100 at a time on it. Servers that speak
+only HTTP/2 need this too.
 
 ## Other models, failover and tests
 
