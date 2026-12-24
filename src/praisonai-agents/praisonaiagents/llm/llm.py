@@ -34,7 +34,10 @@ from ..tools.call_executor import (
     _run_with_timeout, create_tool_call_executor, run_single_tool_call,
 )
 from ..tools.schema import build_tool_definition
-from ._helpers import inject_steering, tool_parse_error_message, usage_detail, usage_value
+from ._helpers import (
+    inject_steering, notify_tool_call, split_at_tool_limit, tool_parse_error_message,
+    usage_detail, usage_value,
+)
 from .error_classifier import is_hook_failure
 from .openai_client import _field, parse_tool_arguments, response_failed
 from ._model_middleware import around_completion, around_responses, around_responses_build
@@ -2219,10 +2222,8 @@ Respond with ONLY a valid JSON tool call in this format:
     def _tool_limit_result(self, results, limit, response=None, responses=False):
         if response is not None:
             if responses:
-                self._track_token_usage(response, self.model)
                 answer = self._extract_from_responses_output(response)[0]
             else:
-                # Chat Completions already records usage in the retry wrapper.
                 answer = response["choices"][0]["message"].get("content")
             if isinstance(answer, str) and answer.strip():
                 return answer, response
@@ -2232,22 +2233,26 @@ Respond with ONLY a valid JSON tool call in this format:
             notice += "\n\nTool results gathered so far:\n" + "\n---\n".join(map(str, results))[-8000:]
         return notice, None
 
-    def _answer_after_tool_limit(self, messages, limit, results, temperature, tools, kwargs, *, responses=False):
+    def _answer_after_tool_limit(self, messages, limit, results, temperature, tools, kwargs, *, responses=False, agent_name=None):
         if results:
             try:
                 params = self._tool_limit_params(messages, temperature, tools, kwargs, responses)
-                complete = self._call_responses_api if responses else self._completion_with_retry
-                return self._tool_limit_result(results, limit, complete(**params), responses)
+                self._notify_llm_start(agent_name)
+                response = (self._call_responses_api if responses else self._completion_with_retry)(**params)
+                if responses:  # the only one of the four calls that does not record its own usage
+                    self._track_token_usage(response, self.model)
+                return self._tool_limit_result(results, limit, response, responses)
             except (BudgetExceededError, _AgentRequestCancelled):
                 raise
             except Exception as error:
                 logger.warning("Final answer after the tool call limit failed: %s", error)
         return self._tool_limit_result(results, limit)
 
-    async def _aanswer_after_tool_limit(self, messages, limit, results, temperature, tools, kwargs, *, responses=False):
+    async def _aanswer_after_tool_limit(self, messages, limit, results, temperature, tools, kwargs, *, responses=False, agent_name=None):
         if results:
             try:
                 params = self._tool_limit_params(messages, temperature, tools, kwargs, responses)
+                self._notify_llm_start(agent_name)
                 complete = self._call_responses_api_async if responses else self._acompletion_with_retry
                 return self._tool_limit_result(results, limit, await complete(**params), responses)
             except (BudgetExceededError, _AgentRequestCancelled):
@@ -2255,6 +2260,10 @@ Respond with ONLY a valid JSON tool call in this format:
             except Exception as error:
                 logger.warning("Final answer after the tool call limit failed: %s", error)
         return self._tool_limit_result(results, limit)
+
+    def _notify_llm_start(self, agent_name):
+        """Fire the ``llm_start`` display callback. A retried or replayed request counts once."""
+        _get_display_functions()['execute_sync_callback']('llm_start', model=self.model, agent_name=agent_name)
 
     @staticmethod
     def _emit_tool_limit_answer(answer, emit_events, stream_callback):
@@ -3197,7 +3206,8 @@ Respond with ONLY a valid JSON tool call in this format:
 
     def _finalise_on_limit(self, messages: List[Dict], response_text: str,
                            temperature: float = 0.2,
-                           wrap_up_prompt: Optional[str] = None, **kwargs) -> str:
+                           wrap_up_prompt: Optional[str] = None,
+                           agent_name: Optional[str] = None, **kwargs) -> str:
         """
         Force a final tools-disabled answer when the tool-calling loop hits max_iter.
 
@@ -3220,7 +3230,7 @@ Respond with ONLY a valid JSON tool call in this format:
         wrap_up = {"role": "user",
                    "content": wrap_up_prompt or self.STEP_LIMIT_WRAP_UP_PROMPT}
         try:
-            safe_kwargs = {k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
+            safe_kwargs = {k: v for k, v in kwargs.items() if k not in ('reasoning_steps', 'tool_choice')}
             final_params = self._build_completion_params(
                 messages=messages + [wrap_up],
                 temperature=temperature,
@@ -3237,11 +3247,12 @@ Respond with ONLY a valid JSON tool call in this format:
             final_params.pop("tool_choice", None)
             # Route through the retry wrapper so this bounded final call gets the
             # same rate-limit/failover resilience as every other completion.
+            self._notify_llm_start(agent_name)
             resp = self._completion_with_retry(**final_params)
             summary = resp["choices"][0]["message"].get("content")
             if summary and summary.strip():
                 return summary.strip()
-        except _AgentRequestCancelled:
+        except (BudgetExceededError, _AgentRequestCancelled):
             raise
         except Exception as e:
             logger.warning(f"Step-limit finalisation call failed, using fallback: {e}")
@@ -3251,11 +3262,12 @@ Respond with ONLY a valid JSON tool call in this format:
         return self.STEP_LIMIT_FALLBACK_MESSAGE
 
     async def _finalise_on_limit_async(self, messages: List[Dict], response_text: str,
-                                       temperature: float = 0.2, **kwargs) -> str:
+                                       temperature: float = 0.2,
+                                       agent_name: Optional[str] = None, **kwargs) -> str:
         """Async counterpart of :meth:`_finalise_on_limit`."""
         wrap_up = {"role": "user", "content": self.STEP_LIMIT_WRAP_UP_PROMPT}
         try:
-            safe_kwargs = {k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
+            safe_kwargs = {k: v for k, v in kwargs.items() if k not in ('reasoning_steps', 'tool_choice')}
             final_params = self._build_completion_params(
                 messages=messages + [wrap_up],
                 temperature=temperature,
@@ -3272,11 +3284,12 @@ Respond with ONLY a valid JSON tool call in this format:
             final_params.pop("tool_choice", None)
             # Route through the retry wrapper so this bounded final call gets the
             # same rate-limit/failover resilience as every other completion.
+            self._notify_llm_start(agent_name)
             resp = await self._acompletion_with_retry(**final_params)
             summary = resp["choices"][0]["message"].get("content")
             if summary and summary.strip():
                 return summary.strip()
-        except _AgentRequestCancelled:
+        except (BudgetExceededError, _AgentRequestCancelled):
             raise
         except Exception as e:
             logger.warning(f"Step-limit finalisation call failed, using fallback: {e}")
@@ -3971,7 +3984,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     
                     # Trigger LLM callback for subsequent iterations (after tool calls)
                     # Initial callback is in agent._chat_completion, so this triggers for all loop iterations
-                    _get_display_functions()['execute_sync_callback']('llm_start', model=self.model, agent_name=agent_name)
+                    self._notify_llm_start(agent_name)
 
                     # ── Responses API path ──────────────────────────────────
                     # OpenAI models use the Responses API which returns text
@@ -4115,7 +4128,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 if not (final_response_text and final_response_text.strip()):
                                     final_response_text, final_response = self._answer_after_tool_limit(
                                         messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
-                                        dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), responses=True)
+                                        dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), agent_name=agent_name, responses=True)
                                     _final_llm_response = final_response or _final_llm_response
                                     self._emit_tool_limit_answer(
                                         final_response_text, emit_events, stream_callback)
@@ -4193,16 +4206,10 @@ Respond with ONLY a valid JSON tool call in this format:
                                 if verbose:
                                     display_message = f"Agent {agent_name} called function '{tool_call_obj.function_name}' with arguments: {tool_call_obj.arguments}\n"
                                     display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
-                                    _get_display_functions()['display_tool_call'](display_message, console=self.console)
+                                    _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
 
-                                result_str = json.dumps(tool_result) if tool_result else "empty"
-                                _get_display_functions()['execute_sync_callback'](
-                                    'tool_call',
-                                    message=f"Calling function: {tool_call_obj.function_name}",
-                                    tool_name=tool_call_obj.function_name,
-                                    tool_input=tool_call_obj.arguments,
-                                    tool_output=result_str[:200] if result_str else None,
-                                )
+                                notify_tool_call(
+                                    tool_call_obj.function_name, tool_call_obj.arguments, tool_result, agent_name=agent_name)
 
                                 # Append tool result as standard tool message
                                 messages.append(self._create_tool_message(
@@ -4217,8 +4224,9 @@ Respond with ONLY a valid JSON tool call in this format:
                             # Safety: break after max_iter iterations
                             if iteration_count + 1 >= max_iterations:
                                 self._last_stop_reason = "max_steps"
+                                _inject_steering(messages)
                                 final_response_text = self._finalise_on_limit(
-                                    messages, response_text, temperature=temperature,
+                                    messages, response_text, temperature=temperature, agent_name=agent_name,
                                     **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
                                 )
                                 break
@@ -4830,7 +4838,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             if not (final_response_text and final_response_text.strip()):
                                 final_response_text, final_response = self._answer_after_tool_limit(
                                     messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
-                                    dict(kwargs, output_json=output_json, output_pydantic=output_pydantic))
+                                    dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), agent_name=agent_name)
                                 _final_llm_response = final_response or _final_llm_response
                                 self._emit_tool_limit_answer(
                                     final_response_text, emit_events, stream_callback)
@@ -4982,23 +4990,10 @@ Respond with ONLY a valid JSON tool call in this format:
                                     logger.debug("[TOOL_EXEC_DEBUG] Tool returned no output")
                                 
                                 logger.debug(f"[TOOL_EXEC_DEBUG] About to display tool call with message: {display_message}")
-                                _get_display_functions()['display_tool_call'](display_message, console=self.console)
+                                _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
                             
                             # Always trigger callback for status output (even when verbose=False)
-                            if not tool_result:
-                                result_str = "empty"
-                            else:
-                                try:
-                                    result_str = json.dumps(tool_result)
-                                except (TypeError, ValueError):
-                                    result_str = str(tool_result)
-                            _get_display_functions()['execute_sync_callback'](
-                                'tool_call',
-                                message=f"Calling function: {function_name}",
-                                tool_name=function_name,
-                                tool_input=arguments,
-                                tool_output=result_str[:200] if result_str else None
-                            )
+                            notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
                                 
                             # Check for multimodal tool results FIRST (including Ollama VLMs)
                             if self._try_append_multimodal_tool_result(
@@ -5054,8 +5049,9 @@ Respond with ONLY a valid JSON tool call in this format:
                         # Safety check: prevent infinite loops for any provider
                         if iteration_count + 1 >= max_iterations:
                             self._last_stop_reason = "max_steps"
+                            _inject_steering(messages)
                             final_response_text = self._finalise_on_limit(
-                                messages, response_text, temperature=temperature,
+                                messages, response_text, temperature=temperature, agent_name=agent_name,
                                 **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
                             )
                             break
@@ -5521,6 +5517,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Extract the optional cancel token before building completion params
         # so it is forwarded to the tool batch executor (not leaked to litellm).
         cancel_token = kwargs.pop("cancel_token", None)
+        steering_drain = kwargs.pop("steering_drain", None)
+        max_iterations = kwargs.pop("max_iterations", getattr(self, "max_iter", 20))
+        self._last_stop_reason = "completed"  # not the previous turn's
 
         def _stream_is_cancelled() -> bool:
             return cancel_token is not None and getattr(
@@ -5535,7 +5534,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             try:
                 answer, _ = self._answer_after_tool_limit(
                     messages, max_tool_calls_per_turn, results, temperature, formatted_tools,
-                    dict(kwargs, output_json=output_json, output_pydantic=output_pydantic))
+                    dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), agent_name=agent_name)
             except _AgentRequestCancelled as cancelled:
                 return f"Task interrupted: {cancelled}"
             self._last_stop_reason = "max_steps"
@@ -5561,6 +5560,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # Provider doesn't support streaming with tools, fall back to non-streaming
                 use_streaming = False
                 
+            inject_steering(messages, steering_drain)
+            self._notify_llm_start(agent_name)
             if use_streaming:
                 # Real-time streaming approach with tool call support
                 stream_committed = False
@@ -5683,10 +5684,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # After streaming completes, handle tool calls if present
                     if tool_calls and execute_tool_fn:
                         # Guardrail: Check tool call limit to prevent infinite loops
-                        if len(tool_calls) > max_tool_calls_per_turn:
+                        if max_tool_calls_per_turn <= 0:
                             logger.warning(f"Tool call limit reached ({max_tool_calls_per_turn}). Stopping to prevent infinite loop.")
                             yield _answer_at_cap([])
                             return
+                        tool_calls, _ = split_at_tool_limit(tool_calls, max_tool_calls_per_turn, 0)
                         
                         # Add assistant message with tool calls to conversation
                         if self._is_ollama_provider():
@@ -5804,29 +5806,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             self._register_deferred_if_any(tool_result)
                             # Fire the 'tool_call' display callback exactly as
                             # the non-streaming loop does, so streaming UIs
-                            # see tool activity (Issue #4716). Best-effort: a
-                            # callback error must never break the stream.
-                            try:
-                                if tool_result.result is None:
-                                    _result_str = None
-                                else:
-                                    try:
-                                        _result_str = json.dumps(tool_result.result)
-                                    except (TypeError, ValueError):
-                                        _result_str = str(tool_result.result)
-                                _get_display_functions()['execute_sync_callback'](
-                                    'tool_call',
-                                    message=f"Calling function: {tool_result.function_name}",
-                                    tool_name=tool_result.function_name,
-                                    tool_input=tool_result.arguments,
-                                    tool_output=_result_str[:200] if _result_str else None,
-                                    # Only the batch is timed; per-tool timing
-                                    # is not available from the executor.
-                                    elapsed_time=_batch_elapsed if len(tool_results) == 1 else None,
-                                    success=tool_result.error is None,
-                                )
-                            except Exception as _cb_error:
-                                logger.debug(f"tool_call callback failed for '{tool_result.function_name}': {_cb_error}")
+                            # see tool activity (Issue #4716).
+                            notify_tool_call(
+                                tool_result.function_name, tool_result.arguments, tool_result.result, agent_name=agent_name,
+                                success=tool_result.error is None,
+                                # Only the batch is timed; per-tool timing
+                                # is not available from the executor.
+                                elapsed_time=_batch_elapsed if len(tool_results) == 1 else None,
+                            )
                             if tool_result.error is None and self._try_append_multimodal_tool_result(
                                 messages,
                                 tool_result.result,
@@ -5887,18 +5874,27 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # directly off the completed message.
                         try:
                             follow_up_iterations = 0
-                            max_follow_up = kwargs.get("max_iterations", getattr(self, "max_iter", 20))
                             # The guardrail must bound the *total* tools executed
                             # across every follow-up batch, not each batch alone;
                             # otherwise several sub-limit batches together run more
                             # (repeated side-effecting) calls than configured. Seed
                             # with the first streamed batch already executed above.
                             total_tool_calls_executed = len(tool_calls)
-                            while follow_up_iterations < max_follow_up:
+                            while True:
                                 follow_up_iterations += 1
                                 if _stream_is_cancelled():
                                     yield f"Task interrupted: {_stream_cancel_reason()}"
                                     return
+                                inject_steering(messages, steering_drain)
+                                # The streamed request already ran one round.
+                                if follow_up_iterations >= max_iterations:
+                                    logger.warning(
+                                        f"Tool round limit reached ({max_iterations}) on the streaming path.")
+                                    self._last_stop_reason = "max_steps"
+                                    yield self._finalise_on_limit(
+                                        messages, "", temperature=temperature, agent_name=agent_name, **kwargs)
+                                    break
+                                self._notify_llm_start(agent_name)
 
                                 follow_up_response = self._completion_with_retry(
                                     **self._build_completion_params(
@@ -5923,8 +5919,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         yield follow_content
                                     break
 
-                                if (total_tool_calls_executed + len(follow_tool_calls)
-                                        > max_tool_calls_per_turn):
+                                if total_tool_calls_executed >= max_tool_calls_per_turn:
                                     logger.warning(
                                         f"Tool call limit reached ({max_tool_calls_per_turn}). "
                                         "Stopping to prevent infinite loop.")
@@ -5932,6 +5927,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         yield follow_content
                                     yield _answer_at_cap([result.result for result in tool_results])
                                     break
+                                follow_tool_calls, _ = split_at_tool_limit(
+                                    follow_tool_calls, max_tool_calls_per_turn, total_tool_calls_executed)
                                 total_tool_calls_executed += len(follow_tool_calls)
 
                                 # Any prose emitted alongside the calls is part
@@ -5974,6 +5971,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     ))
 
                                 _follow_deferred_media: List[Dict[str, Any]] = []
+                                _batch_started = _perf_counter()
                                 if is_ollama and not parallel_tool_calls:
                                     # Mirror the first streamed batch: an Ollama
                                     # follow-up batch can also contain a call whose
@@ -6051,6 +6049,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                                 tool_result.tool_call_id,
                                                 tool_result.is_ollama,
                                             ))
+                                _batch_elapsed = _perf_counter() - _batch_started
+                                for tool_result in follow_results:
+                                    notify_tool_call(
+                                        tool_result.function_name, tool_result.arguments, tool_result.result, agent_name=agent_name,
+                                        success=tool_result.error is None,
+                                        elapsed_time=_batch_elapsed if len(follow_results) == 1 else None,
+                                    )
                                 tool_results.extend(follow_results)
                                 for _err_msg in follow_parse_errors:
                                     messages.append(_err_msg)
@@ -6058,10 +6063,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     messages.extend(_follow_deferred_media)
 
                                 messages = self._manage_context_in_loop(messages)
-                            else:
-                                logger.warning(
-                                    f"Follow-up iteration limit reached ({max_follow_up}) "
-                                    "on the streaming path.")
                         except BudgetExceededError:
                             raise
                         except Exception as e:
@@ -6135,9 +6136,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     last_tool_call_fingerprint = None
                     stall_reason = None
                     tool_results = []
-                    max_fallback_iterations = kwargs.pop("max_iterations", self.max_iter)
-                    while fallback_iterations < max_fallback_iterations:
+                    while fallback_iterations < max_iterations:
                         fallback_iterations += 1
+                        if fallback_iterations > 1:
+                            if _stream_is_cancelled():
+                                yield f"Task interrupted: {_stream_cancel_reason()}"
+                                return
+                            inject_steering(messages, steering_drain)
+                            self._notify_llm_start(agent_name)
                         messages = self._manage_context_in_loop(messages)
                         # Chaining references are scoped to one assistant turn;
                         # do not let a later turn reuse an earlier result.
@@ -6265,19 +6271,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     function_name,
                                     tool_result,
                                 )
-                            try:
-                                _get_display_functions()['execute_sync_callback'](
-                                    'tool_call',
-                                    message=f"Calling function: {function_name}",
-                                    tool_name=function_name,
-                                    tool_input=arguments,
-                                    tool_output=str(tool_result)[:200],
-                                    success=not (isinstance(tool_result, dict)
-                                                 and 'error' in tool_result),
-                                )
-                            except Exception as cb_error:  # noqa: BLE001
-                                logger.debug(
-                                    f"tool_call callback failed for '{function_name}': {cb_error}")
+                            notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
                             tool_results.append(tool_result)
                             if self._try_append_multimodal_tool_result(
                                 messages,
@@ -6295,9 +6289,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Loop: ask again now the results are in the messages.
                     else:
                         logger.warning(
-                            f"Iteration limit reached ({max_fallback_iterations}) on the "
+                            f"Iteration limit reached ({max_iterations}) on the "
                             "non-streaming fallback.")
                         stall_reason = "iteration limit"
+                        self._last_stop_reason = "max_steps"
 
                     # The loop ended without the provider ever writing an answer,
                     # but every tool result is in `messages`. Ask once more with
@@ -6306,9 +6301,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # get_response and get_response_async already perform -- the
                     # stream path was the only one that skipped it.
                     if stall_reason and tool_call_count:
+                        inject_steering(messages, steering_drain)
                         final_text = self._finalise_on_limit(
                             messages, "", temperature=temperature,
-                            wrap_up_prompt=self.TOOL_LOOP_STALL_PROMPT,
+                            wrap_up_prompt=self.TOOL_LOOP_STALL_PROMPT, agent_name=agent_name,
                             **kwargs)
                         if (final_text and final_text.strip()
                                 and final_text != self.STEP_LIMIT_FALLBACK_MESSAGE):
@@ -6559,6 +6555,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # In-loop context management: clear re-fetchable tool results at a
                 # low threshold, summarise at a higher one. No-op below threshold.
                 messages = self._manage_context_in_loop(messages)
+                self._notify_llm_start(agent_name)
                 response_text = ""
                 reasoning_content = None
                 tool_calls = []
@@ -6646,7 +6643,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if not (final_response_text and final_response_text.strip()):
                                 final_response_text, final_response = await self._aanswer_after_tool_limit(
                                     messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
-                                    dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), responses=True)
+                                    dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), agent_name=agent_name, responses=True)
                                 _final_llm_response = final_response or _final_llm_response
                                 self._emit_tool_limit_answer(
                                     final_response_text, kwargs.get("emit_events"), kwargs.get("stream_callback"))
@@ -6685,7 +6682,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if verbose:
                                 display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
                                 display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
-                                _get_display_functions()['display_tool_call'](display_message, console=self.console)
+                                _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
+                            notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
 
                             # Append tool result
                             messages.append(self._create_tool_message(
@@ -6693,8 +6691,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                         if iteration_count + 1 >= max_iterations:
                             self._last_stop_reason = "max_steps"
+                            _inject_steering(messages)
                             final_response_text = await self._finalise_on_limit_async(
-                                messages, response_text, temperature=temperature,
+                                messages, response_text, temperature=temperature, agent_name=agent_name,
                                 **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
                             )
                             break
@@ -6935,7 +6934,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if not (final_response_text and final_response_text.strip()):
                             final_response_text, final_response = await self._aanswer_after_tool_limit(
                                 messages, max_tool_calls_per_turn, accumulated_tool_results, temperature, formatted_tools,
-                                dict(kwargs, output_json=output_json, output_pydantic=output_pydantic))
+                                dict(kwargs, output_json=output_json, output_pydantic=output_pydantic), agent_name=agent_name)
                             _final_llm_response = final_response or _final_llm_response
                             self._emit_tool_limit_answer(
                                 final_response_text, kwargs.get("emit_events"), kwargs.get("stream_callback"))
@@ -7050,7 +7049,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 display_message += f"Function returned: {tool_result}"
                             else:
                                 display_message += "Function returned no output"
-                            _get_display_functions()['display_tool_call'](display_message, console=self.console)
+                            _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
+                        notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
                         # Check for multimodal tool results FIRST (including Ollama VLMs)
                         if self._try_append_multimodal_tool_result(
                             messages, tool_result, tool_call_id,
@@ -7101,8 +7101,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Safety check: prevent infinite loops for any provider
                     if iteration_count + 1 >= max_iterations:
                         self._last_stop_reason = "max_steps"
+                        _inject_steering(messages)
                         final_response_text = await self._finalise_on_limit_async(
-                            messages, response_text, temperature=temperature,
+                            messages, response_text, temperature=temperature, agent_name=agent_name,
                             **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
                         )
                         break
@@ -7981,7 +7982,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             'verbose', 'markdown',  # Display options
             'agent_name', 'agent_role', 'agent_tools',  # Agent metadata
             'task_name', 'task_description', 'task_id',  # Task metadata
-            'execute_tool_fn', 'stream_callback', 'emit_events',  # Callbacks
+            'execute_tool_fn', 'stream_callback', 'emit_events', 'deferred_history_sink',  # Callbacks
             'console',  # Rich console
             'max_tool_calls_per_turn', 'parallel_tool_calls',  # Tool execution settings
             'in_loop_compaction', 'clear_threshold_pct', 'compact_threshold_pct',  # In-loop context management
