@@ -969,6 +969,21 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_error_event_without_details_does_not_complete_the_reply() {
+        let error = json!({"type": "error", "error": {"code": 0, "message": ""}});
+        let events = [
+            delta(json!({"content": "half of"}), json!(null)),
+            format!("data: {error}\n\n"),
+            DONE.to_string(),
+        ];
+        let server = TestServer::start([Reply::sse(events)]).await;
+        let provider = OpenAiProvider::new(config(&server).max_retries(0));
+        let (seen, reply) = stream(&provider).await;
+        assert_eq!(seen, "half of");
+        assert!(reply.is_err(), "{reply:?}");
+    }
+
     /// The request is built anew each time, so nothing that a server refused
     /// earlier may come back.
     #[tokio::test]
