@@ -1092,6 +1092,7 @@ export class Agent {
   private _skillsInput?: string | string[] | SkillDiscoveryOptions | SkillManager;
   private _webInput?: SimpleAgentConfig['web'];
   private _webAttached = false;
+  private _toolsLoading?: Promise<void>;
   private _skillsPrompt?: string;
   private retryConfig?: ResolvedRetryConfig;
 
@@ -1808,6 +1809,19 @@ export class Agent {
       })();
     }
     await this._authPromise;
+  }
+
+  /** Attach the `web` and `toolsets` tools once. A turn that starts meanwhile waits for them. */
+  private loadConfiguredTools(): Promise<void> {
+    return (this._toolsLoading ??= (async () => {
+      try {
+        await this.ensureWebTool();
+        await this.ensureToolsetTools();
+      } catch (error) {
+        this._toolsLoading = undefined;
+        throw error;
+      }
+    })());
   }
 
   /**
@@ -3078,8 +3092,7 @@ export class Agent {
     const extraSystem: string[] = [];
     await this.ensureAuthCredentials();
     await this.ensureSkillsPrompt();
-    await this.ensureWebTool();
-    await this.ensureToolsetTools();
+    await this.loadConfiguredTools();
     if (!opts.skipRetrieval) {
       const knowledgeContext = await this.retrieveKnowledge(prompt);
       if (knowledgeContext) extraSystem.push(`Relevant knowledge:\n${knowledgeContext}`);

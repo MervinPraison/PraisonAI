@@ -481,6 +481,11 @@ export function listAgentTools(source: HandoffAgent | null | undefined): unknown
   return [];
 }
 
+/** Load what an `Agent` attaches on its first turn (`web`, `toolsets`). */
+async function loadConfiguredTools(agent: unknown): Promise<void> {
+  await (agent as { loadConfiguredTools?(): Promise<void> } | null | undefined)?.loadConfiguredTools?.();
+}
+
 // ============================================================================
 // Data Types (Python Parity)
 // ============================================================================
@@ -1044,9 +1049,13 @@ export class Handoff {
       // The chain the target runs under: this handoff's source, pushed on top
       // of what was already there (Python's `_push_handoff(source.name)`).
       const nextChain = [...chain, sourceName];
-      const effectiveTools = context.madeByModel && !this.toolPolicyChosen
-        ? null
-        : this.computeEffectiveTools(context.sourceAgent);
+      let effectiveTools: unknown[] | null = null;
+      if (!context.madeByModel || this.toolPolicyChosen) {
+        // The policy compares tool lists, so tools that load on first use must be there.
+        await loadConfiguredTools(this.targetAgent);
+        await loadConfiguredTools(context.sourceAgent);
+        effectiveTools = this.computeEffectiveTools(context.sourceAgent);
+      }
       // Python folds the typed input into the target's prompt the same way.
       const prompt = this.inputType && input !== undefined
         ? `[Handoff from ${sourceName}] Context: ${JSON.stringify(input)} ${context.lastMessage}`

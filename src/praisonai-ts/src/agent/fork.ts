@@ -13,8 +13,7 @@ import { registerScopedAgent, shareTurnSeed } from './run-scope';
 const PREPARE_STEPS = [
     'ensureAuthCredentials',
     'ensureSkillsPrompt',
-    'ensureWebTool',
-    'ensureToolsetTools',
+    'loadConfiguredTools',
     'ensureKnowledgeLoaded',
     'ensureLearnManager',
 ];
