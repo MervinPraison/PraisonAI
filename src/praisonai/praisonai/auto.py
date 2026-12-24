@@ -1764,7 +1764,7 @@ def _get_workflow_models():
             async_execution: Optional[bool] = None
             skip_on_failure: Optional[bool] = None
             retry_delay: Optional[float] = None
-            on_error: Optional[Literal['stop', 'continue', 'retry']] = None
+            on_error: Optional[Literal['stop', 'continue']] = None
             on_failure: Optional[str] = None
 
         class AgentStepOutput(StepOptions):

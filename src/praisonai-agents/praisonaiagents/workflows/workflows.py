@@ -5059,7 +5059,10 @@ CONCISE SUMMARY:"""
             last_name = None
             for position, inner_step in enumerate(steps):
                 step_result = self._execute_single_step_internal(
-                    inner_step, output, input, all_variables, model, verbose, iteration, stream=stream, depth=depth+1
+                    inner_step, output, input, all_variables, model, verbose, iteration, stream=stream, depth=depth+1,
+                    # A YAML step with settings but no prompt then reads the previous
+                    # output from the second iteration on, as a bare agent does.
+                    position=iteration,
                 )
                 last_name = step_result['step']
                 failure = step_result if step_result.get("failed") else None
