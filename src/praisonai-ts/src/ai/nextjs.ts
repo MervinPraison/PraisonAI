@@ -180,7 +180,8 @@ export function createPagesHandler(config: RouteHandlerConfig) {
       // Handle streaming response
       if (config.streaming !== false && result.textStream) {
         res.setHeader('Content-Type', 'text/event-stream');
-        res.setHeader('Cache-Control', 'no-cache');
+        // `no-transform`: the gzip of `next start` would hold the stream back until its end.
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
         res.setHeader('Connection', 'keep-alive');
 
         for await (const event of sseEvents(result.textStream, Boolean(config.agent), visitor.signal)) {

@@ -323,6 +323,13 @@ describe('createRouteHandler', () => {
     await createPagesHandler({ agent })({ method: 'POST', body: { message: 'Hi' } }, { status: () => ({ json }) });
     expect(json).toHaveBeenCalledWith({ text: 'Hello', response: 'Hello' });
   });
+
+  it('createPagesHandler asks Next.js not to compress a stream, which would hold it back until the end', async () => {
+    const res = { setHeader: jest.fn(), write: jest.fn(), end: jest.fn() };
+    await createPagesHandler({ agent, streaming: true })({ method: 'POST', body: { message: 'Hi' } }, res);
+    expect(res.setHeader).toHaveBeenCalledWith('Cache-Control', expect.stringContaining('no-transform'));
+    expect(res.write).toHaveBeenCalledTimes(3);
+  });
 });
 
 describe('enableDevTools', () => {
