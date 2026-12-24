@@ -661,8 +661,8 @@ class AgentSchedulerHandler:
                 scheduler = AgentScheduler(
                     agent=agent,
                     task=task,
-                    timeout=timeout_override,
-                    max_cost=max_cost_override,
+                    timeout=timeout_override or 300,  # Same defaults as a recipe
+                    max_cost=1.00 if max_cost_override is None else max_cost_override,
                     deliver=deliver_override
                 )
 

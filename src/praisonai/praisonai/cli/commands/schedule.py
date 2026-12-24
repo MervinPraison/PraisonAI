@@ -246,8 +246,8 @@ def schedule_start(
     interval: Optional[str] = typer.Option(None, "--interval", "-i", help="Schedule interval (e.g., 'hourly', '*/30m')"),
     daemon: bool = typer.Option(True, "--daemon/--no-daemon", help="Run as daemon"),
     name: Optional[str] = typer.Option(None, "--name", "-n", help="Job name"),
-    timeout: Optional[int] = typer.Option(None, "--timeout", help="Max seconds per run"),
-    max_cost: Optional[float] = typer.Option(None, "--max-cost", min=0, help="Total budget in USD"),
+    timeout: Optional[int] = typer.Option(None, "--timeout", min=1, help="Max seconds per run (default 300)"),
+    max_cost: Optional[float] = typer.Option(None, "--max-cost", min=0, help="Total budget in USD (default 1.00)"),
     max_retries: Optional[int] = typer.Option(None, "--max-retries", min=1, help="Attempts per run (default 3)"),
 ):
     """Start scheduled agent execution.

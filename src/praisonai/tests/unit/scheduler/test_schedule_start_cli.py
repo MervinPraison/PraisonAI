@@ -57,7 +57,7 @@ def test_a_zero_budget_reaches_the_daemon(commands):
     assert commands[0][-2:] == ["--max-cost", "0.0"]
 
 
-@pytest.mark.parametrize("option", ["--max-retries=0", "--max-retries=-1", "--max-cost=-1"])
+@pytest.mark.parametrize("option", ["--max-retries=0", "--max-retries=-1", "--max-cost=-1", "--timeout=0"])
 def test_limits_that_make_no_sense_are_refused(commands, option):
     assert _invoke("start", "news", "Check AI news", option).exit_code == 2
     assert commands == []
@@ -133,6 +133,8 @@ def test_daemon_command_line_really_runs_the_task(commands, tmp_path):
         assert proc.poll() is None, output
         assert asked and "Say hi to the team" in asked[0], output
         assert "Max Retries: 5" in output
+        # The documented safe defaults apply when the options are left out.
+        assert "Timeout: 300s" in output and "Budget: $1.0" in output
     finally:
         proc.kill()
         proc.wait()
