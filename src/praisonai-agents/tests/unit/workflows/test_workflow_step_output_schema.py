@@ -135,6 +135,7 @@ class TestJsonInsideProse:
             ('See [1] and {topic}: {"a": 1}', {"a": 1}),
             ('Tags: ["x", "y"].', ["x", "y"]),
             ("No rows: [ ]", []),
+            ('Rows: [[{"a": 1}], [{"a": 2}]] Extra: {"b": 3}', [[{"a": 1}], [{"a": 2}]]),
             ('Unused: {}. Tags: ["x"]', ["x"]),
             ('Bad: {"a": [{"b": 1},, 2]} Fixed: {"a": 1}', {"a": 1}),
             ('Sad :[ but here: {"a": 1}', {"a": 1}),
@@ -157,8 +158,13 @@ class TestJsonInsideProse:
             'Broken: {"a": {"b": 1}, "tags": ["x", "y"],}',
             'Broken: {"rows": [{"id": 1},, {"id": 2}]}',
             'Cut off: {"rows": [{"id": 1},, {"id": 2}',
+            # A nested "approved" must not stand in for an unreadable verdict.
+            'Verdict: {"approved": nope, "details": {"approved": true}}',
+            'Verdict: {approved: no, "details": {"approved": true}',
+            'Verdict: {approved: no], "details": {"approved": true}}',
             "No JSON here [see note]",
             pytest.param("Deep: " + "[" * 100_000, id="deeply-nested"),
+            pytest.param("Deep: " + "[" * 5_000 + "]" * 5_000, id="deeply-nested-closed"),
         ],
     )
     def test_malformed_json_is_not_reduced_to_a_fragment(self, reply):
