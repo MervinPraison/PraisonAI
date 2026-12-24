@@ -239,6 +239,8 @@ def create_subagent_tool(
         the duration of the execution so nested subagents see the correct
         value even when running off the main thread.
         """
+        from praisonaiagents.agent.chat_mixin import _chat_or_raise_if_cut
+
         previous_depth = _get_depth()
         try:
             _depth_state.current_depth = parent_depth + 1
@@ -254,7 +256,7 @@ def create_subagent_tool(
             if agent_resolver and agent_name:
                 resolved = agent_resolver(agent_name)
                 if resolved is not None:
-                    result = resolved.chat(prompt)
+                    result = _chat_or_raise_if_cut(resolved, prompt)
                     return {
                         "success": True,
                         "output": _envelope(result, agent_name or "subagent"),
@@ -273,7 +275,7 @@ def create_subagent_tool(
                 )
 
                 # Execute the subagent
-                result = subagent.chat(prompt)
+                result = _chat_or_raise_if_cut(subagent, prompt)
 
                 return {
                     "success": True,
@@ -300,6 +302,8 @@ def create_subagent_tool(
                 "success": False,
                 "error": str(e),
                 "output": None,
+                # Out of time: its tools may have run, so it is never retried.
+                **({"interrupted": True} if isinstance(e, InterruptedError) else {}),
             }
         finally:
             _depth_state.current_depth = previous_depth
@@ -389,6 +393,10 @@ def create_subagent_tool(
             job_manager = get_job_manager()
             job_id = uuid4().hex[:12]
 
+            from ..memory.scope import get_memory_user_id, memory_user_scope
+
+            # The worker thread has no turn context: carry the turn's memory user.
+            @memory_user_scope(get_memory_user_id())
             def _job() -> Dict[str, Any]:
                 return _run_subagent(
                     task=task,

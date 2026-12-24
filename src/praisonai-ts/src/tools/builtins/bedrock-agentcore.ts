@@ -135,6 +135,7 @@ export function bedrockCodeInterpreter(config?: CodeInterpreterConfig): PraisonT
 export function bedrockBrowserNavigate(config?: BrowserConfig): PraisonTool<BrowserNavigateInput, BrowserResult> {
   return {
     name: 'bedrockBrowserNavigate',
+    parallel: false,
     description: 'Navigate to a URL using cloud-based browser automation.',
     parameters: {
       type: 'object',
@@ -173,6 +174,7 @@ export function bedrockBrowserNavigate(config?: BrowserConfig): PraisonTool<Brow
 export function bedrockBrowserClick(config?: BrowserConfig): PraisonTool<BrowserClickInput, BrowserResult> {
   return {
     name: 'bedrockBrowserClick',
+    parallel: false,
     description: 'Click an element on the page using a CSS selector.',
     parameters: {
       type: 'object',
@@ -211,6 +213,7 @@ export function bedrockBrowserClick(config?: BrowserConfig): PraisonTool<Browser
 export function bedrockBrowserFill(config?: BrowserConfig): PraisonTool<BrowserFillInput, BrowserResult> {
   return {
     name: 'bedrockBrowserFill',
+    parallel: false,
     description: 'Fill a form field with text using a CSS selector.',
     parameters: {
       type: 'object',

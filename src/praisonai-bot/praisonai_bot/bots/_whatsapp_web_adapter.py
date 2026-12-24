@@ -26,6 +26,18 @@ logger = logging.getLogger(__name__)
 DEFAULT_CREDS_DIR = os.path.join(str(Path.home()), ".praisonai", "whatsapp")
 
 
+def jid_text(jid: Any) -> str:
+    """A JID as ``user@server``, the same for all devices of a person.
+
+    neonize hands out protobuf objects, whose ``str()`` is a field dump. An
+    unset one is ``""``; text is returned as it is.
+    """
+    user, server = getattr(jid, "User", None), getattr(jid, "Server", None)
+    if not (isinstance(user, str) and isinstance(server, str)):
+        return str(jid or "")
+    return f"{user}@{server}" if user else server
+
+
 class WhatsAppWebAdapter:
     """Adapter wrapping neonize's async WhatsApp Web client.
 
@@ -167,7 +179,8 @@ class WhatsAppWebAdapter:
             # Extract self JID from client.me (set by neonize on Device event)
             try:
                 if client.me is not None:
-                    self._self_jid = str(client.me)
+                    # a Device, which holds the JID
+                    self._self_jid = jid_text(getattr(client.me, "JID", client.me))
             except Exception:
                 self._self_jid = None
             logger.info("WhatsApp Web: connected")

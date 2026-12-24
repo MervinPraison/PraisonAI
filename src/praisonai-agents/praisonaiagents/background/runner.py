@@ -209,6 +209,8 @@ class BackgroundRunner:
         async def execute():
             nonlocal execution_started
             execution_started = True
+            from ..agent.tool_execution import leave_turn
+            leave_turn()  # it outlives the turn that submitted it
             # The semaphore acquisition is inside the ``try`` so cancellation
             # while queued (waiting for a slot) still routes through the
             # ``CancelledError`` handler and fires ``on_complete`` — matching

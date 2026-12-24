@@ -81,7 +81,9 @@ class Bot:
         platform: Platform name ("telegram", "discord", "slack", "whatsapp").
         agent: Agent, AgentTeam, or AgentFlow to power the bot.
         token: Explicit token. Falls back to env var ``{PLATFORM}_BOT_TOKEN``.
-        config: Optional BotConfig override.
+        config: Optional BotConfig override. Access settings passed next to it
+            (``allowed_users``, ``blocklist``, ``admin_users``, ...) are applied
+            on top of it; user lists and blocklists add up.
         transport: Optional out-of-process relay transport (Issue #2485). When
             provided, the platform connection is owned by a separate connector
             process and relayed in, so the gateway needs no public inbound port
@@ -210,12 +212,12 @@ class Bot:
         return apply_bot_smart_defaults(agent, self._config, session_key=session_key)
 
     def _adapter_config(self) -> Optional[Any]:
-        """The given config, else one built from the channel's access settings."""
-        from ._channel_access import channel_access_kwargs
+        """The given config with the channel's access settings, else one built from them."""
+        from ._channel_access import channel_access_kwargs, with_access
 
-        access = channel_access_kwargs(self._kwargs) if self._config is None else {}
-        if not access:
-            return self._config
+        access = channel_access_kwargs(self._kwargs)
+        if self._config is not None or not access:
+            return with_access(self._config, access)
         from praisonaiagents.bots import BotConfig
 
         return BotConfig(token=self.token, **access)
@@ -262,7 +264,7 @@ class Bot:
             init_kwargs["agent"] = agent
         config = self._adapter_config()
         if config is not None:
-            if config is self._config or accepts(adapter_cls, "config"):
+            if self._config is not None or accepts(adapter_cls, "config"):
                 init_kwargs["config"] = config
             else:
                 logger.warning(

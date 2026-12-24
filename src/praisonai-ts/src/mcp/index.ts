@@ -32,6 +32,8 @@
 import { randomUUID } from '../utils/uuid';
 import type { Request } from '@modelcontextprotocol/sdk/types.js';
 import { listAllTools } from '../utils/mcp-pagination';
+import { timerDelay } from '../utils/timers';
+import { optionalImport } from '../utils/optional-import';
 
 /**
  * MCP Transport types
@@ -146,8 +148,8 @@ export class MCPClient {
             command: config.command ?? '',
             args: config.args ?? [],
             env: config.env ?? {},
-            timeout: config.timeout ?? 30000,
-            requestTimeout: config.requestTimeout ?? 60000,
+            timeout: timerDelay(config.timeout ?? 30000),
+            requestTimeout: timerDelay(config.requestTimeout ?? 60000),
             verbose: config.verbose ?? false,
             apiKey: config.apiKey ?? '',
         };
@@ -327,12 +329,8 @@ export class MCPClient {
             throw new Error('Server URL is required for WebSocket transport');
         }
 
-        // Lazy import ws with type handling
         // @ts-ignore - optional dependency
-        const wsModule = await import('ws').catch(() => null);
-        if (!wsModule) {
-            throw new Error('WebSocket transport requires ws package. Run: npm install ws');
-        }
+        const wsModule: any = await optionalImport('ws', () => import('ws'), { neededBy: 'The MCP WebSocket transport' });
         if (generation !== this.disconnectGeneration) {
             throw new Error('MCP connection disconnected during initialization');
         }

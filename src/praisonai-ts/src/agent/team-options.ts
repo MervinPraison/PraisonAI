@@ -14,7 +14,7 @@ import { notYetHonoured } from '../utils/parity-notice';
 import type { Task } from './types';
 
 /** Lifecycle status of a task inside a team run (Python parity: Task.status). */
-export type TeamTaskStatus = 'not started' | 'in progress' | 'completed' | 'failed';
+export type TeamTaskStatus = 'not started' | 'in progress' | 'completed' | 'failed' | 'cancelled';
 
 /**
  * What a team hook is handed. When the team was given a {@link Task} object the
@@ -111,6 +111,22 @@ export function resolveTeamExecution(value: unknown): TeamExecutionSettings {
   if (resolved.maxRetries < 3) resolved.maxRetries = 3;
   if (resolved.maxIter < 1) resolved.maxIter = 1;
   return resolved;
+}
+
+/**
+ * How many times a task may be tried.
+ *
+ * Python parity: `_task_retry_limit`. A task's own `maxRetries` wins (0 still
+ * means one try). A checked task (`guardrails`, `humanInput`) otherwise gets three, unless the
+ * team's `execution` asked for a number, with `maxRetries` or by naming a preset.
+ */
+export function taskAttemptLimit(task: Task | undefined, execution: unknown, teamLimit: number): number {
+  if (task && (task.hasOwnRetryLimit || task.maxRetries !== 3)) return Math.max(1, task.maxRetries);
+  if (!task || (task.guardrail === undefined && !task.humanInput)) return Math.max(1, teamLimit);
+  const asked = (Array.isArray(execution) ? execution : [execution]).some((part) => (typeof part === 'string'
+    ? MULTI_AGENT_EXECUTION_PRESETS[part] !== undefined
+    : !!part && typeof part === 'object' && numberField(part, 'maxRetries', 'max_retries') !== undefined));
+  return asked || teamLimit !== DEFAULT_EXECUTION.maxRetries ? teamLimit : 3;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

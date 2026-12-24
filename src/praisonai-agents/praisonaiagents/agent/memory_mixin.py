@@ -42,7 +42,9 @@ _auto_memory_init_lock = threading.Lock()
 
 def _memory_write_metadata(config, metadata):
     """Fill missing identity fields for the same scope used by memory recall."""
-    user_id = getattr(config, "user_id", None)
+    from ..memory.scope import get_memory_user_id
+
+    user_id = get_memory_user_id(config)
     session_id = getattr(config, "session_id", None)
     if not user_id and not session_id:
         return metadata
@@ -218,8 +220,8 @@ class MemoryMixin:
         Everything else stays: another turn, or a deferred tool result, may have
         added messages since, even one with the same text.
         """
-        own = {id(message) for message in messages}
         with self._history_lock:
+            own = {id(message) for message in messages}
             self.chat_history[:] = [m for m in self.chat_history if id(m) not in own]
 
     def _truncate_chat_history(self, length):
@@ -1125,11 +1127,12 @@ class MemoryMixin:
                         self._memory_instance,
                         enabled=True,
                         verbose=1 if getattr(self, 'verbose', False) else 0,
-                        metadata=self._turn_memory_metadata(),
                     )
             self._auto_memory_instance.process_interaction(
                 user_message=str(user_message),
                 assistant_response=str(assistant_response),
+                # Per turn: one agent can serve several people.
+                metadata=self._turn_memory_metadata(),
             )
         except Exception as e:
             logger.warning("Auto-memory extraction failed for agent %s: %s", getattr(self, "name", None), e)

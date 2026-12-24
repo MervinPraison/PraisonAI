@@ -4,7 +4,7 @@
 //! OpenAI-compatible endpoints, Anthropic and Gemini are called directly over HTTP.
 //!
 //! The types shared by every provider live here. The rest is split by concern:
-//! `openai` (Chat Completions), `anthropic`
+//! `openai` (Chat Completions), `responses` (OpenAI's Responses API), `anthropic`
 //! and `gemini` (providers and their request bodies), `route` (which of them
 //! answers for a model), `driver` (what all of them do the same), `endpoint`
 //! (URL, credentials, one call), `http` (client, URL rules, bounded reads),
@@ -37,6 +37,7 @@ mod noted;
 mod openai;
 mod output;
 mod reply;
+mod responses;
 mod retry;
 mod route;
 mod schema;
@@ -57,8 +58,9 @@ pub use openai::OpenAiProvider;
 pub(crate) use output::without_fence;
 pub use output::OutputSchema;
 pub use route::provider_for;
-pub(crate) use route::{has_base_url, native_provider};
-pub(crate) use reply::parse_reply;
+pub(crate) use route::{provider_of, takes_temperature};
+pub(crate) use reply::{invalid, parse_reply};
+pub use responses::OpenAiResponsesProvider;
 pub(crate) use retry::{jittered, with_retries, DEFAULT_MAX_RETRIES, MAX_RETRY_AFTER};
 
 /// Message role in a conversation
@@ -155,8 +157,10 @@ impl Message {
 /// wrote it, and in that conversation. For a message whose reasoning was changed,
 /// or that is kept while something before it is not.
 ///
-/// That is Claude's thinking. Gemini's thought signatures stay: its docs ask for
-/// them unchanged, and do not say that they depend on what came before.
+/// That is the reasoning of Claude and of OpenAI's models. OpenAI drops what no
+/// longer fits by itself, but the summary in it can be what a hook took out.
+/// Gemini's thought signatures stay: its docs ask for them unchanged, and do not
+/// say that they depend on what came before.
 pub(crate) fn forget_context<'a>(calls: impl IntoIterator<Item = &'a mut ToolCall>) {
     noted::forget(calls);
 }
@@ -262,16 +266,30 @@ pub struct LlmConfig {
     /// gateways and proxies rely on that. Set an empty key to send none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    /// Base URL (optional, for custom endpoints)
+    /// Base URL (optional, for custom endpoints). When absent, `OPENAI_BASE_URL`
+    /// is used by the providers for OpenAI. [`provider_for`] asks any server but
+    /// OpenAI itself through Chat Completions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     /// Temperature (0.0 - 2.0)
     #[serde(default = "default_temperature")]
     pub temperature: f32,
-    /// Max tokens
+    /// The most tokens that a reply may have.
+    ///
+    /// Reasoning counts too. A small limit can be used up before there is any
+    /// text: the reply is then empty, with the finish reason `length`. Raise the
+    /// limit, or lower [`reasoning_effort`](Self::reasoning_effort).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    /// Reasoning effort for reasoning models (e.g., "none", "low", "medium", "high")
+    /// Reasoning effort for reasoning models (e.g., "none", "low", "medium", "high").
+    ///
+    /// From GPT-5.4 on, OpenAI takes tools together with an effort other than
+    /// "none" only through its Responses API, which [`provider_for`] picks for its
+    /// models. [`OpenAiProvider`] uses Chat Completions.
+    ///
+    /// When absent, the model's default counts. That of `gpt-6-luna` is "medium",
+    /// also beside tools: "none" is faster and uses fewer tokens. It gets "none"
+    /// by itself with a custom temperature, and with tools in Chat Completions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// Whether `temperature` was explicitly set by the caller (distinguishes explicit `0.7` from default)

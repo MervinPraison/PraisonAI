@@ -55,6 +55,7 @@ from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
 from ._channel_access import user_key, warn_if_nobody_matches
 from ._unknown_user import is_open_channel_sender_allowed, is_web_sender_allowed
+from ._whatsapp_web_adapter import jid_text
 
 logger = logging.getLogger(__name__)
 
@@ -201,9 +202,13 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._respond_to_all = respond_to_all
         self._allowed_numbers: set[str] = set()
         self._allowed_groups: set[str] = set()
-        listed = [*(allowed_numbers or []), *self.config.allowed_users]
+        # Where the account itself wrote: (sender, chat) -> phone form of that chat, "" for
+        # its chat with itself. A config reload judges the runs of these messages by it.
+        self._own_messages: Dict[tuple[str, str], str] = {}
+        users = self.config.allowed_users or []
+        listed = [*(allowed_numbers or []), *users]
         self._allowed_numbers.update(key for n in listed if (key := user_key(n, "whatsapp")))
-        warn_if_nobody_matches(listed if self._mode == "web" else self.config.allowed_users, "whatsapp")
+        warn_if_nobody_matches(listed if self._mode == "web" else users, "whatsapp")
         if allowed_groups:
             for g in allowed_groups:
                 self._allowed_groups.add(g.strip())
@@ -407,7 +412,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
                 # Extract message source fields
                 msg_source = getattr(info, 'MessageSource', None) or info
-                sender_jid = str(getattr(msg_source, 'Sender', '') or getattr(info, 'sender', ''))
+                sender_jid = jid_text(getattr(msg_source, 'Sender', '') or getattr(info, 'sender', ''))
                 # ── Identity canonicalization (Issue #3886) ────────────
                 # WhatsApp delivers the same person as either "<lid>@lid" or
                 # "<phone>@s.whatsapp.net". whatsmeow supplies the alternate
@@ -415,18 +420,21 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 # reconcile toward the phone form BEFORE the JID is used for
                 # the allowlist, session, memory or pairing keys — otherwise
                 # one user splits into two principals.
-                sender_alt_jid = str(
+                sender_alt_jid = jid_text(
                     getattr(msg_source, 'SenderAlt', '')
                     or getattr(info, 'sender_alt', '')
                 )
                 self._identity_canonicalizer.learn(sender_jid, sender_alt_jid)
-                sender_jid = self._identity_canonicalizer.canonicalize(
-                    "whatsapp", sender_jid
-                )
                 # Keep the original neonize JID protobuf for Chat — this
                 # preserves LID routing info needed by send_message.
                 chat_jid_obj = getattr(msg_source, 'Chat', None) or getattr(info, 'chat', None)
-                chat_jid = str(chat_jid_obj) if chat_jid_obj else ''
+                chat_jid = jid_text(chat_jid_obj)
+                # The account's own messages carry the other form of the chat.
+                self._identity_canonicalizer.learn(
+                    chat_jid, jid_text(getattr(msg_source, 'RecipientAlt', '')))
+                sender_jid = self._identity_canonicalizer.canonicalize(
+                    "whatsapp", sender_jid
+                )
                 msg_id = str(getattr(info, 'ID', '') or getattr(info, 'id', ''))
                 raw_ts = getattr(info, 'Timestamp', None)
                 if hasattr(raw_ts, 'timestamp'):
@@ -479,6 +487,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 )
 
                 sender_num = _jid_user(sender_jid)
+                if is_from_me:
+                    self._own_messages[sender_jid, chat_jid] = "" if is_self_chat else canonical_chat_jid
                 if is_self_chat:
                     pass  # always allow
                 elif is_from_me and not self._respond_to_all:
@@ -566,7 +576,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                 await self._web_send(chat_jid_obj or chat_jid, response)
                         except Exception as e:
                             logger.error(f"Command '{cmd_name}' error: {e}")
-                            await self._web_send(chat_jid, f"Error: {e}")
+                            await self._web_send(chat_jid_obj or chat_jid, f"Error: {e}")
                         return
 
                 # Route to agent
@@ -586,7 +596,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                 self.fire_message_sent(chat_jid, send_result["content"])
                     except Exception as e:
                         logger.error(f"Agent chat error: {e}")
-                        await self._web_send(chat_jid, failure_reply_text(e))
+                        await self._web_send(chat_jid_obj or chat_jid, failure_reply_text(e))
 
             except Exception as e:
                 logger.error(f"Web mode message processing error: {e}")

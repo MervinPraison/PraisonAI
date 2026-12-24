@@ -293,7 +293,7 @@ def build_default_stt_fn(
 
     Order:
     1. When ``not local_only`` and an OpenAI key is available (explicit or ``OPENAI_API_KEY``),
-       calls OpenAI ``/v1/audio/transcriptions`` (``gpt-4o-mini-transcribe`` -> ``whisper-1``).
+       calls OpenAI ``/v1/audio/transcriptions`` (``gpt-transcribe`` -> ``whisper-1``).
     2. Local probe order: ``mlx_whisper``, ``faster_whisper``, ``whisper-cli`` / ``whisper``.
     3. Otherwise returns ``(None, "unavailable", actionable_hint)``.
     """
@@ -314,12 +314,12 @@ def build_default_stt_fn(
             buf.name = "audio.wav"
             try:
                 resp = client.audio.transcriptions.create(
-                    model="gpt-4o-mini-transcribe",
+                    model="gpt-transcribe",
                     file=buf,
                 )
             except Exception as primary_exc:
                 logger.debug(
-                    "gpt-4o-mini-transcribe failed (%s); falling back to whisper-1",
+                    "gpt-transcribe failed (%s); falling back to whisper-1",
                     primary_exc,
                 )
                 buf.seek(0)
@@ -507,8 +507,35 @@ def build_default_tts_fn(
             if not cleaned:
                 return b""
             from openai import OpenAI
+            from praisonaiagents.llm.speech import (
+                chat_audio_bytes,
+                chat_audio_request,
+                default_speech_model,
+                uses_chat_audio,
+            )
 
             client = OpenAI(**client_kwargs)
+            model = default_speech_model(str(client.base_url))
+            if uses_chat_audio(model, str(client.base_url)):
+                try:
+                    resp = client.chat.completions.create(
+                        model=model.removeprefix("openai/"),
+                        **chat_audio_request(cleaned, response_format="pcm"),
+                    )
+                    return chat_audio_bytes(resp, cleaned)
+                except Exception as exc:
+                    # Free-tier keys have no access to this model.
+                    local_tts, backend = build_default_tts_fn(local_only=True)
+                    if local_tts is None:
+                        raise
+                    logger.warning(
+                        "OpenAI speech failed (%s, status %s); using %s instead.",
+                        type(exc).__name__,
+                        getattr(exc, "status_code", None),
+                        backend,
+                    )
+                    return local_tts(cleaned)
+            # A server that copies OpenAI's API, set through the base URL.
             try:
                 resp = client.audio.speech.create(
                     model="gpt-4o-mini-tts",

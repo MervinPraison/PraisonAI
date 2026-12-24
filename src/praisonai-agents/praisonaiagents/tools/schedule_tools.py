@@ -187,11 +187,12 @@ def schedule_add(
             from ..scheduler.due import localize_wall_clock
 
             try:
-                localize_wall_clock(datetime.fromisoformat(until), tz or None)
+                end = datetime.fromisoformat(until)
             except ValueError as exc:
                 raise ValueError(
                     f"Invalid ISO 8601 timestamp for 'until': {until!r}"
                 ) from exc
+            localize_wall_clock(end, tz or None)  # names an unknown timezone itself
 
         delivery = None
         origin = None

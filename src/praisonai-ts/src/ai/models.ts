@@ -4,6 +4,9 @@
  * Provides model aliases and utilities for model resolution.
  */
 
+import { getEnv } from '../llm/openaiClientOptions';
+import { loadOpenAIProvider } from './load-ai-sdk';
+
 /**
  * Model aliases for common models across providers.
  * Maps friendly names to provider/model format.
@@ -56,6 +59,8 @@ export const MODEL_ALIASES: Record<string, string> = {
   'text-embedding-3-small': 'openai/text-embedding-3-small',
   'text-embedding-3-large': 'openai/text-embedding-3-large',
   'text-embedding-004': 'google/text-embedding-004',
+  'gemini-embedding-001': 'google/gemini-embedding-001',
+  'gemini-embedding-2': 'google/gemini-embedding-2',
   
   // Image models
   'dall-e-3': 'openai/dall-e-3',
@@ -79,7 +84,7 @@ export interface ModelConfig {
  * 
  * @example
  * ```typescript
- * parseModel('gpt-4o') // { provider: 'openai', modelId: 'gpt-4o', original: 'gpt-4o' }
+ * parseModel('gpt-6-luna') // { provider: 'openai', modelId: 'gpt-6-luna', original: 'gpt-6-luna' }
  * parseModel('anthropic/claude-3-sonnet') // { provider: 'anthropic', modelId: 'claude-3-sonnet', original: 'anthropic/claude-3-sonnet' }
  * ```
  */
@@ -116,7 +121,7 @@ export function parseModel(model: ModelId): ModelConfig {
  * 
  * @example
  * ```typescript
- * const model = await getModel('gpt-4o');
+ * const model = await getModel('gpt-6-luna');
  * const result = await generateText({ model, prompt: 'Hello' });
  * ```
  */
@@ -127,8 +132,7 @@ export async function getModel(model: ModelId): Promise<any> {
   try {
     switch (config.provider) {
       case 'openai':
-        providerModule = await import('@ai-sdk/openai');
-        return providerModule.openai(config.modelId);
+        return (await loadOpenAIProvider())(config.modelId);
       case 'anthropic':
         providerModule = await import('@ai-sdk/anthropic');
         return providerModule.anthropic(config.modelId);
@@ -145,13 +149,12 @@ export async function getModel(model: ModelId): Promise<any> {
         return providerModule.deepseek(config.modelId);
       default:
         // Try OpenAI-compatible
-        providerModule = await import('@ai-sdk/openai');
-        return providerModule.openai(config.modelId);
+        return (await loadOpenAIProvider())(config.modelId);
     }
   } catch (error: any) {
+    const { getInstallHint } = await import('../llm/providers/ai-sdk/provider-map');
     throw new Error(
-      `Failed to load provider '${config.provider}': ${error.message}. ` +
-      `Install with: npm install @ai-sdk/${config.provider}`
+      `Failed to load provider '${config.provider}': ${error.message}. ${getInstallHint(config.provider)}`
     );
   }
 }
@@ -161,7 +164,7 @@ export async function getModel(model: ModelId): Promise<any> {
  * 
  * @example
  * ```typescript
- * const model = await createModel('gpt-4o', {
+ * const model = await createModel('gpt-6-luna', {
  *   baseURL: 'https://custom-endpoint.com/v1',
  *   apiKey: 'custom-key'
  * });
@@ -183,7 +186,7 @@ export async function createModel(
       case 'openai':
         providerModule = await import('@ai-sdk/openai');
         const openaiProvider = providerModule.createOpenAI({
-          baseURL: options?.baseURL,
+          baseURL: options?.baseURL || getEnv('OPENAI_BASE_URL'),
           apiKey: options?.apiKey,
           headers: options?.headers,
         });
@@ -207,7 +210,7 @@ export async function createModel(
       default:
         providerModule = await import('@ai-sdk/openai');
         const defaultProvider = providerModule.createOpenAI({
-          baseURL: options?.baseURL,
+          baseURL: options?.baseURL || getEnv('OPENAI_BASE_URL'),
           apiKey: options?.apiKey,
           headers: options?.headers,
         });

@@ -2,6 +2,9 @@
 
 import asyncio
 from pathlib import Path
+
+import pytest
+
 from praisonai.acp.config import ACPConfig
 from praisonai.acp.server import ACPServer
 
@@ -105,6 +108,65 @@ class TestACPServer:
             "write_file", "edit_file", "acp_create_file",
             "execute_command", "internet_search",
         } <= names
+
+    def test_instructions_cover_full_answers_real_code_tests_and_evidence(self, monkeypatch):
+        server = ACPServer(config=ACPConfig(read_only=True))
+        monkeypatch.setattr(server, "_load_workspace_tools", lambda _workspace: [])
+
+        instructions = server._get_agent().instructions
+
+        assert "Answer every part of the request" in instructions
+        assert "import and call the project's real code" in instructions
+        assert "never invent an event" in instructions
+        assert "label anything unproven as an assumption" in instructions
+
+    def test_read_only_instructions_disclose_disabled_tools(self, monkeypatch):
+        server = ACPServer(config=ACPConfig(read_only=True))
+        monkeypatch.setattr(server, "_load_workspace_tools", lambda _workspace: [])
+
+        instructions = server._get_agent().instructions
+
+        assert "File writes are disabled" in instructions
+        assert "not saved" in instructions
+        assert "Shell commands are disabled" in instructions
+        assert "tests were not run" in instructions
+
+    def test_writable_instructions_omit_disabled_notices(self, monkeypatch):
+        config = ACPConfig(
+            read_only=False,
+            allow_write=True,
+            allow_shell=True,
+            approval_mode="auto",
+        )
+        server = ACPServer(config=config)
+        monkeypatch.setattr(server, "_load_workspace_tools", lambda _workspace: [])
+
+        instructions = server._get_agent().instructions
+
+        assert "import and call the project's real code" in instructions
+        assert "File writes are disabled" not in instructions
+        assert "Shell commands are disabled" not in instructions
+
+    @pytest.mark.parametrize("read_only, allow_write, allow_shell", [
+        (True, False, False),
+        (True, True, False),
+        (True, False, True),
+        (False, False, True),
+    ])
+    def test_disabled_notices_match_exposed_tools(
+        self, monkeypatch, read_only, allow_write, allow_shell,
+    ):
+        server = ACPServer(config=ACPConfig(
+            read_only=read_only, allow_write=allow_write, allow_shell=allow_shell,
+        ))
+        tools = self._fake_tools()
+        monkeypatch.setattr(server, "_load_workspace_tools", lambda _workspace: tools)
+
+        agent = server._get_agent()
+        names = {tool.__name__ for tool in agent.tools}
+
+        assert ("File writes are disabled" in agent.instructions) == ("write_file" not in names)
+        assert ("Shell commands are disabled" in agent.instructions) == ("execute_command" not in names)
 
     @staticmethod
     def _fake_tools():
