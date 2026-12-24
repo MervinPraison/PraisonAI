@@ -1059,7 +1059,7 @@ def handle_direct_prompt(self, prompt):
                 "retrieval_policy": getattr(self.args, 'rag_policy', 'auto'),
                 "top_k": getattr(self.args, 'rag_top_k', 5),
                 "hybrid": getattr(self.args, 'rag_hybrid', False),
-                "rerank": getattr(self.args, 'rag_rerank', False),
+                "rerank": getattr(self.args, 'rag_rerank', False) or None,  # no flag: keep the agent's setting
             }
             
             auto_rag = AutoRagAgent(agent=agent, **auto_rag_config)

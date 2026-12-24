@@ -113,6 +113,43 @@ class TestDetectToolLoop:
         result = self.detect(history, "search", {"q": "x"}, cfg)
         assert result["stuck"] is False
 
+    @pytest.mark.parametrize(("calls", "level"), [
+        ("ABA", None), ("ABAB", "warning"), ("ABABA", "critical"),
+        ("ABABB", None), ("ABABC", None),
+    ])
+    def test_ping_pong_counts_the_already_recorded_call_once(self, calls, level):
+        cfg = self.Config(enabled=True, warn_threshold=4, critical_threshold=5)
+        history = []
+        for arg in calls:
+            self.record(history, "search", {"q": arg}, cfg)
+        result = self.detect(history, "search", {"q": calls[-1]}, cfg)
+        if level is None:
+            assert not result["stuck"]
+        else:
+            assert result["detector"] == "ping_pong"
+            assert result["level"] == level
+            assert result["count"] == len(calls)
+
+    @pytest.mark.parametrize("calls", ["AAAACABABA", "AAAACBABABA"])
+    def test_repeat_critical_outranks_ping_pong_warning(self, calls):
+        cfg = self.Config(enabled=True, warn_threshold=4, critical_threshold=7)
+        history = []
+        for arg in calls:
+            self.record(history, "search", {"q": arg}, cfg)
+        result = self.detect(history, "search", {"q": "A"}, cfg)
+        assert (result["level"], result["detector"], result["count"]) == ("critical", "generic_repeat", 7)
+
+    def test_ping_pong_critical_outranks_poll_warning(self):
+        from praisonaiagents.agent.loop_detection import record_tool_outcome
+        cfg = self.Config(enabled=True, warn_threshold=2, critical_threshold=6)
+        history = []
+        for arg in "ABABA":
+            self.record(history, "job_status", {"id": arg}, cfg)
+            record_tool_outcome(history, "job_status", {"id": arg}, "pending", cfg)
+        self.record(history, "job_status", {"id": "B"}, cfg)
+        result = self.detect(history, "job_status", {"id": "B"}, cfg)
+        assert (result["level"], result["detector"], result["count"]) == ("critical", "ping_pong", 6)
+
     # --- generic_repeat ---
 
     def test_below_warn_threshold_not_stuck(self):
@@ -251,6 +288,23 @@ class TestLoopDetectionPlugin:
         assert warning.decision == "allow"
         assert warning.reason and "called 2 times with identical args" in warning.reason
         assert hook.func(event).decision == "block"
+
+    def test_plugin_blocks_the_twentieth_alternating_call(self, tmp_path, monkeypatch):
+        from praisonaiagents.hooks.events import BeforeToolInput
+        from praisonaiagents.plugins import loop_detection_plugin as plugin
+
+        history = []
+        monkeypatch.setattr(plugin, "_get_history", lambda: history)
+        results = [
+            plugin._loop_detection_hook(BeforeToolInput(
+                session_id="test", cwd=str(tmp_path), event_name="before_tool", timestamp="",
+                tool_name="search", tool_input={"q": "AB"[i % 2]},
+            ))
+            for i in range(20)
+        ]
+        assert [r.decision for r in results] == ["allow"] * 19 + ["block"]
+        assert "10 calls" in results[9].reason
+        assert "20 alternating calls" in results[19].reason
 
 
 @pytest.mark.parametrize(
