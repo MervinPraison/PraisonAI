@@ -292,6 +292,18 @@ def test_text_run_passes_rules_to_the_approval_backend(built, monkeypatch):
     assert built[0]._approval_backend.non_interactive is True
 
 
+@pytest.mark.parametrize("terminal", [True, False])
+def test_text_run_marks_a_console_that_only_rules_imply_off_a_terminal(built, monkeypatch, terminal):
+    from typer.testing import CliRunner
+
+    stdin = sys.modules[CliRunner.isolation.__module__]._NamedTextIOWrapper  # of the click in use
+    monkeypatch.setattr(stdin, "isatty", lambda self: terminal, raising=False)
+    _invoke(monkeypatch, ["run", "--allow", "read:*", "go"])
+    backend = built[0]._approval_backend
+    assert backend.non_interactive is not terminal and backend.default_prompt is True
+    assert backend.implied_by_rules is not terminal
+
+
 @pytest.mark.parametrize("argv", [["run", "go"], ["workflow", "run", "w.yaml"], ["chat", "go"]], ids=" ".join)
 def test_without_rules_no_manager_is_attached(built, tmp_path, monkeypatch, argv):
     (tmp_path / "work/w.yaml").write_text(WORKFLOW)
@@ -491,6 +503,13 @@ def test_the_backend_a_file_names_answers_its_ask_rules(built, tmp_path, monkeyp
     agent = _run_block(built, tmp_path, monkeypatch, kind, "webhook")
     assert _allows(agent, "read_file", filepath="notes.txt")
     assert reviewer.asked == ["read_file"]
+
+
+@pytest.mark.parametrize("kind", APPROVAL_FILES)
+def test_the_console_a_file_names_reads_its_rules(built, tmp_path, monkeypatch, kind):
+    agent = _run_block(built, tmp_path, monkeypatch, kind, "console")
+    rules = agent._approval_backend.permission_manager.get_rules(agent.name)
+    assert ("read:*.txt", "ask") in [(r.pattern, r.action.value) for r in rules]
 
 
 @pytest.mark.parametrize("kind", APPROVAL_FILES)

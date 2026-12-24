@@ -796,9 +796,10 @@ def handle_direct_prompt(self, prompt):
                     # Rules alone use the console backend, which denies ``ask``
                     # without a terminal instead of reading piped stdin. On one
                     # it asks as a run without rules does, with no time limit.
+                    non_interactive = not approval_flag and not (sys.stdin and sys.stdin.isatty())
                     approval_val = resolve_approval_config(
                         approval_flag or "console",
-                        non_interactive=not approval_flag and not (sys.stdin and sys.stdin.isatty()),
+                        non_interactive=non_interactive,
                         all_tools=getattr(self.args, 'approve_all_tools', False),
                         timeout=getattr(self.args, 'approval_timeout', None) or (None if approval_flag else "none"),
                         permissions_config=permission_rules,
@@ -808,7 +809,7 @@ def handle_direct_prompt(self, prompt):
                         if not approval_flag:
                             approval_val.backend.default_prompt = True
                             # PRAISONAI_AUTO_APPROVE then approves what it does without rules.
-                            approval_val.backend.implied_by_rules = True
+                            approval_val.backend.implied_by_rules = non_interactive
                         else:
                             print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
                 except ValueError as e:

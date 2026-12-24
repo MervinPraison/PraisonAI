@@ -326,7 +326,22 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
     known = set(manager._declared_ids)
     manager.load_rules_from_config(
         {p: a for p, a in rules.items() if p not in replaced}, priority_base=60)
-    manager._host_ids |= manager._declared_ids - known
+    added = manager._declared_ids - known
+    manager._host_ids |= added
+    # A backend with rules of its own answers for this agent, so it needs these too:
+    # above the user's rules there (75), of which the stricter counts, and below
+    # answers the user saved (100).
+    backend = getattr(getattr(agent, "_approval_backend", None), "permission_manager", None)
+    if isinstance(backend, PermissionManager) and backend is not manager:
+        mine = [replace(r, priority=80, agent_name=r.agent_name or manager.agent_name)
+                for r in manager._rules if r.id in added]
+        keys = {(r.pattern, r.agent_name, r.is_regex) for r in mine}
+        with backend._lock:
+            backend._rules = sorted(
+                [r for r in backend._rules if r.id not in backend._declared_ids
+                 or (r.pattern, r.agent_name, r.is_regex) not in keys] + mine,
+                key=lambda r: r.priority, reverse=True)
+            backend._declared_ids |= {r.id for r in mine}
     agent._file_permissions = rules  # for ``clone_for_channel``
 
 
@@ -509,7 +524,8 @@ class PermissionManager:
         from ..utils.atomic_io import atomic_write_json
         path = self._get_rules_path()
         try:
-            payload = [r.to_dict() for r in self._rules]
+            # Rules of a config or YAML file stay there.
+            payload = [r.to_dict() for r in self._rules if r.id not in self._declared_ids]
             self._validate_rule_payload(payload)
             atomic_write_json(path, payload, indent=2)
             return True

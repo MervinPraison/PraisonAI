@@ -221,6 +221,7 @@ def apply_file_approval(agent: Any, approval: Any, chosen_by_user: bool = False)
     agent._approval_backend = value.backend
     agent._approve_all_tools = value.all_tools
     agent._approval_timeout = value.timeout
+    attach_file_permissions(agent, {}, {"permissions": rules})  # to the rules this backend reads too
 
 
 def apply_workflow_approvals(workflow: Any, chosen_by_user: bool = False) -> None:

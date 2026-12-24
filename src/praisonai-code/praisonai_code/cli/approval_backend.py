@@ -6,6 +6,7 @@ Provides interactive prompts for tool approval with persistent rules.
 
 import asyncio
 import contextlib
+import copy
 import hashlib
 import json
 import logging
@@ -13,16 +14,22 @@ import os
 import sys
 import threading
 import uuid
+from types import SimpleNamespace
 from typing import Optional, Dict, Any
 
 from praisonaiagents.approval import ApprovalRequest, ApprovalDecision
-from praisonaiagents.approval.utils import build_permission_target
 from praisonaiagents.permissions import (
     PermissionManager,
     PermissionRule,
     PermissionAction,
+    PermissionResult,
     PermissionMode,
 )
+
+try:
+    from praisonaiagents.approval.utils import build_permission_target, read_tool_paths
+except ImportError:  # older core: rules are matched against ``<tool>:<first argument>`` only
+    build_permission_target = read_tool_paths = None
 
 
 logger = logging.getLogger(__name__)
@@ -44,6 +51,11 @@ def user_permissions_dir(project_dir: Optional[str] = None) -> str:
         )
     key = hashlib.sha256(root.encode()).hexdigest()[:16]
     return str(get_permissions_dir() / "projects" / key)
+
+
+#: What a prompt returns when nobody could answer it. Compared by identity, so it is
+#: built here: Python shares one object between equal literals of a module.
+_NO_ANSWER = tuple([False, False, "command", None])
 
 
 class InteractiveCLIApprovalBackend:
@@ -137,7 +149,7 @@ class InteractiveCLIApprovalBackend:
         if self.non_interactive:
             # In non-interactive mode, we're only here if the check returned ASK
             # (ALLOW/DENY are handled in request_approval), so default to deny
-            return (False, False, "command", None)
+            return _NO_ANSWER
         
         # Interactive prompt
         tool_display = self._format_tool_call(request)
@@ -189,8 +201,11 @@ class InteractiveCLIApprovalBackend:
                     return (False, True, "command", self._prompt_deny_reason())
                 else:
                     print("Invalid choice. Please enter a, A, T, d, or D.")
-            except (EOFError, KeyboardInterrupt):
+            except (EOFError, KeyboardInterrupt) as exc:
                 print("\n\nApproval cancelled.")
+                if self.ready_answers_only and isinstance(exc, EOFError) and not (
+                        sys.stdin and sys.stdin.isatty()):
+                    return _NO_ANSWER
                 return (False, False, "command", None)
 
     def _read_answer(self, prompt: str) -> str:
@@ -364,11 +379,57 @@ class InteractiveCLIApprovalBackend:
         # Older cores leave the prompt on the current stdout.
         visible = getattr(backends, "prompt_on_terminal", contextlib.nullcontext)
 
+        # One question at a time reads stdin, else a line meant for two is awaited by both.
+        lock = getattr(backends, "_console_prompt_lock", None) if self.ready_answers_only else None
+
         def _prompt():
-            with visible():
+            with lock or contextlib.nullcontext(), visible():
                 return self._prompt_user(request)
 
         return await asyncio.get_running_loop().run_in_executor(None, _prompt)
+
+    def _check_call(self, request: ApprovalRequest, first: PermissionResult) -> PermissionResult:
+        """Refine the *first* result with the other ways rules name a call.
+
+        Rules are usually written for ``bash:<command>``, ``read:<path>`` or just the
+        tool. The narrowest one that matches decides, and ``*`` only if no other does.
+        A call that only these forms allow must stay inside the project.
+        """
+        name, agent = request.tool_name, request.agent_name
+        # Spelled as dispatch reads them.
+        args = {str(k).strip().rstrip("=").strip().lower(): v for k, v in (request.arguments or {}).items()}
+        target = build_permission_target(name, args)
+        if target.startswith("tool:"):  # holds a hash of the arguments as they were sent
+            target = build_permission_target(name, request.arguments)
+        forms = [target]
+        if read_tool_paths(name) is None:  # for a read, the rules on its paths count
+            forms += [name, f"tool:{name}"]
+
+        allowed = first.action == PermissionAction.ALLOW
+        manager, cwd = self.permission_manager, None
+        if not allowed:
+            manager = copy.copy(manager)
+            manager.workspace_root = os.path.realpath(self.project_dir)
+            if target.startswith("bash:"):
+                from praisonaiagents.tools import shell_tools
+
+                cwd = os.getcwd()
+                if args.get("cwd"):
+                    cwd = shell_tools._resolve_cwd(str(args["cwd"]), shell_tools._build_subprocess_env(None))
+                cwd = os.path.realpath(cwd)
+                manager._call = SimpleNamespace(run=(cwd, {}))  # where relative paths start
+
+        result = first
+        for form in forms:
+            if not (result.rule.matches(form) if result.rule else result.reason.startswith("No matching rule")):
+                break
+            result = manager.check(form, agent_name=agent)
+        if allowed or result.action != PermissionAction.ALLOW:
+            return result
+        if self.permission_mode == PermissionMode.PLAN or cwd and args.get("env"):
+            return first  # plan mode asks, and the rule does not show the variables
+        outside = manager.check_path_boundary(os.path.join(cwd, "_"), agent) if cwd else None
+        return outside if outside and outside.action != PermissionAction.ALLOW else result
 
     async def request_approval(self, request: ApprovalRequest) -> ApprovalDecision:
         """
@@ -386,14 +447,9 @@ class InteractiveCLIApprovalBackend:
         
         # Check existing permissions
         result = self.permission_manager.check(target, agent_name=request.agent_name)
-        # Rules are usually written for ``bash:<command>``, ``read:<path>`` or just the
-        # tool. The narrowest one that matches decides, and ``*`` only if no other does.
-        for form in (build_permission_target(request.tool_name, request.arguments),
-                     request.tool_name, f"tool:{request.tool_name}"):
-            if not (result.rule.matches(form) if result.rule else result.reason.startswith("No matching rule")):
-                break
-            result = self.permission_manager.check(form, agent_name=request.agent_name)
-        
+        if build_permission_target is not None:
+            result = self._check_call(request, result)
+
         if result.action == PermissionAction.ALLOW:
             return ApprovalDecision(
                 approved=True,
@@ -413,7 +469,8 @@ class InteractiveCLIApprovalBackend:
             from praisonaiagents.approval import ConsoleBackend
             return await ConsoleBackend().request_approval(request)
 
-        approved, persist, scope, deny_reason = await self._ask(request)
+        answer = await self._ask(request)
+        approved, persist, scope, deny_reason = answer
         
         # If user wants to persist the decision
         if persist:
@@ -439,7 +496,7 @@ class InteractiveCLIApprovalBackend:
         reason_text = "User decision" + (" (persisted)" if persist else "")
         if not approved and deny_reason:
             reason_text = f"User denied: {deny_reason}"
-        elif self.non_interactive:
+        elif answer is _NO_ANSWER:
             reason_text = "No terminal to ask for approval; add an allow rule or name an --approval backend"
 
         return ApprovalDecision(

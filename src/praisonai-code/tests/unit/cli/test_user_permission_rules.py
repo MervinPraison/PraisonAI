@@ -355,3 +355,174 @@ def test_command_line_backend_reads_every_way_to_name_a_call(tmp_path, monkeypat
         project_dir=str(tmp_path), non_interactive=True, permissions_config=rules)
     request = ApprovalRequest(tool_name="execute_command", arguments={"command": command}, risk_level="critical")
     assert asyncio.run(backend.request_approval(request)).approved is approved
+
+
+def _backend(tmp_path, rules, **kwargs):
+    from praisonai_code.cli.approval_backend import InteractiveCLIApprovalBackend
+
+    return InteractiveCLIApprovalBackend(
+        project_dir=str(tmp_path / "work"), non_interactive=True, permissions_config=rules, **kwargs)
+
+
+def _decide(backend, tool, **arguments):
+    import asyncio
+
+    from praisonaiagents.approval import ApprovalRequest
+
+    return asyncio.run(backend.request_approval(
+        ApprovalRequest(tool_name=tool, arguments=arguments, risk_level="high", agent_name="a")))
+
+
+@pytest.mark.parametrize("tool, arguments", [
+    ("grep", {"pattern": "K", "path": ".env"}),
+    ("code_read_file", {"path": ".env"}),
+    ("read_multiple_files", {"paths": [".env"]}),
+])
+@pytest.mark.parametrize("form", ["{}", "tool:{}"])
+def test_an_allowed_read_tool_does_not_answer_for_its_paths(tmp_path, tool, arguments, form):
+    backend = _backend(tmp_path, {form.format(tool): "allow", "read:*.env": "ask"})
+    assert _decide(backend, tool, **arguments).approved is False
+
+
+@pytest.mark.parametrize("rules, arguments, approved", [
+    ({"bash:*": "allow"}, {"command": "cat a.txt"}, True),
+    ({"bash:*": "allow"}, {"command": "cat a.txt", "cwd": "sub"}, True),
+    ({"bash:*": "allow"}, {"command": "cat ../a.txt", "cwd": "sub"}, True),
+    ({"bash:*": "allow"}, {"command": "cat ../outside.txt"}, False),
+    ({"bash:*": "allow"}, {"command": "touch ../new.txt"}, False),
+    ({"bash:*": "allow"}, {"command": "ls", "cwd": ".."}, False),
+    ({"bash:*": "allow"}, {"command": "cat outside.txt", "Cwd=": ".."}, False),
+    ({"bash:*": "allow"}, {"command": "ls", "cwd": "no-such-folder"}, False),  # runs in the home folder
+    ({"bash:*": "allow", "external_dir:*": "ask"}, {"command": "cat ../outside.txt"}, False),
+    ({"bash:*": "allow", "external_dir:*": "allow"}, {"command": "cat outside.txt", "cwd": ".."}, True),
+    ({"execute_command": "allow"}, {"command": "cat ../outside.txt"}, False),
+    ({"execute_command": "allow", "bash:rm *": "ask"}, {"command=": "rm x"}, False),
+    ({"bash:ls *": "allow"}, {"command": "ls -l", "env": {"PATH": "bin"}}, False),
+    ({"execute_command:*": "allow"}, {"command": "cat ../outside.txt"}, True),
+    ({"execute_command:*": "allow", "external_dir:*": "ask"}, {"command": "ls", "cwd": ".."}, True),
+    ({"*": "allow"}, {"command": "cat ../outside.txt"}, True),
+])
+def test_a_command_allowed_by_its_text_stays_inside_the_project(tmp_path, rules, arguments, approved):
+    (tmp_path / "work" / "sub").mkdir()
+    assert _decide(_backend(tmp_path, rules), "execute_command", **arguments).approved is approved
+
+
+def test_a_saved_answer_still_covers_a_path_outside_the_project(tmp_path):
+    from praisonaiagents.permissions import PermissionAction, PermissionRule
+
+    backend = _backend(tmp_path, {"bash:*": "ask"})
+    backend.permission_manager.add_rule(PermissionRule(
+        pattern="execute_command:cat ../outside.txt", action=PermissionAction.ALLOW, priority=100))
+    assert _decide(backend, "execute_command", command="cat ../outside.txt").approved is True
+
+
+@pytest.mark.parametrize("rules, tool, arguments, approved", [
+    ({"write_file": "allow"}, "write_file", {"filepath": "o.txt"}, False),
+    ({"bash:*": "allow"}, "execute_command", {"command": "echo hi"}, False),
+    ({"execute_command:*": "allow"}, "execute_command", {"command": "echo hi"}, True),
+])
+def test_plan_mode_asks_for_calls_that_rules_allow_by_their_target(tmp_path, rules, tool, arguments, approved):
+    from praisonaiagents.permissions import PermissionMode
+
+    backend = _backend(tmp_path, rules, permission_mode=PermissionMode.PLAN)
+    assert _decide(backend, tool, **arguments).approved is approved
+
+
+_ALLOW_ALL, _ASK_CAT, _ALLOW_CAT = {"bash:*": "allow"}, {"bash:cat *": "ask"}, {"bash:cat *": "allow"}
+
+
+@pytest.mark.parametrize("user, file, approved", [
+    (_ALLOW_ALL, _ASK_CAT, False),
+    ({"bash:*": "ask"}, _ALLOW_CAT, False),
+    ({"bash:rm *": "deny"}, _ALLOW_CAT, True),
+    (_ALLOW_ALL, {"bash:cat *": {"action": "ask", "priority": 5}}, False),
+    ({"bash:cat a.txt": "allow"}, {"bash:cat a.txt": "ask"}, True),  # the same pattern: the user's counts
+])
+def test_the_stricter_of_a_user_rule_and_a_file_rule_counts(tmp_path, user, file, approved):
+    from types import SimpleNamespace
+
+    from praisonaiagents.permissions.manager import attach_file_permissions
+
+    set_user_permissions(user)
+    backend = _backend(tmp_path, user)
+    attach_file_permissions(SimpleNamespace(name="a", _approval_backend=backend), {}, {"permissions": file})
+    assert _decide(backend, "execute_command", command="cat a.txt").approved is approved
+
+
+def test_file_rules_hold_for_their_agent_and_below_saved_answers(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from praisonaiagents.permissions import PermissionAction, PermissionRule
+    from praisonaiagents.permissions.manager import attach_file_permissions
+
+    set_user_permissions(_ALLOW_ALL)
+    backend = _backend(tmp_path, _ALLOW_ALL)
+    attach_file_permissions(SimpleNamespace(name="b", _approval_backend=backend), {}, {"permissions": _ASK_CAT})
+    assert _decide(backend, "execute_command", command="cat a.txt").approved is True  # agent ``a``
+    attach_file_permissions(SimpleNamespace(name="a", _approval_backend=backend), {}, {"permissions": _ASK_CAT})
+    assert _decide(backend, "execute_command", command="cat a.txt").approved is False
+    backend.permission_manager.add_rule(PermissionRule(
+        pattern="execute_command:cat a.txt", action=PermissionAction.ALLOW, priority=100))
+    assert _decide(backend, "execute_command", command="cat a.txt").approved is True
+    with open(backend.permission_manager._get_rules_path()) as f:  # rules of a file are not saved with it
+        assert [r["pattern"] for r in json.load(f)] == ["execute_command:cat a.txt"]
+
+
+@pytest.mark.parametrize("typed, reason", [("", "No terminal to ask"), ("n\n", "User decision")])
+@_pollable_pipe
+def test_a_prompt_that_nobody_answers_names_the_reason(ask_on_pipe, typed, reason):
+    decision, = ask_on_pipe(typed)
+    assert decision.approved is False and decision.reason.startswith(reason)
+
+
+@_pollable_pipe
+def test_parallel_prompts_take_one_answer_each(monkeypatch):
+    import asyncio
+    import os
+    import threading
+    import time
+
+    from praisonaiagents.approval import ApprovalRequest, backends
+    from praisonai_code.cli.approval_backend import InteractiveCLIApprovalBackend
+
+    read_fd, write_fd = os.pipe()
+    backend, decisions = InteractiveCLIApprovalBackend(), []
+    backend.ready_answers_only = True
+    can_answer = backends.stdin_can_answer
+    # Leaves the line on the pipe long enough for every waiting prompt to see it.
+    monkeypatch.setattr(backends, "stdin_can_answer", lambda: (can_answer(), time.sleep(0.2))[0])
+
+    def _call():
+        decisions.append(asyncio.run(backend.request_approval(
+            ApprovalRequest(tool_name="lookup", arguments={}, risk_level="low"))).approved)
+
+    with os.fdopen(read_fd) as stdin:
+        monkeypatch.setattr("sys.stdin", stdin)
+        threads = [threading.Thread(target=_call, daemon=True) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        time.sleep(0.5)
+        os.write(write_fd, b"a\n")
+        for thread in threads:
+            thread.join(6)
+        done = sorted(decisions)
+        os.close(write_fd)  # frees a reader that still waits
+        for thread in threads:
+            thread.join(5)
+    assert done == [False, False, True]
+
+
+def test_an_older_core_keeps_the_rules_for_tool_and_argument(tmp_path, monkeypatch):
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    from praisonai_code.cli import approval_backend
+    from praisonaiagents.approval import utils
+
+    monkeypatch.delattr(utils, "build_permission_target")
+    spec = spec_from_file_location("approval_backend_on_older_core", approval_backend.__file__)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    backend = module.InteractiveCLIApprovalBackend(
+        non_interactive=True, permissions_config={"execute_command:echo *": "allow", "bash:*": "allow"})
+    assert [_decide(backend, "execute_command", command=c).approved for c in ("echo hi", "ls")] == [True, False]
