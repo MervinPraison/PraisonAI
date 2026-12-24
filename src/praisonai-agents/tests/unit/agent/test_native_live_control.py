@@ -303,6 +303,23 @@ def test_an_interrupt_inside_a_streamed_tool_leaves_a_valid_history(stub):
     assert _turn(agent, "stream", "next") == "hello"
 
 
+def test_an_interrupt_after_a_streamed_tool_round_keeps_the_round(stub, monkeypatch):
+    """Ctrl-C while the next request is on its way: the tool has run, and the next turn knows it."""
+    agent = _agent(ROUTE, stub, tools=[_steering_tool([])])
+    gate = agent._before_llm_gate
+
+    def interrupted(messages, *args):
+        if messages[-1]["role"] == "tool":
+            raise KeyboardInterrupt
+        return gate(messages, *args)
+
+    monkeypatch.setattr(agent, "_before_llm_gate", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _turn(agent, "stream")
+    assert [m["role"] for m in agent.chat_history] == ["user", "assistant", "tool"]
+    _assert_every_call_answered(agent.chat_history)
+
+
 # --- display callbacks ----------------------------------------------------------------
 
 @modes

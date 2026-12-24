@@ -7229,6 +7229,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Once the caller sees text or a local tool starts, replay is unsafe.
         _yielded_text = False
         _tools_ran = False
+        _round_open = False  # calls are in the history without all their replies
         _no_replay = False
         # Final text of a completed stream; the after-turn pipeline runs once,
         # outside the try below, so its failure never triggers the fallback.
@@ -7764,6 +7765,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         "function": tc['function']
                                     } for tc in tool_calls_data if tc['id']
                                 ]
+                            _round_open = True
                             self._append_to_chat_history(assistant_message)
                             # Persist the assistant tool-call turn so resume replays
                             # it (Issue #3089).
@@ -7928,6 +7930,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Flush deferred media follow-ups after all tool replies.
                             for _m in _deferred_media_followups:
                                 self._append_to_chat_history(_m)
+                            _round_open = False
 
                             # Ask the model for the answer now that the tools have
                             # run. Without this the generator ends here: the tool
@@ -8160,9 +8163,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     self._rollback_chat_history_to(chat_history_length)
                     raise
                 except KeyboardInterrupt:
-                    # Ctrl-C inside a tool: its round has calls without a reply, which
-                    # a provider would refuse in every later turn.
-                    if _tools_ran:
+                    # Ctrl-C inside a tool: a provider would refuse the calls without
+                    # a reply in every later turn. Finished rounds stay.
+                    if _round_open:
                         self._rollback_chat_history_to(chat_history_length)
                     raise
                 except Exception as e:
