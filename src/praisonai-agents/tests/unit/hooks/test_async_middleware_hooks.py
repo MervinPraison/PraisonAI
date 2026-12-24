@@ -239,3 +239,23 @@ async def test_cancelled_async_middleware_discards_work_queued_for_the_loop(monk
     with pytest.raises(asyncio.CancelledError):
         await scheduled[0]
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_tool_chain_leaves_the_nesting_depth_of_the_task_alone():
+    """Each nesting level has its own thread pool, so a second call must not look nested."""
+    from praisonaiagents import Agent
+    from praisonaiagents.agent.tool_execution import _hook_depth
+
+    @wrap_tool_call
+    def wrap(request, call_next):
+        return call_next(request)
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found"
+
+    agent = Agent(instructions="hi", tools=[lookup], hooks=[wrap], output="silent")
+    for _ in range(2):
+        await agent.execute_tool_async("lookup", {"query": "x"})
+    assert _hook_depth.get() == 0

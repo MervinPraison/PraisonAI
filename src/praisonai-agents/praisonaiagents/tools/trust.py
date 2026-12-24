@@ -122,7 +122,7 @@ def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Un
                 # Keep an error dict a dict: retry, breaker and loop-guard checks
                 # key off ``error`` and the flags. All its text goes in the fence.
                 flags = {k: v for k, v in result.items()
-                         if k in _ERROR_FLAGS and isinstance(v, (bool, int, float))}
+                         if k in _ERROR_FLAGS and isinstance(v, bool)}
                 text = result["error"]
                 if len(flags) < len(result) - 1 or not isinstance(text, str):
                     text = json.dumps(result, ensure_ascii=False, separators=(',', ':'), default=str)

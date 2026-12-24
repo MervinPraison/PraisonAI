@@ -970,7 +970,8 @@ class DeliveryRouter:
         token = _outbox_managed_send.set(True)
         try:
             if len(chunks) <= 1:
-                return await send(channel_id, text, **kwargs)
+                # The only chunk can be shorter than an over-cap text.
+                return await send(channel_id, chunks[0] if chunks else text, **kwargs)
             sent = payload.get("chunks_sent", 0)
             for index in range(sent, len(chunks)):
                 if index > sent and limiter is not None:

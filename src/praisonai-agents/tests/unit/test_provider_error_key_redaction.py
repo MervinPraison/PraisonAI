@@ -84,7 +84,7 @@ def test_openai_client_error_logs_redact_key(monkeypatch, caplog):
 
     logged = "\n".join(r.getMessage() for r in caplog.records)
     # 401 / invalid_api_key must not fall through to Chat Completions.
-    assert "Responses API authentication failed" in logged
+    assert "Responses API request refused" in logged
     assert "falling back to Chat Completions" not in logged
     assert "Error creating completion" not in logged
     _assert_no_key(logged)
@@ -183,3 +183,61 @@ async def test_async_responses_auth_error_does_not_call_chat_completions(monkeyp
 
     assert calls["responses"] == 1
     assert calls["chat"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_stream_auth_error_logs_redact_key(monkeypatch, caplog, use_async):
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    def _raise(**kwargs):
+        raise RuntimeError(_BODY)
+
+    async def _araise(**kwargs):
+        _raise()
+
+    create = _araise if use_async else _raise
+    client = OpenAIClient(api_key="sk-not-a-real-key")
+    client._sync_client = client._async_client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)),
+        responses=types.SimpleNamespace(create=create),
+    )
+    monkeypatch.setattr(OpenAIClient, "_use_responses_api", lambda self, model: True)
+
+    caplog.set_level(logging.DEBUG)
+    messages = [{"role": "user", "content": "ping"}]
+    if use_async:
+        await client.process_stream_response_async(messages, model="gpt-4o-mini")
+    else:
+        client.process_stream_response(messages, model="gpt-4o-mini")
+
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "invalid_api_key" in logged
+    assert "falling back" not in logged
+    _assert_no_key(logged)
+
+
+def test_start_stream_auth_error_logs_redact_key(monkeypatch, caplog):
+    from praisonaiagents import Agent
+
+    def _raise(**kwargs):
+        raise RuntimeError(_BODY)
+
+    async def _araise(**kwargs):
+        _raise()
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-not-a-real-key")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    agent = Agent(instructions="x", model="gpt-4o-mini", output="silent")
+    for name, create in (("_sync_client", _raise), ("_async_client", _araise)):
+        setattr(agent._openai_client, name, types.SimpleNamespace(
+            chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)),
+            responses=types.SimpleNamespace(create=create),
+        ))
+
+    caplog.set_level(logging.WARNING)
+    assert list(agent.start("ping", stream=True)) == []
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "OpenAI streaming error" in logged and "invalid_api_key" in logged
+    _assert_no_key(logged)

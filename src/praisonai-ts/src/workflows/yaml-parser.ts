@@ -198,7 +198,7 @@ function createStepConfig(
         // Evaluate condition and return input or skip
         if (condition) {
           // Simple condition evaluation
-          const result = evaluateCondition(condition, input, context);
+          const result = evaluateCondition(condition, context);
           return result ? input : null;
         }
         return input;
@@ -215,20 +215,25 @@ function createStepConfig(
     onError,
     maxRetries,
     timeout,
-    condition: condition ? (context) => evaluateCondition(condition, null, context) : undefined
+    condition: condition ? (context) => evaluateCondition(condition, context) : undefined
   };
 }
 
-function evaluateCondition(condition: string, input: any, context: any): boolean {
+function evaluateCondition(condition: string, context: any): boolean {
   // Simple condition evaluation
   // Supports: "result.success", "input.length > 0", etc.
+  // `input` is the workflow's input, as in `If` conditions and the Python SDK.
+  // `result` is the output of the last step that ran; skipped steps do not change it.
   try {
+    const completed = Array.from((context as WorkflowContext).stepResults.values())
+      .filter(step => step.status === 'completed');
+
     // Create a safe evaluation context
     const evalContext = {
-      input,
       context,
-      result: context?.get?.('lastResult'),
-      ...context?.metadata
+      ...context?.metadata,
+      ...(completed.length > 0 && { result: completed[completed.length - 1].output }),
+      input: context?.input
     };
 
     // Simple expression evaluation
@@ -239,6 +244,15 @@ function evaluateCondition(condition: string, input: any, context: any): boolean
     if (condition.includes('!==')) {
       const [left, right] = condition.split('!==').map(s => s.trim());
       return getNestedValue(evalContext, left) !== parseValue(right);
+    }
+    // Check >= and <= first: splitting them on '>' or '<' leaves '= 80' as the right side.
+    if (condition.includes('>=')) {
+      const [left, right] = condition.split('>=').map(s => s.trim());
+      return getNestedValue(evalContext, left) >= parseValue(right);
+    }
+    if (condition.includes('<=')) {
+      const [left, right] = condition.split('<=').map(s => s.trim());
+      return getNestedValue(evalContext, left) <= parseValue(right);
     }
     if (condition.includes('>')) {
       const [left, right] = condition.split('>').map(s => s.trim());
