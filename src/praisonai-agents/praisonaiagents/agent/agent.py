@@ -2512,7 +2512,10 @@ Your Role: {self.role}
         try:
             cfg = getattr(mem_inst, 'cfg', None)
             if cfg is not None:
-                return type(mem_inst)(cfg)
+                fresh = type(mem_inst)(cfg)
+                if getattr(mem_inst, "owner_id", None):
+                    fresh.owner_id = mem_inst.owner_id  # set on the instance, not in cfg
+                return fresh
         except Exception:
             logger.debug("Could not build a fresh %s for the clone", type(mem_inst).__name__, exc_info=True)
         logger.warning(

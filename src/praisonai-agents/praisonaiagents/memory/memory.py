@@ -828,6 +828,16 @@ class Memory(MemoryCoreMixin):
             return metadata or {}
         return {"user_id": user_id, **(metadata or {})}
 
+    # The mixin's writers reach the adapter directly, so they are stamped here.
+    def store_short_term_structured(self, content: str, metadata: Optional[Dict] = None, *args, **kwargs):
+        return super().store_short_term_structured(content, self._stamp_user_id(metadata), *args, **kwargs)
+
+    async def store_short_term_async(self, content: str, metadata: Optional[Dict] = None, *args, **kwargs) -> str:
+        return await super().store_short_term_async(content, self._stamp_user_id(metadata), *args, **kwargs)
+
+    async def store_long_term_async(self, content: str, metadata: Optional[Dict] = None, *args, **kwargs) -> str:
+        return await super().store_long_term_async(content, self._stamp_user_id(metadata), *args, **kwargs)
+
     @staticmethod
     def _filter_by_trust(
         results: List[Dict[str, Any]],

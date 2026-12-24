@@ -684,7 +684,8 @@ class Session:
         if len(found) >= limit:
             return found
         # Records written before writes carried the session's user name nobody.
-        unowned = [r for r in search(query, limit=limit) if not (r.get("metadata") or {}).get("user_id")]
+        # Over-fetch: other users' records may rank ahead of them.
+        unowned = [r for r in search(query, limit=limit * 10) if not (r.get("metadata") or {}).get("user_id")]
         if not self._user_named:
             return (found + unowned)[:limit]
         if unowned:
