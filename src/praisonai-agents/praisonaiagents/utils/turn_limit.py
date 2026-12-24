@@ -112,10 +112,10 @@ def call(check, fn, /, *args, **kwargs):
 
 def sleep(check, seconds):
     """Sleep, but raise as soon as ``check`` does. Needs no thread."""
-    end = time.monotonic() + seconds
     check()
-    while (left := end - time.monotonic()) > 0:
-        time.sleep(min(left, _POLL_SECONDS))
+    while seconds > 0:
+        time.sleep(min(seconds, _POLL_SECONDS))
+        seconds -= _POLL_SECONDS
         check()
 
 
