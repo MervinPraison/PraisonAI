@@ -356,9 +356,16 @@ def test_knowledge_store_without_user_scope(stub, mode, route, user, searched):
 def test_a_team_takes_an_agent_that_is_not_the_chat_agent():
     from praisonaiagents import AgentTeam, DeepResearchAgent, Task
 
-    agent = DeepResearchAgent()
-    AgentTeam(agents=[agent], tasks=[Task(description="answer", agent=agent)])
-    assert agent.user_id == "praison"
+    class Member:
+        """A custom agent that takes no other attributes."""
+        __slots__ = ("name", "user_id")
+
+        def __init__(self):
+            self.name = "custom"
+
+    for agent in (DeepResearchAgent(api_key="sk-local-fake"), Member()):
+        AgentTeam(agents=[agent], tasks=[Task(description="answer", agent=agent)])
+        assert agent.user_id == "praison"
 
 
 @pytest.mark.parametrize("team_user", [None, "bob"])

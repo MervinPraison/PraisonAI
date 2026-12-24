@@ -1260,7 +1260,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         for agent in agents:
             agent.user_id = self.user_id
             # An agent that named its user never searches knowledge without a user.
-            agent._user_named = _user_named or getattr(agent, "_user_named", False)
+            if hasattr(agent, "_user_named"):  # a member of another class may not have it
+                agent._user_named = _user_named or agent._user_named
             # Propagate autonomy config to agents that don't already have it
             if self._autonomy is not None and self._autonomy is not False:
                 if not agent.autonomy_enabled:

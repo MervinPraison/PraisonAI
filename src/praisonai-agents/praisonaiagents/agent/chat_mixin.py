@@ -1428,7 +1428,7 @@ class ChatMixin:
                     tool_call_id=normalized.get("tool_call_id"),
                 )
         if deferred is not None:
-            deferred.release(lambda held: [self._append_deferred_tool_message(m) for m in held])
+            deferred.release()
         text = self._assistant_reply_text(reply)
         self._append_to_chat_history({"role": "assistant", "content": text})
         if persist:
@@ -4365,7 +4365,8 @@ class ChatMixin:
 
     def _tool_call_is_stored(self, call_id):
         """Whether the history holds this call. A turn that was cut short stores neither its calls nor their results."""
-        return any(call.get("id") == call_id for m in list(self.chat_history) for call in m.get("tool_calls") or ())
+        calls = (call for m in list(self.chat_history) for call in m.get("tool_calls") or ())
+        return any((call.get("id") if isinstance(call, dict) else getattr(call, "id", None)) == call_id for call in calls)
 
     def _append_deferred_tool_message(self, message):
         """Append the result to the history that owns the tool call."""
@@ -8220,7 +8221,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         self._remove_from_chat_history(_own_messages)
                     raise
                 finally:
-                    _deferred.release(lambda held: [_add_deferred(m) for m in held])
+                    _deferred.release()
                     close_stream = getattr(provider_stream, "close", None)
                     if callable(close_stream):
                         try:

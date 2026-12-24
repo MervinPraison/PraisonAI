@@ -65,11 +65,15 @@ class _DeferredResults:
     def hold(self):
         self._held = []
 
-    def release(self, store=lambda held: None):
-        """Stop holding; ``store`` gets what waited (a failed turn drops it with its calls)."""
+    def release(self, store=None):
+        """Stop holding; ``store``, or else ``append`` one by one, gets what waited."""
         with self._lock:
             held, self._held = self._held or (), None
-            store(held)
+            if store is not None:
+                store(held)
+            else:
+                for message in held:
+                    self._append(message)
 
 
 class _StreamToolCalls:

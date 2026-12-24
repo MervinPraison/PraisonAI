@@ -318,6 +318,39 @@ def test_a_rejected_chat_reply_leaves_no_deferred_result(stub):  # noqa: F811
     assert agent.chat_history == []
 
 
+def test_a_draft_that_reflection_replaced_leaves_no_deferred_result(stub):  # noqa: F811
+    from praisonaiagents import ReflectionConfig
+    from praisonaiagents.main import ReflectionOutput
+
+    STATE["tool_batch"] = 2
+    verdicts = ["yes", "no"]
+
+    def reflect(messages, temperature):
+        STATE["tool_rounds"] = 0  # the second draft calls no tool
+        return ReflectionOutput(reflection="r", satisfactory=verdicts.pop())
+
+    agent = _with_deferred_calls(stub, "draft", reflection=ReflectionConfig(min_iterations=1, max_iterations=3))
+    agent._reflect_natively = reflect
+    agent.chat("go")
+    assert not verdicts and [m["role"] for m in agent.chat_history] == ["user", "assistant"]
+
+
+def test_a_late_deferred_result_finds_its_call_among_sdk_objects(stub):  # noqa: F811
+    from openai.types.chat import ChatCompletionMessageToolCall
+    from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver
+
+    def lookup(query: str) -> DeferredToolResult:
+        """Look something up."""
+        return DeferredToolResult(handle_id="late-object", note="started")
+
+    call = ChatCompletionMessageToolCall(id="old", type="function", function={"name": "lookup", "arguments": "{}"})
+    agent = _agent("openai_client", stub, tools=[lookup])
+    assert _turn(agent, "stream") == "hello"
+    agent.chat_history = [{"role": "assistant", "content": None, "tool_calls": [call]}, *agent.chat_history]
+    get_deferred_resolver().resolve("late-object", "ready")
+    assert agent.chat_history[-1]["content"] == "[deferred:lookup] ready"
+
+
 def test_an_exit_keeps_the_deferred_result_of_a_finished_round(stub):  # noqa: F811
     from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver
 
