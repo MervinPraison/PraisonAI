@@ -140,6 +140,23 @@ def test_json_mode_prints_one_json_document(model, monkeypatch, capfd, status):
         assert "bad key" in err
 
 
+@pytest.mark.parametrize("status, event", [(200, "result"), (401, "error")])
+def test_stream_json_ends_with_an_event(model, monkeypatch, capfd, status, event):
+    from praisonai_code.cli.output import console
+
+    model.status = status
+    monkeypatch.setattr(
+        console, "_output_controller", console.OutputController(mode=console.OutputMode.STREAM_JSON)
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        app(["run", "-a", "a:Writer", "-t", "hi", "-m", "gpt-4o-mini"])
+
+    assert exc.value.code == (0 if status == 200 else 1)
+    events = [json.loads(line) for line in capfd.readouterr().out.splitlines()]
+    assert [e["event"] for e in events] == [event]
+
+
 @pytest.mark.parametrize("args, code", [
     (["--task", "hi"], 2),
     (["--agent", "a:Role"], 2),

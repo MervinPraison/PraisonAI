@@ -290,7 +290,7 @@ def handle_agents_command(args) -> int:
     Returns:
         Exit code (0 for success, non-zero for error)
     """
-    from ..output.console import get_output_controller
+    from ..output.console import OutputMode, get_output_controller
 
     output = get_output_controller()
     handler = MultiAgentHandler(verbose=not output.is_json_mode)
@@ -320,8 +320,10 @@ def handle_agents_command(args) -> int:
                 errors = result.get("task_errors", {}).values()
                 raise RuntimeError("; ".join(errors) or "a task failed")
             
+            output.emit_result("Agents finished", data={"result": result})  # stream-json only
             if output.is_json_mode:
-                output.print_success("Agents finished", {"result": result})
+                if output.mode == OutputMode.JSON:
+                    output.print_success("Agents finished", {"result": result})
                 return 0
             
             print("\n" + "="*50)
@@ -351,6 +353,7 @@ def handle_agents_command(args) -> int:
             return 1
             
     except Exception as e:
+        output.emit_error(str(e))  # stream-json only
         if output.is_json_mode:
             output.print_error(str(e))
         else:
