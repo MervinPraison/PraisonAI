@@ -7546,26 +7546,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         unrecognised finish reasons are a no-op — zero overhead on success.
         """
         try:
-            finish_reason = None
-            refusal = None
-            if isinstance(response, dict):
-                choices = response.get("choices") or []
-                if choices:
-                    choice = choices[0]
-                    finish_reason = choice.get("finish_reason")
-                    msg = choice.get("message") or {}
-                    if isinstance(msg, dict):
-                        refusal = msg.get("refusal")
-                    else:
-                        refusal = getattr(msg, "refusal", None)
+            choices = _field(response, "choices") or []
+            if choices:
+                choice = choices[0]
+                finish_reason = _field(choice, "finish_reason")
+                msg = _field(choice, "message")
+                refusal = _field(msg, "refusal")
+                if not refusal:
+                    # LiteLLM can keep the provider's refusal in this mapping.
+                    refusal = _field(_field(msg, "provider_specific_fields"), "refusal")
             else:
-                choices = getattr(response, "choices", None) or []
-                if choices:
-                    choice = choices[0]
-                    finish_reason = getattr(choice, "finish_reason", None)
-                    msg = getattr(choice, "message", None)
-                    refusal = getattr(msg, "refusal", None) if msg is not None else None
-            if not choices:
                 from .openai_client import OpenAIClient
                 finish_reason = OpenAIClient._responses_incomplete_finish_reason(response)
                 refusal = OpenAIClient._extract_responses_refusal(response)
