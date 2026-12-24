@@ -110,7 +110,11 @@ _AUTH_HEADER_RE = re.compile(
 )
 _KV_SECRET_RE = re.compile(
     r"(?i)(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY)\s*[:=]\s*)"
-    r"(?:(?P<quote>['\"])(?:\\.|(?!(?P=quote))[^\r\n])*(?P=quote)|(?P<unclosed>['\"]?)[^\s'\",;]+)"
+    # Quoted value: escapes are pairs; the second form is a value whose closing
+    # quote follows a backslash (``'C:\dir\'``). Each has one way to match a
+    # character, so any value is read in linear time.
+    r"(?:(?P<quote>['\"])(?:(?:\\.|(?!(?P=quote))[^\r\n\\])*|(?:(?!(?P=quote))[^\r\n]|(?<=\\)(?:\r|(?P=quote)))*)(?P=quote)"
+    r"|(?P<unclosed>['\"]?)[^\s'\",;]+)"
 )
 CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 _CARD_CANDIDATE_RE = CARD_CANDIDATE_RE

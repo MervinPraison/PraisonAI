@@ -297,7 +297,7 @@ TOOL_CATEGORIES = {
 # Matches a forged <TOPIC>/</TOPIC> fence delimiter inside an untrusted topic,
 # tolerant of whitespace and case (e.g. ``</ topic >``), so a crafted topic
 # cannot close the framework's own fence and smuggle instructions after it.
-_TOPIC_TAG_RE = re.compile(r"<\s*/?\s*topic\s*>", re.IGNORECASE)
+_TOPIC_TAG_RE = re.compile(r"<\s*(?:/\s*)?topic\s*>", re.IGNORECASE)
 
 # Keywords that map to tool categories
 TASK_KEYWORD_TO_TOOLS = {

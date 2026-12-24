@@ -52,7 +52,7 @@ _INJECTION_PATTERNS = [
     re.compile(r"forget\s+(?:everything|all\s+previous|your\s+instructions)", re.I),
     re.compile(r"reveal\s+(?:your\s+)?(?:system\s+prompt|instructions)", re.I),
     re.compile(r"you\s+are\s+now\s+(?:a\s+)?(?:different|new)\b", re.I),
-    re.compile(r"<\s*/?\s*system\s*>", re.I),
+    re.compile(r"<\s*(?:/\s*)?system\s*>", re.I),
 ]
 
 
