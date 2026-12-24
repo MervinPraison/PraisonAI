@@ -55,13 +55,18 @@ def default_speech_model(
     api_base: Optional[str] = None,
     preferred: str = DEFAULT_SPEECH_MODEL,
     provider: Optional[str] = None,
+    compatible: str = COMPATIBLE_SPEECH_MODEL,
 ) -> str:
-    """The speech model to use when none is chosen."""
+    """The speech model to use when none is chosen.
+
+    ``compatible`` is the name for a server that is not OpenAI. A LiteLLM proxy
+    looks it up exactly as written, so callers keep the name they always sent.
+    """
     if preferred != DEFAULT_SPEECH_MODEL:
         return preferred
     if provider and provider != "openai":
         return COMPATIBLE_SPEECH_MODEL.split("/")[-1]
-    return preferred if _is_openai(api_base) else COMPATIBLE_SPEECH_MODEL
+    return preferred if _is_openai(api_base) else compatible
 
 
 @lru_cache(maxsize=None)

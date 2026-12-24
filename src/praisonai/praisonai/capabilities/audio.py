@@ -250,7 +250,9 @@ def speech(
     from praisonaiagents.llm.speech import default_speech_model, speech as _speech
 
     model = model or default_speech_model(
-        kwargs.get("base_url") or api_base, provider=kwargs.get("custom_llm_provider")
+        kwargs.get("base_url") or api_base,
+        provider=kwargs.get("custom_llm_provider"),
+        compatible="tts-1",
     )
     
     call_kwargs = {
@@ -306,7 +308,9 @@ async def aspeech(
     from praisonaiagents.llm.speech import aspeech as _aspeech, default_speech_model
 
     model = model or default_speech_model(
-        kwargs.get("base_url") or api_base, provider=kwargs.get("custom_llm_provider")
+        kwargs.get("base_url") or api_base,
+        provider=kwargs.get("custom_llm_provider"),
+        compatible="tts-1",
     )
     
     call_kwargs = {

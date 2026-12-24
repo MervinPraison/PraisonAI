@@ -7,8 +7,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
+import { Completions } from 'openai/resources/chat/completions';
 import { AudioAgent } from '../../../src/agent/audio';
-import { chatAudioBytes, chatAudioRequest, defaultSpeechModel, usesChatAudio } from '../../../src/ai/chat-audio';
+import { chatAudioBytes, chatAudioRequest, defaultSpeechModel, speechModelName, usesChatAudio } from '../../../src/ai/chat-audio';
 import { generateSpeech } from '../../../src/ai/speech';
 import { execute as voice } from '../../../src/cli/commands/voice';
 import { OpenAIVoiceProvider } from '../../../src/integrations/voice/base';
@@ -105,8 +106,15 @@ describe('model choice', () => {
     expect(warn.mock.calls[0][0]).toContain('January 6, 2027');
   });
 
+  it('takes the openai/ prefix off for OpenAI only', () => {
+    expect(speechModelName('openai/gpt-audio-1.5', 'https://api.openai.com/v1')).toBe('gpt-audio-1.5');
+    expect(speechModelName('openai/gpt-audio-1.5', 'https://openrouter.ai/api/v1')).toBe('openai/gpt-audio-1.5');
+    expect(usesChatAudio('openai/gpt-audio-1.5')).toBe(true);
+  });
+
   it('names the right model when given a live one', () => {
     expect(() => usesChatAudio('gpt-realtime-2.1-mini')).toThrow(/live connection.*gpt-audio-1.5/);
+    expect(() => usesChatAudio('openai/gpt-realtime-2.1-mini')).toThrow(/live connection/);
   });
 });
 
@@ -160,6 +168,13 @@ describe('every way to speak', () => {
     await speak();
     expect(requests.map(r => [r.url, r.body.model])).toEqual([['/v1/audio/speech', 'tts-1']]);
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('AudioAgent sends a prefixed model to OpenAI under its own name', async () => {
+    delete process.env.OPENAI_BASE_URL;
+    const create = jest.spyOn(Completions.prototype, 'create').mockResolvedValue(spoken('hi') as any);
+    await new AudioAgent({ model: 'openai/gpt-audio-1.5' }).speak('hi');
+    expect(create.mock.calls[0][0]).toMatchObject({ model: 'gpt-audio-1.5' });
   });
 
   it('generateSpeech still sends an old model to /audio/speech', async () => {

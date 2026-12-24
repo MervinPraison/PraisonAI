@@ -1275,3 +1275,29 @@ def test_speech_default_model_uses_chat_audio(monkeypatch, use_async):
     assert (result.audio, result.model) == (b"AUDIO", "openai/gpt-audio-1.5")
     assert calls[0]["model"] == "openai/gpt-audio-1.5"
     assert calls[0]["audio"] == {"voice": "alloy", "format": "mp3"}
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_default_speech_keeps_its_model_name_on_a_litellm_proxy(monkeypatch, use_async):
+    """A proxy looks the model up exactly as sent, so the bare name must stay."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import litellm
+    from praisonai.capabilities import aspeech, speech
+
+    monkeypatch.setenv("USE_LITELLM_PROXY", "True")
+    calls = []
+
+    def fake_speech(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(content=b"AUDIO")
+
+    async def fake_aspeech(**kwargs):
+        return fake_speech(**kwargs)
+
+    monkeypatch.setattr(litellm, "speech", fake_speech)
+    monkeypatch.setattr(litellm, "aspeech", fake_aspeech)
+    result = asyncio.run(aspeech("Hello")) if use_async else speech("Hello")
+
+    assert (result.audio, calls[0]["model"]) == (b"AUDIO", "tts-1")

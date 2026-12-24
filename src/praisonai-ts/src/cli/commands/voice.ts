@@ -8,7 +8,7 @@ import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { ERROR_CODES, handleCommandError } from '../output/errors';
 import { printCommandHelp } from '../output/help';
-import { chatAudioBytes, chatAudioRequest, defaultSpeechModel, usesChatAudio } from '../../ai/chat-audio';
+import { chatAudioBytes, chatAudioRequest, defaultSpeechModel, speechModelName, usesChatAudio } from '../../ai/chat-audio';
 
 export interface VoiceOptions {
   verbose?: boolean;
@@ -75,7 +75,7 @@ async function speakText(args: string[], options: VoiceOptions, outputFormat: st
     const { buildOpenAIClientOptions } = await import('../../llm/openaiClientOptions');
     const client = new OpenAI(buildOpenAIClientOptions());
 
-    const model = options.model || defaultSpeechModel(client.baseURL);
+    const model = speechModelName(options.model || defaultSpeechModel(client.baseURL), client.baseURL);
     const buffer = Buffer.from(
       usesChatAudio(model, client.baseURL)
         ? chatAudioBytes(await client.chat.completions.create(chatAudioRequest(model, text, { voice }) as any), text)

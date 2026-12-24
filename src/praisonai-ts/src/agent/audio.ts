@@ -31,7 +31,7 @@
 
 import { checkModelRequest } from '../model-harness/guard';
 import { randomUUID } from '../utils/uuid';
-import { chatAudioBytes, chatAudioRequest, defaultSpeechModel, usesChatAudio } from '../ai/chat-audio';
+import { chatAudioBytes, chatAudioRequest, defaultSpeechModel, speechModelName, usesChatAudio } from '../ai/chat-audio';
 import { buildOpenAIClientOptions, resolveOpenAIApiKey } from '../llm/openaiClientOptions';
 
 /**
@@ -228,7 +228,8 @@ export class AudioAgent {
      */
     async speak(text: string, options?: SpeakOptions): Promise<SpeakResult> {
         const voice = options?.voice ?? this.config.voice;
-        const model = options?.model ?? this.config.model;
+        const chosen = options?.model ?? this.config.model;
+        const model = this.config.provider === 'openai' ? speechModelName(chosen) : chosen;
         const speed = options?.speed ?? this.config.speed;
         const format = options?.format ?? this.config.format;
 

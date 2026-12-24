@@ -14,9 +14,9 @@ const DEFAULT_SPEECH_MODEL = 'gpt-audio-1.5';
 /** Servers that copy OpenAI's API (Kokoro, LocalAI, ...) serve /audio/speech under this name. */
 const COMPATIBLE_SPEECH_MODEL = 'tts-1';
 
-const CHAT_AUDIO = /^gpt-(audio|4o(-mini)?-audio)/;
-const RETIRING = /^(tts-1|gpt-4o-mini-tts)/;
-const REALTIME = /^gpt-(realtime|live)/;
+const CHAT_AUDIO = /^(?:openai\/)?gpt-(audio|4o(-mini)?-audio)/;
+const RETIRING = /^(?:openai\/)?(tts-1|gpt-4o-mini-tts)/;
+const REALTIME = /^(?:openai\/)?gpt-(realtime|live)/;
 const FORMATS: Record<string, string> = { pcm: 'pcm16', ogg: 'opus' };
 /** The tags keep the model from answering the text as if it were a chat message. */
 const PROMPT =
@@ -34,6 +34,11 @@ function isOpenAI(baseURL = getEnv('OPENAI_BASE_URL')): boolean {
 /** The speech model to use when none is chosen. `baseURL` defaults to `OPENAI_BASE_URL`. */
 export function defaultSpeechModel(baseURL?: string): string {
   return isOpenAI(baseURL) ? DEFAULT_SPEECH_MODEL : COMPATIBLE_SPEECH_MODEL;
+}
+
+/** `model` as OpenAI names it. Other servers, such as OpenRouter, can need the `openai/` prefix. */
+export function speechModelName(model: string, baseURL?: string): string {
+  return isOpenAI(baseURL) ? model.replace(/^openai\//, '') : model;
 }
 
 /** Whether `model` speaks through chat completions, not `/audio/speech`. */
