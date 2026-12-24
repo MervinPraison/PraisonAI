@@ -242,15 +242,15 @@ class InteractiveRuntime:
                 language=language,
                 root_uri=f"file://{self.config.workspace}"
             )
-            await self._lsp_client.start()
+            started = await self._lsp_client.start()
             
-            # Wait for initialization
-            if self._lsp_client.is_running:
+            # The process can be alive although the server did not initialize
+            if started and self._lsp_client.is_running:
                 self._lsp_state.status = SubsystemStatus.READY
                 self._lsp_state.ready_time = time.time()
                 logger.info(f"LSP ready for {language}")
             else:
-                raise RuntimeError("LSP client failed to start")
+                raise RuntimeError(self._lsp_client.last_error or "LSP client failed to start")
                 
         except ImportError as e:
             self._lsp_state.status = SubsystemStatus.FAILED

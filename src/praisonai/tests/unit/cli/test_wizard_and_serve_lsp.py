@@ -5,6 +5,7 @@ ImportError traceback and ``serve lsp`` always exited 4.
 """
 
 import io
+import os
 import sys
 
 import pytest
@@ -32,6 +33,8 @@ def test_wizard_creates_a_project(monkeypatch, tmp_path):
 
     created = {path.name for path in (tmp_path / "demo").iterdir()}
     assert {"agents.yaml", "main.py", "README.md", ".gitignore"} <= created
+    if os.name == "posix":
+        assert (tmp_path / "demo" / ".env").stat().st_mode & 0o077 == 0
 
 
 def test_wizard_leaves_an_existing_project_alone(monkeypatch, tmp_path):
@@ -77,19 +80,21 @@ def test_lsp_start_is_reached(monkeypatch, argv, language, code):
     (["serve", "lsp", "--language", "go"], "go"),
     (["serve", "lsp"], "python"),
 ])
-def test_lsp_starts_the_requested_language(monkeypatch, tmp_path, argv, language):
+def test_lsp_starts_the_requested_language(monkeypatch, tmp_path, capsys, argv, language):
+    """The process stays alive but never initializes, so the command must fail."""
     import praisonaiagents.lsp
 
     started = []
 
     class Client:
-        is_running = False
+        is_running = True
+        last_error = "no answer to initialize"
 
         def __init__(self, language, root_uri):
             started.append(language)
 
         async def start(self):
-            pass
+            return False
 
         async def stop(self):
             pass
@@ -100,3 +105,4 @@ def test_lsp_starts_the_requested_language(monkeypatch, tmp_path, argv, language
 
     assert _run(monkeypatch, *argv) == 1
     assert started == [language]
+    assert "no answer to initialize" in capsys.readouterr().out

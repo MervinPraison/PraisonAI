@@ -158,7 +158,8 @@ class OnboardingWizard:
             env_content.append(f"{key_name}={self.config['api_key']}")
         
         env_path = os.path.join(project_dir, ".env")
-        with open(env_path, "w") as f:
+        # It holds the API key, so only the owner may read it.
+        with open(env_path, "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
             f.write("\n".join(env_content))
         
         gitignore_path = os.path.join(project_dir, ".gitignore")
