@@ -140,6 +140,7 @@ async function readText(response: http.IncomingMessage): Promise<string> {
 export interface SafeFetchResult {
   status: number;
   contentType: string;
+  /** Empty when `status` is not 2xx: the body of an error is not read. */
   text: string;
 }
 
@@ -150,10 +151,13 @@ export async function safeFetchText(url: string): Promise<SafeFetchResult> {
     const response = await request(current);
     const status = response.statusCode ?? 0;
     const location = response.headers.location;
-    if (![301, 302, 303, 307, 308].includes(status) || !location) {
+    if (status >= 200 && status < 300) {
       return { status, contentType: response.headers['content-type'] ?? '', text: await readText(response) };
     }
     response.destroy();
+    if (![301, 302, 303, 307, 308].includes(status) || !location) {
+      return { status, contentType: response.headers['content-type'] ?? '', text: '' };
+    }
     current = parseUrl(location, current);
   }
   throw new UnsafeURLError(`Too many redirects: ${url}`);

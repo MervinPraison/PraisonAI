@@ -26,6 +26,7 @@ describe('knowledge from a URL', () => {
       if (req.url === '/deflate') { res.writeHead(200, { 'content-encoding': 'deflate' }); res.end(zlib.deflateSync('packed café')); return; }
       if (req.url === '/raw') { res.writeHead(200, { 'content-encoding': 'deflate' }); res.end(zlib.deflateRawSync('packed café')); return; }
       if (req.url === '/missing') { res.writeHead(404); res.end('no'); return; }
+      if (req.url === '/endless') { res.writeHead(500); res.write('oops'); res.on('close', () => hits.push('closed')); return; }
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end('<html><body><p>Office hours are nine to five.</p></body></html>');
     });
@@ -74,6 +75,13 @@ describe('knowledge from a URL', () => {
     await expect(safeFetchText(`${origin}/loop`)).rejects.toThrow(/Too many redirects/);
     await expect(safeFetchText(`${origin}/file`)).rejects.toThrow(/only http\(s\)/);
   });
+
+  it('does not read the body of an HTTP error', async () => {
+    process.env.ALLOW_LOCAL_CRAWL = 'true';
+    await expect(new Knowledge().add(`${origin}/endless`)).rejects.toThrow(/HTTP 500/);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(hits).toEqual(['/endless', 'closed']);
+  }, 3000);
 
   it.each(['127.0.0.1', '10.1.2.3', '172.31.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1',
     '::1', '::', 'fe80::1', 'fe80::1%eth0', 'fd00::1', 'ff02::1', '::ffff:127.0.0.1', '::ffff:a00:1', '64:ff9b::a00:1',

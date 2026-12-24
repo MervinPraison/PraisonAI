@@ -266,8 +266,8 @@ export class Scheduler {
     const wait = timerDelay(delay);
     clearTimeout(entry.timer);
     entry.timer = setTimeout(() => {
-      // Cron runs follow the clock, so correct any drift from it
-      const left = entry.config.cron ? entry.task.nextRun!.getTime() - Date.now() : delay - wait;
+      // Cron runs and waits of several steps follow the clock: a step can end late, as after the computer slept
+      const left = entry.config.cron || delay > wait ? entry.task.nextRun!.getTime() - Date.now() : 0;
       if (left > 0) this.arm(id, left);
       else void this.runTask(id);
     }, wait);

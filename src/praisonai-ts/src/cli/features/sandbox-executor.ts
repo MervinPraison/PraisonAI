@@ -127,12 +127,14 @@ function expandHome(word: string): string {
 
 /**
  * Where each word of the command would point as a path: quotes and backslashes
- * removed, `~` expanded, `//`, `.` and `..` resolved, in lower case.
+ * removed, `~` expanded, `//`, `.` and `..` resolved, in lower case. Words count
+ * whole, as a path can contain spaces, and in pieces, as an argument can be a
+ * command itself.
  */
-function commandPaths(command: string, cwd: string): string[] {
-  return command
-    .replace(/["'\\]/g, '')
-    .split(/[\s=]+/)
+function commandPaths(command: string, words: string[], cwd: string): string[] {
+  const whole = words.flatMap((word) => [word, ...word.split('=')]);
+  const pieces = command.replace(/["'\\]/g, '').split(/[\s=]+/);
+  return [...whole, ...pieces]
     .map((word) => posix.resolve(cwd, expandHome(word.replace(/^-[^/~]*/, ''))).toLowerCase());
 }
 
@@ -172,8 +174,9 @@ export class CommandValidator {
       return { valid: false, reason: 'Shell metacharacters are not allowed' };
     }
 
-    const { cmd } = parseCommandParts(trimmed);
-    const normalized = trimmed.toLowerCase();
+    const { cmd, args } = parseCommandParts(trimmed);
+    // As written, and as the command receives it: without quotes, backslashes and extra spaces.
+    const texts = [trimmed, [cmd, ...args].join(' ')].map((text) => text.toLowerCase());
 
     // Check allowlist first if specified
     if (this.allowedCommands) {
@@ -189,7 +192,7 @@ export class CommandValidator {
 
     // Check blocked commands
     for (const blocked of this.blockedCommands) {
-      if (normalized.includes(blocked.toLowerCase())) {
+      if (texts.some((text) => text.includes(blocked.toLowerCase()))) {
         return { valid: false, reason: `Blocked command pattern: ${blocked}` };
       }
     }
@@ -197,12 +200,12 @@ export class CommandValidator {
     // Check blocked paths, both as written and as the system would resolve them.
     // A working directory below a blocked path was chosen by the caller, so
     // relative paths there stay usable.
-    const paths = commandPaths(trimmed, this.cwd);
+    const paths = commandPaths(trimmed, [cmd, ...args], this.cwd);
     const cwd = this.cwd.toLowerCase();
     for (const blockedPath of this.blockedPaths) {
       const expandedPath = expandHome(blockedPath).toLowerCase();
       if (
-        normalized.includes(expandedPath) ||
+        texts.some((text) => text.includes(expandedPath)) ||
         (!isWithin(cwd, expandedPath) && paths.some((target) => isWithin(target, expandedPath)))
       ) {
         return { valid: false, reason: `Blocked path: ${blockedPath}` };

@@ -13,6 +13,8 @@ import type { WorkflowContext } from './index';
 /** The conversations agents have inside one iteration or branch. */
 interface Fork {
   histories: Map<object, any[]>;
+  /** The variables it wrote with `ctx.set()`. */
+  written: Set<string>;
   /** The agents that siblings use too. The others carry on with the conversation outside this fork. Default: every agent. */
   shared?: ReadonlySet<object>;
   parent?: Fork;
@@ -91,34 +93,40 @@ export function shareFork(from: object, to: object): void {
 export function forkContext(parent: WorkflowContext, shared?: ReadonlySet<object>): WorkflowContext {
   const stepResults = new Map(parent.stepResults);
   const metadata = { ...parent.metadata };
+  const written = new Set<string>();
   const fork: WorkflowContext = {
     ...parent,
     stepResults,
     metadata,
     get: <T = any>(stepName: string) => stepResults.get(stepName)?.output as T | undefined,
-    set: (key: string, value: any) => { metadata[key] = value; },
+    set: (key: string, value: any) => { metadata[key] = value; written.add(key); },
   };
-  forks.set(fork, { histories: new Map(), shared, parent: forks.get(parent) });
+  forks.set(fork, { histories: new Map(), written, shared, parent: forks.get(parent) });
   return fork;
 }
 
 /**
  * Write what each fork changed back to `parent`, in order, so the last item wins
- * whatever finished last.
+ * whatever finished last. `ctx.set()` counts as a change even when it writes the
+ * value the variable had before; `ctx.metadata` only when the value differs.
  *
  * @param own - names that belong to one iteration only, such as the current item.
  */
 export function mergeForks(
   parent: WorkflowContext,
-  forks: ReadonlyArray<WorkflowContext | undefined>,
+  scopes: ReadonlyArray<WorkflowContext | undefined>,
   own: readonly string[] = [],
 ): void {
   const metadata = { ...parent.metadata };
   const stepResults = new Map(parent.stepResults);
-  for (const fork of forks) {
+  const outer = forks.get(parent);
+  for (const fork of scopes) {
     if (!fork) continue;
+    const written = forks.get(fork)?.written;
     for (const [key, value] of Object.entries(fork.metadata)) {
-      if (!own.includes(key) && (!(key in metadata) || value !== metadata[key])) parent.metadata[key] = value;
+      if (own.includes(key) || (key in metadata && value === metadata[key] && !written?.has(key))) continue;
+      parent.metadata[key] = value;
+      outer?.written.add(key);
     }
     for (const [name, result] of fork.stepResults) {
       if (result !== stepResults.get(name)) parent.stepResults.set(name, result);

@@ -4,7 +4,7 @@
  * Provides hooks for connecting to external observability systems.
  */
 
-import { flushBeforeExit } from '../utils/exit-flush';
+import { flushBeforeExit, type ExitFlush } from '../utils/exit-flush';
 import { timerDelay } from '../utils/timers';
 import { randomUUID } from '../utils/uuid';
 
@@ -145,7 +145,7 @@ export class TelemetryIntegration {
     private flushInterval: number;
     private enabled: boolean;
     private flushTimer?: NodeJS.Timeout;
-    private cancelExitFlush?: () => void;
+    private exitFlush?: ExitFlush;
 
     constructor(config?: TelemetryIntegrationConfig) {
         this.id = randomUUID();
@@ -220,6 +220,7 @@ export class TelemetryIntegration {
         };
 
         this.buffer.push(record);
+        this.exitFlush?.arm();
 
         if (this.buffer.length >= this.bufferSize) {
             this.flush();
@@ -272,7 +273,7 @@ export class TelemetryIntegration {
         this.flushTimer = setInterval(() => this.flush(), timerDelay(this.flushInterval));
         // Telemetry must not keep a finished program running
         this.flushTimer.unref?.();
-        this.cancelExitFlush = flushBeforeExit(async () => {
+        this.exitFlush = flushBeforeExit(async () => {
             await this.flush();
             await Promise.all(this.sinks.map(async sink => sink.flush?.()));
         });
@@ -285,7 +286,7 @@ export class TelemetryIntegration {
         if (this.flushTimer) {
             clearInterval(this.flushTimer);
             this.flushTimer = undefined;
-            this.cancelExitFlush?.();
+            this.exitFlush?.cancel();
         }
     }
 
