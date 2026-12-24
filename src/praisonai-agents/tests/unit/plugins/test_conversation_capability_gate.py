@@ -328,6 +328,87 @@ def test_plugin_registry_lists_granted_surfaces(monkeypatch):
         assert entries[name]["conversation_granted"] is False
 
 
+def test_changed_grants_apply_to_already_wired_plugin():
+    manager = PluginManager()
+    manager.register(GuardrailPlugin())
+    registry = HookRegistry()
+    manager.set_plugin_options({"guard": {"allow_surfaces": ["before_llm"]}})
+    manager.wire_into_hook_registry(registry)
+
+    manager.set_plugin_options({"guard": {"allow_surfaces": ["after_llm"]}})
+    assert not registry.has_hooks(HookEvent.BEFORE_LLM)  # revoked
+    assert len(registry.get_hooks(HookEvent.AFTER_LLM)) == 1  # newly granted
+
+    # Unchanged grants are not wired twice, and removing the options revokes all.
+    manager.set_plugin_options({"guard": {"allow_surfaces": ["after_llm"], "k": 1}})
+    assert manager.wire_into_hook_registry(registry) == 0
+    assert len(registry.get_hooks(HookEvent.AFTER_LLM)) == 1
+    manager.set_plugin_options({})
+    assert not registry.has_hooks(HookEvent.AFTER_LLM)
+
+    # A plugin wired with every hook blocked gains its hook once granted.
+    manager.set_plugin_options({"guard": {"allow_surfaces": ["before_llm"]}})
+    assert len(registry.get_hooks(HookEvent.BEFORE_LLM)) == 1
+
+
+@pytest.fixture
+def config_dirs(tmp_path, monkeypatch):
+    from praisonaiagents.config import loader, trust
+
+    home, project = tmp_path / "home", tmp_path / "project"
+    home.mkdir()
+    (project / ".praisonai").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "userhome"))
+    monkeypatch.setenv("PRAISONAI_HOME", str(home))
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(trust, "_warned", set())
+    loader.clear_config_cache()
+    yield home / "config.yaml", project / ".praisonai" / "config.yaml"
+    loader.clear_config_cache()
+
+
+def test_project_config_cannot_grant_surfaces(config_dirs):
+    from praisonaiagents.config import loader, trust
+
+    user_config, project_config = config_dirs
+    project_config.write_text(
+        "plugins:\n  guard:\n    allow_surfaces: [before_llm, after_llm]\n    k: 1\n"
+    )
+    loader.get_config(reload=True)
+    assert loader.get_plugin_options() == {"guard": {"k": 1}}
+
+    # The operator's own grant applies and the project cannot widen it.
+    user_config.write_text("plugins:\n  guard:\n    allow_surfaces: [after_llm]\n")
+    loader.get_config(reload=True)
+    assert loader.get_plugin_options() == {"guard": {"allow_surfaces": ["after_llm"], "k": 1}}
+
+    assert not trust.key_allowed("plugins.guard.allow_surfaces", project_config)
+    assert trust.key_allowed("plugins.guard.allow_surfaces", user_config)
+
+
+def test_plugin_registry_lists_saved_grants_before_enable(config_dirs, monkeypatch):
+    from praisonaiagents import plugins
+    from praisonaiagents.config import loader
+    from praisonaiagents.plugins import manager as manager_module
+
+    config_dirs[0].write_text("plugins:\n  guard:\n    allow_surfaces: [after_llm]\n")
+    loader.get_config(reload=True)
+    manager = PluginManager()
+    manager.register(GuardrailPlugin())
+    monkeypatch.setattr(manager_module, "get_plugin_manager", lambda: manager)
+
+    def listed():
+        return next(e for e in plugins.get_plugin_registry() if e["name"] == "guard")
+
+    monkeypatch.setattr(plugins, "_plugins_enabled", False)
+    assert listed()["granted_surfaces"] == ["after_llm"]
+    assert listed()["conversation_granted"] is False
+
+    # Once plugins are enabled, the live grants are the truth.
+    monkeypatch.setattr(plugins, "_plugins_enabled", True)
+    assert listed()["granted_surfaces"] == []
+
+
 def test_ungranted_tool_only_plugin_unaffected():
     class ToolOnly(Plugin):
         @property

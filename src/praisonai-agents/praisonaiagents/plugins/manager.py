@@ -500,12 +500,24 @@ class PluginManager:
             name: self._parse_surfaces(name, opts) for name, opts in new_options.items()
         }
         with self._lock:
+            granted_before = {name: self._granted_surfaces(name) for name in self._plugins}
             if not replace:
                 new_options = {**self._plugin_options, **new_options}
                 new_surfaces = {**self._option_surfaces, **new_surfaces}
             self._plugin_options = new_options
             self._option_surfaces = new_surfaces
             self._ungranted_hooks.clear()
+            # The Agent runs already-wired hooks without rechecking grants, so
+            # rewire plugins whose grants changed.
+            rewire = [
+                name for name, granted in granted_before.items()
+                if granted != self._granted_surfaces(name)
+                and getattr(self._plugins[name], "_wired_into_registry", None) is not None
+            ]
+            for name in rewire:
+                self.unwire_from_hook_registry(name)
+            if rewire:
+                self.wire_into_hook_registry(self._hook_registry)
 
     def get_plugin_options(self, name: str) -> Dict[str, Any]:
         """Return the configured option map for a plugin (empty if none)."""
@@ -663,6 +675,7 @@ class PluginManager:
         get every conversation hook. Otherwise only the hooks listed in
         ``allow_surfaces`` (e.g. ``["after_llm"]``) are granted, so a grant
         never silently widens when a plugin later requests a new surface.
+        ``allow_surfaces`` is ignored in project config files (``config/trust.py``).
         """
         plugin = self._plugins.get(name)
         if plugin is not None and _is_first_party(plugin):
@@ -708,7 +721,8 @@ class PluginManager:
             dropped.add(hook)
         logger.warning(
             "Plugin %r requested conversation hook %r but is not granted; the "
-            "hook is inert. Grant it with plugins.%s.allow_surfaces: [%s]",
+            "hook is inert. Grant it with plugins.%s.allow_surfaces: [%s] in "
+            "~/.praisonai/config.yaml",
             name, hook.value, name, hook.value,
         )
 

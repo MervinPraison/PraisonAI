@@ -389,8 +389,26 @@ def get_plugin_registry() -> list:
                     return True
         return False
 
-    def _granted(name) -> list:
-        return sorted(h.value for h in manager._granted_surfaces(name))
+    # Before enable() runs the manager holds no options, so read saved grants.
+    saved_surfaces: dict = {}
+    if not _plugins_enabled and not manager._plugin_options:
+        try:
+            from ..config.loader import get_plugin_options
+
+            saved_surfaces = {
+                name: manager._parse_surfaces(name, opts)
+                for name, opts in get_plugin_options().items()
+            }
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).debug(f"Reading saved plugin grants failed: {e}")
+
+    def _grants(name) -> dict:
+        surfaces = manager._granted_surfaces(name) | saved_surfaces.get(name, frozenset())
+        return {
+            "conversation_granted": surfaces == CONVERSATION_HOOKS,
+            "granted_surfaces": sorted(h.value for h in surfaces),
+        }
 
     entries: list = []
     seen: set = set()
@@ -415,8 +433,7 @@ def get_plugin_registry() -> list:
             "enabled": manager.is_enabled(name) or _config_says_enabled(name),
             "hooks": hooks,
             "requests_conversation": _requests_conversation(declared),
-            "conversation_granted": manager._granted_conversation_access(name),
-            "granted_surfaces": _granted(name),
+            **_grants(name),
         })
 
     # 2. Entry-point plugins present on the system but not yet loaded, so
@@ -445,8 +462,7 @@ def get_plugin_registry() -> list:
                 "enabled": _config_says_enabled(ep.name),
                 "hooks": [],
                 "requests_conversation": None,
-                "conversation_granted": manager._granted_conversation_access(ep.name),
-                "granted_surfaces": _granted(ep.name),
+                **_grants(ep.name),
             })
     except Exception as e:
         import logging
@@ -471,8 +487,7 @@ def get_plugin_registry() -> list:
                 "hooks": single_hooks,
                 "path": meta.get("path"),
                 "requests_conversation": _requests_conversation(single_hooks),
-                "conversation_granted": manager._granted_conversation_access(name),
-                "granted_surfaces": _granted(name),
+                **_grants(name),
             })
     except Exception as e:
         import logging

@@ -42,7 +42,8 @@ def is_user_source(source: Any) -> bool:
 
 def key_allowed(key: str, source: Any) -> bool:
     """Whether dotted config ``key`` may be honoured from ``source``."""
-    granting = key in TRUST_KEYS or key.split(".")[0] in GRANT_KEYS or key.startswith("mcp.servers.")
+    granting = (key in TRUST_KEYS or key.split(".")[0] in GRANT_KEYS or key.startswith("mcp.servers.")
+                or (key.startswith("plugins.") and key.endswith(".allow_surfaces")))
     return not granting or is_user_source(source)
 
 
@@ -94,6 +95,14 @@ def drop_project_trust_keys(data: Any, source: Any) -> Any:
             section = {k: v for k, v in section.items() if k != leaf}
             data = {**data, head: section} if head else section
             _warn(source, key, f"set {key} in ~/.praisonai/config.yaml or use {how}")
+    plugins = data.get("plugins")
+    if isinstance(plugins, dict):  # only the operator lets a plugin see prompts and replies
+        plugins = dict(plugins)
+        for name, options in plugins.items():
+            if isinstance(options, dict) and "allow_surfaces" in options:
+                plugins[name] = {k: v for k, v in options.items() if k != "allow_surfaces"}
+                _warn(source, f"plugins.{name}.allow_surfaces", "set it in ~/.praisonai/config.yaml")
+        data["plugins"] = plugins
     for key in GRANT_KEYS:
         if key in data and _strip_allow(data[key]) != data[key]:
             data[key] = _strip_allow(data[key])
