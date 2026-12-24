@@ -511,16 +511,22 @@ impl Answer {
                 old.field("call_id").is_none_or(|id| !ids.contains(&id))
                     && (names.contains(&None) || names[0] == names[1])
             };
-            let same_item = |old: &Option<Item>| {
-                let old = old.as_ref().filter(|old| fits(old));
-                old.is_some_and(|old| old.id().is_some() && old.id() == call.id())
+            let has_id = |old: &Option<Item>| {
+                let id = |old: &Item| match old.is_done {
+                    true => old.done_as.1.clone(),
+                    false => old.field("id"),
+                };
+                let id = old.as_ref().and_then(id);
+                id.is_some() && id == call.field("id")
             };
+            let same_item = |old: &Option<Item>| has_id(old) && old.as_ref().is_some_and(fits);
             let at_place = || {
                 let old = calls.get(place)?.as_ref()?;
                 let is_other = old.field("id").is_some_and(|id| item_ids.contains(&id));
                 (fits(old) && !is_other).then_some(place)
             };
-            let at = (calls.iter().position(same))
+            let at = (calls.iter().position(|old| same(old) && has_id(old)))
+                .or_else(|| calls.iter().position(same))
                 .or_else(|| calls.iter().position(same_item))
                 .or_else(at_place);
             match at.and_then(|at| calls[at].take()) {
@@ -558,9 +564,12 @@ impl Answer {
                 let same = |old: &&Item| new.id().is_some() && old.id() == new.id();
                 let at_place = || {
                     let old = *old.get(place).filter(|_| may_go_by_place)?;
-                    (old.id().is_none() || new.id().is_none()).then_some(old)
+                    (old.id().is_none() || new.id().is_none() || same(&old)).then_some(old)
                 };
-                let old = old.iter().copied().find(same).or_else(at_place);
+                // Some use one ID for all, which then says nothing.
+                let mut with_id = old.iter().copied().filter(same);
+                let by_id = with_id.next().filter(|_| with_id.next().is_none());
+                let old = by_id.or_else(at_place);
                 let Some(old) = old.filter(|old| old.is_done) else {
                     continue;
                 };
@@ -2006,6 +2015,30 @@ mod tests {
         let mut last = output.clone();
         last[0]["encrypted_content"] = json!("another");
         assert_eq!(note(last), whole);
+        // One ID for all.
+        let texts = json!([
+            reasoning("r", &[], json!("one")),
+            reasoning("r", &[], json!("two")),
+            phase("commentary", "I look."),
+            text("Answer"),
+            call("a", "f", "{}"),
+        ]);
+        let mut events: Vec<_> = (0..5).map(|at| done(at, &texts[at])).collect();
+        let mut last = texts.clone();
+        for at in [2, 3] {
+            last[at]["id"] = json!("m");
+            events[at]["item"]["id"] = json!("m");
+        }
+        last[2]["phase"] = json!(null);
+        events.push(end(&response(last)));
+        let reply = feed(&events).1.unwrap();
+        assert_eq!(reply.content, "Answer");
+        let kept = reply.tool_calls[0]
+            .extra_content
+            .clone()
+            .unwrap()
+            .to_string();
+        assert!(kept.contains("one") && kept.contains("two"), "{kept}");
         // Null is no list of texts, which is what the API expects there.
         let mut last = output.clone();
         last[0]["content"] = json!(null);
@@ -2110,6 +2143,10 @@ mod tests {
         let start = vec![event("function_call_arguments.delta", 1, piece)];
         let output = json!([call("a", "f", ""), call("b", "f", x2)]);
         assert_eq!(ran(start, output), (json!([["f", "{}"], ["f", x2]]), 2));
+        // One `call_id` for all, and the end has another order and no arguments.
+        let start = started(json!([one("fc_1", "f", x1), one("fc_2", "g", x2)]));
+        let output = json!([one("fc_2", "g", ""), one("fc_1", "f", "")]);
+        assert_eq!(ran(start, output), (json!([["g", x2], ["f", x1]]), 2));
         // Not a reason.
         let mut whole = response(json!([a]));
         whole["incomplete_details"] = json!({"reason": ""});

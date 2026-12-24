@@ -62,13 +62,19 @@ pub(super) fn body(
     }
     let mut body = Map::new();
     body.insert("model".into(), wire_model(config, endpoint)?.into());
+    if !instructions.is_empty() {
+        if endpoint.is_official() {
+            // From GPT-6.2 on, OpenAI puts `instructions` behind the input, where
+            // they are never cached and cost the full price each time.
+            input.insert(0, json!({"role": "developer", "content": instructions}));
+        } else {
+            body.insert("instructions".into(), instructions.into());
+        }
+    }
     // The reply has the encrypted reasoning without asking for it in `include`,
     // which OpenAI only still accepts and servers may refuse for other models.
     body.insert("store".into(), false.into());
     body.insert("input".into(), input.into());
-    if !instructions.is_empty() {
-        body.insert("instructions".into(), instructions.into());
-    }
     if let Some(tools) = request.tools.filter(|tools| !tools.is_empty()) {
         body.insert("tools".into(), tools.iter().map(tool).collect());
     }
@@ -375,8 +381,8 @@ mod tests {
         let expected = json!({
             "model": "gpt-6-luna",
             "store": false,
-            "instructions": "One\n\nTwo",
             "input": [
+                {"role": "developer", "content": "One\n\nTwo"},
                 {"role": "user", "content": "Hi"},
                 {"role": "assistant", "content": "Let me see"},
                 {"type": "function_call", "call_id": "c1", "name": "f",
@@ -660,18 +666,25 @@ mod tests {
             let expected = json!({"type": "json_schema", "name": "count", "schema": schema,
                                   "strict": strict});
             assert_eq!(body["text"], json!({"format": expected}));
-            assert_eq!(body["instructions"], "Be brief");
         }
 
         let list = OutputSchema::new("list", json!({"type": "array"}));
-        for (messages, start) in [
-            (&messages[..], "Be brief\n\nYour"),
-            (&messages[1..], "Your"),
+        let elsewhere = "https://example.org/v1";
+        let brief = json!({"role": "developer", "content": "Be brief"});
+        for (url, messages, input, start) in [
+            (OFFICIAL, &messages[..], json!([brief, user("Hi")]), "Your"),
+            (OFFICIAL, &messages[1..], json!([user("Hi")]), "Your"),
+            (
+                elsewhere,
+                &messages[..],
+                json!([user("Hi")]),
+                "Be brief\n\nYour",
+            ),
         ] {
             let request = LlmRequest::new(messages, None).with_output(&list);
-            let body = body_of(config("m", OFFICIAL), request);
+            let body = body_of(config("m", url), request);
             assert_eq!(body.get("text"), None);
-            assert_eq!(body["input"], json!([user("Hi")]));
+            assert_eq!(body["input"], input);
             let text = body["instructions"].as_str().unwrap();
             assert!(text.starts_with(start) && text.contains(r#"{"type":"array"}"#));
         }

@@ -250,14 +250,16 @@ fn classify(
 fn kind_of(name: &str) -> Option<LlmErrorKind> {
     use LlmErrorKind::*;
     Some(match name {
-        "rate_limit_exceeded" | "rate_limit_error" | "RESOURCE_EXHAUSTED" => RateLimited,
+        "rate_limit_exceeded" | "rate_limit_error" | "slow_down" | "RESOURCE_EXHAUSTED" => {
+            RateLimited
+        }
         "server_error"
         | "internal_error"
         | "api_error"
         | "overloaded_error"
         | "conflict_error"
         | "server_is_overloaded"
-        | "slow_down"
+        | "service_unavailable_error"
         | "INTERNAL"
         | "UNAVAILABLE"
         | "DEADLINE_EXCEEDED" => Server,
