@@ -402,6 +402,7 @@ def _stop_scope(stop=None):
     owned = stop is None
     if owned:
         stop = threading.Event()
+        stop.ends_with_scope = True  # background work does not end with it: leave_turn()
     token = _run_stops.set(_run_stops.get() + (stop,))
     try:
         yield stop
