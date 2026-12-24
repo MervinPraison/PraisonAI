@@ -17,6 +17,7 @@
  * `./handoff-context`.
  */
 
+import { toToolParameters } from '../schema/to-json-schema';
 import type { EnhancedAgent } from './enhanced';
 import type { Agent } from './simple';
 import { ToolRegistry, FunctionTool } from '../tools/decorator';
@@ -625,52 +626,6 @@ function isParseableSchema(value: unknown): value is ParseableSchema {
   return !!value && typeof (value as ParseableSchema).parse === 'function';
 }
 
-function zodFieldToJsonSchema(def: any): any {
-  switch (def?.typeName) {
-    case 'ZodString':
-      return { type: 'string', ...(def.description ? { description: def.description } : {}) };
-    case 'ZodNumber':
-      return { type: 'number', ...(def.description ? { description: def.description } : {}) };
-    case 'ZodBoolean':
-      return { type: 'boolean', ...(def.description ? { description: def.description } : {}) };
-    case 'ZodArray':
-      return { type: 'array', items: zodFieldToJsonSchema(def.type?._def) };
-    case 'ZodEnum':
-      return { type: 'string', enum: def.values };
-    case 'ZodOptional':
-    case 'ZodNullable':
-      return zodFieldToJsonSchema(def.innerType?._def);
-    case 'ZodDefault': {
-      const inner = zodFieldToJsonSchema(def.innerType?._def);
-      inner.default = def.defaultValue();
-      return inner;
-    }
-    default:
-      return { type: 'string' };
-  }
-}
-
-/** Best-effort zod -> JSON schema for the handoff tool definition. */
-function schemaToJsonSchema(schema: HandoffInputType): Record<string, any> {
-  if (isParseableSchema(schema)) {
-    const def = schema._def;
-    if (def?.typeName === 'ZodObject' && typeof def.shape === 'function') {
-      const properties: Record<string, any> = {};
-      const required: string[] = [];
-      for (const [key, value] of Object.entries(def.shape())) {
-        const fieldDef = (value as any)?._def;
-        properties[key] = zodFieldToJsonSchema(fieldDef);
-        if (fieldDef?.typeName !== 'ZodOptional' && fieldDef?.typeName !== 'ZodDefault') {
-          required.push(key);
-        }
-      }
-      return { type: 'object', properties, required };
-    }
-    return { type: 'object', properties: {}, required: [] };
-  }
-  return schema;
-}
-
 /**
  * Python `HandoffConfig` dataclass defaults. `toolPolicy` and `allowParallel`
  * carry their defaults where they are resolved (`resolveHandoffToolPolicy`
@@ -1146,7 +1101,7 @@ export class Handoff {
    */
   getToolDefinition(): { name: string; description: string; parameters: any } {
     const parameters = this.inputType
-      ? schemaToJsonSchema(this.inputType)
+      ? toToolParameters(this.inputType, `Handoff '${this.name}'`)
       : {
           type: 'object',
           properties: {

@@ -1,3 +1,4 @@
+import { isSchemaObject, toJsonSchema as convertSchema, toToolParameters } from '../schema/to-json-schema';
 import { OpenAIService } from '../llm/openai';
 import { Logger } from '../utils/logger';
 import type { ChatCompletionTool } from 'openai/resources/chat/completions';
@@ -876,28 +877,9 @@ function normaliseToolChoice(
  */
 async function toJsonSchema(schema: any): Promise<Record<string, any> | undefined> {
   if (!schema || typeof schema !== 'object') return undefined;
-  if (typeof schema.toJSONSchema === 'function') return schema.toJSONSchema();
+  if (isSchemaObject(schema)) return convertSchema(schema);
   if ('type' in schema || 'properties' in schema || '$schema' in schema || 'anyOf' in schema || 'oneOf' in schema) {
     return schema as Record<string, any>;
-  }
-  if ('_def' in schema || '_zod' in schema) {
-    // Both converters are optional and neither is a dependency of this package.
-    // The specifiers are computed so the bundler leaves them as runtime imports:
-    // bundling zod-to-json-schema put 62kB on praisonai/mobile's lazy budget for
-    // a conversion that only runs when a caller passes a zod schema.
-    try {
-      const mod: any = await import(['zod-to-json', 'schema'].join('-'));
-      const convert = mod.zodToJsonSchema ?? mod.default;
-      if (typeof convert === 'function') return convert(schema);
-    } catch {
-      // fall through to zod v4, which can convert its own schemas
-    }
-    try {
-      const zod: any = await import(['z', 'od'].join(''));
-      if (typeof zod.toJSONSchema === 'function') return zod.toJSONSchema(schema);
-    } catch {
-      // no converter available
-    }
   }
   notYetHonoured('Agent.chat', 'outputPydantic', 'Pass a JSON Schema, an object with toJSONSchema(), or a zod schema.');
   return undefined;
@@ -1373,7 +1355,7 @@ export class Agent {
           function: {
             name: tool.name,
             description: tool.description || `Function ${tool.name}`,
-            parameters: tool.parameters || { type: 'object', properties: {} },
+            parameters: toToolParameters(tool.parameters, `Tool '${tool.name}'`),
           }
         });
       } else {
