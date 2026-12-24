@@ -104,7 +104,8 @@ function findFencedCode(lines: string[]): boolean[] {
         if (!open) continue;
         const [, prefix, fence] = open;
         const depth = quoteDepth(prefix);
-        const literal = !/^(?: {0,3}>)* {0,4}$/.test(prefix) || (depth === 0 && prefix.length > 3);
+        // A quote marker may take one space of its own before the usual three of indentation
+        const literal = !/^(?: {0,3}>(?: {0,4}>)* {0,4}| {0,3})$/.test(prefix);
 
         if (literal && unclosed.has(depth + fence)) continue;
 

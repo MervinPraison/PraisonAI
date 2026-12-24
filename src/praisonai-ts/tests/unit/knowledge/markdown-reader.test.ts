@@ -84,6 +84,7 @@ describe('MarkdownReader fenced code', () => {
   it.each([
     ['tab before the closing fence', ['> ```sh', '> # code', '>\t```']],
     ['unclosed fence in a nested quote', ['> > ```sh', '> > # code', '>']],
+    ['nested quote marker indented by four spaces', ['>    > ```sh', '>    > # code', '']],
     ['closed fence in a nested quote', ['> > ```sh', '> > # code', '> > ```']],
     ['quoted fence inside a longer block', ['~~~', '> ```', '# code', '~~~']],
     ['quoted fence line as code', ['```', '> ```', '# code', '```']],
