@@ -311,6 +311,29 @@ class TestFileSystemArtifactStore:
         assert temp_store.load(ref) == {
             "password": "[REDACTED]", "id": 1, "rows": [{"token": "[REDACTED]"}]}
 
+    def test_text_held_as_bytes_is_redacted(self, temp_store):
+        """Text in bytes is masked in the file; binary data is stored as it is."""
+        from praisonaiagents.context.artifacts import ArtifactMetadata
+
+        metadata = ArtifactMetadata(agent_id="agent1", run_id="run1")
+        token = "gho_" + "a1B2" * 9
+        for data, expected in (
+            (f"found {token}".encode(), b"found [REDACTED]"), (b"plain", b"plain"),
+            (b"\xff" + token.encode(), b"\xff" + token.encode()),
+        ):
+            assert temp_store.load(temp_store.store(data, metadata)) == expected
+
+    def test_deeply_nested_content_is_stored_redacted(self, temp_store):
+        from praisonaiagents.context.artifacts import ArtifactMetadata
+
+        content = {"password": "x" * 3}
+        for _ in range(900):
+            content = [content]
+        loaded = temp_store.load(temp_store.store(content, ArtifactMetadata(agent_id="agent1", run_id="run1")))
+        for _ in range(900):
+            loaded = loaded[0]
+        assert loaded == {"password": "[REDACTED]"}
+
     def test_store_works_with_a_core_without_redact_content(self, tmp_path, monkeypatch):
         """An older praisonaiagents has no redact_content(); secrets are still masked."""
         import runpy
@@ -328,6 +351,7 @@ class TestFileSystemArtifactStore:
         for content in (f"password={fake} x", {"password": fake}, {"token": 5}):
             loaded = store.load(store.store(content, metadata))
             assert "[REDACTED]" in str(loaded) and fake not in str(loaded)
+        assert store.load(store.store(f"password={fake} x".encode(), metadata)) == b"[REDACTED] x"
 
 
 class TestOutputQueue:

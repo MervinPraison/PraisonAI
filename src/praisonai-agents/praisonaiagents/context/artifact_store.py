@@ -83,6 +83,8 @@ class FileSystemArtifactStore:
         Returns:
             ArtifactRef pointing to the stored artifact
         """
+        is_text = isinstance(content, (str, bytes))
+
         # Redact before serializing, so that structured data stays loadable
         if self.redact_secrets and isinstance(content, bytes):
             try:
@@ -92,7 +94,7 @@ class FileSystemArtifactStore:
         elif self.redact_secrets:
             content = redact_content(content)
         
-        if isinstance(content, (str, bytes)):
+        if is_text:
             content_str = content if isinstance(content, str) else None
             content_bytes = content.encode("utf-8") if isinstance(content, str) else content
             mime_type = "text/plain"

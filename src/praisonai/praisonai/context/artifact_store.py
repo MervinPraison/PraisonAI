@@ -153,6 +153,11 @@ class FileSystemArtifactStore:
         """Redact secrets from content, keeping its structure."""
         if not self.config.redact_secrets:
             return content
+        if isinstance(content, bytes):
+            try:
+                return redact_content(content.decode("utf-8"), self.config.secret_patterns).encode("utf-8")
+            except UnicodeDecodeError:
+                return content  # binary data is stored as it is
         return redact_content(content, self.config.secret_patterns)
     
     def store(
@@ -177,12 +182,13 @@ class FileSystemArtifactStore:
         mime_type = self._detect_mime_type(content)
         
         # Redact before serializing, so that structured data stays loadable.
-        # Binary data is stored as it is; only its summary is redacted.
         if mime_type != "application/json":
             summary_source = self._redact_secrets(str(content))
-            stored = content if isinstance(content, bytes) else summary_source
+            stored = self._redact_secrets(content) if isinstance(content, bytes) else summary_source
         else:
-            summary_source = stored = self._redact_secrets(content)
+            stored = self._redact_secrets(content)
+            # The summary of a list names only its length and the type of its items.
+            summary_source = content if isinstance(content, list) else stored
         data = self._serialize_content(stored, mime_type)
         
         # Compute checksum

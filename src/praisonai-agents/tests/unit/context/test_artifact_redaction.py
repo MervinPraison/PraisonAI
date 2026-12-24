@@ -138,10 +138,54 @@ def test_custom_patterns_apply_across_key_and_value():
     (r'"pin": "[^"]*"', {"pin": "a b"}, {"pin": "[REDACTED]"}),
     (r'(?<=")\d{3}-\d{2}(?=")', {"ids": ["123-45", "x 123-45"]}, {"ids": ["[REDACTED]", "x 123-45"]}),
     (r"\S+@\S+", {"note": "me@x.org wrote"}, {"note": "[REDACTED] wrote"}),
+    (r'(?<="code": ")x+', {"code": "ok", "n": 1}, {"code": "ok", "n": 1}),
+    (r"\\n[A-Z0-9]+", {"note": "session\nA" + "12" * 4, "n": 1}, {"note": "session[REDACTED]", "n": 1}),
+    (r'"from": [\s\S]*?"to": "\w+', {"from": "ab", "n": None, "to": "cd e", "id": 5},
+     {"from": "[REDACTED]", "n": None, "to": "[REDACTED]", "id": 5}),
+    (r"\w{6,}", {"note": f"see {GHO}"}, {"note": "see [REDACTED]"}),
     (r"ACCT-\d+", {"note": "for ACCT-12,\nthanks"}, {"note": "for [REDACTED],\nthanks"}),
 ])
 def test_custom_patterns_see_the_key_and_the_whole_value(pattern, content, expected):
     assert redact_content(content, [pattern]) == expected
+
+
+def test_a_pattern_for_the_key_does_not_hide_it_from_the_others():
+    assert redact_content({"ssn": "123-45"}, ["ssn", r'"ssn": "[\d-]+']) == {"[REDACTED]": "[REDACTED]"}
+
+
+def test_deeply_nested_content_is_stored_masked(store):
+    """The serialized text is masked, so depth is limited by JSON only."""
+    content = {"note": GHO, SECRET: FAKE}
+    for _ in range(900):
+        content = {"a": content}
+    ref, loaded = _roundtrip(store, content)
+    for _ in range(900):
+        loaded = loaded["a"]
+    assert loaded == {"note": "[REDACTED]", SECRET: "[REDACTED]"}
+
+
+def test_objects_are_read_once(store):
+    """The text that was checked is the text that is stored."""
+    class Changing:
+        reads = 0
+
+        def __str__(self):
+            self.reads += 1
+            return "pending" if self.reads == 1 else GHO
+
+    assert _roundtrip(store, {"r": Changing(), "l": [Changing()]})[1] == {"r": "pending", "l": ["pending"]}
+    assert _roundtrip(store, Changing())[1] == "pending"
+
+
+def test_a_masked_object_is_stored_as_json(store):
+    ref, loaded = _roundtrip(store, {GHO})
+    assert (ref.mime_type, loaded) == ("application/json", "{'[REDACTED]'}")
+
+
+def test_many_matches_in_one_value_are_masked_quickly():
+    start = time.perf_counter()
+    redact_content({"note": "1" * 30_000}, [r"\d", r'"note": "1'])
+    assert time.perf_counter() - start < 5
 
 
 def test_masked_keys_do_not_replace_each_other():
@@ -150,7 +194,7 @@ def test_masked_keys_do_not_replace_each_other():
     content = {"entry-one": 1, "[REDACTED] 2": 2, "entry-two": 3, 12345678: 4, "entry-one 2": 5, 7: 6}
     masked = redact_content(content)
     assert list(masked.values()) == [1, 2, 3, 4, 5, 6]
-    assert masked["[REDACTED]"] == 1 and masked["[REDACTED] 2"] == 2 and masked[7] == 6
+    assert masked["[REDACTED]"] == 1 and masked["[REDACTED] 2"] == 2 and masked["7"] == 6
     assert not any(value in json.dumps(masked) for value in ("entry", "12345678"))
 
 
