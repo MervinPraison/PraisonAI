@@ -56,9 +56,13 @@ def skip_globs(files: Iterable[str], root: str) -> Tuple[List[str], int]:
             for path in dict.fromkeys(map(_top, refused))], len(refused)
 
 
-def with_skipped_note(output: str, skipped: int) -> str:
-    """Add a line to *output* that says how many files were left out, if any."""
-    return f"{output}\n({skipped} file(s) skipped by read rules)" if skipped else output
+def with_skipped_note(output: str, skipped: int, partial: bool = False) -> str:
+    """Add a line to *output* that says how many files were left out, if any.
+
+    Pass *partial* when the search ended before it had checked every file.
+    """
+    least = "at least " if partial else ""
+    return f"{output}\n({least}{skipped} file(s) skipped by read rules)" if skipped else output
 
 
 def resolve_path(path: str, root: Optional[str] = None) -> str:

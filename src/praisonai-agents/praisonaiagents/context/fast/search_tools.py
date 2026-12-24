@@ -126,6 +126,15 @@ def _is_binary_file(filepath: str) -> bool:
         return True
     return False
 
+def skipped_entry(skipped: int, partial: bool = False) -> List[Dict[str, Any]]:
+    """Return the entry that tells how many files a search left out, if any.
+
+    It is shaped like a match, for callers that read these keys, and has an
+    empty ``path``.
+    """
+    note = with_skipped_note("", skipped, partial).strip()
+    return [{"path": "", "absolute_path": "", "line_number": 0, "content": note}] if note else []
+
 def grep_search(
     search_path: str,
     pattern: str,
@@ -152,7 +161,8 @@ def grep_search(
         respect_gitignore: If True, respect .gitignore patterns
         
     Returns:
-        List of match dictionaries with path, line_number, content, context
+        List of match dictionaries with path, line_number, content, context.
+        When read rules leave files out, a last entry with an empty path says so.
     """
     results = []
     root = workspace_root or os.getcwd()
@@ -219,9 +229,10 @@ def grep_search(
                 files_to_search.append(filepath)
     
     # Search files
-    skipped = 0
+    skipped, partial = 0, False
     for filepath in files_to_search:
         if len(results) >= max_results:
+            partial = True
             break
         if not may_read(filepath):
             skipped += 1
@@ -258,10 +269,7 @@ def grep_search(
             logger.debug(f"Error reading {filepath}: {e}")
             continue
     
-    if skipped:  # shaped like a match, for callers that read these keys
-        results.append({"path": "", "absolute_path": "", "line_number": 0,
-                        "content": with_skipped_note("", skipped).strip()})
-    return results
+    return results + skipped_entry(skipped, partial)
 
 def glob_search(
     search_path: str,

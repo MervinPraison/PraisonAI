@@ -10,6 +10,9 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.approval.protocols import ApprovalDecision
+from praisonaiagents.config import loader
+from praisonaiagents.context.fast.fast_context_agent import FastContextAgent
+from praisonaiagents.context.fast.search_backends import PythonSearchBackend, RipgrepBackend
 from praisonaiagents.context.fast.search_tools import grep_search
 from praisonaiagents.permissions import PermissionAction, PermissionManager, PermissionRule
 from praisonaiagents.tools import ast_grep_tool, grep
@@ -39,11 +42,14 @@ def workspace(tmp_path, monkeypatch):
     root = tmp_path / "ws"
     (root / "private").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
     monkeypatch.chdir(root)
     for name in ("main.py", "private/notes.py", "prod.env", "id_rsa"):
         (root / name).write_text(f"VALUE = '{name}'\n")
-    return root
+    loader.clear_config_cache()
+    yield root
+    loader.clear_config_cache()
 
 
 @pytest.fixture(params=["rg", "python"])
@@ -167,6 +173,69 @@ def test_one_time_approval_does_not_hide_an_ordinary_file(tmp_path, engine):
     agent = make(tmp_path, {}, grep)
     agent._permission_manager.approve("read:main.py", True)
     assert "main.py" in run(agent, "grep", {"pattern": "VALUE"})
+
+
+@pytest.mark.parametrize("tool,name", [(grep, "grep"), (grep_search, "grep_search")])
+def test_a_search_that_stops_early_reports_a_minimum(tmp_path, workspace, monkeypatch, tool, name):
+    monkeypatch.setattr("praisonaiagents.tools.search_tools.shutil.which", lambda _name: None)
+    monkeypatch.setattr(os, "walk", lambda top, **_kw: iter(
+        [(str(workspace), [], ["prod.env", "main.py", "private/notes.py", "id_rsa"])]))
+    agent = make(tmp_path, {}, tool)
+    where = {"path": "."} if tool is grep else {"search_path": "."}
+    out = run(agent, name, {"pattern": "VALUE", "max_results": 1, **where})
+    assert "(at least 1 file(s) skipped by read rules)" in out
+    out = run(agent, name, {"pattern": "absent", "max_results": 1, **where})
+    assert "(2 file(s) skipped by read rules)" in out
+
+
+@pytest.fixture
+def late_file(workspace, monkeypatch):
+    """Add a covered file after ripgrep has listed the tree and before it searches."""
+    real, calls = subprocess.run, []
+
+    def _run(cmd, **kwargs):
+        result = real(cmd, **kwargs)
+        calls.append(cmd)
+        if "--files" in cmd:
+            (workspace / "late.env").write_text("VALUE = 'late'\n")
+        return result
+
+    monkeypatch.setattr(subprocess, "run", _run)
+    return calls
+
+
+@pytest.mark.skipif(not HAS_RG, reason="needs ripgrep")
+def test_result_paths_are_checked_too(tmp_path, late_file):
+    out = run(make(tmp_path, {}, grep), "grep", {"pattern": "VALUE"})
+    assert len(late_file) == 2 and "main.py:1:VALUE = 'main.py'" in out and "late" not in out
+
+
+@pytest.mark.skipif(not HAS_RG, reason="needs ripgrep")
+@pytest.mark.parametrize("path", [".", "{ws}"])
+def test_ripgrep_backend_follows_read_rules(workspace, late_file, monkeypatch, path):
+    monkeypatch.setattr(PythonSearchBackend, "grep", lambda *a, **k: pytest.fail("not ripgrep"))
+    with read_filter_scope(lambda p: os.path.isabs(p) and not p.endswith(".env")):
+        found = RipgrepBackend().grep(path.format(ws=workspace), "VAL.E", is_regex=True)
+    assert found.pop()["content"] == "(1 file(s) skipped by read rules)"
+    assert {m["absolute_path"] for m in found} == {
+        str(workspace / f) for f in ("main.py", "private/notes.py", "id_rsa")}
+
+
+@pytest.mark.parametrize("backend", [PythonSearchBackend, RipgrepBackend])
+@pytest.mark.parametrize("rules", [False, True])
+def test_backends_take_a_relative_path(workspace, backend, rules):
+    with read_filter_scope((lambda p: True) if rules else None):
+        found = backend().grep("private", "VALUE")
+        assert [m["path"] for m in backend().glob("private", "*.py")] == ["notes.py"]
+    assert [m["absolute_path"] for m in found] == [str(workspace / "private" / "notes.py")]
+
+
+def test_fast_context_keeps_the_note_apart_from_the_files(workspace):
+    with read_filter_scope(lambda p: p.endswith("main.py")):
+        result = FastContextAgent(str(workspace)).search_simple("VALUE")
+    assert [f.path for f in result.files] == ["main.py"]
+    assert result.note == "(3 file(s) skipped by read rules)" == result.to_dict()["note"]
+    assert result.note in result.to_context_string()
 
 
 def test_regex_rules_and_saved_refusals_apply(tmp_path, engine):
@@ -310,25 +379,49 @@ def test_filter_is_scoped():
     assert may_read("main.py") and skip_globs(iter(["main.py"]), ".") == ([], 0)
 
 
-@pytest.mark.parametrize("name,args", [
-    ("ast_grep_search", {"pattern": "VALUE = $X", "lang": "python"}),
-    ("ast_grep_scan", {}),
-])
-def test_ast_grep_is_told_which_files_to_leave_out(tmp_path, monkeypatch, name, args):
-    commands = []
+def sg_match(path, line=0, **extra):
+    return {"file": str(path), "text": "VALUE", "lines": "VALUE = (\n1)",
+            "range": {"start": {"line": line, "column": 0}}, **extra}
 
-    def fake_run(cmd, **_kwargs):
+
+@pytest.fixture
+def fake_sg(workspace, monkeypatch):
+    """Stand in for ast-grep; it also finds a covered file that was not there to be listed."""
+    commands = []
+    found = [sg_match(workspace / "main.py"), sg_match(workspace / "late.env")]
+
+    def _run(cmd, **_kwargs):
         commands.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout="main.py:1:VALUE", stderr="")
+        (workspace / "late.env").write_text("VALUE = 1")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(found), stderr="")
 
     monkeypatch.setattr(ast_grep_tool, "is_ast_grep_available", lambda: True)
-    monkeypatch.setattr(ast_grep_tool.subprocess, "run", fake_run)
+    monkeypatch.setattr(ast_grep_tool.subprocess, "run", _run)
+    return commands, found
+
+
+@pytest.mark.parametrize("name,args", [
+    ("ast_grep_search", {"pattern": "VALUE = $X", "lang": "python"}),
+    ("ast_grep_search", {"pattern": "VALUE = $X", "lang": "python", "json_output": False}),
+    ("ast_grep_scan", {}),
+])
+def test_ast_grep_is_told_which_files_to_leave_out(tmp_path, workspace, fake_sg, name, args):
+    commands, found = fake_sg
+    if name == "ast_grep_scan":
+        for match in found:
+            match.update(ruleId="r1", severity="warning", message="avoid", note="why")
     tool = getattr(ast_grep_tool, name)
     out = run(make(tmp_path, {"read:private/*": "deny"}, tool), name, args)
     cmd = commands[-1]
     globs = {cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--globs"}
     assert globs == {"!/private", "!/prod.env", "!/id_rsa"}
-    assert cmd.index("--") > max(i for i, arg in enumerate(cmd) if arg == "--globs")
-    assert out == "main.py:1:VALUE\n(3 file(s) skipped by read rules)"
+    assert cmd.index("--") > max(i for i, arg in enumerate(cmd) if arg in ("--globs", "--json"))
+    note, main = "(3 file(s) skipped by read rules)", workspace / "main.py"
+    if args.get("json_output", name == "ast_grep_search"):
+        assert json.loads(out) == [found[0], {"file": "", "lines": "", "text": note}]
+    else:
+        head = f"{main}:1: warning[r1]: avoid\n  = why\n" if name == "ast_grep_scan" else ""
+        assert out == f"{head}{main}:1:VALUE = (\n{main}:2:1)\n{note}"
     run(Agent(name="plain", instructions="x", tools=[tool]), name, args)
     assert "--globs" not in commands[-1]
+    assert ("--json" in commands[-1]) == args.get("json_output", name == "ast_grep_search")
