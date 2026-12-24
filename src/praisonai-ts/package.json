@@ -1,6 +1,6 @@
 {
   "name": "praisonai",
-  "version": "1.10.0",
+  "version": "1.10.1",
   "description": "Open-source TypeScript and JavaScript AI agent framework for Node.js, on hosted or local models. The JavaScript SDK of PraisonAI.",
   "main": "dist/index.js",
   "module": "dist/esm/index.js",
@@ -529,6 +529,7 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ]
 }
