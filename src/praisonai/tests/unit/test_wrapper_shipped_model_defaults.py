@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import ModuleType, SimpleNamespace
 
 import pytest
+import yaml
 
 MODEL = "gpt-6-luna"
 
@@ -105,13 +106,13 @@ def test_flow_default_sends_a_valid_tool_request(openai_server):
     _assert_luna_tool_request(openai_server[-1])
 
 
-def test_flow_export_keeps_a_saved_older_model():
-    from praisonai.flow.converter import LangflowToYAMLConverter
+@pytest.mark.parametrize("model", [f"openai/{MODEL}", "openai/gpt-4o-mini"])
+def test_flow_export_writes_the_model_the_node_shows(model):
+    from praisonai.flow.converter import LangflowToYAMLConverter, YAMLToLangflowConverter
 
-    converter = LangflowToYAMLConverter()
-    # Omitted, so the YAML runs on the SDK default, which is the same model.
-    assert converter._is_non_default_value("llm", f"openai/{MODEL}") is False
-    assert converter._is_non_default_value("llm", "openai/gpt-4o-mini") is True
+    node = YAMLToLangflowConverter()._create_agent_node("a", {"instructions": "Help.", "llm": model})
+    exported = yaml.safe_load(LangflowToYAMLConverter().convert({"data": {"nodes": [node], "edges": []}}))
+    assert [agent["llm"] for agent in exported["agents"].values()] == [model]
 
 
 @pytest.mark.parametrize(

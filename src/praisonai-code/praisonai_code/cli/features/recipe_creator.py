@@ -578,7 +578,7 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
 2. Does the goal involve searching/finding current information? YES → researcher gets search_web
 3. Does the goal mention "save to file"? NO → Do NOT add write_file, approve field, or TAVILY_API_KEY
 4. Do NOT include version, description, author, license fields
-5. Only include: metadata.name, metadata.requires.env (just OPENAI_API_KEY), process, manager_llm, agents, steps
+5. Only include: metadata.name, metadata.requires.env (OPENAI_API_KEY, plus any key that points 9 and 10 name), process, manager_llm, agents, steps
 6. Writer should NOT save to file unless explicitly requested - just return the report as output
 7. Does the goal involve audio/speech? YES → Use `agent: AudioAgent` with appropriate llm
 8. Does the goal involve image generation? YES → Use `agent: ImageAgent` with llm: openai/gpt-image-2.5-flare

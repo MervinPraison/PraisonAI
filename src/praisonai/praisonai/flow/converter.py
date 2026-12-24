@@ -462,7 +462,8 @@ class LangflowToYAMLConverter:
     def _is_non_default_value(self, field: str, value: Any) -> bool:
         """Check if value is different from default to avoid cluttering YAML."""
         defaults = {
-            "llm": "openai/gpt-6-luna",
+            # No "llm": an omitted model means the SDK default, which the
+            # environment can change, not the model this node shows.
             "memory": False,
             "allow_delegation": False,
             "allow_code_execution": False,

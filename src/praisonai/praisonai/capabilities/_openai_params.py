@@ -15,6 +15,8 @@ _LUNA_ROUTE = f"openai/{_LUNA}"
 # OpenAI refuses these unless reasoning is off. LiteLLM releases that do not know
 # the model refuse them too, so they travel in ``extra_body``.
 _SAMPLING_PARAMS = ("temperature", "top_p", "logprobs", "top_logprobs")
+# Refused at every effort. The core drops them for this model too.
+_REFUSED_PARAMS = ("presence_penalty", "frequency_penalty", "logit_bias")
 
 
 def is_openai_luna(model: Any) -> bool:
@@ -85,11 +87,12 @@ def prepare_chat_options(options: Dict[str, Any]) -> Dict[str, Any]:
 
     if options.get("temperature") in (None, 1.0):  # the API default
         options.pop("temperature", None)
-    if effort == "none":
-        for name in _SAMPLING_PARAMS:
-            value = options.pop(name, None)
-            if value is not None:
-                extra_body.setdefault(name, value)
+    for name in _REFUSED_PARAMS:
+        options.pop(name, None)
+    for name in _SAMPLING_PARAMS:
+        value = options.pop(name, None)
+        if value is not None and effort == "none":
+            extra_body.setdefault(name, value)
     if extra_body:
         options["extra_body"] = extra_body
     return options

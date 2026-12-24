@@ -76,6 +76,14 @@ def test_a_chosen_reasoning_effort_is_kept(sent):
     }
 
 
+def test_sampling_options_luna_refuses_are_left_out(sent):
+    completions.chat_completion(MESSAGES, temperature=0.2, presence_penalty=0.5, frequency_penalty=0.5)
+    completions.chat_completion(MESSAGES, temperature=0.2, top_p=0.5, reasoning_effort="high")
+
+    assert _params(sent[0]) == {"model": "gpt-6-luna", "reasoning_effort": "none", "temperature": 0.2}
+    assert _params(sent[1]) == {"model": "gpt-6-luna", "reasoning_effort": "high"}
+
+
 def test_another_model_keeps_its_request(sent):
     completions.chat_completion(MESSAGES, model="gpt-4o-mini", max_tokens=20)
 
