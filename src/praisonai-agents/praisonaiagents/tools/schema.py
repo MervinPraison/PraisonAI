@@ -443,11 +443,19 @@ def _parse_docstring_args(docstring: Optional[str]) -> Dict[str, str]:
 
     param_section = re.split(r'\s*Args:\s*', docstring)
     if len(param_section) > 1:
+        # The Args block ends where the next Google-style section starts, so
+        # "Returns:\n    dict: ..." is not read as a parameter named "dict".
+        next_section = re.compile(
+            r'(Returns?|Yields?|Raises|Examples?|Notes?|Warnings?|See Also|Attributes)\s*:\s*$')
         for line in param_section[1].split('\n'):
             line = line.strip()
+            if next_section.match(line):
+                break
             if line and ':' in line:
                 param_name, param_desc = line.split(':', 1)
-                param_descriptions[param_name.strip()] = param_desc.strip()
+                # Google style may name the type: "city (str): Name of the city."
+                param_name = param_name.split('(', 1)[0].strip()
+                param_descriptions[param_name] = param_desc.strip()
     return param_descriptions
 
 
