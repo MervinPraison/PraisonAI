@@ -295,6 +295,12 @@ pub struct LlmConfig {
     /// [`FailoverProvider`](crate::failover::FailoverProvider).
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
+    /// Let an `https` server choose HTTP/2. All calls to it then share one
+    /// connection, and servers usually answer about 100 at a time there: the
+    /// others wait, with their time limit running. Without it every call in
+    /// flight has a connection, and so an open file, of its own.
+    #[serde(default)]
+    pub http2: bool,
 }
 
 fn default_temperature() -> f32 {
@@ -351,6 +357,7 @@ impl std::fmt::Debug for LlmConfig {
             connect_timeout,
             stream_idle_timeout,
             max_retries,
+            http2,
         } = self;
         f.debug_struct("LlmConfig")
             .field("model", model)
@@ -364,6 +371,7 @@ impl std::fmt::Debug for LlmConfig {
             .field("connect_timeout", connect_timeout)
             .field("stream_idle_timeout", stream_idle_timeout)
             .field("max_retries", max_retries)
+            .field("http2", http2)
             .finish()
     }
 }
@@ -382,6 +390,7 @@ impl Default for LlmConfig {
             connect_timeout: default_connect_timeout(),
             stream_idle_timeout: default_stream_idle_timeout(),
             max_retries: default_max_retries(),
+            http2: false,
         }
     }
 }
@@ -454,6 +463,12 @@ impl LlmConfig {
     /// Set how often a retryable failure is retried (0 turns retries off)
     pub fn max_retries(mut self, retries: u32) -> Self {
         self.max_retries = retries;
+        self
+    }
+
+    /// Set whether an `https` server may choose HTTP/2, see [`http2`](Self::http2)
+    pub fn http2(mut self, allowed: bool) -> Self {
+        self.http2 = allowed;
         self
     }
 }

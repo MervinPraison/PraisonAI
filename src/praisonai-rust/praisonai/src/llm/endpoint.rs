@@ -4,9 +4,8 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::{Response, Url};
-use serde_json::Value;
 
 use super::failure::{failure_from_response, redact, sanitize, ResponseMeta};
 use super::http::{
@@ -38,7 +37,8 @@ impl Endpoint {
         api_key: Option<&str>,
         connect_timeout: Duration,
     ) -> Result<Self, LlmFailure> {
-        Self::of(&OPENAI, base_url, path, api_key, connect_timeout)
+        // Few calls at a time, so the server may choose HTTP/2.
+        Self::of(&OPENAI, base_url, path, api_key, connect_timeout, true)
     }
 
     /// Check the settings. Fails before any network use.
@@ -48,6 +48,7 @@ impl Endpoint {
         path: &[&str],
         api_key: Option<&str>,
         connect_timeout: Duration,
+        http2: bool,
     ) -> Result<Self, LlmFailure> {
         let url = api_url(&service.base_url(base_url), path)?;
         let key = service.key(api_key);
@@ -78,7 +79,7 @@ impl Endpoint {
             warn_if_unencrypted(&url);
         }
         Ok(Self {
-            client: http_client(connect_timeout).map_err(transport_failure)?,
+            client: http_client(connect_timeout, http2).map_err(transport_failure)?,
             service,
             url,
             headers,
@@ -117,17 +118,18 @@ impl Endpoint {
         sanitize(failure, self.key())
     }
 
-    /// Send the request and return the response once its headers are in.
-    /// Failures do not contain the API key.
+    /// Send `body`, which is JSON, and return the response once its headers are
+    /// in. Failures do not contain the API key.
     pub async fn send(
         &self,
-        body: &Value,
+        body: Vec<u8>,
         deadline: Deadline,
         waiting_for: &str,
     ) -> Result<Response, LlmFailure> {
         let request = (self.client.post(self.url.clone()))
             .headers(self.headers.clone())
-            .json(body);
+            .header(CONTENT_TYPE, "application/json")
+            .body(body);
         let sent = async { request.send().await.map_err(transport_failure) };
         let response = deadline.enforce(waiting_for, sent).await?;
         if !response.status().is_success() {
@@ -141,7 +143,7 @@ impl Endpoint {
     /// contain the API key.
     pub async fn call<T>(
         &self,
-        body: &Value,
+        body: Vec<u8>,
         deadline: Deadline,
         parse: impl Fn(&[u8]) -> Result<T, LlmFailure>,
     ) -> Result<T, LlmFailure> {

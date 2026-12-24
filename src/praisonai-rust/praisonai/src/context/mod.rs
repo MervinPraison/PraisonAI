@@ -465,28 +465,38 @@ fn calls_tools(message: &Message) -> bool {
 /// tool results without their call, and tool calls without all their results.
 /// Text that came with such a call is kept.
 pub fn drop_incomplete_tool_turns(messages: &[Message]) -> Vec<Message> {
+    complete_tool_turns(messages.to_vec())
+}
+
+/// [`drop_incomplete_tool_turns`] for messages that nobody else needs, so that a
+/// long history is not copied.
+pub(crate) fn complete_tool_turns(messages: Vec<Message>) -> Vec<Message> {
     let mut kept = Vec::with_capacity(messages.len());
-    for group in message_groups(messages) {
-        let (first, results) = (&group[0], &group[1..]);
+    let mut rest = messages.into_iter().peekable();
+    while let Some(first) = rest.next() {
         let calls = match &first.tool_calls {
-            Some(calls) if calls_tools(first) => calls,
+            Some(calls) if calls_tools(&first) => calls,
             _ => {
                 if first.role != Role::Tool {
-                    kept.push(first.clone());
+                    kept.push(first);
                 }
                 continue;
             }
         };
+        let mut results = Vec::new();
+        while let Some(result) = rest.next_if(|m| m.role == Role::Tool) {
+            results.push(result);
+        }
         let answers = |m: &Message, id: &str| m.tool_call_id.as_deref() == Some(id);
         if calls
             .iter()
             .all(|c| results.iter().any(|m| answers(m, &c.id)))
         {
-            kept.push(first.clone());
-            let wanted = |m: &&Message| calls.iter().any(|c| answers(m, &c.id));
-            kept.extend(results.iter().filter(wanted).cloned());
+            results.retain(|m| calls.iter().any(|c| answers(m, &c.id)));
+            kept.push(first);
+            kept.append(&mut results);
         } else if !first.content.is_empty() {
-            kept.push(Message::assistant(&first.content));
+            kept.push(Message::assistant(first.content));
         }
     }
     kept
@@ -1236,6 +1246,35 @@ mod tests {
     fn assert_no_split_exchange(messages: &[Message]) {
         let intact = drop_incomplete_tool_turns(messages);
         assert_eq!(intact.len(), messages.len());
+    }
+
+    #[test]
+    fn only_whole_tool_exchanges_are_kept() {
+        let named = |content: &str, mut message: Message| {
+            message.content = content.into();
+            message
+        };
+        let messages = [
+            Message::tool("0", "its call is gone"),
+            Message::user("a"),
+            named("whole", call(&["1", "2"])),
+            Message::tool("2", "b"),
+            Message::tool("9", "nobody asked"),
+            Message::tool("1", "c"),
+            named("one result is missing", call(&["3", "4"])),
+            Message::tool("3", "d"),
+            call(&["5"]),
+            Message::user("e"),
+            call(&["6"]),
+        ];
+        let kept = drop_incomplete_tool_turns(&messages);
+        let texts: Vec<_> = kept.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["a", "whole", "b", "c", "one result is missing", "e"]
+        );
+        assert_eq!(kept[1].tool_calls.as_ref().map(Vec::len), Some(2));
+        assert!(kept[4].tool_calls.is_none());
     }
 
     #[test]

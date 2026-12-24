@@ -7,6 +7,7 @@ use syn::meta::ParseNestedMeta;
 use syn::parse::Parser;
 use syn::{
     Attribute, Error, Expr, ExprLit, FnArg, Ident, ItemFn, Lit, LitStr, Meta, Pat, Path, Result,
+    Safety,
 };
 
 use crate::schema::{self, Lowered, Pass};
@@ -210,7 +211,7 @@ fn check_signature(function: &ItemFn) -> Result<()> {
             "a tool cannot be generic: the model sends JSON for one concrete type",
         ));
     }
-    if let Some(unsafety) = &sig.unsafety {
+    if let Safety::Unsafe(unsafety) = &sig.safety {
         return Err(Error::new_spanned(
             unsafety,
             "a tool cannot be `unsafe`: the model cannot uphold its safety contract",

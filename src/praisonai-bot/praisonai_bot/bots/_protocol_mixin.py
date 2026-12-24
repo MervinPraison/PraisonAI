@@ -142,6 +142,21 @@ class ChatCommandMixin:
         except Exception:  # noqa: BLE001 — dispatch must never raise
             return None
 
+    def command_denial(self, user_id: str, command: str) -> Optional[str]:
+        """The reply when *user_id* may not run *command*, else ``None``.
+
+        Applies ``admin_users`` and ``user_allowed_commands`` from the channel
+        config; with neither set every command stays available.
+        """
+        from ._commands import build_command_access_policy
+
+        policy = getattr(self, '_command_policy', None) or build_command_access_policy(
+            getattr(self, 'config', None), getattr(self, 'platform', '')
+        )
+        if policy.can_run(user_id, command):
+            return None
+        return f"⛔ You are not permitted to run /{command}"
+
     def is_command_allowed(self, name: str, platform: Optional[str] = None) -> bool:
         """Check if a command is allowed on the given platform."""
         channels_map = getattr(self, '_command_channels', {})
@@ -595,6 +610,15 @@ class MessageHookMixin:
             else content
         )
         result: Dict[str, Any] = {"content": content, "drop": False}
+        # Chat adapters pass inbound messages through here, so the channel
+        # blocklist is applied once, before hooks, pairing and commands.
+        from ._channel_access import is_sender_blocked
+
+        sender_id = getattr(getattr(message, 'sender', None), 'user_id', '')
+        if is_sender_blocked(getattr(self, 'config', None), sender_id, getattr(self, 'platform', '')):
+            logger.debug("Message dropped: sender is on the channel blocklist")
+            result["drop"] = True
+            return result
         runner = self._get_hook_runner()
         if runner is None:
             return result

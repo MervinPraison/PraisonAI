@@ -102,7 +102,9 @@ class PythonSearchBackend:
         """Search using pure Python regex."""
         # Import existing implementation
         from praisonaiagents.context.fast.search_tools import grep_search
+        from praisonaiagents.tools.path_safety import resolve_path
         
+        path = resolve_path(path)  # once: it is both the path and the root below
         return grep_search(
             search_path=path,
             pattern=pattern,
@@ -123,7 +125,9 @@ class PythonSearchBackend:
     ) -> List[Dict[str, Any]]:
         """Search for files using pathlib glob."""
         from praisonaiagents.context.fast.search_tools import glob_search
+        from praisonaiagents.tools.path_safety import resolve_path
         
+        path = resolve_path(path)
         return glob_search(
             search_path=path,
             pattern=pattern,
@@ -184,8 +188,10 @@ class RipgrepBackend:
             )
         
         import subprocess
-        import json
         import os
+        from itertools import islice
+        from praisonaiagents.context.fast.search_tools import skipped_entry
+        from praisonaiagents.tools._ripgrep import rg_matches, rg_skip_args
         
         rg_path = self._get_ripgrep_path()
         if not rg_path:
@@ -209,44 +215,37 @@ class RipgrepBackend:
         cmd.extend(["--max-count", str(max_results)])
         
         # Add include patterns
+        filters = []
         if include_patterns:
             for p in include_patterns:
-                cmd.extend(["--glob", p])
+                filters.extend(["--glob", p])
         
         # Add exclude patterns
         if exclude_patterns:
             for p in exclude_patterns:
-                cmd.extend(["--glob", f"!{p}"])
-        
-        cmd.append(pattern)
-        cmd.append(path)
+                filters.extend(["--glob", f"!{p}"])
         
         try:
+            skip, skipped, partial = rg_skip_args(rg_path, path, filters)
+            cmd += [*filters, *skip, "--", pattern, path]
             result = subprocess.run(
                 cmd,
                 capture_output=True,
-                text=True,
                 timeout=30
             )
             
-            results = []
-            for line in result.stdout.splitlines():
-                try:
-                    data = json.loads(line)
-                    if data.get("type") == "match":
-                        match_data = data.get("data", {})
-                        results.append({
-                            "path": match_data.get("path", {}).get("text", ""),
-                            "absolute_path": os.path.join(path, match_data.get("path", {}).get("text", "")),
-                            "line_number": match_data.get("line_number", 0),
-                            "content": match_data.get("lines", {}).get("text", "").rstrip(),
-                        })
-                except json.JSONDecodeError:
-                    continue
+            results = [
+                {
+                    "path": file,
+                    "absolute_path": os.path.abspath(file),
+                    "line_number": line_number,
+                    "content": text.rstrip(),
+                }
+                for file, line_number, text in islice(rg_matches(result.stdout), max_results)
+            ]
+            return results + skipped_entry(skipped, partial)
             
-            return results[:max_results]
-            
-        except (subprocess.TimeoutExpired, subprocess.SubprocessError) as e:
+        except (subprocess.SubprocessError, OSError, ValueError) as e:
             logger.warning(f"Ripgrep failed: {e}, falling back to Python")
             return self._get_fallback().grep(
                 path, pattern, is_regex, case_sensitive,

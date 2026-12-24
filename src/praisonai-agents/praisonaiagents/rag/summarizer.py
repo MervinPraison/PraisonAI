@@ -115,6 +115,7 @@ class HierarchicalSummarizer:
         self._persist_path = persist_path
         self._verbose = verbose
         self._hierarchy: Dict[str, SummaryNode] = {}
+        self._built: List[str] = []  # Corpora built here; newer than any snapshot on disk
     
     def build_hierarchy(
         self,
@@ -149,6 +150,12 @@ class HierarchicalSummarizer:
         files = self._collect_files(corpus_path)
         result.total_files = len(files)
         
+        # Forget this corpus's earlier build, so deleted files do not linger.
+        for path in self._corpus_nodes(corpus_path):
+            del self._hierarchy[path]
+        if corpus_path not in self._built:
+            self._built.append(corpus_path)
+        
         # Build file-level summaries (Level 1)
         for filepath in files:
             node = self._build_file_summary(filepath, corpus_path)
@@ -160,14 +167,14 @@ class HierarchicalSummarizer:
         if levels >= 2:
             folders = self._get_folders(files, corpus_path)
             for folder in folders:
-                node = self._build_folder_summary(folder, corpus_path)
+                node = self._build_folder_summary(folder, result.nodes)
                 if node:
                     self._hierarchy[folder] = node
                     result.nodes[folder] = node
         
         # Build project-level summary (Level 3)
         if levels >= 3:
-            node = self._build_project_summary(corpus_path)
+            node = self._build_project_summary(corpus_path, result.nodes)
             if node:
                 self._hierarchy[corpus_path] = node
                 result.nodes[corpus_path] = node
@@ -197,22 +204,18 @@ class HierarchicalSummarizer:
         Returns:
             List of relevant chunks with paths
         """
-        # Load hierarchy if not in memory
-        if corpus_path not in self._hierarchy:
+        # Load hierarchy if not in memory, unless a build here already covers it
+        built = any(self._covers(root, corpus_path) for root in self._built)
+        if not built and corpus_path not in self._hierarchy:
             cached = self._load_hierarchy(corpus_path)
             if cached:
                 self._hierarchy.update(cached.nodes)
-        
-        # Start at project level
-        project_node = self._hierarchy.get(corpus_path)
-        if not project_node:
-            return []
         
         # Score folders by relevance
         query_words = set(query.lower().split())
         relevant_paths = []
         
-        for path, node in self._hierarchy.items():
+        for path, node in self._corpus_nodes(corpus_path).items():
             if node.level == 1:  # File level
                 summary_words = set(node.summary.lower().split())
                 overlap = len(query_words & summary_words)
@@ -234,6 +237,21 @@ class HierarchicalSummarizer:
             })
         
         return results
+    
+    @staticmethod
+    def _covers(corpus_path: str, folder: str) -> bool:
+        """Whether _collect_files(corpus_path) looks into folder: hidden ones are skipped."""
+        root, inner = (os.path.join(os.path.abspath(p), "") for p in (corpus_path, folder))
+        return inner.startswith(root) and not any(
+            part.startswith(".") for part in inner[len(root):].split(os.sep)
+        )
+    
+    def _corpus_nodes(self, corpus_path: str) -> Dict[str, SummaryNode]:
+        """In-memory nodes of corpus_path; other corpora share the same map."""
+        return {
+            path: node for path, node in self._hierarchy.items()
+            if self._covers(corpus_path, os.path.dirname(path) if node.level == 1 else path)
+        }
     
     def _collect_files(self, corpus_path: str) -> List[str]:
         """Collect all indexable files in corpus."""
@@ -283,12 +301,12 @@ class HierarchicalSummarizer:
         except Exception:
             return None
     
-    def _build_folder_summary(self, folder: str, corpus_path: str) -> Optional[SummaryNode]:
+    def _build_folder_summary(self, folder: str, nodes: Dict[str, SummaryNode]) -> Optional[SummaryNode]:
         """Build summary for a folder from child summaries."""
         children = []
         child_summaries = []
         
-        for path, node in self._hierarchy.items():
+        for path, node in nodes.items():
             if node.level == 1 and os.path.dirname(path) == folder:
                 children.append(path)
                 child_summaries.append(node.summary[:200])
@@ -313,19 +331,19 @@ class HierarchicalSummarizer:
             },
         )
     
-    def _build_project_summary(self, corpus_path: str) -> Optional[SummaryNode]:
+    def _build_project_summary(self, corpus_path: str, nodes: Dict[str, SummaryNode]) -> Optional[SummaryNode]:
         """Build project-level summary from folder summaries."""
         folders = []
         folder_summaries = []
         
-        for path, node in self._hierarchy.items():
+        for path, node in nodes.items():
             if node.level == 2:
                 folders.append(path)
                 folder_summaries.append(node.summary[:100])
         
         # Also include direct file children
         files = []
-        for path, node in self._hierarchy.items():
+        for path, node in nodes.items():
             if node.level == 1 and os.path.dirname(path) == corpus_path:
                 files.append(path)
         
