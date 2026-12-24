@@ -212,6 +212,23 @@ def test_only_the_tools_own_timeout_counts_against_it(server, cut_by, failures):
     assert breaker.stats.failure_count - before == failures
 
 
+def test_a_timeout_the_tool_raised_itself_is_not_the_turns_limit(server):
+    async def first():
+        raise asyncio.TimeoutError("database is slow")
+
+    first.retry_policy = RetryPolicy(max_attempts=1)
+    results = []
+    for seconds in (None, 30):  # the same answer without and with a limit
+        agent = make(server, "native", tools=[first])
+        limit = turn_limit.run_deadline.set(seconds and time.monotonic() + seconds)
+        try:
+            results.append(asyncio.run(agent.execute_tool_async("first", {})))
+        finally:
+            turn_limit.run_deadline.reset(limit)
+    assert "database is slow" in results[0]["error"]
+    assert results[1] == results[0]
+
+
 # One outcome on the native route, wherever the stop lands.
 
 @pytest.mark.parametrize("how", ["limit", "cancel"])

@@ -2620,12 +2620,23 @@ Write the complete compiled report:"""
                 # coroutine from hanging forever, which is the actual defect.
                 tool_timeout = tool_limit(getattr(self, '_tool_timeout', None))
                 if tool_timeout and tool_timeout > 0:
+                    own_timeout = []  # a TimeoutError the tool raised is its error, not this limit
+
+                    async def _invoke_limited():
+                        try:
+                            return await _invoke_guarded()
+                        except asyncio.TimeoutError as error:
+                            own_timeout.append(error)
+                            raise
+
                     try:
-                        result = await asyncio.wait_for(_invoke_guarded(), timeout=tool_timeout)
+                        result = await asyncio.wait_for(_invoke_limited(), timeout=tool_timeout)
                     except _CircuitBreakerException as cbe:
                         logger.warning(f"Tool '{function_name}' circuit breaker open: {cbe}")
                         return _circuit_open_result()
                     except asyncio.TimeoutError:
+                        if own_timeout:
+                            raise
                         logger.warning(f"Tool {function_name} timed out after {tool_timeout}s")
                         # Mark as non-retryable: asyncio.wait_for cannot cancel a sync
                         # tool already running in the executor, so retrying would launch
