@@ -4,7 +4,7 @@
 
 import { randomUUID } from '../utils/uuid';
 import { Loop, type LoopConfig } from './loop';
-import { effectiveWorkers, forkContext, mergeForks, runPool } from './loop-scope';
+import { chatInScope, effectiveWorkers, forkContext, mergeForks, runPool } from './loop-scope';
 import { Repeat } from './repeat';
 import {
   If, Parallel, Route, Include,
@@ -724,8 +724,8 @@ export class AgentFlow<TInput = any, TOutput = any> {
       const agent = step as AgentLikeStep;
       return new Task({
         name: agent.name || `agent_${index + 1}`,
-        execute: async (input: any) =>
-          agent.chat(typeof input === 'string' ? input : JSON.stringify(input)),
+        execute: async (input: any, context) =>
+          chatInScope(agent, typeof input === 'string' ? input : JSON.stringify(input), context),
       });
     }
 

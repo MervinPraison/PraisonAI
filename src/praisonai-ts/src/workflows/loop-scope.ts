@@ -6,8 +6,27 @@
  * context when all are done, in item order (Python: `_isolate_scope`).
  */
 
+import { supportsRunScope, withRunScope } from '../agent/run-scope';
 import { DEFAULT_MAX_PARALLEL_WORKERS } from './patterns';
 import type { WorkflowContext } from './index';
+
+/** The conversation each agent has had inside one fork. */
+const conversations = new WeakMap<WorkflowContext, Map<object, any[]>>();
+
+/**
+ * One agent turn of a step. Inside a fork the agent continues that fork's
+ * conversation, so items running at the same time do not read each other
+ * (Python: `Agent._fork_history`).
+ */
+export async function chatInScope(agent: any, prompt: string, context: WorkflowContext): Promise<any> {
+  const forked = conversations.get(context);
+  if (!forked || !supportsRunScope(agent)) return agent.chat(prompt);
+  let history = forked.get(agent);
+  if (!history) forked.set(agent, (history = agent.getHistory() as any[]));
+  const response = await agent.chat(prompt, undefined, undefined, withRunScope(undefined, { history: [...history] }));
+  history.push({ role: 'user', content: prompt }, { role: 'assistant', content: response });
+  return response;
+}
 
 /**
  * A context of its own for one iteration or branch. The copy is one level deep:
@@ -16,13 +35,16 @@ import type { WorkflowContext } from './index';
 export function forkContext(parent: WorkflowContext): WorkflowContext {
   const stepResults = new Map(parent.stepResults);
   const metadata = { ...parent.metadata };
-  return {
+  const fork: WorkflowContext = {
     ...parent,
     stepResults,
     metadata,
     get: <T = any>(stepName: string) => stepResults.get(stepName)?.output as T | undefined,
     set: (key: string, value: any) => { metadata[key] = value; },
   };
+  const inherited = [...(conversations.get(parent) ?? [])];
+  conversations.set(fork, new Map(inherited.map(([agent, history]) => [agent, [...history]])));
+  return fork;
 }
 
 /**

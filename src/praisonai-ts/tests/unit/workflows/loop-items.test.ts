@@ -125,6 +125,21 @@ describe('loop()', () => {
     expect(seen).toEqual(['First article 1 of 3', 'Second article 2 of 3', 'Third article 3 of 3']);
   });
 
+  it('an agent used for two steps continues the conversation of its own item', async () => {
+    const agent = new Agent({ name: 'A', instructions: 'A', llm: 'gpt-4o-mini', verbose: false, stream: false });
+    await agent.chat('before');
+    const flow = new AgentFlow('flow').addStep(new Loop([agent, agent], { over: 'items', parallel: true }));
+    await flow.run('go', { variables: { items } });
+    const second = server.seen.slice(1).filter((request) => request.prompt.startsWith('summary of'));
+    expect(second).toHaveLength(3);
+    for (const request of second) {
+      const item = request.prompt.slice(-1);
+      const turns = JSON.parse(request.all).filter((m: any) => m.role === 'user').map((m: any) => m.content);
+      expect(turns).toEqual(['before', item, `summary of ${item}`]);
+    }
+    expect(agent.getHistory()).toHaveLength(2);
+  });
+
   it('still repeats a function until its condition says stop', async () => {
     const numbers: number[] = await loop(async (i) => i * 2, (result, i) => result < 4 && i < 9);
     expect(numbers).toEqual([0, 2, 4]);

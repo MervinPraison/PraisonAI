@@ -26,7 +26,7 @@
  */
 
 import { randomUUID } from '../utils/uuid';
-import { effectiveWorkers, forkContext, mergeForks, runPool } from './loop-scope';
+import { chatInScope, effectiveWorkers, forkContext, mergeForks, runPool } from './loop-scope';
 import type { WorkflowContext } from './index';
 
 /**
@@ -191,7 +191,7 @@ export class Loop<TStep = any, TItem = any, TOutput = string> {
             const prompt = typeof item === 'string'
                 ? item
                 : JSON.stringify(item);
-            return await (this.step as any).chat(prompt);
+            return await chatInScope(this.step, prompt, context);
         }
 
         // If step has an execute method (Task-like)
