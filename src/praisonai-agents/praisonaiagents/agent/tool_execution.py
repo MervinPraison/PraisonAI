@@ -3087,6 +3087,13 @@ class ToolExecutionMixin:
                 else:
                     return ApprovalDecision(approved=True, reason="Not a dangerous tool")
         else:
+            if not manager_forces_approval and not mcp_risk and self._user_rules_allow(tool_name, tool_args):
+                decision = ApprovalDecision(approved=True, reason="Allowed by a permission rule")
+                if is_async:
+                    async def _allowed():
+                        return decision
+                    return _allowed()
+                return decision
             # No approval backend configured. An explicit PermissionManager
             # ``ask`` rule must still gate the call. Rather than mutating shared
             # registry state (which leaked onto other agents when this agent had
@@ -3103,10 +3110,12 @@ class ToolExecutionMixin:
             interactive = (not manager_forces_approval or read_tool_paths(tool_name) is None
                            or self._doom_loop_interactive())
             console = {}
-            if (manager_forces_approval and interactive
-                    and get_approval_registry()._configured_backend(getattr(self, "name", None)) is None
-                    and getattr(self._permission_manager, "host_rule_asks", lambda *_: False)(
-                        tool_name, getattr(self, "name", None)) is True):
+            # Nor does a prompt wait on a silent stdin where the user gave rules, unless
+            # a rule set in Python code asks.
+            if (interactive and get_approval_registry()._configured_backend(getattr(self, "name", None)) is None
+                    and (getattr(self._permission_manager, "host_rule_asks", lambda *_: False)(
+                        tool_name, getattr(self, "name", None)) is True if manager_forces_approval
+                        else self._manager_with_user_rules() is not None)):
                 from ..approval.backends import ConsoleBackend
                 console = {"backend": ConsoleBackend(ready_answers_only=True)}
             # Pass the per-instance scope id as ``scope_id`` too, so the
@@ -3140,6 +3149,48 @@ class ToolExecutionMixin:
                     **console,
                     **({} if sticky else {"sticky": False}),
                 )
+
+    def _manager_with_user_rules(self):
+        """The ``PermissionManager``, if the user gave this process rules, else ``None``."""
+        from ..permissions import PermissionManager
+        manager = getattr(self, "_permission_manager", None)
+        return manager if isinstance(manager, PermissionManager) and manager._user_rules else None
+
+    def _user_rules_allow(self, tool_name, tool_args) -> bool:
+        """Whether the user's rules allow this call, and no other rule asks about it.
+
+        A rule on the arguments decides before one on the tool's name, which covers
+        what no other rule matches: each part of a command, but no secret file and no
+        path outside the workspace. One-time approvals are not used up.
+        """
+        manager = self._manager_with_user_rules()
+        if manager is None:
+            return False
+        from ..approval.utils import build_permission_target, target_prefixes
+        from ..permissions import PermissionAction, PermissionRule
+        agent = getattr(self, "name", None)
+
+        def allows(rules, target) -> bool:
+            aside = ()
+            if rules.resolve_tool_action(tool_name, agent, consume=False) == PermissionAction.ALLOW:
+                aside = rules._defaults(tool_name, agent, False)
+                rules._user_rules = rules._user_rules + [
+                    PermissionRule(pattern=f"{kind}*", action=PermissionAction.ALLOW)
+                    for kind in (*target_prefixes(tool_name), "write:", f"tool:{tool_name}")]
+            with rules._set_aside(aside):
+                return rules._preview(target, agent).action == PermissionAction.ALLOW
+
+        try:
+            # Argument names as dispatch reads them.
+            target = build_permission_target(tool_name, {
+                str(k).strip().rstrip("=").strip().lower(): v for k, v in (tool_args or {}).items()})
+            with manager._lock:
+                everything = copy.copy(manager)
+                everything._approvals = list(manager._approvals)
+                return allows(manager.user_rules_only(), target) and allows(everything, target)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Permission check failed for %s, asking for approval: %s", tool_name, e)
+            return False
 
     def _doom_loop_approved(self, function_name, arguments, verdict) -> bool:
         """Resolve a critical loop verdict through the unified approval pipeline.
@@ -3427,8 +3478,8 @@ class ToolExecutionMixin:
         from ..permissions import PermissionAction, PermissionManager
         restricting = (PermissionAction.DENY, PermissionAction.ASK)
         try:
-            # A manager of another type may have no lock.
-            with getattr(manager, "_lock", None) or contextlib.nullcontext():
+            # Another type of manager looks after its own lock, if it has one.
+            with manager._lock if isinstance(manager, PermissionManager) else contextlib.nullcontext():
                 # For a read, the check of its paths below uses up one-time approvals.
                 is_read = arguments is not None and self._read_call(
                     "resolve_read_action", function_name, arguments) is not None

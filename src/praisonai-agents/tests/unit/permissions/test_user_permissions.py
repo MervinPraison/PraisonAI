@@ -565,3 +565,149 @@ def test_many_rules_are_matched_once_per_name(source, monkeypatch):
     monkeypatch.setattr(PermissionRule, "matches", lambda self, target: matched.append(target) or matches(self, target))
     assert not agent._permission_manager.is_call_denied(["my_tool"])
     assert len(matched) == 400  # ``my_tool`` and ``tool:my_tool``
+
+
+    assert _bind_call_args(tool, ("ls",), {"cwd": None, "timeout": 30}) == {"command": "ls"}
+    assert _bind_call_args(tool, ("ls",), {"timeout": 31, "background": 0}) == {
+        "command": "ls", "timeout": 31, "background": 0}
+
+
+@pytest.fixture
+def no_answer(monkeypatch):
+    with open(os.devnull) as stdin:
+        monkeypatch.setattr("sys.stdin", stdin)
+        yield
+
+
+def _decide(agent, call, is_async):
+    import asyncio
+
+    decision = agent._resolve_approval_decision(*call, is_async=is_async)
+    return (asyncio.run(decision) if is_async else decision).approved
+
+
+SPLIT = ("write_file", {"filepath": "out.txt", "filepath=": "src/a", "content": "x"})
+EXPANDS = ("execute_command", {"command": "git ${X}status"})
+NESTED = ("execute_command", {"command": "git $(rm x)"})
+REDIRECT = ("execute_command", {"command": "git status > /etc/x"})
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("rules, own, call, expected", [
+    ({"write:*": "allow"}, {}, WRITE, True),
+    ({"write_file": "allow"}, {}, WRITE, True),
+    ({"tool:write_file": "allow"}, {}, WRITE, True),
+    ({"*": "allow"}, {}, WRITE, True),
+    ({"write:out*": "allow", "*": "ask"}, {}, WRITE, True),
+    ({"write_file": "allow", "*": "ask"}, {}, WRITE, True),
+    ({"write:src/*": "allow"}, {}, WRITE, False),
+    ({"write:out*": "allow"}, {}, SPLIT, False),
+    ({"write_file": "allow", "write:out*": "ask"}, {}, WRITE, False),
+    ({"bash:*": "allow"}, {}, WRITE, False),
+    ({"bash:git *": "allow"}, {}, STATUS, True),
+    ({"bash:git *": "allow"}, {}, STATUS_RM, False),
+    ({"bash:git *": "allow"}, {}, NESTED, False),
+    ({"bash:git *": "allow"}, {}, REDIRECT, False),
+    ({"bash:*": "allow"}, {}, EXPANDS, False),
+    ({"execute_command": "allow"}, {}, STATUS_RM, True),
+    ({"execute_command": "allow", "bash:rm *": "ask", "*": "ask"}, {}, STATUS_RM, False),
+    ({"write:*": "allow"}, {"write:out*": "ask"}, WRITE, False),
+    ({"write_file": "allow"}, {"write:out*": "ask"}, WRITE, False),
+    ({"write:*": "allow"}, {"write_file": "ask"}, WRITE, False),
+    ({"execute_command": "allow"}, {"bash:rm *": "ask"}, STATUS_RM, False),
+    ({"read:x": "deny"}, {"write:*": "allow"}, WRITE, False),  # only the user's rules answer
+    ({}, {"write:*": "allow"}, WRITE, False),
+    ({"write:*": {"action": "allow", "agent_name": "a"}}, {}, WRITE, True),
+    ({"write:*": {"action": "allow", "agent_name": "b"}}, {}, WRITE, False),
+])
+def test_a_user_allow_answers_the_default_approval(rules, own, call, expected, is_async, no_answer):
+    set_user_permissions(rules)
+    agent = Agent(name="a", instructions="i", approval={"permissions": own} if own else None)
+    agent._approval_backend = None
+    assert _decide(agent, call, is_async) is expected
+
+
+def test_a_name_rule_leaves_paths_outside_the_workspace_and_secrets_open(tmp_path, no_answer):
+    from praisonaiagents.approval import add_approval_requirement, remove_approval_requirement
+
+    set_user_permissions({"write_file": "allow", "read_file": "allow"})
+    agent = Agent(name="a", instructions="i")
+    agent._approval_backend = None
+    agent._permission_manager.workspace_root = str(tmp_path)
+    assert _decide(agent, WRITE, False)
+    assert not _decide(agent, ("write_file", {"filepath": "/elsewhere/x", "content": "x"}), False)
+    add_approval_requirement("read_file", "high")
+    try:
+        assert _decide(agent, READ, False)
+        assert not _decide(agent, ("read_file", {"filepath": ".env"}), False)
+    finally:
+        remove_approval_requirement("read_file")
+
+
+def test_a_user_allow_keeps_one_time_approvals(no_answer):
+    set_user_permissions({"write:*": "allow"})
+    agent = Agent(name="a", instructions="i")
+    manager = agent._permission_manager
+    manager.approve("write:out.txt", True, scope="once")
+    before = list(manager._approvals), list(manager._user_rules)
+    assert agent._user_rules_allow(*WRITE)
+    assert before == (manager._approvals, manager._user_rules)
+
+
+def test_a_user_allow_covers_a_tool_that_asks_itself(no_answer):
+    import asyncio
+
+    from praisonaiagents.approval import remove_approval_requirement, require_approval
+
+    @require_approval(risk_level="high")
+    def deploy(name: str) -> str:
+        """Deploy."""
+        return f"RAN {name}"
+
+    try:
+        set_user_permissions({"deploy": "allow"})
+        agent = Agent(name="a", instructions="i", tools=[deploy])
+        agent._approval_backend = None
+
+        async def together():
+            return await asyncio.gather(
+                *(agent.execute_tool_async("deploy", {"name": str(i)}) for i in range(3)))
+
+        assert agent.execute_tool("deploy", {"name": "x"}) == "RAN x"
+        assert all(str(r).startswith("RAN") for r in asyncio.run(together()))
+    finally:
+        remove_approval_requirement("deploy")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a pipe cannot be polled on Windows")
+@pytest.mark.parametrize("is_async", [False, True])
+def test_the_default_approval_does_not_wait_on_a_silent_pipe_next_to_user_rules(is_async, pipe):
+    import time
+
+    set_user_permissions({"read:*.txt": "deny"})
+    agent = Agent(name="a", instructions="i")
+    agent._approval_backend = None
+    started = time.monotonic()
+    assert not _decide(agent, WRITE, is_async)
+    assert time.monotonic() - started < 10
+
+
+def test_another_manager_type_keeps_its_own_lock():
+    import threading
+
+    class Locked:
+        _lock = threading.Lock()
+
+        def is_denied(self, name, agent=None):
+            return False
+
+        def resolve_tool_action(self, name, agent=None):
+            with self._lock:
+                return PermissionAction.ASK
+
+    agent, found = Agent(name="a", instructions="i"), []
+    agent._permission_manager = Locked()
+    thread = threading.Thread(target=lambda: found.append(agent._permission_manager_restriction("lookup")), daemon=True)
+    thread.start()
+    thread.join(10)
+    assert found == [PermissionAction.ASK]
