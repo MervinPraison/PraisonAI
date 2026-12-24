@@ -230,6 +230,11 @@ export async function transcribe(options: TranscribeOptions): Promise<Transcribe
   }
 }
 
+/** `gpt-transcribe` takes a list of languages in place of the single `language` field. */
+export function transcriptionLanguageField(model: string): string {
+  return model.startsWith('gpt-transcribe') ? 'languages[]' : 'language';
+}
+
 async function transcribeOpenAI(model: string, options: TranscribeOptions): Promise<TranscribeResult> {
   const apiKey = process.env.OPENAI_API_KEY;
   if (!apiKey) {
@@ -254,8 +259,9 @@ async function transcribeOpenAI(model: string, options: TranscribeOptions): Prom
 
   const formData = new FormData();
   formData.append('file', new Blob([audioData.buffer as ArrayBuffer]), 'audio.mp3');
-  formData.append('model', model || 'gpt-transcribe');
-  if (options.language) formData.append('language', options.language);
+  const sttModel = model || 'gpt-transcribe';
+  formData.append('model', sttModel);
+  if (options.language) formData.append(transcriptionLanguageField(sttModel), options.language);
   if (options.prompt) formData.append('prompt', options.prompt);
   if (options.temperature) formData.append('temperature', String(options.temperature));
   formData.append('response_format', options.format === 'verbose_json' ? 'verbose_json' : 'json');

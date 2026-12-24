@@ -283,7 +283,7 @@ def bot_telegram(
     tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/tts-1)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
-    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/whisper-1)"),
+    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
     stream: bool = typer.Option(False, "--stream", help="Enable progressive streaming responses (edit messages live)"),
     stream_edit_interval: int = typer.Option(700, "--stream-edit-interval", help="Minimum interval between message edits in milliseconds"),
     group_policy: str = typer.Option("mention_only", "--group-policy", help="Group behavior: respond_all, mention_only, command_only"),
@@ -364,7 +364,7 @@ def bot_discord(
     tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/tts-1)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
-    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/whisper-1)"),
+    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
     group_policy: str = typer.Option("mention_only", "--group-policy", help="Group behavior: respond_all, mention_only, command_only"),
     allow_silence: bool = typer.Option(False, "--allow-silence", help="Allow agent to return NO_REPLY to stay silent"),
     silence_token: Optional[str] = typer.Option(None, "--silence-token", help="Custom silence token (default: NO_REPLY)"),
@@ -442,7 +442,7 @@ def bot_slack(
     tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/tts-1)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
-    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/whisper-1)"),
+    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
 ):
     """Start a Slack bot with full agent capabilities.
     
@@ -518,7 +518,7 @@ def bot_whatsapp(
     tts_model: Optional[str] = typer.Option(None, "--tts-model", help="TTS model (default: openai/tts-1)"),
     auto_tts: bool = typer.Option(False, "--auto-tts", help="Auto-convert all responses to speech"),
     stt: bool = typer.Option(False, "--stt", help="Enable STT tool for speech-to-text"),
-    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/whisper-1)"),
+    stt_model: Optional[str] = typer.Option(None, "--stt-model", help="STT model (default: openai/gpt-transcribe)"),
     respond_to: Optional[List[str]] = typer.Option(None, "--respond-to", help="Phone numbers the bot responds to (besides self). Repeat or comma-separate."),
     respond_to_groups: Optional[List[str]] = typer.Option(None, "--respond-to-groups", help="Group JIDs the bot responds in. Repeat or comma-separate."),
     respond_to_all: bool = typer.Option(False, "--respond-to-all", help="Respond to ALL messages (default: self-only)"),

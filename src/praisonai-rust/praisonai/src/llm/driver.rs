@@ -69,6 +69,9 @@ pub(super) trait Wire: Send + Sync + 'static {
 
 /// Builds up a reply from stream events.
 pub(super) trait StreamReader: Send + 'static {
+    /// Names of events that say nothing new and are not even parsed.
+    const IGNORED: &'static [&'static str] = &[];
+
     /// `may_be_empty`: see [`Wire::read`].
     fn new(may_be_empty: bool) -> Self;
 
@@ -452,7 +455,7 @@ impl<S: StreamReader> EventReader<S> {
     }
 
     fn apply(&mut self, event: &SseEvent) -> Result<(), LlmFailure> {
-        if event.data.trim().is_empty() {
+        if event.data.trim().is_empty() || S::IGNORED.contains(&event.name.as_str()) {
             return Ok(());
         }
         let is_error = event.name == "error";

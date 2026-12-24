@@ -154,6 +154,26 @@ def test_hook_prepared_handler_inputs_change_cache_key(field):
     assert calls == ["first", "second"]
 
 
+def test_cached_handler_distinguishes_missing_previous_result_from_text():
+    previous = iter([None, "None", "None", None])
+    calls = []
+
+    def prepare(name, context):
+        context.previous_result = next(previous)
+
+    def handler(context):
+        calls.append(context.previous_result)
+        return "missing" if context.previous_result is None else "text"
+
+    flow = AgentFlow(
+        steps=[Task(name="inspect", handler=handler)], cache=True,
+        hooks={"on_step_start": prepare},
+    )
+    outputs = [flow.run("same", verbose=False)["output"] for _ in range(4)]
+    assert outputs == ["missing", "text", "text", "missing"]
+    assert calls == [None, "None"]
+
+
 def test_completion_result_distinguishes_skip_from_empty_handler_output():
     enabled = {"value": False}
     outcomes = []
