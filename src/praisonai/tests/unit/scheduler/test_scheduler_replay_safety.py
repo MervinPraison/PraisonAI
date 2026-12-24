@@ -1,6 +1,7 @@
 """Scheduler retries must not re-run a task that carries an effectful tool (Issue #6639)."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -144,3 +145,26 @@ def test_a_stopped_agent_is_not_run_again():
 
     asyncio.run(run())
     assert (agent.start.call_count, scheduler._failure_count) == (2, 1)
+
+
+@pytest.mark.parametrize("reason", ["timeout", "cancelled"])
+def test_an_autonomous_run_that_was_cut_is_one_failed_run(reason):
+    """Such a run returns a result with success=False instead of raising."""
+    async def astart(task):
+        ran.append(task)
+        return SimpleNamespace(success=False, completion_reason=reason, output="partial")
+
+    ran, delivered = [], []
+    agent = _agent(_tool("lookup"))
+    agent.astart = astart
+    assert _run_sync(agent)._failure_count == 1
+    assert len(ran) == 1
+
+    scheduler = AsyncAgentScheduler(agent, "task", on_success=delivered.append)
+
+    async def run():
+        with patch.object(scheduler, "_sleep_or_stop", side_effect=lambda _: asyncio.sleep(0, result=False)):
+            await scheduler._execute_with_retry(3)
+
+    asyncio.run(run())
+    assert (len(ran), scheduler._failure_count, scheduler._success_count, delivered) == (2, 1, 0, [])

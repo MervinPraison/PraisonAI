@@ -7,6 +7,14 @@ import inspect
 from typing import Any
 
 
+def _finished(result: Any) -> Any:
+    """Return ``result``, or raise if the agent reports a run that a limit or a cancel ended."""
+    reason = getattr(result, "completion_reason", None)
+    if getattr(result, "success", None) is False and reason in ("timeout", "cancelled", "interrupted"):
+        raise InterruptedError(f"Agent run ended early: {reason}")
+    return result
+
+
 async def adispatch_agent(agent: Any, task: str) -> Any:
     """Dispatch a task to an agent.
 
@@ -40,7 +48,7 @@ async def adispatch_agent(agent: Any, task: str) -> Any:
     astart = getattr(agent, "astart", None)
 
     if inspect.iscoroutinefunction(astart):
-        return await astart(task)
+        return _finished(await astart(task))
 
     # ---------------------------------------------------------------
     # Fall back to synchronous execution.
@@ -48,7 +56,7 @@ async def adispatch_agent(agent: Any, task: str) -> Any:
     start = getattr(agent, "start", None)
 
     if callable(start):
-        return await asyncio.to_thread(start, task)
+        return _finished(await asyncio.to_thread(start, task))
 
     raise AttributeError(
         f"{type(agent).__name__} must expose either an async 'astart(task)' "
