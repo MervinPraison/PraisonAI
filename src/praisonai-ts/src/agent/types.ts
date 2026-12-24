@@ -33,6 +33,7 @@ import {
 } from './engine/task-memory';
 import { buildKnowledgeContext, resolveTaskCache, resolveTaskHooks } from './engine/task-features';
 import type { ResponseCache, TaskHooks } from './engine/types';
+import { isTeamTask, registerTaskClass } from './team-tasks';
 
 /**
  * Result of running a task. Mirrors Python `praisonaiagents.output.models.TaskOutput`.
@@ -119,6 +120,8 @@ export interface TaskConfig {
     description?: string;
     /** Python parity: expected_output (Optional[str], default None → "Complete the task successfully"). */
     expected_output?: string;
+    /** The same as `expected_output`, which wins when both are given. */
+    expectedOutput?: string;
     /** Python parity: agent (Optional[Agent], default None). */
     agent?: any;  // Using any to avoid circular dependency
     /** TS alias for Python `context` / `depends_on`: the tasks whose results feed this one. */
@@ -253,7 +256,7 @@ export interface TaskConfig {
 const ENGINE_LEVEL_OPTIONS = unhonouredFor('Task.__init__') as ReadonlyArray<keyof TaskConfig>;
 
 function isTask(value: unknown): value is Task {
-    return value instanceof Task;
+    return value instanceof Task || isTeamTask(value);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -400,7 +403,7 @@ export class Task {
         this.description = description ?? '';
         this.action = config.action ?? description;
         this.name = config.name;
-        this.expected_output = config.expected_output ?? 'Complete the task successfully';
+        this.expected_output = config.expected_output ?? config.expectedOutput ?? 'Complete the task successfully';
         this.agent = config.agent || null;
 
         // context / dependsOn are the Python entry points; dependencies is the TS one.
@@ -899,6 +902,9 @@ export class Task {
         return `Task(name='${this.name ?? 'None'}', description='${this.description}', agent='${agentName}', status='${this.status}')`;
     }
 }
+
+// AgentTeam builds a Task from a plain task object without importing this file.
+registerTaskClass(Task);
 
 export interface TaskAgentConfig {
     name: string;

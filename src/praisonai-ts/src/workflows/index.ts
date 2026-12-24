@@ -1047,6 +1047,9 @@ function describeStep(step: unknown): string {
   if (step === null) return 'null';
   if (step === undefined) return 'undefined';
   if (typeof step === 'object') {
+    if (typeof (step as any).description === 'string' && 'expected_output' in step) {
+      return 'a Task without `execute` (run it with an AgentTeam, or use flow.agent(agent, description))';
+    }
     const ctor = (step as any).constructor?.name;
     return ctor && ctor !== 'Object' ? ctor : 'plain object without execute()/chat()';
   }

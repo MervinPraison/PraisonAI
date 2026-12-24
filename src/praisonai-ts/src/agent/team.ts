@@ -37,12 +37,13 @@ import {
   declaresRouting,
   decisionFrom,
   dependenciesFailed,
-  expandTask,
   indexByName,
   linkEntries,
   planRunSteps,
   startIndexOf,
+  type RunnerEntry,
 } from './team-runner';
+import { TeamTaskList, agentsOfTasks, type AgentTeamTaskInput, type PreparedTask, type TaskClass } from './team-tasks';
 import { cacheKey } from './engine/task-features';
 import type { PreviousOutput } from './engine/task-context';
 import type { RoutingContext } from './engine/task-routing';
@@ -91,13 +92,14 @@ const TEAM_OPTION_NOTES: Readonly<Record<string, string>> = {
  * Configuration for multi-agent orchestration
  */
 export interface AgentTeamConfig {
-  agents: Agent[];
+  /** The members. May be left out when the tasks name their own agents. */
+  agents?: Agent[];
   /**
    * Prompts to run, one per agent, or Task objects: a Task's `description` is
    * the prompt, its `expected_output` is appended, and its `agent` (when set)
-   * runs it. Python parity: tasks.
+   * runs it. A plain object with the same fields works too. Python parity: tasks.
    */
-  tasks?: (string | Task)[];
+  tasks?: AgentTeamTaskInput[];
   verbose?: boolean;
   pretty?: boolean;
   /** Python parity: process (default "sequential"). */
@@ -219,14 +221,12 @@ export type PraisonAIAgentsConfig = AgentTeamConfig;
 export type AgentsConfig = AgentTeamConfig;
 
 /** A task normalised for execution. */
-interface TeamTask {
+interface TeamTask extends RunnerEntry {
   name: string;
   prompt: string;
   agent?: Agent;
   /** Per-run options carried from a Task (tools, outputJson, outputPydantic). */
   options?: AgentChatOptions;
-  /** The originating Task, when one was given: its status and callbacks are honoured. */
-  task?: Task;
   /** Where this task is in its lifecycle. Tracked here so a plain-string task has one too. */
   status: TeamTaskStatus;
   /** The last answer this task produced. */
@@ -286,6 +286,8 @@ function resolveOutputPreset(output: unknown, surface: string): boolean | undefi
 export class AgentTeam {
   private agents: Agent[];
   private tasks: TeamTask[];
+  /** Turns the given tasks into Tasks and knows which Tasks they refer to. */
+  private readonly taskList: TeamTaskList;
   private verbose: boolean;
   private pretty: boolean;
   private process: AgentTeamProcess;
@@ -359,6 +361,8 @@ export class AgentTeam {
   private runVariables: Record<string, unknown> = {};
   /** Set when a handler returned `stopWorkflow`: the run ends after that task. */
   private stopRequested = false;
+  /** True once a run has finished, so the next one starts its Tasks afresh. */
+  private hasRun = false;
   /** The `content` the current run was started with, handed to task handlers. */
   private runContent?: string;
 
@@ -389,7 +393,11 @@ export class AgentTeam {
     // anyway (Python: resolve_placement(..., supports_run_on=False)).
     assertTeamPlacement(config.runOn, config.toolsRunOn);
 
-    this.agents = config.agents;
+    if (!config.agents && !config.tasks) {
+      throw new TypeError('AgentTeam needs `agents`, or `tasks` that name their agents.');
+    }
+    this.agents = config.agents ?? agentsOfTasks(config.tasks ?? []);
+    this.taskList = new TeamTaskList(this.agents, () => (require('./types') as { Task: TaskClass }).Task);
     this.name = config.name;
     this.variables = config.variables;
     this.managerLlm = config.managerLlm;
@@ -497,7 +505,7 @@ export class AgentTeam {
     // batching, routing and the results array all see the expanded list
     // (Python: Process._create_loop_subtasks / Workflows._run_step_loop).
     this.tasks = config.tasks
-      ? this.expandTasks(config.tasks).map((task, i) => this.normaliseTask(task, i))
+      ? this.taskList.prepare(config.tasks, { ...(this.variables ?? {}) }).map((task, i) => this.normaliseTask(task, i))
       : this.generateTasks();
 
     // The shared context starts from what the members are for, so a task that
@@ -545,23 +553,8 @@ export class AgentTeam {
   private defaultCompletionChecker = (_task: TeamTaskRef, agentOutput: string): boolean =>
     agentOutput.trim().length > 0;
 
-  /**
-   * Apply the engine's plan-time fan-out to every Task in the list: a task with
-   * an `inputFile` becomes one task per row, a task with `loopOver` becomes one
-   * task per item. Everything else passes through untouched.
-   */
-  private expandTasks(tasks: (string | Task)[]): (string | Task)[] {
-    const scope: Record<string, unknown> = { ...(this.variables ?? {}) };
-    const expanded: (string | Task)[] = [];
-    for (const task of tasks) {
-      if (typeof task === 'string') { expanded.push(task); continue; }
-      expanded.push(...expandTask(task, scope));
-    }
-    return expanded;
-  }
-
   /** Turn a prompt string or Task object into a TeamTask, applying `variables`. */
-  private normaliseTask(task: string | Task, index: number): TeamTask {
+  private normaliseTask({ task, source }: PreparedTask, index: number): TeamTask {
     if (typeof task === 'string') {
       return { name: `task_${index + 1}`, prompt: this.substituteVariables(task), status: 'not started' };
     }
@@ -591,6 +584,7 @@ export class AgentTeam {
       agent,
       options: Object.keys(options).length > 0 ? options : undefined,
       task,
+      source,
       status: 'not started',
     };
   }
@@ -622,9 +616,11 @@ export class AgentTeam {
    * cache consulted around the call, the engine's TaskOutput built from the
    * answer, and its memory written back.
    */
-  private async runTask(entry: TeamTask, agent: Agent, prompt: string, previousResult?: string): Promise<string> {
+  private async runTask(entry: TeamTask, agent: Agent | undefined, prompt: string, previousResult?: string): Promise<string> {
     const index = this.tasks.indexOf(entry);
     const task = entry.task;
+    // Only a task with a `handler` can get here without an agent.
+    const agentName = agent?.name ?? 'Agent';
 
     // `rerun`: a task that already completed is not executed again unless it
     // asked to be (engine `needsRun`; Python TaskExecutionConfig.rerun).
@@ -638,7 +634,7 @@ export class AgentTeam {
     // `skipOnFailure` / `onError`: a task whose dependency failed is failed with
     // it unless it opted into running degraded
     // (Python `Agents._should_continue_on_dep_failure`).
-    if (task && dependenciesFailed(task) && !task.continuesOnDependencyFailure()) {
+    if (task && dependenciesFailed(entry) && !task.continuesOnDependencyFailure()) {
       entry.status = 'failed';
       entry.result = '';
       task.markFailed();
@@ -709,7 +705,7 @@ export class AgentTeam {
 
     // `caching`: a repeat of the same agent + prompt is answered from the task's
     // own cache instead of the model.
-    const key = task?.cache ? cacheKey(agent.name, finalPrompt) : undefined;
+    const key = task?.cache ? cacheKey(agentName, finalPrompt) : undefined;
 
     let result = '';
     let completed = false;
@@ -732,7 +728,7 @@ export class AgentTeam {
       const attempts = Math.max(1, this.maxRetries);
       for (let attempt = 0; attempt < attempts; attempt++) {
         try {
-          result = await agent.start(finalPrompt, previousResult, undefined, undefined, undefined, options);
+          result = await agent!.start(finalPrompt, previousResult, undefined, undefined, undefined, options);
         } catch (error) {
           entry.status = 'failed';
           task?.markFailed();
@@ -759,7 +755,7 @@ export class AgentTeam {
     // a failed one.
     if (task) {
       try {
-        await task.storeInMemory(result, agent.name);
+        await task.storeInMemory(result, agentName);
       } catch (error) {
         entry.status = 'failed';
         task.markFailed();
@@ -770,8 +766,8 @@ export class AgentTeam {
     // `outputPydantic` / `outputConfig`: the engine builds the TaskOutput and
     // parses the structured payload the task asked for.
     const output: TaskOutput = task
-      ? task.buildOutput(result, agent.name)
-      : this.rawOutput(entry, result, agent.name);
+      ? task.buildOutput(result, agentName)
+      : this.rawOutput(entry, result, agentName);
 
     if (task) {
       if (completed) {
@@ -785,7 +781,7 @@ export class AgentTeam {
     if (this.sharedMemory && completed) await this.sharedMemory.remember(prompt, result, entry.name);
     if (this.contextManager) {
       this.contextManager.add(prompt, 'user', { metadata: { task: entry.name } });
-      if (result) this.contextManager.add(result, 'assistant', { metadata: { task: entry.name, agent: agent.name } });
+      if (result) this.contextManager.add(result, 'assistant', { metadata: { task: entry.name, agent: agentName } });
     }
 
     if (this.onTaskComplete) {
@@ -848,7 +844,7 @@ export class AgentTeam {
    * agent but carries an `agentConfig` gets one constructed from it, and the
    * constructed agent is assigned back onto the task.
    */
-  private agentFor(entry: TeamTask, index: number): Agent {
+  private agentFor(entry: TeamTask, index: number): Agent | undefined {
     const chosen = this.resolveAgentFor(entry, index);
     // A team-wide toolsRunOn is ONE place shared by EVERY member -- including
     // an agent that lives on a task or is built from `agentConfig`, which never
@@ -856,14 +852,14 @@ export class AgentTeam {
     // for an agent that already has a place (its own toolsRunOn or the one it
     // adopted earlier), so this both fills the gap and stays idempotent.
     if (this._sharedToolPlace) {
-      (chosen as any).adoptToolPlace?.(this._sharedToolPlace);
+      (chosen as any)?.adoptToolPlace?.(this._sharedToolPlace);
     }
     return chosen;
   }
 
-  private resolveAgentFor(entry: TeamTask, index: number): Agent {
+  private resolveAgentFor(entry: TeamTask, index: number): Agent | undefined {
     if (entry.assignedAgent) return entry.assignedAgent;
-    const fallback = entry.agent ?? this.agents[Math.min(index, this.agents.length - 1)];
+    const fallback: Agent | undefined = entry.agent ?? this.agents[Math.min(index, this.agents.length - 1)];
     if (!entry.task) return fallback;
     // `agentConfig`: resolveAgent returns the task's own agent when it has one,
     // builds one from `agentConfig` when it does not, and otherwise hands back
@@ -891,6 +887,9 @@ export class AgentTeam {
   ): Promise<string> {
     const entry = this.tasks[index];
     const agent = this.agentFor(entry, index);
+    if (!agent && !entry.task?.handler) {
+      throw new Error(`Task "${entry.name}" has no agent to run it. Set \`agent\` on the task, or pass \`agents\` to the team.`);
+    }
     await Logger.debug(`Running agent ${index + 1}: ${agent?.name}`);
     await Logger.debug(`Task: ${entry.prompt}`);
     const prompt = this.promptFor(entry, isFirst, content, previousResult, previousOutputs);
@@ -1109,6 +1108,14 @@ export class AgentTeam {
    */
   private resetTaskState(): void {
     for (const task of this.tasks) {
+      // The first run keeps what the caller set, such as a task already completed.
+      if (this.hasRun && task.task) {
+        task.task.status = 'not started';
+        task.task.result = null;
+        task.task.retryCount = 0;
+        task.task.validationFeedback = undefined;
+        task.task.nonFatalErrors = [];
+      }
       task.status = 'not started';
       task.result = undefined;
       task.assignedAgent = undefined;
@@ -1146,6 +1153,7 @@ export class AgentTeam {
     this.runVariables = {};
     this.stopRequested = false;
     linkEntries(this.tasks);
+    this.taskList.link(this.tasks);
 
     try {
       if (this.planningSettings.enabled) {
@@ -1197,6 +1205,7 @@ export class AgentTeam {
       // tasks so the next run re-plans from the originals (Python parity:
       // `_run_with_planning` -> `self.tasks = original_tasks`).
       this.tasks = savedTasks;
+      this.hasRun = true;
     }
   }
 
