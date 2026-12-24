@@ -9045,9 +9045,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 interrupt_fn = getattr(self, '_is_interrupted', lambda: False)
                 sleep_start = time.time()
                 while time.time() - sleep_start < delay:
-                    if interrupt_fn():
+                    if interrupt_fn() or (cancel_token is not None
+                                          and getattr(cancel_token, "is_set", lambda: False)()):
                         # Interruption is terminal - stop retrying
-                        raise RuntimeError("Agent interrupted during retry backoff")
+                        raise InterruptedError("Agent chat cancelled: " + (
+                            getattr(cancel_token, "reason", None) or "interrupted during retry backoff"))
                     time.sleep(min(0.2, delay - (time.time() - sleep_start)))
         
         # This should never be reached, but just in case
@@ -9240,7 +9242,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _tok is not None and getattr(_tok, "is_set", lambda: False)()
                     )
                 if not await interruptible_sleep(delay, interrupt_fn=interrupt_fn):
-                    raise RuntimeError("Agent interrupted during retry backoff")
+                    raise InterruptedError("Agent chat cancelled: " + (
+                        getattr(cancel_token, "reason", None) or "interrupted during retry backoff"))
         
         # This should never be reached, but just in case
         raise RuntimeError("Async retry loop completed without returning or raising an exception")

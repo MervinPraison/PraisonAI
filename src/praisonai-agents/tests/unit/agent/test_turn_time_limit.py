@@ -24,7 +24,7 @@ MODES = ("chat", "achat", "stream")
 
 
 class Server:
-    """OpenAI-compatible server; ``mode`` is silent, error, drip, tools or ok."""
+    """OpenAI-compatible server; ``mode`` is silent, error, final, drip, tools or ok."""
 
     def __init__(self):
         self.mode, self.requests, self.release, self.gone = "ok", 0, threading.Event(), threading.Event()
@@ -44,17 +44,20 @@ class Server:
                 except OSError:
                     outer.gone.set()
 
-            def send(self, code, data, kind="application/json"):
+            def send(self, code, data, kind="application/json", **headers):
                 self.send_response(code)
                 self.send_header("Content-Type", kind)
+                for name, value in headers.items():
+                    self.send_header(name.replace("_", "-"), value)
                 self.end_headers()
                 self.wfile.write(data)
 
             def answer(self, mode, body):
                 if mode == "silent":
                     outer.release.wait(IGNORED)
-                if mode == "error":
-                    return self.send(500, b'{"error": {"message": "down", "type": "server_error"}}')
+                if mode in ("error", "final"):  # the openai SDK does not retry a final one: the agent waits
+                    return self.send(500, b'{"error": {"message": "down", "type": "server_error"}}',
+                                     **({"x_should_retry": "false"} if mode == "final" else {}))
                 if self.path.endswith("/responses"):
                     return self.send(200, json.dumps({
                         "id": "r", "object": "response", "created_at": 1, "status": "completed",
@@ -174,7 +177,7 @@ def assert_stopped(agent, server, out, elapsed, route, reason):
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("route", ROUTES)
-@pytest.mark.parametrize("fault", ["silent", "error"])
+@pytest.mark.parametrize("fault", ["silent", "error", "final"])
 def test_time_limit_holds_during_a_request_or_its_backoff(server, fault, route, mode):
     agent = make(server, route)
     agent.max_execution_time = LIMIT
@@ -183,12 +186,12 @@ def test_time_limit_holds_during_a_request_or_its_backoff(server, fault, route, 
     assert agent.last_stop_reason == "timeout"
     assert_stopped(agent, server, out, elapsed, route, "timeout")
     # A failed stream asks once more without streaming; that is no backoff.
-    assert server.requests - 1 <= (2 if (fault, mode) == ("error", "stream") else 1)
+    assert server.requests - 1 <= (2 if mode == "stream" and fault != "silent" else 1)
 
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("route", ROUTES)
-@pytest.mark.parametrize("fault", ["silent", "error"])
+@pytest.mark.parametrize("fault", ["silent", "error", "final"])
 def test_cancel_holds_during_a_request_or_its_backoff(server, fault, route, mode):
     agent = make(server, route)
     server.mode = fault
