@@ -23,7 +23,7 @@ async function runAgent(
   console.log(`[${agentId}] Starting task: "${task}"`);
   
   // Create backend with attribution context
-  const backend = createAISDKBackend('openai/gpt-4o-mini', {
+  const backend = createAISDKBackend('openai/gpt-6-luna', {
     timeout: 30000,
     attribution,
   });
@@ -36,7 +36,7 @@ async function runAgent(
       { role: 'user', content: task }
     ],
     temperature: 0.7,
-    maxTokens: 100,
+    maxTokens: 1000,
   });
 
   const duration = Date.now() - startTime;

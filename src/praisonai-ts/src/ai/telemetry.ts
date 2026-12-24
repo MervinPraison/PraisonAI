@@ -5,6 +5,9 @@
  * Optionally bridges to OpenTelemetry for production observability.
  */
 
+import type { OtelApi } from '../observability/adapters/opentelemetry';
+import type { TraceOptions } from '../observability/tracer';
+
 // ============================================================================
 // Types
 // ============================================================================
@@ -15,9 +18,12 @@
 export interface TelemetrySettings {
   /** Enable telemetry (default: false) */
   isEnabled?: boolean;
-  /** Record input data (default: true when enabled) */
+  /**
+   * Record input data. Default: true for AI SDK calls made through the helpers
+   * here. The spans of agent runs have no content unless you set this to true.
+   */
   recordInputs?: boolean;
-  /** Record output data (default: true when enabled) */
+  /** Record output data. Same default as `recordInputs`. */
   recordOutputs?: boolean;
   /** Function identifier for grouping telemetry */
   functionId?: string;
@@ -73,6 +79,17 @@ let globalTelemetrySettings: TelemetrySettings = {
 
 let otelTracer: Tracer | null = null;
 
+/** Records agent runs on `otelTracer`, or stops with `null`. Set by `initOpenTelemetry()`. */
+let traceRuns: ((options: TraceOptions | null) => void) | undefined;
+/** What the user asked to record, as opposed to the defaults above. */
+const contentChoice: TraceOptions = {};
+
+function applyToRuns({ recordInputs, recordOutputs }: TelemetrySettings = {}): void {
+  if (recordInputs !== undefined) contentChoice.recordInputs = recordInputs;
+  if (recordOutputs !== undefined) contentChoice.recordOutputs = recordOutputs;
+  traceRuns?.(globalTelemetrySettings.isEnabled ? { ...contentChoice } : null);
+}
+
 // ============================================================================
 // Configuration Functions
 // ============================================================================
@@ -94,6 +111,7 @@ export function configureTelemetry(settings: TelemetrySettings): void {
     ...globalTelemetrySettings,
     ...settings,
   };
+  applyToRuns(settings);
 }
 
 /**
@@ -112,6 +130,7 @@ export function enableTelemetry(options?: Omit<TelemetrySettings, 'isEnabled'>):
     ...options,
     isEnabled: true,
   };
+  applyToRuns(options);
 }
 
 /**
@@ -119,6 +138,7 @@ export function enableTelemetry(options?: Omit<TelemetrySettings, 'isEnabled'>):
  */
 export function disableTelemetry(): void {
   globalTelemetrySettings.isEnabled = false;
+  applyToRuns();
 }
 
 /**
@@ -133,7 +153,8 @@ export function isTelemetryEnabled(): boolean {
 // ============================================================================
 
 /**
- * Initialize OpenTelemetry integration.
+ * Initialize OpenTelemetry integration. While telemetry is also enabled, every
+ * agent, team and workflow run makes spans on the tracer.
  * 
  * @example
  * ```typescript
@@ -143,6 +164,7 @@ export function isTelemetryEnabled(): boolean {
  *   tracer: trace.getTracer('praisonai'),
  *   serviceName: 'my-ai-app'
  * });
+ * enableAITelemetry();
  * ```
  */
 export async function initOpenTelemetry(options?: {
@@ -153,7 +175,7 @@ export async function initOpenTelemetry(options?: {
   if (options?.tracer) {
     otelTracer = options.tracer;
     globalTelemetrySettings.tracer = options.tracer;
-    return;
+    return connectRuns(options.tracer);
   }
 
   // Try to auto-initialize OpenTelemetry
@@ -161,6 +183,7 @@ export async function initOpenTelemetry(options?: {
     const otelApi = await import('@opentelemetry/api');
     otelTracer = otelApi.trace.getTracer(options?.serviceName || 'praisonai') as unknown as Tracer;
     globalTelemetrySettings.tracer = otelTracer || undefined;
+    await connectRuns(otelTracer, otelApi);
   } catch {
     console.warn(
       '⚠️  @opentelemetry/api not installed. Install with:\n' +
@@ -168,6 +191,17 @@ export async function initOpenTelemetry(options?: {
       '   or: pnpm add @opentelemetry/api @opentelemetry/sdk-node'
     );
   }
+}
+
+async function connectRuns(tracer: Tracer, api?: OtelApi): Promise<void> {
+  const [{ openTelemetryTarget }, { setTraceTarget }, loaded] = await Promise.all([
+    import('../observability/adapters/opentelemetry'),
+    import('../observability/tracer'),
+    api ?? import('@opentelemetry/api').catch(() => undefined),
+  ]);
+  const target = openTelemetryTarget(tracer, loaded);
+  traceRuns = (options) => setTraceTarget('opentelemetry', options && target, options ?? {});
+  applyToRuns();
 }
 
 /**
@@ -187,7 +221,7 @@ export function getTracer(): Tracer | null {
  * @example
  * ```typescript
  * const span = createAISpan('generateText', {
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   provider: 'openai'
  * });
  * 

@@ -394,6 +394,7 @@ def test_a_team_takes_an_agent_that_is_not_the_chat_agent():
     class Member:
         """A custom agent that takes no other attributes."""
         __slots__ = ("name", "user_id")
+        _user_named = property(lambda self: True)
 
         def __init__(self):
             self.name = "custom"
@@ -403,7 +404,7 @@ def test_a_team_takes_an_agent_that_is_not_the_chat_agent():
         assert agent.user_id == "praison"
 
 
-@pytest.mark.parametrize("team_user", [None, "bob"])
+@pytest.mark.parametrize("team_user", [None, "bob", "praison"])
 @pytest.mark.parametrize("user,searched", [(None, True), ("alice", False), ("praison", False)])
 def test_a_team_keeps_the_user_scope_that_an_agent_or_the_team_asked_for(stub, user, searched, team_user):
     from praisonaiagents import AgentTeam, Task
@@ -419,6 +420,10 @@ def test_a_team_keeps_the_user_scope_that_an_agent_or_the_team_asked_for(stub, u
     assert agent.user_id == (team_user or "praison")
     assert _ask(agent, "chat", "where is the office?") == "hello"
     assert bool(knowledge.queries) == (searched and not team_user)
+    # A later team that names no user leaves the choice to the agent again.
+    AgentTeam(agents=[agent], tasks=[Task(description="answer", agent=agent)])
+    assert _ask(agent, "chat", "where is the garage?") == "hello"
+    assert ("where is the garage?" in knowledge.queries) == searched
 
 
 @pytest.mark.parametrize("mode,route", _cells())

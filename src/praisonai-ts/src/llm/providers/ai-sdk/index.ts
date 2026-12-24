@@ -97,6 +97,7 @@ import {
   createAISDKBackend as createAISDKBackendImpl,
 } from './backend';
 import { registerCustomProvider } from './provider-map';
+import { importAISDK } from './import-ai';
 
 /**
  * Get the AISDKBackend class
@@ -114,7 +115,7 @@ export function getAISDKBackendClass(): typeof AISDKBackendClass {
  * 
  * @example
  * ```typescript
- * const backend = createAISDKBackend('openai/gpt-4o');
+ * const backend = createAISDKBackend('openai/gpt-6-luna');
  * const backend = createAISDKBackend('anthropic/claude-3-5-sonnet');
  * const backend = createAISDKBackend('google/gemini-2.0-flash');
  * ```
@@ -165,9 +166,7 @@ export function registerAISDKProviders(
  */
 export async function isAISDKAvailable(): Promise<boolean> {
   try {
-    // Use variable to prevent TypeScript from resolving at compile time
-    const moduleName = 'ai';
-    await import(moduleName);
+    await importAISDK();
     return true;
   } catch {
     return false;

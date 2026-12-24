@@ -15,7 +15,7 @@
 import { createAISDKBackend, validateProviderApiKey } from '../../src/llm/providers/ai-sdk';
 
 const PROVIDERS = [
-  { id: 'openai', model: 'gpt-4o-mini' },
+  { id: 'openai', model: 'gpt-6-luna' },
   { id: 'anthropic', model: 'claude-3-haiku-20240307' },
   { id: 'google', model: 'gemini-1.5-flash' },
 ];
@@ -50,7 +50,7 @@ async function main() {
           { role: 'user', content: prompt }
         ],
         temperature: 0,
-        maxTokens: 10,
+        maxTokens: 1000,
       });
       const duration = Date.now() - startTime;
 

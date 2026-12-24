@@ -4,7 +4,8 @@
  * Provides embed and embedMany functions for text embeddings.
  */
 
-import { requireAISDK } from './load-ai-sdk';
+import { loadOpenAIProvider, requireAISDK } from './load-ai-sdk';
+import { checkModelRequest } from '../model-harness/guard';
 
 export interface EmbedOptions {
   /** Model to use (e.g., 'text-embedding-3-small', 'openai/text-embedding-3-large') */
@@ -54,6 +55,7 @@ export interface EmbedManyResult {
  * Resolve model string to AI SDK embedding model instance
  */
 async function resolveEmbeddingModel(modelString: string) {
+  checkModelRequest(modelString);
   let provider = 'openai';
   let modelId = modelString;
   
@@ -71,14 +73,12 @@ async function resolveEmbeddingModel(modelString: string) {
   try {
     switch (provider) {
       case 'openai':
-        providerModule = await import('@ai-sdk/openai');
-        return providerModule.openai.embedding(modelId);
+        return (await loadOpenAIProvider()).embedding(modelId);
       case 'google':
         providerModule = await import('@ai-sdk/google');
         return providerModule.google.embedding(modelId);
       default:
-        providerModule = await import('@ai-sdk/openai');
-        return providerModule.openai.embedding(modelId);
+        return (await loadOpenAIProvider()).embedding(modelId);
     }
   } catch (error: any) {
     throw new Error(`Failed to load embedding provider '${provider}': ${error.message}`);

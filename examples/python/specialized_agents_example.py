@@ -13,7 +13,7 @@ def example_tts():
     """Text-to-Speech example using AudioAgent."""
     from praisonaiagents import AudioAgent
     
-    agent = AudioAgent(llm="openai/tts-1")
+    agent = AudioAgent(llm="openai/gpt-audio-1.5")
     agent.speech("Hello, welcome to PraisonAI!", output="hello.mp3")
     print("Generated: hello.mp3")
 
@@ -22,7 +22,7 @@ def example_stt():
     """Speech-to-Text example using AudioAgent."""
     from praisonaiagents import AudioAgent
     
-    agent = AudioAgent(llm="openai/whisper-1")
+    agent = AudioAgent(llm="openai/gpt-transcribe")
     text = agent.transcribe("hello.mp3")
     print(f"Transcribed: {text}")
 
@@ -56,7 +56,7 @@ process: sequential
 agents:
   transcriber:
     agent: AudioAgent
-    llm: openai/whisper-1
+    llm: openai/gpt-transcribe
     role: Transcriber
     goal: Transcribe audio to text
   
@@ -108,7 +108,7 @@ process: sequential
 agents:
   transcriber:
     agent: AudioAgent
-    llm: openai/whisper-1
+    llm: openai/gpt-transcribe
     role: Transcriber
     goal: Transcribe audio
   

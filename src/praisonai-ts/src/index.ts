@@ -43,14 +43,18 @@
 
 // Agent - Single agent with instructions, tools, and optional persistence
 // AgentTeam is the primary class (Python parity), Agents/PraisonAIAgents are silent aliases
-export { Agent, AgentTeam, Agents, PraisonAIAgents, Router } from './agent';
+export { Agent, AgentTeam, AgentTeam as Team, Agents, PraisonAIAgents, Router } from './agent';
 export type { SimpleAgentConfig, AgentTeamConfig, PraisonAIAgentsConfig, SimpleRouterConfig, SimpleRouteConfig, AgentEvent, AgentStreamOptions, StopReason, AgentMessage } from './agent';
 export type {
   AgentChatOptions, AgentChatCallOptions, AgentExecuteTask, AgentTaskLike,
   AgentRetryConfig, AgentMemoryStore, AgentGuardrailFunction, AgentGuardrailEntry,
   AgentGuardrailInput, AgentHooksInput, AgentWebConfig, AgentTeamProcess, AgentTeamStartOptions,
-  AgentTeamStartDictOptions, AgentTeamStartOptionsInput, TaskCallback, TaskGuardrail, TaskOnError,
+  AgentTeamStartDictOptions, AgentTeamStartResultOptions, AgentTeamStartOptionsInput, AgentTeamRunOptions, AgentTeamStreamOptions,
+  TeamEvent, TeamEventSource, TeamResult, TeamTaskResult, TeamRunError, TaskCallback, TaskGuardrail, TaskOnError,
 } from './agent';
+export type { AgentPromptParts } from './agent/features/chat-options';
+export type { AgentCostSummary } from './agent/features/budget';
+export type { AISDKModelObject } from './llm/providers/ai-sdk/model-object-types';
 export { TASK_STATUS } from './agent';
 
 // Workflow - Step-based workflow execution
@@ -59,9 +63,9 @@ export {
   AgentFlow, Workflow, Pipeline, parallel, route, loop, repeat,
   // New: Python-parity Loop and Repeat classes
   Loop, loopPattern, Repeat, repeatPattern,
-  // Task class
-  Task,
 } from './workflows';
+// Task - `{ description, agent }` for an AgentTeam, `{ name, execute }` for an AgentFlow
+export { Task, type TeamTask } from './agent/public-task';
 export type {
   WorkflowContext, StepResult, TaskConfig,
   LoopConfig, LoopResult, RepeatConfig, RepeatResult, RepeatContext,
@@ -585,6 +589,7 @@ export {
   setObservabilityAdapter,
   getObservabilityAdapter,
   resetObservabilityAdapter,
+  type TraceOptions,
   trace,
 } from './observability';
 
@@ -753,6 +758,7 @@ export {
   createRouteHandler,
   createPagesHandler,
   type RouteHandlerConfig,
+  type RouteAgentSource,
   type UseChatConfig,
   // Agent loop
   createAgentLoop,
@@ -775,6 +781,7 @@ export {
   getToolsNeedingApproval,
   createApprovalResponse,
   toUIMessageStreamResponse,
+  type UIMessageStreamSource,
   pipeUIMessageStreamToResponse,
   type UIMessage,
   type UIMessagePart,
@@ -1145,7 +1152,9 @@ export {
   ScriptedModel, ScriptExhausted, allowModelRequests, noModelRequests,
   modelRequestsAllowed, ModelRequestBlocked,
 } from './model-harness';
-export type { HarnessProfileConfig, HarnessResolverProtocol, HarnessRegistryEntry } from './model-harness';
+export type {
+  HarnessProfileConfig, HarnessResolverProtocol, HarnessRegistryEntry, ScriptedReply, ScriptedToolCall,
+} from './model-harness';
 
 // ---- runtime ----
 export {
@@ -1269,3 +1278,9 @@ export {
 export { reviewTaskOutput, type ReviewOutcome, type ReviewableTask, type ReviewApprovalManager } from './agent/task-review';
 
 export * from './jobs';
+
+export type { AgentModelInput } from './agent/features/model-input';
+export type { AgentKnowledgeInput, AgentKnowledgeStore } from './agent/features/knowledge-input';
+export type { HandoffAgent } from './agent/handoff';
+export type { MCPConnectionOptions } from './tools/mcpHttpStreaming';
+export { ModelAnswerError } from './llm/answer-outcome';

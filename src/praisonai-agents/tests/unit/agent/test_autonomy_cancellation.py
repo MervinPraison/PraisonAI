@@ -140,14 +140,16 @@ def test_start_status_thread_is_daemon(monkeypatch):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             # Thread drops _target after run(); record it now.
-            created.append((getattr(kwargs.get("target"), "__name__", None), self))
+            # The target itself, or what a copied context runs.
+            called = (kwargs.get("target"), *kwargs.get("args", ()))
+            created.append(([getattr(c, "__name__", None) for c in called], self))
 
     monkeypatch.setattr(threading, "Thread", _Recording)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
     agent = Agent(name="d", instructions="hi", llm="gpt-4o-mini")
     monkeypatch.setattr(agent, "chat", lambda prompt, **kwargs: "ok")
     assert agent.start("hi", stream=False) == "ok"
-    chat_threads = [t for name, t in created if name == "run_chat"]
+    chat_threads = [t for names, t in created if "run_chat" in names]
     assert chat_threads, "verbose TTY path did not start the chat thread"
     assert all(t.daemon for t in chat_threads)
 

@@ -43,7 +43,7 @@ export interface CorsConfig {
  * 
  * const handler = createHttpHandler({
  *   handler: async (input) => {
- *     return await generateText({ model: 'gpt-4o', prompt: input.prompt });
+ *     return await generateText({ model: 'gpt-6-luna', prompt: input.prompt });
  *   }
  * });
  * 
@@ -121,7 +121,7 @@ export function createHttpHandler(config: ServerHandlerConfig): ServerHandler {
  * 
  * app.post('/api/chat', createExpressHandler({
  *   handler: async (input) => {
- *     return await streamText({ model: 'gpt-4o', messages: input.messages });
+ *     return await streamText({ model: 'gpt-6-luna', messages: input.messages });
  *   }
  * }));
  * ```
@@ -178,7 +178,7 @@ export function createExpressHandler(config: ServerHandlerConfig): (req: any, re
  * 
  * app.post('/api/chat', createHonoHandler({
  *   handler: async (input) => {
- *     return await streamText({ model: 'gpt-4o', messages: input.messages });
+ *     return await streamText({ model: 'gpt-6-luna', messages: input.messages });
  *   }
  * }));
  * ```
@@ -232,7 +232,7 @@ export function createHonoHandler(config: ServerHandlerConfig): (c: any) => Prom
  * 
  * fastify.post('/api/chat', createFastifyHandler({
  *   handler: async (input) => {
- *     return await streamText({ model: 'gpt-4o', messages: input.messages });
+ *     return await streamText({ model: 'gpt-6-luna', messages: input.messages });
  *   }
  * }));
  * ```
@@ -283,7 +283,7 @@ export function createFastifyHandler(config: ServerHandlerConfig): (request: any
  * export class ChatController {
  *   private handler = createNestHandler({
  *     handler: async (input) => {
- *       return await streamText({ model: 'gpt-4o', messages: input.messages });
+ *       return await streamText({ model: 'gpt-6-luna', messages: input.messages });
  *     }
  *   });
  * 

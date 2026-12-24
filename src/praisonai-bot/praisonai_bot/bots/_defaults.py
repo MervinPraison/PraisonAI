@@ -581,6 +581,7 @@ def _wire_shell_approval_backend(
     approval_mode = str(ch_cfg.get("approval_mode") or "channel").strip().lower()
     token = _channel_token(config, ch_cfg)
     approvers = allowed_approvers or None
+    from ._channel_access import bare_id
 
     if approval_mode == "gateway":
         try:
@@ -622,7 +623,7 @@ def _wire_shell_approval_backend(
     if channel_type == "slack":
         approval_channel = (
             ch_cfg.get("approval_channel")
-            or (getattr(config, "owner_user_id", None) if config else None)
+            or bare_id(getattr(config, "owner_user_id", None), channel_type)
             or os.environ.get("SLACK_APPROVAL_CHANNEL")
         )
         if approval_channel:
@@ -641,7 +642,7 @@ def _wire_shell_approval_backend(
     elif channel_type == "telegram":
         chat_id = (
             ch_cfg.get("approval_channel")
-            or (getattr(config, "owner_user_id", None) if config else None)
+            or bare_id(getattr(config, "owner_user_id", None), channel_type)
             or os.environ.get("TELEGRAM_CHAT_ID")
         )
         if chat_id:

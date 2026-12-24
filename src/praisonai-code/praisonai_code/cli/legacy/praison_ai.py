@@ -1716,9 +1716,8 @@ class PraisonAI:
             
             elif args.command == 'wizard':
                 # Wizard command - interactive project setup
-                from ..features.wizard import handle_wizard_command
-                exit_code = handle_wizard_command(unknown_args)
-                sys.exit(exit_code)
+                from ..features.wizard import OnboardingWizard
+                sys.exit(0 if OnboardingWizard().run() else 1)
             
             elif args.command == 'migrate':
                 # Migrate command - config migration between formats

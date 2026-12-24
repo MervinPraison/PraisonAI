@@ -6,9 +6,11 @@ settings. ``BotConfig`` has no field for ``blocklist``, ``admin_users`` and
 ``user_allowed_commands``; they travel in its ``metadata``.
 """
 
+import copy
 import inspect
 import logging
 import re
+from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Mapping
 
 logger = logging.getLogger(__name__)
@@ -22,6 +24,16 @@ _PHONE_PLATFORMS = ("whatsapp", "signal")
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _PREFIX = re.compile(r"^(?:whatsapp|signal):")
 _DEVICE_AND_SERVER = re.compile(r"(?<=\d)(?::\d+)?(?:@.*)?$")  # 1555[:12@s.whatsapp.net]
+# Text that names something else than a phone: ``@maria``, ``telegram:1``, ``${VAR}``.
+_NOT_A_PHONE = re.compile(r"@[^\d+(]|\$\{|(?!(?:whatsapp|signal|tel|uuid):)[a-z]+:")
+# Platforms where a username names one account, so ``blocklist`` can hold ``@name``.
+# Nobody is admitted by name: a username can pass to another person.
+_NAME_PLATFORMS = ("telegram", "discord")
+# What other user ids look like. A platform that is not here (a plugin) is not checked.
+_ID_FORMS = {
+    "telegram": r"\d+", "discord": r"\d+", "slack": r"\w+",
+    **dict.fromkeys(("email", "agentmail"), r"(?!@|\$\{|[A-Za-z]+:).+"),
+}
 
 
 def split_ids(value: Any) -> List[str]:
@@ -79,14 +91,42 @@ def channel_access_kwargs(cfg: Mapping[str, Any]) -> Dict[str, Any]:
     owner = str(cfg.get("owner_user_id") or "").strip()
     if owner:
         kwargs["owner_user_id"] = owner
-    metadata = {key: ids for key in ("blocklist", "admin_users") if (ids := split_ids(cfg.get(key)))}
-    if cfg.get("user_allowed_commands") is not None:  # empty = allow no extra commands
-        metadata["user_allowed_commands"] = split_ids(cfg["user_allowed_commands"])
+    metadata = {"blocklist": ids} if (ids := split_ids(cfg.get("blocklist"))) else {}
+    for key in ("admin_users", "user_allowed_commands"):
+        if cfg.get(key) is not None:  # empty = no admins, no extra commands
+            metadata[key] = split_ids(cfg[key])
     if policy == "deny":  # BotConfig cannot tell a written deny from its default
         metadata["deny_unknown_users"] = True
     if metadata:
         kwargs["metadata"] = metadata
     return kwargs
+
+
+def with_access(config: Any, access: Mapping[str, Any]) -> Any:
+    """A copy of *config* with *access* (``channel_access_kwargs``) applied.
+
+    A setting in *access* replaces the one in *config*; user lists and blocklists add up.
+    """
+    if not access:
+        return config
+    if not hasattr(config, "__dict__"):
+        logger.warning("Access settings cannot be added to a %s config; put them in it",
+                       type(config).__name__)
+        return config
+    merged, added = copy.copy(config), dict(access.get("metadata") or {})
+    if "blocklist" in added:
+        added["blocklist"] = split_ids(
+            [*split_ids(access_setting(config, "blocklist")), *added["blocklist"]])
+    if "allowed_users" in access:
+        access = {**access, "allowed_users": split_ids(
+            [*split_ids(getattr(config, "allowed_users", None)), *access["allowed_users"]])}
+    metadata = {**(getattr(config, "metadata", None) or {}), **added}
+    if access.get("unknown_user_policy") not in (None, "deny"):
+        metadata.pop("deny_unknown_users", None)
+    own = {key: value for key, value in added.items() if getattr(config, key, None) is not None}
+    for key, value in {**access, **own, "metadata": metadata}.items():
+        setattr(merged, key, value)
+    return merged
 
 
 def accepts(adapter_cls: Any, name: str) -> bool:
@@ -104,15 +144,25 @@ def access_setting(config: Any, key: str) -> Any:
     return value
 
 
+def bare_id(entry: Any, platform: str) -> str:
+    """*entry* without the ``<platform>:`` prefix it may be written with."""
+    text = str(entry or "").strip()
+    prefix, _, rest = text.partition(":")
+    return rest.strip() if platform and prefix.casefold() == platform else text
+
+
 def user_key(value: Any, platform: str = "") -> str:
     """The form in which user ids compare; ``""`` when *value* can name nobody.
 
+    The platform's own prefix (``telegram:1``) is left out.
     On WhatsApp and Signal: an account UUID as it is, a phone number by its
     digits (``+1 555``, ``signal:+1555`` and ``1555:12@s.whatsapp.net`` are ``1555``).
     """
-    text = str(value or "").strip().casefold()
+    text = bare_id(value, platform).casefold()
     if platform not in _PHONE_PLATFORMS:
         return text
+    if _NOT_A_PHONE.match(text):
+        return ""
     if uuid := _UUID.search(text):
         return uuid.group()
     return "".join(c for c in _DEVICE_AND_SERVER.sub("", text, count=1) if c.isdigit())
@@ -128,10 +178,16 @@ def chat_key(value: Any, platform: str = "") -> str:
     return text
 
 
-def is_listed(user_id: Any, ids: Iterable[Any], platform: str = "") -> bool:
-    """Whether *user_id* is in *ids*, comparing phone ids by their digits."""
-    key = user_key(user_id, platform)
-    return bool(key) and any(key == user_key(i, platform) for i in ids)
+def is_listed(user_id: Any, ids: Iterable[Any], platform: str = "", username: Any = None) -> bool:
+    """Whether *ids* names the user, as ``id`` or ``<platform>:id``.
+
+    Phone ids compare by their digits. Pass *username* to match ``@username`` too:
+    the platform's own unique name (Telegram and Discord), never a display name.
+    """
+    keys = {user_key(user_id, platform)} - {""}
+    if username and platform in _NAME_PLATFORMS:
+        keys.add(f"@{username}".casefold())
+    return bool(keys) and any(user_key(i, platform) in keys for i in ids)
 
 
 def is_direct_chat(user_id: Any, channel_id: Any, platform: str) -> bool:
@@ -152,6 +208,68 @@ def warn_if_nobody_matches(ids: Iterable[Any], platform: str) -> None:
         )
 
 
-def is_sender_blocked(config: Any, user_id: Any, platform: str = "") -> bool:
-    """Whether the channel ``blocklist`` names *user_id*; it wins over every other setting."""
-    return is_listed(user_id, split_ids(access_setting(config, "blocklist")), platform)
+def warn_if_only_listed_chats(config: Any, platform: str) -> None:
+    """Log at start that ``allowed_channels`` limits the bot to the chats it lists."""
+    chats = split_ids(getattr(config, "allowed_channels", None))
+    if not chats or platform not in (*_PHONE_PLATFORMS, *_ID_FORMS):
+        return
+    exempt = ""
+    if platform in _PHONE_PLATFORMS:
+        exempt = " or the sender is an allowed user or the owner"
+    elif platform in ("email", "agentmail"):
+        exempt = " or the sender is the owner"
+    logger.warning(
+        "%s: allowed_channels is set, so the bot answers only in the chats it lists: %s. "
+        "Direct messages get no answer unless their chat id is listed%s.",
+        platform, ", ".join(chats), exempt,
+    )
+
+
+def is_sender_blocked(config: Any, user_id: Any, platform: str = "", username: Any = None) -> bool:
+    """Whether the channel ``blocklist`` names the user; it wins over every other setting."""
+    return is_listed(user_id, split_ids(access_setting(config, "blocklist")), platform, username)
+
+
+def warn_unmatched_ids(config: Any, platform: str) -> None:
+    """Report, once, the access entries that no user of *platform* can match."""
+    for key in ("allowed_users", "blocklist", "admin_users"):
+        _warn_unmatched(platform, key, tuple(split_ids(access_setting(config, key))))
+
+
+def _can_match(entry: str, platform: str, key: str) -> bool:
+    if platform in _PHONE_PLATFORMS:
+        return bool(user_key(entry, platform))
+    form = _ID_FORMS.get(platform, ".*")
+    if platform in _NAME_PLATFORMS and key == "blocklist":
+        form += r"|@[\w.]+"
+    return bool(re.fullmatch(form, bare_id(entry, platform)))
+
+
+@lru_cache(maxsize=256)
+def _warn_unmatched(platform: str, key: str, ids: tuple) -> None:
+    bad = [i for i in ids if not _can_match(i, platform, key)]
+    if platform in _PHONE_PLATFORMS and key == "allowed_users" and len(bad) == len(ids):
+        return  # ``warn_if_nobody_matches`` reports this list at start
+    if bad:
+        logger.warning(
+            "%s of the %s channel has entries that cannot match anyone: %s. "
+            "Write each user as their %s user id.", key, platform, ", ".join(bad), platform)
+
+
+def admin_ids(config: Any, platform: str = "") -> set | None:
+    """Bare ids in ``admin_users``: ``None`` when it is not written, empty for no admins."""
+    raw = access_setting(config, "admin_users")
+    if raw is None:
+        return None
+    ids = {bare_id(i, platform) for i in split_ids(raw) if not i.startswith("${")}
+    if not ids:
+        _warn_no_admins(platform)
+    return ids
+
+
+@lru_cache(maxsize=256)
+def _warn_no_admins(platform: str) -> None:
+    logger.warning(
+        "admin_users is set but names nobody (is an environment variable unset?), so "
+        "privileged commands are refused on the %s channel. List user ids, or remove "
+        "admin_users to leave commands open.", platform or "bot")

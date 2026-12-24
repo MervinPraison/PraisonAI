@@ -2,16 +2,25 @@
  * OpenAI Provider - Implementation for OpenAI API
  */
 
-import OpenAI from 'openai';
-import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources/chat/completions';
+import type { ChatCompletionChunk, ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources/chat/completions';
 import { buildOpenAIClientOptions, resolveOpenAIApiKey } from '../openaiClientOptions';
 import {
   openaiSamplingParams,
   openaiTokenLimitParam,
+  assertChatToolsSupported,
   isUnverifiedStreamError,
+  openCountedStream,
   warnUnverifiedStreamFallback,
-} from '../openai';
+} from '../openai-service';
+import { isSchemaObject, jsonSchemaOf } from '../../schema/to-json-schema';
 import { BaseProvider } from './base';
+import { toOpenAIContent } from './image-parts';
+import { checkModelRequest } from '../../model-harness/guard';
+import { readObject, readStreamChunk, untilFinished } from '../answer-outcome';
+import { OpenAIFetchClient, type ChatClient } from '../openai-fetch';
+import { createChat } from '../chat-request';
+import { ToolCallCollector } from '../tool-call-collector';
+import { openAIToolCalls } from '../tool-arguments';
 import type {
   ProviderConfig,
   GenerateTextOptions,
@@ -22,22 +31,20 @@ import type {
   GenerateObjectResult,
   Message,
   ToolDefinition,
-  ToolCall,
 } from './types';
 
 export class OpenAIProvider extends BaseProvider {
   readonly providerId = 'openai';
-  private client: OpenAI;
+  private client: ChatClient;
   private unverifiedStreamWarned = new Set<string>();
 
   constructor(modelId: string, config: ProviderConfig = {}) {
     super(modelId, config);
-    this.client = new OpenAI(buildOpenAIClientOptions(
+    this.client = new OpenAIFetchClient(buildOpenAIClientOptions(
       {
         apiKey: resolveOpenAIApiKey(config.apiKey, config.baseUrl),
         baseURL: config.baseUrl,
         timeout: config.timeout || 60000,
-        maxRetries: 0, // We handle retries ourselves
       },
       { fetch: config.fetch, dangerouslyAllowBrowser: config.dangerouslyAllowBrowser }
     ));
@@ -46,6 +53,7 @@ export class OpenAIProvider extends BaseProvider {
   async generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
     return this.withRetry(async () => {
       const tools = options.tools ? this.formatTools(options.tools) : undefined;
+      if (tools?.length) assertChatToolsSupported(this.modelId, this.client.baseURL);
       const hasCustomSampling =
         options.topP !== undefined ||
         options.frequencyPenalty !== undefined ||
@@ -54,13 +62,14 @@ export class OpenAIProvider extends BaseProvider {
         this.modelId,
         options.temperature ?? 0.7,
         Boolean(tools?.length),
-        hasCustomSampling
+        hasCustomSampling,
+        this.client.baseURL
       );
-      const tokenLimit = openaiTokenLimitParam(this.modelId, options.maxTokens);
+      const tokenLimit = openaiTokenLimitParam(this.modelId, options.maxTokens ?? this.config.maxTokens);
       const reasoningActive =
         'max_completion_tokens' in openaiTokenLimitParam(this.modelId, 1) &&
         (sampling.reasoning_effort as string | undefined) !== 'none';
-      const response = await this.client.chat.completions.create({
+      const response = await createChat(this.client, {
         model: this.modelId,
         messages: this.formatMessages(options.messages),
         ...sampling,
@@ -75,7 +84,7 @@ export class OpenAIProvider extends BaseProvider {
               presence_penalty: options.presencePenalty,
             }
           : {}),
-      }, { signal: options.signal });
+      }, { signal: options.signal, maxRetries: 0 });
 
       const choice = response.choices[0];
       const message = choice.message;
@@ -98,31 +107,28 @@ export class OpenAIProvider extends BaseProvider {
         finishReason: this.mapFinishReason(choice.finish_reason),
         raw: response,
       };
-    });
+    }, undefined, options.signal);
   }
 
   async streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>> {
     const self = this;
     
-    return {
+    return untilFinished<StreamChunk>({
       async *[Symbol.asyncIterator]() {
+        checkModelRequest(self.modelId);
         const tools = options.tools ? self.formatTools(options.tools) : undefined;
-        let stream: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
+        if (tools?.length) assertChatToolsSupported(self.modelId, self.client.baseURL);
+        let stream: AsyncIterable<ChatCompletionChunk>;
         try {
-          stream = await self.client.chat.completions.create({
+          ({ stream } = await openCountedStream(self.client, {
             model: self.modelId,
             messages: self.formatMessages(options.messages),
-            ...openaiSamplingParams(self.modelId, options.temperature ?? 0.7, Boolean(tools?.length)),
-            ...openaiTokenLimitParam(self.modelId, options.maxTokens),
+            ...openaiSamplingParams(self.modelId, options.temperature ?? 0.7, Boolean(tools?.length), false, self.client.baseURL),
+            ...openaiTokenLimitParam(self.modelId, options.maxTokens ?? self.config.maxTokens),
             tools,
             tool_choice: options.toolChoice as any,
             stop: options.stop,
-            stream: true,
-            // OpenAI-compatible endpoints may reject this optional field.
-            stream_options: self.client.baseURL?.replace(/\/+$/, '') === 'https://api.openai.com/v1'
-              ? { include_usage: true }
-              : undefined,
-          }, { signal: options.signal });
+          }, { signal: options.signal, maxRetries: self.config.maxRetries }));
         } catch (err) {
           if (!isUnverifiedStreamError(err)) throw err;
           await warnUnverifiedStreamFallback(self.modelId, self.unverifiedStreamWarned);
@@ -139,16 +145,12 @@ export class OpenAIProvider extends BaseProvider {
           return;
         }
 
-        const toolCalls: ToolCall[] = [];
-        const indexedCalls = new Map<number, ToolCall>();
-        const identifiedCalls = new Map<string, ToolCall>();
-        let activeCall: ToolCall | undefined;
-        let activeIndex: number | undefined;
+        const toolCalls = new ToolCallCollector();
         let usageSent = false;
         let latestUsage: StreamChunk['usage'];
         
         for await (const chunk of stream) {
-          const delta = chunk.choices[0]?.delta;
+          const delta = chunk.choices?.[0]?.delta;
           
           if (delta?.content) {
             if (options.onToken) {
@@ -157,33 +159,7 @@ export class OpenAIProvider extends BaseProvider {
             yield { text: delta.content };
           }
           
-          if (delta?.tool_calls) {
-            for (const tc of delta.tool_calls) {
-              const index = tc.index ?? undefined;
-              const indexed = index === undefined ? undefined : indexedCalls.get(index);
-              const fallback = indexed ?? (index === undefined || activeIndex === undefined ? activeCall : undefined);
-              let call = tc.id ? identifiedCalls.get(tc.id) : undefined;
-              if (!call && fallback && (!tc.id || !fallback.id || tc.id === fallback.id)) {
-                call = fallback;
-              }
-              if (!call) {
-                call = { id: '', type: 'function', function: { name: '', arguments: '' } };
-                toolCalls.push(call);
-              }
-              if (call !== activeCall) activeIndex = undefined;
-              if (index !== undefined) {
-                indexedCalls.set(index, call);
-                activeIndex = index;
-              }
-              activeCall = call;
-              if (tc.id) {
-                call.id = tc.id;
-                identifiedCalls.set(tc.id, call);
-              }
-              if (tc.function?.name) call.function.name = tc.function.name;
-              if (tc.function?.arguments) call.function.arguments += tc.function.arguments;
-            }
-          }
+          for (const piece of delta?.tool_calls ?? []) toolCalls.add(piece);
           
           const finishReason = chunk.choices[0]?.finish_reason;
           if (!usageSent && chunk.usage) {
@@ -197,10 +173,7 @@ export class OpenAIProvider extends BaseProvider {
           const usage = !usageSent && hasTerminalUsage ? latestUsage : undefined;
           if (usage) usageSent = true;
           if (finishReason) {
-            // Keep protocol index order when every call has a distinct index.
-            const ordered = indexedCalls.size === toolCalls.length && new Set(indexedCalls.values()).size === toolCalls.length
-              ? [...indexedCalls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call)
-              : toolCalls;
+            const ordered = toolCalls.list();
             yield {
               finishReason,
               toolCalls: ordered.length > 0 ? ordered : undefined,
@@ -214,38 +187,33 @@ export class OpenAIProvider extends BaseProvider {
         }
         if (!usageSent && latestUsage) yield { usage: latestUsage };
       },
-    };
+    }, readStreamChunk, options.signal);
   }
 
   async generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
     return this.withRetry(async () => {
-      const response = await this.client.chat.completions.create({
+      const response = await createChat(this.client, {
         model: this.modelId,
         messages: this.formatMessages(options.messages),
         ...openaiSamplingParams(this.modelId, options.temperature ?? 0.7),
-        ...openaiTokenLimitParam(this.modelId, options.maxTokens),
+        ...openaiTokenLimitParam(this.modelId, options.maxTokens ?? this.config.maxTokens),
         response_format: {
           type: 'json_schema',
           json_schema: {
             name: 'response',
-            schema: this.normalizeSchema(options.schema),
-            strict: true,
+            schema: jsonSchemaOf(options.schema),
+            // Strict mode refuses optional fields and open objects, which a
+            // converted zod schema may have; your own JSON Schema stays strict.
+            strict: !isSchemaObject(options.schema),
           },
         },
-      }, { signal: options.signal });
+      }, { signal: options.signal, maxRetries: 0 });
 
       const choice = response.choices[0];
-      const content = choice.message.content || '{}';
-      
-      let parsed: T;
-      try {
-        parsed = JSON.parse(content);
-      } catch (e) {
-        throw new Error(`Failed to parse JSON response: ${content}`);
-      }
+      const content = choice.message.content || (choice.finish_reason === 'length' ? '' : '{}');
 
       return {
-        object: parsed,
+        object: readObject<T>(content, choice.finish_reason === 'length'),
         usage: {
           promptTokens: response.usage?.prompt_tokens || 0,
           completionTokens: response.usage?.completion_tokens || 0,
@@ -253,7 +221,7 @@ export class OpenAIProvider extends BaseProvider {
         },
         raw: response,
       };
-    });
+    }, options.maxRetries, options.signal);
   }
 
   protected formatMessages(messages: Message[]): ChatCompletionMessageParam[] {
@@ -269,12 +237,12 @@ export class OpenAIProvider extends BaseProvider {
         return {
           role: 'assistant' as const,
           content: msg.content,
-          tool_calls: msg.tool_calls,
+          tool_calls: openAIToolCalls(msg.tool_calls),
         };
       }
       return {
         role: msg.role as 'system' | 'user' | 'assistant',
-        content: msg.content || '',
+        content: toOpenAIContent(msg.content) || '',
       };
     });
   }
@@ -298,15 +266,5 @@ export class OpenAIProvider extends BaseProvider {
       case 'content_filter': return 'content_filter';
       default: return 'stop';
     }
-  }
-
-  private normalizeSchema(schema: any): any {
-    // If it's a Zod schema, convert to JSON schema
-    if (schema && typeof schema.parse === 'function' && typeof schema._def === 'object') {
-      // This is a Zod schema - we need zod-to-json-schema
-      // For now, throw an error suggesting to use JSON schema directly
-      throw new Error('Zod schemas require zod-to-json-schema. Please use JSON schema directly or install zod-to-json-schema.');
-    }
-    return schema;
   }
 }

@@ -3,6 +3,9 @@
  * Matches mastra's MastraVoice pattern
  */
 
+import { chatAudioBytes, chatAudioRequest, defaultSpeechModel } from '../../ai/chat-audio';
+import { transcriptionLanguageField } from '../../ai/speech';
+
 export interface VoiceConfig {
   apiKey?: string;
   model?: string;
@@ -81,19 +84,16 @@ export class OpenAIVoiceProvider extends BaseVoiceProvider {
       throw new Error('OpenAI API key required for TTS');
     }
 
-    const response = await fetch(`${this.baseUrl}/audio/speech`, {
+    const response = await fetch(`${this.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${this.apiKey}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({
-        model: 'tts-1',
-        input: text,
-        voice: options?.voice || this.defaultVoice,
-        speed: options?.speed || 1.0,
-        response_format: options?.format || 'mp3'
-      })
+      body: JSON.stringify(chatAudioRequest(defaultSpeechModel(this.baseUrl), text, {
+        ...options,
+        voice: options?.voice || this.defaultVoice
+      }))
     });
 
     if (!response.ok) {
@@ -101,8 +101,7 @@ export class OpenAIVoiceProvider extends BaseVoiceProvider {
       throw new Error(`OpenAI TTS error: ${response.status} - ${error}`);
     }
 
-    const arrayBuffer = await response.arrayBuffer();
-    return Buffer.from(arrayBuffer);
+    return Buffer.from(chatAudioBytes(await response.json(), text));
   }
 
   async listen(audio: Buffer | ReadableStream, options?: ListenOptions): Promise<string> {
@@ -118,9 +117,10 @@ export class OpenAIVoiceProvider extends BaseVoiceProvider {
       : audio;
     
     formData.append('file', audioBlob as Blob, 'audio.mp3');
-    formData.append('model', options?.model || 'gpt-transcribe');
+    const model = options?.model || 'gpt-transcribe';
+    formData.append('model', model);
     if (options?.language) {
-      formData.append('language', options.language);
+      formData.append(transcriptionLanguageField(model), options.language);
     }
 
     const response = await fetch(`${this.baseUrl}/audio/transcriptions`, {
