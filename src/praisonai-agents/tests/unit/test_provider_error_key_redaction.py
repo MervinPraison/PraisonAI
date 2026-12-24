@@ -84,7 +84,7 @@ def test_openai_client_error_logs_redact_key(monkeypatch, caplog):
 
     logged = "\n".join(r.getMessage() for r in caplog.records)
     # 401 / invalid_api_key must not fall through to Chat Completions.
-    assert "Responses API authentication failed" in logged
+    assert "Responses API request refused" in logged
     assert "falling back to Chat Completions" not in logged
     assert "Error creating completion" not in logged
     _assert_no_key(logged)
