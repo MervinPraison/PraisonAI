@@ -3,6 +3,8 @@
  * Matches mastra's MastraVoice pattern
  */
 
+import { transcriptionLanguageField } from '../../ai/speech';
+
 export interface VoiceConfig {
   apiKey?: string;
   model?: string;
@@ -118,9 +120,10 @@ export class OpenAIVoiceProvider extends BaseVoiceProvider {
       : audio;
     
     formData.append('file', audioBlob as Blob, 'audio.mp3');
-    formData.append('model', options?.model || 'gpt-transcribe');
+    const model = options?.model || 'gpt-transcribe';
+    formData.append('model', model);
     if (options?.language) {
-      formData.append('language', options.language);
+      formData.append(transcriptionLanguageField(model), options.language);
     }
 
     const response = await fetch(`${this.baseUrl}/audio/transcriptions`, {

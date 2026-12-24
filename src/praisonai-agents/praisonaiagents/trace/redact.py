@@ -67,8 +67,19 @@ _REDACT_KV_PATTERN = re.compile(
     r'(["\']?)(' + '|'.join(re.escape(k) for k in sorted(REDACT_KEYS, key=len, reverse=True)) + r')'
     r'(["\']?\s*[:=]\s*["\']?)'
     r'(?:(?:Bearer|Basic|Token|Digest)\s+)?'
-    r'([^"\'\s,}\]]+)',
+    r'([^"\'\s,}\]]+)(?:(?<=://\[REDACTED)\](?=@))?',
     re.IGNORECASE
+)
+# What is left of a value that held a URL with userinfo: the part behind the mask.
+_REDACT_KV_REST_PATTERN = re.compile(
+    r'((?:' + '|'.join(re.escape(k) for k in sorted(REDACT_KEYS, key=len, reverse=True)) + r')'
+    r'["\']?\s*[:=]\s*["\']?\[REDACTED\])@(?:\[REDACTED\]|[^"\'\s,}\]])*',
+    re.IGNORECASE
+)
+# The last letter of a key, before the separator: text without one has no such pair.
+_REDACT_KEY_END_PATTERN = re.compile(
+    '[' + ''.join(sorted({c for k in REDACT_KEYS for c in (k[-1], k[-1].upper())})) + '\u0131\u0130\u017f\u212a]'
+    r'(?=["\']?\s*[:=])(?i:' + '|'.join(f'(?<={re.escape(k)})' for k in sorted(REDACT_KEYS)) + ')'
 )
 
 # URL-borne secrets: userinfo (``scheme://user:pass@host``) and bot-token
@@ -140,6 +151,8 @@ def _redact_key_value(key: str, value: Any) -> Any:
 # C7 — PII redaction for LLM egress (opt-in BEFORE_LLM middleware)
 # ────────────────────────────────────────────────────────────────────────────
 
+_EMAIL = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+
 # Additional value-pattern rules for strings that look like secrets
 # even when no key=value pair surrounds them.
 _VALUE_PATTERNS = (
@@ -154,8 +167,10 @@ _VALUE_PATTERNS = (
     # Unformatted 16-digit strings are indistinguishable from non-card IDs at regex level.
     # The 4-group pattern covers real-world formatted card numbers with near-zero FP rate.
     (re.compile(r"\b(?:\d{4}[ -]){3}\d{4}\b"), "[REDACTED-CC]"),
-    # Email (optional — often safe, but default-scrub for compliance)
-    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED-EMAIL]"),
+    # Email (optional — often safe, but default-scrub for compliance). A run of
+    # characters that is not an address is taken whole, so it is read only once.
+    (re.compile(rf"(?={_EMAIL})([A-Za-z0-9._%+-]*?)\b{_EMAIL}|[A-Za-z0-9._%+-]+"),
+     lambda m: m.group() if m.group(1) is None else m.group(1) + "[REDACTED-EMAIL]"),
 )
 
 
@@ -260,6 +275,11 @@ def redact_string(text: str, enabled: bool = True) -> str:
         return text
     
     # Use pre-compiled patterns for better performance
-    text = _URL_USERINFO_PATTERN.sub('[REDACTED]@', text)
+    if '://' in text and '@' in text:
+        text = _URL_USERINFO_PATTERN.sub('[REDACTED]@', text)
     text = _URL_BOT_TOKEN_PATTERN.sub('/bot[REDACTED]', text)
-    return _REDACT_KV_PATTERN.sub(r'\1\2\3[REDACTED]', text)
+    if not _REDACT_KEY_END_PATTERN.search(text):
+        return text
+    has_masked_url = '://[REDACTED]@' in text
+    text = _REDACT_KV_PATTERN.sub(r'\1\2\3[REDACTED]', text)
+    return _REDACT_KV_REST_PATTERN.sub(r'\1', text) if has_masked_url else text
