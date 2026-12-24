@@ -301,17 +301,17 @@ def test_targets():
 
 # -- code mode --------------------------------------------------------------
 
-def call_from_code(agent, monkeypatch, *args, **kwargs):
-    """Call read_file through the hook that the agent installs for code mode."""
+def call_from_code(agent, monkeypatch, *args, tool=read_file, **kwargs):
+    """Call *tool* through the hook that the agent installs for code mode."""
     from types import SimpleNamespace
     from praisonaiagents.tools import python_tools, tool_proxy
 
     seen = {}
     monkeypatch.setattr(python_tools, "build_code_execution_tools", lambda **kw: seen.update(kw) or [])
     agent._attach_code_execution_tools(
-        "unsafe", SimpleNamespace(code_tools=True, code_tools_allow=["read_file"]))
+        "unsafe", SimpleNamespace(code_tools=True, code_tools_allow=[tool.__name__]))
     return tool_proxy._invoke_with_approval(
-        "read_file", read_file, args, kwargs, policy_hook=seen["policy_hook"])
+        tool.__name__, tool, args, kwargs, policy_hook=seen["policy_hook"])
 
 
 @pytest.mark.parametrize("args,kwargs", [((".env",), {}), ((), {"filepath": "./.env"})])
@@ -326,6 +326,34 @@ def test_code_mode_applies_rules_to_positional_and_keyword_calls(tmp_path, monke
     assert call_from_code(approving, monkeypatch, *args, **kwargs) == "VALUE"
     assert call_from_code(approving, monkeypatch, "main.py") == "VALUE"
     assert len(approving._approval_backend.requests) == 1
+
+
+@pytest.mark.parametrize("pattern", ["{}", "tool:{}"])
+@pytest.mark.parametrize("name", ["lookup", "read_file"])
+def test_code_mode_asks_for_a_tool_name_rule(tmp_path, monkeypatch, name, pattern):
+    tool, rules = named(name, "filepath"), {pattern.format(name): "ask"}
+    refusing = make(tmp_path / "a", rules, tool)
+    with pytest.raises(PermissionError):
+        call_from_code(refusing, monkeypatch, "main.py", tool=tool)
+    approving = make(tmp_path / "b", rules, tool, backend=Backend(approved=True))
+    for prompts in (1, 2):  # each call of a script asks
+        assert call_from_code(approving, monkeypatch, "main.py", tool=tool) == "VALUE"
+        assert len(approving._approval_backend.requests) == prompts
+
+
+def test_code_mode_asks_once_for_a_tool_that_always_needs_approval(tmp_path, monkeypatch):
+    tool, backend = named("write_file", "filepath"), Backend(approved=True)
+    registry = get_approval_registry()
+    registry.set_backend(backend)
+    try:
+        agent = make(tmp_path, {"write_file": "ask"}, tool, backend=backend)
+        assert call_from_code(agent, monkeypatch, "main.py", tool=tool) == "VALUE"
+        assert len(backend.requests) == 1
+        backend.approved = False
+        with pytest.raises(PermissionError):
+            call_from_code(agent, monkeypatch, "main.py", tool=tool)
+    finally:
+        registry.remove_backend()
 
 
 def test_code_mode_uses_a_one_time_approval_once(tmp_path, monkeypatch):
@@ -470,6 +498,21 @@ def test_one_time_approval_answers_exactly_one_call(tmp_path, target, is_async):
     get_approval_registry().clear_approved()  # direct calls remember their arguments
     assert run(agent, {"filepath": ".env"}, is_async=is_async) != "VALUE"
     assert len(agent._approval_backend.requests) == 1
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("mode", [None, "default", "plan", "dont_ask", "accept_edits"])
+def test_one_time_approval_lifts_a_deny_of_a_tool_name_for_one_call(tmp_path, monkeypatch, mode, is_async):
+    tool = named("lookup", "q")
+    agent = make(tmp_path, {"lookup": "deny"}, tool, mode=mode)
+    agent._permission_manager.approve("lookup", True)
+    assert run(agent, {"q": "a"}, "lookup", is_async) == "VALUE"
+    assert denied(run(agent, {"q": "a"}, "lookup", is_async))
+    agent._permission_manager.approve("lookup", True)
+    assert call_from_code(agent, monkeypatch, "a", tool=tool) == "VALUE"
+    with pytest.raises(PermissionError):
+        call_from_code(agent, monkeypatch, "a", tool=tool)
+    assert agent._approval_backend.requests == []
 
 
 def test_one_time_approval_answers_one_call_in_plan_mode(tmp_path):

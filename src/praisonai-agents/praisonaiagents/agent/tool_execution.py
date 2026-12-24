@@ -3387,6 +3387,9 @@ class ToolExecutionMixin:
                     **({} if consume and not is_read else {"consume": False}))
                 if is_read and action not in restricting:
                     action = self._permission_manager_read_action(function_name, arguments, consume=consume)
+                elif action == PermissionAction.DENY and not is_read:
+                    # Judged by _check_permission_manager_deny, which uses up a one-time approval.
+                    action = None
             return action if action in restricting else None
         except Exception as e:  # noqa: BLE001
             logger.debug(

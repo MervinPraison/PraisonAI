@@ -3562,6 +3562,8 @@ Summary:"""
         #   in the tool-capable modes.
         policy_hook = None
         if code_tools and code_execution_mode in _tool_capable:
+            from ..approval import is_approval_required
+            from ..approval.utils import read_tool_paths
             from ..permissions import PermissionAction
             from ..tools.path_safety import read_filter
 
@@ -3569,9 +3571,11 @@ Summary:"""
                 deny = self._check_permission_manager_deny(name, arguments)
                 if isinstance(deny, dict):
                     return deny.get("error", "denied by permission policy"), arguments
-                # A read that needs approval asks here too, as on the direct path.
-                if self._permission_manager_read_action(name, arguments) in (
-                        PermissionAction.ASK, PermissionAction.DENY):
+                # A call that a rule asks about asks here too, as on the direct path.
+                # The proxy itself asks for a tool that always needs approval.
+                action = self._permission_manager_restriction(name, arguments)
+                if action == PermissionAction.DENY or action == PermissionAction.ASK and (
+                        read_tool_paths(name) is not None or not is_approval_required(name)):
                     decision = self._resolve_approval_decision(name, arguments, sticky=False)
                     if decision.approved is not True:
                         return (decision.reason or "approval denied") \
