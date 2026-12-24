@@ -215,6 +215,17 @@ class _RunDirs:
         return [d for d, via in self.dirs.items() if key not in via or self._seen[key] > 1]
 
 
+#: Invalid rules already reported: every manager loads the same user rules.
+_reported: set = set()
+
+
+def _warn_once(message: str, *args: Any) -> None:
+    text = message % args
+    if text not in _reported:
+        _reported.add(text)
+        logger.warning(text)
+
+
 def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> None:
     """Apply the permission rules an agents or workflow YAML file declares to ``agent``.
 
@@ -1803,7 +1814,7 @@ class PermissionManager:
                             enabled=config.get("enabled", True),
                         )
                     else:
-                        logger.warning(
+                        _warn_once(
                             "Invalid permission config for pattern '%s': %r. "
                             "Use 'allow|deny|ask' or {action, description, is_regex, priority, agent_name, enabled}.",
                             pattern,
@@ -1811,7 +1822,7 @@ class PermissionManager:
                         )
                         continue
                 except (TypeError, ValueError) as e:
-                    logger.warning(
+                    _warn_once(
                         "Skipping invalid permission rule for pattern '%s': %s. "
                         "Valid actions are: allow, deny, ask.",
                         pattern,

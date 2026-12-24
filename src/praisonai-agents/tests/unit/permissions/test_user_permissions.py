@@ -310,3 +310,12 @@ def test_rules_given_as_a_callable_load_with_the_first_agent():
     agents = [Agent(name=name, instructions="x") for name in "ab"]
     assert calls == [1]
     assert all(agent._check_permission_manager_deny("read_file", {"filepath": "a.txt"}) for agent in agents)
+
+
+def test_an_invalid_rule_is_reported_once(monkeypatch, caplog):
+    monkeypatch.setattr("praisonaiagents.permissions.manager._reported", set())
+    set_user_permissions({"bash:*": "nope", "web:*": 5})
+    for name in "ab":
+        Agent(name=name, instructions="x")
+    assert caplog.text.count("Skipping invalid permission rule") == 1
+    assert caplog.text.count("Invalid permission config") == 1

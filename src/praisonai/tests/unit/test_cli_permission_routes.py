@@ -128,6 +128,15 @@ def test_a_config_that_cannot_be_loaded_is_reported_once(built, files, monkeypat
     assert caplog.text.count("No permission rules read") == 1
 
 
+@pytest.mark.parametrize("target", ["go", "agents.yaml"])
+def test_an_invalid_rule_is_reported_once(built, files, monkeypatch, caplog, target):
+    monkeypatch.setattr("praisonaiagents.permissions.manager._reported", set())
+    (files / "work/bad.yaml").write_text('"bash:*": nope\n')
+    result = _invoke(monkeypatch, ["run", "--permissions", "bad.yaml", target])
+    assert built, result.output
+    assert caplog.text.count("Skipping invalid permission rule") == 1
+
+
 def test_run_reads_its_rules_before_the_env_file_of_the_folder(built, files, monkeypatch):
     monkeypatch.setenv("PRAISONAI_CONFIG_CONTENT", "")
     monkeypatch.delenv("PRAISONAI_CONFIG_CONTENT")  # both, so that it is unset again afterwards
