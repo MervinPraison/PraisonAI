@@ -181,7 +181,7 @@ PRESETS: dict[str, UIPreset] = {
             {"label": "Help", "message": "How do I use voice commands?", "icon": "❓"},
         ],
         welcome="🎤 Welcome to PraisonAI Realtime Voice! Type a message below to start the conversation.",
-        realtime_manager=_realtime_manager(),
+        # realtime_manager is filled in by get_preset(): building it starts voice.
     ),
     "replay": UIPreset(
         title="PraisonAI Replay",
@@ -196,7 +196,11 @@ PRESETS: dict[str, UIPreset] = {
 def get_preset(name: str) -> UIPreset:
     """Return the bundled preset registered under ``name``."""
     try:
-        return PRESETS[name]
+        preset = PRESETS[name]
     except KeyError:
         available = ", ".join(sorted(PRESETS))
         raise KeyError(f"Unknown UI preset {name!r}. Available: {available}") from None
+    # Built on first use, so opening another UI never starts the voice manager.
+    if name == "realtime" and preset.realtime_manager is None:
+        preset.realtime_manager = _realtime_manager()
+    return preset

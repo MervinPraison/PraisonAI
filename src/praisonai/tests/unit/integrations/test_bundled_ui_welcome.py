@@ -57,7 +57,7 @@ def test_realtime_ui_turns_on_the_composer_microphone():
     src = Path(praisonai.ui.presets.__file__).read_text(encoding="utf-8")
     assert "from praisonaiui.features.realtime import OpenAIRealtimeManager" in src
     assert "from praisonaiui.realtime import" not in src
-    assert "realtime_manager=" in src
+    assert "preset.realtime_manager = _realtime_manager()" in src
 
 
 def test_claw_lists_the_connect_page():

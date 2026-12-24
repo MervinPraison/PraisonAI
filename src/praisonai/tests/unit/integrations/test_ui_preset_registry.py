@@ -9,6 +9,7 @@ launcher path still resolves to a file that exists.
 """
 
 import importlib
+import importlib.util
 import inspect
 import sys
 from pathlib import Path
@@ -17,6 +18,7 @@ import pytest
 
 import praisonai
 from praisonai.integration.host_app import DASHBOARD_PAGES, UIPreset
+from praisonai.ui import presets as ui_presets
 from praisonai.ui.presets import PRESETS, get_preset
 
 WRAPPER = Path(praisonai.__file__).parent
@@ -277,3 +279,34 @@ def test_dashboard_launcher_builds_the_dashboard_row(monkeypatch):
     monkeypatch.setattr(host_app, "build_ui_app", lambda preset: ("built", preset))
 
     assert dashboard_cli._load_bundled_dashboard_app() == ("built", get_preset("dashboard"))
+
+
+def test_only_the_realtime_preset_builds_the_voice_manager(monkeypatch):
+    """The registry holds every row, but opening another UI must not start voice."""
+    import types
+
+    built = []
+
+    class FakeManager:
+        def __init__(self):
+            built.append(self)
+
+    for name in ("praisonaiui", "praisonaiui.features"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    realtime = types.ModuleType("praisonaiui.features.realtime")
+    realtime.OpenAIRealtimeManager = FakeManager
+    monkeypatch.setitem(sys.modules, "praisonaiui.features.realtime", realtime)
+
+    # A private copy of the registry module, so its rows are fresh and unshared.
+    spec = importlib.util.spec_from_file_location("_fresh_presets", ui_presets.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+
+    for name in set(PRESETS) - {"realtime"}:
+        assert fresh.get_preset(name).realtime_manager is None
+    assert built == []
+
+    manager = fresh.get_preset("realtime").realtime_manager
+    assert built == [manager]
+    assert fresh.get_preset("realtime").realtime_manager is manager
+    assert built == [manager]
