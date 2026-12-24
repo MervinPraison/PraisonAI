@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("typer.testing")
+from click import unstyle
 from typer.testing import CliRunner
 
 from praisonai.templates.cache import TemplateCache
@@ -29,7 +30,7 @@ def templates(tmp_path, monkeypatch):
     def run(*argv, code=0):
         result = CliRunner().invoke(app, list(argv))
         assert result.exit_code == code, (argv, result.output, result.exception)
-        return result.output
+        return unstyle(result.output)  # GitHub Actions gets styled help
 
     return run
 
