@@ -1852,7 +1852,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:3891",
+        "location": "src/praisonai-ts/src/agent/simple.ts:3892",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],

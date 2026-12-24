@@ -277,6 +277,12 @@ it('a flag that takes a number gets one', async () => {
   expect(JSON.stringify(await json('sandbox', 'exec', 'echo hello', '--timeout', '5000'))).toMatch(/"stdout":"hello/);
 });
 
+it('--ttl 0 expires at once', async () => {
+  await json('cache', 'set', 'k', 'v', '--ttl', '0');
+  const [entry] = (await json('cache', 'list')).data.entries;
+  expect(entry.expiresAt).toBeLessThanOrEqual(entry.createdAt + 50);
+});
+
 it('a missing API key exits with 5', async () => {
   delete process.env.OPENAI_API_KEY;
   delete process.env.OPENAI_BASE_URL;

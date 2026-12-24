@@ -5,6 +5,7 @@
 
 import { chatAudioBytes, chatAudioRequest, defaultSpeechModel } from '../../ai/chat-audio';
 import { transcriptionLanguageField } from '../../ai/speech';
+import { setHidden } from '../../utils/hidden';
 
 export interface VoiceConfig {
   apiKey?: string;
@@ -36,12 +37,12 @@ export interface Speaker {
  */
 export abstract class BaseVoiceProvider {
   readonly name: string;
-  protected apiKey?: string;
+  protected apiKey!: string | undefined;
   protected defaultVoice?: string;
 
   constructor(config: VoiceConfig & { name?: string }) {
     this.name = config.name || 'VoiceProvider';
-    this.apiKey = config.apiKey;
+    setHidden(this, { apiKey: config.apiKey });
     this.defaultVoice = config.voice;
   }
 

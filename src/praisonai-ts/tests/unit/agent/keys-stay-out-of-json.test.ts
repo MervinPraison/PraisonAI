@@ -1,6 +1,9 @@
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { inspect } from 'node:util';
-import { Agent, AgentTeam, OCRAgent, RealtimeAgent } from '../../../src/index';
+import {
+  Agent, AgentTeam, CohereReranker, JobsClient, OCRAgent, OpenAIVoiceProvider, PineconeVectorStore, QdrantVectorStore,
+  RealtimeAgent, WeaviateVectorStore,
+} from '../../../src/index';
 import { BaseLLM } from '../../../src/llm';
 import { OpenAIService } from '../../../src/llm/openai';
 import { AnthropicProvider } from '../../../src/llm/providers/anthropic';
@@ -31,5 +34,19 @@ it.each<[string, () => object]>([
   ['AISDKBackend without retries', () => new AISDKBackend('openai/gpt-x', { providers: { openai: { apiKey: KEY } } }).withMaxRetries(0)],
   ['BaseLLM', () => new BaseLLM({ model: 'gpt-6-luna', apiKey: KEY })],
   ['RealtimeAgent', () => new RealtimeAgent({ apiKey: KEY })],
-  ['OCRAgent', () => new OCRAgent({ apiKey: KEY })],
+  ['OCRAgent', () => new OCRAgent({ apiKey: KEY, ocr: { apiKey: KEY } })],
+  ['OpenAIVoiceProvider', () => new OpenAIVoiceProvider({ apiKey: KEY })],
+  ['CohereReranker', () => new CohereReranker({ apiKey: KEY })],
+  ['PineconeVectorStore', () => new PineconeVectorStore({ apiKey: KEY })],
+  ['QdrantVectorStore', () => new QdrantVectorStore({ url: 'http://127.0.0.1:9', apiKey: KEY })],
+  ['WeaviateVectorStore', () => new WeaviateVectorStore({ host: '127.0.0.1:9', apiKey: KEY })],
+  ['JobsClient', () => new JobsClient({ baseUrl: 'http://127.0.0.1:9', apiKey: KEY })],
 ])('%s', (_name, make) => expectHidden(make()));
+
+it('BaseLLM once it has built its client and picked a failover profile', async () => {
+  const llm = new BaseLLM({ model: 'gpt-6-luna', apiKey: KEY, baseURL: server.url });
+  await (llm as any).getClient();
+  (llm as any).initialProfile = { name: 'main', apiKey: KEY };
+  expect((llm as any).client).toBeTruthy();
+  expectHidden(llm);
+});

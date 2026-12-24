@@ -3460,6 +3460,7 @@ export class Agent {
             // StreamChunk carries text AND toolCalls, and StreamTextOptions
             // extends GenerateTextOptions, so one shape covers both.
             let result: { text: string; toolCalls?: any[] };
+            let streamedText = '';
             try {
               if (streaming) {
                 const stream = await backend.streamText({
@@ -3469,7 +3470,6 @@ export class Agent {
                   toolChoice: roundChoice,
                   signal: abortSignal,
                 });
-                let streamedText = '';
                 const streamedCalls: any[] = [];
                 for await (const chunk of stream) {
                   if (chunk.finishReason) finishReason = chunk.finishReason;
@@ -3498,6 +3498,7 @@ export class Agent {
               const refused = (error as { cause?: { name?: string; content?: { type: string; text?: string }[] } })?.cause;
               if (!wrapUp || refused?.name !== 'AI_ToolChoiceViolationError') throw error;
               result = { text: (refused.content ?? []).map((part) => (part.type === 'text' ? part.text : '')).join('') };
+              if (streaming && !streamedText && result.text) emitToken(result.text);
             }
             if (wrapUp) result = { text: result.text };
 

@@ -414,14 +414,19 @@ function profileKey(profile: LLMFailoverProfile | null): string {
  */
 export class BaseLLM implements LLM {
   config!: LLMConfig;
-  private client: OpenAI | null = null;
+  private client!: OpenAI | null;
   private chatClients = new Map<string, ChatClient>();
   private listeners: LLMEventListener[];
   private resolvedAuth!: LLMAuth | null;
-  private initialProfile: LLMFailoverProfile | null | undefined = undefined;
+  private initialProfile!: LLMFailoverProfile | null | undefined;
 
   constructor(config: LLMConfig) {
-    setHidden(this, { config: { ...config, events: config.events ?? [] }, resolvedAuth: null });
+    setHidden(this, {
+      config: { ...config, events: config.events ?? [] },
+      client: null,
+      resolvedAuth: null,
+      initialProfile: undefined,
+    });
     this.listeners = [...(this.config.events ?? [])];
     this.validateAnthropicOnlyOptions(config);
   }

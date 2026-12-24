@@ -117,6 +117,13 @@ it('reports an answer that stopped with an error', async () => {
 class DisobedientModel extends ScriptedModel {
   async generateText(options: any): Promise<any> {
     if (options.toolChoice !== 'none') return super.generateText(options);
+    return this.refuse();
+  }
+  async streamText(options: any): Promise<any> {
+    if (options.toolChoice !== 'none') return super.streamText(options);
+    return this.refuse();
+  }
+  private refuse(): never {
     throw Object.assign(new Error('refused'), {
       cause: { name: 'AI_ToolChoiceViolationError', content: [{ type: 'text', text: 'It is sunny.' }, { type: 'tool-call', toolName: 'look' }] },
     });
@@ -128,6 +135,14 @@ it('keeps the text of a last answer that also calls a tool', async () => {
   const agent = new Agent({ instructions: 'x', llm, tools: [function look() { return 'sun'; }], maxIterations: 1, stream: false, verbose: false } as any);
   expect(await agent.chat('hi')).toBe('It is sunny.');
   expect(agent.lastStopReason).toBe('max_steps');
+});
+
+it('streams that text too, after the text of an earlier round', async () => {
+  const llm = new DisobedientModel([{ text: 'Let me look. ', toolCalls: [{ name: 'look', arguments: {} }] }] as any);
+  const agent = new Agent({ instructions: 'x', llm, tools: [function look() { return 'sun'; }], maxIterations: 1, verbose: false } as any);
+  let text = '';
+  for await (const part of agent.stream('hi')) text += part;
+  expect(text).toBe('Let me look. It is sunny.');
 });
 
 describe('lastStopReason of a run that rejects', () => {

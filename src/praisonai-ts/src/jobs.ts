@@ -1,3 +1,5 @@
+import { setHidden } from './utils/hidden';
+
 /** Status values returned by the PraisonAI Jobs API. */
 export type JobRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 
@@ -126,7 +128,7 @@ export class JobsApiError extends Error {
 export class JobsClient {
   private readonly runsUrl: URL;
   private readonly fetchImpl: typeof globalThis.fetch;
-  private readonly apiKey?: string;
+  private readonly apiKey!: string | undefined;
   private readonly requestTimeoutMs: number;
 
   constructor(options: JobsClientOptions = {}) {
@@ -140,7 +142,7 @@ export class JobsClient {
     if (!Number.isInteger(this.requestTimeoutMs) || this.requestTimeoutMs < 1 || this.requestTimeoutMs > 2_147_483_647) {
       throw new RangeError('Jobs requestTimeoutMs must be an integer between 1 and 2147483647');
     }
-    this.apiKey = options.apiKey;
+    setHidden(this, { apiKey: options.apiKey });
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   }
 

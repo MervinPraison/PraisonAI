@@ -158,7 +158,7 @@ export class OCRAgent {
   private readonly llm: string;
   private readonly baseUrl?: string;
   private readonly apiKey!: string | undefined;
-  private readonly ocrConfig: Required<OCRConfig>;
+  private readonly ocrConfig!: Required<OCRConfig>;
   private readonly verbose: boolean | number;
   private readonly extractor?: OCRExtractor;
 
@@ -175,7 +175,7 @@ export class OCRAgent {
     this.extractor = config.extractor;
 
     // Resolve OCR configuration
-    this.ocrConfig = this.resolveOCRConfig(config.ocr);
+    setHidden(this, { ocrConfig: this.resolveOCRConfig(config.ocr) });
   }
 
   private resolveOCRConfig(ocr?: boolean | OCRConfig): Required<OCRConfig> {

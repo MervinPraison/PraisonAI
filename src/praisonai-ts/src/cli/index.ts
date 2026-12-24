@@ -73,7 +73,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       if (flag?.type === 'boolean' || !nextArg || nextArg.startsWith('-')) {
         result.options[flagName] = true;
       } else {
-        result.options[flagName] = flag?.type === 'integer' && /^\d+$/.test(nextArg) ? Number(nextArg) : nextArg;
+        // `0` stays text: commands take a number 0 for a flag that was not given.
+        result.options[flagName] = flag?.type === 'integer' && /^[1-9]\d*$/.test(nextArg) ? Number(nextArg) : nextArg;
         i++;
       }
     } else if (!foundCommand) {
