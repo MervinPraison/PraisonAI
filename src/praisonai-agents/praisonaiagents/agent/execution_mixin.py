@@ -273,8 +273,7 @@ class ExecutionMixin:
         """
         # Remove stream from kwargs since achat() doesn't accept it
         kwargs.pop('stream', None)
-        if getattr(self, 'backend', None) is None:
-            prompt = await _expand_runtime_prompt_async(self, prompt)
+        prompt = await _expand_runtime_prompt_async(self, prompt)
         return await self._aexecute_run_prompt(prompt, **kwargs)
 
     async def astart(self, prompt: Optional[str] = None, **kwargs) -> Union[str, "BaseModel", Any, None]:
@@ -611,6 +610,12 @@ class ExecutionMixin:
         """
         return_outcome = kwargs.pop('return_outcome', False)
 
+        # Expand runtime variables before the managed backend sees the prompt,
+        # the same way start()/chat() do, so both entry points hand the same
+        # text to the backend. The expanded-prompt marker keeps a later
+        # delegation to chat() from expanding it a second time.
+        prompt = _expand_runtime_prompt(self, prompt)
+
         # Check if external managed backend is configured
         if hasattr(self, 'backend') and self.backend is not None:
             if return_outcome:
@@ -622,9 +627,7 @@ class ExecutionMixin:
         # Production defaults: no streaming, no display
         if 'stream' not in kwargs:
             kwargs['stream'] = False
-        
-        prompt = _expand_runtime_prompt(self, prompt)
-        
+                
         # Load history context
         self._load_history_context()
 
@@ -2843,20 +2846,16 @@ Write the complete compiled report:"""
                         return _swap_in_model_facing(
                             result, {"override": _model_facing_override, "annotations": _model_facing_annotations})
 
-                # Ensure result is JSON serializable
+                # Hand the raw result to the caller. The sync path returns the tool's
+                # value untouched, and every model-facing loop serializes exactly
+                # once through ``serialize_tool_result`` (native OpenAI, LiteLLM
+                # adapter and streaming loop). Encoding here would be encoded a
+                # second time by those loops.
                 logger.debug("Raw result from tool: %s", result)
-                from ..tools.result_encoding import serialize_tool_result
-                if result is None:
-                    return serialize_tool_result(None)
                 from ..tools.call_executor import DeferredToolResult
                 if isinstance(result, DeferredToolResult):
                     return result  # the loop registers it; as on the sync path (F-12)
-                try:
-                    json.dumps(result)  # Test serialization
-                    return result
-                except TypeError:
-                    logger.warning(f"Result not JSON serializable, converting to string: {result}")
-                    return serialize_tool_result(result)
+                return result
 
             except Exception as e:
                 logger.error(f"Error executing {function_name}: {str(e)}", exc_info=True)

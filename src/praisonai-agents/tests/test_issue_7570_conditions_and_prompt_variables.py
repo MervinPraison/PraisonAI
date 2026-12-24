@@ -257,3 +257,45 @@ class TestRuntimePromptExpansion:
         monkeypatch.setattr(agent, "_start_stream", fake_start_stream)
         list(agent.iter_stream(PROMPT))
         assert seen == [PROMPT]
+
+    def test_run_and_chat_hand_managed_backend_the_same_prompt(self, monkeypatch):
+        # Greptile: chat() expanded the prompt before the managed backend saw
+        # it, while run() handed the backend the literal template. Both entry
+        # points now expand first and give the backend identical text.
+        from praisonaiagents.utils.variables import DateProvider
+
+        monkeypatch.setattr(DateProvider, "get_value", lambda self: "2026-01-02")
+        prompt = "Report for {{date}}"
+        expected = "Report for 2026-01-02"
+        seen = []
+
+        class RecordingBackend:
+            async def execute(self, prompt, **kwargs):
+                seen.append(prompt)
+                return "ok"
+
+        agent = self._agent(backend=RecordingBackend())
+        assert agent.run(prompt) == "ok"
+        chat_agent = self._agent(backend=RecordingBackend())
+        assert chat_agent.chat(prompt) == "ok"
+        assert seen == [expected, expected]
+
+    @pytest.mark.asyncio
+    async def test_arun_and_achat_hand_managed_backend_the_same_prompt(self, monkeypatch):
+        from praisonaiagents.utils.variables import DateProvider
+
+        monkeypatch.setattr(DateProvider, "get_value", lambda self: "2026-01-02")
+        prompt = "Report for {{date}}"
+        expected = "Report for 2026-01-02"
+        seen = []
+
+        class RecordingBackend:
+            async def execute(self, prompt, **kwargs):
+                seen.append(prompt)
+                return "ok"
+
+        agent = self._agent(backend=RecordingBackend())
+        assert await agent.arun(prompt) == "ok"
+        chat_agent = self._agent(backend=RecordingBackend())
+        assert await chat_agent.achat(prompt) == "ok"
+        assert seen == [expected, expected]

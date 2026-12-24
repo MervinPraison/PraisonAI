@@ -130,3 +130,63 @@ async def test_astart_sends_wrapped_tool_result(isolated_home):
 
     assert result == "done"
     assert len(tool_messages) == 1 and "record:7" in tool_messages[0]
+
+
+@pytest.mark.asyncio
+async def test_astart_serializes_a_dataclass_tool_result_once(isolated_home):
+    # Greptile: execute_tool_async must return the tool's raw value, and the
+    # OpenAI loop must serialize it once. Encoding in execute_tool_async was
+    # JSON-encoded again by the loop, turning the result into an escaped
+    # string instead of an object.
+    import json
+    from dataclasses import dataclass
+    from openai.types.chat import ChatCompletion
+
+    tool_messages = []
+
+    @dataclass
+    class Payload:
+        value: int = 7
+
+    @tool
+    async def read_payload() -> Payload:
+        """Read a payload as a dataclass."""
+        return Payload(7)
+
+    async def reply(*, messages, **kwargs):
+        results = [m["content"] for m in messages if m["role"] == "tool"]
+        if results:
+            tool_messages.extend(results)
+            message = {"role": "assistant", "content": "done"}
+        else:
+            message = {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "lookup-1",
+                    "type": "function",
+                    "function": {"name": "read_payload", "arguments": "{}"},
+                }],
+            }
+        return ChatCompletion.model_validate({
+            "id": "completion-1", "object": "chat.completion",
+            "created": 1, "model": "gpt-4o-mini",
+            "choices": [{"index": 0, "message": message,
+                         "finish_reason": "stop" if results else "tool_calls"}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+        })
+
+    client = OpenAIClient(api_key="fixture-key", base_url="https://fixture.invalid/v1")
+    client._async_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=reply)),
+    )
+    with Agent(
+        instructions="Read a payload", llm="gpt-4o-mini", tools=[read_payload],
+        reflection=False, rules=False, output="silent",
+    ) as agent:
+        agent._Agent__openai_client = client
+        result = await agent.astart("Read the payload", stream=False)
+
+    assert result == "done"
+    assert len(tool_messages) == 1
+    payload = json.loads(tool_messages[0])
+    assert payload == {"value": 7}, "dataclass result must be encoded once as a JSON object"
