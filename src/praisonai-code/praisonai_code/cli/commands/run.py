@@ -2231,6 +2231,9 @@ def run_main(
     # Check if target is a file or prompt (case-insensitive extension, shared
     # with the stdin-ingestion gate above so both decisions stay consistent).
     is_file = is_yaml_target
+    # A session named by the file (not by --session/--continue) is reused by each
+    # run, so the team restore must leave the tasks that are due again to run.
+    reuse_declared = bool(declared_session) and not fork and not no_save
 
     # Only the direct-prompt path forwards to the warm runtime, so reject
     # --attach on file execution rather than letting it run with no observable
@@ -2255,10 +2258,6 @@ def run_main(
             no_checkpoint=no_checkpoint,
             workspace_dir=os.path.dirname(os.path.abspath(target)) or None,
         )
-        if declared_session and not fork and not no_save:
-            from ..state.yaml_run_session import begin_declared_run
-
-            begin_declared_run(declared_session)
     
     # Handle profiling
     if profile or profile_deep:
@@ -2279,6 +2278,7 @@ def run_main(
                 continue_session=continue_session,
                 session=session,
                 create_session=create_session,
+                declared_session=reuse_declared,
                 fork=fork,
                 no_save=no_save,
                 approval=approval,
@@ -2340,6 +2340,7 @@ def run_main(
             continue_session=continue_session,
             session=session,
             create_session=create_session,
+            declared_session=reuse_declared,
             fork=fork,
             no_save=no_save,
             approval=approval,
@@ -2472,6 +2473,7 @@ def _run_from_file(
     permissions_config: Optional[dict] = None,
     *,
     create_session: bool = False,
+    declared_session: bool = False,
 ):
     """Run agents from a YAML file."""
     output = get_output_controller()
@@ -2575,6 +2577,7 @@ def _run_from_file(
             args = Args()
             args.auto_save = auto_save_name
             args.resume_session = session_id
+            args.declared_session = declared_session
             args.cli_project_sessions = bool(session_id or auto_save_name)
             args.output = output_mode
             args.max_tokens = max_tokens
@@ -3258,6 +3261,7 @@ def _run_from_file_profiled(
     permissions_config: Optional[dict] = None,
     *,
     create_session: bool = False,
+    declared_session: bool = False,
 ):
     """Run agents from a YAML file with profiling enabled."""
     from praisonai_code.cli.features.cli_profiler import (
@@ -3337,6 +3341,7 @@ def _run_from_file_profiled(
         args = Args()
         args.auto_save = auto_save_name
         args.resume_session = session_id
+        args.declared_session = declared_session
         args.cli_project_sessions = bool(session_id or auto_save_name)
         args.output = output_mode
         args.max_tokens = max_tokens

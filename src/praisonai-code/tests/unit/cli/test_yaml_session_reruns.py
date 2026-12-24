@@ -53,30 +53,6 @@ def _team_state(store, session_id="job"):
     return store.get_session(session_id).metadata["team_session_state"]
 
 
-@pytest.mark.parametrize(
-    ("statuses", "kept"),
-    [
-        (["completed", "completed"], []),
-        (["completed", "failed", "failed"], ["0"]),
-        (["completed", "failed", "completed"], ["0"]),
-        (["completed", "not started"], ["0"]),
-        (["failed", "not started"], []),
-    ],
-)
-def test_begin_declared_run_keeps_only_work_before_the_stop(store, statuses, kept):
-    _save(store, statuses)
-    yrs.begin_declared_run("job")
-    state = _team_state(store)
-    assert list(state["tasks"]) == kept
-    assert state["state"] == {"seen": 1}
-    assert ("tasks_fingerprint" in state) is bool(kept)
-
-
-def test_begin_declared_run_does_not_create_a_session(store):
-    yrs.begin_declared_run("missing")
-    assert not store.session_exists("missing")
-
-
 def _apply(path, **kw):
     flags = dict(cli_session=None, cli_create_session=False, cli_continue=False)
     return yrs.apply_yaml_session_defaults(str(path), **{**flags, **kw})
@@ -218,6 +194,26 @@ def test_the_registry_is_only_loaded_when_it_decides(store, tmp_path, monkeypatc
     assert len(loaded) == 1
 
 
+@pytest.mark.parametrize("flags", [{}, {"cli_create_session": True}])
+def test_an_older_wrapper_runs_the_file_without_the_session(
+    store, tmp_path, monkeypatch, caplog, flags
+):
+    """It would answer from the saved run, so the session is left alone."""
+    from praisonai_code import _wrapper_bridge
+
+    path = tmp_path / "agents.yaml"
+    path.write_text("session_id: job\n" + TASKS)
+    saved = _save(store, ["completed", "completed"])
+    monkeypatch.setattr(
+        _wrapper_bridge, "optional_wrapper_attr", lambda *args: type("OldAdapter", (), {})
+    )
+    with caplog.at_level(logging.WARNING, logger=yrs.__name__):
+        assert _apply(path, **flags) == (None, False)
+    assert "pip install -U praisonai" in caplog.text
+    assert _team_state(store) == saved
+    assert _apply(path, cli_session="job") == ("job", False)
+
+
 @pytest.fixture
 def team(store, monkeypatch, tmp_path):
     """Run agents.yaml for real, with the model replaced by a recorder."""
@@ -245,7 +241,7 @@ def team(store, monkeypatch, tmp_path):
         if name == world.broken:
             raise RuntimeError("model unavailable")
         world.done.append(name)
-        world.histories.append(len(history))
+        world.histories.append([message["role"] for message in history])
         return f"answer {name}"
 
     def llm_answer(self, prompt=None, chat_history=None, **kwargs):
@@ -289,10 +285,51 @@ def team(store, monkeypatch, tmp_path):
 @pytest.mark.parametrize("flags", [[], ["--profile"]])
 def test_a_finished_declared_run_is_done_again_with_its_conversation(team, flags):
     assert team.run(*flags) == ["ONE", "TWO"]
-    assert team.histories == [0, 0]
+    assert team.histories == [[], []]
     assert team.run(*flags) == ["ONE", "TWO"]
     assert team.exit_code == 0
-    assert all(length > 0 for length in team.histories)
+    assert team.histories == [["user", "assistant"]] * 2
+    # The prompts are the same each time, and every turn is still there.
+    assert team.run(*flags) == ["ONE", "TWO"]
+    assert team.histories == [["user", "assistant"] * 2] * 2
+
+
+@pytest.mark.parametrize("flags", [[], ["--profile"]])
+def test_a_run_that_never_finishes_keeps_the_saved_run(team, store, monkeypatch, flags):
+    from praisonaiagents import AgentTeam
+
+    team.run()
+    saved = _team_state(store)
+    good = team.path.read_text()
+
+    team.path.write_text(good.replace("    goal: write\n", "", 1))
+    assert team.run(*flags) == []
+    assert team.exit_code == 1
+    assert _team_state(store) == saved
+    team.path.write_text(good)
+
+    seen = []
+
+    async def stopped(self, *args, **kwargs):
+        seen.append(_team_state(store))
+        raise RuntimeError("stopped before the save")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AgentTeam, "astart", stopped)
+        assert team.run(*flags) == []
+        assert team.exit_code == 1
+    assert seen == [saved]
+    assert _team_state(store) == saved
+    assert team.run("--session", "job") == []
+    assert team.exit_code == 0
+
+
+def test_an_edited_task_list_is_not_a_mismatch_after_a_finished_run(team, caplog):
+    team.run()
+    team.path.write_text(team.path.read_text().replace("Do TWO,", "Do TWO well,"))
+    with caplog.at_level(logging.WARNING):
+        assert team.run() == ["ONE", "TWO"]
+    assert "different task set" not in caplog.text
 
 
 def test_explicit_resume_still_restores_the_finished_run(team):

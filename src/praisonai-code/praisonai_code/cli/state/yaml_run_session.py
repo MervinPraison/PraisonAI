@@ -220,43 +220,19 @@ def _saved_team_run(session_id: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def begin_declared_run(session_id: str) -> None:
-    """Make the next run in a YAML-declared session do its outstanding tasks.
+def _wrapper_reuses_declared_sessions() -> bool:
+    """Whether the installed ``praisonai`` can run a declared session again.
 
-    Restoring a team skips every task saved as completed or failed. A declared
-    session is reused by each run of the file, so after a finished run all tasks
-    are due again, and after a stopped run the ones from the first unfinished
-    task on. Shared state and conversation are kept. Explicit ``--session`` and
-    ``--continue`` do not come here and restore the saved run as it is.
+    The packages are released separately. An older ``praisonai`` restores every
+    finished task, so it would answer from the saved run without a word.
     """
-    from praisonaiagents.session.store import get_default_session_store
+    from ..._wrapper_bridge import optional_wrapper_attr
 
-    state = _saved_team_run(session_id)
-    if state is None:
-        return
-    done: Dict[str, Any] = {}
-    for task_id, task in state["tasks"].items():
-        if not isinstance(task, dict) or task.get("status") != "completed":
-            break
-        done[task_id] = task
-    if len(done) == len(state["tasks"]):
-        done = {}
-    updated = {**state, "tasks": done}
-    if not done:
-        # No task is restored, so an edited task list is not a mismatch.
-        updated.pop("tasks_fingerprint", None)
-    try:
-        saved = get_default_session_store().update_session_metadata(
-            session_id, team_session_state=updated
-        )
-    except Exception as exc:
-        logger.debug("Preparing session %s failed", session_id, exc_info=exc)
-        saved = False
-    if not saved:
-        logger.warning(
-            "Could not start a new run in session %s; tasks it already finished "
-            "may be skipped.", session_id,
-        )
+    adapter = optional_wrapper_attr(
+        "praisonai.framework_adapters.praisonai_adapter", "PraisonAIAdapter"
+    )
+    # Without the wrapper the run itself reports what to install.
+    return adapter is None or getattr(adapter, "SUPPORTS_DECLARED_SESSION", False)
 
 
 def apply_yaml_session_defaults(
@@ -300,6 +276,12 @@ def apply_yaml_session_defaults(
         )
     if not spec.session_id:
         return cli_session, cli_create_session
+    if not cli_fork and not _wrapper_reuses_declared_sessions():
+        logger.warning(
+            "Session '%s' in %s is ignored: it needs a newer praisonai package. "
+            "Run: pip install -U praisonai", spec.session_id, file_path,
+        )
+        return None, False
 
     if cli_create_session:
         return spec.session_id, True
