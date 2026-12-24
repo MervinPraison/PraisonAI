@@ -47,6 +47,16 @@ describe('sandbox command filter', () => {
     expect((await new SandboxExecutor({ cwd: dir, mode: 'basic' }).execute('echo *.txt')).stdout).toBe('a.txt\n');
   });
 
+  it.each([
+    ['printf "[%s]" --name="a b" x"y z"w', '[--name=a b][xy zw]'],
+    ['printf "[%s]" "it\'s" \'say "hi"\' ""', '[it\'s][say "hi"][]'],
+    ['printf "[%s]" a\\ b "say \\"hi\\""', '[a b][say "hi"]'],
+  ])('splits words as a shell does: %s', async (command, expected) => {
+    for (const mode of ['strict', 'basic'] as const) {
+      expect((await new SandboxExecutor({ cwd: dir, mode }).execute(command)).stdout).toBe(expected);
+    }
+  });
+
   it.each(['strict', 'basic', 'network-isolated'] as const)('passes only basic host variables in %s mode', async (mode) => {
     process.env.MY_SERVICE_TOKEN = 'host-value';
     process.env.MY_SETTING = 'allowed-value';

@@ -109,10 +109,15 @@ export function containsShellMetacharacters(command: string): boolean {
   return SHELL_METACHAR_PATTERN.test(command);
 }
 
+/** Split a command into words as `sh` does: quotes and backslashes are resolved, nothing is expanded. */
 function parseCommandParts(command: string): { cmd: string; args: string[] } {
-  const parts = command.trim().match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? [];
-  const unquoted = parts.map((part) => part.replace(/^["']|["']$/g, ''));
-  return { cmd: unquoted[0] ?? '', args: unquoted.slice(1) };
+  // A backslash outside quotes is part of the path on Windows.
+  const word = process.platform === 'win32' ? /(?:[^\s"']|"[^"]*"|'[^']*')+/g : /(?:\\.|[^\s"'\\]|"(?:\\.|[^"\\])*"|'[^']*')+/g;
+  const part = process.platform === 'win32' ? /"([^"]*)"|'([^']*)'/g : /"((?:\\.|[^"\\])*)"|'([^']*)'|\\(.)/g;
+  const words = (command.match(word) ?? []).map((text) =>
+    text.replace(part, (_, double?: string, single?: string, escaped?: string) =>
+      double !== undefined ? double.replace(/\\(["\\])/g, '$1') : single ?? escaped ?? ''));
+  return { cmd: words[0] ?? '', args: words.slice(1) };
 }
 
 function expandHome(word: string): string {
