@@ -205,6 +205,16 @@ describe('FileMemory', () => {
     expect((await reopened.getAll()).map(e => e.content)).toEqual(['d', 'e']);
   });
 
+  test('the default limit does not mark an entry as deleted that still waits to be written', async () => {
+    const memory = createFileMemory({ filePath: testFilePath });
+    (memory as any).maxEntries = 1; // Stand-in for the default of 10,000
+    await Promise.all(['a', 'b', 'c'].map(content => memory.add(content, 'user')));
+    expect(memory.size).toBe(1);
+
+    const reopened = createFileMemory({ filePath: testFilePath });
+    expect((await reopened.getAll()).map(e => e.content)).toEqual(['a', 'b', 'c']);
+  });
+
   test('the default limit hides old entries without deleting them from the file', async () => {
     const saved = Array.from({ length: 10001 }, (_, i) =>
       JSON.stringify({ id: `id${i}`, content: `m${i}`, role: 'user', timestamp: i }) + '\n').join('');

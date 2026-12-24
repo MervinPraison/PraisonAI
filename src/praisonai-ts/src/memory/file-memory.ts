@@ -278,13 +278,15 @@ export class FileMemory {
   }
 
   private async appendEntries(entries: FileMemoryEntry[]): Promise<void> {
+    // Entries can be hidden while they wait in the queue; that is not to be saved
+    const lines = entries.map(e => JSON.stringify(e) + '\n').join('');
     // Queue writes to ensure order
     const write = this.writeQueue.then(async () => {
       const fs = await import('fs/promises');
       // A failed append may have left an unfinished JSONL line.
       const separator = this.appendNeedsSeparator ? '\n' : '';
       this.appendNeedsSeparator = true;
-      await fs.appendFile(this.filePath, separator + entries.map(e => JSON.stringify(e) + '\n').join(''));
+      await fs.appendFile(this.filePath, separator + lines);
       this.appendNeedsSeparator = false;
     });
     // Report this write's error to its caller without blocking later writes.

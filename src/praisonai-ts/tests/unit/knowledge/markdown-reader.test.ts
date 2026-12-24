@@ -95,6 +95,14 @@ describe('MarkdownReader fenced code', () => {
     expect(doc.content).toBe('# code\nSee docs.');
   });
 
+  it.each([
+    [['```make', '\tnpm test  ', '', '```', ''], '\tnpm test  \n'],
+    [['', '', '~~~', '  a:', '    b', '~~~', '', '  After.  '], '  a:\n    b\n\n  After.'],
+    [['  Before.', '```\r', '  code\r', '```\r', ''], 'Before.\n  code'],
+  ])('keeps the white space of code at either end of the document: %j', (lines, content) => {
+    expect(parse(...lines).content).toBe(content);
+  });
+
   it('keeps code as written, without the fences', () => {
     const code = ['  - **a** `b` > c', '> quoted', '', '1. step'];
 

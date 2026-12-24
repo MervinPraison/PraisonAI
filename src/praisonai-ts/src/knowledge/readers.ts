@@ -226,12 +226,18 @@ export class MarkdownReader implements Reader {
         let from = 0;
         for (let index = 0; index <= lines.length; index++) {
             if (index < lines.length && !isCode[index]) continue;
-            if (index > from) text.push(this.stripMarkdown(lines.slice(from, index).join('\n')));
+            if (index > from) {
+                let prose = this.stripMarkdown(lines.slice(from, index).join('\n'));
+                if (!text.length) prose = prose.trimStart();
+                if (index === lines.length) prose = prose.trimEnd();
+                // Code at either end of the document keeps its white space
+                if (prose || (text.length && index < lines.length)) text.push(prose);
+            }
             const code = codeText.get(index);
             if (code !== undefined) text.push(code);
             from = index + 1;
         }
-        return text.join('\n').trim();
+        return text.join('\n').replace(/\r$/, '');
     }
 
     private stripMarkdown(content: string): string {
@@ -244,8 +250,7 @@ export class MarkdownReader implements Reader {
             // `^` also matches inside \r\n, where `\s*` would remove the \n and join the lines
             .replace(/(?<!\r(?=\n))^\s*[-*+]\s+/gm, '') // Lists
             .replace(/(?<!\r(?=\n))^\s*\d+\.\s+/gm, '') // Numbered lists
-            .replace(/^>\s+/gm, '') // Blockquotes
-        ;
+            .replace(/^>\s+/gm, ''); // Blockquotes
     }
 }
 
