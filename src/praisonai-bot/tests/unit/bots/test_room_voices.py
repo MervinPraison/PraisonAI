@@ -339,17 +339,18 @@ def test_gateway_agent_limits_reach_room_member_clones(tmp_path, monkeypatch):
 
     gw = WebSocketGateway()
     gw._create_agents_from_config({
-        "capped": {"instructions": "x", "max_budget": 0.5, "max_execution_time": 30},
+        "capped": {"instructions": "x", "max_budget": 0.5, "max_execution_time": 30, "max_steps": 4},
         "free": {"instructions": "x"},
     })
     capped = gw.get_agent("capped")
     clone = capped.clone_for_channel()  # rooms run on clones
     assert capped._max_budget == clone._max_budget == 0.5
     assert capped.max_execution_time == clone.max_execution_time == 30
+    assert capped.execution.resolved_max_steps() == clone.execution.resolved_max_steps() == 4
     assert gw.get_agent("free")._max_budget is None
 
 
-@pytest.mark.parametrize("key", ["max_budget", "max_execution_time"])
+@pytest.mark.parametrize("key", ["max_budget", "max_execution_time", "max_steps"])
 @pytest.mark.parametrize("bad", [0, -1, "1", True, float("nan"), float("inf")])
 def test_gateway_rejects_bad_agent_limits(key, bad, tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
