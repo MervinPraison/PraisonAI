@@ -3248,6 +3248,14 @@ class ChatMixin:
             self._append_to_chat_history(note)
             self._persist_message("user", note["content"])
 
+    @staticmethod
+    def _prompt_with_steering(prompt, notes):
+        """Fold the notes of a rolled-back stream into the prompt, as chat() does."""
+        if not notes:
+            return prompt
+        text = "\n\n".join(note["content"] for note in notes)
+        return f"{prompt}\n\n{text}" if isinstance(prompt, str) else [*prompt, {"type": "text", "text": text}]
+
     def _notify_llm(self, event, **metrics):
         """Fire the ``llm_start``/``llm_end`` display callback for one streamed request."""
         _get_display_functions()['execute_sync_callback'](event, model=self.llm, agent_name=self.name, **metrics)
@@ -7188,6 +7196,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _tools_ran = False
         _round_open = False  # calls are in the history without all their replies
         _no_replay = False
+        _steering_notes = []  # taken from the queue; a fallback request needs them again
         # Final text of a completed stream; the after-turn pipeline runs once,
         # outside the try below, so its failure never triggers the fallback.
         _turn_started = time.time()
@@ -7324,7 +7333,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         'max_tool_calls_per_turn': self._resolve_max_tool_calls(),
                     }
                     if getattr(self, '_message_steering', None) is not None:
-                        stream_llm_kwargs['steering_drain'] = self._drain_steering_messages
+                        def drain_steering():
+                            notes = self._drain_steering_messages()
+                            inject_steering(_steering_notes, lambda: notes)
+                            return notes
+                        stream_llm_kwargs['steering_drain'] = drain_steering
                     stream_llm_kwargs.update(stream_sampling_kwargs)
                     _custom_llm_started = time.time()
                     _custom_llm_tally = []
@@ -8138,12 +8151,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if _tools_ran or _yielded_text or _no_replay or is_hook_failure(e):
                         raise
                     # Fall back to simulated streaming (preserving newlines/indentation)
-                    if _steering_notes:
-                        # Rolled back above; fold them into the prompt as chat() does.
-                        _notes = "\n\n".join(note["content"] for note in _steering_notes)
-                        prompt = (f"{prompt}\n\n{_notes}" if isinstance(prompt, str)
-                                  else [*prompt, {"type": "text", "text": _notes}])
-                    response = self._stream_fallback_chat(prompt, kwargs, e)
+                    response = self._stream_fallback_chat(
+                        self._prompt_with_steering(prompt, _steering_notes), kwargs, e)
                     if response:
                         tokens = re.findall(r'\S+\s*|\s+', str(response))
                         chunk_size = max(1, len(tokens) // 20)
@@ -8188,7 +8197,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 return "failed"
             # Graceful fallback to non-streaming if streaming fails
             logger.warning("Streaming failed, falling back to regular response: %s", _redacted(e))
-            response = self._stream_fallback_chat(prompt, kwargs, e)
+            response = self._stream_fallback_chat(
+                self._prompt_with_steering(prompt, _steering_notes), kwargs, e)
             if response:
                 yield response
         finally:

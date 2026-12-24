@@ -141,6 +141,27 @@ def test_stream_fallback_takes_steering_between_rounds(stub, route):
     assert str(REQUESTS[-1][1]).count("focus on cost") == 1
 
 
+@on_litellm
+def test_steering_reaches_the_request_made_after_a_failed_stream(stub, monkeypatch, route):
+    """The stream and its own plain request both fail, so the agent sends the turn again."""
+    post = server._Handler.do_POST
+
+    def fail_twice(handler):
+        STATE["fail"] = len(REQUESTS) < 2
+        post(handler)
+
+    monkeypatch.setattr(server, "_ERR", {"error": {"message": "Bad request"}})
+    send = server._Handler._send
+    monkeypatch.setattr(server._Handler, "_send", lambda self, status, *args: send(
+        self, 400 if status == 401 else status, *args))
+    monkeypatch.setattr(server._Handler, "do_POST", fail_twice)
+    agent = _agent(route, stub, message_steering=True)
+    agent.steer("focus on cost")
+    assert _turn(agent, "stream").strip() == "hello"
+    assert [str(request).count("focus on cost") for _, request in REQUESTS] == [1, 1, 1]
+    assert str(agent.chat_history).count("focus on cost") == 1
+
+
 @stream_loops
 def test_cancelled_stream_leaves_the_steering_note_for_the_next_turn(
         stub, new_query_each_round, display_events, fallback):
