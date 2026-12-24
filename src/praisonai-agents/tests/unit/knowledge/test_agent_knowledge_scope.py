@@ -272,6 +272,18 @@ def test_entries_of_other_agents_do_not_crowd_out_the_shared_ones(db_path):
     assert "private" in agent.retrieve("office", agent_id="someone-else").context
 
 
+def test_shared_instance_returns_as_many_entries_as_top_k_asks_for(db_path):
+    kb = Knowledge(config={"vector_store": {"provider": "sqlite", "config": {"db_path": str(db_path)}}})
+    for i in range(30):
+        kb.store(f"The office memo {i}.", user_id="praison")
+        kb.store(f"The office secret {i}.", user_id="praison", agent_id="someone-else")
+    agent = Agent(name="A", instructions="x", knowledge=kb, output="silent",
+                  retrieval_config={"top_k": 20, "max_context_tokens": 50_000})
+    for use_rag in (False, True):
+        ctx = _context(agent, "office", use_rag)
+        assert ctx.count("memo") == 20 and "secret" not in ctx
+
+
 def test_rows_from_a_store_that_reports_the_agent_beside_the_metadata():
     """MongoDB and mem0 results are plain dicts with the ids at the top level."""
     class Store:
@@ -354,6 +366,30 @@ def test_partly_indexed_file_is_indexed_again(db_path, tmp_path, monkeypatch, fa
     expected = tmp_path / "expected.db"
     _agent(expected, [source], **settings)._ensure_knowledge_processed()
     assert 0 < partial < complete == _row_count(expected)
+
+
+def test_file_cut_short_on_two_starts_is_still_completed(db_path, tmp_path, monkeypatch):
+    doc = tmp_path / "guide.md"
+    doc.write_text("\n\n".join(f"Section {i} covers topic number {i} in detail." for i in range(40)))
+    settings = {"chunk_size": 60, "chunk_overlap": 0}
+    expected = tmp_path / "expected.db"
+    _agent(expected, [doc], **settings)._ensure_knowledge_processed()
+    chunks = _row_count(expected)
+
+    real_store = Knowledge.store
+    for _ in range(2):
+        calls = []
+
+        def failing(self, text, **kwargs):
+            calls.append(text)
+            return real_store(self, text, **kwargs) if len(calls) <= chunks * 0.6 else []
+
+        monkeypatch.setattr(Knowledge, "store", failing)
+        _agent(db_path, [doc], **settings)._ensure_knowledge_processed()
+        assert 0 < _row_count(db_path) < chunks
+    monkeypatch.setattr(Knowledge, "store", real_store)
+    assert "topic number 39" in _context(_agent(db_path, [doc], **settings), "topic number 39")
+    assert _row_count(db_path) == chunks
 
 
 def test_folder_restart_only_touches_the_files_that_changed(db_path, tmp_path, monkeypatch):

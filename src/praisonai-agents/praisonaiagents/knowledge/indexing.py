@@ -587,6 +587,10 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
             and len(entries) >= entries[0].metadata.get("chunks", 1):
         return
     stored[source_id] = None
+    if not is_cloud_source(source):
+        # What a cut-short run left goes first: two such halves would count as a whole.
+        _delete_entries(knowledge, [e for e in entries if e.metadata.get("source_hash") == source_hash])
+        entries = [e for e in entries if e.metadata.get("source_hash") != source_hash]
     # Old entries stay readable until the new ones are stored. mem0 may instead
     # merge new text into an old entry, so there they have to go first.
     if entries and getattr(knowledge.memory, "merges_entries", False):

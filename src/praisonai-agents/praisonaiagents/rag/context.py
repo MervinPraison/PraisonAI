@@ -191,6 +191,9 @@ def search_knowledge(
     Returns:
         List of search results (dicts or SearchResultItem objects)
     """
+    if scope.get("visible_to") is not None:
+        # This search fills up to a limit, so it has to know how many are wanted.
+        scope.setdefault("limit", max(top_k, 10))
     results = knowledge.search(query=query, **{k: v for k, v in scope.items() if v is not None})
     if isinstance(results, dict):
         results = results.get("results")
