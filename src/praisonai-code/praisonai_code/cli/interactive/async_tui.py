@@ -2341,6 +2341,11 @@ Example: /handoff code "refactor the auth module" """
                             thread_name="praisonai-tui-turn",
                         )
                         logger.debug("Used async execution (astart)")
+                    except InterruptedError:
+                        # Stopped or out of time: a second run would repeat its tools.
+                        if getattr(agent, "last_stop_reason", None) != "cancelled":
+                            raise
+                        response = "Task interrupted: user"  # as the LiteLLM route answers
                     except Exception as e:
                         logger.debug(f"Async execution failed: {e}, falling back to sync")
                         # Fallback to sync

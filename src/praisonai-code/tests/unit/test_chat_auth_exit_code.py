@@ -6,7 +6,11 @@ silently exiting 0. These tests exercise the failure-detection plumbing in
 ``AsyncTUI`` without making any real network calls.
 """
 
+import asyncio
 import logging
+from types import SimpleNamespace
+
+import pytest
 
 from praisonai_code.cli.interactive.async_tui import (
     AsyncTUI,
@@ -101,6 +105,35 @@ def test_execution_failed_flag_set_on_logged_auth_error(monkeypatch):
     tui.run_single("Hello")
 
     assert tui.execution_failed is True
+
+
+@pytest.mark.parametrize("reason, failed", [("cancelled", False), ("timeout", True)])
+def test_a_stopped_turn_is_not_run_again(monkeypatch, reason, failed):
+    """The sync fallback is for a broken async path, not for a turn the user or a limit stopped."""
+    tui, runs = _make_tui(), []
+
+    class _StoppedAgent:
+        name = "ChatAgent"
+        tools = ()
+        last_stop_reason = reason
+
+        async def astart(self, prompt):
+            runs.append("astart")
+            raise InterruptedError(f"OpenAI request cancelled: {reason}")
+
+        def start(self, prompt):
+            runs.append("start")
+            return "a second run"
+
+    monkeypatch.setattr(tui, "_get_agent", lambda *a, **k: _StoppedAgent())
+    monkeypatch.setattr("praisonai_code._wrapper_bridge.import_wrapper_module", lambda name: SimpleNamespace(
+        run_sync_or_offload=lambda coro, **kw: asyncio.run(coro)))
+
+    result = tui.run_single("Hello")
+
+    assert runs == ["astart"]
+    assert tui.execution_failed is failed
+    assert "second run" not in result
 
 
 def test_execution_not_failed_on_success(monkeypatch):
