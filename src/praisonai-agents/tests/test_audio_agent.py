@@ -3,7 +3,7 @@ Unit tests for AudioAgent class.
 Tests TTS (speech) and STT (transcribe) operations with mocked LiteLLM.
 """
 import pytest
-from unittest.mock import Mock, MagicMock, patch
+from unittest.mock import AsyncMock, Mock, MagicMock, patch
 from dataclasses import dataclass
 from typing import Optional
 
@@ -260,15 +260,131 @@ class TestAudioAgentSTT:
         stt_agent._litellm.transcription.assert_called_once()
     
     def test_transcribe_with_language(self, stt_agent, tmp_path):
-        """Test transcription with language parameter."""
+        """Test Whisper and Groq keep the singular language parameter."""
         audio_file = tmp_path / "test.mp3"
         audio_file.write_bytes(b"fake audio data")
-        
+
+        for model in ("openai/whisper-1", "groq/whisper-large-v3"):
+            with open(audio_file, "rb") as f:
+                stt_agent.transcribe(f, language="en", model=model)
+
+            call_kwargs = stt_agent._litellm.transcription.call_args.kwargs
+            assert call_kwargs["language"] == "en"
+            assert "languages" not in call_kwargs
+
+    def test_gpt_transcribe_uses_languages_for_sync_and_async(self, tmp_path):
+        """Test gpt-transcribe uses its plural language field in both paths."""
+        from praisonaiagents import AudioAgent
+
+        agent = AudioAgent(llm="openai/gpt-transcribe", verbose=False)
+        agent._litellm = MagicMock()
+        agent._litellm.transcription.return_value = MockTranscriptionResponse()
+        agent._litellm.atranscription = AsyncMock(return_value=MockTranscriptionResponse())
+        audio_file = tmp_path / "test.mp3"
+        audio_file.write_bytes(b"fake audio data")
+
         with open(audio_file, "rb") as f:
-            stt_agent.transcribe(f, language="en")
-        
-        call_kwargs = stt_agent._litellm.transcription.call_args.kwargs
-        assert call_kwargs["language"] == "en"
+            agent.transcribe(f, language="en")
+        sync_kwargs = agent._litellm.transcription.call_args.kwargs
+        assert sync_kwargs["languages"] == ["en"]
+        assert "language" not in sync_kwargs
+        assert sync_kwargs["response_format"] == "json"
+
+        agent._audio_config.language = "de"
+        with open(audio_file, "rb") as f:
+            agent.transcribe(f)
+        config_kwargs = agent._litellm.transcription.call_args.kwargs
+        assert config_kwargs["languages"] == ["de"]
+        assert "language" not in config_kwargs
+
+        async def run():
+            with open(audio_file, "rb") as f:
+                await agent.atranscribe(f, language="fr")
+
+        import asyncio
+        asyncio.run(run())
+        async_kwargs = agent._litellm.atranscription.call_args.kwargs
+        assert async_kwargs["languages"] == ["fr"]
+        assert "language" not in async_kwargs
+        assert async_kwargs["response_format"] == "json"
+
+    def test_explicit_languages_kwarg_is_preserved(self, tmp_path):
+        """Test an explicit plural language list wins over the convenience arg."""
+        from praisonaiagents import AudioAgent
+
+        agent = AudioAgent(llm="openai/gpt-transcribe", verbose=False)
+        agent._litellm = MagicMock()
+        agent._litellm.transcription.return_value = MockTranscriptionResponse()
+        audio_file = tmp_path / "test.mp3"
+        audio_file.write_bytes(b"fake audio data")
+
+        with open(audio_file, "rb") as f:
+            agent.transcribe(
+                f,
+                language="en",
+                languages=["fr", "de"],
+                response_format="text",
+            )
+
+        call_kwargs = agent._litellm.transcription.call_args.kwargs
+        assert call_kwargs["languages"] == ["fr", "de"]
+        assert "language" not in call_kwargs
+        assert call_kwargs["response_format"] == "text"
+
+    @pytest.mark.parametrize("use_async", [False, True])
+    @pytest.mark.parametrize("temperature_source", ["explicit", "config"])
+    def test_gpt_transcribe_ignores_temperature(
+        self, tmp_path, caplog, use_async, temperature_source
+    ):
+        """Test unsupported explicit and configured temperatures are not sent."""
+        from praisonaiagents import AudioAgent
+
+        audio = {"temperature": 0.3} if temperature_source == "config" else None
+        agent = AudioAgent(llm="openai/gpt-transcribe", audio=audio, verbose=False)
+        agent._litellm = MagicMock()
+        agent._litellm.transcription.return_value = MockTranscriptionResponse()
+        agent._litellm.atranscription = AsyncMock(return_value=MockTranscriptionResponse())
+        audio_file = tmp_path / "test.mp3"
+        audio_file.write_bytes(b"fake audio data")
+        call_kwargs = {"temperature": 0.3} if temperature_source == "explicit" else {}
+
+        with caplog.at_level("WARNING", logger="praisonaiagents.agent.audio_agent"):
+            with open(audio_file, "rb") as f:
+                if use_async:
+                    import asyncio
+                    asyncio.run(agent.atranscribe(f, **call_kwargs))
+                else:
+                    agent.transcribe(f, **call_kwargs)
+
+        method = agent._litellm.atranscription if use_async else agent._litellm.transcription
+        assert "temperature" not in method.call_args.kwargs
+        assert len(caplog.records) == 1
+        assert "does not support it" in caplog.records[0].message
+
+    def test_whisper_temperature_behavior_is_unchanged(self, stt_agent, tmp_path):
+        """Test Whisper keeps sync config and explicit sync/async temperatures."""
+        import asyncio
+
+        audio_file = tmp_path / "test.mp3"
+        audio_file.write_bytes(b"fake audio data")
+
+        stt_agent._audio_config.temperature = 0.3
+        with open(audio_file, "rb") as f:
+            stt_agent.transcribe(f)
+        assert stt_agent._litellm.transcription.call_args.kwargs["temperature"] == 0.3
+
+        with open(audio_file, "rb") as f:
+            stt_agent.transcribe(f, temperature=0.4)
+        assert stt_agent._litellm.transcription.call_args.kwargs["temperature"] == 0.4
+
+        stt_agent._litellm.atranscription = AsyncMock(return_value=MockTranscriptionResponse())
+        with open(audio_file, "rb") as f:
+            asyncio.run(stt_agent.atranscribe(f, temperature=0.5))
+        assert stt_agent._litellm.atranscription.call_args.kwargs["temperature"] == 0.5
+
+        with open(audio_file, "rb") as f:
+            asyncio.run(stt_agent.atranscribe(f))
+        assert "temperature" not in stt_agent._litellm.atranscription.call_args.kwargs
     
     def test_listen_convenience(self, stt_agent, tmp_path):
         """Test listen() convenience method."""
@@ -308,6 +424,12 @@ class TestAudioAgentProviders:
         
         agent = AudioAgent(llm="openai/whisper-1")
         assert "whisper" in agent.llm
+
+    def test_default_stt_model_is_gpt_transcribe(self):
+        """Test the method-specific STT default uses the current OpenAI model."""
+        from praisonaiagents import AudioAgent
+
+        assert AudioAgent.DEFAULT_STT_MODEL == "openai/gpt-transcribe"
     
     def test_elevenlabs(self):
         """Test ElevenLabs configuration."""
@@ -336,6 +458,26 @@ class TestAudioAgentProviders:
         
         agent = AudioAgent(llm="gemini/gemini-3.8-flash-tts")
         assert "gemini" in agent.llm
+
+
+def test_media_evaluator_transcriber_uses_audio_agent_default(tmp_path):
+    """Test media evaluation does not pin a separate transcription model."""
+    from praisonaiagents.eval.media import MediaEvaluator
+
+    audio_file = tmp_path / "test.mp3"
+    audio_file.write_bytes(b"fake audio data" * 10)
+
+    with patch("praisonaiagents.agent.audio_agent.AudioAgent") as audio_agent:
+        audio_agent.return_value.transcribe.return_value = "hello"
+        result = MediaEvaluator(
+            media_type="audio",
+            expected_text="hello",
+        ).evaluate(str(audio_file))
+
+    assert result.passed
+    audio_agent.assert_called_once_with()
+    audio_agent.return_value.transcribe.assert_called_once_with(str(audio_file))
+    assert result.metadata["transcription"] == "hello"
 
 
 if __name__ == "__main__":
