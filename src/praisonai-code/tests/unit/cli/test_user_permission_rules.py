@@ -9,9 +9,13 @@ from praisonai_code.cli.features._approval_bridge import apply_user_permissions,
 
 
 @pytest.fixture(autouse=True)
-def _dirs(tmp_path, monkeypatch):
+def _dirs(isolated_config_env, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.delenv("PRAISONAI_HOME", raising=False)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path / "home")
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home" / ".praisonai"))
+    monkeypatch.setattr("praisonaiagents.permissions.manager.DEFAULT_PERMISSIONS_DIR",  # set at import
+                        str(tmp_path / "home" / ".praisonai" / "permissions"))
     (tmp_path / "home" / ".praisonai").mkdir(parents=True)
     (tmp_path / "work" / ".praisonai").mkdir(parents=True)
     monkeypatch.chdir(tmp_path / "work")
@@ -215,8 +219,9 @@ def test_a_refused_managed_url_is_still_reported_to_the_command(monkeypatch):
         resolver.ConfigResolver().resolve()
 
 
-@pytest.mark.parametrize("typed, approved", [("a\n", True), ("", False), ("x\n", False), ("d\n", False)])
-def test_prompt_of_a_rule_takes_a_piped_answer_without_waiting(monkeypatch, typed, approved):
+@pytest.fixture
+def ask_on_pipe(monkeypatch):
+    """Ask one or more times with stdin on a pipe that stays open; returns the decisions."""
     import asyncio
     import os
 
@@ -224,15 +229,54 @@ def test_prompt_of_a_rule_takes_a_piped_answer_without_waiting(monkeypatch, type
     from praisonaiagents.approval import ApprovalRequest
 
     read_fd, write_fd = os.pipe()
-    os.write(write_fd, typed.encode())
-    backend = InteractiveCLIApprovalBackend()
-    backend.ready_answers_only = True
-    request = ApprovalRequest(tool_name="lookup", arguments={}, risk_level="low")
+
+    def _ask(typed="", times=1):
+        os.write(write_fd, typed.encode())
+        backend = InteractiveCLIApprovalBackend()
+        backend.ready_answers_only = True
+        request = ApprovalRequest(tool_name="lookup", arguments={}, risk_level="low")
+        return [asyncio.run(asyncio.wait_for(backend.request_approval(request), 10)) for _ in range(times)]
+
+    _ask.send = lambda data: os.write(write_fd, data)
     with os.fdopen(read_fd) as stdin:
-        monkeypatch.setattr("sys.stdin", stdin)  # the pipe stays open while the prompt runs
-        decision = asyncio.run(asyncio.wait_for(backend.request_approval(request), 10))
+        monkeypatch.setattr("sys.stdin", stdin)
+        yield _ask
         os.close(write_fd)
-    assert decision.approved is approved
+
+
+_pollable_pipe = pytest.mark.skipif(sys.platform == "win32", reason="a pipe cannot be polled on Windows")
+
+
+@pytest.mark.parametrize("typed, approved", [
+    ("a\n", True), *(pytest.param(typed, False, marks=_pollable_pipe) for typed in ("", "x\n", "d\n")),
+])
+def test_prompt_of_a_rule_takes_a_piped_answer_without_waiting(ask_on_pipe, typed, approved):
+    assert ask_on_pipe(typed)[0].approved is approved
+
+
+@_pollable_pipe
+def test_prompt_of_a_rule_is_shown_before_it_waits(ask_on_pipe, monkeypatch):
+    import io
+
+    class _Caller(io.StringIO):
+        """Answers once, when flushed output shows the question."""
+        answered = False
+
+        def flush(self):
+            if not self.answered and "Your choice" in self.getvalue():
+                self.answered = True
+                ask_on_pipe.send(b"a\n")
+
+    monkeypatch.setattr("sys.stdout", _Caller())
+    assert ask_on_pipe()[0].approved is True
+
+
+@pytest.mark.parametrize("typed, expected", [
+    ("a\na\n", [(True, None), (True, None)]),
+    ("d\nread it instead\na\n", [(False, "read it instead"), (True, None)]),
+])
+def test_prompts_of_a_rule_use_answers_sent_together(ask_on_pipe, typed, expected):
+    assert [(d.approved, d.feedback) for d in ask_on_pipe(typed, times=2)] == expected
 
 
 @pytest.mark.parametrize("typed, approved", [("", False), ("n", False), ("N", False), ("o", True), ("a", True)])

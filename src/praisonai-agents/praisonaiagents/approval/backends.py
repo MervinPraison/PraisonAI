@@ -91,6 +91,25 @@ def stdin_can_answer() -> bool:
     except (OSError, ValueError, TypeError):  # Windows, or an object without a descriptor
         return True
 
+
+def read_ready_line(prompt: str = "") -> str:
+    """``input(prompt)`` that raises ``TimeoutError`` when stdin stays silent.
+
+    The prompt is shown before the wait. Lines sent together stay on the pipe
+    until each is asked for, because ``stdin_can_answer`` cannot see text that
+    Python has already buffered.
+    """
+    import io
+    import sys
+    if _stdin_is_terminal():
+        return input(prompt)
+    print(prompt, end="", flush=True)
+    if not stdin_can_answer():
+        raise TimeoutError("No answer on stdin (no terminal)")
+    if isinstance(sys.stdin, io.TextIOWrapper):
+        sys.stdin._CHUNK_SIZE = 1  # no read-ahead; decoding and line ends stay Python's
+    return input()
+
 # Lazy Rich imports (same pattern as old approval.py)
 _rich_console = None
 _rich_panel = None
@@ -290,7 +309,7 @@ class ConsoleBackend:
     """Interactive Rich terminal prompt.  Default for CLI usage.
 
     With ``ready_answers_only``, a prompt without a terminal takes an answer that
-    was piped in and denies at once when stdin stays silent.
+    arrives within a moment of being asked and denies when stdin stays silent.
     """
 
     def __init__(self, ready_answers_only: bool = False):
@@ -333,7 +352,8 @@ class ConsoleBackend:
         ``scope_pattern`` is the reusable target to persist for ``always``
         (``None`` otherwise). ``feedback`` carries optional free-text guidance
         captured by the "deny & redirect" choice (``None`` otherwise).
-        A plain denial returns ``(False, "once", None, None)``.
+        A plain denial returns ``(False, "once", None, None)``. Returns ``None``
+        when only ready answers are taken and none arrived.
         """
         Console = _get_rich_console()
         Panel = _get_rich_panel()
@@ -387,6 +407,10 @@ class ConsoleBackend:
 
         suggested = _suggest_scope_pattern(request)
         always_label = f"always ({suggested})" if suggested else "always"
+        source: dict = {}
+        if self._ready_answers_only and not _stdin_is_terminal():
+            from types import SimpleNamespace
+            source["stream"] = SimpleNamespace(readline=read_ready_line)
 
         try:
             console.print(Text.assemble(
@@ -398,7 +422,10 @@ class ConsoleBackend:
                 "Choice",
                 choices=["o", "s", "a", "n", "d"],
                 default="n",
+                **source,
             )
+        except TimeoutError:
+            return None
         except (KeyboardInterrupt, EOFError):
             return (False, "once", None, None)
 
@@ -406,8 +433,8 @@ class ConsoleBackend:
             return (False, "once", None, None)
         if choice == "d":
             try:
-                feedback = Prompt.ask("What should the agent do instead?").strip()
-            except (KeyboardInterrupt, EOFError):
+                feedback = Prompt.ask("What should the agent do instead?", **source).strip()
+            except (KeyboardInterrupt, EOFError, TimeoutError):
                 feedback = ""
             return (False, "once", None, feedback or None)
         if choice == "s":
@@ -429,9 +456,6 @@ class ConsoleBackend:
         deadline = time.monotonic() + wait
         # Acquire before spawning. A queued prompt must never start after its deadline.
         if not _console_prompt_lock.acquire(timeout=wait):
-            return None
-        if self._ready_answers_only and not stdin_can_answer():
-            _console_prompt_lock.release()
             return None
         box: dict = {}
         finished = threading.Condition()

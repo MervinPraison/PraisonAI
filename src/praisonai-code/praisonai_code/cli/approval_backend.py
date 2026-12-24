@@ -195,10 +195,12 @@ class InteractiveCLIApprovalBackend:
     def _read_answer(self, prompt: str) -> str:
         if self.ready_answers_only:
             from praisonaiagents.approval import backends
-            # Older cores have no such check and wait.
-            if not getattr(backends, "stdin_can_answer", lambda: True)():
+            try:
+                # Older cores have no such reader and wait.
+                return getattr(backends, "read_ready_line", input)(prompt).strip()
+            except TimeoutError as exc:
                 logger.warning("No answer on stdin (no terminal), so the tool call is denied.")
-                raise EOFError
+                raise EOFError from exc
         return input(prompt).strip()
 
     def _prompt_deny_reason(self) -> Optional[str]:

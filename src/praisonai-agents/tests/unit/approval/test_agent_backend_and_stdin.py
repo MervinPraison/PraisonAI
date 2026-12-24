@@ -1,5 +1,6 @@
 """The agent's own approval backend governs loop verdicts, and a console prompt without a terminal can't hang forever."""
 
+import io
 import os
 import sys
 import time
@@ -140,6 +141,91 @@ def test_a_late_answer_frees_stdin_for_the_next_prompt(pipe_stdin):
 def test_console_prompt_still_reads_a_piped_answer(pipe_stdin):
     pipe_stdin(b"o\n")
     assert ConsoleBackend().request_approval_sync(_request(), timeout=5).approved is True
+
+
+class _AnswerOncePromptIsSeen(io.StringIO):
+    """A caller that sends *data* when flushed output shows *text*."""
+
+    def __init__(self, send, text, data):
+        super().__init__()
+        self._send, self._text, self._data = send, text, data
+
+    def flush(self):
+        if self._data and self._text in self.getvalue():
+            self._send(self._data)
+            self._data = b""
+
+
+_pollable_pipe = pytest.mark.skipif(sys.platform == "win32", reason="a pipe cannot be polled on Windows")
+
+
+@_pollable_pipe
+def test_ready_only_prompt_is_shown_before_it_waits(pipe_stdin, monkeypatch):
+    monkeypatch.setattr(sys, "stdout", _AnswerOncePromptIsSeen(pipe_stdin, "Choice", b"o\n"))
+    assert ConsoleBackend(ready_answers_only=True).request_approval_sync(_request(), timeout=10).approved is True
+
+
+@_pollable_pipe
+@pytest.mark.parametrize("sent", [b"", b"x\n"])
+def test_ready_only_prompt_on_a_silent_pipe_is_denied(pipe_stdin, sent):
+    pipe_stdin(sent)
+    started = time.monotonic()
+    decision = ConsoleBackend(ready_answers_only=True).request_approval_sync(_request(), timeout=30)
+    assert decision.approved is False and "no terminal" in decision.reason
+    assert time.monotonic() - started < 10
+
+
+@_pollable_pipe
+def test_an_interrupted_wait_leaves_the_prompt_free(pipe_stdin, monkeypatch):
+    import select
+    import threading
+
+    lock = threading.Lock()
+    monkeypatch.setattr(approval_backends, "_console_prompt_lock", lock)
+
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(select, "select", interrupted)
+        try:
+            ConsoleBackend(ready_answers_only=True).request_approval_sync(_request(), timeout=5)
+        except KeyboardInterrupt:
+            pass
+    assert lock.acquire(timeout=5)
+    lock.release()
+
+
+@pytest.mark.parametrize("sent, expected", [
+    (b"o\ns\n", [("once", None), ("session", None)]),
+    ("d\r\nnur lesen \u00e4\u20ac\r\no\r\n".encode(), [(None, "nur lesen \u00e4\u20ac"), ("once", None)]),
+])
+def test_ready_only_prompts_use_answers_sent_together(pipe_stdin, monkeypatch, sent, expected):
+    sys.stdin.reconfigure(encoding="utf-8")
+    pipe_stdin(sent)
+    decisions = [ConsoleBackend(ready_answers_only=True).request_approval_sync(_request(), timeout=10)
+                 for _ in expected]
+    assert [(d.scope if d.approved else None, d.feedback) for d in decisions] == expected
+
+
+@pytest.mark.parametrize("text", ["one\ntwo", "one\r\ntwo"])
+@pytest.mark.parametrize("ending", ["", "\n"])
+def test_read_ready_line_reads_to_the_end_of_input(tmp_path, monkeypatch, text, ending):
+    (tmp_path / "in").write_bytes((text + ending).encode())
+    with open(tmp_path / "in") as stdin:
+        for stream in (stdin, io.StringIO((text + ending).replace("\r", ""))):
+            monkeypatch.setattr(sys, "stdin", stream)
+            assert [approval_backends.read_ready_line() for _ in range(2)] == ["one", "two"]
+            with pytest.raises(EOFError):
+                approval_backends.read_ready_line()
+
+
+@_pollable_pipe
+def test_read_ready_line_starts_with_text_python_already_buffered(pipe_stdin):
+    pipe_stdin(b"first\nsecond\n")
+    assert sys.stdin.readline() == "first\n"  # takes both lines off the pipe
+    pipe_stdin(b"third\n")
+    assert approval_backends.read_ready_line() == "second"
 
 
 @pytest.mark.asyncio
