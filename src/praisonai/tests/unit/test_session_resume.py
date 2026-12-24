@@ -169,6 +169,36 @@ def test_accumulate_session_usage_is_cumulative_across_runs(temp_project_store, 
     assert second["requests"] == 2
 
 
+def test_accumulate_does_not_count_the_agents_own_save_twice(temp_project_store, reset_collector):
+    """The agent saves flat totals before the CLI accumulates the same run."""
+    from praisonai.cli.features.cost_tracker import get_pricing
+    from praisonai.cli.state.project_sessions import accumulate_session_usage
+
+    price = get_pricing("gpt-4o-mini").calculate_cost(1000, 10)
+    temp_project_store.add_user_message("u4", "hi")
+
+    for run in (1, 2):
+        _track(1000, 10)
+        temp_project_store.update_session_metadata("u4", total_tokens=1010, cost=price)
+        usage = accumulate_session_usage("u4", model="gpt-4o-mini")
+        assert usage["total_tokens"] == 1010 * run
+        assert usage["requests"] == run
+        assert usage["cost"] == pytest.approx(price * run, abs=2e-6)
+
+
+def test_accumulate_keeps_earlier_flat_totals(temp_project_store, reset_collector):
+    """Flat totals larger than this run come from earlier use and are kept."""
+    from praisonai.cli.state.project_sessions import accumulate_session_usage
+
+    temp_project_store.add_user_message("u5", "hi")
+    temp_project_store.update_session_metadata("u5", total_tokens=5000, cost=0.5)
+
+    _track(100, 200)
+    usage = accumulate_session_usage("u5", model="gpt-4o-mini")
+    assert usage["total_tokens"] == 5300
+    assert usage["cost"] > 0.5
+
+
 def test_rehydrate_restores_usage(temp_project_store, reset_collector):
     from praisonai.cli.session.resume import rehydrate_session
     from praisonai.cli.state.project_sessions import accumulate_session_usage

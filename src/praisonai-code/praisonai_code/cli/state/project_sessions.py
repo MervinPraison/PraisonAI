@@ -577,11 +577,21 @@ def accumulate_session_usage(
     except Exception:
         delta_cost = 0.0
 
+    # A session without a ``usage`` record only has the flat totals, which the
+    # agent overwrites with its own spend after every turn. Totals no larger
+    # than this run's are this run, so adding them would count it twice.
+    run_total = delta_total or (delta_in + delta_out)
+    has_usage_record = any(
+        current[key] for key in ("input_tokens", "output_tokens", "requests")
+    )
+    if not has_usage_record and current["total_tokens"] <= run_total:
+        current = _empty_usage()
+
     updated = {
         "input_tokens": current["input_tokens"] + delta_in,
         "output_tokens": current["output_tokens"] + delta_out,
         "cached_tokens": current["cached_tokens"] + delta_cached,
-        "total_tokens": current["total_tokens"] + (delta_total or (delta_in + delta_out)),
+        "total_tokens": current["total_tokens"] + run_total,
         "cost": round(current["cost"] + delta_cost, 6),
         "requests": current["requests"] + delta_requests,
     }
