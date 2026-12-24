@@ -12,7 +12,7 @@ import pytest
 from praisonaiagents.approval import ApprovalRequest
 
 from praisonai.acp.config import ACPConfig
-from praisonai.acp.server import ACPServer, _current_turn, _EditorApproval
+from praisonai.acp.server import ACPServer, _current_turn, _EditorApproval, _Turn
 
 
 class TestACPServer:
@@ -25,7 +25,7 @@ class TestACPServer:
         
         assert server.config == config
         assert server._sessions == {}
-        assert server._cancelled_sessions == set()
+        assert server._turns == {}
     
     def test_server_init_default_config(self):
         """Test server initialization with default config."""
@@ -244,22 +244,6 @@ class TestACPServer:
         assert result == {}
         assert server._sessions[session_id].mode == "auto"
     
-    def test_cancel(self):
-        """Test cancel handler."""
-        server = ACPServer()
-        
-        # Create a session first
-        new_result = asyncio.run(server.new_session(
-            cwd="/tmp/test",
-            mcp_servers=[],
-        ))
-        session_id = new_result["sessionId"]
-        
-        # Cancel it
-        asyncio.run(server.cancel(session_id=session_id))
-        
-        assert session_id in server._cancelled_sessions
-    
     def test_authenticate(self):
         """Test authenticate handler."""
         server = ACPServer()
@@ -388,27 +372,39 @@ class TestACPServer:
 class TestACPServerPrompt:
     """Tests for ACPServer prompt handling."""
     
-    def test_prompt_cancelled(self):
-        """Test prompt with cancelled session."""
-        server = ACPServer()
-        
-        # Create session
-        new_result = asyncio.run(server.new_session(
-            cwd="/tmp/test",
-            mcp_servers=[],
-        ))
-        session_id = new_result["sessionId"]
-        
-        # Mark as cancelled
-        server._cancelled_sessions.add(session_id)
-        
-        # Try to prompt
-        result = asyncio.run(server.prompt(
-            prompt=[{"type": "text", "text": "Hello"}],
-            session_id=session_id,
-        ))
-        
-        assert result["stopReason"] == "cancelled"
+    def test_cancel_ends_the_running_prompt(self):
+        """The turn stops with "cancelled" and sends no reply."""
+        client = _Client()
+
+        async def run():
+            started = asyncio.Event()
+
+            class Slow:
+                async def achat(self, message):
+                    started.set()
+                    await asyncio.Event().wait()
+
+            server = ACPServer(agent=Slow())
+            server.on_connect(client)
+            session_id = (await server.new_session("/tmp/test"))["sessionId"]
+            prompt = asyncio.ensure_future(
+                server.prompt([{"type": "text", "text": "hi"}], session_id))
+            await started.wait()
+            await server.cancel(session_id)
+            return await asyncio.wait_for(prompt, 5), server._turns
+
+        assert asyncio.run(run()) == ({"stopReason": "cancelled"}, {})
+        assert [kind for kind, _ in client.updates] == ["agent_thought_chunk"]
+
+    def test_cancel_after_the_prompt_does_not_stop_the_next_one(self):
+        async def run():
+            server = ACPServer(agent=_Agent())
+            server.on_connect(_Client())
+            session_id = (await server.new_session("/tmp/test"))["sessionId"]
+            await server.cancel(session_id)
+            return await server.prompt([{"type": "text", "text": "hi"}], session_id)
+
+        assert asyncio.run(run()) == {"stopReason": "end_turn"}
     
     def test_prompt_nonexistent_session(self):
         """Test prompt with non-existent session."""
@@ -446,10 +442,12 @@ class _Client:
         return SimpleNamespace(outcome=self.answer)
 
 
-def _prompt(client):
+def _prompt(client, agent=None, registry=None):
     async def run():
-        server = ACPServer(agent=_Agent())
+        server = ACPServer(agent=agent or _Agent())
         server.on_connect(client)
+        if registry:
+            registry.set_backend(_EditorApproval(server, asyncio.get_running_loop()))
         session_id = (await server.new_session("/tmp/test"))["sessionId"]
         return await server.prompt([{"type": "text", "text": "hi"}], session_id)
 
@@ -487,7 +485,7 @@ def test_only_an_explicit_allow_approves(answer, error, approved):
         server.on_connect(client)
         backend = _EditorApproval(server, asyncio.get_running_loop())
         no_session = await backend.request_approval(ApprovalRequest("write_file", {}, "high"))
-        _current_turn.set(("sess_1", []))
+        _current_turn.set(_Turn("sess_1"))
         return no_session, await backend.request_approval(
             ApprovalRequest("write_file", {"filepath": "a"}, "high", agent_name="A"))
 
@@ -506,7 +504,7 @@ def test_one_question_per_agent_call():
         server = ACPServer()
         server.on_connect(client)
         backend = _EditorApproval(server, asyncio.get_running_loop())
-        _current_turn.set(("sess_1", []))
+        _current_turn.set(_Turn("sess_1"))
         for agent, arguments in [
             ("A", {"command": "ls"}),
             (None, {"command": "ls", "timeout": 30}),
@@ -519,6 +517,71 @@ def test_one_question_per_agent_call():
     asyncio.run(ask())
 
     assert len(client.asked) == 3
+
+
+@pytest.fixture
+def registry(monkeypatch):
+    from praisonaiagents.approval import registry as module
+
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    fresh = module.ApprovalRegistry()
+    monkeypatch.setattr("praisonaiagents.approval._registry", fresh)
+    return fresh
+
+
+@pytest.mark.parametrize("in_thread", [False, True])
+def test_every_agent_call_is_asked(registry, in_thread):
+    """An identical later call asks again; the check inside a tool does not."""
+    client = _Client(ALLOW)
+    call = ("A", "write_file", {"filepath": "a"})
+
+    class Agent:
+        async def achat(self, message):
+            for _ in range(2):
+                if in_thread:
+                    decision = await asyncio.to_thread(registry.approve_sync, *call)
+                else:
+                    decision = await registry.approve_async(*call)
+                inner = await registry.approve_async(None, *call[1:])
+                assert decision.approved and inner.approved
+            return "done"
+
+    assert _prompt(client, Agent(), registry) == {"stopReason": "end_turn"}
+    assert client.updates[-1][1] == "done"
+    assert len(client.asked) == 2
+
+
+def test_cancelled_question_ends_the_turn(registry):
+    client = _Client(SimpleNamespace(outcome="cancelled"))
+    decisions = []
+
+    class Agent:
+        async def achat(self, message):
+            while True:
+                decisions.append(await asyncio.to_thread(
+                    registry.approve_sync, "A", "write_file", {"filepath": "a"}))
+
+    assert _prompt(client, Agent(), registry) == {"stopReason": "cancelled"}
+    assert len(client.asked) == 1
+    assert not any(decision.approved for decision in decisions)
+
+
+def test_allow_after_cancel_is_denied():
+    turn = _Turn("sess_1")
+
+    class Client(_Client):
+        async def request_permission(self, **kwargs):
+            turn.cancel()
+            return await super().request_permission(**kwargs)
+
+    async def ask():
+        server = ACPServer()
+        server.on_connect(Client(ALLOW))
+        _current_turn.set(turn)
+        return await _EditorApproval(server, asyncio.get_running_loop()).request_approval(
+            ApprovalRequest("write_file", {}, "high", agent_name="A"))
+
+    assert asyncio.run(ask()).approved is False
 
 
 # The agent is replaced; the SDK, stdio and the approval registry are real.
@@ -542,6 +605,7 @@ server.serve(approval_mode=sys.argv[1])
     ("manual", "allow", "hi True True", 1),
     ("manual", "reject", "hi False False", 2),
     ("auto", None, "hi True True", 0),
+    ("manual", "cancel", "Processing your request...", 1),
 ])
 def test_prompt_over_stdio(tmp_path, approval_mode, option, reply, questions):
     """A prompt, an approval and a reply through the installed SDK."""
@@ -564,8 +628,12 @@ def test_prompt_over_stdio(tmp_path, approval_mode, option, reply, questions):
             message = json.loads(line)  # stdout carries the protocol and nothing else
             if message.get("method") == "session/request_permission":
                 asked.append(message["params"]["toolCall"]["title"])
-                send({"id": message["id"], "result": {
-                    "outcome": {"outcome": "selected", "optionId": option}}})
+                outcome = {"outcome": "selected", "optionId": option}
+                if option == "cancel":
+                    send({"method": "session/cancel", "params": {
+                        "sessionId": message["params"]["sessionId"]}})
+                    outcome = {"outcome": "cancelled"}
+                send({"id": message["id"], "result": {"outcome": outcome}})
             elif message.get("method") == "session/update":
                 texts.append(message["params"]["update"]["content"]["text"])
             elif message.get("id") == request_id:
@@ -584,6 +652,6 @@ def test_prompt_over_stdio(tmp_path, approval_mode, option, reply, questions):
         process.kill()
         process.communicate()
 
-    assert result["stopReason"] == "end_turn"
+    assert result["stopReason"] == ("cancelled" if option == "cancel" else "end_turn")
     assert texts[-1] == reply
     assert len(asked) == questions

@@ -73,7 +73,21 @@ def _build_agent_instructions(config: ACPConfig) -> str:
     return " ".join(parts)
 
 
-# Session ID and the tool calls the user allowed so far in the running prompt.
+class _Turn:
+    """One running prompt."""
+
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self.allowed: List[Any] = []  # tool calls the user allowed so far
+        self.cancelled = False
+        self.task: Optional[asyncio.Future] = None
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        if self.task is not None:
+            self.task.cancel()
+
+
 _current_turn: contextvars.ContextVar = contextvars.ContextVar("acp_turn", default=None)
 
 
@@ -83,6 +97,8 @@ class _EditorApproval:
     The default console prompt would use stdin and stdout, which carry the
     protocol. Anything but an explicit "allow" denies the call.
     """
+
+    reuse_answers = False  # "Allow" is for one call, so the registry asks each time
 
     def __init__(self, server: "ACPServer", loop: asyncio.AbstractEventLoop):
         self._server = server
@@ -94,14 +110,15 @@ class _EditorApproval:
         turn = _current_turn.get()
         if turn is None:
             return ApprovalDecision(approved=False, reason="No editor session to ask")
-        session_id, allowed = turn
+        if turn.cancelled:
+            return ApprovalDecision(approved=False, reason="The prompt was cancelled")
         arguments = request.arguments or {}
         # Some tools ask again from inside the call the agent just got allowed
         # (no agent name, default arguments filled in). Ask the user only once.
         if request.agent_name is None and any(
             name == request.tool_name
             and all(key in arguments and arguments[key] == given[key] for key in given)
-            for name, given in allowed
+            for name, given in turn.allowed
         ):
             return ApprovalDecision(approved=True, reason="Already allowed in the editor")
 
@@ -110,7 +127,7 @@ class _EditorApproval:
             # A tool may ask from a worker thread; the connection lives on this loop.
             response = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
                 self._server._client.request_permission(
-                    session_id=session_id,
+                    session_id=turn.session_id,
                     tool_call={
                         "toolCallId": request.approval_id,
                         "title": request.tool_name,
@@ -130,9 +147,11 @@ class _EditorApproval:
         except Exception as e:
             logger.error(f"Could not ask the editor to approve {request.tool_name}: {e}")
             return ApprovalDecision(approved=False, reason="The editor could not be asked")
-        if getattr(response.outcome, "option_id", None) != "allow":
+        if getattr(response.outcome, "outcome", None) == "cancelled":
+            self._loop.call_soon_threadsafe(turn.cancel)
+        if turn.cancelled or getattr(response.outcome, "option_id", None) != "allow":
             return ApprovalDecision(approved=False, reason="Not allowed in the editor")
-        allowed.append((request.tool_name, dict(arguments)))
+        turn.allowed.append((request.tool_name, dict(arguments)))
         return ApprovalDecision(approved=True, reason="Allowed in the editor")
 
 
@@ -163,7 +182,7 @@ class ACPServer:
         self._session_store = SessionStore()
         self._sessions: Dict[str, ACPSession] = {}
         self._client = None  # ACP client connection
-        self._cancelled_sessions: set = set()
+        self._turns: Dict[str, _Turn] = {}  # running prompt per session
         self._agents_by_workspace: Dict[str, Any] = {}
         
         _setup_stderr_logging(self.config.debug)
@@ -459,15 +478,11 @@ class ACPServer:
             logger.error(f"Session not found: {session_id}")
             return {"stopReason": "refusal"}
         
-        # Check if cancelled
-        if session_id in self._cancelled_sessions:
-            self._cancelled_sessions.discard(session_id)
-            return {"stopReason": "cancelled"}
-        
         # Extract text from prompt blocks
         user_message = self._extract_prompt_text(prompt)
         session.add_message("user", user_message)
-        _current_turn.set((session_id, []))
+        turn = self._turns[session_id] = _Turn(session_id)
+        _current_turn.set(turn)
         
         try:
             # Get agent response
@@ -477,7 +492,14 @@ class ACPServer:
             await self._send_update(session_id, "agent_thought_chunk", "Processing your request...")
             
             # Generate response
-            response = await self._generate_response(agent, user_message, session)
+            if turn.cancelled:
+                return {"stopReason": "cancelled"}
+            turn.task = asyncio.ensure_future(
+                self._generate_response(agent, user_message, session)
+            )
+            response = await turn.task
+            if turn.cancelled:
+                return {"stopReason": "cancelled"}
             
             # Send response as agent message chunks
             await self._send_update(session_id, "agent_message_chunk", response)
@@ -494,6 +516,9 @@ class ACPServer:
             logger.exception(f"Error processing prompt: {e}")
             await self._send_update(session_id, "agent_message_chunk", f"Error: {str(e)}")
             return {"stopReason": "refusal"}
+        finally:
+            if self._turns.get(session_id) is turn:
+                del self._turns[session_id]
     
     async def fork_session(
         self,
@@ -538,9 +563,11 @@ class ACPServer:
         return await self.load_session(cwd, mcp_servers or [], session_id)
     
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
-        """Cancel ongoing operations for a session."""
+        """Stop the running prompt; without one there is nothing to cancel."""
         logger.info(f"Cancel: session_id={session_id}")
-        self._cancelled_sessions.add(session_id)
+        turn = self._turns.get(session_id)
+        if turn is not None:
+            turn.cancel()
     
     async def ext_method(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
         """Handle extension method calls."""
