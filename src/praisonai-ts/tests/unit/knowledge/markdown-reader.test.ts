@@ -39,6 +39,7 @@ describe('MarkdownReader fenced code', () => {
     ['numbered step', ['1. Install:', '   ```sh', '# code', '   ```']],
     ['other marker after the fence', ['```', '```~', '# code', '```']],
     ['longer closing fence', ['~~~', '# code', '~~~~~']],
+    ['indented literal closing fence inside a root block', ['```sh', '    ```', '# code', '   ```']],
     ['byte order mark', ['\uFEFF```sh', '# code', '```']],
     ['Windows line endings', ['```sh\r', '# code\r', '```\r']],
   ])('ends the block at its own closing fence: %s', (_, block) => {

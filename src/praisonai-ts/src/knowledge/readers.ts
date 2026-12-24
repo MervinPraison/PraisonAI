@@ -115,7 +115,10 @@ function findFencedCode(lines: string[]): boolean[] {
             const [, inner, text] = lines[end].match(/^([ \t>]*)(.*)/)!;
             if (quoteDepth(inner) < depth) break;
             const run = text.trimEnd();
-            closed = quoteDepth(inner) === depth && run.length >= fence.length && run === fence[0].repeat(run.length);
+            // A fence opened at the root cannot close on an indented code line.
+            const closingIndentFits = prefix !== '' || /^ {0,3}$/.test(inner);
+            closed = closingIndentFits && quoteDepth(inner) === depth
+                && run.length >= fence.length && run === fence[0].repeat(run.length);
         }
         if (!closed && literal) {
             if (end === lines.length) unclosed.add(depth + fence);
