@@ -107,8 +107,9 @@ def test_execution_failed_flag_set_on_logged_auth_error(monkeypatch):
     assert tui.execution_failed is True
 
 
+@pytest.mark.parametrize("way", ["astart", "standalone", "no_astart"])
 @pytest.mark.parametrize("reason, failed", [("cancelled", False), ("timeout", True)])
-def test_a_stopped_turn_is_not_run_again(monkeypatch, reason, failed):
+def test_a_stopped_turn_is_not_run_again(monkeypatch, reason, failed, way):
     """The sync fallback is for a broken async path, not for a turn the user or a limit stopped."""
     tui, runs = _make_tui(), []
 
@@ -123,17 +124,26 @@ def test_a_stopped_turn_is_not_run_again(monkeypatch, reason, failed):
 
         def start(self, prompt):
             runs.append("start")
-            return "a second run"
+            if way == "astart":
+                return "a second run"
+            raise InterruptedError(f"OpenAI request cancelled: {reason}")
 
+    def wrapper(name):
+        if way == "standalone":  # praisonai-code without the praisonai wrapper
+            raise ImportError(name)
+        return SimpleNamespace(run_sync_or_offload=lambda coro, **kw: asyncio.run(coro))
+
+    if way == "no_astart":
+        del _StoppedAgent.astart
     monkeypatch.setattr(tui, "_get_agent", lambda *a, **k: _StoppedAgent())
-    monkeypatch.setattr("praisonai_code._wrapper_bridge.import_wrapper_module", lambda name: SimpleNamespace(
-        run_sync_or_offload=lambda coro, **kw: asyncio.run(coro)))
+    monkeypatch.setattr("praisonai_code._wrapper_bridge.import_wrapper_module", wrapper)
 
     result = tui.run_single("Hello")
 
-    assert runs == ["astart"]
+    assert runs == ["astart" if way == "astart" else "start"]
     assert tui.execution_failed is failed
     assert "second run" not in result
+    assert ("Task interrupted" in result) is not failed
 
 
 def test_execution_not_failed_on_success(monkeypatch):

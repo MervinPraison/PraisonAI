@@ -2342,10 +2342,7 @@ Example: /handoff code "refactor the auth module" """
                         )
                         logger.debug("Used async execution (astart)")
                     except InterruptedError:
-                        # Stopped or out of time: a second run would repeat its tools.
-                        if getattr(agent, "last_stop_reason", None) != "cancelled":
-                            raise
-                        response = "Task interrupted: user"  # as the LiteLLM route answers
+                        raise  # stopped or out of time: a second run would repeat its tools
                     except Exception as e:
                         logger.debug(f"Async execution failed: {e}, falling back to sync")
                         # Fallback to sync
@@ -2353,6 +2350,10 @@ Example: /handoff code "refactor the auth module" """
                 else:
                     response = agent.start(prompt)
                     logger.debug("Used sync execution (start)")
+            except InterruptedError:
+                if getattr(agent, "last_stop_reason", None) != "cancelled":
+                    raise
+                response = "Task interrupted: user"  # as the LiteLLM route answers
             finally:
                 sys.stdout = old_stdout
                 sys.stderr = old_stderr
