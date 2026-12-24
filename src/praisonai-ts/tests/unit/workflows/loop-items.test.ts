@@ -44,6 +44,19 @@ describe('a parallel loop in a flow', () => {
     expect(context.metadata).not.toHaveProperty('loopIndex');
   });
 
+  it('lets the last item win, also when it writes the value from before the loop', async () => {
+    const write = async (item: string, ctx: WorkflowContext) => { ctx.set('mode', item); };
+    const flow = (step: Loop | Parallel) => new AgentFlow('flow').addStep(step)
+      .run('go', { variables: { mode: 'old', modes: ['new', 'old'], groups: [1] } });
+    const inner = new Loop(write, { over: 'modes', parallel: true });
+    expect((await flow(inner)).context.metadata.mode).toBe('old');
+    // The same through a second level: the first branch writes 'new', the second one 'old' in a loop of its own.
+    const branches = [async (_: unknown, ctx: WorkflowContext) => write('new', ctx), inner];
+    expect((await flow(new Parallel(branches))).context.metadata.mode).toBe('old');
+    // A branch that does not write the value leaves it alone.
+    expect((await flow(new Parallel([branches[0], async () => 'nothing']))).context.metadata.mode).toBe('new');
+  });
+
   it('keeps nested loops and conditions apart too', async () => {
     const inner = new Loop([pause, async (_: unknown, ctx: WorkflowContext) => `${ctx.metadata.outer}${ctx.metadata.item}`], { over: 'inner', parallel: true });
     const flow = new AgentFlow('flow').addStep(new Loop(
