@@ -1981,6 +1981,7 @@ Your Role: {self.role}
 
         # Store user_id
         self.user_id = user_id or _DEFAULT_USER_ID
+        self._user_named = bool(user_id)
         self.reasoning_steps = reasoning_steps
         self.plan_mode = plan_mode  # Read-only mode for planning
         self.planning = planning  # Enable planning mode
@@ -2741,7 +2742,8 @@ Your Role: {self.role}
         # another store, or rebuild the sources it shares with this agent.
         clone._retrieval_config = self._retrieval_config
         clone._knowledge_agent_id = self._knowledge_agent_id
-        clone.user_id = self.user_id  # memory and knowledge are scoped to it
+        # Memory and knowledge are scoped to the user.
+        clone.user_id, clone._user_named = self.user_id, self._user_named
         # Team autonomy and runtime registration can change the live hook list.
         clone._verification_hooks = list(self._verification_hooks or [])
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
@@ -2833,10 +2835,12 @@ Your Role: {self.role}
             return states[key]
         return baseline
     
-    def _append_to_chat_history(self, message: dict):
+    def _append_to_chat_history(self, *messages: dict):
         """Thread-safe append to chat history using proper locking.
 
-        Also records the appended message into the current turn's per-turn
+        Several messages stay together: no other turn's message lands between them.
+
+        Also records the appended messages into the current turn's per-turn
         ownership tracker (when one is active) so a failing turn's rollback
         removes only its own messages by identity and never a concurrent
         turn's. This is the append path every real chat()/achat() turn uses,
@@ -2845,10 +2849,10 @@ Your Role: {self.role}
         """
         from .memory_mixin import _active_turn_owned
         with self._history_lock.lock():
-            self._history_lock.value.append(message)
+            self._history_lock.value.extend(messages)
             owned = _active_turn_owned.get()
             if owned is not None:
-                owned.append(message)
+                owned.extend(messages)
     
     def _replace_chat_history(self, new_history: List[Dict[str, Any]], *, previous_history=None):
         """Replace history, retaining messages appended since a supplied snapshot."""
@@ -5790,7 +5794,7 @@ Summary:"""
                 unsupported = [k for k in scope if f"unexpected keyword argument '{k}'" in str(e)]
                 if not unsupported:
                     raise
-            if unsupported == ["user_id"] and self.user_id == _DEFAULT_USER_ID:
+            if unsupported == ["user_id"] and not self._user_named and self.user_id == _DEFAULT_USER_ID:
                 del scope["user_id"]  # nobody chose a user, so there is none to scope by
                 continue
             # Never retry with a wider scope than the caller's.

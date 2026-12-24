@@ -6,7 +6,9 @@ Each had its own copy (G-30); this keeps one. Stdlib only, so importing it is fr
 from asyncio import CancelledError
 from contextlib import contextmanager
 from contextvars import ContextVar
+import json
 import logging
+import threading
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -19,10 +21,18 @@ class _RequestLimitCancelled(CancelledError):
 _captured_tool_turns = ContextVar("praisonai_captured_tool_turns", default=None)
 
 
+class _CapturedToolTurns(list):
+    """``(response, tool turns)`` pairs of one completion."""
+
+    def __init__(self):
+        super().__init__()
+        self.steering = {}  # an agent's drain -> the notes its tool loop took from the queue
+
+
 @contextmanager
 def _capture_tool_turns(enabled=True):
     """Collect tool turns for one completion without modifying the response."""
-    captured = []
+    captured = _CapturedToolTurns()
     token = _captured_tool_turns.set(captured if enabled else None)
     try:
         yield captured
@@ -33,6 +43,37 @@ def _capture_tool_turns(enabled=True):
 def _tool_turns_for_response(captured, response):
     # A nested model call or a replaced response must not supply this transcript.
     return next((turns for result, turns in reversed(captured) if result is response), [])
+
+
+class _DeferredResults:
+    """Add deferred tool results to a history, but never before the tool round they belong to.
+
+    A tool may resolve a handle while the calls of its round are not stored yet, and a
+    background job from another thread. Such results wait until ``release``.
+    """
+
+    def __init__(self, append):
+        self._append, self._held, self._lock = append, None, threading.Lock()
+
+    def __call__(self, message):
+        with self._lock:
+            if self._held is None:
+                self._append(message)
+            else:
+                self._held.append(message)
+
+    def hold(self):
+        self._held = []
+
+    def release(self, store=None):
+        """Stop holding; ``store``, or else ``append`` one by one, gets what waited."""
+        with self._lock:
+            held, self._held = self._held or (), None
+            if store is not None:
+                store(held)
+            else:
+                for message in held:
+                    self._append(message)
 
 
 class _StreamToolCalls:
@@ -83,16 +124,64 @@ class _StreamToolCalls:
         ]
 
 
-def inject_steering(msgs: List[Dict[str, Any]], steering_drain: Optional[Callable[[], Any]]) -> None:
-    """Append queued steering notes as user messages; a failing drain is ignored."""
+def inject_steering(msgs: List[Dict[str, Any]], steering_drain: Optional[Callable[[], Any]]) -> List[Dict[str, Any]]:
+    """Append queued steering notes as user messages and return them; a failing drain is ignored."""
     if steering_drain is None:
-        return
+        return []
+    start = len(msgs)
     try:
         for note in (steering_drain() or []):
             if note:
                 msgs.append({"role": "user", "content": f"[steering] {note}"})
     except Exception as err:  # noqa: BLE001 - steering must never break a turn
         logger.debug("Steering drain failed (ignored): %s", err)
+    return msgs[start:]
+
+
+def split_at_tool_limit(calls: List[Any], limit: Optional[int], used: int) -> tuple:
+    """Split one reply's calls into (to run, over ``limit``), after ``used`` calls this turn."""
+    if limit is None:
+        return calls, []
+    room = max(int(limit) - used, 0)
+    if len(calls) > room:
+        logger.warning("Tool call limit reached (%s); skipping %d tool call(s).", limit, len(calls) - room)
+    return calls[:room], calls[room:]
+
+
+def tool_limit_message(name: str, tool_call_id: Optional[str], limit: int) -> Dict[str, Any]:
+    """The tool reply for a call over the limit, so no tool_call_id is left unanswered."""
+    return {
+        "role": "tool",
+        "tool_call_id": tool_call_id,
+        "content": json.dumps({"error": f"Tool call limit reached ({limit} calls); '{name}' was not run."}),
+    }
+
+
+def notify_tool_call(tool_name, tool_input, tool_result, elapsed_time=None, success=True, agent_name=None):
+    """Fire the ``tool_call`` display callback once a tool has returned.
+
+    An ``{"error": ...}`` result is a failure too: a durable run returns a raising tool that way.
+    """
+    if tool_result is None:
+        result_str = "empty"  # no output at all would read as "still running"
+    else:
+        try:
+            result_str = json.dumps(tool_result)
+        except (TypeError, ValueError):
+            result_str = str(tool_result)
+    if isinstance(tool_result, dict) and tool_result.get("error") is not None:
+        success = False
+    from ..main import execute_sync_callback  # logs and ignores a failing callback
+    execute_sync_callback(
+        'tool_call',
+        message=f"Calling function: {tool_name}",
+        tool_name=tool_name,
+        tool_input=tool_input,
+        tool_output=result_str[:200],
+        elapsed_time=elapsed_time,
+        success=success,
+        agent_name=agent_name,
+    )
 
 
 def usage_value(usage: Any, *names: str) -> int:

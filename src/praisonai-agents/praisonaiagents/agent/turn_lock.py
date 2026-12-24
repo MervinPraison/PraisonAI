@@ -89,8 +89,12 @@ def _has_time_limit(task, timers):
     todo, seen = [task], set()
     while todo:
         future = todo.pop()
-        if future in timed or future.done():
+        if future in timed:
             return True
+        if future.done():
+            if type(future).__name__ != "_GatheringFuture":  # that one ended by a sibling's error
+                return True
+            continue
         if future not in seen:
             seen.add(future)
             for callback, *_ in getattr(future, "_callbacks", None) or ():
