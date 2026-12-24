@@ -103,6 +103,7 @@ class FastContextResult:
         turns_used: Number of turns used by the subagent
         total_tool_calls: Total number of tool calls made
         from_cache: Whether result was retrieved from cache
+        note: How many files read rules left out, if any
     """
     files: List[FileMatch] = field(default_factory=list)
     query: str = ""
@@ -110,6 +111,7 @@ class FastContextResult:
     turns_used: int = 0
     total_tool_calls: int = 0
     from_cache: bool = False
+    note: str = ""
     
     _start_time: float = field(default=0.0, repr=False)
     
@@ -163,7 +165,7 @@ class FastContextResult:
             Formatted context string
         """
         if not self.files:
-            return "No relevant files found."
+            return f"No relevant files found. {self.note}".rstrip()
         
         lines = [f"Found {self.total_files} relevant file(s):"]
         
@@ -180,6 +182,8 @@ class FastContextResult:
         
         if len(self.files) > max_files:
             lines.append(f"\n... and {len(self.files) - max_files} more files")
+        if self.note:
+            lines.append(f"\n{self.note}")
         
         return '\n'.join(lines)
     
@@ -206,5 +210,6 @@ class FastContextResult:
             "search_time_ms": self.search_time_ms,
             "turns_used": self.turns_used,
             "total_tool_calls": self.total_tool_calls,
-            "from_cache": self.from_cache
+            "from_cache": self.from_cache,
+            **({"note": self.note} if self.note else {}),
         }

@@ -255,6 +255,22 @@ def test_agents_with_their_own_entries_in_a_shared_instance_stay_apart(db_path):
     assert "band" not in support.retrieve("salary").context
 
 
+@pytest.mark.parametrize("use_rag", [True, False])
+@pytest.mark.parametrize("named", [None, "team"])
+def test_a_custom_store_still_receives_the_agents_id(use_rag, named):
+    """A store may take only the query and an agent_id, and may require it."""
+    class Store:
+        def add(self, *args, **kwargs):
+            pass
+
+        def search(self, query, agent_id):
+            return [{"memory": f"{query} for {agent_id}"}]
+
+    agent = Agent(name="A", instructions="x", knowledge=Store(), output="silent",
+                  **({"retrieval_config": {"agent_id": named}} if named else {}))
+    assert f"office for {named or agent.agent_id}" in _context(agent, "office", use_rag)
+
+
 @pytest.mark.parametrize("failure", ["lost_chunk", "killed"])
 @pytest.mark.parametrize("as_directory", [False, True])
 def test_partly_indexed_file_is_indexed_again(db_path, tmp_path, monkeypatch, failure, as_directory):

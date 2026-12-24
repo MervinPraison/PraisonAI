@@ -22,17 +22,63 @@ Example:
     print(f"Winner: {result.winner}")  # "agent_a", "agent_b", or "tie"
 """
 
+import re
 from typing import List, Dict, Any, Optional, Union, TYPE_CHECKING
 from dataclasses import dataclass
 import time
 from praisonaiagents._logging import get_logger
 from .base import BaseEvaluator
-from .grader import BaseLLMGrader, parse_score_reasoning
+from .grader import BaseLLMGrader, _parse_score_value
 
 if TYPE_CHECKING:
     from ..agent.agent import Agent
 
 logger = get_logger(__name__)
+
+# Field labels, tolerating the markdown bolding, headings and bullets that most
+# models add. Mirrors _FIELD_RE in grader.py.
+_FIELD_RE = re.compile(
+    r"^[\s>*_#`-]*(criterion|output a score|output b score|reasoning|"
+    r"overall winner|confidence|summary)\s*\**\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+_TIE_RE = re.compile(r"\b(?:tie|tied|both)\b", re.IGNORECASE)
+_NOT_TIE_RE = re.compile(r"\bnot\s+(?:a\s+)?(?:tie|tied|both)\b", re.IGNORECASE)
+# "A", "Output A", "agent_a", "A (name)", "Agent A is better". A bare letter must
+# stand alone so that prose such as "a close call" is not read as Output A.
+_WINNER_RE = re.compile(
+    r"(?:(?:output|agent|model)[\s_-]*([ab])(?![a-z0-9])|([ab])(?=\s*(?:$|[(,.:;–—-])))",
+    re.IGNORECASE,
+)
+
+
+def _parse_winner(value: str, agent_a_name: str, agent_b_name: str) -> str:
+    """Map the judge's winner text to "agent_a", "agent_b" or "tie"."""
+    def plain(s: Optional[str]) -> str:
+        return re.sub(r"[*`\[\]\"]", "", s or "").strip().lower()
+
+    text = plain(value)
+    names = {plain(agent_a_name): "agent_a", plain(agent_b_name): "agent_b"}
+    # An agent's own name may contain "both" or "Output A"; settle it first, the
+    # longer name before one it starts with. The labels and "tie" keep their meaning.
+    for name in sorted(names, key=len, reverse=True):
+        reserved = not name or _WINNER_RE.fullmatch(name) or _TIE_RE.fullmatch(name)
+        named = len(names) == 2 and not reserved and re.match(
+            rf"_*{re.escape(name)}_*(?:\s*(?:$|\()|[,:;]\s|\s+[–—-]\s)", text
+        )
+        if named:
+            # "Concise, tied with Detailed" is still a tie; "both" there is prose.
+            remark = _NOT_TIE_RE.sub("", text[named.end():])
+            return "tie" if re.search(r"\btied?\b(?!-)", remark) else names[name]
+        text = text.replace(f"({name})", "")
+    text = _NOT_TIE_RE.sub("", text).strip("_ ")
+    if _TIE_RE.search(text):
+        return "tie"
+    label = _WINNER_RE.match(text)
+    if label:
+        return f"agent_{(label.group(1) or label.group(2)).lower()}"
+    return "tie"
+
 
 @dataclass
 class ComparisonResult:
@@ -166,63 +212,47 @@ Please evaluate these outputs across the specified criteria."""
         confidence = 5.0
         summary = ""
         
-        lines = response.strip().split('\n')
+        def criterion_key(name: str) -> str:
+            return name.strip("*_`[]\"' ").lower()
+
+        known_criteria = {criterion_key(c): c.lower() for c in criteria}
+        score_owner = {"output a score": agent_a_name, "output b score": agent_b_name}
         current_criterion = None
         
-        for line in lines:
-            line = line.strip()
-            if not line:
+        for line in response.splitlines():
+            match = _FIELD_RE.match(line)
+            if not match:
                 continue
-                
-            # Parse criterion sections
-            if line.startswith("Criterion:"):
-                current_criterion = line.split(":", 1)[1].strip().lower()
-                if current_criterion in [c.lower() for c in criteria]:
-                    scores[current_criterion] = {}
+            label = match.group(1).lower()
+            value = match.group(2).strip("*_` \t\r")
             
-            elif line.startswith("Output A Score:") and current_criterion:
-                try:
-                    score = float(line.split(":", 1)[1].strip())
-                    scores[current_criterion][agent_a_name] = score
-                except ValueError:
-                    scores[current_criterion][agent_a_name] = 5.0
+            if label == "criterion":
+                # None for a criterion nobody asked about, whose section is skipped.
+                current_criterion = known_criteria.get(criterion_key(value))
+                if current_criterion:
+                    scores[current_criterion] = {agent_a_name: 5.0, agent_b_name: 5.0}
             
-            elif line.startswith("Output B Score:") and current_criterion:
-                try:
-                    score = float(line.split(":", 1)[1].strip())
-                    scores[current_criterion][agent_b_name] = score
-                except ValueError:
-                    scores[current_criterion][agent_b_name] = 5.0
+            elif label in score_owner:
+                if current_criterion:
+                    score = _parse_score_value(value)
+                    if score is None:
+                        logger.warning("Could not parse comparison score %r; using 5.0", value)
+                        score = 5.0
+                    scores[current_criterion][score_owner[label]] = score
             
-            elif line.startswith("Reasoning:") and current_criterion:
-                reasoning[current_criterion] = line.split(":", 1)[1].strip()
+            elif label == "reasoning":
+                if current_criterion:
+                    reasoning[current_criterion] = value
             
-            # Parse final assessment
-            elif line.startswith("Overall Winner:"):
-                winner_text = line.split(":", 1)[1].strip().lower()
-                normalized = winner_text.replace(" ", "_").replace("-", "_")
-                
-                # Check for tie first
-                if "tie" in normalized or "both" in normalized:
-                    winner = "tie"
-                # Check explicit agent A patterns
-                elif normalized in {"a", "agent_a", "output_a", "model_a"} or normalized.startswith("agent_a"):
-                    winner = "agent_a"
-                # Check explicit agent B patterns  
-                elif normalized in {"b", "agent_b", "output_b", "model_b"} or normalized.startswith("agent_b"):
-                    winner = "agent_b"
-                else:
-                    # Fallback to tie if we can't confidently parse
-                    winner = "tie"
+            elif label == "overall winner":
+                winner = _parse_winner(match.group(2), agent_a_name, agent_b_name)
             
-            elif line.startswith("Confidence:"):
-                try:
-                    confidence = float(line.split(":", 1)[1].strip())
-                except ValueError:
-                    confidence = 5.0
+            elif label == "confidence":
+                parsed = _parse_score_value(value)
+                confidence = 5.0 if parsed is None else parsed
             
-            elif line.startswith("Summary:"):
-                summary = line.split(":", 1)[1].strip()
+            elif label == "summary":
+                summary = value
         
         # Ensure all criteria have scores
         for criterion in criteria:

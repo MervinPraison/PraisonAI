@@ -27,7 +27,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Autonomy | 3 | 7 | 3080 |
 | ✅ Bots | 7 | 41 | 17952 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 127 | 41224 |
+| ✅ CLI | 5 | 128 | 41477 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 5071 |

@@ -33,6 +33,7 @@ from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
 from ..goal.loop import GoalLoopMixin
+from ..llm.error_classifier import is_hook_failure
 from ..llm.model_providers import DEFAULT_MODEL
 
 # Module-level logger for thread safety errors and debugging
@@ -60,6 +61,9 @@ _RULES_NOTICE_SEEN: set[tuple[tuple[str, ...], int]] = set()
 _hooks_module = None
 _stream_emitter_class = None
 
+# Scope of agents that were given no user_id.
+_DEFAULT_USER_ID = "praison"
+
 
 def _knowledge_scope(agent: "Agent") -> Dict[str, Any]:
     """Ids that this agent's knowledge reads are scoped to.
@@ -69,12 +73,17 @@ def _knowledge_scope(agent: "Agent") -> Dict[str, Any]:
       partition named by ``KnowledgeConfig(agent_id=...)``.
     - A ``Knowledge`` instance passed in is shared by all agents of a user, except
       that an agent with entries under its own ``agent_id`` there reads just those.
+    - Any other object given as ``knowledge=`` receives both ids and applies them itself.
     """
     if getattr(agent, "_knowledge_partition", None):
         return dict(agent._knowledge_partition)
-    scope: Dict[str, Any] = {"user_id": agent.user_id or "praison"}
-    if getattr(agent, "_knowledge_agent_id", None):
-        scope["agent_id"] = agent._knowledge_agent_id
+    from praisonaiagents.knowledge import Knowledge
+    named = getattr(agent, "_knowledge_agent_id", None)
+    if not isinstance(getattr(agent, "knowledge", None), Knowledge):
+        return {"user_id": agent.user_id, "agent_id": named or agent.agent_id}
+    scope: Dict[str, Any] = {"user_id": agent.user_id or _DEFAULT_USER_ID}
+    if named:
+        scope["agent_id"] = named
     elif getattr(agent, "_agent_id", None):  # created on first use: nothing is stored under it before
         from praisonaiagents.knowledge.indexing import list_entries
         own = {**scope, "agent_id": agent._agent_id}
@@ -1975,7 +1984,7 @@ Your Role: {self.role}
         self._agent_id = None
 
         # Store user_id
-        self.user_id = user_id or "praison"
+        self.user_id = user_id or _DEFAULT_USER_ID
         self.reasoning_steps = reasoning_steps
         self.plan_mode = plan_mode  # Read-only mode for planning
         self.planning = planning  # Enable planning mode
@@ -2186,6 +2195,7 @@ Your Role: {self.role}
             elif isinstance(retrieval_config, dict):
                 self._retrieval_config = RetrievalConfig.from_dict(retrieval_config)
         
+        self._knowledge_lock = threading.RLock()  # Sources are ingested once
         # Check if knowledge parameter has any values
         if not knowledge:
             self.knowledge = None
@@ -2489,7 +2499,7 @@ Your Role: {self.role}
             elif k == "_Agent__hook_runner":
                 # Holds locks; rebuilt lazily on first use.
                 object.__setattr__(result, k, None)
-            elif k in ("_Agent__cache_lock",):
+            elif k in ("_Agent__cache_lock", "_knowledge_lock"):
                 object.__setattr__(result, k, threading.RLock())
             elif k in ("_cost_lock", "_auto_save_lock"):
                 object.__setattr__(result, k, threading.Lock())
@@ -2537,7 +2547,10 @@ Your Role: {self.role}
         try:
             cfg = getattr(mem_inst, 'cfg', None)
             if cfg is not None:
-                return type(mem_inst)(cfg)
+                fresh = type(mem_inst)(cfg)
+                if getattr(mem_inst, "owner_id", None):
+                    fresh.owner_id = mem_inst.owner_id  # set on the instance, not in cfg
+                return fresh
         except Exception:
             logger.debug("Could not build a fresh %s for the clone", type(mem_inst).__name__, exc_info=True)
         logger.warning(
@@ -2729,6 +2742,7 @@ Your Role: {self.role}
         clone._llm_explicit = self._llm_explicit
         # May come from retrieval_config=, which the clone does not receive.
         clone._knowledge_agent_id = self._knowledge_agent_id
+        clone.user_id = self.user_id  # memory and knowledge are scoped to it
         # Team autonomy and runtime registration can change the live hook list.
         clone._verification_hooks = list(self._verification_hooks or [])
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
@@ -3567,17 +3581,32 @@ Summary:"""
         #   in the tool-capable modes.
         policy_hook = None
         if code_tools and code_execution_mode in _tool_capable:
+            from ..permissions import PermissionAction
+            from ..tools.path_safety import read_filter
+
             def policy_hook(name, arguments):
                 if not self._is_bypass_mode():
                     deny = self._check_permission_manager_deny(name, arguments)
                     if isinstance(deny, dict):
                         return deny.get("error", "denied by permission policy"), arguments
+                    # A read that needs approval asks here too, as on the direct path.
+                    if self._permission_manager_read_action(name, arguments) == PermissionAction.ASK:
+                        decision = self._resolve_approval_decision(name, arguments, sticky=False)
+                        if decision.approved is not True:
+                            return (decision.reason or "approval denied") \
+                                + self._read_refusal_hint(name, arguments), arguments
+                        if decision.modified_args:
+                            arguments = decision.modified_args
+                            deny = self._check_permission_manager_deny(name, arguments)
+                            if isinstance(deny, dict):
+                                return deny.get("error"), arguments
                 verdict = self._check_tool_policy_and_guardrails(name, arguments)
                 if isinstance(verdict, dict):
                     return verdict.get("error", "denied by policy"), arguments
                 # ``verdict`` is ``(None, rewritten_args)`` when allowed; hand the
                 # possibly-rewritten args back so the proxy dispatches with them.
                 _, rewritten = verdict
+                read_filter.set(self._read_filter_for(name, rewritten))
                 return None, rewritten
 
         # An unknown code_mode raises out of here rather than silently
@@ -5619,7 +5648,11 @@ Summary:"""
 
     def _ensure_knowledge_processed(self):
         """Ensure knowledge is initialized and processed when first accessed."""
-        if not self._knowledge_processed and self._knowledge_sources:
+        if self._knowledge_processed or not self._knowledge_sources:
+            return
+        with self._knowledge_lock:
+            if self._knowledge_processed:
+                return  # A concurrent caller ingested them while we waited
             # Initialize Knowledge with config from retrieval_config
             from praisonaiagents.knowledge import Knowledge
             from praisonaiagents.knowledge.indexing import partition_key, stored_entries
@@ -5633,7 +5666,7 @@ Summary:"""
             # Reads keep using the scope the sources were stored under, even if
             # user_id is assigned later (AgentTeam and the gateway do that).
             self._knowledge_partition = {
-                "user_id": self.user_id or "praison",
+                "user_id": self.user_id or _DEFAULT_USER_ID,
                 "agent_id": self._knowledge_agent_id or partition_key(self.name, self._knowledge_sources),
             }
             # This agent's per-instance id keeps working as a filter on its store.
@@ -5731,76 +5764,47 @@ Summary:"""
         if not self.knowledge:
             return "", None
         
+        rag = self.rag
+        scope = _knowledge_scope(self)
         # Use RAG pipeline for token-aware context building (DRY - single path)
-        if use_rag and self.rag:
+        if use_rag and rag:
             try:
-                context_pack = self.rag.retrieve(query, **_knowledge_scope(self))
+                context_pack = rag.retrieve(query, **scope)
                 return context_pack.context, context_pack.citations
             except Exception as e:
                 logger.warning(f"RAG retrieve failed, falling back to basic retrieval: {e}")
         
-        # Fallback: basic retrieval with token-aware formatting
-        search_kwargs = _knowledge_scope(self)
-        try:
-            from praisonaiagents.rag.context import build_context
-            
-            search_results = self.knowledge.search(query, **search_kwargs)
-            if not search_results:
-                return "", None
-            
-            # Normalize results format (filter out None values, handle None metadata)
-            # Normalize results format (filter out None values, handle None metadata)
-            if hasattr(search_results, "results") and isinstance(getattr(search_results, "results"), list):
-                search_results = getattr(search_results, "results")
-            elif isinstance(search_results, dict) and 'results' in search_results:
-                search_results = search_results['results']
-                
-            if isinstance(search_results, list):
-                results = []
-                for r in search_results:
-                    if r is None:
-                        continue
-                    if isinstance(r, dict):
-                        text = r.get('memory', '') or r.get('text', '') or ''
-                        metadata = r.get('metadata') or {}
-                    else:
-                        text = getattr(r, 'text', None) or getattr(r, 'memory', None) or ''
-                        metadata = getattr(r, 'metadata', None)
-                        if metadata is None:
-                            metadata = {}
-                    
-                    if text:
-                        results.append({"text": str(text), "metadata": metadata})
-            else:
-                results = [{"text": str(search_results), "metadata": {}}] if search_results else []
-            
-            # Use token-aware context building (same as RAG pipeline)
-            max_tokens = 4000
-            if self._retrieval_config:
-                max_tokens = self._retrieval_config.max_context_tokens
-            
-            context, _ = build_context(results, max_tokens=max_tokens)
-            return context, None
-            
-        except ImportError:
-            # Fallback to simple concatenation if RAG context module not available
-            search_results = self.knowledge.search(query, **search_kwargs)
-            if not search_results:
-                return "", None
-            
-            if isinstance(search_results, dict) and 'results' in search_results:
-                # CRITICAL: Handle None results and get 'memory' field safely
-                parts = []
-                for result in search_results['results']:
-                    if result is not None:
-                        memory = result.get('memory', '') or ''
-                        if memory:
-                            parts.append(memory)
-                knowledge_content = "\n".join(parts)
-            else:
-                knowledge_content = "\n".join(search_results) if isinstance(search_results, list) else str(search_results)
-            
-            return knowledge_content, None
+        # Fallback: the same search (scope, limits, reranking) without citations
+        from praisonaiagents.rag.context import build_context, search_knowledge
+        
+        config = rag.config if rag else self._retrieval_config
+        while True:
+            try:
+                results = search_knowledge(
+                    self.knowledge, query,
+                    top_k=config.top_k if config else 5,
+                    min_score=config.min_score if config else 0.0,
+                    **scope,
+                )
+                break
+            except TypeError as e:
+                unsupported = [k for k in scope if f"unexpected keyword argument '{k}'" in str(e)]
+                if not unsupported:
+                    raise
+            if unsupported == ["user_id"] and self.user_id == _DEFAULT_USER_ID:
+                del scope["user_id"]  # nobody chose a user, so there is none to scope by
+                continue
+            # Never retry with a wider scope than the caller's.
+            logger.warning(
+                "Knowledge store cannot scope a search by %s; answering without retrieved context.",
+                unsupported[0],
+            )
+            return "", None
+        if rag:
+            results = rag._rerank(query, results)
+        max_tokens = self._retrieval_config.max_context_tokens if self._retrieval_config else 4000
+        context, _ = build_context(results, max_tokens=max_tokens)
+        return context, None
     
     def retrieve(self, query: str, **kwargs) -> "ContextPack":
         """
@@ -6245,27 +6249,34 @@ Answer:"""
             # build a coroutine object (never running its body), which then
             # crashes GuardrailResult.from_tuple and is misreported as a
             # validation failure.
-            if asyncio.iscoroutinefunction(self._guardrail_fn):
-                from ..utils.async_bridge import run_coroutine_from_any_context
-                result = run_coroutine_from_any_context(self._guardrail_fn(task_output))
-            else:
-                result = self._guardrail_fn(task_output)
+            with self._bind_model_middleware() as model_hooks:
+                if asyncio.iscoroutinefunction(self._guardrail_fn):
+                    from ..utils.async_bridge import run_coroutine_from_any_context
+                    result = run_coroutine_from_any_context(self._guardrail_fn(task_output))
+                else:
+                    result = self._guardrail_fn(task_output)
 
             # Convert the result to a GuardrailResult (mirroring Task._process_guardrail)
-            if isinstance(result, GuardrailResult):
-                return result
-            return GuardrailResult.from_tuple(result)
+            if not isinstance(result, GuardrailResult):
+                result = GuardrailResult.from_tuple(result)
+            if not result.success and model_hooks is not None and model_hooks.failures:
+                raise model_hooks.failures[0]  # another answer would fail the same way
+            return result
 
         except GuardrailRetry as e:
             # Deliberate rejection with a message meant for the model. Keep the
             # author's wording verbatim - it is fed back into the conversation
             # by _apply_guardrail_with_retry - rather than wrapping it as an
             # internal validation *error*.
+            if is_hook_failure(e):
+                raise
             logger.warning(f"Agent {self.name}: Guardrail asked for a retry: {e.feedback}")
             return GuardrailResult(success=False, result=None, error=e.feedback)
 
         except Exception as e:
             logger.error(f"Agent {self.name}: Error in guardrail validation: {e}")
+            if is_hook_failure(e):
+                raise
             # On error, return failure
             return GuardrailResult(
                 success=False,
@@ -6292,7 +6303,8 @@ Answer:"""
         if getattr(fn, "_praison_output_only", False):
             return True, prompt, None
         try:
-            is_valid, result = fn.validate_input(prompt, agent_name=self.name)
+            with self._bind_model_middleware():
+                is_valid, result = fn.validate_input(prompt, agent_name=self.name)
             if is_valid:
                 return True, (result if isinstance(result, str) else prompt), None
             return False, None, (result if isinstance(result, str) else "Input blocked by guardrail")

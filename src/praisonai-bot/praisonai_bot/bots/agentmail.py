@@ -684,6 +684,14 @@ class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             command = subject[len(self.config.command_prefix):].split()[0].lower()
             if command in self._command_handlers:
                 try:
+                    if denial := self.command_denial(sender, command):
+                        await self.send_message(
+                            channel_id=sender,
+                            content={"subject": f"Re: {subject}", "body": denial},
+                            reply_to=message.metadata.get("message_id"),
+                            thread_id=message.thread_id,
+                        )
+                        return
                     await self._command_handlers[command](message)
                 except Exception as e:
                     logger.error(f"Command handler error: {e}")
@@ -798,8 +806,7 @@ class AgentMailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 return client.inboxes.messages.reply(
                     self._inbox_id,
                     reply_to,  # message_id of original message
-                    text=body,
-                    subject=subject,
+                    text=body,  # the subject comes from the original message
                     request_options=request_options,
                 )
             return client.inboxes.messages.send(
