@@ -116,33 +116,8 @@ Options for 'status':
     
     def _parse_args(self, args: List[str], spec: Dict[str, Any]) -> Dict[str, Any]:
         """Parse command arguments based on spec."""
-        result = {k: v.get("default") for k, v in spec.items()}
-        
-        i = 0
-        while i < len(args):
-            arg = args[i]
-            
-            if arg.startswith("--"):
-                key = arg[2:].replace("-", "_")
-                if key in spec:
-                    if spec[key].get("flag"):
-                        result[key] = True
-                    elif i + 1 < len(args):
-                        result[key] = args[i + 1]
-                        i += 1
-            elif arg.startswith("-") and len(arg) == 2:
-                # Short flag
-                for key, val in spec.items():
-                    if val.get("short") == arg:
-                        if val.get("flag"):
-                            result[key] = True
-                        elif i + 1 < len(args):
-                            result[key] = args[i + 1]
-                            i += 1
-                        break
-            i += 1
-        
-        return result
+        from ._argspec import parse_spec_args
+        return parse_spec_args(args, spec)
     
     def cmd_list(self, args: List[str]) -> int:
         """List recipes in the local registry."""
