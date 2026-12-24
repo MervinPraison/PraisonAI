@@ -117,10 +117,9 @@ def _collect_config_shape(config_path: Optional[str]) -> Dict[str, Any]:
     if not os.path.exists(config_path):
         return {"error": f"config not found: {config_path}"}
     try:
-        import yaml
+        from praisonai_bot.bots._config_compose import load_composed_yaml
 
-        with open(config_path) as fh:
-            cfg = yaml.safe_load(fh) or {}
+        cfg = load_composed_yaml(config_path) or {}
     except Exception as exc:  # pragma: no cover — defensive
         return {"error": f"could not read config: {exc}"}
     return {"path": os.path.basename(config_path), "shape": _sanitise_config_shape(cfg)}

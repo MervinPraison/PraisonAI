@@ -376,6 +376,19 @@ EXPECTED OUTPUT (ideal response):
                 expected_output=expected_output,
             )
 
+def _parse_score_value(value: str) -> Optional[float]:
+    """Read a 1-10 score from a judge's field value.
+
+    Accepts decorated forms such as ``9/10``, ``[9]`` and ``**9**``. Returns
+    ``None`` when there is no leading number or the value is a range (``8-9``).
+    """
+    text = re.sub(r"""[*_`'"“”‘’]""", " ", value)
+    number = re.match(r'[\s\[(]*([+-]?\d+(?:\.\d+)?)', text)
+    if not number or re.match(r'[\s\])]*[-–—][\s\[(]*\d', text[number.end():]):
+        return None
+    return max(1.0, min(10.0, float(number.group(1))))
+
+
 def _extract_score_reasoning(response_text: str) -> tuple:
     """
     Line-based tolerant extraction of SCORE / REASONING / SUGGESTIONS.
@@ -410,14 +423,10 @@ def _extract_score_reasoning(response_text: str) -> tuple:
             value = match.group(2).strip().strip('*_`').strip()
 
             if field_name == 'score':
-                score_text = re.sub(r"""[*_`'"“”‘’]""", " ", value)
-                number = re.match(r'[\s\[(]*([+-]?\d+(?:\.\d+)?)', score_text)
-                if number and not re.match(r'[\s\])]*[-–—][\s\[(]*\d', score_text[number.end():]):
-                    try:
-                        score = max(1.0, min(10.0, float(number.group(1))))
-                        score_parsed = True
-                    except ValueError:
-                        pass
+                parsed = _parse_score_value(value)
+                if parsed is not None:
+                    score = parsed
+                    score_parsed = True
                 in_reasoning = False
                 in_suggestions = False
             elif field_name == 'reasoning':

@@ -8,11 +8,11 @@ reach parity with Python ``Agent``-backed ones (token drafts, status phrases, SS
 """
 
 import asyncio
-import logging
+from praisonaiagents._logging import get_logger
 from typing import Any, Optional
 from praisonaiagents.streaming import StreamEventEmitter
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 class RecipeBotAdapter:
     """Wraps recipe execution to act like an Agent for gateway/bot compatibility."""

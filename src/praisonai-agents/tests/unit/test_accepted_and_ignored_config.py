@@ -69,16 +69,16 @@ def test_hooks_config_on_tool_call_fires_on_every_tool():
 
 def test_hooks_config_on_step_fires_once_per_model_call():
     seen = []
+    from praisonaiagents.model_harness import ScriptedModel
+
     agent = Agent(
         name="HookStepAgent",
         instructions="test",
+        llm=ScriptedModel(script=["hello"]),
         hooks=HooksConfig(on_step=seen.append),
     )
-    agent._chat_completion_with_retry_core = lambda *a, **k: "hello"
 
-    out = agent._chat_completion_with_retry([{"role": "user", "content": "hi"}])
-
-    assert out == "hello", "on_step must not change the model result"
+    assert agent.chat("hi") == "hello", "on_step must not change the model result"
     assert len(seen) == 1, "on_step was never invoked"
     assert seen[0].content == "hello"
 
