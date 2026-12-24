@@ -886,9 +886,8 @@ class MemoryMixin:
         store, session_id = self._session_store, self._session_id
         if store is None or session_id is None:
             return False
-        from ..session.store import DefaultSessionStore
         # A custom store, or a subclass with its own add_message, sees every message.
-        bulk = isinstance(store, DefaultSessionStore) and all(
+        bulk = hasattr(type(store), "_append_messages") and all(
             str(getattr(getattr(store, name), "__module__", "")).startswith("praisonaiagents.session.")
             for name in ("add_message", "add_user_message", "add_assistant_message", "update_session_metadata")
         )
