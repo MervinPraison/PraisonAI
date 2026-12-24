@@ -2185,7 +2185,10 @@ export class Agent {
     if (!schema) return undefined;
     return {
       type: 'json_schema',
-      json_schema: { name: this.outputSchemaName, schema },
+      json_schema: {
+        name: this.outputSchemaName,
+        schema: isSchemaObject(schema) ? convertSchema(schema) : schema,
+      },
     };
   }
 

@@ -14,6 +14,7 @@ import type {
   FinishReason,
   PraisonStreamChunk
 } from './types';
+import { isSchemaObject } from '../../../schema/to-json-schema';
 
 /**
  * AI SDK prompt message types (simplified for compatibility)
@@ -133,6 +134,16 @@ export function toAISDKPrompt(messages: Message[]): AISDKMessage[] {
         };
     }
   });
+}
+
+/**
+ * The AI SDK takes zod and other schema objects as they are, but fails on a
+ * plain JSON Schema unless its own `jsonSchema()` wraps it.
+ */
+export function toAISDKSchema(schema: any, ai: { jsonSchema?: (schema: any) => unknown }): unknown {
+  const isPlain = !!schema && typeof schema === 'object' && !isSchemaObject(schema)
+    && !('jsonSchema' in schema) && typeof schema.parse !== 'function' && typeof schema.validate !== 'function';
+  return isPlain && ai.jsonSchema ? ai.jsonSchema(schema) : schema;
 }
 
 /**
