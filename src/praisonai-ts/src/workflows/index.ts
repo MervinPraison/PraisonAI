@@ -5,7 +5,9 @@
 import { randomUUID } from '../utils/uuid';
 import { timerDelay } from '../utils/timers';
 import { Loop, type LoopConfig } from './loop';
-import { chatInScope, effectiveWorkers, forkContext, mergeForks, runPool } from './loop-scope';
+import {
+  chatInScope, effectiveWorkers, forkContext, mergeForks, noteStepAgent, runPool, shareFork, sharedAgents,
+} from './loop-scope';
 import { Repeat } from './repeat';
 import {
   If, Parallel, Route, Include,
@@ -574,7 +576,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     const agentName = (agentInstance as any).name || 'Agent';
     const stepName = task ? `${agentName}: ${task.slice(0, 30)}...` : agentName;
 
-    return this.addStep({
+    const step = new Task({
       name: stepName,
       execute: async (input: any, context: WorkflowContext) => {
         // Build prompt from task and previous step output
@@ -582,9 +584,11 @@ export class AgentFlow<TInput = any, TOutput = any> {
           ? `${task}\n\nInput: ${typeof input === 'string' ? input : JSON.stringify(input)}`
           : typeof input === 'string' ? input : JSON.stringify(input);
 
-        return agentInstance.chat(prompt);
+        return chatInScope(agentInstance, prompt, context);
       }
     });
+    noteStepAgent(step, agentInstance);
+    return this.addStep(step);
   }
 
   /**
@@ -595,6 +599,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
     options: AgentFlowRunOptions = {}
   ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
     const context = createContext(this.id);
+    shareFork(options, context);
     context.input = input;
     Object.assign(context.metadata, this.variables, options.variables ?? {});
 
@@ -796,7 +801,8 @@ export class AgentFlow<TInput = any, TOutput = any> {
     const workers = effectiveWorkers(parallelStep.maxWorkers, total);
 
     const branchOutcomes: Array<NestedStepResult | undefined> = new Array(total);
-    const scopes = branches.map(() => forkContext(context));
+    const shared = sharedAgents(branches);
+    const scopes = branches.map(() => forkContext(context, shared));
     const errors: ParallelBranchError[] = [];
     let stop = false;
     let aborted = false;
@@ -1011,10 +1017,12 @@ export class AgentFlow<TInput = any, TOutput = any> {
       recipeInput = substituteWorkflowVariables(recipeInput, context.metadata, previousOutput, state.originalInput);
     }
 
-    const nested = await workflow.run(recipeInput ?? '', {
+    const nestedOptions = {
       variables: { ...context.metadata, previous_output: previousOutput },
       includeChain,
-    });
+    };
+    shareFork(context, nestedOptions);
+    const nested = await workflow.run(recipeInput ?? '', nestedOptions);
 
     // Merge nested variables back into the parent (Python: {**all_variables, **result.variables}).
     Object.assign(context.metadata, nested.context?.metadata ?? {});

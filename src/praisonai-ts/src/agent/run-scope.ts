@@ -19,6 +19,12 @@ export interface RunScope {
   handoffChain?: readonly string[];
   /** The only tools this run may execute. Default: no limit. */
   allowedTools?: ReadonlySet<string>;
+  /**
+   * This run is one branch of the agent's conversation, not a separate one: it
+   * is kept in the saved session and may use the response cache, and only the
+   * agent's own history stays as it was.
+   */
+  branch?: boolean;
 }
 
 const scopes = new WeakMap<object, RunScope>();
