@@ -242,6 +242,18 @@ async fn a_tool_that_needs_approval_is_denied_without_an_approver() {
     assert!(last_sent(&llm).contains("approval for 'deploy' was denied"));
 }
 
+/// Names are compared exactly, so a pattern would never ask.
+#[tokio::test]
+async fn approval_for_a_name_that_no_tool_can_have_is_refused() {
+    for name in ["delete_*", "delete file", ""] {
+        let agent = Agent::new().require_approval(name, RiskLevel::High).build();
+        assert!(agent.is_err(), "{name:?}");
+    }
+    // This tool may be added later.
+    let agent = Agent::new().require_approval("delete_file", RiskLevel::High);
+    assert!(agent.build().is_ok());
+}
+
 #[tokio::test]
 async fn the_approver_is_asked_once_about_the_final_arguments() {
     for (decision, runs) in [(ApprovalDecision::Approve, 1), (ApprovalDecision::Deny, 0)] {

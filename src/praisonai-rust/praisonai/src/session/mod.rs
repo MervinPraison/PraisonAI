@@ -135,7 +135,9 @@ impl From<&SessionMessage> for Message {
             role: match stored.role.as_str() {
                 "assistant" => Role::Assistant,
                 "system" => Role::System,
-                "tool" => Role::Tool,
+                // Without the ID of its call, which old files lack, providers
+                // refuse a tool's message.
+                "tool" if stored.tool_call_id.is_some() => Role::Tool,
                 _ => Role::User,
             },
             content: stored.content.clone(),
@@ -799,7 +801,7 @@ impl Session {
     /// Messages have no identity, so this compares their text. If the memory is
     /// so small that a repeated turn leaves it looking exactly as before, that
     /// turn is not noticed: keep room for more than one turn
-    /// ([`MemoryConfig::max_messages`](crate::memory::MemoryConfig)).
+    /// ([`MemoryConfig::max_messages`](crate::MemoryConfig::max_messages)).
     pub fn sync_history(&mut self, history: &[Message]) -> Result<()> {
         let keys = history_keys(history);
         let new = new_since(&self.synced, &keys, history);
@@ -1042,6 +1044,15 @@ mod tests {
         let mut call = Message::assistant("");
         call.tool_calls = Some(vec![ToolCall::new("call_1", "add", r#"{"a":1}"#)]);
         [call, Message::tool("call_1", "2")]
+    }
+
+    /// Version 0.4.0 stored no IDs, and providers refuse such a tool message.
+    #[test]
+    fn a_tool_message_without_the_id_of_its_call_is_the_users() {
+        let mut stored = SessionMessage::new("tool", "2");
+        assert_eq!(stored.to_message().role, Role::User);
+        stored.tool_call_id = Some("call_1".into());
+        assert_eq!(stored.to_message().role, Role::Tool);
     }
 
     #[test]

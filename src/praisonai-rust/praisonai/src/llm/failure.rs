@@ -71,8 +71,10 @@ pub(crate) fn find_error(body: &Value) -> Option<&Value> {
     body.get("error")
         .or_else(|| body.get(0)?.get("error"))
         .filter(|error| match error {
-            // Some servers always send the field, empty on success.
-            Value::Object(fields) => !fields.is_empty(),
+            // Some servers always send the field, empty or zero on success.
+            Value::Object(fields) => fields
+                .values()
+                .any(|value| !(value.is_null() || value == "" || value == 0)),
             Value::String(text) => !text.is_empty(),
             _ => false,
         })
@@ -330,6 +332,21 @@ mod tests {
     use super::*;
     use serde_json::json;
     use LlmErrorKind::*;
+
+    #[test]
+    fn an_empty_error_field_is_no_error() {
+        for error in [
+            json!(null),
+            json!({}),
+            json!(""),
+            json!({"code": 0, "message": ""}),
+        ] {
+            assert_eq!(find_error(&json!({"error": error})), None);
+        }
+        for error in [json!("busy"), json!({"code": 429, "message": ""})] {
+            assert!(find_error(&json!({"error": error})).is_some(), "{error}");
+        }
+    }
 
     #[test]
     fn errors_are_classified_by_code_then_status_then_text() {

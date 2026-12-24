@@ -9,6 +9,7 @@ repository.workspace = true
 description = "CLI for PraisonAI - chat, run, prompt commands"
 keywords = ["ai", "agents", "cli", "terminal"]
 categories = ["command-line-utilities"]
+exclude = ["tests"] # they read files of the workspace
 
 [[bin]]
 name = "praisonai-rust"

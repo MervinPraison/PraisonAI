@@ -17,7 +17,7 @@ use crate::llm::{provider_for, LlmConfig, LlmProvider, OutputSchema};
 use crate::memory::Memory;
 use crate::policy::PolicyEngine;
 use crate::skills::{generate_skills_xml, SkillProperties};
-use crate::tools::{Tool, ToolRegistry};
+use crate::tools::{validate_tool_name, Tool, ToolRegistry};
 
 use super::controls::Controls;
 use super::run::{Engine, ToolLimits};
@@ -320,7 +320,8 @@ impl AgentBuilder {
     /// Without an [`approver`](Self::approver) the callback set with
     /// [`register_approval_callback`](crate::display::register_approval_callback)
     /// decides, and without that the call is denied. The name must match
-    /// exactly; it may belong to a tool that is added later.
+    /// exactly; it may belong to a tool that is added later. `build` refuses a name
+    /// that no tool can have, such as a pattern.
     pub fn require_approval(mut self, tool: impl Into<String>, risk: RiskLevel) -> Self {
         self.controls.approvals.insert(tool.into(), risk);
         self
@@ -446,6 +447,7 @@ impl AgentBuilder {
         }
 
         for tool in self.controls.approvals.keys().filter(|t| !tools.has(t)) {
+            validate_tool_name(tool)?;
             tracing::warn!(%tool, "a tool that needs approval is not registered (yet)");
         }
         self.controls.add_policies(self.policies)?;
