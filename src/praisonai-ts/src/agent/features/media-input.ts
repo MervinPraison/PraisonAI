@@ -3,13 +3,13 @@
  * a model can be sent. Used by the media agents; loads `fs` only for a file.
  */
 
-const IMAGE_TYPES: Readonly<Record<string, string>> = {
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-  webp: 'image/webp',
-};
+const IMAGE_TYPES: ReadonlyMap<string, string> = new Map([
+  ['png', 'image/png'],
+  ['jpg', 'image/jpeg'],
+  ['jpeg', 'image/jpeg'],
+  ['gif', 'image/gif'],
+  ['webp', 'image/webp'],
+]);
 
 /**
  * An `http(s)://` or `data:` image is returned as it is; a local file is read
@@ -32,5 +32,5 @@ export async function toImageUrl(image: string): Promise<string> {
     throw new Error(`Cannot read the image "${image}": ${(error as Error).message}`);
   }
   const extension = /\.([a-z0-9]+)$/i.exec(image)?.[1].toLowerCase() ?? '';
-  return `data:${IMAGE_TYPES[extension] ?? 'image/png'};base64,${bytes.toString('base64')}`;
+  return `data:${IMAGE_TYPES.get(extension) ?? 'image/png'};base64,${bytes.toString('base64')}`;
 }

@@ -101,6 +101,13 @@ describe('VisionAgent', () => {
     expect(imageUrls()).toEqual([`data:image/png;base64,${Buffer.from('pixels').toString('base64')}`]);
   });
 
+  it('sends a file with an unknown extension as PNG, also one named like an object member', async () => {
+    const file = path.join(dir, 'picture.constructor');
+    fs.writeFileSync(file, 'pixels');
+    await vision().analyze(file);
+    expect(imageUrls()[0]).toMatch(/^data:image\/png;base64,/);
+  });
+
   it('refuses a missing file instead of asking about nothing', async () => {
     await expect(vision().analyze(path.join(dir, 'missing.png'))).rejects.toThrow(/Cannot read the image/);
     expect(requests).toHaveLength(0);
