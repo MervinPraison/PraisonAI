@@ -2782,14 +2782,16 @@ export class Agent {
     // One place to record what the agent produced, so `getResult()` cannot
     // drift away from the turn machinery as entry points are added. A turn
     // that throws leaves the previous result in place rather than clearing it.
-    const link = linkAbortSignal(signal ?? this.signal);
+    const source = signal ?? this.signal;
+    // Without a signal nothing can cancel the run, so there is nothing to follow.
+    const link = source && linkAbortSignal(source);
     try {
       const result = await Logger.duringRun(this.verbose, () =>
-        this.runTurnUnrecorded(prompt, previousResult, onToken, link.signal, onEvent, options));
+        this.runTurnUnrecorded(prompt, previousResult, onToken, link?.signal, onEvent, options));
       this._lastResult = result;
       return result;
     } finally {
-      link.unlink();
+      link?.unlink();
     }
   }
 

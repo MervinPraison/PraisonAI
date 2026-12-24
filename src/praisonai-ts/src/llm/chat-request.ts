@@ -19,14 +19,14 @@ const toolsNeedNoReasoning = new Set<string>();
 export function createChat(client: OpenAI, params: Record<string, any> & { stream: true }, options?: { signal?: AbortSignal }): Promise<AsyncIterable<any>>;
 export function createChat(client: OpenAI, params: Record<string, any> & { stream?: false }, options?: { signal?: AbortSignal }): Promise<ChatCompletion>;
 export async function createChat(client: OpenAI, params: any, options?: { signal?: AbortSignal }): Promise<any> {
+  if (!(params.tools?.length > 0) || params.reasoning_effort !== undefined) return send(client, params, options);
   const key = `${client.baseURL} ${params.model}`;
   const noReasoning = { ...params, reasoning_effort: 'none' };
-  const mayLower = params.tools?.length > 0 && params.reasoning_effort === undefined;
-  if (mayLower && toolsNeedNoReasoning.has(key)) return send(client, noReasoning, options);
+  if (toolsNeedNoReasoning.has(key)) return send(client, noReasoning, options);
   try {
     return await send(client, params, options);
   } catch (error: any) {
-    if (!mayLower || error?.status !== 400 || !/function tools with reasoning_effort/i.test(String(error.message))) {
+    if (error?.status !== 400 || !/function tools with reasoning_effort/i.test(String(error.message))) {
       throw error;
     }
     const answer = await send(client, noReasoning, options).catch((second: any) => {
