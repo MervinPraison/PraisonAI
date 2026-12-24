@@ -10,6 +10,7 @@ app = typer.Typer(help="Template management")
 
 # The wrapper's handler parses its own options, so they are passed on untouched.
 _FORWARD = {"allow_extra_args": True, "ignore_unknown_options": True}
+_TAKES_VALUE = {"--source", "--custom-dir", "--template", "--url", "--out", "--config", "--cache-dir"}
 
 
 def _run_handler(argv: list[str]) -> None:
@@ -25,7 +26,12 @@ def _run_handler(argv: list[str]) -> None:
 
 
 def _forward(ctx: typer.Context) -> None:
-    _run_handler([ctx.info_name, *ctx.args])
+    # The handler looks options up by exact token, and ignores one without a value.
+    args = [part for arg in ctx.args for part in (arg.split("=", 1) if arg.startswith("--") else [arg])]
+    for arg, value in zip(args, [*args[1:], "--"]):
+        if arg in _TAKES_VALUE and value.startswith("--"):
+            ctx.fail(f"Option '{arg}' requires an argument.")
+    _run_handler([ctx.info_name, *args])
 
 
 for _name, _usage, _help in (

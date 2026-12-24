@@ -105,6 +105,13 @@ def test_validate_reports_broken_templates(templates):
     assert "Missing required field: version" in templates("validate", "--source", "src", code=1)
 
 
+def test_option_values_are_never_dropped(templates):
+    assert json.loads(templates("validate", "--source=src", "--json"))[0]["name"] == "demo"
+    assert "missing-dir" in templates("validate", "--source=missing-dir", code=1)
+    for argv in (["validate", "--source"], ["validate", "--source", "--json"], ["init", "app", "--template"]):
+        assert "requires an argument" in templates(*argv, code=2)
+
+
 def test_catalog_cache_and_browse(templates, monkeypatch):
     templates("catalog", "build", "--source", "src", "--out", "out.json")
     assert json.loads(Path("out.json").read_text(encoding="utf-8"))["count"] == 1
