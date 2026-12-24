@@ -302,7 +302,8 @@ class AgentScheduler(_BaseAgentScheduler):
         ``start`` has just run the agent.
         """
         try:
-            if wait_for_interval and not ticker.is_cron:
+            # An exhausted budget goes straight to the loop, which stops the scheduler.
+            if wait_for_interval and not ticker.is_cron and not self._budget_exceeded():
                 self._stop_event.wait(ticker.seconds_until_next())
             self._run_schedule_loop(ticker, max_retries)
         finally:

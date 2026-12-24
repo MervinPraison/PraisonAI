@@ -56,3 +56,23 @@ def test_interval_continues_after_the_immediate_run(agent):
         assert _wait_for(agent, 2, seconds=10) >= 2
     finally:
         scheduler.stop()
+
+
+def test_budget_spent_by_the_immediate_run_stops_at_once(agent, monkeypatch):
+    scheduler = AgentScheduler(agent, "task", max_cost=1.0)
+    run = agent.start
+
+    def spend(task):
+        scheduler._total_cost = 2.0
+        return run(task)
+
+    monkeypatch.setattr(agent, "start", spend)
+    scheduler.start("3600", max_retries=1, run_immediately=True)
+    try:
+        deadline = time.monotonic() + 5
+        while scheduler.is_running and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not scheduler.is_running
+    finally:
+        scheduler.stop()
+    assert len(agent.runs) == 1
