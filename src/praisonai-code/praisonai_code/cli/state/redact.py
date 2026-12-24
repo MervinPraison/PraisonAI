@@ -82,8 +82,12 @@ _NAME = re.compile(
 _FIELD = re.compile(rf"(?i){_SECRET_KEY}\s*\Z")
 _OPENER = re.compile(_QUOTE)
 _WORD = re.compile(r"[^\s'\"]*")
-# A line break after the start of a value, not after a bracket or a sign that the value follows.
-_LINE_END = re.compile(r"(?<=[^\s'\"\\(\[{|>:=,])(?<![|>]-)[\r\n]")
+# A line break in a value, not after a bracket or another sign that the value follows,
+# and not the first one of a YAML block, as in ``token: |-``.
+_LINE_END = re.compile(r"(?<=[^\s'\"\\(\[{:=,`])[\r\n]")
+_BLOCK = re.compile(r"(?:[|>][\d+-]{0,2}|-)[\r\n]|[\s\S]")
+# A value in double quotes. As in JSON it may hold line breaks.
+_LINES_VALUE = re.compile(rf'(?i){_SECRET_KEY}\s*[:=]\s*"(?P<value>(?:\\.|[^"\\])*)"', re.DOTALL)
 _PLACEHOLDER = re.compile(rf"({_QUOTE})\[redacted:(?:secret|path):\d+\]\1")
 # Each quote with the backslashes before it, or the end of the line.
 _QUOTES = {q: re.compile(rf"(?<!\\)(\\*){q}|[\r\n]") for q in "'\""}
@@ -235,7 +239,7 @@ def _pattern_spans(
             if value + 1 in closed and text[value + 1:value + 2] in ("\r", "\n"):
                 return match.group()  # the quote ends a value and its line
             if not match.group("q"):  # not closed, so it ends with its line
-                line_end = _LINE_END.search(text, value + 1, end)
+                line_end = _LINE_END.search(text, _BLOCK.match(text, value).end(), end)
                 end = line_end.start() if line_end else end
             elif _PLACEHOLDER.match(text, value) or _is_between(text, value + 1, end - 1, end, closed):
                 return match.group()
@@ -246,6 +250,25 @@ def _pattern_spans(
     rest = "".join(pieces)
     for pattern in patterns:
         rest = pattern.sub(_note, rest)
+    return spans
+
+
+def _lines_spans(text: str) -> List[Tuple[int, int, str]]:
+    """Return the pairs with a value in double quotes that goes over more than one line."""
+    spans: List[Tuple[int, int, str]] = []
+    pos = 0
+    while match := _LINES_VALUE.search(text, pos):
+        pos = match.start("value")
+        value = match["value"]
+        if len(value) < _MIN_VALUE or not ("\n" in value or "\r" in value):
+            continue
+        # In ``input("Password: ")`` the quote after the name closes a text. In the
+        # same way, a quote before a word opens the next one.
+        line = max(text.rfind("\n", 0, match.start()), text.rfind("\r", 0, match.start())) + 1
+        if text.count('"', line, match.start()) % 2 or not _SEPARATOR.match(text, match.end()):
+            continue
+        spans.append((*match.span(), "secret"))
+        pos = match.end()
     return spans
 
 
@@ -263,8 +286,7 @@ def _mask_spans(text: str, get: Callable[[str, str], str], strict: bool, as_json
         chars = {c: json.dumps(c)[1:-1] for c in set(text)}
         if any(c != shown for c, shown in chars.items()):
             spans += _pattern_spans(text, closed, secrets, chars)
-            if '"' in chars and ("\n" in chars or "\r" in chars):  # a quoted value of many lines
-                spans += _pattern_spans(text, closed, secrets, {**chars, '"': '"'})
+        spans += _lines_spans(text)
     merged: List[Tuple[int, int, str]] = []
     for start, end, category in sorted(spans):
         if merged and start < merged[-1][1]:

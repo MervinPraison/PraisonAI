@@ -460,6 +460,16 @@ def test_long_quoted_values_are_scanned_in_linear_time(unit):
     ("password='correct horse\nbattery staple' done", "[redacted:secret:1] done"),
     ("api_key=(\nhunter2secret9\n) done", "[redacted:secret:1]\n) done"),
     ("api_key: >-\nhunter2secret9\ndone", "[redacted:secret:1]\ndone"),
+    ("pwd=x\nPublic notice", "pwd=x\nPublic notice"),
+    ("token: |+\nhunter2secret9\ndone", "[redacted:secret:1]\ndone"),
+    ("token: `\nhunter2secret9\ndone", "[redacted:secret:1]\ndone"),
+    *[(text, text) for text in (
+        'pw = input("Password: ")\nhost = input("Host: ")',
+        'if line.startswith("token="):\n    user = parse(line)\n    log("ok")',
+        'echo -n "Enter password: "\nread pw; echo "" "done"',
+        'raise ValueError("Missing token:")\nprint("a", "b")',
+        'password="hunter\nnotes\nHe said "hi" to all',
+    )],
     ('password: "short",\nname: "Public notice"', 'password: "short",\nname: "Public notice"'),
 ])
 def test_a_json_export_masks_a_value_and_not_the_next_line(text, shown):
