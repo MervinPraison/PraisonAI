@@ -196,18 +196,45 @@ def test_steering_during_a_tool_reaches_the_next_request(stub, mode, route):
     assert "focus on cost" in str(REQUESTS[1][1])
 
 
-def test_steering_during_the_last_tool_reaches_the_final_answer_of_a_fallback(stub):
-    STATE.update(reject_stream=True, tool_rounds=5)
+@pytest.mark.parametrize("mode,route,reject_stream", [
+    ("chat", "litellm_chat", False), ("achat", "litellm_chat", False),
+    ("chat", "litellm_responses", False), ("achat", "litellm_responses", False),
+    ("stream", "litellm_chat", False), ("stream", "litellm_chat", True),
+    ("stream", "litellm_responses", False), ("stream", "openai_client", False),
+])
+def test_steering_during_the_last_tool_reaches_the_final_answer(stub, mode, route, reject_stream):
+    STATE.update(reject_stream=reject_stream, tool_rounds=5)
 
     def lookup(query: str) -> str:
         """Look something up (while the user steers)."""
         agent.steer("focus on cost")
         return "found it"
 
-    agent = _agent("litellm_chat", stub, tools=[lookup], message_steering=True,
-                   execution=ExecutionConfig(max_steps=1))
-    _turn(agent, "stream")
+    agent = _agent(route, stub, tools=[lookup], message_steering=True, execution=ExecutionConfig(max_steps=1))
+    _turn(agent, mode)
     assert "tools" not in REQUESTS[-1][1] and "focus on cost" in str(REQUESTS[-1][1])
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_tool_choice_does_not_stop_the_closing_request(monkeypatch, asynchronous):
+    from praisonaiagents.llm import LLM
+    llm, sent = LLM(model="gpt-4o-mini"), []
+
+    def reply(**params):
+        sent.append(params)
+        return {"choices": [{"message": {"content": "closing answer"}}]}
+
+    async def areply(**params):
+        return reply(**params)
+
+    monkeypatch.setattr(llm, "_completion_with_retry", reply)
+    monkeypatch.setattr(llm, "_acompletion_with_retry", areply)
+    messages = [{"role": "user", "content": "go"}]
+    if asynchronous:
+        text = asyncio.run(llm._finalise_on_limit_async(messages, "", tool_choice="auto"))
+    else:
+        text = llm._finalise_on_limit(messages, "", tool_choice="auto")
+    assert text == "closing answer" and not {"tools", "tool_choice"} & set(sent[0])
 
 
 # --- display callbacks --------------------------------------------------------------
@@ -325,8 +352,9 @@ def test_knowledge_store_without_user_scope(stub, mode, route, user, searched):
     assert ("the office is in Leeds" in str(REQUESTS[0][1])) == searched
 
 
-def test_a_team_without_a_named_user_searches_a_store_without_user_scope(stub):
-    """The team gives its agents its own user id, so the agent's earlier choice no longer counts."""
+@pytest.mark.parametrize("team_user", [None, "bob"])
+@pytest.mark.parametrize("user,searched", [(None, True), ("alice", False), ("praison", False)])
+def test_a_team_keeps_the_user_scope_that_an_agent_or_the_team_asked_for(stub, user, searched, team_user):
     from praisonaiagents import AgentTeam, Task
 
     class AgentScoped(_Knowledge):
@@ -334,11 +362,12 @@ def test_a_team_without_a_named_user_searches_a_store_without_user_scope(stub):
             return super().search(query, agent_id=agent_id)
 
     knowledge = AgentScoped()
-    agent = _agent("openai_client", stub, knowledge=knowledge, memory={"user_id": "alice"})
-    AgentTeam(agents=[agent], tasks=[Task(description="answer", agent=agent)])
-    assert agent.user_id == "praison"
+    agent = _agent("openai_client", stub, knowledge=knowledge, **({"memory": {"user_id": user}} if user else {}))
+    AgentTeam(agents=[agent], tasks=[Task(description="answer", agent=agent)],
+              **({"memory": {"user_id": team_user}} if team_user else {}))
+    assert agent.user_id == (team_user or "praison")
     assert _ask(agent, "chat", "where is the office?") == "hello"
-    assert knowledge.queries
+    assert bool(knowledge.queries) == (searched and not team_user)
 
 
 @pytest.mark.parametrize("mode,route", _cells())

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import json
 import logging
+import threading
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,33 @@ def _capture_tool_turns(enabled=True):
 def _tool_turns_for_response(captured, response):
     # A nested model call or a replaced response must not supply this transcript.
     return next((turns for result, turns in reversed(captured) if result is response), [])
+
+
+class _DeferredResults:
+    """Add deferred tool results to a history, but never before the tool round they belong to.
+
+    A tool may resolve a handle while the calls of its round are not stored yet, and a
+    background job from another thread. Such results wait until ``release``.
+    """
+
+    def __init__(self, append):
+        self._append, self._held, self._lock = append, None, threading.Lock()
+
+    def __call__(self, message):
+        with self._lock:
+            if self._held is None:
+                self._append(message)
+            else:
+                self._held.append(message)
+
+    def hold(self):
+        self._held = []
+
+    def release(self, store=lambda held: None):
+        """Stop holding; ``store`` gets what waited (a failed turn drops it with its calls)."""
+        with self._lock:
+            held, self._held = self._held or (), None
+            store(held)
 
 
 class _StreamToolCalls:

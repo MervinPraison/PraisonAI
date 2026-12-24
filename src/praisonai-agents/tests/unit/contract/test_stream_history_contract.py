@@ -3,11 +3,12 @@
 import pytest
 
 from praisonaiagents.agent.interrupt import InterruptController
+from praisonaiagents import MemoryConfig
 from praisonaiagents.config.feature_configs import ExecutionConfig
 from praisonaiagents.errors import BudgetExceededError
 from praisonaiagents.hooks import before_model
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
-    REQUESTS, STATE, _agent, _turn, stub,
+    REQUESTS, STATE, _agent, _Recorder, _turn, stub,
 )
 
 BEFORE = [{"role": "user", "content": "before"}, {"role": "assistant", "content": "ok"}]
@@ -172,8 +173,167 @@ def test_a_stream_that_falls_back_stores_its_prompt_and_steering_once(stub, monk
 
     agent = _agent("openai_client", stub, tools=[lookup], message_steering=True)
     monkeypatch.setattr(agent, "_persist_message",
-                        lambda role, content, *a, **k: role == "user" and stored.append(content))
+                        lambda role, content, *a, **k: role == "user" and not stored.append(content))
     agent.steer("focus on cost")
     assert _turn(agent, "stream") == "hello"
     assert len(stored) == 3 and stored[0] == "go" and "focus on cost" in stored[1], stored
     assert stored[2] == "inner question" and "focus on cost" in str(REQUESTS[1])
+
+
+@pytest.mark.parametrize("written", [True, False], ids=["stored", "store_failed"])
+def test_a_fallback_stores_the_prompt_that_the_stream_could_not_store(stub, written):  # noqa: F811
+    STATE["reject_stream"] = True
+
+    class Store(_Recorder):
+        failures = 0 if written else 1
+
+        def on_user_message(self, session_id, content, *args, **kwargs):
+            if self.failures:
+                self.failures -= 1
+                raise OSError("store is away")
+            super().on_user_message(session_id, content)
+
+    db = Store()
+    agent = _agent("openai_client", stub, memory=MemoryConfig(db=db, user_id="u"))
+    assert _turn(agent, "stream") == "hello"
+    assert db.rows == [("user", "go"), ("assistant", "hello")]
+
+
+def test_a_custom_llm_stream_that_falls_back_stores_its_steering_once(stub, monkeypatch):  # noqa: F811
+    def broken(**kwargs):
+        kwargs["steering_drain"]()
+        raise RuntimeError("stream broke")
+        yield
+
+    db = _Recorder()
+    agent = _agent("litellm_chat", stub, memory=MemoryConfig(db=db, user_id="u"), message_steering=True)
+    monkeypatch.setattr(agent.llm_instance, "get_response_stream", broken)
+    agent.steer("focus on cost")
+    assert _turn(agent, "stream") == "hello"
+    assert [role for role, _ in db.rows] == ["user", "user", "assistant"]
+    assert db.rows[0][1] == "go" and "focus on cost" in db.rows[1][1]
+
+
+@pytest.mark.parametrize("route", ["openai_client", "litellm_chat"])
+def test_a_turn_inside_a_fallback_stores_its_own_prompt(stub, route, monkeypatch):  # noqa: F811
+    """The inner turn runs before the fallback turn gets to its own prompt."""
+    def broken(**kwargs):
+        raise RuntimeError("stream broke")
+        yield
+
+    STATE["reject_stream"] = True
+    db = _Recorder()
+    agent = _agent(route, stub, memory=MemoryConfig(db=db, user_id="u"))
+    if route != "openai_client":
+        monkeypatch.setattr(agent.llm_instance, "get_response_stream", broken)
+    reset, fallback, inner = agent._reset_turn_tools, agent._stream_fallback_chat, []
+
+    def ask_first():
+        reset()
+        if inner:
+            _turn(agent, "chat", inner.pop())
+
+    def fall_back(*args):
+        inner.append("inner question")
+        return fallback(*args)
+
+    monkeypatch.setattr(agent, "_reset_turn_tools", ask_first)
+    monkeypatch.setattr(agent, "_stream_fallback_chat", fall_back)
+    assert _turn(agent, "stream") == "hello"
+    assert [text for role, text in db.rows if role == "user"] == ["go", "inner question"]
+
+
+def _with_deferred_calls(stub, mode, **kwargs):  # noqa: F811
+    """An agent whose second call resolves the handle that its first call returned."""
+    from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver
+
+    runs, handle = [], f"deferred-{mode}"
+
+    def lookup(query: str):
+        """Look something up."""
+        runs.append(query)
+        if len(runs) == 1:
+            return DeferredToolResult(handle_id=handle, note="started")
+        get_deferred_resolver().resolve(handle, "ready")
+        return "found it"
+
+    return _agent("openai_client", stub, tools=[lookup], **kwargs)
+
+
+@pytest.mark.parametrize("batch,rounds", [(2, 1), (1, 2)], ids=["one_round", "two_rounds"])
+@pytest.mark.parametrize("mode", ["chat", "stream"])
+def test_a_deferred_result_is_stored_after_the_calls_it_belongs_to(stub, mode, batch, rounds):  # noqa: F811
+    STATE["tool_batch"], STATE["tool_rounds"] = batch, rounds
+    agent = _with_deferred_calls(stub, mode)
+    assert _turn(agent, mode) == "hello"
+    history = agent.chat_history
+    assert [m["role"] for m in history] == [
+        "user", *["assistant", *["tool"] * batch] * rounds, "tool", "assistant"]
+    assert history[-2]["content"] == "[deferred:lookup] ready"
+
+
+@pytest.mark.parametrize("mode", ["chat", "stream"])
+def test_a_deferred_result_that_comes_after_the_turn_is_still_stored(stub, mode):  # noqa: F811
+    from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver
+
+    def lookup(query: str) -> DeferredToolResult:
+        """Look something up."""
+        return DeferredToolResult(handle_id=f"late-{mode}", note="started")
+
+    agent = _agent("openai_client", stub, tools=[lookup])
+    assert _turn(agent, mode) == "hello"
+    get_deferred_resolver().resolve(f"late-{mode}", "ready")
+    assert agent.chat_history[-1]["content"] == "[deferred:lookup] ready"
+
+
+def test_a_rejected_chat_reply_leaves_no_deferred_result(stub):  # noqa: F811
+    STATE["tool_batch"] = 2
+    agent = _with_deferred_calls(stub, "rejected")
+    agent._apply_guardrail_with_retry = lambda *a, **k: 1 / 0
+    agent.chat("go")
+    assert agent.chat_history == []
+
+
+def test_an_exit_keeps_the_deferred_result_of_a_finished_round(stub):  # noqa: F811
+    from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver
+
+    STATE["tool_rounds"] = 3
+    runs = []
+
+    def lookup(query: str):
+        """Look something up."""
+        runs.append(query)
+        if len(runs) == 1:
+            return DeferredToolResult(handle_id="finished-round", note="started")
+        get_deferred_resolver().resolve("finished-round", "ready")
+        raise KeyboardInterrupt()
+
+    agent = _agent("openai_client", stub, tools=[lookup])
+    with pytest.raises(KeyboardInterrupt):
+        _turn(agent, "stream")
+    assert [m["role"] for m in agent.chat_history] == ["user", "assistant", "tool", "tool"]
+    assert agent.chat_history[-1]["content"] == "[deferred:lookup] ready"
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["before_the_exit", "after_the_exit"])
+def test_an_exit_leaves_no_deferred_result_of_the_open_round(stub, late):  # noqa: F811
+    from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver
+
+    STATE["tool_batch"] = 2
+    runs, handle = [], f"open-round-{late}"
+
+    def lookup(query: str):
+        """Look something up."""
+        runs.append(query)
+        if len(runs) == 1:
+            return DeferredToolResult(handle_id=handle, note="started")
+        if not late:
+            get_deferred_resolver().resolve(handle, "ready")
+        raise KeyboardInterrupt()
+
+    agent = _with_history(_agent("openai_client", stub, tools=[lookup]))
+    with pytest.raises(KeyboardInterrupt):
+        _turn(agent, "stream")
+    if late:
+        get_deferred_resolver().resolve(handle, "ready")
+    assert agent.chat_history == BEFORE

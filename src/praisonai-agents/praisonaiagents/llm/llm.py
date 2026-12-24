@@ -3230,7 +3230,7 @@ Respond with ONLY a valid JSON tool call in this format:
         wrap_up = {"role": "user",
                    "content": wrap_up_prompt or self.STEP_LIMIT_WRAP_UP_PROMPT}
         try:
-            safe_kwargs = {k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
+            safe_kwargs = {k: v for k, v in kwargs.items() if k not in ('reasoning_steps', 'tool_choice')}
             final_params = self._build_completion_params(
                 messages=messages + [wrap_up],
                 temperature=temperature,
@@ -3267,7 +3267,7 @@ Respond with ONLY a valid JSON tool call in this format:
         """Async counterpart of :meth:`_finalise_on_limit`."""
         wrap_up = {"role": "user", "content": self.STEP_LIMIT_WRAP_UP_PROMPT}
         try:
-            safe_kwargs = {k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
+            safe_kwargs = {k: v for k, v in kwargs.items() if k not in ('reasoning_steps', 'tool_choice')}
             final_params = self._build_completion_params(
                 messages=messages + [wrap_up],
                 temperature=temperature,
@@ -4224,6 +4224,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             # Safety: break after max_iter iterations
                             if iteration_count + 1 >= max_iterations:
                                 self._last_stop_reason = "max_steps"
+                                _inject_steering(messages)
                                 final_response_text = self._finalise_on_limit(
                                     messages, response_text, temperature=temperature, agent_name=agent_name,
                                     **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
@@ -5048,6 +5049,7 @@ Respond with ONLY a valid JSON tool call in this format:
                         # Safety check: prevent infinite loops for any provider
                         if iteration_count + 1 >= max_iterations:
                             self._last_stop_reason = "max_steps"
+                            _inject_steering(messages)
                             final_response_text = self._finalise_on_limit(
                                 messages, response_text, temperature=temperature, agent_name=agent_name,
                                 **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
@@ -6689,6 +6691,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                         if iteration_count + 1 >= max_iterations:
                             self._last_stop_reason = "max_steps"
+                            _inject_steering(messages)
                             final_response_text = await self._finalise_on_limit_async(
                                 messages, response_text, temperature=temperature, agent_name=agent_name,
                                 **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'}
@@ -7098,6 +7101,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Safety check: prevent infinite loops for any provider
                     if iteration_count + 1 >= max_iterations:
                         self._last_stop_reason = "max_steps"
+                        _inject_steering(messages)
                         final_response_text = await self._finalise_on_limit_async(
                             messages, response_text, temperature=temperature, agent_name=agent_name,
                             **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'}

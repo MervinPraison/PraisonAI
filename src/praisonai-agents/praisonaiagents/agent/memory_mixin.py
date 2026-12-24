@@ -824,7 +824,7 @@ class MemoryMixin:
         tool_calls=None,
         tool_call_id: Optional[str] = None,
     ):
-        """Persist a message to the DB or session store.
+        """Persist a message to the DB or session store; True if it was written.
 
         Args:
             role: Message role ("user", "assistant", "system", "tool").
@@ -837,7 +837,7 @@ class MemoryMixin:
                 the assistant tool call it answers (Issue #3089).
         """
         if self._is_ephemeral():
-            return  # ephemeral() turns are never permanently stored
+            return False  # ephemeral() turns are never permanently stored
         # Try DB adapter first
         if self._db is not None:
             try:
@@ -866,7 +866,8 @@ class MemoryMixin:
                         )
             except Exception as e:
                 logger.warning(f"Failed to persist message to DB: {e}")
-            return
+                return False
+            return True
         
         # Fall back to session store (JSON-based)
         if self._session_store is not None and self._session_id is not None:
@@ -898,8 +899,10 @@ class MemoryMixin:
                             getattr(self, "_auto_save_last_index", 0) + 1
                         )
                 self._persist_session_stats()
+                return True
             except Exception as e:
                 logger.warning(f"Failed to persist message to session store: {e}")
+        return False
 
     def _async_db_message_hook(self, role, tool_calls, tool_call_id):
         if role == "user":

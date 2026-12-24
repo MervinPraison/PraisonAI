@@ -56,13 +56,9 @@ class FlowDisplay:
                     agent = kwargs.get('agent_name', 'Unknown')
                     self._add_agent(agent)
                     
-            def on_tool_call(message, **kwargs):
-                if self.tracking and "called function" in message:
-                    parts = message.split("'")
-                    if len(parts) > 1:
-                        tool_name = parts[1]
-                        agent = kwargs.get('agent_name', 'Unknown')
-                        self._add_tool(agent, tool_name)
+            def on_tool_call(message=None, tool_name=None, **kwargs):
+                if self.tracking and tool_name:
+                    self._add_tool(kwargs.get('agent_name', 'Unknown'), tool_name)
                         
             register_display_callback('interaction', on_interaction)
             register_display_callback('tool_call', on_tool_call)
