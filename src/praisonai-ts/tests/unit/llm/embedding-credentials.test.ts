@@ -88,6 +88,13 @@ describe('embedding apiKey and baseUrl', () => {
     expect(named.requests[0].headers['x-goog-api-key']).toBe('my-key');
   });
 
+  it('reports the model that was asked, also for a provider alias', async () => {
+    const which = { provider: 'gemini', ...given() };
+    expect((await root.embed('a', which)).model).toBe('text-embedding-004');
+    expect((await root.embeddings(['a'], which)).model).toBe('text-embedding-004');
+    expect(named.requests.every((r) => r.url!.includes('text-embedding-004'))).toBe(true);
+  });
+
   it('never hands another vendor\'s key, or ours, to the wrong server when that vendor fails', async () => {
     named.status = 400;
     await expect(embed('a', { provider: 'google', ...given(), maxRetries: 0 })).rejects.toThrow('Bad Request');

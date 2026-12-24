@@ -62,7 +62,8 @@ const DEFAULT_EMBEDDING_MODELS: Record<string, string> = {
  * Get the default embedding model for a provider
  */
 export function getDefaultEmbeddingModel(provider: string = 'openai'): string {
-  return DEFAULT_EMBEDDING_MODELS[provider.toLowerCase()] || DEFAULT_EMBEDDING_MODELS.openai;
+  const id = provider.toLowerCase();
+  return DEFAULT_EMBEDDING_MODELS[AI_SDK_EMBEDDING_PROVIDERS[id] ?? id] || DEFAULT_EMBEDDING_MODELS.openai;
 }
 
 /**
