@@ -6295,7 +6295,7 @@ Answer:"""
             # Return the potentially modified result
             if guardrail_result.result and hasattr(guardrail_result.result, 'raw'):
                 return True, guardrail_result.result.raw, None
-            elif guardrail_result.result:
+            elif guardrail_result.result is not None:
                 return True, str(guardrail_result.result), None
             else:
                 return True, response_text, None

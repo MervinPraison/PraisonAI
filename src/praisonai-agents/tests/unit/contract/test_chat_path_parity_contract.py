@@ -169,17 +169,27 @@ def test_after_model_sees_the_answer(stub, mode, route):
     assert "hello" in seen
 
 
-@pytest.mark.parametrize("mode,route", _cells())
-def test_output_guardrail_rewrites_or_warns_on_stream(stub, mode, route, caplog):
-    """Tokens already streamed cannot be validated: that path says so instead (guardrails docs)."""
-    def shout(output):
-        return True, output.raw.upper()
+class _OutputGuard:
+    def __init__(self, rewrite):
+        self.rewrite = rewrite
 
-    agent = _agent(route, stub, guardrails=shout)
+    def validate_output(self, content, **kwargs):
+        return True, self.rewrite(content)
+
+
+@pytest.mark.parametrize("rewrite,expected", [(str.upper, "HELLO"), (lambda text: "", "")], ids=["text", "empty"])
+@pytest.mark.parametrize("as_object", [False, True], ids=["function", "object"])
+@pytest.mark.parametrize("mode,route", _cells())
+def test_output_guardrail_rewrites_or_warns_on_stream(stub, mode, route, as_object, rewrite, expected, caplog):
+    """Tokens already streamed cannot be validated: that path says so instead (guardrails docs)."""
+    guard = _OutputGuard(rewrite) if as_object else lambda output: (True, rewrite(output.raw))
+    agent = _agent(route, stub, guardrails=guard)
     with caplog.at_level(logging.WARNING):
         result = _turn(agent, mode)
     warned = "output guardrail is not applied to streamed responses" in caplog.text
-    assert (result, warned) == (("hello", True) if mode == "stream" else ("HELLO", False))
+    assert (result, warned) == (("hello", True) if mode == "stream" else (expected, False))
+    if mode != "stream":
+        assert agent.chat_history[-1]["content"] == expected
 
 
 # --- live control -----------------------------------------------------------------
