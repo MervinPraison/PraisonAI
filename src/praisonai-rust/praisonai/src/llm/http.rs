@@ -22,8 +22,8 @@ pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// Shared HTTP client for the current Tokio runtime and connect timeout.
 ///
 /// `reqwest::Client` holds a connection pool and TLS configuration; building
-/// one per provider costs tens of milliseconds and about 1 MB each, and the
-/// pools are never shared. One client is kept per runtime, because a pooled
+/// one per provider reads the system's root certificates each time (1.3 ms and
+/// 100 KB on Linux), and the pools are never shared. One client is kept per runtime, because a pooled
 /// connection is driven by the runtime that opened it and dies with it (for
 /// example between `#[tokio::test]` cases, or `block_on` in a fresh runtime).
 /// Cloning a client is cheap (it is an `Arc`).

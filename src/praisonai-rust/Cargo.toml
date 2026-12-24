@@ -66,11 +66,8 @@ crossterm = "0.28"
 # Optional: MCP support
 # rmcp = { version = "0.12", optional = true }
 
-# Testing
-tokio-test = "0.4"
-
 # Proc macro dependencies
-syn = { version = "2", features = ["full", "parsing", "extra-traits"] }
+syn = { version = "3", features = ["full", "parsing", "extra-traits"] }
 quote = "1"
 proc-macro2 = "1"
 
@@ -80,7 +77,7 @@ codegen-units = 1
 strip = true
 # Panics unwind (the default). The agent loop turns a panicking tool or hook into
 # an error the model is told about; with "abort" it would end the whole process.
-# Cost, measured on praisonai-rust for Linux x86-64: 6.4 MB instead of 5.8 MB.
+# Cost, measured on praisonai-rust for Linux x86-64: 7.9 MB instead of 7.2 MB.
 
 [profile.dev]
 opt-level = 0
