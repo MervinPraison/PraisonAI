@@ -5351,7 +5351,7 @@ Summary:"""
                 "to persist/share memory across runs.", mem_user_id,
             )
         
-        from ..memory.adapters.registry import resolve_memory_adapter_name as _resolve_memory_adapter_name
+        from ..memory.adapters import resolve_memory_adapter_name as _resolve_memory_adapter_name
 
         if memory is True or memory == "file":
             # Use FileMemory (zero dependencies)
