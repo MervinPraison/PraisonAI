@@ -256,13 +256,12 @@ class BaseTool(ABC):
             return {"type": "object", "properties": {}, "required": []}
         
         # Use the new shared helper, skipping only 'self'
-        # Note: the TODO about parsing docstrings for param descriptions
-        # can be addressed in a future enhancement to build_parameters_schema
         return build_parameters_schema(
             sig,
             hints,
             skip={"self"},
-            func_name=self.name
+            func_name=self.name,
+            docstring=inspect.getdoc(self.run),
         )
     
     @abstractmethod
