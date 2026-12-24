@@ -4177,8 +4177,11 @@ class ToolExecutionMixin:
         Runs the tool under the agent policy's network egress rules
         (``create_network_policy``), enforced by ``tools/url_safety``.
         """
+        policy = getattr(self, "_policy", None)
+        if policy is None:
+            return self._execute_tool_impl_scoped(function_name, arguments)
         from ..tools.url_safety import egress_policy_scope
-        with egress_policy_scope(getattr(self, "_policy", None)):
+        with egress_policy_scope(policy):
             return self._execute_tool_impl_scoped(function_name, arguments)
 
     def _execute_tool_impl_scoped(self, function_name, arguments):

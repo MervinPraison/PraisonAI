@@ -2183,7 +2183,6 @@ Write the complete compiled report:"""
     async def _execute_tool_async_retry_loop(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
         """Async tool execution with retry policy (middleware-agnostic core)."""
         from ..errors import ToolExecutionError
-        from ..tools.url_safety import egress_policy_scope
 
         # Get retry policy (tool-level > agent-level > default)
         retry_policy = self._get_tool_retry_policy(function_name)
@@ -2202,8 +2201,13 @@ Write the complete compiled report:"""
         for attempt in range(retry_policy.max_attempts):
             try:
                 # Same scope as the sync path (_execute_tool_impl): hooks run outside it.
-                with egress_policy_scope(getattr(self, "_policy", None)):
+                policy = getattr(self, "_policy", None)
+                if policy is None:
                     result = await self._execute_tool_async_impl(function_name, arguments, tool_call_id, tools_override)
+                else:
+                    from ..tools.url_safety import egress_policy_scope
+                    with egress_policy_scope(policy):
+                        result = await self._execute_tool_async_impl(function_name, arguments, tool_call_id, tools_override)
                 raw_error_type = None
                 if isinstance(result, dict):
                     result.pop("_praison_raised", None)

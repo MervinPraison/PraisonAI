@@ -117,6 +117,17 @@ def test_hooks_are_not_under_the_tool_policy(is_async):
     assert seen == [True]
 
 
+def test_tool_call_without_a_policy_does_not_load_the_url_guard(monkeypatch):
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    agent = Agent(name="plain", tools=[add])
+    monkeypatch.setitem(sys.modules, url_safety.__name__, None)  # importing it now fails
+    assert agent.execute_tool("add", {"a": 1, "b": 2}) == 3
+    assert asyncio.run(agent.execute_tool_async("add", {"a": 1, "b": 2})) == 3
+
+
 def test_nested_scope_can_narrow_but_not_widen():
     outer = _engine(allow_hosts=["*.mycorp.com"])
     inner = _engine(allow_hosts=["docs.mycorp.com", "evil.example.net"])
