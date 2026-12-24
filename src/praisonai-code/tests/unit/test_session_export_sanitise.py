@@ -244,6 +244,13 @@ def test_key_value_secrets_are_masked(line, kept):
     ("token='abcdefgh password='hunter2222'", "[redacted:secret:1] [redacted:secret:2]"),
     ("token='abcdefgh password= 'hunter2222'", "[redacted:secret:1] [redacted:secret:2]"),
     ("token='abcdefgh name='bob'", "[redacted:secret:1] name='bob'"),
+    # The value after an unclosed one may start with a space or another separator.
+    ("token='abcdefgh password=' hunter2222'", "[redacted:secret:1]"),
+    ("token='abcdefgh password: ')hunter2222' done", "[redacted:secret:1] done"),
+    ("token='aa password=' bbbbbbbb secret=' cccccccc' done", "[redacted:secret:1] done"),
+    ("password='my secret token=' done", "[redacted:secret:1] done"),
+    ("password='my secret token=' user='bob'", "[redacted:secret:1] user='bob'"),
+    ('{"password": "my token=", "n": 1}', '{[redacted:secret:1], "n": 1}'),
     # A value may end in "=" or ":".
     ("password='my long passphrase='", "[redacted:secret:1]"),
     ("password='my long passphrase=' done", "[redacted:secret:1] done"),
@@ -262,6 +269,10 @@ def test_quoted_values_are_masked_whole(line, expected):
     (r'\"token\": \"abcdefgh password=\"hunter2222\"', "[redacted:secret:1] [redacted:secret:2]"),
     ('"token": "abcdefgh, "password": "hunter2222"', "[redacted:secret:1][redacted:secret:2]"),
     ("'password=hunter2222'", "'[redacted:secret:1]'"),
+    # A literal quote or backslash inside a value that is itself inside a string.
+    (r'{\"token\": \"ab\\\"cd efgh\", \"n\": 1}', r'{[redacted:secret:1], \"n\": 1}'),
+    (r'{\"token\": \"C:\\\\my dir\\\\\", \"n\": 1}', r'{[redacted:secret:1], \"n\": 1}'),
+    (r'"{\"token\": \"two words cut", "n"', '"{[redacted:secret:1]", "n"'),
     # A value that is masked already keeps its placeholder; counts are kept.
     ('{"api_key": "sk-' + "ABCDEF0123456789" + '"}', '{"api_key": "[redacted:secret:1]"}'),
     ('{"max_tokens": 4096, "total_tokens":1250}', '{"max_tokens": 4096, "total_tokens":1250}'),
@@ -269,6 +280,51 @@ def test_quoted_values_are_masked_whole(line, expected):
 def test_quoted_keys_are_recognised(line, expected):
     out = redact_transcript({"chat_history": [{"role": "tool", "content": line}]})
     assert out["chat_history"][0]["content"] == expected
+
+
+@pytest.mark.parametrize("level", range(3))
+@pytest.mark.parametrize("value", ['two "quoted" words', "ends in a slash \\", 'all \\" of \\\\" it="', "a: 'b' = c:"])
+def test_json_inside_json_strings_is_masked_whole(value, level):
+    text = json.dumps({"api_key": value})
+    expected = text.replace(json.dumps("api_key") + ": " + json.dumps(value), "[redacted:secret:1]")
+    for _ in range(level):
+        text, expected = json.dumps(text), json.dumps(expected)
+    assert redact_transcript({"content": text})["content"] == expected
+
+
+def test_text_under_a_secret_name_is_masked_in_mappings():
+    source = {"api_key": "two words here", "max_tokens": 4096, "token": "short", "/home/a/b": {"n": 1},
+              "password": "[redacted:secret:7]"}
+    assert redact_transcript({"metadata": source})["metadata"] == {
+        "api_key": "[redacted:secret:1]", "max_tokens": 4096, "token": "short", "[redacted:path:1]": {"n": 1},
+        "password": "[redacted:secret:7]"}
+
+
+@pytest.mark.parametrize("level", REDACT_LEVELS)
+def test_sanitised_legacy_json_export_is_valid_json(tmp_path, monkeypatch, level):
+    from praisonai_code.cli.state import session_resolver
+    from praisonai_code.cli.state.sessions import SessionManager
+
+    monkeypatch.setattr("praisonai_code.cli.state.sessions.ensure_config_dirs", lambda: None)
+    manager = SessionManager(tmp_path)
+    folder = tmp_path / "legacy-1"
+    folder.mkdir()
+    (folder / "metadata.json").write_text(json.dumps({
+        "session_id": "legacy-1", "run_id": "r", "trace_id": "t",
+        "created_at": "2026-01-01T00:00:00", "updated_at": "2026-01-01T00:00:00",
+        "config_summary": {"api_key": "two words here", "model": "gpt-4o"},
+    }))
+    (folder / "events.jsonl").write_text(json.dumps(
+        {"event": "tool", "message": "password='my long secret' done", "data": {"/home/a/b": "caf\u00e9"}}) + "\n")
+    monkeypatch.setattr("praisonai_code.cli.state.sessions.get_session_manager", lambda: manager)
+    monkeypatch.setattr(session_resolver, "_canonical_stores", lambda project_path=None: [])
+
+    plain = session_resolver.export_session("legacy-1", format="json")
+    assert plain == manager.export("legacy-1", format="json")
+    out = json.loads(session_resolver.export_session("legacy-1", format="json", redact=True, redact_level=level))
+    assert out["metadata"]["config_summary"] == {"api_key": "[redacted:secret:1]", "model": "gpt-4o"}
+    assert out["events"][0]["message"] == "[redacted:secret:2] done"
+    assert out["events"][0]["data"] == {"[redacted:path:1]": "caf\u00e9"}
 
 
 @pytest.mark.parametrize("text", [
@@ -281,4 +337,11 @@ def test_long_tokens_are_scanned_in_linear_time(text):
     start = time.process_time()
     out = redact_transcript({"chat_history": [{"role": "tool", "content": text}]})
     assert out["chat_history"][0]["content"] == text
+    assert time.process_time() - start < 10  # generous; well under a second
+
+
+@pytest.mark.parametrize("unit", ["\\", "\\'", "password=' ", "token='abcdefgh password=' ", "token=\\\"a 'token' "])
+def test_long_quoted_values_are_scanned_in_linear_time(unit):
+    start = time.process_time()
+    redact_transcript({"content": "token='pass " + unit * 50_000})
     assert time.process_time() - start < 10  # generous; well under a second

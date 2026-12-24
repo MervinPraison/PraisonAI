@@ -190,18 +190,22 @@ def interpolate(value: Any, base_dir: Optional[Path] = None, _memo: Optional[Dic
         >>> interpolate('${TOKEN}')
         'secret123'
     """
+    # Results by id of the original dict or list, and by text for strings; None
+    # holds the number of entries made so far.
+    memo = {None: 0} if _memo is None else _memo
     if isinstance(value, str):
+        if value in memo:  # the same text reads a file once
+            return memo[value]
         # Single pass over ${VAR}, {env:}, {file:} — an expanded value is never
         # re-scanned, preventing chained {file:}/{env:} directive injection.
         end = value.rfind("}") + 1  # no directive can end after the last "}"
-        return _INTERPOLATION_PATTERN.sub(
+        memo[value] = _INTERPOLATION_PATTERN.sub(
             lambda m: _resolve_match(m, base_dir),
             value[:end],
         ) + value[end:]
+        return memo[value]
     if not isinstance(value, (dict, list)):
         return value
-    # Results by id of the original; None holds the number of entries made so far.
-    memo = {None: 0} if _memo is None else _memo
     if id(value) in memo:
         return memo[id(value)]
     memo[None] += len(value) + 1

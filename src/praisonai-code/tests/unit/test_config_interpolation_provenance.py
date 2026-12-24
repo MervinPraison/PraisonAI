@@ -10,6 +10,7 @@ Covers the two remaining wrapper-config gaps:
 
 import os
 import time
+from pathlib import Path
 
 import pytest
 import yaml
@@ -310,7 +311,21 @@ def test_interpolate_limits_how_far_yaml_aliases_expand(monkeypatch):
     assert value == ["secret123"]
 
 
-def test_interpolate_reads_unclosed_directives_once():
+def test_interpolate_reads_a_file_once_for_all_yaml_aliases(tmp_path, monkeypatch):
+    reads = []
+    read_text = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: reads.append(self) or read_text(self, *a, **k))
+    (tmp_path / "prompt.txt").write_text("one")
+    config = yaml.safe_load("a: &x ['{file:prompt.txt}']\nb: [*x, *x, *x]")
+    result = interpolate(config, base_dir=tmp_path)
+    assert result == {"a": ["one"], "b": [["one"]] * 3} and len(reads) == 1
+    assert result["b"][0] is not result["b"][1]
+    (tmp_path / "prompt.txt").write_text("two")
+    assert interpolate(config, base_dir=tmp_path)["a"] == ["two"]
+
+
+def test_interpolate_reads_unclosed_directives_once(monkeypatch):
+    monkeypatch.delenv("UNSET_X", raising=False)
     text = "${" * 200_000
     start = time.process_time()
     assert interpolate("${UNSET_X} {" + text) == "${UNSET_X} {" + text
