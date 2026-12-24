@@ -10,12 +10,6 @@ agents:
   support:
     instructions: You are a customer support agent
     model: gpt-4o-mini
-# Human-in-the-loop approvals and allow_always grants are persisted by default
-# (pending approvals in ~/.praisonai/state/approvals.sqlite, allow_always grants
-# in ~/.praisonai/state/gateway/approvals.sqlite), so a restart rehydrates them.
-# Set PRAISONAI_GATEWAY_DURABLE_APPROVALS=0 (or false/no/off) to opt out and
-# keep them in memory only. An explicit truthy value keeps the legacy
-# ~/.praisonai/state/approval_allowlist.json allow-list path for compatibility.
 channels:
   telegram:
     token: ${TELEGRAM_BOT_TOKEN}

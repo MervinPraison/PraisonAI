@@ -20,113 +20,45 @@ from praisonai_bot.gateway.exec_approval import (
 )
 
 
-def test_durable_enabled_by_default(monkeypatch):
-    """Durability is on unless the operator explicitly opts out."""
+@pytest.mark.parametrize("setting", [None, "1"], ids=["unset", "opted-in"])
+def test_revoked_grant_stays_revoked_after_restart(tmp_path, monkeypatch, setting):
+    """Restarting, or changing where approvals are saved, never restores a grant."""
     from praisonai_bot.gateway import exec_approval as ea
 
-    monkeypatch.delenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", raising=False)
-    assert ea._durable_enabled() is True
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    if setting is None:
+        monkeypatch.delenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", raising=False)
+    else:
+        monkeypatch.setenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", setting)
+
+    def start():
+        monkeypatch.setattr(ea, "_default_manager", None)
+        return ea.get_default_exec_approval_manager().allowlist
+
+    grant = {"agent_id": "agent-1", "tool_name": "deploy"}
+    # A grant left over from the other setting's file.
+    ScopedAllowlistStore(path=tmp_path / "state" / (
+        "approval_allowlist.json" if setting is None else "gateway/approvals.sqlite"
+    )).add(**grant)
+
+    start().add_scoped(**grant)
+    assert start().allows(**grant)
+    assert start().revoke_scoped(**grant)
+    assert not start().allows(**grant)
 
 
-@pytest.mark.parametrize("value", ["0", "false", "no", "off", "FALSE", " off "])
-def test_durable_can_be_disabled(monkeypatch, value):
-    """Explicit falsy values restore the old in-memory-only behaviour."""
-    from praisonai_bot.gateway import exec_approval as ea
-
-    monkeypatch.setenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", value)
-    assert ea._durable_enabled() is False
-
-
-def test_default_manager_is_durable_by_default(tmp_path, monkeypatch):
-    """The default manager persists pending approvals and allow_always grants."""
+def test_pending_approvals_are_saved_only_when_opted_in(tmp_path, monkeypatch):
+    """Tool arguments reach the disk only after an explicit opt-in."""
     from praisonai_bot.gateway import exec_approval as ea
 
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.delenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", raising=False)
     monkeypatch.setattr(ea, "_default_manager", None)
+    assert ea.get_default_exec_approval_manager()._store is None
 
-    mgr = ea.get_default_exec_approval_manager()
-
-    assert mgr._store is not None
-    assert mgr.allowlist._store is not None
-
-
-def test_default_manager_opts_out_of_durability(tmp_path, monkeypatch):
-    """An explicit opt-out keeps the default manager in memory only."""
-    from praisonai_bot.gateway import exec_approval as ea
-
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    monkeypatch.setenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", "0")
-    monkeypatch.setattr(ea, "_default_manager", None)
-
-    mgr = ea.get_default_exec_approval_manager()
-
-    assert mgr._store is None
-    assert mgr.allowlist._store is None
-
-
-def test_default_manager_uses_canonical_allowlist_path_when_unset(tmp_path, monkeypatch):
-    """Default-on durability writes grants to the canonical gateway path."""
-    from praisonai_bot.gateway import exec_approval as ea
-
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    monkeypatch.delenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", raising=False)
-    monkeypatch.setattr(ea, "_default_manager", None)
-
-    mgr = ea.get_default_exec_approval_manager()
-
-    assert mgr.allowlist._store is not None
-    assert mgr.allowlist._store.path == (
-        tmp_path / "state" / "gateway" / "approvals.sqlite"
-    )
-
-
-def test_default_manager_keeps_legacy_path_for_explicit_opt_in(tmp_path, monkeypatch):
-    """An explicit opt-in keeps the pre-default allow-list location."""
-    from praisonai_bot.gateway import exec_approval as ea
-
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.setenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", "1")
     monkeypatch.setattr(ea, "_default_manager", None)
-
-    mgr = ea.get_default_exec_approval_manager()
-
-    assert mgr.allowlist._store is not None
-    assert mgr.allowlist._store.path == (
-        tmp_path / "state" / "approval_allowlist.json"
-    )
-
-
-def test_default_manager_migrates_legacy_allowlist_grants(tmp_path, monkeypatch):
-    """Legacy opt-in grants move to the canonical path with metadata intact."""
-    import time as _time
-
-    from praisonai_bot.gateway import exec_approval as ea
-
-    legacy = tmp_path / "state" / "approval_allowlist.json"
-    legacy.parent.mkdir(parents=True)
-    original_ts = _time.time() - 60
-    ScopedAllowlistStore(path=legacy).add(
-        agent_id="agent-1",
-        tool_name="deploy",
-        arg_signature="sig",
-        approver="operator:alice",
-        created_at=original_ts,
-    )
-
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    monkeypatch.delenv("PRAISONAI_GATEWAY_DURABLE_APPROVALS", raising=False)
-    monkeypatch.setattr(ea, "_default_manager", None)
-
-    mgr = ea.get_default_exec_approval_manager()
-
-    grants = mgr.allowlist.list_scoped()
-    assert len(grants) == 1
-    assert grants[0]["agent_id"] == "agent-1"
-    assert grants[0]["tool_name"] == "deploy"
-    assert grants[0]["arg_signature"] == "sig"
-    assert grants[0]["approver"] == "operator:alice"
-    assert grants[0]["created_at"] == pytest.approx(original_ts)
+    assert ea.get_default_exec_approval_manager()._store is not None
 
 
 def test_allowlist_in_memory_default(tmp_path):

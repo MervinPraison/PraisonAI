@@ -2415,7 +2415,7 @@ def _gateway_request(host: str, port: Optional[int], path: str, payload: Optiona
             print("Run the command on the gateway host to use its loopback credentials.")
         raise typer.Exit(1)
     if not isinstance(body, dict):
-        print("Gateway returned an invalid approval response.")
+        print("Gateway returned an invalid response.")
         raise typer.Exit(1)
     return body
 

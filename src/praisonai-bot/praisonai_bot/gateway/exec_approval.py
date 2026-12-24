@@ -216,16 +216,9 @@ class ScopedAllowlistStore:
         tool_name: str,
         arg_signature: Optional[str] = None,
         approver: Optional[str] = None,
-        created_at: Optional[float] = None,
     ) -> None:
-        """Persist a scoped allow-always grant (idempotent).
-
-        ``created_at`` optionally preserves the original grant timestamp when
-        migrating an existing allow-list, so the grant's TTL expiry is not
-        silently extended by the migration.
-        """
+        """Persist a scoped allow-always grant (idempotent)."""
         sig = arg_signature or ""
-        stamp = time.time() if created_at is None else float(created_at)
         with self._lock, closing(self._connect()) as conn:
             self._evict_expired_locked(conn)
             conn.execute(
@@ -234,7 +227,7 @@ class ScopedAllowlistStore:
                     (agent_id, tool_name, arg_signature, created_at, approver)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (agent_id, tool_name, sig, stamp, approver),
+                (agent_id, tool_name, sig, time.time(), approver),
             )
             conn.commit()
 
@@ -1237,89 +1230,12 @@ def _build_default_store() -> Optional["ApprovalStoreProtocol"]:
         return None
 
 
-_DURABLE_ENV = "PRAISONAI_GATEWAY_DURABLE_APPROVALS"
-_DURABLE_TRUTHY = ("1", "true", "yes", "on")
-_DURABLE_FALSY = ("0", "false", "no", "off")
-
-
-def _durable_setting() -> Optional[bool]:
-    """Return the explicit durability setting, or ``None`` when unset/unknown.
-
-    ``True`` means the operator explicitly opted in via the env var, which is
-    how pre-default installations enabled durability. ``False`` is an explicit
-    opt-out. ``None`` means the safe default (durable) applies.
-    """
+def _durable_enabled() -> bool:
+    """Whether durable gateway approvals are opted in via env var."""
     import os
 
-    val = os.environ.get(_DURABLE_ENV, "").strip().lower()
-    if val in _DURABLE_FALSY:
-        return False
-    if val in _DURABLE_TRUTHY:
-        return True
-    return None
-
-
-def _durable_enabled() -> bool:
-    """Whether durable gateway approvals are enabled (on by default).
-
-    Durability is the safe default so a restart never silently drops a pending
-    human decision or an ``allow_always`` grant. Set
-    ``PRAISONAI_GATEWAY_DURABLE_APPROVALS=0`` (or ``false``/``no``/``off``) to
-    opt back into in-memory-only behaviour.
-    """
-    return _durable_setting() is not False
-
-
-def _legacy_allowlist_path() -> Path:
-    """Return the pre-default opt-in allow-list path."""
-    return _gateway_state_dir() / "approval_allowlist.json"
-
-
-def _default_allowlist_path() -> Path:
-    """Return the canonical durable allow-list path.
-
-    Matches :func:`_default_store_path` (``state/gateway/approvals.sqlite``) so
-    a default-on installation writes to the same canonical location as the rest
-    of the gateway's scoped allow-list machinery.
-    """
-    return _default_store_path()
-
-
-def _migrate_legacy_allowlist(legacy: Path, target: Path) -> None:
-    """One-time copy of grants from the legacy opt-in allow-list.
-
-    An installation that previously set ``PRAISONAI_GATEWAY_DURABLE_APPROVALS``
-    explicitly persisted grants under the legacy path. When durability is now
-    the default (env var unset) we move those grants to the canonical path once,
-    preserving each grant's agent, tool, argument signature, approver and
-    original timestamp (which drives TTL expiry). Existing canonical data is
-    never overwritten.
-    """
-    if not legacy.exists():
-        return
-    try:
-        target_store = ScopedAllowlistStore(path=target)
-        if target_store.list():
-            return
-        grants = ScopedAllowlistStore(path=legacy).list()
-        for grant in grants:
-            target_store.add(
-                agent_id=grant["agent_id"],
-                tool_name=grant["tool_name"],
-                arg_signature=grant.get("arg_signature"),
-                approver=grant.get("approver"),
-                created_at=grant.get("created_at"),
-            )
-        if grants:
-            logger.info(
-                "Migrated %d allow-always grant(s) from %s to %s",
-                len(grants), legacy, target,
-            )
-    except Exception:
-        logger.exception(
-            "Failed to migrate legacy allow-list %s to %s; leaving it in place",
-            legacy, target,
-        )
+    val = os.environ.get("PRAISONAI_GATEWAY_DURABLE_APPROVALS", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
 
 
 # ── Manager accessor (non-singleton) ─────────────────────────────────
@@ -1332,16 +1248,10 @@ _manager_lock = threading.Lock()
 def get_default_exec_approval_manager(ttl: float = 300.0) -> ExecApprovalManager:
     """Get the default exec approval manager (for CLI and backward compatibility).
 
-    The default manager is backed by a durable
-    :class:`ApprovalStoreProtocol` store and a persisted allow-always list, so
-    pending approvals and ``allow_always`` grants survive a gateway restart.
-    Set ``PRAISONAI_GATEWAY_DURABLE_APPROVALS=0`` (or
-    ``false``/``no``/``off``) to opt out and keep them in memory only.
-
-    When the env var is unset (the default) grants live at the canonical
-    ``state/gateway/approvals.sqlite``; any grants from a previous explicit
-    opt-in install are migrated there once. An explicit opt-in keeps using the
-    legacy ``state/approval_allowlist.json`` path for backward compatibility.
+    When ``PRAISONAI_GATEWAY_DURABLE_APPROVALS`` is truthy the default manager
+    is backed by a durable :class:`ApprovalStoreProtocol` store and a persisted
+    allow-always list, so pending approvals and ``allow_always`` grants survive
+    a gateway restart. Otherwise behaviour is unchanged (in-memory only).
 
     Args:
         ttl: Seconds before approval requests auto-expire (default 5 min).
@@ -1354,20 +1264,13 @@ def get_default_exec_approval_manager(ttl: float = 300.0) -> ExecApprovalManager
         with _manager_lock:
             if _default_manager is None:
                 if _durable_enabled():
-                    if _durable_setting() is True:
-                        allowlist_path = _legacy_allowlist_path()
-                    else:
-                        allowlist_path = _default_allowlist_path()
-                        _migrate_legacy_allowlist(
-                            _legacy_allowlist_path(), allowlist_path,
-                        )
                     _default_manager = ExecApprovalManager(
                         ttl=ttl,
                         store=_build_default_store(),
-                        allowlist_path=allowlist_path,
+                        allowlist_path=_gateway_state_dir() / "approval_allowlist.json",
                     )
                 else:
-                    _default_manager = ExecApprovalManager(ttl=ttl, durable=False)
+                    _default_manager = ExecApprovalManager(ttl=ttl)
     return _default_manager
 
 
