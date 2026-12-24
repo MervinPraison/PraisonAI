@@ -294,8 +294,9 @@ def redact_secrets(text: str) -> str:
     """Replace every registered secret value in ``text`` with ``[REDACTED]``."""
     if not text or not isinstance(text, str):
         return text
-    with _redaction_lock:
-        values = sorted(_redaction_values, key=len, reverse=True)
+    # An atomic copy, not the lock: this runs for every log record, also one
+    # logged by a finalizer or signal handler while this thread holds the lock.
+    values = sorted(_redaction_values.copy(), key=len, reverse=True)
     for secret in values:
         if secret in text:
             text = text.replace(secret, _REDACTED)

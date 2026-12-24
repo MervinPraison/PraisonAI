@@ -4,12 +4,14 @@ import importlib
 import io
 import json
 import logging
+import threading
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from praisonaiagents import main
 from praisonaiagents._logging import StructuredFormatter, get_logger
+from praisonaiagents.secrets import redact_outbound
 
 KEY = "sk-proj-" + "Ab12" * 8
 
@@ -18,6 +20,9 @@ KEY = "sk-proj-" + "Ab12" * 8
     "main", "agent.chat_mixin", "agent.execution_mixin", "agent.image_agent", "agent.skill_review",
     "agents.autoagents", "compaction.compactor", "context.conversation", "knowledge.adapters.factories",
     "llm.llm", "llm.openai_client", "llm.failover", "memory.learn.manager", "process.process",
+    "agent.tool_execution", "agent.memory_mixin", "agent.unified_execution_mixin", "context.optimizer",
+    "compaction.memory_flush", "session.title", "tools.call_executor", "tools.base",
+    "gateway.adapters.recipe_adapter", "memory.core",
 ])
 def test_module_loggers_mask_credentials(name, caplog):
     logger = importlib.import_module(f"praisonaiagents.{name}").logger
@@ -25,6 +30,26 @@ def test_module_loggers_mask_credentials(name, caplog):
     logger.error("failed: %s", Exception(KEY))
     assert KEY not in caplog.text
     assert caplog.messages[-2:] == ["failed: [REDACTED]"] * 2
+
+
+def test_compressor_masks_credentials(caplog):
+    from praisonaiagents.context.compressor import ContextCompressor
+
+    llm = MagicMock(spec=["achat"], achat=AsyncMock(side_effect=RuntimeError(KEY)))
+    asyncio.run(ContextCompressor(llm)._summarize_with_llm([{"role": "user", "content": "hi"}], 10))
+    assert "LLM summarization failed: [REDACTED]" in caplog.text
+
+
+def test_redaction_does_not_wait_for_the_registry_lock(monkeypatch):
+    # A finalizer or signal handler can log while its own thread holds the lock.
+    lock = threading.Lock()
+    monkeypatch.setattr("praisonaiagents.secrets._redaction_lock", lock)
+    result = []
+    with lock:
+        thread = threading.Thread(target=lambda: result.append(redact_outbound(f"at {KEY}")), daemon=True)
+        thread.start()
+        thread.join(5)
+        assert result == ["at [REDACTED]"]
 
 
 @pytest.mark.parametrize("formatter", [logging.Formatter(), StructuredFormatter()])
