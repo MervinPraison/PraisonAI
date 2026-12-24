@@ -93,6 +93,19 @@ def _cut_by_limit(turns, agent, outcome):
         or str(outcome).startswith("Task interrupted: timeout"))
 
 
+def _raise_if_cut(turns, agent, reply):
+    """Return ``reply``, or raise ``InterruptedError`` if ``agent``'s time limit cut its turn."""
+    if _cut_by_limit(turns, agent, reply):
+        raise InterruptedError(str(reply or "Task interrupted: timeout"))
+    return reply
+
+
+def _chat_or_raise_if_cut(agent, *args, **kwargs):
+    """``agent.chat(...)``, but a turn cut by its time limit raises on every route."""
+    with _record_turns() as turns:
+        return _raise_if_cut(turns, agent, agent.chat(*args, **kwargs))
+
+
 # Agent whose streamed turn already records agent_start/agent_end, set while its
 # non-streaming chat() fallback runs so that turn is not recorded twice.
 _stream_traced_agent = contextvars.ContextVar("praisonai_stream_traced_agent", default=None)
@@ -216,6 +229,8 @@ def _obey_turn(client):
         token = _sending_for.get()
         if token is not None:
             _check_chat_cancelled(token)
+            if getattr(token, "_observed", False) is True:  # an abandoned worker: its turn has returned
+                raise InterruptedError("Agent chat cancelled: the turn is over")
             left = time_left(token)
             if left is not None:
                 own = options.timeout is None or isinstance(options.timeout, (int, float)) or hasattr(

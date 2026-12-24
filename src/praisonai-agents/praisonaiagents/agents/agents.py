@@ -713,10 +713,9 @@ def _process_task_result(agents_instance, context, agent_output):
     task_id = context.task_id
     executor_agent = context.executor_agent
     llm = context.llm
-    from ..agent.chat_mixin import _cut_by_limit, _turn_counters, _turn_error
+    from ..agent.chat_mixin import _raise_if_cut, _turn_counters, _turn_error
     turns = (_turn_counters.get() or ((),))[-1]  # empty: a custom agent, or execute_task() called directly
-    if _cut_by_limit(turns, executor_agent, agent_output):
-        raise InterruptedError(str(agent_output or "Task interrupted: timeout"))
+    _raise_if_cut(turns, executor_agent, agent_output)
     task._last_agent_error = None if agent_output is not None else (
         _turn_error(turns, executor_agent) if turns else getattr(executor_agent, "_last_error", None)
     )
@@ -5295,6 +5294,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # Execute sub-agent asynchronously using asyncio.create_task
         async def _aexecute_sub_agent():
+            from ..utils.turn_limit import run_deadline
+            run_deadline.set(None)  # it outlives the turn that spawned it
             try:
                 # Use agent's async start method
                 result = await agent.astart(str(task))

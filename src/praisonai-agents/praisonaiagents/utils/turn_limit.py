@@ -207,9 +207,28 @@ class LimitedStream:
         return self
 
     async def __anext__(self):
+        if self._ended:
+            raise StopAsyncIteration
         if self._it is None:
             self._it = self._stream.__aiter__()
-        return await acall(self._check, self._it.__anext__())
+        try:
+            return await acall(self._check, self._it.__anext__())
+        except StopAsyncIteration:
+            self._ended = True
+            raise
+        except BaseException:
+            self._ended = True
+            # A second cancel ends this wait, not the closing.
+            await asyncio.wait({asyncio.ensure_future(self._aclose())}, timeout=1)
+            raise
+
+    async def _aclose(self):
+        try:
+            closing = _close(self._stream)
+            if hasattr(closing, "__await__"):
+                await closing
+        except Exception:
+            logger.debug("Closing an abandoned stream failed", exc_info=True)
 
     def __getattr__(self, name):
         return getattr(self._stream, name)

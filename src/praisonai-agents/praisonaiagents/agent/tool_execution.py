@@ -163,6 +163,14 @@ def _raised_retry_verdict(exc):
     return False if isinstance(exc, _CALLER_ERROR_TYPES) else None
 
 
+def _raised_error(exc, message):
+    """The error dict for a tool body that raised ``exc``."""
+    error = {"error": message, "_praison_retryable": _raised_retry_verdict(exc)}
+    if isinstance(exc, InterruptedError):
+        error["interrupted"] = True
+    return error
+
+
 # Worker count for the per-agent tool ThreadPoolExecutor. Used both when the
 # pool is created and to decide (with the per-executor in-flight counter)
 # whether a fresh call would have to queue behind hung workers. Matches the
@@ -4409,7 +4417,7 @@ class ToolExecutionMixin:
         except Exception as e:
             # Reported like any other raised tool error, as on the async path.
             logger.error(f"Error executing tool {function_name}: {e}")
-            return {"error": str(e), "_praison_retryable": _raised_retry_verdict(e)}
+            return _raised_error(e, str(e))
         if found:
             return self._normalize_mcp_result(result)
 
@@ -4539,10 +4547,7 @@ class ToolExecutionMixin:
                 # an error dict of its own. Programming errors are terminal;
                 # everything else may be retried. Private key: never leaks to the
                 # model and cannot collide with a tool's own "retryable" field.
-                return {
-                    "error": error_msg,
-                    "_praison_retryable": _raised_retry_verdict(e),
-                }
+                return _raised_error(e, error_msg)
 
         # Unresolved: return a corrective, model-readable message so the model can
         # retry with a valid name instead of repeating the same mistake.
@@ -5334,6 +5339,12 @@ class ToolExecutionMixin:
         Returns:
             String error type for retry policy checking
         """
+        # A turn that was stopped inside the tool may have run tools of its own, and
+        # its limit is spent, although its message says "timeout".
+        if isinstance(exception, InterruptedError) or (
+                isinstance(error_dict, dict) and error_dict.get("interrupted") is True):
+            return "interrupted"
+
         # Check error dict first
         if error_dict and isinstance(error_dict, dict):
             error_msg = str(error_dict.get("error") or "").lower()

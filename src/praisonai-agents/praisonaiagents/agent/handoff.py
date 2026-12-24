@@ -826,10 +826,9 @@ class Handoff:
         successful handoff hid the failure from the source agent. A turn cut
         by its time limit is a failure too.
         """
-        from .chat_mixin import _cut_by_limit
+        from .chat_mixin import _raise_if_cut
 
-        if _cut_by_limit(turns, self.agent, response):
-            raise InterruptedError(str(response or "Task interrupted: timeout"))
+        _raise_if_cut(turns, self.agent, response)
         if response is not None:
             return response
         err = getattr(self.agent, '_last_error', None)
@@ -1392,7 +1391,10 @@ class Handoff:
                 self._execute_callback(self.config.on_error, source_agent, kwargs, result)
                 # Structured error so tool-failure handling (telemetry, hooks,
                 # run status) sees a failed call rather than a success string
-                return {"error": f"Error during handoff to {self.agent.name}: {e}", "handoff_failed": True}
+                failed = {"error": f"Error during handoff to {self.agent.name}: {e}", "handoff_failed": True}
+                if isinstance(e, InterruptedError):
+                    failed["interrupted"] = True  # its tools may have run: never retried
+                return failed
             finally:
                 if pushed:
                     _pop_handoff()
