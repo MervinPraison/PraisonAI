@@ -134,7 +134,8 @@ def create(
             if interactive and Prompt is not None:
                 permission = Prompt.ask(
                     "Permission preset",
-                    choices=list(PERMISSION_PRESETS.keys()),
+                    # Not list(): this module's ``list`` command shadows the builtin.
+                    choices=[*PERMISSION_PRESETS],
                     default=DEFAULT_PERMISSION,
                 )
             else:
@@ -257,6 +258,8 @@ def show(
             tools_text = "\n".join(f"- {tool}" for tool in agent.tools)
             console.print(Panel(tools_text, title="Tools", border_style="yellow"))
     
+    except typer.Exit:
+        raise
     except Exception as e:
         output.print_error(str(e))
         raise typer.Exit(1)
