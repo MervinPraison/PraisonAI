@@ -32,6 +32,7 @@
 
 import { randomUUID } from '../utils/uuid';
 import type { WorkflowContext } from './index';
+import { timerDelay } from '../utils/timers';
 
 /**
  * Configuration for Repeat pattern
@@ -185,7 +186,7 @@ export class Repeat<TStep = any> {
      * Helper to delay execution
      */
     private delay(ms: number): Promise<void> {
-        return new Promise(resolve => setTimeout(resolve, ms));
+        return new Promise(resolve => setTimeout(resolve, timerDelay(ms)));
     }
 }
 

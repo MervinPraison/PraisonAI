@@ -21,6 +21,8 @@
  *      pretends to have connected.
  */
 
+import { timerDelay } from '../utils/timers';
+
 // ============================================================================
 // WebSocket transport abstraction
 // ============================================================================
@@ -574,7 +576,7 @@ export class RealtimeAgent {
             /* already gone */
           }
           reject(new Error(`Timed out after ${this.connectTimeoutMs}ms connecting to ${url}`));
-        }, this.connectTimeoutMs);
+        }, timerDelay(this.connectTimeoutMs));
         if (typeof (timer as any).unref === 'function') (timer as any).unref();
 
         const settle = (error?: Error) => {

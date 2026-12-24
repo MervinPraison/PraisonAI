@@ -2,6 +2,8 @@
  * Background Jobs - Persisted job queue with adapter support
  */
 
+import { timerDelay } from '../../utils/timers';
+
 export type JobStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
 export type JobPriority = 'low' | 'normal' | 'high' | 'critical';
 
@@ -358,7 +360,7 @@ export class JobQueue {
             status: 'pending',
             error: error.message
           });
-        }, this.config.retryDelay || 1000);
+        }, timerDelay(this.config.retryDelay || 1000));
       } else {
         await this.storage.update(job.id, {
           status: 'failed',

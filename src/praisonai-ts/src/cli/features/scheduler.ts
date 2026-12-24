@@ -2,6 +2,8 @@
  * Agent Scheduler - Cron-like scheduling for agent tasks
  */
 
+import { timerDelay } from '../../utils/timers';
+
 export interface ScheduleConfig {
   id?: string;
   name: string;
@@ -250,8 +252,25 @@ export class Scheduler {
       return;
     }
 
-    entry.timer = setTimeout(() => this.runTask(id), delay);
+    this.arm(id, delay);
     this.stats.activeTasks = Array.from(this.tasks.values()).filter(e => e.timer).length;
+  }
+
+  /**
+   * Wait for the next run, in steps when it is further away than one timer can wait
+   */
+  private arm(id: string, delay: number): void {
+    const entry = this.tasks.get(id);
+    if (!entry) return;
+
+    const wait = timerDelay(delay);
+    clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      // Cron runs follow the clock, so correct any drift from it
+      const left = entry.config.cron ? entry.task.nextRun!.getTime() - Date.now() : delay - wait;
+      if (left > 0) this.arm(id, left);
+      else void this.runTask(id);
+    }, wait);
   }
 
   /**

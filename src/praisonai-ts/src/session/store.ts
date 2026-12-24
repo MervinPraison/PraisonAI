@@ -5,7 +5,9 @@
  */
 
 import { randomUUID } from '../utils/uuid';
+import { flushBeforeExit } from '../utils/exit-flush';
 import { getLogger } from '../utils/logger';
+import { timerDelay } from '../utils/timers';
 
 const logger = getLogger('session.store');
 
@@ -113,6 +115,7 @@ export class FileSessionStore implements ISessionStore {
     private defaultTTL?: number;
     private autoSaveInterval?: number;
     private saveTimer?: NodeJS.Timeout;
+    private cancelExitSave?: () => void;
     private dirty: boolean = false;
     private saveQueue: Promise<void> = Promise.resolve();
     private pendingSaves: number = 0;
@@ -132,7 +135,10 @@ export class FileSessionStore implements ISessionStore {
                         .catch(error => logger.warn('Session autosave failed', { error }))
                         .catch(() => { /* A custom log sink must not stop future autosaves. */ });
                 }
-            }, this.autoSaveInterval);
+            }, timerDelay(this.autoSaveInterval));
+            // A forgotten close() must neither hang the program nor lose its last changes.
+            this.saveTimer.unref?.();
+            this.cancelExitSave = flushBeforeExit(() => (this.dirty ? this.save() : undefined));
         }
     }
 
@@ -265,6 +271,7 @@ export class FileSessionStore implements ISessionStore {
     async close(): Promise<void> {
         if (this.saveTimer) {
             clearInterval(this.saveTimer);
+            this.cancelExitSave?.();
         }
         await this.saveQueue;
         if (this.dirty) {
