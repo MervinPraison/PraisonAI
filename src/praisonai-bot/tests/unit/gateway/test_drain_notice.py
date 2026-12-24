@@ -88,22 +88,26 @@ async def test_sigterm_sends_the_notice_before_closing(tmp_path):
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     client = GatewayClient(url=f"ws://127.0.0.1:{port}/ws", agent_id="a1", token=TOKEN)
-    states, connected = [], asyncio.Event()
+    seen, connected = [], asyncio.Event()  # events and state changes, in order
+    put = client._event_queue.put
+
+    async def record(event):
+        seen.append(event.type)
+        await put(event)
 
     def on_state(state):
-        states.append(state)
+        seen.append(state)
         if state == "connected":
             connected.set()
 
-    client.on_state_change = on_state
+    client.on_state_change, client._event_queue.put = on_state, record
     try:
         await client.connect()
         await asyncio.wait_for(connected.wait(), 40)
-        states.clear()
+        seen.clear()
         server.send_signal(signal.SIGTERM)
         event = await asyncio.wait_for(client._event_queue.get(), 10)
-        assert states == []  # still connected when the notice arrives
-        assert event.type == "gateway_draining"
+        assert seen[0] == event.type == "gateway_draining"  # before the connection closed
         assert event.data["data"] == {"reason": "shutdown"}
         await asyncio.to_thread(server.wait, 10)
     finally:
