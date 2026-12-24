@@ -9,6 +9,7 @@ import time
 import json
 import logging
 import inspect
+from functools import partial
 import os
 
 import asyncio
@@ -22,6 +23,7 @@ from uuid import uuid4
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 from .turn_lock import _loop_lock, serial_aturn
+from ..hooks.middleware import work_clock, work_clock_paused
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 
 logger = logging.getLogger(__name__)
@@ -41,24 +43,6 @@ class _PlannedTurn:
 # context copies of the tool-middleware worker thread.
 _model_facing_holder = contextvars.ContextVar("praisonai_model_facing", default=None)
 _tool_retry_key = contextvars.ContextVar("praisonai_async_tool_retry_key", default=None)
-# Time a middleware worker's tool has run: {"run": (seconds, started or None while paused)}.
-_tool_clock = contextvars.ContextVar("praisonai_async_tool_clock", default=None)
-
-
-@contextmanager
-def _tool_clock_paused():
-    """Keep hooks and approvals (which have their own limits) out of the tool timeout."""
-    clock = _tool_clock.get()
-    used, since = clock["run"] if clock is not None else (0.0, None)
-    if since is None:  # no clock, or already paused
-        yield
-        return
-    used += time.monotonic() - since
-    clock["run"] = (used, None)
-    try:
-        yield
-    finally:
-        clock["run"] = (used, time.monotonic())
 
 
 def _swap_in_model_facing(result, holder):
@@ -850,6 +834,13 @@ class ExecutionMixin:
             return completion
         return self._extract_llm_response_content(completion) or ""
 
+    def _ask_planner_model(self, planner, prompt):
+        """Plan with the planner's own LLM, through this agent's model hooks."""
+        from ..llm._model_middleware import adopt
+        llm = planner._get_llm()
+        with self._bind_model_middleware(), adopt(llm):
+            return llm.get_response(prompt)
+
     def _planning_model_options(self, model):
         options = dict(self._llm_init_params or {})
         primary = options.pop("model", None) or self.llm
@@ -881,6 +872,8 @@ class ExecutionMixin:
             planner._model_options = self._planning_model_options(model)
             if not self._using_custom_llm and model == self.llm:
                 planner._completer = self._planning_text
+            else:
+                planner._completer = partial(self._ask_planner_model, planner)
             self._planning_agent = planner
         return self._planning_agent
 
@@ -1754,11 +1747,11 @@ Write the complete compiled report:"""
         # Middleware can call its downstream handler more than once per dispatch.
         key_token = _tool_retry_key.set(uuid4().hex)
         # A call made by a hook or tool of another call must not touch its clock.
-        clock_token = _tool_clock.set(None)
+        clock_token = work_clock.set(None)
         try:
             result = await self._execute_tool_async_dispatch(function_name, arguments, tool_call_id, tools_override)
         finally:
-            _tool_clock.reset(clock_token)
+            work_clock.reset(clock_token)
             _tool_retry_key.reset(key_token)
             _model_facing_holder.reset(token)
         return _swap_in_model_facing(result, holder)
@@ -1969,18 +1962,12 @@ Write the complete compiled report:"""
         audit, and argument-mutation semantics for async tools.
         """
         from ..hooks import ToolRequest, ToolResponse, InvocationContext
-        from ..hooks.middleware import _hook_awaitable_resolver
+        from ..hooks.middleware import run_sync_chain
 
         import concurrent.futures
-        import inspect
-        import threading
         from .tool_execution import _hook_depth, _loop_tool_pool
 
-        loop = asyncio.get_running_loop()
         depth = _hook_depth.get()
-        pending = set()
-        pending_lock = threading.Lock()
-        cancelled = False
         request = ToolRequest(
             tool_name=function_name,
             arguments=arguments,
@@ -2005,55 +1992,11 @@ Write the complete compiled report:"""
 
         _handled = []  # what the innermost handler returned, to spot a middleware rewrite
 
-        def _submit(awaitable, clock=None):
-            clock = {} if clock is None else clock
-            clock["run"] = (0.0, time.monotonic())
-
-            async def invoke():
-                _tool_clock.set(clock)
-                # The caller may cancel after scheduling but before this
-                # coroutine's first turn on the event loop.
-                if cancelled:
-                    if inspect.iscoroutine(awaitable):
-                        awaitable.close()
-                    raise asyncio.CancelledError()
-                token = _hook_awaitable_resolver.set(None)
-                try:
-                    return await awaitable
-                finally:
-                    _hook_awaitable_resolver.reset(token)
-
-            with pending_lock:
-                if cancelled:
-                    if inspect.iscoroutine(awaitable):
-                        awaitable.close()
-                    raise asyncio.CancelledError()
-                future = asyncio.run_coroutine_threadsafe(invoke(), loop)
-                pending.add(future)
-            try:
-                while worker_timeout and not future.done():
-                    used, since = clock["run"]  # since is None while a hook or an approval runs
-                    left = worker_timeout - used if since is None else since + worker_timeout - used - time.monotonic()
-                    if since is None:
-                        left = max(left, 0.05)
-                    if left <= 0:
-                        # Set before the cancel: no retry, and AFTER_TOOL runs in _final_handler.
-                        clock["abandoned"] = True
-                        raise concurrent.futures.TimeoutError()
-                    concurrent.futures.wait((future,), timeout=left)
-                return future.result()
-            except BaseException:
-                future.cancel()
-                raise
-            finally:
-                with pending_lock:
-                    pending.discard(future)
-
-        def _final_handler(req):
+        def _final_handler(submit, req):
             clock = {}
             started = time.monotonic()
             try:
-                result = _submit(self._execute_tool_async_with_retry(
+                result = submit(self._execute_tool_async_with_retry(
                     req.tool_name, req.arguments, tool_call_id, tools_override
                 ), clock)
             except concurrent.futures.TimeoutError:
@@ -2077,21 +2020,17 @@ Write the complete compiled report:"""
                 }
 
                 async def _after_timeout():
-                    with _tool_clock_paused():
+                    with work_clock_paused():
                         return await self._after_tool_async(
                             req.tool_name, req.arguments, result, (time.monotonic() - started) * 1000)
 
-                result = _submit(_after_timeout())
+                result = submit(_after_timeout())
             _handled.append(result)
             return ToolResponse(tool_name=req.tool_name, result=result)
 
-        def _run_chain():
+        def _run_chain(submit):
             _hook_depth.set(depth + 1)  # in this chain's own context copy, which its tasks inherit
-            token = _hook_awaitable_resolver.set(_submit)
-            try:
-                return manager.execute_tool_call(request, _final_handler)
-            finally:
-                _hook_awaitable_resolver.reset(token)
+            return manager.execute_tool_call(request, lambda req: _final_handler(submit, req))
 
         # run_in_executor does not copy ContextVars (unlike asyncio.to_thread);
         # run the chain in a copy of the caller's context so hooked async tools
@@ -2100,16 +2039,7 @@ Write the complete compiled report:"""
         # the default executor (policy checks), so it gets a pool of its own.
         # A tool may run another agent's hooked tool on this loop: each nesting
         # level has its own pool, so waiting outer chains never block inner ones.
-        import contextvars
-        try:
-            response = await loop.run_in_executor(_loop_tool_pool(f"hook{depth or ''}"), contextvars.copy_context().run, _run_chain)
-        except asyncio.CancelledError:
-            with pending_lock:
-                cancelled = True
-                unfinished = tuple(pending)
-            for future in unfinished:
-                future.cancel()
-            raise
+        response = await run_sync_chain(_run_chain, _loop_tool_pool(f"hook{depth or ''}"), worker_timeout)
         final = response.result if isinstance(response, ToolResponse) else response
         # On the sync path middleware wraps the swap, so it sees (and may redact)
         # the compact view. Here it sees the full result: if it replaced that
@@ -2141,7 +2071,7 @@ Write the complete compiled report:"""
                 await _stream_emitter.emit_async(self._tool_stream_event(
                     StreamEventType.TOOL_CALL_START, function_name, arguments, tool_call_id,
                 ))
-            with _tool_clock_paused():
+            with work_clock_paused():
                 refusal, result = await self._gate_tool_async(function_name, arguments)
             if refusal is not None:
                 result = refusal
@@ -2173,9 +2103,9 @@ Write the complete compiled report:"""
             await _stream_emitter.emit_async(self._tool_stream_event(
                 StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id, result, _duration_ms,
             ))
-        if refusal is not None or (_tool_clock.get() or {}).get("abandoned"):
+        if refusal is not None or (work_clock.get() or {}).get("abandoned"):
             return result
-        with _tool_clock_paused():
+        with work_clock_paused():
             return await self._after_tool_async(
                 function_name, arguments, result, _duration_ms, loop_blocked=loop_blocked
             )
@@ -2221,7 +2151,7 @@ Write the complete compiled report:"""
                         result.get("circuit_open") or
                         result.get("loop_blocked") or
                         # Middleware timed this call out: the model has its answer.
-                        (_tool_clock.get() or {}).get("abandoned") or
+                        (work_clock.get() or {}).get("abandoned") or
                         result.get("_praison_retryable") is False):
                         return _finish(result)
 
@@ -2329,7 +2259,7 @@ Write the complete compiled report:"""
 
             # Check if approval is required for this tool (protocol-driven)
             try:
-                with _tool_clock_paused():
+                with work_clock_paused():
                     result = await self._check_tool_approval_async(function_name, arguments)
                 if isinstance(result, dict):
                     return result  # Error dict

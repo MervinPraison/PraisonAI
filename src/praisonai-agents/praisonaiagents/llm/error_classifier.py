@@ -134,6 +134,28 @@ def is_shutdown_error(error: object) -> bool:
     return "cannot schedule new futures after" in str(error)
 
 
+def mark_hook_failure(error: BaseException) -> None:
+    """Record that a user's model hook raised ``error``, not the provider.
+
+    Sending the paid request again cannot help, whatever the error's type or text.
+    """
+    try:
+        error._praisonai_hook_failed = True
+    except (AttributeError, TypeError):  # a type that refuses new attributes
+        pass
+
+
+def is_hook_failure(error: Optional[BaseException]) -> bool:
+    """True if ``error``, or an error it replaced, was raised by a model hook."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if getattr(error, "_praisonai_hook_failed", False):
+            return True
+        seen.add(id(error))
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    return False
+
+
 def is_unverified_stream_error(exc: BaseException) -> bool:
     """True when OpenAI rejects ``stream=True`` for an unverified organization."""
     seen, cur = set(), exc
@@ -249,7 +271,7 @@ def classify_llm_error(
     # A refused connection means no server is listening: retrying the same
     # endpoint only delays the error (P-2/G-12), so it is not retryable. A
     # fallback to another model is still allowed.
-    if _is_connection_refused(exc):
+    if _is_connection_refused(exc) and not is_hook_failure(exc):
         return LLMErrorClassification(
             error_category="overloaded",
             is_retryable=False,
@@ -495,7 +517,16 @@ _AMBIGUOUS_STATUS_CODES = frozenset({400})
 # Provider error codes for an unfunded / disabled account (OpenAI-style).
 _BILLING_CODES = frozenset({
     "insufficient_quota", "billing_not_active", "billing_hard_limit_reached",
+    "credit_balance_exhausted",
 })
+
+
+def _is_billing_error(error: BaseException) -> bool:
+    """True when the provider's structured error code says the account cannot pay."""
+    return any(
+        isinstance(value, str) and value.lower() in _BILLING_CODES
+        for value in (getattr(error, "code", None), getattr(error, "type", None))
+    )
 
 
 def _refine_ambiguous_category(error: Exception) -> Optional[ErrorCategory]:
@@ -516,10 +547,8 @@ def _classify_by_type_and_code(error: Exception) -> Optional[ErrorCategory]:
     """
     # 0. Exhausted credit arrives as a 429 but never succeeds on retry; the
     #    provider's structured error code says so (not the message text).
-    for attr in ("code", "type"):
-        value = getattr(error, attr, None)
-        if isinstance(value, str) and value.lower() in _BILLING_CODES:
-            return ErrorCategory.PERMANENT
+    if _is_billing_error(error):
+        return ErrorCategory.PERMANENT
 
     # 1. HTTP status code is the most stable signal across providers.
     status_code = _extract_status_code(error)
@@ -564,6 +593,8 @@ def classify_error(error: Exception) -> ErrorCategory:
         >>> classify_error(Exception("Invalid API key"))
         ErrorCategory.AUTH
     """
+    if is_hook_failure(error):
+        return ErrorCategory.PERMANENT
     # 1. Classify by exception type / status code first (stable across providers).
     typed = _classify_by_type_and_code(error)
     if typed is not None:
