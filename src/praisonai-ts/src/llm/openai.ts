@@ -1,5 +1,5 @@
 import OpenAI from 'openai';
-import { buildOpenAIClientOptions, resolveOpenAIApiKey, getEnv } from './openaiClientOptions';
+import { buildOpenAIClientOptions, resolveOpenAIApiKey, getEnv, isOpenAIHost } from './openaiClientOptions';
 import { Logger } from '../utils/logger';
 import { logErrorOnce } from '../utils/log-once';
 import { checkModelRequest } from '../model-harness/guard';
@@ -223,15 +223,13 @@ function chatToolRule(model: string): 'effort-none' | 'responses-only' | undefin
     return Object.prototype.hasOwnProperty.call(OPENAI_CHAT_TOOL_RULES, name) ? OPENAI_CHAT_TOOL_RULES[name] : undefined;
 }
 
-const OPENAI_HOST_RE = /^https?:\/\/(?:[\w-]+\.)?api\.openai\.com(?:[:/]|$)/i;
-
 /**
  * Reject a tool request that OpenAI's Chat Completions API cannot serve, with
  * a message that says what to do. Other base URLs are left alone: a gateway
  * may translate the request to the Responses API itself.
  */
 export function assertChatToolsSupported(model: string, baseURL: string | undefined): void {
-    if (chatToolRule(model) !== 'responses-only' || !OPENAI_HOST_RE.test(baseURL ?? '')) return;
+    if (chatToolRule(model) !== 'responses-only' || !isOpenAIHost(baseURL)) return;
     throw new Error(
         `OpenAI model '${model}' supports tools only through the Responses API, which this SDK does not use yet. ` +
         `Use a model that supports tools on Chat Completions, such as gpt-6-luna or gpt-6-sol, or remove the tools.`
@@ -264,7 +262,7 @@ export function openaiSamplingParams(
     if (REASONING_FAMILY_RE.test(bare)) {
         // A gateway may serve the model through the Responses API, where it can
         // reason and use tools. One that cannot gets "none" from createChat.
-        return hasTools && chatToolRule(bare) === 'effort-none' && (!baseURL || OPENAI_HOST_RE.test(baseURL))
+        return hasTools && chatToolRule(bare) === 'effort-none' && (!baseURL || isOpenAIHost(baseURL))
             ? { reasoning_effort: 'none' as ChatCompletionReasoningEffort }
             : {};
     }

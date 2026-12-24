@@ -106,6 +106,22 @@ describe('explicit apiKey and baseURL', () => {
     expect(seen).toEqual([expect.objectContaining({ path, key: 'given-key' })]);
   });
 
+  it.each([
+    ['https://api.openai.com/v1', '/v1/responses'],
+    ['https://eu.api.openai.com/v1', '/v1/responses'],
+    ['https://api.openai.com.gateway.test/v1', '/v1/chat/completions'],
+    ['http://gateway.test/v1', '/v1/chat/completions'],
+  ])('asks OpenAI itself for Responses and other servers for chat completions: %s', async (baseUrl, path) => {
+    const urls: string[] = [];
+    const fetch = (async (url: string | URL) => {
+      urls.push(String(url));
+      return new Response('{"error":{"message":"stop here"}}', { status: 400, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const { provider } = await resolveBackend('openai/gpt-6.2-sol', { backend: 'ai-sdk', config: { apiKey: 'given-key', baseUrl, fetch } });
+    await expect(provider.generateText({ messages: [{ role: 'user', content: 'hi' }] })).rejects.toThrow();
+    expect(urls).toEqual([new URL(path, baseUrl).href]);
+  });
+
   it('applies to a model name whose provider is inferred', async () => {
     const { provider } = await resolveBackend('mistral-large', { config: { apiKey: 'given-key', baseUrl: `${origin}/v1` } });
     await provider.generateText({ messages: [{ role: 'user', content: 'hi' }] });
