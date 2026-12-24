@@ -184,6 +184,12 @@ class AudioAgent(_MediaAgentHelpers):
     # Text-to-Speech (TTS)
     # ─────────────────────────────────────────────────────────────────────────
     
+    def _default_speech_model(self, kwargs: Dict[str, Any]) -> str:
+        api_base = kwargs.get("base_url") or kwargs.get("api_base") or self.base_url
+        return default_speech_model(
+            api_base, self.DEFAULT_TTS_MODEL, kwargs.get("custom_llm_provider")
+        )
+    
     def speech(
         self,
         text: str,
@@ -216,8 +222,7 @@ class AudioAgent(_MediaAgentHelpers):
             ```
         """
         # Resolve model
-        api_base = kwargs.get("base_url") or kwargs.get("api_base") or self.base_url
-        model = model or self.llm or default_speech_model(api_base, self.DEFAULT_TTS_MODEL)
+        model = model or self.llm or self._default_speech_model(kwargs)
         
         # Build params
         params = self._get_model_params(model)
@@ -259,8 +264,7 @@ class AudioAgent(_MediaAgentHelpers):
         **kwargs
     ) -> Any:
         """Async version of speech()."""
-        api_base = kwargs.get("base_url") or kwargs.get("api_base") or self.base_url
-        model = model or self.llm or default_speech_model(api_base, self.DEFAULT_TTS_MODEL)
+        model = model or self.llm or self._default_speech_model(kwargs)
         
         params = self._get_model_params(model)
         params["input"] = text

@@ -57,11 +57,11 @@ def default_speech_model(
     provider: Optional[str] = None,
 ) -> str:
     """The speech model to use when none is chosen."""
+    if preferred != DEFAULT_SPEECH_MODEL:
+        return preferred
     if provider and provider != "openai":
         return COMPATIBLE_SPEECH_MODEL.split("/")[-1]
-    if preferred == DEFAULT_SPEECH_MODEL and not _is_openai(api_base):
-        return COMPATIBLE_SPEECH_MODEL
-    return preferred
+    return preferred if _is_openai(api_base) else COMPATIBLE_SPEECH_MODEL
 
 
 @lru_cache(maxsize=None)
@@ -147,7 +147,10 @@ def _chat_request(params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """The chat request for ``litellm.speech`` parameters, or None for ``/audio/speech``."""
     if params.get("base_url"):
         params["api_base"] = params.pop("base_url")
-    if not uses_chat_audio(params["model"], params.get("api_base")):
+    model, provider = params["model"], params.get("custom_llm_provider")
+    if provider and "/" not in model:
+        model = f"{provider}/{model}"
+    if not uses_chat_audio(model, params.get("api_base")):
         return None
     rest = dict(params)
     options = {n: rest.pop(n, None) for n in ("voice", "response_format", "speed", "instructions")}

@@ -441,6 +441,19 @@ def test_build_default_tts_fn_openai_and_macos_say(monkeypatch: pytest.MonkeyPat
         assert len(tts_fn("hello")) == 960
         assert models_tried == ["gpt-audio-1.5"]
 
+        # A key without access to the model gets a voice of this computer, if it has one.
+        with patch.object(_FakeCompletions, "create", side_effect=RuntimeError("no access")):
+            local = SimpleNamespace(stdout=pcm16_to_wav_bytes(b"\x03\x04" * 240, sample_rate=24000))
+            with (
+                patch.object(sys, "platform", "linux"),
+                patch("shutil.which", side_effect=lambda name: name if name == "espeak" else None),
+                patch("subprocess.run", return_value=local),
+            ):
+                assert tts_fn("hello") == b"\x03\x04" * 240
+            with patch.object(sys, "platform", "linux"), patch("shutil.which", return_value=None):
+                with pytest.raises(RuntimeError, match="no access"):
+                    tts_fn("hello")
+
         # A server that copies OpenAI's API keeps the speech endpoint.
         models_tried.clear()
         tts_fn, _ = build_default_tts_fn(api_key="sk-test", base_url="http://localhost:8880/v1")

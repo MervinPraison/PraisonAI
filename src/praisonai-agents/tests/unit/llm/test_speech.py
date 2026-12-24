@@ -116,9 +116,15 @@ def test_other_servers_keep_the_speech_endpoint(monkeypatch, how, use_async):
     assert sent.get("api_base") == (url if how in ("agent", "api_base", "base_url") else None)
 
 
-def test_another_litellm_provider_gets_the_bare_default():
-    assert speech_module.default_speech_model(provider="azure") == "tts-1"
-    assert speech_module.default_speech_model(provider="openai") == "openai/gpt-audio-1.5"
+def test_another_litellm_provider_keeps_its_speech_endpoint(caplog):
+    agent = _agent()
+    agent.speech("Hello world", custom_llm_provider="azure")
+    asyncio.run(agent.aspeech("Hello world", custom_llm_provider="azure"))
+    assert agent._litellm.speech.call_args.kwargs["model"] == "tts-1"
+    assert agent._litellm.aspeech.call_args.kwargs["model"] == "tts-1"
+    assert "turns off" not in caplog.text
+    agent.speech("Hello world", custom_llm_provider="openai")
+    assert agent._litellm.completion.call_args.kwargs["model"] == "openai/gpt-audio-1.5"
 
 
 def test_bare_chat_model_gets_its_provider():
