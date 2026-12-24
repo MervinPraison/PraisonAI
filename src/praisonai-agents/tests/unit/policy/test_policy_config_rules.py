@@ -88,3 +88,18 @@ def test_match_key_and_priority_are_honoured():
     ]))
     assert engine.check_tool("run_shell").allowed is False
     assert engine.check_tool("read_file").allowed is True
+
+
+@pytest.mark.parametrize("action, allowed", [("allow", True), ("deny", False), ("ask", False)])
+def test_rule_action_may_be_a_string(action, allowed):
+    engine = PolicyEngine(PolicyConfig(
+        log_decisions=True, rules=[PolicyRule(action=action, resource="tool:read_file")],
+    ))
+    result = engine.check_tool("read_file")
+    assert result.allowed is allowed
+    assert result.action is PolicyAction(action)
+
+
+def test_unknown_rule_action_is_rejected():
+    with pytest.raises(ValueError, match="dney"):
+        PolicyRule(action="dney", resource="tool:read_file")

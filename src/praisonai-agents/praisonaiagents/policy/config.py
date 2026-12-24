@@ -110,8 +110,11 @@ class PolicyConfig:
             # writers never drop each other's rules (last-writer-wins).
             def _add(data):
                 rules = data.setdefault("rules", [])
-                if not any(r.get("resource") == resource for r in rules):
-                    rules.append({"resource": resource, "action": action})
+                for rule in rules:
+                    if rule.get("resource") == resource:
+                        rule["action"] = action  # The latest answer wins.
+                        return
+                rules.append({"resource": resource, "action": action})
 
             from ..utils.atomic_io import update_json
             update_json(self.rules_file, _add, default=lambda: {"rules": []}, indent=2)
