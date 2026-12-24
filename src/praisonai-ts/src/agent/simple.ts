@@ -1947,8 +1947,10 @@ export class Agent {
   }
 
   /** The knowledge base attached via `knowledge`, if any. */
-  getKnowledge<T extends AgentKnowledgeStore = KnowledgeBase>(): T | undefined {
-    return this.knowledge as T | undefined;
+  getKnowledge(): KnowledgeBase | undefined;
+  getKnowledge<T extends AgentKnowledgeStore>(): T | undefined;
+  getKnowledge(): AgentKnowledgeStore | undefined {
+    return this.knowledge;
   }
 
   /** The guardrails attached via `guardrails`. */

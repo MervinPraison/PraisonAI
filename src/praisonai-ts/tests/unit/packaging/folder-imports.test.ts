@@ -120,4 +120,13 @@ describe('folder imports', () => {
     expect(got).toEqual(expected(dist, '.d.ts'));
     expect(find('praisonai')).toBe(path.join(dist, 'index.d.ts'));
   });
+
+  it('keep the paths into the package that node10 projects could already import', () => {
+    const options = { moduleResolution: ts.ModuleResolutionKind.Node10, resolveJsonModule: true };
+    const find = (id: string) =>
+      ts.resolveModuleName(id, path.join(app, 'main.ts'), options, ts.sys).resolvedModule?.resolvedFileName;
+    expect(find('praisonai/package.json')).toBe(path.join(dist, '..', 'package.json'));
+    expect(find('praisonai/dist/agent')).toBe(path.join(dist, 'agent', 'index.d.ts'));
+    expect(find('praisonai/dist/agent/simple')).toBe(path.join(dist, 'agent', 'simple.d.ts'));
+  });
 });

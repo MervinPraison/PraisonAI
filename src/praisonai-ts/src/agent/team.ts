@@ -96,8 +96,7 @@ const TEAM_OPTION_NOTES: Readonly<Record<string, string>> = {
  * Configuration for multi-agent orchestration
  */
 export interface AgentTeamConfig {
-  /** The members. May be left out when the tasks name their own agents. */
-  agents?: Agent[];
+  agents: Agent[];
   /**
    * Prompts to run, one per agent, or Task objects: a Task's `description` is
    * the prompt, its `expected_output` is appended, and its `agent` (when set)
@@ -213,6 +212,9 @@ export interface AgentTeamStartDictOptions {
 
 /** Either form of {@link AgentTeam.start} options. */
 export type AgentTeamStartOptionsInput = AgentTeamStartOptions | AgentTeamStartDictOptions;
+
+/** A team without `agents`: its members are the agents its tasks name. */
+type TaskOnlyTeamConfig = Omit<AgentTeamConfig, 'agents'> & { agents?: undefined };
 
 /**
  * @deprecated Use AgentTeamConfig instead. This is a silent alias for backward compatibility.
@@ -388,9 +390,9 @@ export class AgentTeam {
    * Create a multi-agent orchestration
    * @param configOrAgents - Either an array of agents or a config object
    */
-  constructor(configOrAgents: AgentTeamConfig | Agent[]) {
+  constructor(configOrAgents: AgentTeamConfig | TaskOnlyTeamConfig | Agent[]) {
     // Support array syntax: new AgentTeam([a1, a2])
-    const config: AgentTeamConfig = Array.isArray(configOrAgents)
+    const config: AgentTeamConfig | TaskOnlyTeamConfig = Array.isArray(configOrAgents)
       ? { agents: configOrAgents }
       : configOrAgents;
 
