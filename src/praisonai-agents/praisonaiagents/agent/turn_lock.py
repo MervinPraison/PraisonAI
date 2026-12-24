@@ -29,6 +29,7 @@ class AgentTurnDeadlockError(RuntimeError, PraisonAIError):
 class _Turn:
     place = None  # the thread or task it runs in now; None once it has ended
     wants = None  # the lock it waits for
+    lent = False  # whether a worker or task may run as it
 
     @contextmanager
     def here(self):
@@ -40,12 +41,14 @@ class _Turn:
 
 
 _turn = contextvars.ContextVar("praisonai_agent_turn", default=None)
-# lock -> the _Turn running under it (none while a stream is paused). Weak, so that a task
+# lock -> the _Turn running under it (a paused stream's waits for nothing). Weak, so that a task
 # nobody holds can still be collected, which frees its lock.
 _owners = weakref.WeakValueDictionary()
 _graph_guard = threading.RLock()
 _create_guard = threading.Lock()
-_held = contextvars.ContextVar("praisonai_agent_turn_held", default=frozenset())
+# id(agent) -> a mark that is true while the turn holds the agent. A stream may end in another
+# context than one that it ran in, so it empties its mark instead of only dropping it.
+_held = contextvars.ContextVar("praisonai_agent_turn_held", default={})
 _turn_ids = contextvars.ContextVar("praisonai_agent_turn_ids", default={})
 
 
@@ -133,6 +136,7 @@ def awaited(work):
     turn = _blocked_turn()
     if turn is None:
         return work
+    turn.lent = True
     if not asyncio.iscoroutine(work):
         return turn.here()(work)
 
@@ -150,6 +154,7 @@ def _waiting(agent, lock):
     if turn is None:
         yield None
         return
+    before = turn.wants  # not None: a stream is collected, and closed, as this turn starts to wait
     # Declare, then look: no cycle is missed. The guard only keeps two calls from both
     # being refused, so it has a limit: a stream collected inside it may hold it up.
     guarded = _graph_guard.acquire(timeout=1)
@@ -158,7 +163,7 @@ def _waiting(agent, lock):
         while owner is not None and owner is not turn:
             owner = _owners.get(owner.wants)
         if owner is turn:
-            turn.wants = None
+            turn.wants = before
             raise AgentTurnDeadlockError(
                 f"Agent {getattr(agent, 'name', None)!r} is busy with a turn that is waiting for "
                 "this one, so this call could never finish. Continue without it."
@@ -169,7 +174,7 @@ def _waiting(agent, lock):
     try:
         yield turn
     finally:
-        turn.wants = None
+        turn.wants = before
 
 
 @contextmanager
@@ -228,12 +233,12 @@ def serial_turn(method):
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         held = _held.get()
-        if id(self) in held:
+        if held.get(id(self)):
             with _bind_turn_id(self):
                 return method(self, *args, **kwargs)
         lock = _thread_lock(self)
         with _waiting(self, lock) as waiter, lock, _running(lock, waiter), _bind_turn_id(self):
-            token = _held.set(held | {id(self)})
+            token = _held.set({**held, id(self): True})
             try:
                 return method(self, *args, **kwargs)
             finally:
@@ -246,13 +251,13 @@ def serial_aturn(method):
     @functools.wraps(method)
     async def wrapper(self, *args, **kwargs):
         held = _held.get()
-        if id(self) in held:
+        if held.get(id(self)):
             with _bind_turn_id(self):
                 return await method(self, *args, **kwargs)
         lock = _loop_lock(self)
         with _waiting(self, lock):
             async with lock:
-                token = _held.set(held | {id(self)})
+                token = _held.set({**held, id(self): True})
                 try:
                     with _running(lock), _bind_turn_id(self):
                         return await method(self, *args, **kwargs)
@@ -266,31 +271,59 @@ def serial_stream_turn(method):
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         held = _held.get()
-        if id(self) in held:
+        if held.get(id(self)):
             return (yield from method(self, *args, **kwargs))
-        run_id = uuid4().hex
+        run_id, turn = uuid4().hex, _Turn()  # one turn, in no place while the stream is paused
+        mark = [run_id]
         lock = _thread_lock(self)
+
+        def step(call, *values):
+            """Run ``call`` as this turn. Plain code: it runs for every chunk."""
+            nonlocal turn
+            turn.place = _place()
+            ids = _turn_ids.get()
+            token, ids_token = _turn.set(turn), _turn_ids.set({**ids, id(self): run_id})
+            try:
+                return call(*values)
+            finally:
+                _turn_ids.reset(ids_token)
+                _turn.reset(token)
+                turn.place = None
+                if turn.lent:  # a worker may be left behind, or start late: not our wait
+                    turn = _owners[lock] = _Turn()
+
+        def advance(call, *values):
+            # Mark on every step: a stream may resume or close in a fresh context
+            # (thread pool), where a nested chat() would wait on itself.
+            held = _held.get()
+            if not held.get(id(self)):
+                _held.set({**held, id(self): mark})
+            if _turn.get() is None:
+                return step(call, *values)
+            with _waiting(self, lock):  # inside another turn, which waits for this step
+                return step(call, *values)
+
         with _waiting(self, lock):
             lock.acquire()
         gen = method(self, *args, **kwargs)
         try:
+            _owners[lock] = turn
             sent = None
             while True:
-                # Mark on every step: a stream may resume in a fresh context
-                # (thread pool), where a nested chat() would wait on itself.
-                _held.set(_held.get() | {id(self)})
                 try:
-                    with _waiting(self, lock), _running(lock), _bind_turn_id(self, run_id):
-                        chunk = gen.send(sent)
+                    chunk = advance(gen.send, sent)
                 except StopIteration as stop:
                     return stop.value
                 sent = yield chunk
         finally:
-            with _running(lock), _bind_turn_id(self, run_id):
-                gen.close()
-            # Not reset(token): streams can end out of order, and a token
-            # restore would drop or revive another agent's mark.
-            _held.set(_held.get() - {id(self)})
-            lock.release()
+            try:
+                advance(gen.close)
+            finally:
+                mark.clear()
+                _owners.pop(lock, None)
+                # Not reset(token): streams can end out of order, and a token
+                # restore would drop or revive another agent's mark.
+                _held.set({k: v for k, v in _held.get().items() if v is not mark})
+                lock.release()
 
     return wrapper
