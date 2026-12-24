@@ -314,3 +314,14 @@ def test_prompt_approval_runs_with_an_older_praisonai_code(built, monkeypatch):
     monkeypatch.delattr("praisonai_code.cli.features._approval_bridge.resolve_run_approval")
     _invoke(monkeypatch, ["run", "--approval", "auto", "go"])
     assert type(built[0]._approval_backend).__name__ == "AutoApproveBackend"
+
+
+@pytest.mark.parametrize("flags", [[], ["--approval", "auto"], ["--allow", "read:*"]], ids=" ".join)
+@pytest.mark.parametrize("extra", ["", "    permissions: {x: deny}\n"])
+def test_agent_permissions_must_be_a_mapping(built, tmp_path, monkeypatch, flags, extra):
+    (tmp_path / "work/agents.yaml").write_text(
+        AGENTS.replace("    role: A\n", "    role: A\n    approval: {permissions: ['bash:*']}\n" + extra))
+    result = _invoke(monkeypatch, ["run", *flags, "agents.yaml"])
+    assert result.exit_code != 0 and not built
+    assert "approval.permissions' must map patterns to allow, deny or ask, got list" in " ".join(
+        f"{result.output} {result.exception}".replace("│", " ").split())

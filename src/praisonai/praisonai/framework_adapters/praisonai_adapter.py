@@ -298,7 +298,8 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             approval_config = details['approval']
             if isinstance(approval_config, dict):
                 # Check if permissions are specified inline
-                permissions = approval_config.get('permissions')
+                from .._approval_spec import permission_rules
+                permissions = permission_rules(approval_config.get('permissions'), 'approval.permissions')
                 if permissions:
                     from praisonai_code.cli.features._approval_bridge import resolve_approval_config
 

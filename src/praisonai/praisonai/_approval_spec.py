@@ -149,6 +149,13 @@ class ApprovalSpec:
         return result
 
 
+def permission_rules(block: Any, where: str) -> Dict[str, Any]:
+    """Return a file's ``permissions`` block, or raise if it is not a mapping."""
+    if block and not isinstance(block, dict):
+        raise ValueError(f"'{where}' must map patterns to allow, deny or ask, got {type(block).__name__}")
+    return block or {}
+
+
 def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> None:
     """Apply the permission rules a YAML file declares to ``agent``.
 

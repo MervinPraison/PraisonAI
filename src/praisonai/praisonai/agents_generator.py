@@ -1031,7 +1031,7 @@ class AgentsGenerator:
         # Handle approval configuration using unified spec
         approval_fields = ['trust', 'approval', 'approve_all_tools', 'approval_timeout', 'approve_level']
         if any(field in cli_config for field in approval_fields):
-            from ._approval_spec import ApprovalSpec
+            from ._approval_spec import ApprovalSpec, permission_rules
             
             # Create a mock args object for CLI parsing
             class MockArgs:
@@ -1059,11 +1059,12 @@ class AgentsGenerator:
             
             # CLI approval replaces the file's approval settings, not its rules.
             if 'approval' in agent_overrides:
-                for agent_config in (*roles.values(), *agents.values()):
+                for name, agent_config in (*roles.items(), *agents.items()):
                     declared = agent_config.get('approval')
                     if isinstance(declared, dict) and declared.get('permissions'):
                         agent_config['permissions'] = {
-                            **(agent_config.get('permissions') or {}), **declared['permissions'],
+                            **permission_rules(agent_config.get('permissions'), f"{name}.permissions"),
+                            **permission_rules(declared['permissions'], f"{name}.approval.permissions"),
                         }
 
             # Apply to 'roles' section (canonical format)
