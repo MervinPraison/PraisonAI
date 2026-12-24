@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import textwrap
 from typing import Any, List, Optional, Sequence, Tuple
 
@@ -107,15 +108,29 @@ def _first_difference(old: Any, new: Any) -> Tuple[Any, ...]:
 
 def _splice(text: str, changes: dict) -> str:
     if not text.endswith("\n"):
-        text += "\n"
+        text = _end_last_line(text)
     edits: List[Tuple[int, int, int, str]] = []
     _collect(text, yaml.compose(text, Loader=yaml.SafeLoader), changes, 0, edits)
+    # An aliased section is visited once per alias, but is written once.
+    unique = {(start, end, new): (start, depth, end, new) for start, depth, end, new in edits}
     # At one position the innermost insertion belongs first.
     out, pos = [], 0
-    for start, _, end, new in sorted(edits, key=lambda e: e[:2]):
+    for start, _, end, new in sorted(unique.values(), key=lambda e: e[:2]):
+        if new and end > start and text[end - 1] == "\n":
+            new += "\n"  # a block scalar ends on the line after it
         out += [text[pos:start], new]
         pos = end
     return "".join(out) + text[pos:]
+
+
+def _end_last_line(text: str) -> str:
+    """Add the final newline, but not to the value of a trailing ``|`` or ``>`` block."""
+    last = [t for t in yaml.scan(text) if isinstance(t, yaml.ScalarToken)][-1]
+    if last.style in ("|", ">") and not last.value.endswith("\n"):
+        at = last.start_mark.index + 1
+        header = re.match("[0-9+-]*", text[at:]).group()
+        text = text[:at] + header.strip("+-") + "-" + text[at + len(header):]
+    return text + "\n"
 
 
 def _collect(text: str, node: Any, changes: dict, depth: int, edits: list) -> None:
@@ -124,7 +139,13 @@ def _collect(text: str, node: Any, changes: dict, depth: int, edits: list) -> No
     for key, value in changes.items():
         k, v = entries.get(key, (None, None))
         if value is _REMOVED:
-            if k is not None and not node.flow_style:
+            if k is not None and node.flow_style:
+                at = [sub for sub, _ in node.value].index(k)
+                if any(changes.get(sub.value) is not _REMOVED for sub, _ in node.value[:at]):
+                    edits.append((_end(*node.value[at - 1]), -depth, _end(k, v), ""))
+                elif at + 1 < len(node.value):
+                    edits.append((k.start_mark.index, -depth, node.value[at + 1][0].start_mark.index, ""))
+            elif k is not None:
                 start = k.start_mark.index - k.start_mark.column
                 edits.append((start, -depth, _next_line(text, _end(k, v)), ""))
         elif k is None:
@@ -136,9 +157,11 @@ def _collect(text: str, node: Any, changes: dict, depth: int, edits: list) -> No
                 at = _next_line(text, _end(node))
                 edits.append((at, -depth, at, _block(entry, column)))
         elif isinstance(value, dict) and isinstance(v, yaml.MappingNode) and v.value:
-            if all(value.get(sub.value) is _REMOVED for sub, _ in v.value) and len(value) == len(v.value):
+            if all(value.get(sub.value) is _REMOVED for sub, _ in v.value) and (
+                v.flow_style or len(value) == len(v.value)
+            ):
                 # An empty block would read as null and hide the included keys.
-                edits.append((v.start_mark.index, -depth, _end(v), "{}"))
+                edits.append((v.start_mark.index, -depth, _end(v), _flow(_without_removed(value))))
             else:
                 _collect(text, v, value, depth + 1, edits)
         else:

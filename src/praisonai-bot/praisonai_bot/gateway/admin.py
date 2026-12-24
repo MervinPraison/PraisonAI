@@ -231,8 +231,15 @@ def _check_config_version(config_path: str):
 
 
 def _repair_config_version(config_path: str, *, repair_backup: Optional[_RepairBackup] = None):
-    """Apply the migration to the root with an atomic write and backup."""
+    """Apply the migration to the root with an atomic write and backup.
+
+    A layered root keeps its comments and layout. Any other file, and a layered
+    root whose text cannot take the edit, is written out again in full.
+    """
     import yaml
+
+    from praisonai_bot.bots._config_compose import INCLUDE_KEY, deep_merge, load_composed_yaml
+    from praisonai_bot.gateway._layered_edit import layered_edit
 
     config_path = os.path.realpath(config_path)
     with _config_edit_lock(config_path):
@@ -241,7 +248,13 @@ def _repair_config_version(config_path: str, *, repair_backup: Optional[_RepairB
 
         updated_root, reasons, _ = _plan_config_migration(config_path, cfg)
         if updated_root != cfg:
-            _atomic_write_yaml(config_path, updated_root, repair_backup=repair_backup)
+            data = updated_root
+            if INCLUDE_KEY in cfg:
+                before = load_composed_yaml(config_path)
+                own = {key: value for key, value in updated_root.items() if key != INCLUDE_KEY}
+                with contextlib.suppress(ValueError):
+                    data = layered_edit(config_path, before, deep_merge(before, own))
+            _atomic_write_yaml(config_path, data, repair_backup=repair_backup)
         return reasons
 
 

@@ -246,3 +246,50 @@ def test_splice_produces_the_requested_document(root):
     before = yaml.safe_load(root)
     after = {**before, "new": {"deep": [1, {"x": "é: #"}]}, "z": None}
     assert yaml.safe_load(_splice(root, _changes(before, after))) == after
+
+
+@pytest.mark.parametrize("header", ["|", ">+", "|2", "|- # note"])
+def test_block_text_without_a_final_newline_is_kept(header):
+    from praisonai_bot.gateway._layered_edit import _changes, _splice
+
+    root = f"b: 1\na:\n  k: {header}\n    Be kind"
+    before = yaml.safe_load(root)
+    for change in ({"b": 2}, {"c": 1}, {"a": {**before["a"], "z": 1}}):
+        after = {**before, **change}
+        assert yaml.safe_load(_splice(root, _changes(before, after))) == after
+
+
+@pytest.mark.parametrize("root, after, expected", [
+    ("m: {a: 1, b: 2, c: 3} # x\n", {"m": {"b": 2, "c": 3}}, "m: {b: 2, c: 3} # x\n"),
+    ("m: {a: 1, b: 2, c: 3}\n", {"m": {"a": 1}}, "m: {a: 1}\n"),
+    ("m: {a: 1, b: 2, c: 3}\n", {"m": {"b": 2, "d": 4}}, "m: {b: 2, d: 4}\n"),
+    ("m: {a: 1, b: 2}\n", {"m": {"c": 3}}, "m: {c: 3}\n"),
+    ("m:\n  k: |\n    text\n  # note\n  z: 1\n", {"m": {"k": "new", "z": 1}}, "m:\n  k: new\n  # note\n  z: 1\n"),
+    ("m:\n  k: |\n    text\nz: 1\n", {"m": {}, "z": 1}, "m:\n  {}\nz: 1\n"),
+])
+def test_splice_edits_only_the_changed_entry(root, after, expected):
+    from praisonai_bot.gateway._layered_edit import _changes, _splice
+
+    assert _splice(root, _changes(yaml.safe_load(root), after)) == expected
+
+
+def test_aliased_section_is_edited_once(make):
+    path = make("$include: shared.yaml\nx-base:\n  jobs: &jobs\n    own: {agent: default, prompt: hi, every: 1h}\n"
+                "schedules: *jobs\n", "# shared by every deployment\nagents: {default: {instructions: hi}}\n")
+    assert _handler("schedules", path, "add", name="weekly", agent="default", prompt="hi", every="1h") == 0
+    assert path.read_text().count("weekly:") == 1
+    assert "weekly" in load_composed_yaml(str(path))["schedules"]
+
+
+def test_doctor_prints_why_a_repair_was_refused(make, monkeypatch):
+    from praisonai_bot.cli.commands import gateway
+
+    async def skip_probe(channels):
+        return {}
+
+    monkeypatch.setattr(gateway, "_probe_channels", skip_probe)
+    path = make("$include: shared.yaml\nx-token: &t changeme\ngateway:\n  auth_token: *t\n",
+                "# shared by every deployment\ngateway: {host: 0.0.0.0}\n")
+    result = CliRunner().invoke(app, ["doctor", "--fix", "--config", str(path)])
+    assert result.exit_code == 1
+    assert "cannot change gateway.auth_token" in result.output.replace("\n", "")

@@ -1,5 +1,7 @@
 """``$include`` composition for gateway.yaml / bot.yaml (Issue #7831)."""
 
+import os
+
 import pytest
 
 from praisonai_bot.bots._config_compose import deep_merge, load_composed_yaml
@@ -202,3 +204,23 @@ def test_newer_inherited_config_version_blocks_start_and_repair(tmp_path, monkey
         _repair_config_version(str(root))
     assert root.read_text() == root_text
     assert leaf.read_text() == leaf_text
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/fd"), reason="needs /dev/fd")
+def test_config_and_agent_files_can_come_from_a_pipe():
+    from praisonai_bot.bots._config_schema import load_and_validate_gateway_yaml
+    from praisonai_bot.cli.features.bots_cli import BotHandler
+
+    def piped(load, text):
+        read, write = os.pipe()
+        try:
+            os.write(write, text.encode())
+            os.close(write)
+            return load(f"/dev/fd/{read}")
+        finally:
+            os.close(read)
+
+    config = piped(load_and_validate_gateway_yaml, "platform: telegram\ntoken: x\n")
+    assert config.channels["telegram"].token == "x"
+    agent = piped(BotHandler()._load_agent, "agents:\n  a: {name: Ada, instructions: hi}\n")
+    assert agent.name == "Ada"

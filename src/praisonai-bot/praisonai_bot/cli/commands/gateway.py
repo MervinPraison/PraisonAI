@@ -1243,9 +1243,10 @@ def gateway_doctor(
         if config_health.repair and config_health.repair.message:
             config_fix_report = config_health.repair.message
 
-    extension_results = [
+    # Built-in checks have their own lines below, except for one that failed.
+    listed_results = [
         result for result in health_results
-        if not result.check_id.startswith("core/gateway/")
+        if result.error or not result.check_id.startswith("core/gateway/")
     ]
     health_failed = any(
         finding.severity == "error"
@@ -1266,7 +1267,7 @@ def gateway_doctor(
             f"{summary['checksRun']} run, {summary['repaired']} repaired, "
             f"{summary['validated']} validated"
         )
-        for result in extension_results:
+        for result in listed_results:
             for finding in result.residual_findings:
                 hint = f"; fix: {finding.fix_description}" if finding.fix_description else ""
                 print(
