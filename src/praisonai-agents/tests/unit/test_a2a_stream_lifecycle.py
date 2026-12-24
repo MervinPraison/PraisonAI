@@ -1,5 +1,6 @@
 """Tests for A2A message/stream lifecycle (issue #6151)."""
 import asyncio
+import threading
 import time
 
 import pytest
@@ -43,28 +44,22 @@ class _Boom:
 
 
 def test_stream_does_not_block_event_loop():
+    """Both agents run at the same time, and the loop goes on while they do."""
+    together, looped = threading.Barrier(2), threading.Event()
+
+    class _Waits:
+        def chat(self, x):
+            together.wait(30)
+            return "the loop went on" if looped.wait(30) else "the loop was blocked"
+
     async def main():
-        ticks = 0
+        streams = [asyncio.create_task(_consume(stream_agent_response(_Waits(), "hi", name))) for name in "ab"]
+        await asyncio.sleep(0.02)
+        looped.set()
+        return await asyncio.gather(*streams)
 
-        async def heartbeat():
-            nonlocal ticks
-            while True:
-                await asyncio.sleep(0.02)
-                ticks += 1
-
-        hb = asyncio.create_task(heartbeat())
-        t = time.time()
-        await asyncio.gather(
-            _consume(stream_agent_response(_Slow(), "hi", "a")),
-            _consume(stream_agent_response(_Slow(), "hi", "b")),
-        )
-        elapsed = time.time() - t
-        hb.cancel()
-        return elapsed, ticks
-
-    elapsed, ticks = asyncio.run(main())
-    assert elapsed < 0.9
-    assert ticks > 5
+    for events in asyncio.run(main()):
+        assert any("the loop went on" in e for e in events), events
 
 
 def test_stream_updates_task_store_and_supports_team():
