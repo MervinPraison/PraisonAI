@@ -1,14 +1,8 @@
-"""Per-turn memory user scope.
+"""The person a gateway turn belongs to, for long-term memory.
 
-A gateway that resolves one person across platforms binds that identity for
-the turn so long-term memory reads and writes share one namespace. Unbound
-(the default), the agent's configured ``MemoryConfig.user_id`` applies.
-
-The bound id applies to every agent that runs in the turn, sub-agents included,
-and takes precedence over their own ``MemoryConfig.user_id``. To write to a
-shared scope from inside such a turn, pass ``metadata={"user_id": ...}``.
-
-Backends that filter by user (``Memory`` and its adapters) honour the scope.
+A gateway that recognises one person across platforms binds their id for the
+turn. It applies to every agent in the turn, sub-agents included, and wins over
+``MemoryConfig.user_id``; pass ``metadata={"user_id": ...}`` to write elsewhere.
 ``FileMemory`` keeps one directory per instance and does not filter by user.
 """
 
@@ -16,27 +10,19 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Iterator, Optional
 
-_TURN_MEMORY_USER_ID: ContextVar[Optional[str]] = ContextVar(
-    "praisonai_turn_memory_user_id", default=None
-)
+_TURN_USER: ContextVar[Optional[str]] = ContextVar("praisonai_turn_memory_user_id", default=None)
 
 
 def get_memory_user_id(config: Any = None) -> Optional[str]:
-    """Return the turn-bound memory user id, else ``config.user_id``."""
-    return _TURN_MEMORY_USER_ID.get() or getattr(config, "user_id", None)
+    """Return the turn's memory user id, else ``config.user_id``."""
+    return _TURN_USER.get() or getattr(config, "user_id", None)
 
 
 @contextmanager
 def memory_user_scope(user_id: Optional[str]) -> Iterator[None]:
-    """Scope memory reads/writes in this context to ``user_id``.
-
-    ``None`` or ``""`` leaves the current scope unchanged.
-    """
-    if not user_id:
-        yield
-        return
-    token = _TURN_MEMORY_USER_ID.set(str(user_id))
+    """Bind ``user_id`` in this context; ``None`` or ``""`` changes nothing."""
+    token = _TURN_USER.set(str(user_id) if user_id else _TURN_USER.get())
     try:
         yield
     finally:
-        _TURN_MEMORY_USER_ID.reset(token)
+        _TURN_USER.reset(token)

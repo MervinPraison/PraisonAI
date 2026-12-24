@@ -296,8 +296,7 @@ class AutoMemory:
         # worker threads) with the same interaction store exactly once.
         self._processed_hashes: set = set()
         self._processing_lock = threading.RLock()
-        self._pending_memories: Dict[str, List[Dict[str, Any]]] = {}
-        self._pending_metadata: Dict[str, Dict[str, Any]] = {}
+        self._pending_memories: Dict[str, tuple] = {}  # hash -> (memories, metadata)
         self._stored_offsets: Dict[str, int] = {}
     
     def process_interaction(
@@ -339,14 +338,11 @@ class AutoMemory:
             return
         pending_hash = next(iter(self._pending_memories))
         try:
-            self._store_memories(
-                self._pending_memories[pending_hash], pending_hash, self._pending_metadata.get(pending_hash)
-            )
+            self._store_memories(*self._pending_memories[pending_hash], pending_hash)
         except Exception as exc:
             raise RuntimeError("AutoMemory pending interaction limit reached; pending retry failed") from exc
         self._processed_hashes.add(pending_hash)
         self._pending_memories.pop(pending_hash)
-        self._pending_metadata.pop(pending_hash, None)
         self._stored_offsets.pop(pending_hash, None)
 
     def _process_interaction(
@@ -367,7 +363,7 @@ class AutoMemory:
         with self._processing_lock:
             if text_hash in self._processed_hashes:
                 return []
-            memories = self._pending_memories.get(text_hash)
+            memories = self._pending_memories.get(text_hash, (None,))[0]
 
         if memories is None:
             # Quick filter
@@ -383,17 +379,15 @@ class AutoMemory:
                     return []
                 pending = self._pending_memories.get(text_hash)
                 if pending is not None:
-                    memories = pending
+                    memories = pending[0]
                 elif len(self._pending_memories) >= _MAX_PENDING_INTERACTIONS:
                     self._make_pending_room()
-                self._pending_memories[text_hash] = memories
-                self._pending_metadata[text_hash] = metadata
-                self._store_memories(memories, text_hash, metadata)
+                self._pending_memories[text_hash] = (memories, metadata)
+                self._store_memories(memories, metadata, text_hash)
                 # Keep partial progress on failure; do not evict it to admit
                 # another interaction and duplicate its successful writes.
                 self._processed_hashes.add(text_hash)
                 self._pending_memories.pop(text_hash, None)
-                self._pending_metadata.pop(text_hash, None)
                 self._stored_offsets.pop(text_hash, None)
         
         return memories
@@ -406,13 +400,9 @@ class AutoMemory:
             self.memory.store_long_term(text, metadata={**metadata, "importance": importance})
 
     def _store_memories(
-        self,
-        memories: List[Dict[str, Any]],
-        text_hash: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
+        self, memories: List[Dict[str, Any]], metadata: Dict[str, Any], text_hash: Optional[str] = None
     ):
         """Store extracted memories in the base memory."""
-        metadata = self.metadata if metadata is None else metadata
         for index, mem in enumerate(memories):
             if text_hash is not None and index < self._stored_offsets.get(text_hash, 0):
                 continue

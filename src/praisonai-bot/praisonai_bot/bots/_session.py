@@ -2042,9 +2042,9 @@ class BotSessionManager:
                 logger.debug("Failed to register outbound messenger: %s", e)
                 _clear_messenger = None  # type: ignore[assignment]
 
-        # Issue #7862: with an identity resolver, scope long-term memory to the
-        # same unified id that keys the session so memory follows the person
-        # across platforms. No resolver -> unbound, the agent's own scope.
+        # Issue #7862: with an identity resolver, long-term memory follows the
+        # person across platforms. Not read from the session context: its unified
+        # id is also set without a resolver, where memory stays the agent's own.
         _memory_scope = None
         if self._identity_resolver is not None:
             try:
@@ -2061,9 +2061,6 @@ class BotSessionManager:
                         "Long-term memory is not linked across platforms: "
                         "upgrade praisonaiagents to a release after 1.9.12"
                     )
-            except Exception as e:  # pragma: no cover — defensive
-                logger.debug("Failed to bind memory user scope: %s", e)
-                _memory_scope = None
 
         # Initialize result variable
         result: Optional[str] = None

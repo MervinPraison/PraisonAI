@@ -120,6 +120,17 @@ def test_store_context_follows_the_turn_user(store):
     assert store.search_entity("Oolong") == []
 
 
+def test_turn_user_wins_over_a_session_user(store):
+    """An agent of a named Session writes and recalls for the person of the turn."""
+    store.owner_id = "session-user"
+    with memory_user_scope("alice-global"):
+        store.store_long_term("Alice drinks oolong")
+        assert "Alice drinks oolong" in store.get_context("oolong")
+    assert store.get_context("oolong") == ""
+    store.store_long_term("The session drinks oolong too")
+    assert "The session drinks oolong too" in store.get_context("oolong")
+
+
 def test_auto_memory_tags_each_turn_with_its_own_user(store):
     agent = Agent(
         name="shared", instructions="Help.", llm=ScriptedModel(["ok"] * 3), output="silent",
@@ -155,7 +166,7 @@ def test_auto_memory_retry_keeps_the_original_user():
     with patch.object(auto_memory, "_MAX_PENDING_INTERACTIONS", 1):
         auto.process_interaction("I prefer green tea.", metadata={"user_id": "bob-global"})
     assert saved == ["alice-global", "bob-global"]
-    assert not auto._pending_metadata
+    assert not auto._pending_memories
 
 
 def test_sync_memory_flush_saves_for_the_turn_user(store):
