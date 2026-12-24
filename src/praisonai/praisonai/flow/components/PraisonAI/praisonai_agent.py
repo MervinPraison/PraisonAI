@@ -462,7 +462,7 @@ class PraisonAIAgentComponent(Component):
         # Run sync agent.start() in thread pool to avoid blocking
         return await asyncio.to_thread(self.build_response)
 
-    def _get_llm(self) -> str:
+    def _get_llm(self) -> str | None:
         """Get LLM configuration from dropdown or handle input."""
         from praisonai.flow.helpers import convert_llm
 
@@ -471,7 +471,7 @@ class PraisonAIAgentComponent(Component):
             converted = convert_llm(self.llm_handle)
             if converted:
                 return converted
-        return self.llm
+        return self.llm or None  # blank: the SDK default
     
     def _setup_observability(self) -> None:
         """Auto-configure observability from environment variables."""

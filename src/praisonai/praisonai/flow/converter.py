@@ -138,7 +138,9 @@ class YAMLToLangflowConverter:
             "goal": {"value": agent_config.get('goal', '')},
             "backstory": {"value": agent_config.get('backstory', '')},
             "instructions": {"value": agent_config.get('instructions', '')},
-            "llm": {"value": agent_config.get('llm', 'openai/gpt-6-luna')},
+            # Blank when the YAML names no model: the node then runs on the SDK
+            # default, as the YAML does, and the export leaves the model out again.
+            "llm": {"value": agent_config.get('llm') or ''},
             "tools": {"value": agent_config.get('tools', [])},
             "memory": {"value": agent_config.get('memory', False)},
             "allow_delegation": {"value": agent_config.get('allow_delegation', False)},
@@ -328,7 +330,7 @@ class YAMLToLangflowConverter:
             if 'llm' in role_config:
                 llm_config = role_config['llm']
                 if isinstance(llm_config, dict):
-                    agent['llm'] = llm_config.get('model', 'openai/gpt-6-luna')
+                    agent['llm'] = llm_config.get('model') or ''
                 else:
                     agent['llm'] = llm_config
             
@@ -462,8 +464,8 @@ class LangflowToYAMLConverter:
     def _is_non_default_value(self, field: str, value: Any) -> bool:
         """Check if value is different from default to avoid cluttering YAML."""
         defaults = {
-            # No "llm": an omitted model means the SDK default, which the
-            # environment can change, not the model this node shows.
+            # No "llm": a model shown on a node was chosen there, and leaving it
+            # out would mean the SDK default, which the environment can change.
             "memory": False,
             "allow_delegation": False,
             "allow_code_execution": False,

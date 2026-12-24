@@ -99,20 +99,22 @@ def test_flow_default_sends_a_valid_tool_request(openai_server):
         """Look a word up."""
         return word
 
-    node = YAMLToLangflowConverter()._create_agent_node("a", {"instructions": "Help."})
+    config = {"instructions": "Help.", "llm": f"openai/{MODEL}"}
+    node = YAMLToLangflowConverter()._create_agent_node("a", config)
     llm = node["data"]["node"]["template"]["llm"]["value"]
     Agent(instructions="Help.", llm=llm, tools=[lookup]).chat("hello")
 
     _assert_luna_tool_request(openai_server[-1])
 
 
-@pytest.mark.parametrize("model", [f"openai/{MODEL}", "openai/gpt-4o-mini"])
-def test_flow_export_writes_the_model_the_node_shows(model):
+@pytest.mark.parametrize("model", [f"openai/{MODEL}", "openai/gpt-4o-mini", None])
+def test_flow_round_trip_keeps_the_named_model_and_adds_none(model):
     from praisonai.flow.converter import LangflowToYAMLConverter, YAMLToLangflowConverter
 
-    node = YAMLToLangflowConverter()._create_agent_node("a", {"instructions": "Help.", "llm": model})
+    config = {"instructions": "Help.", **({"llm": model} if model else {})}
+    node = YAMLToLangflowConverter()._create_agent_node("a", config)
     exported = yaml.safe_load(LangflowToYAMLConverter().convert({"data": {"nodes": [node], "edges": []}}))
-    assert [agent["llm"] for agent in exported["agents"].values()] == [model]
+    assert [agent.get("llm") for agent in exported["agents"].values()] == [model]
 
 
 @pytest.mark.parametrize(
