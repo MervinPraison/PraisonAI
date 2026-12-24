@@ -217,7 +217,19 @@ def test_prompt_of_a_rule_takes_a_piped_answer_without_waiting(monkeypatch, type
     assert decision.approved is approved
 
 
-def test_a_prompt_is_shown_while_stdout_is_captured(monkeypatch):
+@pytest.mark.parametrize("typed, approved", [("", False), ("n", False), ("N", False), ("o", True), ("a", True)])
+def test_console_prompt_takes_the_answers_of_the_default_prompt(monkeypatch, typed, approved):
+    from praisonai_code.cli.approval_backend import InteractiveCLIApprovalBackend
+    from praisonaiagents.approval import ApprovalRequest
+
+    answers = iter([typed, "A" if not approved else "d", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    request = ApprovalRequest(tool_name="lookup", arguments={}, risk_level="low")
+    assert InteractiveCLIApprovalBackend()._prompt_user(request) == (approved, False, "command", None)
+
+
+@pytest.mark.parametrize("backend_name", ["console", "default"])
+def test_a_prompt_is_shown_while_stdout_is_captured(monkeypatch, backend_name):
     import asyncio
     import io
     import sys
@@ -234,6 +246,7 @@ def test_a_prompt_is_shown_while_stdout_is_captured(monkeypatch):
     monkeypatch.setattr("sys.__stdout__", terminal)
     monkeypatch.setattr("sys.stdout", captured)
     backend = InteractiveCLIApprovalBackend()
+    backend.default_prompt = backend_name == "default"
     request = ApprovalRequest(tool_name="lookup", arguments={}, risk_level="low")
     decision = asyncio.run(backend.request_approval(request))
     assert decision.approved is False and sys.stdout is captured

@@ -14,7 +14,9 @@ import pytest
 
 pty = pytest.importorskip("pty")
 
+WRITE = ("write_file", {"filepath": "out.txt", "content": "x"})
 READ = ("read_file", {"filepath": "notes.txt"})
+RULE = 'permissions:\n  "bash:rm *": deny\n'
 ASK = 'permissions:\n  default: ask\n  "bash:git *": allow\n'
 
 
@@ -105,6 +107,20 @@ def terminal(tmp_path):
     yield _run
     server.shutdown()
     server.server_close()
+
+
+@pytest.mark.parametrize("answer, written", [("", False), ("n", False), ("o", True)])
+def test_a_run_with_rules_keeps_the_default_prompt(terminal, tmp_path, answer, written):
+    shown, _ = terminal(["run", "go"], WRITE, RULE, answer)
+    assert "Choice [o/s/a/n/d] (n):" in shown and "Your choice" not in shown
+    assert (tmp_path / "work/out.txt").exists() is written
+
+
+@pytest.mark.parametrize("action, written", [("allow", True), ("deny", False)])
+def test_a_rule_that_decides_a_run_asks_nothing(terminal, tmp_path, action, written):
+    shown, _ = terminal(["run", "go"], WRITE, f'permissions:\n  "write_file:*": {action}\n', "")
+    assert "Tool Approval Required" not in shown
+    assert (tmp_path / "work/out.txt").exists() is written
 
 
 @pytest.mark.parametrize("answer, read", [("n", False), ("o", True)])

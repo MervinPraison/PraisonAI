@@ -61,6 +61,10 @@ class InteractiveCLIApprovalBackend:
     #: where permission rules, not a named backend, caused the prompt.
     ready_answers_only = False
 
+    #: Ask with the prompt of an agent that has no backend, once the rules left
+    #: the call open. Set where rules were added to a run that uses that prompt.
+    default_prompt = False
+
     def __init__(
         self,
         project_dir: Optional[str] = None,
@@ -160,22 +164,24 @@ class InteractiveCLIApprovalBackend:
         narrow_pattern = self._create_pattern(request, scope="command")
 
         print("\nOptions:")
-        print("  [a] Allow once")
+        print("  [a] Allow once (or o)")
         print(f"  [A] Always allow this command ({narrow_pattern})")
         print(f"  [T] Always allow ALL uses of {request.tool_name} ({request.tool_name}:*)")
-        print("  [d] Deny")
+        print("  [d] Deny (or n, Enter)")
         print("  [D] Always deny (persist rule)")
         
         while True:
             try:
                 choice = self._read_answer("\nYour choice: ")
                 
-                if choice == "a":
+                if choice in ("a", "o"):
                     return (True, False, "command", None)
                 elif choice == "A":
                     return (True, True, "command", None)
                 elif choice == "T":
                     return (True, True, "tool", None)
+                elif choice in ("", "n", "N"):
+                    return (False, False, "command", None)
                 elif choice == "d":
                     return (False, False, "command", self._prompt_deny_reason())
                 elif choice == "D":
@@ -393,6 +399,10 @@ class InteractiveCLIApprovalBackend:
                 metadata={"rule_id": result.rule.id if result.rule else None}
             )
         
+        if self.default_prompt and not self.non_interactive:
+            from praisonaiagents.approval import ConsoleBackend
+            return await ConsoleBackend().request_approval(request)
+
         approved, persist, scope, deny_reason = await self._ask(request)
         
         # If user wants to persist the decision

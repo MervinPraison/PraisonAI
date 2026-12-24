@@ -794,17 +794,20 @@ def handle_direct_prompt(self, prompt):
                 from ..features._approval_bridge import resolve_approval_config
                 try:
                     # Rules alone use the console backend, which denies ``ask``
-                    # without a terminal instead of reading piped stdin.
+                    # without a terminal instead of reading piped stdin. On one
+                    # it asks as a run without rules does, with no time limit.
                     approval_val = resolve_approval_config(
                         approval_flag or "console",
                         non_interactive=not approval_flag and not (sys.stdin and sys.stdin.isatty()),
                         all_tools=getattr(self.args, 'approve_all_tools', False),
-                        timeout=getattr(self.args, 'approval_timeout', None),
+                        timeout=getattr(self.args, 'approval_timeout', None) or (None if approval_flag else "none"),
                         permissions_config=permission_rules,
                     )
                     if approval_val is not None:
                         agent_config["approval"] = approval_val
-                        if approval_flag:
+                        if not approval_flag:
+                            approval_val.backend.default_prompt = True
+                        else:
                             print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
                 except ValueError as e:
                     print(f"[red]ERROR: {e}[/red]")
