@@ -69,16 +69,18 @@ def load_composed_yaml(path: str, *, on_file: Optional[Callable[[str], None]] = 
     resolved = os.path.realpath(path)
     if on_file is not None:
         on_file(resolved)
-    return _load(resolved, os.path.dirname(resolved), [], 0, on_file)
+    # A pipe such as /dev/stdin resolves to a name that cannot be opened.
+    source = resolved if os.path.exists(resolved) else path
+    return _load(resolved, os.path.dirname(resolved), [], 0, on_file, source)
 
 
 def _load(
     path: str, root: str, stack: List[str], depth: int,
-    on_file: Optional[Callable[[str], None]],
+    on_file: Optional[Callable[[str], None]], source: Optional[str] = None,
 ) -> Any:
     import yaml
 
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(source or path, "r", encoding="utf-8") as fh:
         try:
             raw = yaml.safe_load(fh)
         except yaml.YAMLError:

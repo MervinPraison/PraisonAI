@@ -1926,12 +1926,14 @@ Respond with ONLY a valid JSON tool call in this format:
             return binding[1]
         return None
 
-    def _check_bound_request_cancelled(self):
+    def _bound_cancel_token(self):
         binding = _agent_request_limiter.get()
-        if binding is not None and binding[0] is self:
-            cancel_token = binding[2]
-            if cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)():
-                raise _AgentRequestCancelled(getattr(cancel_token, "reason", None) or "user")
+        return binding[2] if binding is not None and binding[0] is self else None
+
+    def _check_bound_request_cancelled(self):
+        cancel_token = self._bound_cancel_token()
+        if cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)():
+            raise _AgentRequestCancelled(getattr(cancel_token, "reason", None) or "user")
 
     def _acquire_responses_request_limits(self):
         for limiter in (self._additional_request_limiter(), self._rate_limiter):
@@ -6120,8 +6122,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 except BudgetExceededError:
                     raise
                 except Exception as e:
-                    if stream_committed or is_hook_failure(e):
-                        # The caller received text, a local tool may have run, or a hook failed.
+                    if stream_committed or is_hook_failure(e) or isinstance(e, _AgentRequestCancelled):
+                        # The caller received text, a local tool may have run, a hook failed, or
+                        # the turn was cancelled.
                         raise
                     error_msg = str(e).lower()
                     

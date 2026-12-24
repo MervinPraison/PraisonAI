@@ -6,7 +6,7 @@ Manages context window by compacting messages when needed.
 
 import re
 import threading
-import logging
+from praisonaiagents._logging import get_logger
 from typing import List, Dict, Any, Optional, Callable, Awaitable, Tuple
 import asyncio
 
@@ -15,7 +15,7 @@ from .strategy import CompactionStrategy
 from .result import CompactionResult
 from .protocols import ToolResultPrunerProtocol, MessageFormatterProtocol, SummaryBuilderProtocol
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 # Cache for the one-time offline-safe tiktoken probe (see estimate_tokens).

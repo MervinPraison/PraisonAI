@@ -16,6 +16,7 @@ import yaml
 from praisonai.config.schema import (
     AGENTS_SCHEMA_URL,
     AGENTS_SCHEMA_HEADER,
+    YAMLConfig,
     generate_agents_schema,
 )
 from praisonai.config.validator import ConfigValidator
@@ -51,6 +52,12 @@ def test_published_schema_defines_nested_run_session_settings():
     keys = {"session", "session_id", "create_session", "require_existing_session"}
     assert run["properties"] == {key: properties[key] for key in keys}
     assert run["additionalProperties"] is False
+
+
+@pytest.mark.parametrize("run", ["nightly", ["a"], {"max": 3}, None])
+def test_unrelated_run_metadata_does_not_invalidate_a_file(run):
+    config = {"roles": {"a": {"role": "r", "goal": "g", "backstory": "b"}}, "run": run}
+    assert YAMLConfig(**config).run == run
 
 
 def test_published_schema_matches_runtime_contract():

@@ -26,6 +26,7 @@ except ImportError:
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, List, Optional
 
 from ..paths import get_sessions_dir
@@ -1496,8 +1497,13 @@ class DefaultSessionStore:
         *,
         error_label: str = "modify session",
         apply_retention: bool = True,
+        touch: bool = True,
     ) -> bool:
-        """Apply mutator under FileLock. An explicit False declines the write."""
+        """Apply mutator under FileLock. An explicit False declines the write.
+
+        ``touch=False`` keeps ``updated_at``, for housekeeping writes that must
+        not make the session look like the last one used.
+        """
         filepath = self._get_session_path(session_id)
 
         with FileLock(filepath, self.lock_timeout):
@@ -1510,7 +1516,8 @@ class DefaultSessionStore:
                 return False
             if mutator(session) is False:
                 return False
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            if touch:
+                session.updated_at = datetime.now(timezone.utc).isoformat()
 
             if apply_retention:
                 self._enforce_window(session)
@@ -2221,13 +2228,27 @@ class DefaultSessionStore:
         """Delete a session completely."""
         filepath = self._get_session_path(session_id)
         
-        with self._lock:
-            if session_id in self._cache:
-                del self._cache[session_id]
-        
+        if not os.path.exists(filepath):
+            with self._lock:
+                self._cache.pop(session_id, None)
+            return True
+
+        # Under the writers' lock, so one that already read the session cannot
+        # save it back after the delete. Writers create the lock file first, so
+        # without one there is nobody to wait for. One this user may not open
+        # (left by ``sudo``, or a read-only disk) must not block the delete.
+        lock: Any = FileLock(filepath, self.lock_timeout)
         try:
-            if os.path.exists(filepath):
-                os.remove(filepath)
+            open(lock._lock_path, "r+").close()
+        except OSError:
+            lock = nullcontext()
+
+        try:
+            with lock:
+                if os.path.exists(filepath):
+                    os.remove(filepath)
+                with self._lock:
+                    self._cache.pop(session_id, None)
             return True
         except (IOError, OSError) as e:
             logger.error(f"Failed to delete session {session_id}: {e}")

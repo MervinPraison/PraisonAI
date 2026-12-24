@@ -15,11 +15,11 @@ Design guarantees (see issue #2231):
 This logic lives in its own mixin so ``agent.py`` stays lean.
 """
 
-import logging
+from praisonaiagents._logging import get_logger
 import threading
 import uuid
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SkillReviewMixin:

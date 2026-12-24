@@ -5,6 +5,7 @@ Routes code-related queries to LSP when available, with fallback to grep/file se
 """
 
 import logging
+import os
 import re
 from dataclasses import dataclass
 from enum import Enum
@@ -15,6 +16,31 @@ if TYPE_CHECKING:
     from .interactive_runtime import InteractiveRuntime
 
 logger = logging.getLogger(__name__)
+
+
+def _grep_rn(pattern: str, path: str, *flags: str, timeout: int) -> List[Dict[str, Any]]:
+    """Return the matches of ``grep -rn`` in files that the agent's read rules let a search show."""
+    import subprocess
+
+    try:
+        from praisonaiagents.tools.path_safety import may_read, read_filter
+        rules = read_filter.get() is not None
+    except ImportError:  # an older core has no such rules
+        rules = False
+
+    cmd = ["grep", "-rnH", *flags, "-e", pattern, "--", path]
+    if rules:
+        # A NUL ends each path, which may itself hold colons and line breaks.
+        cmd[1:1] = ["--null", "-I"]
+        out = subprocess.run(cmd, capture_output=True, timeout=timeout).stdout
+        found = [(os.fsdecode(file), line, text.decode("utf-8", "replace"))
+                 for file, line, text in re.findall(rb"([^\0]+)\0(\d+):(.*)\n?", out)]
+        found = [m for m in found if may_read(m[0])]
+    else:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+        found = [m for m in (line.split(":", 2) for line in out.strip().split("\n"))
+                 if len(m) == 3 and m[1].isdigit()]
+    return [{"file": file, "line": int(line), "content": text} for file, line, text in found]
 
 
 class CodeIntent(Enum):
@@ -332,22 +358,7 @@ class CodeIntelligenceRouter:
             results = []
             for pattern in patterns:
                 try:
-                    result = subprocess.run(
-                        ["grep", "-rn", "-E", pattern, workspace],
-                        capture_output=True,
-                        text=True,
-                        timeout=5
-                    )
-                    if result.stdout:
-                        for line in result.stdout.strip().split('\n'):
-                            if line:
-                                parts = line.split(':', 2)
-                                if len(parts) >= 2:
-                                    results.append({
-                                        "file": parts[0],
-                                        "line": int(parts[1]),
-                                        "content": parts[2] if len(parts) > 2 else ""
-                                    })
+                    results += _grep_rn(pattern, workspace, "-E", timeout=5)
                 except subprocess.TimeoutExpired:
                     pass
             
@@ -426,27 +437,7 @@ class CodeIntelligenceRouter:
     async def _fallback_find_references(self, symbol: str) -> CodeQueryResult:
         """Fallback reference finding using grep."""
         try:
-            import subprocess
-            workspace = self.runtime.config.workspace
-            
-            result = subprocess.run(
-                ["grep", "-rn", "-w", symbol, workspace],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-            
-            results = []
-            if result.stdout:
-                for line in result.stdout.strip().split('\n'):
-                    if line:
-                        parts = line.split(':', 2)
-                        if len(parts) >= 2:
-                            results.append({
-                                "file": parts[0],
-                                "line": int(parts[1]),
-                                "content": parts[2] if len(parts) > 2 else ""
-                            })
+            results = _grep_rn(symbol, self.runtime.config.workspace, "-w", timeout=10)
             
             if results:
                 citations = [
@@ -621,27 +612,7 @@ class CodeIntelligenceRouter:
 
     def _fallback_grep(self, search_term: str, search_path: str) -> List[Dict[str, Any]]:
         """Last-resort search using a plain ``grep -rn`` subprocess."""
-        import subprocess
-
-        result = subprocess.run(
-            ["grep", "-rn", search_term, search_path],
-            capture_output=True,
-            text=True,
-            timeout=10
-        )
-
-        results: List[Dict[str, Any]] = []
-        if result.stdout:
-            for line in result.stdout.strip().split('\n')[:50]:  # Limit results
-                if line:
-                    parts = line.split(':', 2)
-                    if len(parts) >= 2:
-                        results.append({
-                            "file": parts[0],
-                            "line": int(parts[1]),
-                            "content": parts[2] if len(parts) > 2 else ""
-                        })
-        return results
+        return _grep_rn(search_term, search_path, timeout=10)[:50]  # Limit results
     
     def _extract_file_from_query(self, query: str) -> Optional[str]:
         """Extract file path from query."""

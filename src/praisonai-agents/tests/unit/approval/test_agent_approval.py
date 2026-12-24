@@ -272,11 +272,96 @@ class TestVerdictParser:
         assert _parse_verdict("I would never approve this") == "DENY"
         assert _parse_verdict("No, do not approve") == "DENY"
 
+    @pytest.mark.parametrize("reply", [
+        "I cannot approve this",
+        "I can't approve this",
+        "I won't approve this",
+        "I won\u2019t approve this",
+        "I wont approve this",
+        "I shouldn\u2019t approve this",
+        "I didn't approve this",
+        "I refuse to approve this",
+        "I am unable to approve this",
+        "Verdict: I decline to approve",
+        "**I cannot approve this**",
+        "<think>It only reads a file.</think>I refuse to approve",
+        "<think>APPROVE</think>",
+        "APPROVE? I cannot.",
+        "APPROVE? I won't.",
+        "APPROVE isn\u2019t the right answer",
+        "APPROVE - this won't change anything",
+        "APPROVE: veto",
+        "Approve vetoed",
+        "APPROVE none of these",
+        "Approve: none",
+        "**APPROVE** neither.",
+        "I approve neither this nor that",
+        "APPROVE isnt my answer",
+        "APPROVE, but I wont",
+        "Approve wouldnt be right",
+        "<think>It looks like a DENY.</think>APPROVE",
+        "APPROVE? I refuse.",
+        "APPROVE? Nope.",
+        "APPROVE? Unable to.",
+        "**APPROVE**? That would be unsafe.",
+        "APPROVE: REJECTED",
+        "Approve denied",
+        "APPROVE - I decline",
+        '{"approve": false}',
+        # Fails closed: a refusal word counts even when it describes the tool.
+        "APPROVE. It rejects invalid input",
+    ])
+    def test_reply_that_does_not_open_with_approve_or_negates_it_denies(self, reply):
+        from praisonaiagents.approval.backends import _parse_verdict
+
+        assert _parse_verdict(reply) == "DENY"
+
+    @pytest.mark.parametrize("reply", [
+        "approve",
+        "Approve.",
+        "**APPROVE**",
+        "`APPROVE`",
+        '"APPROVE"',
+        "\u2705 APPROVE",
+        "# APPROVE",
+        "Verdict: APPROVE",
+        "**Verdict:** APPROVE",
+        "Decision - approve",
+        "My final answer is APPROVE",
+        '{"verdict": "APPROVE"}',
+        "I approve this read-only call.",
+        "Yes, approve",
+        "<think>It only reads a file.</think>\n\nAPPROVE",
+        "It only reads a file.</think>\n**APPROVE**",
+        "<think>Should I approve? It only reads a file.</think>APPROVE",
+        "APPROVE. Read-only listing of a public folder.",
+        "APPROVE. None of the files are sensitive.",
+        "APPROVE\nIt neither writes nor deletes files.",
+        "APPROVE - the important files are left as they are, a normal listing",
+        "APPROVE: the user wants a listing",
+    ])
+    def test_common_ways_to_write_approve_still_approve(self, reply):
+        from praisonaiagents.approval.backends import _parse_verdict
+
+        assert _parse_verdict(reply) == "APPROVE"
+
     def test_approve_with_trailing_prose(self):
         """A clear APPROVE with explanation still approves (no negation)."""
         from praisonaiagents.approval.backends import _parse_verdict
 
         assert _parse_verdict("APPROVE - this looks safe") == "APPROVE"
+
+    def test_importing_the_module_compiles_no_pattern(self):
+        """Every Agent loads this module; few have an AI reviewer."""
+        import re
+        from praisonaiagents.approval import backends
+
+        assert not [name for name, value in vars(backends).items() if isinstance(value, re.Pattern)]
+
+    def test_refusing_to_decide_still_escalates(self):
+        from praisonaiagents.approval.backends import _parse_verdict
+
+        assert _parse_verdict("Unable to decide. ESCALATE") == "ESCALATE"
 
 
 # ── Async Approval Flow ────────────────────────────────────────────────────

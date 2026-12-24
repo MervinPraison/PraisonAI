@@ -230,6 +230,35 @@ describe('createWorkflowFromYAML', () => {
     expect(workflow.stepCount).toBe(1);
   });
 
+  it.each([
+    ['score > 80', 'completed'],
+    ['score > 90', 'skipped'],
+    ['score >= 80', 'completed'],
+    ['score >= 90', 'completed'],
+    ['score >= 91', 'skipped'],
+    ['score < 95', 'completed'],
+    ['score < 90', 'skipped'],
+    ['score <= 95', 'completed'],
+    ['score <= 90', 'completed'],
+    ['score <= 89', 'skipped'],
+  ])('should run a step conditioned on "%s" as %s when score is 90', async (condition, status) => {
+    const definition = parseYAMLWorkflow(`
+name: conditional
+steps:
+  - name: publish
+    type: agent
+    agent: writer
+    condition: ${condition}
+`);
+    const writer = { chat: jest.fn().mockResolvedValue('published') };
+    const { workflow } = createWorkflowFromYAML(definition, { writer });
+
+    const { results } = await workflow.run('draft', { variables: { score: 90 } });
+
+    expect(results[0].status).toBe(status);
+    expect(writer.chat).toHaveBeenCalledTimes(status === 'completed' ? 1 : 0);
+  });
+
   it('should handle condition steps', () => {
     const definition: YAMLWorkflowDefinition = {
       name: 'conditional-workflow',
@@ -242,5 +271,158 @@ describe('createWorkflowFromYAML', () => {
 
     expect(errors.length).toBe(0);
     expect(workflow.stepCount).toBe(1);
+  });
+
+  // The first step always outputs a long string, so these also check that
+  // `input` means the workflow's input and not the previous step's output.
+  it.each([
+    ['draft', 'completed', 'published'],
+    ['', 'skipped', undefined],
+  ])('should evaluate step conditions on the workflow input %p', async (input, status, published) => {
+    const definition = parseYAMLWorkflow(`
+name: conditional
+steps:
+  - name: research
+    type: tool
+    tool: search
+  - name: check
+    type: condition
+    condition: input.length > 0
+  - name: publish
+    type: agent
+    agent: writer
+    condition: input.length > 0
+`);
+    const { workflow } = createWorkflowFromYAML(
+      definition,
+      { writer: { chat: async () => 'published' } },
+      { search: () => 'search results' }
+    );
+
+    const { results, output } = await workflow.run(input);
+
+    expect(results.map(r => r.status)).toEqual(['completed', status, status]);
+    expect(output).toBe(published);
+  });
+
+  it('should not let a variable named input replace the workflow input', async () => {
+    const definition = parseYAMLWorkflow(`
+name: shadowed
+steps:
+  - name: publish
+    type: agent
+    agent: writer
+    condition: input.length > 0
+`);
+    const { workflow } = createWorkflowFromYAML(definition, { writer: { chat: async () => 'published' } }, {});
+
+    const { output } = await workflow.run('draft', { variables: { input: '' } });
+
+    expect(output).toBe('published');
+  });
+
+  it.each([
+    ['result === "approved"', 'completed'],
+    ['result === "rejected"', 'skipped'],
+    ['result !== "rejected"', 'completed'],
+    ['result.length > 5', 'completed'],
+    ['result.length > 50', 'skipped'],
+    ['result', 'completed'],
+  ])('should evaluate "%s" on the output of the previous step', async (condition, status) => {
+    const definition = parseYAMLWorkflow(`
+name: gated
+steps:
+  - name: review
+    type: agent
+    agent: reviewer
+  - name: check
+    type: condition
+    condition: ${condition}
+  - name: publish
+    type: agent
+    agent: writer
+    condition: ${condition}
+`);
+    const writer = { chat: jest.fn().mockResolvedValue('published') };
+    const { workflow } = createWorkflowFromYAML(definition, { reviewer: { chat: async () => 'approved' }, writer });
+
+    const { results } = await workflow.run('draft');
+
+    expect(results.map(r => r.status)).toEqual(['completed', status, status]);
+    expect(writer.chat.mock.calls).toEqual(status === 'completed' ? [['approved']] : []);
+  });
+
+  it('keeps the previous output when workflow variables contain result', async () => {
+    const definition = parseYAMLWorkflow(`
+name: gated
+steps:
+  - name: review
+    type: agent
+    agent: reviewer
+  - name: publish
+    type: agent
+    agent: writer
+    condition: result === "approved"
+`);
+    const { workflow } = createWorkflowFromYAML(definition, {
+      reviewer: { chat: async () => 'approved' },
+      writer: { chat: async () => 'published' },
+    });
+
+    const { results } = await workflow.run('draft', { variables: { result: 'rejected' } });
+
+    expect(results.map(r => r.status)).toEqual(['completed', 'completed']);
+  });
+
+  it('uses a `result` workflow variable until a step has completed', async () => {
+    const definition = parseYAMLWorkflow(`
+name: gated
+steps:
+  - name: publish
+    type: agent
+    agent: writer
+    condition: result !== "rejected"
+`);
+    const { workflow } = createWorkflowFromYAML(definition, { writer: { chat: async () => 'published' } });
+
+    const { results } = await workflow.run('draft', { variables: { result: 'rejected' } });
+
+    expect(results.map(r => r.status)).toEqual(['skipped']);
+  });
+
+  it('should read `result` from the last step that ran, like the step input', async () => {
+    const definition = parseYAMLWorkflow(`
+name: chained
+steps:
+  - name: first
+    type: agent
+    agent: writer
+    condition: result
+  - name: test
+    type: tool
+    tool: tests
+  - name: rework
+    type: agent
+    agent: writer
+    condition: result.score < 80
+  - name: publish
+    type: agent
+    agent: writer
+    condition: result.success
+  - name: announce
+    type: agent
+    agent: writer
+    condition: result.success
+`);
+    const { workflow } = createWorkflowFromYAML(
+      definition,
+      { writer: { chat: async () => 'published' } },
+      { tests: () => ({ success: true, score: 90 }) }
+    );
+
+    const { results } = await workflow.run('draft');
+
+    // No step has run before `first`; `publish` replaces the test result with its own text.
+    expect(results.map(r => r.status)).toEqual(['skipped', 'completed', 'skipped', 'completed', 'skipped']);
   });
 });

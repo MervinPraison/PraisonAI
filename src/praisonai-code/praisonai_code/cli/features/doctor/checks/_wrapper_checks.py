@@ -66,3 +66,21 @@ def bots_config_schema():
     from praisonai_code._bot_bridge import import_bot_module
 
     return import_bot_module("praisonai_bot.bots._config_schema")
+
+
+def load_bot_yaml(path: str):
+    """Load a gateway/bot YAML with its ``$include`` files applied.
+
+    Reads the plain file when praisonai-bot is missing or older than
+    ``$include`` support, as that version would.
+    """
+    from praisonai_code._bot_bridge import import_bot_module
+
+    try:
+        compose = import_bot_module("praisonai_bot.bots._config_compose")
+    except ImportError:
+        import yaml
+
+        with open(path, encoding="utf-8") as f:
+            return yaml.safe_load(f)
+    return compose.load_composed_yaml(path)

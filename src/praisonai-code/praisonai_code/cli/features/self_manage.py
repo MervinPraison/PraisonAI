@@ -287,24 +287,12 @@ def maybe_schedule_update_check() -> None:
         if _cache_is_fresh():
             return
         # Detached, output-suppressed child so the parent CLI never waits on it.
-        code = (
+        from ..utils.detached import spawn_detached_python
+
+        spawn_detached_python(
             "from praisonai_code.cli.features.self_manage import "
             "refresh_update_cache; refresh_update_cache()"
         )
-        kwargs = {
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-            "stdin": subprocess.DEVNULL,
-        }
-        if os.name == "posix":
-            kwargs["start_new_session"] = True
-        else:  # pragma: no cover - Windows-only detach flag
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-                subprocess, "DETACHED_PROCESS", 0
-            )
-            if creationflags:
-                kwargs["creationflags"] = creationflags
-        subprocess.Popen([sys.executable, "-c", code], **kwargs)
     except Exception:
         # Best-effort only: a spawn failure must never break start-up.
         return
