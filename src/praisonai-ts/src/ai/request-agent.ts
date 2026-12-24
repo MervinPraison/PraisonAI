@@ -6,7 +6,7 @@
  * its own copy, which starts with the conversation the request itself brings.
  * Tools, knowledge, the model client and a memory file stay shared.
  */
-import { Memory } from '../memory/memory';
+import { forkAgent, isSdkAgent, prepareAgent } from '../agent/fork';
 
 /** What a route needs from an agent. */
 export interface RouteAgent {
@@ -46,33 +46,13 @@ function readBody(body: any): { prompt: string; history: Turn[] } {
   return { prompt: last.content, history: turns };
 }
 
-/** Same class and field values, with its own arrays, maps, sets and plain records. */
-function copyInstance(source: any): any {
-  const copy = Object.create(Object.getPrototypeOf(source), Object.getOwnPropertyDescriptors(source));
-  for (const key of Object.keys(copy)) {
-    const value = copy[key];
-    if (Array.isArray(value)) copy[key] = [...value];
-    else if (value instanceof Map) copy[key] = new Map(value);
-    else if (value instanceof Set) copy[key] = new Set(value);
-    else if (value && Object.getPrototypeOf(value) === Object.prototype) copy[key] = { ...value };
-  }
-  return copy;
-}
-
 const prepared = new WeakMap<object, Promise<void>>();
 
 /** Load credentials, skills, tools and knowledge once, not once per request. */
 function prepare(agent: any): Promise<void> {
   let ready = prepared.get(agent);
   if (!ready) {
-    ready = (async () => {
-      for (const step of [
-        'ensureAuthCredentials', 'ensureSkillsPrompt', 'ensureWebTool',
-        'ensureToolsetTools', 'ensureKnowledgeLoaded', 'ensureLearnManager',
-      ]) {
-        if (typeof agent[step] === 'function') await agent[step]();
-      }
-    })();
+    ready = prepareAgent(agent);
     prepared.set(agent, ready);
     ready.catch(() => prepared.delete(agent));
   }
@@ -81,21 +61,10 @@ function prepare(agent: any): Promise<void> {
 
 /** A copy with its own conversation. Anything but an SDK Agent is used as it is. */
 async function forRequest(agent: any, history: Turn[]): Promise<RouteAgent> {
-  if (typeof agent.getHistory !== 'function' || typeof agent.setHistory !== 'function') return agent;
+  if (!isSdkAgent(agent)) return agent;
   await prepare(agent);
-  const copy = copyInstance(agent);
-  for (const key of ['memory', 'contextManager', '_doomLoop']) {
-    if (copy[key] && (key !== 'memory' || copy[key] instanceof Memory)) copy[key] = copyInstance(copy[key]);
-  }
+  const copy = forkAgent(agent);
   copy.setHistory(history);
-  copy.sessionId = globalThis.crypto.randomUUID();
-  copy.dbInitialized = true; // nothing saved under this new id
-  // Handoff tools are bound to the agent that registered them.
-  if (typeof copy.executeHandoff === 'function') {
-    for (const handoff of copy.handoffs ?? []) {
-      copy.registerToolFunction(handoff.getToolDefinition().name, (args: unknown) => copy.executeHandoff(handoff, args));
-    }
-  }
   return copy;
 }
 

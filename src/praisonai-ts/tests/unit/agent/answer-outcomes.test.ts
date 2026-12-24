@@ -1,0 +1,98 @@
+/** What Agent.chat reports when the model's answer did not finish normally. */
+jest.unmock('openai');
+
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Agent } from '../../../src/agent/simple';
+import { AnthropicProvider } from '../../../src/llm/providers/anthropic';
+
+let mode: 'length' | 'emptyLength' | 'cut' | 'hang' | 'stop' = 'stop';
+let server: http.Server;
+let origin = '';
+
+beforeAll(async () => {
+  server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (d) => { raw += d; });
+    req.on('end', () => {
+      const stream = Boolean(JSON.parse(raw).stream);
+      const claude = req.url!.includes('/messages');
+      const text = mode === 'emptyLength' ? '' : 'half';
+      const limited = mode === 'length' || mode === 'emptyLength';
+      const reason = claude ? (limited ? 'max_tokens' : 'end_turn') : (limited ? 'length' : 'stop');
+      if (!stream) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(claude
+          ? { content: text ? [{ type: 'text', text }] : [], stop_reason: reason }
+          : { choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: reason }] }));
+        return;
+      }
+      const send = (e: object) => res.write(`data: ${JSON.stringify(e)}\n\n`);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.flushHeaders();
+      if (text) send(claude
+        ? { type: 'content_block_delta', delta: { type: 'text_delta', text } }
+        : { choices: [{ index: 0, delta: { content: text } }] });
+      if (mode === 'hang') return;
+      if (mode !== 'cut') {
+        if (claude) { send({ type: 'message_delta', delta: { stop_reason: reason } }); send({ type: 'message_stop' }); }
+        else send({ choices: [{ index: 0, delta: {}, finish_reason: reason }] });
+      }
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+afterAll(async () => {
+  server.closeAllConnections();
+  await new Promise((resolve) => server.close(resolve));
+});
+beforeEach(() => {
+  jest.spyOn(console, 'error').mockImplementation(() => {});
+  jest.spyOn(console, 'log').mockImplementation(() => {});
+  jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
+});
+afterEach(() => jest.restoreAllMocks());
+
+function make(vendor: string, stream: boolean, withTools: boolean): Agent {
+  const add = (a: number) => a;
+  const base = { instructions: 'x', stream, verbose: false, ...(withTools ? { tools: [add] } : {}) };
+  if (vendor === 'openai') return new Agent({ ...base, llm: 'gpt-4o-mini', apiKey: 'test', baseURL: `${origin}/v1` });
+  const agent = new Agent({ ...base, llm: 'anthropic/claude-x' });
+  jest.spyOn(agent as any, 'getBackend').mockResolvedValue(new AnthropicProvider('claude-x', { apiKey: 'test', baseUrl: origin }));
+  return agent;
+}
+
+const VARIANTS = ['openai', 'anthropic'].flatMap((vendor) =>
+  [true, false].flatMap((stream) => [true, false].map((tools) => [vendor, stream, tools] as const)));
+
+describe.each(VARIANTS)('%s, stream %s, tools %s', (vendor, stream, tools) => {
+  it('tells a finished, a limited and an empty answer apart', async () => {
+    const agent = make(vendor, stream, tools);
+    mode = 'stop';
+    expect(await agent.chat('hi')).toBe('half');
+    expect(agent.lastStopReason).toBe('completed');
+    mode = 'length';
+    expect(await agent.chat('hi')).toBe('half');
+    expect(agent.lastStopReason).toBe('length_truncated');
+    mode = 'emptyLength';
+    await expect(agent.chat('hi')).rejects.toMatchObject({ code: 'TOKEN_LIMIT' });
+    expect(agent.lastStopReason).toBe('error');
+  });
+
+  if (!stream) return;
+
+  it('rejects a cut and a cancelled answer, and keeps neither in the history', async () => {
+    const agent = make(vendor, stream, tools);
+    mode = 'cut';
+    await expect(agent.chat('hi')).rejects.toMatchObject({ code: 'INCOMPLETE', partialText: 'half' });
+    expect(agent.lastStopReason).toBe('error');
+    mode = 'hang';
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 60);
+    await expect(agent.chat('hi', undefined, controller.signal)).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(agent.lastStopReason).toBe('cancelled');
+    expect(JSON.stringify(agent.getHistory())).not.toContain('half');
+  });
+});

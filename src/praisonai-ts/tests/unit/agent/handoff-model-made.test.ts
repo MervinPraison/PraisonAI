@@ -249,15 +249,25 @@ describe('handoffs made by the model', () => {
     const own = async function own(q: string) { ran.push(q); return `own ${q}`; };
     beforeEach(() => { ran = []; });
 
-    it('by default the target may use only the tools both agents have', async () => {
+    const intersect = { toolPolicy: { mode: 'intersect' as const } };
+
+    it('by default the target keeps its own tools', async () => {
+      script.SPEC = passOn('own', { q: '1' });
       const triage = agent('Triage', { tools: [shared], handoffs: [agent('Spec', { tools: [shared, own] })] });
+      expect(await triage.start('hi')).toBe('own 1');
+      expect(toolNames(sentTo('SPEC')[0])).toEqual(['shared', 'own']);
+      expect(ran).toEqual(['1']);
+    });
+
+    it('intersect leaves the target only the tools both agents have', async () => {
+      const triage = agent('Triage', { tools: [shared], handoffs: [handoff({ agent: agent('Spec', { tools: [shared, own] }), ...intersect })] });
       await triage.start('hi');
       expect(toolNames(sentTo('SPEC')[0])).toEqual(['shared']);
     });
 
     it('a tool that was held back does not run, even if the model names it', async () => {
       script.SPEC = passOn('own', { q: '1' });
-      const triage = agent('Triage', { tools: [shared], handoffs: [agent('Spec', { tools: [shared, own] })] });
+      const triage = agent('Triage', { tools: [shared], handoffs: [handoff({ agent: agent('Spec', { tools: [shared, own] }), ...intersect })] });
       expect(await triage.start('hi')).toContain('own is not available');
       expect(ran).toEqual([]);
     });
@@ -267,20 +277,6 @@ describe('handoffs made by the model', () => {
       const triage = agent('Triage', { handoffs: [handoff({ agent: agent('Spec', { tools: [own] }), toolPolicy: { mode: 'passthrough' } })] });
       expect(await triage.start('hi')).toBe('own 1');
       expect(ran).toEqual(['1']);
-    });
-
-    it('says once which tools were held back, unless a policy was chosen', async () => {
-      const warned = () => (console.warn as unknown as jest.Mock).mock.calls.map((c) => c.join(' ')).filter((m) => m.includes('toolPolicy'));
-      const refund = async function refund(id: string) { return id; };
-      for (const user of ['1', '2']) {
-        await agent('Triage', { handoffs: [agent('Spec', { tools: [refund] })] }).start(user);
-      }
-      expect(warned()).toHaveLength(1);
-      expect(warned()[0]).toMatch(/Spec.*refund/);
-
-      const chosen = agent('Triage', { handoffs: [handoff({ agent: agent('Spec', { tools: [refund, own] }), toolPolicy: { mode: 'intersect' } })] });
-      await chosen.start('3');
-      expect(warned()).toHaveLength(1);
     });
   });
 

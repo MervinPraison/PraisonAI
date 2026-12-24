@@ -589,6 +589,12 @@ export interface HandoffContext {
   /** Cancels the handoff, and with it the target's turn when the target is an `Agent`. */
   signal?: AbortSignal;
   /**
+   * The source agent's model asked for this handoff. The target then keeps all
+   * of its own tools unless the handoff sets a `toolPolicy`; Python applies its
+   * `intersect` default here too.
+   */
+  madeByModel?: boolean;
+  /**
    * The agents already traversed to reach this handoff, oldest first
    * (Python's `_handoff_chain_var`). `detectCycles` refuses a target that
    * appears in it and `maxDepth` refuses a chain longer than the limit.
@@ -705,9 +711,6 @@ async function withScopedTools<T>(
   return fn();
 }
 
-/** Tool sets already named in a held-back notice. */
-const reportedHeldBack = new Set<string>();
-
 /**
  * Handoff class - Represents a handoff target
  */
@@ -727,7 +730,7 @@ export class Handoff {
    * first impose its `maxConcurrent` on every other.
    */
   private semaphore: Semaphore | null = null;
-  /** Whether the caller chose the tool policy, so its effect needs no notice. */
+  /** Whether the caller chose a tool policy; see {@link HandoffContext.madeByModel}. */
   private toolPolicyChosen: boolean;
 
   constructor(config: HandoffConfig) {
@@ -844,21 +847,6 @@ export class Handoff {
       const name = handoffToolName(tool);
       return sourceNames.has(name) && !blocked.has(name);
     });
-  }
-
-  /** The default policy can surprise: say, once per set of tools, what the target runs without. */
-  private noteHeldBackTools(effectiveTools: unknown[] | null): void {
-    if (this.toolPolicyChosen || effectiveTools === null) return;
-    const kept = new Set(effectiveTools.map(handoffToolName));
-    const held = listAgentTools(this.targetAgent).map(handoffToolName).filter(name => !kept.has(name)).join(', ');
-    if (!held || reportedHeldBack.has(held)) return;
-    reportedHeldBack.add(held);
-    // stderr, and not subject to `verbose`: the target silently lacking a tool is
-    // the kind of thing that is only noticed in production.
-    console.warn(
-      `[praisonai] Handoff to ${this.targetAgent.name}: it runs without ${held}, because by default a target only ` +
-      `keeps the tools both agents have. Set toolPolicy: { mode: 'passthrough' } on the handoff to let it use all of its own.`
-    );
   }
 
   /**
@@ -1056,8 +1044,9 @@ export class Handoff {
       // The chain the target runs under: this handoff's source, pushed on top
       // of what was already there (Python's `_push_handoff(source.name)`).
       const nextChain = [...chain, sourceName];
-      const effectiveTools = this.computeEffectiveTools(context.sourceAgent);
-      this.noteHeldBackTools(effectiveTools);
+      const effectiveTools = context.madeByModel && !this.toolPolicyChosen
+        ? null
+        : this.computeEffectiveTools(context.sourceAgent);
       // Python folds the typed input into the target's prompt the same way.
       const prompt = this.inputType && input !== undefined
         ? `[Handoff from ${sourceName}] Context: ${JSON.stringify(input)} ${context.lastMessage}`

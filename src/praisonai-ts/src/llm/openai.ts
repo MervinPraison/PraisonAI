@@ -345,17 +345,21 @@ export class OpenAIService {
         if (usage && this.options.onUsage) this.options.onUsage(usage);
     }
 
-    private reportFinish(finishReason: string | null | undefined): void {
+    private reportFinish(finishReason: string | null | undefined, onFinish = this.options.onFinish): void {
         if (!finishReason) return;
-        if (this.options.onFinish) this.options.onFinish(finishReason);
+        if (onFinish) onFinish(finishReason);
         else if (finishReason === 'length') void Logger.warn(`${this.model}: the answer was cut at the token limit`);
     }
 
     /** The chunks of a chat stream; rejects if the stream stops before the answer is finished. */
-    private readStream(stream: AsyncIterable<any>, signal?: AbortSignal): AsyncIterable<any> {
+    private readStream(
+        stream: AsyncIterable<any>,
+        signal?: AbortSignal,
+        onFinish?: (finishReason: string) => void
+    ): AsyncIterable<any> {
         return untilFinished(stream, (chunk) => {
             const choice = chunk.choices?.[0];
-            if (choice?.finish_reason) this.reportFinish(choice.finish_reason);
+            if (choice?.finish_reason) this.reportFinish(choice.finish_reason, onFinish);
             // The usage-only chunk is sent after the answer, so it marks the end too.
             return { text: choice?.delta?.content, finished: choice?.finish_reason || (!choice && chunk.usage) };
         }, signal);
@@ -404,7 +408,8 @@ export class OpenAIService {
         tools?: ChatCompletionTool[],
         tool_choice?: ChatCompletionToolChoiceOption,
         responseFormat?: ResponseFormat,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        onFinish?: (finishReason: string) => void
     ): Promise<string> {
         await Logger.startSpinner('Generating text with OpenAI...');
         
@@ -434,7 +439,7 @@ export class OpenAIService {
 
             this.reportUsage(completion.usage);
             const finishReason = completion.choices[0]?.finish_reason;
-            this.reportFinish(finishReason);
+            this.reportFinish(finishReason, onFinish);
             const message = completion.choices[0]?.message;
             if (!message) {
                 throw new Error('No response from OpenAI');
@@ -625,7 +630,8 @@ export class OpenAIService {
         messages: ChatMessage[],
         temperature: number = 0.7,
         onToken: (token: string) => void,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        onFinish?: (finishReason: string) => void
     ): Promise<string> {
         await Logger.debug('Starting chat stream with messages...', {
             model: this.model,
@@ -650,7 +656,7 @@ export class OpenAIService {
                 const completion = await client.chat.completions.create({ ...requestParams, stream: false }, { signal });
                 this.reportUsage(completion.usage);
                 const finishReason = completion.choices[0]?.finish_reason;
-                this.reportFinish(finishReason);
+                this.reportFinish(finishReason, onFinish);
                 const content = completion.choices[0]?.message?.content || '';
                 if (content) onToken(content);
                 else if (finishReason === 'length') throw tokenLimitError();
@@ -660,7 +666,7 @@ export class OpenAIService {
             let fullResponse = '';
             let finishReason: string | undefined;
 
-            for await (const chunk of this.readStream(stream, signal)) {
+            for await (const chunk of this.readStream(stream, signal, onFinish)) {
                 this.reportUsage(chunk.usage);
                 const delta = chunk.choices?.[0]?.delta;
                 finishReason = chunk.choices?.[0]?.finish_reason ?? finishReason;

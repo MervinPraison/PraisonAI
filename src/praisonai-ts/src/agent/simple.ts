@@ -1,3 +1,4 @@
+import { stopReasonFor } from './finish-reason';
 import { isSchemaObject, toJsonSchema as convertSchema, toToolParameters } from '../schema/to-json-schema';
 import { OpenAIService } from '../llm/openai';
 import { timerDelay } from '../utils/timers';
@@ -141,7 +142,15 @@ export function writeTokenToStdout(token: string): void {
  * `Agent.last_stop_reason`. Lets callers distinguish a completed run from a
  * truncated one instead of both looking identical.
  */
-export type StopReason = 'completed' | 'max_steps' | 'cancelled' | 'error';
+export type StopReason =
+  | 'completed'
+  | 'max_steps'
+  | 'cancelled'
+  | 'error'
+  /** The model's token limit cut the answer; the text is what there was. */
+  | 'length_truncated'
+  /** The provider withheld all or part of the answer. */
+  | 'content_filtered';
 
 /**
  * A single conversation message, as stored on the Agent.
@@ -589,6 +598,7 @@ const TERMINAL_CHAT_ERROR_NAMES = new Set([
   'AbortError',
   'BudgetExceededError',
   'InterruptedError',
+  'ModelRequestBlocked',
   'ToolExecutionError',
 ]);
 
@@ -1294,6 +1304,8 @@ export class Agent {
       apiKey: this._apiKey,
       baseURL: this._baseURL,
       fetch: this._fetch,
+      // Each turn reads the finish reason of its own calls (`lastStopReason`).
+      onFinish: () => {},
       ...(budget ? { onUsage: (usage: unknown) => budget.add(modelId, usage) } : {}),
     });
     // Usage arrives through onUsage; the proxy only refuses and settles.
@@ -1540,6 +1552,7 @@ export class Agent {
       sourceAgent: this as Agent,
       handoffChain: turn?.scope?.handoffChain ?? ambientHandoffChain(),
       signal,
+      madeByModel: true,
     };
     if (!h.shouldTrigger(context)) {
       return `Handoff to ${h.targetAgent.name} was not triggered: its condition returned false.`;
@@ -3293,6 +3306,9 @@ export class Agent {
       // Reset per run; set to a terminal value before returning/throwing so
       // callers can tell a completed run from a truncated one.
       this.lastStopReason = turn.stopReason = null;
+      // The provider's finish reason for the latest model call of this turn.
+      let finishReason: string | undefined;
+      const onFinish = (reason: string) => { finishReason = reason; };
       
       // Use AI SDK backend for non-OpenAI providers
       if (this._useAISDKBackend) {
@@ -3339,6 +3355,7 @@ export class Agent {
               let streamedText = '';
               const streamedCalls: any[] = [];
               for await (const chunk of stream) {
+                if (chunk.finishReason) finishReason = chunk.finishReason;
                 if (chunk.text) {
                   emitToken(chunk.text);
                   streamedText += chunk.text;
@@ -3349,13 +3366,15 @@ export class Agent {
               }
               result = { text: streamedText, toolCalls: streamedCalls.length > 0 ? streamedCalls : undefined };
             } else {
-              result = await backend.generateText({
+              const reply = await backend.generateText({
                 messages,
                 temperature,
                 tools: toolDefinitions,
                 toolChoice: toolChoice ?? 'auto',
                 signal: abortSignal,
               });
+              finishReason = reply.finishReason;
+              result = reply;
             }
 
             messages.push({
@@ -3419,6 +3438,7 @@ export class Agent {
           
           let accumulated = '';
           for await (const chunk of stream) {
+            if (chunk.finishReason) finishReason = chunk.finishReason;
             if (chunk.text) {
               emitToken(chunk.text);
               accumulated += chunk.text;
@@ -3432,6 +3452,7 @@ export class Agent {
             temperature,
             signal: abortSignal
           });
+          finishReason = result.finishReason;
           finalResponse = result.text;
         }
       } else if (tools) {
@@ -3512,10 +3533,12 @@ export class Agent {
               messages, temperature, undefined, undefined, this.getResponseFormat(outputSchema), abortSignal
             );
             finalResponse = finalResp.content || response.content || '';
+            finishReason = finalResp.finishReason;
             continueConversation = false;
           } else {
             // No tool calls, we have our final response
             finalResponse = response.content || '';
+            finishReason = response.finishReason;
             continueConversation = false;
           }
         }
@@ -3539,7 +3562,8 @@ export class Agent {
           (token: string) => {
             emitToken(token);
           },
-          abortSignal
+          abortSignal,
+          onFinish
         );
       } else if (outputSchema) {
         // Structured output (no tools): go through generateChat so the full
@@ -3556,6 +3580,7 @@ export class Agent {
           abortSignal
         );
         finalResponse = response.content || '';
+        finishReason = response.finishReason;
       } else if (history.length > 0 || Array.isArray(turn.promptContent) || turn.transcript.corrected) {
         // Prior conversation history exists (e.g. restored via setHistory).
         // A multimodal prompt lands here too: generateText takes a single
@@ -3573,6 +3598,7 @@ export class Agent {
           abortSignal
         );
         finalResponse = response.content || '';
+        finishReason = response.finishReason;
       } else {
         // Use regular text generation without streaming
         const response = await this.llmService.generateText(
@@ -3585,13 +3611,14 @@ export class Agent {
           undefined,
           undefined,
           this.getResponseFormat(outputSchema),
-          abortSignal
+          abortSignal,
+          onFinish
         );
         finalResponse = response;
       }
 
       // A run that reaches here finished normally (max_steps throws earlier).
-      this.lastStopReason = turn.stopReason ??= 'completed';
+      this.lastStopReason = turn.stopReason ??= stopReasonFor(finishReason, finalResponse);
       return finalResponse;
     } catch (error) {
       // Preserve a more specific reason (e.g. 'max_steps') if already set.

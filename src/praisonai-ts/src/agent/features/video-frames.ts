@@ -8,6 +8,7 @@ import { execFile } from 'child_process';
 import { promises as fs } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { buildChildEnv } from '../../utils/child-env';
 
 export interface VideoFrame {
   /** Seconds from the start of the video. */
@@ -32,7 +33,7 @@ function ffmpeg(args: string[], timeoutMs: number, allowFailure = false): Promis
     execFile(
       'ffmpeg',
       ['-hide_banner', '-nostdin', ...args],
-      { env: process.env, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 },
+      { env: buildChildEnv({ http_proxy: process.env.http_proxy, no_proxy: process.env.no_proxy }), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 },
       (error: any, _stdout, stderr) => {
         if (!error || (allowFailure && typeof error.code === 'number')) return resolve(stderr);
         if (error.code === 'ENOENT') {

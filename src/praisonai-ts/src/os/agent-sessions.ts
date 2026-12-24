@@ -17,69 +17,11 @@
  */
 import { Memory } from '../memory/memory';
 import { Logger } from '../utils/logger';
-import { randomUUID } from '../utils/uuid';
+import { forkAgent, isSdkAgent, prepareAgent } from '../agent/fork';
 
 export interface ChatAgent {
     name?: string;
     chat: (message: string) => Promise<string>;
-}
-
-/** Agent set-up that runs once on the template, so copies start ready. */
-const PREPARE_STEPS = [
-    'ensureAuthCredentials',
-    'ensureSkillsPrompt',
-    'ensureWebTool',
-    'ensureToolsetTools',
-    'ensureKnowledgeLoaded',
-    'ensureLearnManager',
-];
-
-/** Helpers that record the conversation and so need a copy per session. */
-const PER_SESSION_HELPERS = ['memory', 'contextManager', '_doomLoop'];
-
-/** Results of the last turn, meaningless on a new copy. */
-const LAST_TURN_FIELDS = ['_lastResult', 'lastPlan', 'lastStopReason', '_taskContext'];
-
-function isSdkAgent(agent: any): boolean {
-    return typeof agent?.getHistory === 'function' && typeof agent?.setHistory === 'function';
-}
-
-/** Same class and field values, with its own arrays, maps, sets and plain records. */
-function copyInstance<T extends object>(source: T): T {
-    const copy = Object.create(Object.getPrototypeOf(source), Object.getOwnPropertyDescriptors(source));
-    for (const key of Object.keys(copy)) {
-        const value = copy[key];
-        if (Array.isArray(value)) copy[key] = [...value];
-        else if (value instanceof Map) copy[key] = new Map(value);
-        else if (value instanceof Set) copy[key] = new Set(value);
-        else if (value && Object.getPrototypeOf(value) === Object.prototype) copy[key] = { ...value };
-    }
-    return copy;
-}
-
-/** A copy of an SDK Agent with an empty conversation, bound to `sessionId` when given. */
-function forkAgent(template: any, sessionId?: string): any {
-    const fork = copyInstance(template) as any;
-    for (const key of PER_SESSION_HELPERS) {
-        const helper = fork[key];
-        if (helper && (key !== 'memory' || helper instanceof Memory)) fork[key] = copyInstance(helper);
-    }
-    for (const key of LAST_TURN_FIELDS) if (key in fork) fork[key] = null;
-    fork.setHistory([]);
-    fork.sessionId = sessionId ?? randomUUID();
-    // A bound session loads its saved messages on the first turn; a one-off has none.
-    fork.dbInitialized = sessionId === undefined;
-
-    // Handoff tools are bound to the agent that registered them.
-    if (typeof fork.executeHandoff === 'function') {
-        for (const handoff of fork.handoffs ?? []) {
-            fork.registerToolFunction(
-                handoff.getToolDefinition().name,
-                (...args: unknown[]) => fork.executeHandoff(handoff, ...args),
-            );
-        }
-    }
-    return fork;
 }
 
 interface SessionEntry {
@@ -168,8 +110,6 @@ export class AgentSessions {
                 'Use `memory: true` for memory that stays within one session.',
             );
         }
-        for (const step of PREPARE_STEPS) {
-            if (typeof template[step] === 'function') await template[step]();
-        }
+        await prepareAgent(template);
     }
 }

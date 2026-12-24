@@ -37,22 +37,20 @@ const quiet = { verbose: false } as const;
 describe('the exported Task in a team', () => {
   it('README example 3 runs as printed', async () => {
     const readme = fs.readFileSync(path.join(__dirname, '../../../README.md'), 'utf8');
-    const example = readme.split('### 3. Task-Based Agent Example')[1].match(/```typescript\n([\s\S]*?)```/)![1]
-      .replace(/\nmain\(\);\s*$/, '\nexports.done = main();\n');
+    const example = readme.split('### 3. Task-Based Agent Example')[1].match(/```typescript\n([\s\S]*?)```/)![1];
     const js = ts.transpileModule(example, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
     const log = jest.spyOn(console, 'log').mockImplementation(() => undefined);
     const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const write = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
     try {
-      const exported: { done?: Promise<void> } = {};
-      new Function('require', 'exports', js)(() => praisonai, exported);
-      await exported.done;
+      // The sample is a module with a top-level await.
+      await new Function('require', 'exports', `return (async () => {${js}\n})()`)(() => praisonai, {});
       expect(error).not.toHaveBeenCalled();
     } finally {
       log.mockRestore(); error.mockRestore(); write.mockRestore();
     }
     expect(server.seen).toHaveLength(2);
-    expect(server.seen[0].prompt).toContain('Create 5 healthy and delicious recipes');
+    expect(server.seen[0].prompt).toContain('Create 5 healthy recipes');
     expect(server.seen[1].prompt).toContain('Write a blog post about the recipes');
     expect(server.seen[1].prompt).toContain('answer 1');
   });

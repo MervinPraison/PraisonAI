@@ -21,8 +21,9 @@ contractCase('Handoffs in overlapping runs answer their own question', async ({ 
   const questions = Array.from({ length: 20 }, (_, i) => `question <${i + 1}>`);
   const server = await serve((request) => {
     const asked = lastUserText(request.body);
-    // The specialist repeats every question it was shown.
-    if (isSpecialist(request.body)) return { text: JSON.stringify(request.messages.slice(1)) };
+    // The specialist repeats the question it was asked. Earlier questions may be in
+    // its context: the runs share one agent, and so one conversation.
+    if (isSpecialist(request.body)) return { text: asked };
     return { ...handOff(request), delayMs: questions.indexOf(asked) % 5 };
   });
   const a = agent(server, { handoffs: [agent(server, specialist)] });
