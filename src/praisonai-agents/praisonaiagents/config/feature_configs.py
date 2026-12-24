@@ -426,6 +426,11 @@ class KnowledgeConfig:
     # Supports: {"provider": "qdrant", "url": "...", ...}
     vector_store: Optional[Dict[str, Any]] = None
     
+    # Opt-in per-agent partition for knowledge reads and writes.
+    # None (default) scopes knowledge by tenant (user_id) so shared and
+    # persistent knowledge bases stay readable across restarts and agents.
+    agent_id: Optional[str] = None
+    
     # Full config dict (for advanced use)
     config: Optional[Dict[str, Any]] = None
     

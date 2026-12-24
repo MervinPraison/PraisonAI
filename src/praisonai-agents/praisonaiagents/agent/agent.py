@@ -1886,6 +1886,13 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         self._hooks_config = _hooks_config
         self._skills_config = _skills_config
         self._knowledge_config = _knowledge_config
+        self._knowledge_agent_id = (
+            getattr(_knowledge_config, "agent_id", None)
+            if _knowledge_config is not None
+            else None
+        )
+        if self._knowledge_agent_id is None and isinstance(retrieval_config, dict):
+            self._knowledge_agent_id = retrieval_config.get("agent_id")
         self._planning_config = _planning_config
         self._reflection_config = _reflection_config
         self._web_config = _web_config
@@ -5690,9 +5697,10 @@ Summary:"""
             return "", None
         
         # Use RAG pipeline for token-aware context building (DRY - single path)
+        scope = Agent._knowledge_scope(self)
         if use_rag and self.rag:
             try:
-                context_pack = self.rag.retrieve(query, user_id=self.user_id, agent_id=self.agent_id)
+                context_pack = self.rag.retrieve(query, **scope)
                 return context_pack.context, context_pack.citations
             except Exception as e:
                 logger.warning(f"RAG retrieve failed, falling back to basic retrieval: {e}")
@@ -5701,7 +5709,7 @@ Summary:"""
         try:
             from praisonaiagents.rag.context import build_context
             
-            search_results = self.knowledge.search(query, agent_id=self.agent_id)
+            search_results = self.knowledge.search(query, **scope)
             if not search_results:
                 return "", None
             
@@ -5741,7 +5749,7 @@ Summary:"""
             
         except ImportError:
             # Fallback to simple concatenation if RAG context module not available
-            search_results = self.knowledge.search(query, agent_id=self.agent_id)
+            search_results = self.knowledge.search(query, **scope)
             if not search_results:
                 return "", None
             
@@ -5789,8 +5797,8 @@ Summary:"""
         if not self.rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
-        kwargs.setdefault('user_id', self.user_id)
-        kwargs.setdefault('agent_id', self.agent_id)
+        for _k, _v in Agent._knowledge_scope(self).items():
+            kwargs.setdefault(_k, _v)
         
         return self.rag.retrieve(query, **kwargs)
     
@@ -5825,8 +5833,8 @@ Summary:"""
         if not self.rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
-        kwargs.setdefault('user_id', self.user_id)
-        kwargs.setdefault('agent_id', self.agent_id)
+        for _k, _v in Agent._knowledge_scope(self).items():
+            kwargs.setdefault(_k, _v)
         
         return self.rag.query(question, **kwargs)
     
@@ -5861,8 +5869,8 @@ Summary:"""
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
         # Pass agent context
-        kwargs.setdefault('user_id', self.user_id)
-        kwargs.setdefault('agent_id', self.agent_id)
+        for _k, _v in Agent._knowledge_scope(self).items():
+            kwargs.setdefault(_k, _v)
         
         return self.rag.query(question, **kwargs)
     
@@ -5922,12 +5930,80 @@ Answer:"""
         
         return response
     
+    def _knowledge_scope(self) -> Dict[str, Any]:
+        """Return tenant/partition kwargs for knowledge reads and writes.
+
+        Knowledge is scoped by tenant (``user_id``) by default so shared or
+        persistent stores stay readable across restarts and agents. Set
+        ``KnowledgeConfig(agent_id=...)`` to opt into per-agent partitioning.
+        """
+        scope: Dict[str, Any] = {"user_id": self.user_id}
+        kid = getattr(self, "_knowledge_agent_id", None)
+        if kid:
+            scope["agent_id"] = kid
+        return scope
+
+    @staticmethod
+    def _knowledge_source_hash(knowledge_item: Any) -> Optional[str]:
+        """Compute a deterministic content hash for a knowledge source."""
+        import hashlib
+
+        if not isinstance(knowledge_item, str):
+            return None
+        if os.path.isfile(knowledge_item):
+            h = hashlib.sha256()
+            h.update(os.path.abspath(knowledge_item).encode("utf-8"))
+            h.update(b"\0")
+            try:
+                with open(knowledge_item, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        h.update(chunk)
+                return h.hexdigest()
+            except OSError:
+                return None
+        if os.path.isdir(knowledge_item):
+            h = hashlib.sha256()
+            root = os.path.abspath(knowledge_item)
+            h.update(root.encode("utf-8"))
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames.sort()
+                for fname in sorted(filenames):
+                    fpath = os.path.join(dirpath, fname)
+                    rel = os.path.relpath(fpath, root)
+                    try:
+                        st = os.stat(fpath)
+                        h.update(f"\0{rel}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
+                    except OSError:
+                        continue
+            return h.hexdigest()
+        return hashlib.sha256(knowledge_item.encode("utf-8")).hexdigest()
+
+    def _is_knowledge_source_indexed(self, source_hash: Optional[str], scope: Dict[str, Any]) -> bool:
+        """Return True if ``source_hash`` already has entries in ``scope``."""
+        if not source_hash or not self.knowledge:
+            return False
+        try:
+            existing = self.knowledge.search("", filters={"source_hash": source_hash}, **scope)
+        except Exception:
+            return False
+        if not existing:
+            return False
+        items = getattr(existing, "results", None)
+        if items is None and isinstance(existing, dict):
+            items = existing.get("results")
+        return bool(items)
+
     def _process_knowledge(self, knowledge_item):
         """Process and store knowledge from a file path, URL, or string."""
         try:
+            scope = Agent._knowledge_scope(self)
             if os.path.exists(knowledge_item):
                 # It's a file path
-                self.knowledge.add(knowledge_item, user_id=self.user_id, agent_id=self.agent_id)
+                source_hash = self._knowledge_source_hash(knowledge_item)
+                if self._is_knowledge_source_indexed(source_hash, scope):
+                    return
+                metadata = {"source_hash": source_hash} if source_hash else None
+                self.knowledge.add(knowledge_item, metadata=metadata, **scope)
             elif knowledge_item.startswith("http://") or knowledge_item.startswith("https://"):
                 # It's a URL. URL knowledge ingestion is not yet implemented in the
                 # core SDK, so warn instead of silently dropping the source. Log only
@@ -5944,7 +6020,11 @@ Answer:"""
                 )
             else:
                 # It's a string content
-                self.knowledge.store(knowledge_item, user_id=self.user_id, agent_id=self.agent_id)
+                source_hash = self._knowledge_source_hash(knowledge_item)
+                if self._is_knowledge_source_indexed(source_hash, scope):
+                    return
+                metadata = {"source_hash": source_hash} if source_hash else None
+                self.knowledge.store(knowledge_item, metadata=metadata, **scope)
         except Exception as e:
             logger.error(f"Error processing knowledge item: {knowledge_item}, error: {e}")
 
