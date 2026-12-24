@@ -178,3 +178,16 @@ def test_judge_image_description_is_not_spent_on_reasoning(monkeypatch, model, e
     sent = complete.call_args.kwargs
     limits = ("max_tokens", "max_completion_tokens", "reasoning_effort", "temperature")
     assert {k: sent[k] for k in limits if k in sent} == expected
+
+
+def test_core_llm_options_only_turn_reasoning_off_on_openai(monkeypatch):
+    from praisonai.capabilities._openai_params import core_llm_options
+
+    for name in ("OPENAI_API_BASE", "OPENAI_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    assert core_llm_options("gpt-6-luna") == ("openai/gpt-6-luna", {"reasoning_effort": "none"})
+    assert core_llm_options("gpt-4o-mini") == ("gpt-4o-mini", {})
+
+    monkeypatch.setattr(litellm, "api_base", "http://localhost:8000/v1")
+    assert core_llm_options("gpt-6-luna") == ("openai/gpt-6-luna", {})

@@ -29,7 +29,7 @@ def _complete(
 ) -> str:
     """Run a non-streaming completion through the core LLM client."""
     from praisonaiagents.llm import LLM
-    from praisonai.capabilities._openai_params import is_openai_luna, prepare_chat_options
+    from praisonai.capabilities._openai_params import core_llm_options, prepare_chat_options
 
     configure = getattr(LLM, "_ensure_configured", None)
     if configure is None:
@@ -45,9 +45,8 @@ def _complete(
         return response.choices[0].message.content or ""
 
     configure(keep_callbacks=True)
+    model, options = core_llm_options(model)
     llm = LLM(model=model, max_tokens=max_tokens)
-    # Luna's hidden reasoning is paid from max_tokens and can leave no answer.
-    options = {"reasoning_effort": "none"} if is_openai_luna(model) else {}
     return llm.response(
         prompt, temperature=temperature, stream=False, verbose=False, **options,
     ) or ""

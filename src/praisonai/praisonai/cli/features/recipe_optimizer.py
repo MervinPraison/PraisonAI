@@ -171,7 +171,7 @@ SPECIALIZED AGENT TYPES
 
 ## VideoAgent - Video Generation
 - Use `agent: VideoAgent` in agent definition
-- llm: openai/sora-2 or gemini/veo-3.1-generate-preview
+- llm: gemini/veo-3.1-generate-preview (needs GEMINI_API_KEY)
 
 ## OCRAgent - Text Extraction from Documents
 - Use `agent: OCRAgent` in agent definition
@@ -240,10 +240,12 @@ class RecipeOptimizer:
     def _complete(self, prompt: str, temperature: float, max_tokens: int) -> str:
         """Generate text through the core LLM client (routing, retry, error mapping)."""
         from praisonaiagents.llm import LLM
+        from praisonai.capabilities._openai_params import core_llm_options
 
-        llm = LLM(model=self.model, max_tokens=max_tokens)
+        model, options = core_llm_options(self.model)
+        llm = LLM(model=model, max_tokens=max_tokens)
         return llm.response(
-            prompt, temperature=temperature, stream=False, verbose=False,
+            prompt, temperature=temperature, stream=False, verbose=False, **options,
         )
 
     def should_continue(self, report: Any, iteration: int) -> bool:

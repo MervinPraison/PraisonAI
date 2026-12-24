@@ -269,7 +269,7 @@ class TestVisionAgentRequest:
         from praisonaiagents.agent.vision_agent import VisionAgent
         monkeypatch.delenv("PRAISONAI_VISION_MODEL", raising=False)
         assert self._send(VisionAgent(verbose=False), method) == {
-            "model": "gpt-6-luna",
+            "model": "openai/gpt-6-luna",
             "max_completion_tokens": 4096,
             "reasoning_effort": "none",
             "allowed_openai_params": ["reasoning_effort"],

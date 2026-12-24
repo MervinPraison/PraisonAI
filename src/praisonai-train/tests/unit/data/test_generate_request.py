@@ -24,3 +24,7 @@ def test_luna_does_not_spend_the_limit_on_reasoning(name):
 ])
 def test_other_targets_keep_their_request(cfg):
     assert set(_body(**cfg)) <= {"messages", "max_completion_tokens", "response_format", "model"}
+
+
+def test_a_configured_effort_is_kept():
+    assert _body(deployment="gpt-6-luna", reasoning_effort="high")["reasoning_effort"] == "high"

@@ -45,6 +45,8 @@ def test_classifier_string_false_is_a_denial(monkeypatch):
 
 @pytest.mark.parametrize(("model", "expected"), [
     ("gpt-6-luna", {"temperature": 0, "max_completion_tokens": 300, "reasoning_effort": "none"}),
+    ("gpt-5.4", {"max_completion_tokens": 4000}),
+    ("openai/gpt-6.2-sol", {"max_completion_tokens": 4000}),
     ("gpt-4o-mini", {"temperature": 0, "max_tokens": 300}),
     ("my-local-model", {"temperature": 0, "max_tokens": 300}),
 ])

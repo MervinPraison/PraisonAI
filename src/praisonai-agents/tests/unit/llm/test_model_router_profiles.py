@@ -85,3 +85,7 @@ def test_named_retiring_models_are_still_used():
     assert listed._select_model_for_task(task) == "gpt-4o"
     unlisted = RouterAgent(model_router=router, instructions="x", api_key="k", rules=False)
     assert unlisted._select_model_for_task(task) == "gpt-6-luna"
+    named_primary = RouterAgent(
+        primary_model="gpt-4o", model_router=router, instructions="x", api_key="k", rules=False
+    )
+    assert named_primary._select_model_for_task(task) == "gpt-4o"

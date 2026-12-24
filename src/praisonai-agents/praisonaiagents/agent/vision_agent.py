@@ -84,7 +84,8 @@ class VisionAgent(_MediaAgentHelpers):
         ```
     """
     
-    DEFAULT_MODEL = "gpt-6-luna"
+    # The prefix lets LiteLLM releases whose bundled map predates the model route it.
+    DEFAULT_MODEL = "openai/gpt-6-luna"
     
     def __init__(
         self,

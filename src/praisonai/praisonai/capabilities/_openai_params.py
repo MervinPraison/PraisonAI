@@ -6,7 +6,8 @@ endpoint, keeps the parameters it was given.
 """
 
 import os
-from typing import Any, Dict
+import sys
+from typing import Any, Dict, Tuple
 from urllib.parse import urlsplit
 
 _LUNA = "gpt-6-luna"
@@ -25,6 +26,7 @@ def _is_openai_endpoint(options: Dict[str, Any]) -> bool:
     base = (
         options.get("api_base")
         or options.get("base_url")
+        or getattr(sys.modules.get("litellm"), "api_base", None)
         or os.environ.get("OPENAI_BASE_URL")
         or os.environ.get("OPENAI_API_BASE")
     )
@@ -37,6 +39,17 @@ def _with_luna_route(options: Dict[str, Any]) -> Dict[str, Any]:
     if options.get("custom_llm_provider") is None:
         return {**options, "model": _LUNA_ROUTE}
     return dict(options)
+
+
+def core_llm_options(model: str) -> Tuple[str, Dict[str, Any]]:
+    """Model id and request options for a short answer through the core ``LLM``.
+
+    The prefix lets LiteLLM releases whose bundled map predates the model route
+    it. Reasoning is off on OpenAI because the output limit would pay for it.
+    """
+    if not is_openai_luna(model):
+        return model, {}
+    return _LUNA_ROUTE, {"reasoning_effort": "none"} if _is_openai_endpoint({}) else {}
 
 
 def _is_luna_request(options: Dict[str, Any]) -> bool:
