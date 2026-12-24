@@ -7,7 +7,7 @@
  */
 import { Memory } from '../memory/memory';
 import { randomUUID } from '../utils/uuid';
-import { registerScopedAgent } from './run-scope';
+import { registerScopedAgent, shareTurnSeed } from './run-scope';
 
 /** Agent set-up that runs once on the template, so copies start ready. */
 const PREPARE_STEPS = [
@@ -54,8 +54,10 @@ export function forkAgent(template: any, sessionId?: string): any {
     fork.sessionId = sessionId ?? randomUUID();
     // A bound session loads its saved messages on the first turn; a one-off has none.
     fork.dbInitialized = sessionId === undefined;
+    fork._dbRestore = undefined;
 
     registerScopedAgent(fork);
+    shareTurnSeed(fork, template);
     return fork;
 }
 

@@ -2203,7 +2203,8 @@ export class Agent {
     try {
       // Restore previous messages from DB
       const history = await this.dbAdapter.getMessages(this.sessionId, this.historyLimit);
-      if (history.length > 0) {
+      // dbInitialized: setHistory() was called while the rows were being read.
+      if (history.length > 0 && !this.dbInitialized) {
         this.messages = history.map(m => ({
           role: m.role,
           content: m.content
@@ -4026,6 +4027,8 @@ export class Agent {
     }
 
     this.messages = restored;
+    // The history given here is the conversation: a later restore must not replace it.
+    this.dbInitialized = true;
     // Replacing the conversation invalidates any cached answers keyed by prompt
     // alone: a repeat prompt must be re-evaluated against the restored history,
     // not served the previous conversation's response.

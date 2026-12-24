@@ -102,6 +102,15 @@ describe('conversation memory', () => {
     expect(a.getHistory()).toHaveLength(5);
   });
 
+  it.each(['start', 'chat'] as const)('%s() continues the history given to setHistory, not the saved one', async (method) => {
+    const db = new SqliteDbAdapter({ filename: ':memory:' });
+    await db.saveMessage({ id: '1', sessionId: 's', role: 'user', content: 'old', createdAt: 1 });
+    const a = agent({ db, sessionId: 's' });
+    a.setHistory([{ role: 'user', content: 'mine' }, { role: 'assistant', content: 'yes' }]);
+    await a[method]('x');
+    expect(talk(server.requests[0])).toEqual(['user: mine', 'assistant: yes', 'user: x']);
+  });
+
   describe('work that is not a conversation', () => {
     it('a team member does not carry one task into the next, or one run into the next', async () => {
       const member = agent();
