@@ -824,28 +824,65 @@ def maybe_auto_title_session(
     if not user_msg or not assistant_msg:
         return None
 
-    if background:
-        from ..utils.detached import spawn_detached_python
+    model = metadata.get("model")
+    primary_model = model if isinstance(model, str) and model else None
 
-        if spawn_detached_python(
-            "from praisonai_code.cli.state.project_sessions import "
-            "maybe_auto_title_session as title; title(sys.argv[1], sys.argv[2] or None)",
-            session_id,
-            project_path or "",
-        ):
-            return None
+    if background and _title_in_background(store, session_id, primary_model):
+        return None
+    return _generate_and_save_title(
+        store, session_id, user_msg, assistant_msg, primary_model
+    )
 
+
+def _title_in_background(store, session_id: str, primary_model: Optional[str]) -> bool:
+    """Title the session from a detached process; False when none was started.
+
+    The run's working directory can be a temporary worktree that is removed on
+    exit. So whatever depends on it, the store and the project's configured
+    small model, is resolved here and the process runs in the session folder.
+    """
+    from ..utils.detached import spawn_detached_python
+
+    try:
+        session_dir = os.path.abspath(store.session_dir)
+        from praisonaiagents.config.loader import get_small_model
+
+        llm_model = get_small_model(primary_model=primary_model)
+    except Exception:
+        return False
+    return spawn_detached_python(
+        "from praisonai_code.cli.state.project_sessions import "
+        "_title_saved_session as title; title(*sys.argv[1:])",
+        session_dir,
+        session_id,
+        llm_model or "",
+        cwd=session_dir,
+    )
+
+
+def _title_saved_session(session_dir: str, session_id: str, llm_model: str) -> None:
+    """Entry point of the background process."""
+    from praisonaiagents.session.store import DefaultSessionStore
+
+    store = DefaultSessionStore(session_dir=session_dir)
+    user_msg, assistant_msg = _first_exchange(store.get_chat_history(session_id))
+    if user_msg and assistant_msg:
+        _generate_and_save_title(
+            store, session_id, user_msg, assistant_msg, llm_model=llm_model or None
+        )
+
+
+def _generate_and_save_title(
+    store, session_id: str, user_msg: str, assistant_msg: str,
+    primary_model: Optional[str] = None, llm_model: Optional[str] = None,
+) -> Optional[str]:
+    """Ask the model for a title and save it unless one landed meanwhile."""
     try:
         from praisonaiagents.session.title import generate_title_async
 
-        primary_model = None
-        model = metadata.get("model")
-        if isinstance(model, str) and model:
-            primary_model = model
-
         async def _run() -> str:
             return await generate_title_async(
-                user_msg, assistant_msg, primary_model=primary_model
+                user_msg, assistant_msg, llm_model=llm_model, primary_model=primary_model
             )
 
         try:

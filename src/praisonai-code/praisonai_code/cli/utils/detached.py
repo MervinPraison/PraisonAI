@@ -3,18 +3,19 @@
 import os
 import subprocess
 import sys
+from typing import Optional
 
 # ``python -c`` puts the working directory first on sys.path, where a user's
 # own ``json.py`` would shadow the standard library.
 _DROP_CWD = "import sys; sys.path[:1] == [''] and sys.path.pop(0); "
 
 
-def spawn_detached_python(code: str, *args: str) -> bool:
+def spawn_detached_python(code: str, *args: str, cwd: Optional[str] = None) -> bool:
     """Start ``code`` in a detached Python process and return without waiting.
 
     ``sys`` is already imported for ``code``, and ``args`` arrive in
-    ``sys.argv[1:]``. The process inherits the environment and working
-    directory and has no terminal. Returns ``False`` when it could not start.
+    ``sys.argv[1:]``. The process has no terminal, inherits the
+    environment, and runs in ``cwd`` (default: the current directory). Returns ``False`` when it could not start.
     """
     if not sys.executable or getattr(sys, "frozen", False):
         return False
@@ -28,6 +29,7 @@ def spawn_detached_python(code: str, *args: str) -> bool:
     try:
         subprocess.Popen(
             [sys.executable, "-c", _DROP_CWD + code, *args],
+            cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

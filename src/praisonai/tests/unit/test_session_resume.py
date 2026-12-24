@@ -199,7 +199,12 @@ def test_accumulate_keeps_the_cost_the_provider_reported(temp_project_store, res
 
 
 def test_accumulate_keeps_earlier_flat_totals(temp_project_store, reset_collector):
-    """Flat totals larger than this run come from earlier use and are kept."""
+    """Flat totals larger than this run come from earlier use and are kept.
+
+    Smaller ones cannot be told apart from the agent's own save and are not
+    added; that is a known limit, not a goal.
+    """
+    from praisonai.cli.features.cost_tracker import get_pricing
     from praisonai.cli.state.project_sessions import accumulate_session_usage
 
     temp_project_store.add_user_message("u5", "hi")
@@ -208,7 +213,8 @@ def test_accumulate_keeps_earlier_flat_totals(temp_project_store, reset_collecto
     _track(100, 200)
     usage = accumulate_session_usage("u5", model="gpt-4o-mini")
     assert usage["total_tokens"] == 5300
-    assert usage["cost"] > 0.5
+    price = get_pricing("gpt-4o-mini").calculate_cost(100, 200)
+    assert usage["cost"] == pytest.approx(0.5 + price, abs=2e-6)
 
 
 def test_rehydrate_restores_usage(temp_project_store, reset_collector):

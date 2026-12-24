@@ -191,12 +191,15 @@ def test_background_title_does_not_wait_for_the_model(project, monkeypatch):
     monkeypatch.setattr(title_mod, "generate_title_async", _fake)
     monkeypatch.setattr(
         detached, "spawn_detached_python",
-        lambda code, *args: spawned.append(args) or True,
+        lambda code, *args, **kwargs: spawned.append((args, kwargs)) or True,
     )
 
-    _store("sess-bg", ["hi", "hello"])
+    store = _store("sess-bg", ["hi", "hello"])
+    store.update_session_metadata("sess-bg", model="gpt-6-luna")
     assert project_sessions.maybe_auto_title_session("sess-bg", background=True) is None
-    assert spawned == [("sess-bg", "")]
+    assert spawned == [
+        ((store.session_dir, "sess-bg", "gpt-6-luna"), {"cwd": store.session_dir})
+    ]
 
     # Nothing is started for a session that already has a title.
     project_sessions.get_project_session_store().rename_session("sess-bg", "Mine")
@@ -213,7 +216,7 @@ def test_background_title_runs_here_when_no_process_can_start(project, monkeypat
         return "A Title"
 
     monkeypatch.setattr(title_mod, "generate_title_async", _fake)
-    monkeypatch.setattr(detached, "spawn_detached_python", lambda *a: False)
+    monkeypatch.setattr(detached, "spawn_detached_python", lambda *a, **k: False)
 
     _store("sess-nospawn", ["hi", "hello"])
     assert project_sessions.maybe_auto_title_session("sess-nospawn", background=True) == "A Title"
@@ -250,3 +253,30 @@ def test_detached_python_ignores_modules_in_the_working_directory(tmp_path, monk
     while time.monotonic() < deadline and not (done.exists() and done.read_text()):
         time.sleep(0.02)
     assert done.read_text() == '["a b"]'
+
+
+def test_background_title_survives_a_removed_working_directory(project, monkeypatch):
+    """``--worktree`` deletes the run's folder, often before the process starts."""
+    from praisonai_code.cli.state import project_sessions
+    from praisonai_code.cli.utils import detached
+    import praisonaiagents.session.title as title_mod
+
+    async def _fake(*a, **k):
+        return "Kept Title"
+
+    monkeypatch.setattr(title_mod, "generate_title_async", _fake)
+    call = {}
+    monkeypatch.setattr(
+        detached, "spawn_detached_python",
+        lambda code, *args, cwd: call.update(args=args, cwd=cwd) or True,
+    )
+    worktree = project / "worktree"
+    worktree.mkdir()
+    monkeypatch.chdir(worktree)
+    store = _store("sess-wt", ["hi", "hello"])
+    project_sessions.maybe_auto_title_session("sess-wt", background=True)
+
+    monkeypatch.chdir(call["cwd"])
+    worktree.rmdir()
+    project_sessions._title_saved_session(*call["args"])
+    assert store.get_session("sess-wt").metadata["title"] == "Kept Title"
