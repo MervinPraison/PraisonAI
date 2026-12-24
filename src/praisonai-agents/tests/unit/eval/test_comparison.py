@@ -165,6 +165,24 @@ class TestComparisonParsing:
         assert _judge("Overall Winner: Output A", names=names)["winner"] == "agent_a"
         assert _judge("Overall Winner: Both", names=names)["winner"] == "tie"
 
+    @pytest.mark.parametrize("names, text, expected", [
+        (("Both Labs", "Output A Research"), "Output A Research (higher accuracy)", "agent_b"),
+        (("gpt-4", "gpt-4 - pro"), "gpt-4 - pro: clearer", "agent_b"),
+        (("gpt", "gpt-4"), "gpt - shorter", "agent_a"),
+        (("_agent_b", "detailed"), "_agent_b", "agent_a"),
+        (("concise", "detailed"), "_detailed_", "agent_b"),
+        (("Tie", "detailed"), "Tie", "tie"),
+        (("concise", "detailed"), "A, not both", "agent_a"),
+        (("concise", "detailed"), "Agent B - not a tie", "agent_b"),
+        (("concise", "detailed"), "_Output B_", "agent_b"),
+    ])
+    def test_winner_with_names_and_remarks(self, names, text, expected):
+        assert _judge(f"Overall Winner: {text}", names=names)["winner"] == expected
+
+    def test_missing_score_falls_back_to_the_middle(self):
+        result = _judge("Criterion: accuracy\nOutput A Score: 9")
+        assert result["scores"]["accuracy"] == {"concise": 9.0, "detailed": 5.0}
+
 
 class TestComparisonEval:
     """Test the ComparisonEval class."""

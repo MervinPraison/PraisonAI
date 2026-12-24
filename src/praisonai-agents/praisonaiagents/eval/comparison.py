@@ -43,6 +43,7 @@ _FIELD_RE = re.compile(
     re.IGNORECASE,
 )
 _TIE_RE = re.compile(r"\b(?:tie|tied|both)\b", re.IGNORECASE)
+_NOT_TIE_RE = re.compile(r"\bnot\s+(?:a\s+)?(?:tie|tied|both)\b", re.IGNORECASE)
 # "A", "Output A", "agent_a", "A (name)", "Agent A is better". A bare letter must
 # stand alone so that prose such as "a close call" is not read as Output A.
 _WINNER_RE = re.compile(
@@ -57,12 +58,17 @@ def _parse_winner(value: str, agent_a_name: str, agent_b_name: str) -> str:
         return re.sub(r"[*`\[\]\"]", "", s or "").strip().lower()
 
     text = plain(value)
-    names = [plain(agent_a_name), plain(agent_b_name)]
-    # An agent's own name may contain "both" or "Output A"; settle it first.
-    if text and not _WINNER_RE.fullmatch(text) and names[0] != names[1] and text in names:
-        return "agent_a" if text == names[0] else "agent_b"
-    for name in names:
+    names = {plain(agent_a_name): "agent_a", plain(agent_b_name): "agent_b"}
+    # An agent's own name may contain "both" or "Output A"; settle it first, the
+    # longer name before one it starts with. The labels and "tie" keep their meaning.
+    for name in sorted(names, key=len, reverse=True):
+        reserved = not name or _WINNER_RE.fullmatch(name) or _TIE_RE.fullmatch(name)
+        if len(names) == 2 and not reserved and re.match(
+            rf"_*{re.escape(name)}_*(?:\s*(?:$|\()|[,:;]\s|\s+[–—-]\s)", text
+        ):
+            return names[name]
         text = text.replace(f"({name})", "")
+    text = _NOT_TIE_RE.sub("", text).strip("_ ")
     if _TIE_RE.search(text):
         return "tie"
     label = _WINNER_RE.match(text)
@@ -221,7 +227,7 @@ Please evaluate these outputs across the specified criteria."""
                 # None for a criterion nobody asked about, whose section is skipped.
                 current_criterion = known_criteria.get(criterion_key(value))
                 if current_criterion:
-                    scores[current_criterion] = {}
+                    scores[current_criterion] = {agent_a_name: 5.0, agent_b_name: 5.0}
             
             elif label in score_owner:
                 if current_criterion:
@@ -236,7 +242,7 @@ Please evaluate these outputs across the specified criteria."""
                     reasoning[current_criterion] = value
             
             elif label == "overall winner":
-                winner = _parse_winner(value, agent_a_name, agent_b_name)
+                winner = _parse_winner(match.group(2), agent_a_name, agent_b_name)
             
             elif label == "confidence":
                 parsed = _parse_score_value(value)
