@@ -1,4 +1,6 @@
 """Unit tests for tools/retry.py"""
+import pytest
+
 from praisonaiagents.tools.retry import (
     RetryPolicy,
     FallbackChain,
@@ -217,3 +219,31 @@ class TestToolExecutionConfig:
         assert config.retry_policy.max_attempts == 3
         assert config.fallback_chain is None
         assert config.timeout_ms is None
+
+
+class TestRetryPolicyFromDict:
+    """``tool_config={"retry_policy": {...}}`` builds a RetryPolicy."""
+
+    def test_agent_tool_config_dict(self):
+        from praisonaiagents import Agent
+
+        agent = Agent(name="a", tool_config={
+            "retry_policy": {"max_attempts": 5, "initial_delay_ms": 10, "retry_on": ["timeout"]},
+        })
+        try:
+            assert agent._effective_tool_retry_policy("any_tool") == RetryPolicy(
+                max_attempts=5, initial_delay_ms=10, retry_on={"timeout"})
+        finally:
+            agent.close()
+
+    def test_defaults_single_error_name_and_input_kept(self):
+        data = {"retry_on": "timeout"}
+        assert RetryPolicy.from_dict(data).retry_on == {"timeout"}
+        assert data == {"retry_on": "timeout"}
+        assert RetryPolicy.from_dict({}) == RetryPolicy()
+
+    def test_mistakes_are_reported(self):
+        with pytest.raises(TypeError, match="max_retries"):
+            RetryPolicy.from_dict({"max_retries": 5})
+        with pytest.raises(ValueError, match="max_attempts"):
+            RetryPolicy.from_dict({"max_attempts": 0})

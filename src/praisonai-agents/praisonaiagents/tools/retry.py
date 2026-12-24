@@ -1,7 +1,7 @@
 """Retry policy and fallback configuration for tools."""
 import random
 from dataclasses import dataclass, field
-from typing import List, Optional, Set, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .circuit_breaker import CircuitBreakerConfig
@@ -41,6 +41,15 @@ class RetryPolicy:
             raise ValueError("max_delay_ms must be >= initial_delay_ms")
         if not 0.0 <= self.jitter_factor <= 1.0:
             raise ValueError("jitter_factor must be between 0.0 and 1.0")
+    
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "RetryPolicy":
+        """Create RetryPolicy from dictionary; an unknown key raises TypeError."""
+        policy = dict(data)
+        if "retry_on" in policy:  # YAML and JSON have lists, not sets
+            errors = policy["retry_on"]
+            policy["retry_on"] = {errors} if isinstance(errors, str) else set(errors)
+        return cls(**policy)
     
     def should_retry(self, error_type: str, attempt: int) -> bool:
         """Check if should retry given error type and attempt number."""
