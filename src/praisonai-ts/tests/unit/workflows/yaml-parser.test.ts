@@ -374,6 +374,22 @@ steps:
     expect(results.map(r => r.status)).toEqual(['completed', 'completed']);
   });
 
+  it('uses a `result` workflow variable until a step has completed', async () => {
+    const definition = parseYAMLWorkflow(`
+name: gated
+steps:
+  - name: publish
+    type: agent
+    agent: writer
+    condition: result !== "rejected"
+`);
+    const { workflow } = createWorkflowFromYAML(definition, { writer: { chat: async () => 'published' } });
+
+    const { results } = await workflow.run('draft', { variables: { result: 'rejected' } });
+
+    expect(results.map(r => r.status)).toEqual(['skipped']);
+  });
+
   it('should read `result` from the last step that ran, like the step input', async () => {
     const definition = parseYAMLWorkflow(`
 name: chained

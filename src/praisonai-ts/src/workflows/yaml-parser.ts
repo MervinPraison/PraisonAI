@@ -232,7 +232,7 @@ function evaluateCondition(condition: string, context: any): boolean {
     const evalContext = {
       context,
       ...context?.metadata,
-      result: completed[completed.length - 1]?.output,
+      ...(completed.length > 0 && { result: completed[completed.length - 1].output }),
       input: context?.input
     };
 
