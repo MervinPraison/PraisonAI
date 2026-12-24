@@ -6,6 +6,7 @@ import os
 import pytest
 
 from praisonaiagents import Agent
+from praisonaiagents.approval import get_approval_registry
 from praisonaiagents.approval.protocols import ApprovalDecision
 from praisonaiagents.approval.utils import (
     build_call_target, build_permission_target, read_tool_paths,
@@ -335,3 +336,156 @@ def test_rule_for_another_agent_is_ignored(tmp_path):
     agent._permission_manager.add_rule(PermissionRule(
         pattern="read:main.py", action=PermissionAction.DENY, agent_name="someone-else"))
     assert run(agent, {"filepath": "main.py"}) == "VALUE"
+
+
+# -- file selectors, tool workspaces and one-time decisions -------------------
+
+@pytest.mark.parametrize("name,args", [
+    ("grep_search", {"search_path": ".", "include_patterns": ["*.py", "config/prod.env"]}),
+    ("grep_search", {"search_path": "config", "include_patterns": '["prod.env"]'}),
+    ("ast_grep_scan", {"rule_file": "config/prod.env"}),
+    ("glob", {"pattern": "config/prod.env", "path": "."}),
+    ("glob_search", {"pattern": "prod.env", "search_path": "config"}),
+    ("glob_files", {"pattern": "config/*.env"}),
+    ("list_files", {"directory": ".", "pattern": "config/prod.env"}),
+])
+def test_file_selectors_are_checked(tmp_path, name, args):
+    assert denied(run(make(tmp_path, {"read:*config/*.env": "deny"}, named(name, *args)), args, name))
+
+
+def test_selectors_name_files_only():
+    assert read_tool_paths("grep_search", {"pattern": "a.env", "search_path": "d"}) == ["d"]
+    assert read_tool_paths("glob", {"pattern": "!a.env"}) == ["."]
+    assert read_tool_paths("grep", {"path": "d", "glob": "a", "include": ["b"]}) == ["d", "d/a", "d/b"]
+    assert read_tool_paths("ast_grep_scan", {"rule_file": "r.yml"}) == [".", "r.yml"]
+
+
+def test_naming_a_secret_file_in_include_patterns_asks(tmp_path):
+    args = {"search_path": ".", "include_patterns": [".env"]}
+    agent = make(tmp_path, {}, named("grep_search", *args))
+    assert run(agent, args, "grep_search") != "VALUE"
+    assert len(agent._approval_backend.requests) == 1
+
+
+@pytest.mark.parametrize("name,args", [
+    ("read_file", {"filepath": "prod.env", "workspace_root": "{root}"}),
+    ("read_file", {"filepath": "prod.env", "workspace_root": "config"}),
+    ("grep_search", {"search_path": ".", "include_patterns": ["prod.env"], "workspace_root": "{root}"}),
+    ("read_multiple_files", {"files": [{"path": "prod.env"}], "workspace": "{root}"}),
+])
+@pytest.mark.parametrize("rule", ["read:{root}/prod.env", "read:config/*"])
+def test_workspace_argument_is_followed(tmp_path, workspace, name, args, rule):
+    root = str(workspace / "config")
+    args = {k: v.replace("{root}", root) if isinstance(v, str) else v for k, v in args.items()}
+    agent = make(tmp_path, {rule.replace("{root}", root): "deny"}, named(name, *args),
+                 backend=Backend(approved=True))
+    assert denied(run(agent, args, name))
+
+
+def test_workspace_of_the_tool_itself_is_followed(tmp_path, workspace):
+    tool = named("code_read_file", "path")
+    tool.read_root = lambda: str(workspace / "config")
+    agent = make(tmp_path, {"read:config/notes.txt": "deny"}, tool)
+    assert denied(run(agent, {"path": "notes.txt"}, "code_read_file"))
+    tool.read_root = lambda: None
+    assert run(agent, {"path": "notes.txt"}, "code_read_file") == "VALUE"
+
+
+def test_saved_path_grant_is_not_used_for_another_workspace():
+    args = {"filepath": "notes.txt", "workspace_root": "/other"}
+    assert build_permission_target("read_file", args) == build_call_target("read_file", args)
+
+
+@pytest.mark.parametrize("scope,prompts", [("once", 2), ("session", 1), ("always", 1)])
+def test_code_mode_reuses_only_lasting_grants(tmp_path, monkeypatch, scope, prompts):
+    backend = Backend(approved=True, scope=scope)
+    agent = make(tmp_path, {}, backend=backend)
+    assert call_from_code(agent, monkeypatch, ".env") == "VALUE"
+    backend.approved = False
+    if scope == "once":
+        with pytest.raises(PermissionError):
+            call_from_code(agent, monkeypatch, ".env")
+    else:
+        assert call_from_code(agent, monkeypatch, ".env") == "VALUE"
+    assert len(backend.requests) == prompts
+
+
+def test_code_mode_reuses_only_lasting_grants_of_the_registry(tmp_path, monkeypatch):
+    backend = Backend(approved=True)
+    agent = make(tmp_path, {}, backend=backend)
+    agent._approval_backend = None
+    registry = get_approval_registry()
+    registry.set_backend(backend, agent_name="reader")
+    try:
+        assert call_from_code(agent, monkeypatch, ".env") == "VALUE"
+        assert run(agent, {"filepath": ".env"}) == "VALUE"  # recorded for direct calls
+        backend.approved = False
+        with pytest.raises(PermissionError):
+            call_from_code(agent, monkeypatch, ".env")
+    finally:
+        registry.remove_backend(agent_name="reader")
+    assert len(backend.requests) == 3
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("target", [
+    "read_file", "tool:read_file", build_call_target("read_file", {"filepath": ".env"}), "read:.env",
+])
+def test_one_time_approval_answers_exactly_one_call(tmp_path, target, is_async):
+    agent = make(tmp_path, {})
+    agent._permission_manager.approve(target, True)
+    assert run(agent, {"filepath": ".env"}, is_async=is_async) == "VALUE"
+    assert agent._approval_backend.requests == []
+    get_approval_registry().clear_approved()  # direct calls remember their arguments
+    assert run(agent, {"filepath": ".env"}, is_async=is_async) != "VALUE"
+    assert len(agent._approval_backend.requests) == 1
+
+
+def test_one_time_approval_answers_one_call_in_plan_mode(tmp_path):
+    agent = make(tmp_path, {}, mode="plan")
+    agent._permission_manager.approve("read:.env", True)
+    assert run(agent, {"filepath": ".env"}) == "VALUE"
+    assert run(agent, {"filepath": ".env"}) != "VALUE"
+
+
+@pytest.mark.parametrize("target", ["read:.env", "tool:read_file"])
+def test_one_time_denial_refuses_one_call(tmp_path, target):
+    agent = make(tmp_path, {}, backend=Backend(approved=True))
+    agent._permission_manager.approve(target, False)
+    result = run(agent, {"filepath": ".env"})
+    assert denied(result)
+    assert ("for path '.env'" in result["error"]) == (target == "read:.env")
+    assert run(agent, {"filepath": ".env"}) == "VALUE"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_read_is_refused_at_once_without_a_terminal(tmp_path, monkeypatch, is_async):
+    from praisonaiagents.approval.backends import ConsoleBackend
+
+    def _unexpected(*_a, **_k):
+        raise AssertionError("nobody can answer a console prompt")
+
+    monkeypatch.setattr(ConsoleBackend, "request_approval_sync", _unexpected)
+    monkeypatch.setattr(ConsoleBackend, "request_approval", _unexpected)
+    agent = make(tmp_path, {})
+    agent._approval_backend = None
+    agent._is_interactive_session = lambda: False
+    result = run(agent, {"filepath": ".env"}, is_async=is_async)
+    assert "no terminal" in result["error"]
+
+
+def test_rules_match_when_one_directory_is_on_another_drive(tmp_path, workspace, monkeypatch):
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    relpath = os.path.relpath
+
+    def _relpath(path, start=os.curdir):
+        if os.path.abspath(start) == str(other):
+            raise ValueError("path is on mount 'D:', start on mount 'C:'")
+        return relpath(path, start)
+
+    monkeypatch.setattr(os.path, "relpath", _relpath)
+    manager = PermissionManager(storage_dir=str(tmp_path / "perm"), workspace_root=str(workspace))
+    manager.load_rules_from_config({"read:main.py": "deny"})
+    assert manager.resolve_read_action([str(workspace / "main.py")]) == PermissionAction.DENY

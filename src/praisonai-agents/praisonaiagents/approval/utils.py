@@ -110,42 +110,50 @@ _READ_LISTING_TOOLS = frozenset({
 _READ_PATH_KEYS = _PATH_KEYS + (
     "directory", "dir", "dir_path", "search_path", "skill_path", "paths", "files",
 )
+# Arguments that select files by name inside the searched directory. ``pattern``
+# is a file name only for the listing tools; elsewhere it is the searched text.
+_READ_NAME_KEYS = ("glob", "include", "include_patterns", "file_pattern")
+# Arguments that move the directory a tool resolves its paths against.
+_READ_ROOT_KEYS = ("workspace_root", "workspace")
 
 
 def read_tool_paths(
-    tool_name: str, arguments: Optional[Dict[str, Any]] = None
+    tool_name: str, arguments: Optional[Dict[str, Any]] = None, root: Optional[str] = None
 ) -> Optional[List[str]]:
     """Return every path a read-type tool call names, or ``None`` for other tools.
 
     Argument names are compared the way dispatch does (trailing ``=`` and case
-    are ignored). A call without a path reads the current directory.
+    are ignored). A call without a path reads the current directory. A workspace
+    argument, or the tool's own workspace *root*, adds each path as seen from there.
     """
     if tool_name not in READ_CONTENT_TOOLS and tool_name not in _READ_LISTING_TOOLS \
             and not str(tool_name).startswith("lsp_"):
         return None
     args = {str(k).strip().rstrip("=").strip().lower(): v for k, v in (arguments or {}).items()}
 
-    def _flatten(value: Any) -> List[str]:
+    def _flatten(value: Any, keys=_READ_PATH_KEYS) -> List[str]:
         if isinstance(value, str) and value.lstrip().startswith("["):
             try:  # a list the model sent as JSON text
-                return [value] + _flatten(json.loads(value))
+                return [value] + _flatten(json.loads(value), keys)
             except ValueError:
                 pass
         if isinstance(value, dict):
-            return [p for key in _READ_PATH_KEYS for p in _flatten(value.get(key))]
+            return [p for key in keys for p in _flatten(value.get(key), keys)]
         if isinstance(value, (list, tuple)):
-            return [p for item in value for p in _flatten(item)]
+            return [p for item in value for p in _flatten(item, keys)]
         return [os.fspath(value)] if isinstance(value, (str, os.PathLike)) and str(value) else []
 
     skill = args.pop("skill_path", None) if "file_path" in args else None
     paths = _flatten(args) or ["."]
     if isinstance(skill, str):
         paths = [os.path.join(skill, p) for p in paths]
-    if tool_name in READ_CONTENT_TOOLS:  # ``grep(path=".", glob="*.env")``
-        for key in ("glob", "include", "file_pattern"):
-            name = args.get(key)
-            if isinstance(name, str) and name and not name.startswith("!"):
-                paths += [os.path.join(p, name) for p in paths]
+    # ``grep(path=".", glob="*.env")``, ``glob(pattern="config/prod.env")``
+    names = _flatten(args, _READ_NAME_KEYS + (() if tool_name in READ_CONTENT_TOOLS else ("pattern",)))
+    paths += [os.path.join(p, name) for p in paths for name in names if not name.startswith("!")]
+    if tool_name == "ast_grep_scan":
+        paths += _flatten(args.get("rule_file"))
+    for base in _flatten(args, _READ_ROOT_KEYS)[:1] or ([root] if root else []):
+        paths += [os.path.join(base, p) for p in paths]
     return paths
 
 

@@ -2778,13 +2778,14 @@ class ToolExecutionMixin:
         tail = text[-tail_limit:] if tail_limit > 0 else ""
         return f"{head}\n...[{len(text):,} chars, showing first/last portions]...\n{tail}"
 
-    def _resolve_approval_decision(self, tool_name: str, tool_args: dict, is_async: bool = False):
+    def _resolve_approval_decision(self, tool_name: str, tool_args: dict, is_async: bool = False, sticky: bool = True):
         """Shared approval logic for both sync and async paths.
         
         Args:
             tool_name: Name of the tool to check approval for
             tool_args: Arguments to pass to the tool
             is_async: Whether this is called from async context
+            sticky: Whether an earlier answer for the same arguments may be reused
             
         Returns:
             ApprovalDecision or coroutine: The approval decision (sync) or coroutine (async)
@@ -2848,9 +2849,9 @@ class ToolExecutionMixin:
                         approval_registry.is_env_auto_approve()
                         or approval_registry.is_yaml_approved(tool_name)
                         or approval_registry._skill_grant_covers(tool_name, scope_id)
-                        or approval_registry.is_already_approved(
+                        or (sticky and approval_registry.is_already_approved(
                             tool_name, tool_args, scope_id
-                        )
+                        ))
                         # A "[s] this session" grant is stored by reusable
                         # permission target, not by exact arguments, so a later
                         # call with different args (same target, e.g. the same
@@ -2923,7 +2924,7 @@ class ToolExecutionMixin:
                                 reason="Turn no longer live (stopped or superseded)",
                             )
                     try:
-                        if getattr(decision, "approved", False) is True:
+                        if sticky and getattr(decision, "approved", False) is True:
                             approval_registry.mark_approved(
                                 tool_name, tool_args, agent_name_for_registry, scope_id
                             )
@@ -3016,6 +3017,11 @@ class ToolExecutionMixin:
             # "Agent" for every unnamed agent), so a skill grant on one agent
             # can never unlock the tool for an unrelated agent in the process.
             auto_approve_scope = getattr(self, '_approval_scope_id', None)
+            # A read that rules or the secret-file default gate is refused at once
+            # when nobody can answer, instead of waiting for a line on stdin.
+            from ..approval.utils import read_tool_paths
+            interactive = (not manager_forces_approval or read_tool_paths(tool_name) is None
+                           or self._doom_loop_interactive())
             # Pass the per-instance scope id as ``scope_id`` too, so the
             # in-memory "this session" grant store is keyed per Agent instance
             # rather than by the display name (every unnamed Agent() defaults to
@@ -3032,6 +3038,7 @@ class ToolExecutionMixin:
                     scope_id=auto_approve_scope,
                     liveness=self._current_turn_liveness(),
                     risk_level=mcp_risk,
+                    interactive=interactive,
                 )
             else:
                 return get_approval_registry().approve_sync(
@@ -3041,6 +3048,8 @@ class ToolExecutionMixin:
                     scope_id=auto_approve_scope,
                     liveness=self._current_turn_liveness(),
                     risk_level=mcp_risk,
+                    interactive=interactive,
+                    **({} if sticky else {"sticky": False}),
                 )
 
     def _doom_loop_approved(self, function_name, arguments, verdict) -> bool:
@@ -3210,24 +3219,25 @@ class ToolExecutionMixin:
         except Exception:  # noqa: BLE001 — fingerprint is best-effort scoping
             return str(function_name)
 
-    def _permission_manager_read_action(self, function_name, arguments, consume=True, only=None):
+    def _permission_manager_read_action(self, function_name, arguments, consume=True):
         """Return the ``PermissionManager`` action for the paths a read tool names.
 
         ``None`` without a manager, for tools that do not read files, and when
-        no rule, saved approval or secret-file default applies. *only* limits
-        the check to one of the paths.
+        no rule, saved approval or secret-file default applies.
         """
         call = self._read_call("resolve_read_action", function_name, arguments)
         if call is None:
             return None
-        from ..approval.utils import READ_CONTENT_TOOLS
         resolve, paths, context = call
-        return resolve(
-            paths if only is None else [only], getattr(self, "name", None),
-            read_file=function_name.endswith("read_file"),
-            contents=function_name in READ_CONTENT_TOOLS,
-            consume=consume, **context,
-        )
+        return resolve(paths, getattr(self, "name", None), consume=consume,
+                       **self._read_kind(function_name), **context)
+
+    @staticmethod
+    def _read_kind(function_name) -> dict:
+        """Which rules and defaults ``resolve_read_action`` applies to this tool."""
+        from ..approval.utils import READ_CONTENT_TOOLS
+        return {"read_file": function_name.endswith("read_file"),
+                "contents": function_name in READ_CONTENT_TOOLS}
 
     def _read_call(self, method, function_name, arguments):
         """Return a ``PermissionManager`` method, the paths of a read tool call and its context.
@@ -3238,7 +3248,13 @@ class ToolExecutionMixin:
         if method is None:
             return None
         from ..approval.utils import build_call_target, read_tool_paths
-        paths = read_tool_paths(function_name, arguments)
+        root = None
+        for tool in getattr(self, "tools", None) or ():
+            if getattr(tool, "__name__", None) == function_name:
+                # A tool with a workspace of its own reports it here.
+                root = getattr(tool, "read_root", None)
+                break
+        paths = read_tool_paths(function_name, arguments, root() if callable(root) else root)
         if paths is None:
             return None
         return method, paths, {
@@ -3276,12 +3292,15 @@ class ToolExecutionMixin:
             return False
         try:
             from ..permissions import PermissionAction
+            # For a read, the check of its paths below uses up one-time approvals.
+            is_read = arguments is not None and self._read_call(
+                "resolve_read_action", function_name, arguments) is not None
             action = manager.resolve_tool_action(
-                function_name, getattr(self, "name", None)
+                function_name, getattr(self, "name", None), **({"consume": False} if is_read else {})
             )
             if action == PermissionAction.ASK:
                 return True
-            return arguments is not None and self._permission_manager_read_action(
+            return is_read and self._permission_manager_read_action(
                 function_name, arguments, consume=consume
             ) == PermissionAction.ASK
         except Exception as e:  # noqa: BLE001
@@ -3343,6 +3362,8 @@ class ToolExecutionMixin:
             # where a write-capable tool (e.g. ``send_email``) whose name misses
             # the marker list would otherwise be allowed in plan mode.
             if self._is_read_only_tool(function_name) and not self._tool_would_prompt(function_name, arguments):
+                # Uses up a one-time approval, which the check above only looked at.
+                self._permission_manager_read_action(function_name, arguments)
                 return _wrap(ApprovalDecision(
                     approved=True, reason="PermissionMode.PLAN: read-only tool allowed"
                 ))
@@ -3509,25 +3530,23 @@ class ToolExecutionMixin:
             "error": f"Tool '{function_name}' blocked by permission policy",
             "permission_denied": True,
         }
+        call = self._read_call("resolve_read_action", function_name, arguments)
+        # The one-time approvals of a read are used up when its paths are resolved.
+        preview = {} if call is None else {"consume": False}
         for target in targets:
             try:
-                if manager.is_denied(target, agent_name):
+                if manager.is_denied(target, agent_name, **preview):
                     return denied
             except Exception as e:
                 logger.debug("permission manager is_denied failed for %s: %s", target, e)
-        from ..approval.utils import read_tool_paths
-        from ..permissions import PermissionAction
-        paths = read_tool_paths(function_name, arguments)
-        if paths and self._permission_manager_read_action(
-            function_name, arguments, consume=False
-        ) == PermissionAction.DENY:
+        if call is not None:
+            from ..permissions import PermissionAction
+            resolve, paths, context = call
             for path in paths:
-                if self._permission_manager_read_action(
-                    function_name, arguments, consume=False, only=path
-                ) == PermissionAction.DENY:
+                if resolve([path], agent_name, consume=False,
+                           **self._read_kind(function_name), **context) == PermissionAction.DENY:
                     denied["error"] += f" for path '{path}'"
-                    break
-            return denied
+                    return denied
         return None
 
     def _check_permission_manager_doom_loop(self, function_name, arguments=None):

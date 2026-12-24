@@ -90,8 +90,11 @@ def path_spellings(path: str, root: Optional[str] = None) -> List[List[str]]:
     home = os.path.expanduser("~")
 
     def _forms(file: str, start: str) -> List[str]:
-        rel = os.path.relpath(file, start)
-        forms = [rel, os.path.join(".", rel), file]
+        try:
+            rel = os.path.relpath(file, start)
+            forms = [rel, os.path.join(".", rel), file]
+        except ValueError:  # on another drive there is no relative form
+            forms = [file]
         if file.startswith(home + os.sep):
             forms.append("~" + file[len(home):])
         # ``dir/*`` patterns also cover the directory itself.

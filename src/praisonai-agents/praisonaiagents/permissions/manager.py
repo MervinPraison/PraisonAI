@@ -726,7 +726,18 @@ class PermissionManager:
             )
             return fail_closed
 
-    def is_denied(self, tool_name: str, agent_name: Optional[str] = None) -> bool:
+    def _preview(self, target: str, agent_name: Optional[str] = None) -> PermissionResult:
+        """:meth:`check` that keeps a one-time approval for the call itself."""
+        with self._lock:
+            approvals = list(self._approvals)
+            result = self.check(target, agent_name)
+            if result.action != PermissionAction.DENY:
+                self._approvals = approvals
+            return result
+
+    def is_denied(
+        self, tool_name: str, agent_name: Optional[str] = None, *, consume: bool = True
+    ) -> bool:
         """Return ``True`` if *tool_name* resolves to a hard ``deny``.
 
         Cheap exposure-time helper used to shape the advertised tool surface:
@@ -744,6 +755,7 @@ class PermissionManager:
         Args:
             tool_name: The tool name to evaluate (native or MCP-namespaced).
             agent_name: Optional agent name for per-agent rule filtering.
+            consume: Whether a matching one-time approval is used up.
 
         Returns:
             ``True`` only when a matching rule/approval yields ``DENY``.
@@ -752,7 +764,7 @@ class PermissionManager:
             return False
         for target in (tool_name, f"tool:{tool_name}"):
             try:
-                result = self.check(target, agent_name)
+                result = (self.check if consume else self._preview)(target, agent_name)
             except Exception as e:  # noqa: BLE001
                 logger.warning(
                     "Permission check failed for tool '%s' (target '%s'): %s. "
@@ -764,7 +776,7 @@ class PermissionManager:
         return False
 
     def resolve_tool_action(
-        self, tool_name: str, agent_name: Optional[str] = None
+        self, tool_name: str, agent_name: Optional[str] = None, *, consume: bool = True
     ) -> Optional[PermissionAction]:
         """Return the effective action for *tool_name* from an explicit rule.
 
@@ -779,7 +791,7 @@ class PermissionManager:
 
         Both the bare tool name and the ``tool:<name>`` form are checked, and
         ``DENY`` wins over ``ASK`` which wins over ``ALLOW`` when the two forms
-        disagree.
+        disagree. With ``consume=False`` a one-time approval is not used up.
         """
         if not tool_name:
             return None
@@ -791,7 +803,7 @@ class PermissionManager:
         }
         for target in (tool_name, f"tool:{tool_name}"):
             try:
-                result = self.check(target, agent_name)
+                result = (self.check if consume else self._preview)(target, agent_name)
             except Exception as e:  # noqa: BLE001
                 logger.debug(
                     "Permission resolve failed for tool '%s' (target '%s'): %s",
@@ -849,14 +861,16 @@ class PermissionManager:
                 )
                 for path, forms in files
             }
+            granted = [a for a in self._approvals if a.approved
+                       and any(a.matches(t, agent) for t in call_targets)]
             # Dropped only now: one approval covers every spelling of this call.
+            if consume:
+                used += [a for a in granted if a.scope == "once"]
             if consume or PermissionAction.DENY in found:
                 self._approvals = [a for a in self._approvals if a not in used]
             if PermissionAction.DENY in found:
                 return PermissionAction.DENY
-            if PermissionAction.ASK in found and not any(
-                a.approved and a.matches(t, agent) for a in self._approvals for t in call_targets
-            ):
+            if PermissionAction.ASK in found and not granted:
                 return PermissionAction.ASK
             return PermissionAction.ALLOW if found - {None} else None
 
@@ -928,10 +942,11 @@ class PermissionManager:
 
         files = []
         for path in paths:
-            try:
-                files += [(path, f) for base in self._read_bases(root) for f in path_spellings(path, base)]
-            except (OSError, ValueError):  # not a usable path on this system
-                files.append((path, [path]))
+            for base in self._read_bases(root):
+                try:
+                    files += [(path, f) for f in path_spellings(path, base)]
+                except (OSError, ValueError):  # not a usable path on this system
+                    files.append((path, [path]))
         return files
 
     def _read_action(

@@ -579,18 +579,19 @@ class ApprovalRegistry:
         # cannot silently unlock the same tool for a distinct same-named worker.
         session_key = scope_id if scope_id is not None else agent_name
 
-        if scope == "session":
-            try:
-                from .utils import build_permission_target
+        # An "always" grant is also kept here: this run's permission managers
+        # have loaded their saved approvals already.
+        try:
+            from .utils import build_permission_target
 
-                target = build_permission_target(tool_name, arguments)
-                with self._scope_lock:
-                    self._session_scoped_targets.add((session_key, target))
-            except Exception as e:  # noqa: BLE001 — best-effort, in-memory only
-                logger.debug(
-                    "Could not record session approval for tool '%s': %s",
-                    tool_name, e,
-                )
+            target = build_permission_target(tool_name, arguments)
+            with self._scope_lock:
+                self._session_scoped_targets.add((session_key, target))
+        except Exception as e:  # noqa: BLE001 — best-effort, in-memory only
+            logger.debug(
+                "Could not record %s approval for tool '%s': %s", scope, tool_name, e,
+            )
+        if scope == "session":
             return
 
         # scope == "always" — persist to the durable store.
@@ -600,18 +601,6 @@ class ApprovalRegistry:
                 "name (would match any agent). Kept in-memory for this run.",
                 tool_name,
             )
-            # Fall back to session semantics so the grant still helps this run.
-            try:
-                from .utils import build_permission_target
-
-                target = build_permission_target(tool_name, arguments)
-                with self._scope_lock:
-                    self._session_scoped_targets.add((session_key, target))
-            except Exception:  # noqa: BLE001
-                logger.debug(
-                    "Could not record in-memory fallback approval for tool '%s'",
-                    tool_name, exc_info=True,
-                )
             return
         try:
             from ..permissions import PermissionManager
@@ -758,6 +747,7 @@ class ApprovalRegistry:
         interactive: bool = True,
         backend: Optional[ApprovalProtocol] = None,
         backend_timeout: object = _REGISTRY_TIMEOUT,
+        sticky: bool = True,
     ) -> ApprovalDecision:
         """Synchronous approval — used by ``Agent._execute_tool_impl``.
 
@@ -788,6 +778,9 @@ class ApprovalRegistry:
         backend ignores its timeout and keeps running. None removes the
         registry deadline. A console without a terminal still bounds its read.
         Omitting the timeout keeps backend or registry defaults.
+
+        ``sticky=False`` neither uses nor records the per-context cache of
+        approved calls, so a one-time answer covers this call only.
         """
         auto_scope = auto_approve_scope or agent_name
         # Fast-path: not required (checks both global and this agent's scope)
@@ -795,7 +788,7 @@ class ApprovalRegistry:
             return ApprovalDecision(approved=True, reason="No approval required")
 
         # Already approved in this context
-        if self.is_already_approved(tool_name, arguments, agent_name, scope_id):
+        if sticky and self.is_already_approved(tool_name, arguments, agent_name, scope_id):
             return ApprovalDecision(approved=True, reason="Already approved in context")
 
         # "This session" scoped grant covers matching calls for the run
@@ -865,7 +858,7 @@ class ApprovalRegistry:
                 return stale
 
             decision = self._validate_backend_decision(decision)
-            if decision.approved is True:
+            if decision.approved is True and sticky:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
             self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id)
             return decision
