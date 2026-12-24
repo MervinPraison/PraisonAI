@@ -100,6 +100,17 @@ def test_the_warning_for_one_variable(env, monkeypatch):
     assert "a project .env cannot set it. To keep it, set it in the environment" in warnings[0]
 
 
+@pytest.mark.parametrize("name", [
+    ".env.example", "docker/.env.template", "docker/bots/.env.template", "src/praisonai/.env.example",
+    "examples/recipes/creator_suite/.env.example", "src/praisonai-deploy/infra/compose/agents-stack/.env.example"])
+def test_shipped_env_templates_set_nothing_that_would_be_ignored(name):
+    dotenv = pytest.importorskip("dotenv")
+    path = Path(__file__).parents[5] / name
+    if not path.is_file():
+        pytest.skip("needs the repository checkout")
+    assert [n for n, v in dotenv.dotenv_values(path).items() if is_operator_only(n, v or "")] == []
+
+
 def test_the_users_own_env_file_is_honoured(env):
     before = set(os.environ)
     os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
