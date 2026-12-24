@@ -1958,7 +1958,7 @@ Your Role: {self.role}
 
         # Store user_id
         self.user_id = user_id or _DEFAULT_USER_ID
-        self._user_named = bool(user_id)
+        self._user_named, self._team_named_user = bool(user_id), False
         self.reasoning_steps = reasoning_steps
         self.plan_mode = plan_mode  # Read-only mode for planning
         self.planning = planning  # Enable planning mode
@@ -2717,6 +2717,7 @@ Your Role: {self.role}
         clone._llm_explicit = self._llm_explicit
         # Memory and knowledge are scoped to the user.
         clone.user_id, clone._user_named = self.user_id, self._user_named
+        clone._team_named_user = self._team_named_user
         # Team autonomy and runtime registration can change the live hook list.
         clone._verification_hooks = list(self._verification_hooks or [])
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
@@ -5747,7 +5748,8 @@ Summary:"""
                 unsupported = [k for k in scope if f"unexpected keyword argument '{k}'" in str(e)]
                 if not unsupported:
                     raise
-            if unsupported == ["user_id"] and not self._user_named and self.user_id == _DEFAULT_USER_ID:
+            named = self._user_named or self._team_named_user
+            if unsupported == ["user_id"] and not named and self.user_id == _DEFAULT_USER_ID:
                 del scope["user_id"]  # nobody chose a user, so there is none to scope by
                 continue
             # Never retry with a wider scope than the caller's.
