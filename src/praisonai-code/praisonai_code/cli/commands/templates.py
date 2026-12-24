@@ -8,15 +8,47 @@ import typer
 
 app = typer.Typer(help="Template management")
 
+# The wrapper's handler parses its own options, so they are passed on untouched.
+_FORWARD = {"allow_extra_args": True, "ignore_unknown_options": True}
 
-@app.command("list")
-def templates_list():
-    """List available templates."""
-    from praisonai_code._wrapper_bridge import run_wrapper_command
-    
-    argv = ['templates', 'list']
-    
-    run_wrapper_command(argv, feature="templates")
+
+def _run_handler(argv: list[str]) -> None:
+    """Run the wrapper's templates handler and exit with its status."""
+    from praisonai_code._wrapper_bridge import import_wrapper_module, wrapper_available
+
+    if not wrapper_available():
+        typer.echo("templates requires the full wrapper. Install the full wrapper: pip install praisonai", err=True)
+        raise typer.Exit(1)
+
+    handler = import_wrapper_module("praisonai.cli.features.templates").handle_templates_command
+    raise typer.Exit(handler(argv))
+
+
+def _forward(ctx: typer.Context) -> None:
+    _run_handler([ctx.info_name, *ctx.args])
+
+
+for _name, _usage, _help in (
+    ("list", "[--source SOURCE] [--custom-dir DIR] [--paths]", "List available templates."),
+    ("info", "TEMPLATE [--custom-dir DIR] [--offline]", "Show template details."),
+    ("init", "NAME --template TEMPLATE [--offline]", "Create a project from a template."),
+    ("add", "SOURCE", "Add a template from GitHub (github:user/repo/name) or a local path."),
+    ("cache", "clear|list|size", "Clear, list or measure the template cache."),
+    ("browse", "[--print] [--url URL]", "Open the template catalog in a browser."),
+    ("catalog", "build|sync [OPTIONS]", "Build or sync the template catalog."),
+    ("validate", "[--source TEMPLATES_DIR] [--strict] [--json]", "Validate template YAML files."),
+):
+    app.command(_name, help=_help, options_metavar=_usage, context_settings=_FORWARD)(_forward)
+
+
+def _unavailable(ctx: typer.Context) -> None:
+    hint = "Use 'praisonai templates list' and 'praisonai templates add github:user/repo/name' instead."
+    typer.echo(f"Error: 'praisonai templates {ctx.info_name}' is not available. {hint}", err=True)
+    raise typer.Exit(1)
+
+
+for _name in ("search", "install", "add-sources", "remove-sources"):
+    app.command(_name, help="Not available; use 'list' and 'add'.", context_settings=_FORWARD)(_unavailable)
 
 
 @app.command("create")
@@ -35,14 +67,7 @@ def templates_create(
     raise typer.Exit(1)
 
 
-@app.command("run", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command("run", context_settings=_FORWARD)
 def templates_run(ctx: typer.Context, template: str = typer.Argument(..., help="Template directory or URI")):
     """Run a template, forwarding tool overrides and template arguments."""
-    from praisonai_code._wrapper_bridge import import_wrapper_module, wrapper_available
-
-    if not wrapper_available():
-        typer.echo("templates requires the full wrapper. Install the full wrapper: pip install praisonai", err=True)
-        raise typer.Exit(1)
-
-    handler = import_wrapper_module("praisonai.cli.features.templates").handle_templates_command
-    raise typer.Exit(handler(["run", template, *ctx.args]))
+    _run_handler(["run", template, *ctx.args])

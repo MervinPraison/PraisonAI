@@ -150,10 +150,14 @@ class TemplateRegistry:
                 file_path = temp_dir / contents["name"]
                 file_path.write_bytes(file_content)
                 
-        except Exception:
+        except Exception as exc:
             # Fallback to raw.githubusercontent.com
             raw_url = f"{self.GITHUB_RAW_BASE}/{owner}/{repo}/{ref}/templates/{template_path}"
             self._fetch_raw_template(raw_url, temp_dir, template_path)
+            if not any(temp_dir.iterdir()):
+                raise ValueError(
+                    f"No template at templates/{template_path} in github:{owner}/{repo}@{ref} ({exc})"
+                ) from exc
         
         return temp_dir
     

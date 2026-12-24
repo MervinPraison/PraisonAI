@@ -702,9 +702,11 @@ class TemplatesHandler:
             return 1
         
         try:
-            from praisonai.templates import load_template
+            from praisonai.templates import find_template_path, load_template
             
-            template = load_template(template_uri, offline=offline)
+            # A name shown by `templates list` wins over a remote lookup, as in info/run
+            source = str(find_template_path(template_uri) or template_uri)
+            template = load_template(source, offline=offline)
             
             # Create project directory
             project_dir = Path(project_name)
@@ -726,7 +728,7 @@ class TemplatesHandler:
             print(f"✓ Created project '{project_name}' from template '{template.name}'")
             print("Next steps:")
             print(f"  cd {project_name}")
-            print("  praisonai run workflow.yaml")
+            print(f"  praisonai run {'workflow.yaml' if (project_dir / 'workflow.yaml').exists() else 'agents.yaml'}")
             
             return 0
             
@@ -804,6 +806,11 @@ class TemplatesHandler:
         
         source = args[0]
         
+        from praisonai.templates import TemplateSecurity
+        if source.startswith(("./", "/", "github:")) and not TemplateSecurity().is_source_allowed(source):
+            print(f"Template source not allowed: {source}")
+            return 1
+        
         # Check if it's a local directory
         if source.startswith("./") or source.startswith("/"):
             path = Path(source).resolve()
@@ -819,6 +826,9 @@ class TemplatesHandler:
                 templates_dir.mkdir(parents=True, exist_ok=True)
                 dest = templates_dir / path.name
                 
+                if path.is_relative_to(dest.resolve()):
+                    print(f"Template is already in {templates_dir}")
+                    return 1
                 if dest.exists():
                     shutil.rmtree(dest)
                 shutil.copytree(path, dest)
@@ -834,7 +844,7 @@ class TemplatesHandler:
         elif source.startswith("github:"):
             github_path = source[7:]  # Remove "github:"
             parts = github_path.split("/")
-            if len(parts) < 3:
+            if len(parts) < 3 or {"", ".", ".."} & set(parts):
                 print("[red]Invalid GitHub format. Use: github:user/repo/template-name[/red]")
                 return 1
             
@@ -982,7 +992,7 @@ class TemplatesHandler:
         if local_mode:
             print("Local catalog server not implemented yet.")
             print(f"Visit the online catalog at: {catalog_url}")
-            return 0
+            return 1
         
         if print_only:
             print(catalog_url)
@@ -990,8 +1000,10 @@ class TemplatesHandler:
         
         print(f"Opening template catalog: {catalog_url}")
         try:
-            webbrowser.open(catalog_url)
-            return 0
+            if webbrowser.open(catalog_url):
+                return 0
+            print(f"No browser available. Visit: {catalog_url}")
+            return 1
         except Exception as e:
             print(f"Failed to open browser: {e}")
             print(f"Visit: {catalog_url}")
@@ -1052,7 +1064,6 @@ class TemplatesHandler:
             # Try to find it relative to this package
             possible_paths = [
                 Path(__file__).parent.parent.parent.parent.parent.parent / "praisonai-template-catalog",
-                Path.cwd() / "praisonai-template-catalog",
             ]
             for p in possible_paths:
                 if p.exists():
@@ -1310,7 +1321,8 @@ class TemplatesHandler:
             print(f"Templates directory not found: {source_dir or 'default locations'}")
             return 1
         
-        print(f"Validating templates in: {templates_dir}\n")
+        if not json_output:
+            print(f"Validating templates in: {templates_dir}\n")
         
         results = []
         errors_count = 0
