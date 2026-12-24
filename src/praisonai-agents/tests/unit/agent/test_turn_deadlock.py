@@ -143,7 +143,8 @@ def _ring(size, make_tool, **kwargs):
 
 
 def _tool_results(agents):
-    return [str(r) for a in agents for q in a.llm_instance.requests for r in q.tool_results]
+    # Later requests repeat the results of earlier ones: count each once per agent.
+    return [r for a in agents for r in {str(r) for q in a.llm_instance.requests for r in q.tool_results}]
 
 
 def _sync_ring(size, **kwargs):
