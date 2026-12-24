@@ -65,7 +65,10 @@ def test_second_agent_against_persistent_store_does_not_duplicate_rows(monkeypat
     assert _row_count(db_path) == 1
 
 
-def test_two_agents_share_knowledge_within_same_user_tenant(monkeypatch, tmp_path):
+@pytest.mark.parametrize("use_rag", [True, False])
+@pytest.mark.parametrize("named", [True, False])
+def test_two_agents_share_a_source_list_only_by_its_name(monkeypatch, tmp_path, named, use_rag):
+    """A source list is its agent's own unless both agents name the same partition."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-offline")
     kb = Knowledge(config=_sqlite_config(tmp_path, "shared.db"))
 
@@ -75,6 +78,7 @@ def test_two_agents_share_knowledge_within_same_user_tenant(monkeypatch, tmp_pat
         knowledge=KnowledgeConfig(
             sources=["Architecture uses event sourcing."],
             vector_store={"provider": "sqlite", "config": {"db_path": str(tmp_path / "shared.db")}},
+            agent_id="team" if named else None,
         ),
         memory=MemoryConfig(user_id="tenant-1"),
         output="silent",
@@ -87,9 +91,10 @@ def test_two_agents_share_knowledge_within_same_user_tenant(monkeypatch, tmp_pat
         knowledge=kb,
         memory=MemoryConfig(user_id="tenant-1"),
         output="silent",
+        **({"retrieval_config": {"agent_id": "team"}} if named else {}),
     )
-    ctx, _ = reader._get_knowledge_context("event sourcing", use_rag=False)
-    assert "event sourcing" in ctx
+    ctx, _ = reader._get_knowledge_context("event sourcing", use_rag=use_rag)
+    assert ("event sourcing" in ctx) is named
 
 
 def test_explicit_knowledge_config_agent_id_isolates_partitions(monkeypatch, tmp_path):
@@ -216,6 +221,17 @@ def test_agent_id_property_still_filters_the_agents_own_store(db_path):
     assert agent.knowledge.get_all(agent_id=agent.agent_id).results
 
 
+def test_deleting_an_agents_entries_leaves_other_users_alone(db_path):
+    alice, bob = (_agent(db_path, ["The office opens at nine."], user_id=user, agent_id="team")
+                  for user in ("alice", "bob"))
+    for agent in (alice, bob):
+        agent._ensure_knowledge_processed()
+    assert len(alice.knowledge.get_all(agent_id=alice.agent_id).results) == 1
+    alice.knowledge.delete_all(agent_id=alice.agent_id)
+    assert _context(alice, "office") == ""
+    assert "nine" in _context(bob, "office")
+
+
 def test_sources_stay_readable_when_user_id_is_assigned_later(db_path):
     agent = _agent(db_path, ["The office opens at nine."])
     agent._ensure_knowledge_processed()
@@ -231,12 +247,42 @@ def test_shared_instance_works_when_the_agent_has_no_user_id(db_path):
     assert "nine" in _context(agent, "office")
 
 
-def test_shared_instance_is_not_searched_twice_for_an_agent_without_an_id(db_path, monkeypatch):
+def test_shared_instance_is_searched_once(db_path, monkeypatch):
     kb = Knowledge(config={"vector_store": {"provider": "sqlite", "config": {"db_path": str(db_path)}}})
     kb.store("The office opens at nine.", user_id="praison")
     agent = Agent(name="A", instructions="x", knowledge=kb, output="silent")
+    assert agent.agent_id
+    searches, search = [], kb.memory.search
+    monkeypatch.setattr(kb.memory, "search", lambda *a, **kw: searches.append(kw) or search(*a, **kw))
     monkeypatch.setattr(kb.memory, "get_all", lambda **kwargs: pytest.fail("extra lookup"))
     assert "nine" in _context(agent, "office")
+    assert len(searches) == 1
+
+
+def test_entries_of_other_agents_do_not_crowd_out_the_shared_ones(db_path):
+    kb = Knowledge(config={"vector_store": {"provider": "sqlite", "config": {"db_path": str(db_path)}}})
+    for i in range(30):
+        kb.store(f"The office memo {i} is private.", user_id="praison", agent_id="someone-else")
+    kb.store("The office opens at nine.", user_id="praison")
+    kb.store("The office of bob.", user_id="bob")
+    agent = Agent(name="A", instructions="x", knowledge=kb, output="silent")
+    for use_rag in (False, True):
+        ctx = _context(agent, "office", use_rag)
+        assert "nine" in ctx and "private" not in ctx and "bob" not in ctx
+    assert "private" in agent.retrieve("office", agent_id="someone-else").context
+
+
+def test_rows_from_a_store_that_reports_the_agent_beside_the_metadata():
+    """MongoDB and mem0 results are plain dicts with the ids at the top level."""
+    class Store:
+        def search(self, query, **kwargs):
+            return {"results": [{"memory": "a", "agent_id": "other", "metadata": None},
+                                {"memory": "b", "agent_id": "me"}, {"memory": "c"}]}
+
+    knowledge = Knowledge()
+    knowledge.__dict__["memory"] = Store()
+    assert [r["memory"] for r in knowledge.search("x", user_id="u", visible_to="me")] == ["b", "c"]
+    assert [r["memory"] for r in knowledge.search("x", user_id="u", visible_to="")] == ["c"]
 
 
 def test_agents_with_their_own_entries_in_a_shared_instance_stay_apart(db_path):
@@ -251,7 +297,7 @@ def test_agents_with_their_own_entries_in_a_shared_instance_stay_apart(db_path):
         assert "band" in _context(hr, "salary", use_rag)
         assert "faq" in _context(support, "salary", use_rag)
         assert "band" not in _context(support, "salary", use_rag)
-        assert "band" in _context(other, "salary", use_rag)
+        assert _context(other, "salary", use_rag) == ""
     assert "band" not in support.retrieve("salary").context
 
 
@@ -364,6 +410,68 @@ def test_changed_chunk_size_indexes_again(db_path, tmp_path):
     assert _row_count(db_path) > before
 
 
+@pytest.mark.parametrize("lost", ["all", "some"])
+def test_failed_update_keeps_the_old_entries_until_the_next_start(db_path, tmp_path, monkeypatch, lost):
+    doc = tmp_path / "guide.md"
+    doc.write_text("The refund window is 30 days.")
+    settings = {"chunk_size": 60, "chunk_overlap": 0}
+    _agent(db_path, [doc], **settings)._ensure_knowledge_processed()
+
+    doc.write_text("\n\n".join(f"Section {i}: the refund window is {i} weeks." for i in range(20)))
+    real_store, calls = Knowledge.store, []
+
+    def failing(self, text, **kwargs):
+        calls.append(text)
+        return real_store(self, text, **kwargs) if lost == "some" and len(calls) == 1 else []
+
+    monkeypatch.setattr(Knowledge, "store", failing)
+    assert "30 days" in _context(_agent(db_path, [doc], **settings), "30 days")
+    monkeypatch.setattr(Knowledge, "store", real_store)
+    ctx = _context(_agent(db_path, [doc], **settings), "refund window")
+    assert "weeks" in ctx and "30 days" not in ctx
+
+
+def test_emptied_file_loses_its_old_entries(db_path, tmp_path):
+    doc = tmp_path / "guide.md"
+    doc.write_text("The refund window is 30 days.")
+    _agent(db_path, [doc])._ensure_knowledge_processed()
+    doc.write_text("")
+    assert _context(_agent(db_path, [doc]), "refund window") == ""
+
+
+def test_store_that_merges_entries_is_cleared_before_an_update():
+    """mem0 can put new text in an old entry, which must not be deleted afterwards."""
+    from types import SimpleNamespace
+    from praisonaiagents.knowledge.adapters.mem0_adapter import Mem0Adapter
+    from praisonaiagents.knowledge.indexing import _source_id, index_source
+
+    order = []
+    store = SimpleNamespace(delete=lambda i: order.append(("delete", i)), merges_entries=Mem0Adapter.merges_entries)
+    knowledge = SimpleNamespace(
+        memory=store, config={}, store=lambda text, **kw: order.append(("store", text)) or {"results": []})
+    old = SimpleNamespace(id="1", metadata={"source_hash": "outdated"})
+    index_source(knowledge, "some text", {"user_id": "u"}, {_source_id("some text"): [old]})
+    assert order == [("delete", "1"), ("store", "some text")]
+
+
+def test_cloud_object_is_fetched_on_every_start_and_replaced(db_path, tmp_path, monkeypatch):
+    content = ["The refund window is 30 days."]
+
+    def fetch(uri, dest_dir):
+        path = f"{dest_dir}/policy.txt"
+        with open(path, "w") as f:
+            f.write(content[0])
+        return path
+
+    monkeypatch.setattr("praisonaiagents.knowledge.knowledge.fetch_cloud_source", fetch)
+    source = "s3://bucket/policy.txt"
+    assert "30 days" in _context(_agent(db_path, [source]), "refund window")
+    content[0] = "The refund window is 14 days."
+    ctx = _context(_agent(db_path, [source]), "refund window")
+    assert "14 days" in ctx and "30 days" not in ctx
+    assert _row_count(db_path) == 1
+
+
 def test_list_results_from_an_adapter_are_understood():
     from praisonaiagents.knowledge.indexing import stored_entries
 
@@ -389,6 +497,18 @@ def test_partition_from_retrieval_config_wins_and_survives_cloning(db_path):
 
     private = _agent(db_path, ["x y z"])
     assert _partition(private.clone_for_channel()) == _partition(private)
+
+
+def test_channel_clone_reuses_the_store_and_the_chunks_of_its_agent(db_path, tmp_path, monkeypatch):
+    doc = tmp_path / "guide.md"
+    doc.write_text(" ".join(f"word{i}" for i in range(400)))
+    agent = _agent(db_path, [doc], retrieval_config={"chunk_size": 100, "chunk_overlap": 0})
+    agent._ensure_knowledge_processed()
+    stored, real_store = [], Knowledge.store
+    monkeypatch.setattr(
+        Knowledge, "store", lambda self, text, **kw: stored.append(text) or real_store(self, text, **kw))
+    assert "word1" in _context(agent.clone_for_channel(), "word1")
+    assert stored == []
 
 
 def test_partition_survives_a_config_round_trip():

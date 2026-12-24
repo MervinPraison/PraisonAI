@@ -64,9 +64,14 @@ SUPPORTED_EXTENSIONS = sum(DOCUMENT_EXTENSIONS.values(), ())
 
 
 class Knowledge:
-    # {agent.agent_id: partition}, set by the Agent that owns this store, so its
-    # per-instance id selects the rows it keeps under a restart-stable key.
-    _agent_id_aliases: dict = {}
+    # {agent.agent_id: {"user_id", "agent_id"}}, set by the Agent that owns this
+    # store, so its per-instance id selects the rows it keeps under a stable key.
+    _agent_partitions: dict = {}
+
+    def _stored_ids(self, user_id, agent_id):
+        """The ids the rows of ``agent_id`` are stored under, never another user's."""
+        partition = self._agent_partitions.get(agent_id)
+        return (user_id or partition["user_id"], partition["agent_id"]) if partition else (user_id, agent_id)
 
     def __init__(self, config=None, verbose=None):
         self._config = config
@@ -384,7 +389,7 @@ class Knowledge:
                 set this so a chunk ending in ``.txt``/``.pdf``/``.doc``/``.docx``
                 is not mistaken for a path and re-dispatched to ``add()``.
         """
-        agent_id = self._agent_id_aliases.get(agent_id, agent_id)
+        user_id, agent_id = self._stored_ids(user_id, agent_id)
         try:
             if isinstance(content, str):
                 if not is_content and any(content.lower().endswith(ext) for ext in ['.pdf', '.doc', '.docx', '.txt']):
@@ -419,14 +424,14 @@ class Knowledge:
 
     def get_all(self, user_id=None, agent_id=None, run_id=None):
         """Retrieve all memories."""
-        agent_id = self._agent_id_aliases.get(agent_id, agent_id)
+        user_id, agent_id = self._stored_ids(user_id, agent_id)
         return self.memory.get_all(user_id=user_id, agent_id=agent_id, run_id=run_id)
 
     def get(self, memory_id):
         """Retrieve a specific memory by ID."""
         return self.memory.get(memory_id)
 
-    def search(self, query, user_id=None, agent_id=None, run_id=None, rerank=None, **kwargs):
+    def search(self, query, user_id=None, agent_id=None, run_id=None, rerank=None, visible_to=None, **kwargs):
         """Search for memories related to a query.
         
         Args:
@@ -435,18 +440,24 @@ class Knowledge:
             agent_id: Optional agent ID for agent-specific search  
             run_id: Optional run ID for run-specific search
             rerank: Whether to use Mem0's advanced reranking. If None, uses config default
+            visible_to: Without ``agent_id``: leave out the entries of agents other
+                than this one ("" leaves out those of every agent)
             **kwargs: Additional search parameters to pass to Mem0 (keyword_search, filter_memories, etc.)
         
         Returns:
             List of search results, reranked if rerank=True
         """
-        agent_id = self._agent_id_aliases.get(agent_id, agent_id)
+        user_id, agent_id = self._stored_ids(user_id, agent_id)
         # Use config default if rerank not explicitly specified
         if rerank is None:
             rerank = self.config.get("reranker", {}).get("default_rerank", False)
         
         try:
-            results = self.memory.search(query, user_id=user_id, agent_id=agent_id, run_id=run_id, rerank=rerank, **kwargs)
+            if visible_to is None or agent_id is not None:
+                results = self.memory.search(query, user_id=user_id, agent_id=agent_id, run_id=run_id, rerank=rerank, **kwargs)
+            else:
+                results = self._search_visible(
+                    query, visible_to, user_id=user_id, run_id=run_id, rerank=rerank, **kwargs)
         except TypeError as e:
             # Additional safeguard for mem0 MongoDB vector store issues
             error_msg = str(e).lower()
@@ -464,6 +475,26 @@ class Knowledge:
         self._emit_knowledge_event("search", query, results, agent_id)
         
         return results
+
+    def _search_visible(self, query, visible_to, limit=10, **kwargs):
+        """Search, leaving out rows whose ``agent_id`` is not ``visible_to``.
+
+        Stores can only match an id, so the rows are filtered here. When that
+        leaves too few, a wider search looks past the rows of other agents.
+        """
+        def owner(row):
+            if isinstance(row, dict):
+                return row.get("agent_id") or (row.get("metadata") or {}).get("agent_id")
+            return (getattr(row, "metadata", None) or {}).get("agent_id")
+
+        fetch = limit
+        while True:
+            found = self.memory.search(query, limit=fetch, **kwargs)
+            rows = (found.get("results") if isinstance(found, dict) else getattr(found, "results", found)) or []
+            visible = [row for row in rows if owner(row) in (None, "", visible_to)]
+            if len(visible) == len(rows) or len(visible) >= limit or len(rows) < fetch or fetch >= 1000:
+                return visible[:limit]
+            fetch = min(fetch * 10, 1000)
 
     def update(self, memory_id, data):
         """Update a memory."""
@@ -483,7 +514,7 @@ class Knowledge:
 
     def delete_all(self, user_id=None, agent_id=None, run_id=None):
         """Delete all memories."""
-        agent_id = self._agent_id_aliases.get(agent_id, agent_id)
+        user_id, agent_id = self._stored_ids(user_id, agent_id)
         if hasattr(self.memory, "delete_all"):
             self.memory.delete_all(user_id=user_id, agent_id=agent_id, run_id=run_id)
         else:

@@ -72,7 +72,7 @@ def _knowledge_scope(agent: "Agent") -> Dict[str, Any]:
       across restarts (``agent.agent_id`` is new for every ``Agent``), or to the
       partition named by ``KnowledgeConfig(agent_id=...)``.
     - A ``Knowledge`` instance passed in is shared by all agents of a user, except
-      that an agent with entries under its own ``agent_id`` there reads just those.
+      for entries stored under an ``agent_id``: only that agent reads those.
     - Any other object given as ``knowledge=`` receives both ids and applies them itself.
     """
     if getattr(agent, "_knowledge_partition", None):
@@ -83,13 +83,8 @@ def _knowledge_scope(agent: "Agent") -> Dict[str, Any]:
         return {"user_id": agent.user_id, "agent_id": named or agent.agent_id}
     scope: Dict[str, Any] = {"user_id": agent.user_id or _DEFAULT_USER_ID}
     if named:
-        scope["agent_id"] = named
-    elif getattr(agent, "_agent_id", None):  # created on first use: nothing is stored under it before
-        from praisonaiagents.knowledge.indexing import list_entries
-        own = {**scope, "agent_id": agent._agent_id}
-        if list_entries(agent.knowledge, own, limit=1):
-            return own
-    return scope
+        return {**scope, "agent_id": named}
+    return {**scope, "visible_to": getattr(agent, "_agent_id", None) or ""}
 
 
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
@@ -2742,7 +2737,9 @@ Your Role: {self.role}
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
-        # May come from retrieval_config=, which the clone does not receive.
+        # retrieval_config= is not a clone argument. Without it the clone would use
+        # another store, or rebuild the sources it shares with this agent.
+        clone._retrieval_config = self._retrieval_config
         clone._knowledge_agent_id = self._knowledge_agent_id
         clone.user_id = self.user_id  # memory and knowledge are scoped to it
         # Team autonomy and runtime registration can change the live hook list.
@@ -5672,7 +5669,7 @@ Summary:"""
                 "agent_id": self._knowledge_agent_id or partition_key(self.name, self._knowledge_sources),
             }
             # This agent's per-instance id keeps working as a filter on its store.
-            self.knowledge._agent_id_aliases = {self.agent_id: self._knowledge_partition["agent_id"]}
+            self.knowledge._agent_partitions = {self.agent_id: self._knowledge_partition}
 
             # Process all knowledge sources
             stored = stored_entries(self.knowledge, self._knowledge_partition)

@@ -286,6 +286,7 @@ class MongoDBKnowledgeAdapter:
                                 "_id": 1,
                                 "content": 1,
                                 "metadata": 1,
+                                "agent_id": 1,
                                 "timestamp": 1,
                                 "score": {"$meta": "vectorSearchScore"}
                             }
@@ -300,6 +301,7 @@ class MongoDBKnowledgeAdapter:
                             "id": str(doc["_id"]),
                             "text": doc["content"],
                             "metadata": doc.get("metadata", {}),
+                            "agent_id": doc.get("agent_id"),
                             "score": doc.get("score", 0.0),
                             "timestamp": doc.get("timestamp")
                         })
@@ -323,6 +325,7 @@ class MongoDBKnowledgeAdapter:
                     "id": str(doc["_id"]),
                     "text": doc["content"],
                     "metadata": doc.get("metadata", {}),
+                    "agent_id": doc.get("agent_id"),
                     "score": doc.get("score", 0.0),
                     "timestamp": doc.get("timestamp")
                 })

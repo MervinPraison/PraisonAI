@@ -527,21 +527,16 @@ def partition_key(name: Optional[str], sources: List[Any]) -> str:
     return f"kb-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:32]}"
 
 
-def list_entries(knowledge: Any, scope: Dict[str, Any], limit: int = 1_000_000) -> list:
-    """List the entries of ``knowledge`` in ``scope``; empty when it cannot."""
-    from .models import SearchResult, normalize_search_result
-    try:
-        found = knowledge.memory.get_all(**scope, limit=limit)
-    except Exception as e:
-        logger.debug("Could not list stored knowledge: %s", e)
-        return []
-    return (found if isinstance(found, SearchResult) else normalize_search_result(found)).results
-
-
 def stored_entries(knowledge: Any, scope: Dict[str, Any]) -> Dict[str, Optional[list]]:
     """Group the entries that ``index_source`` stored in ``scope`` by source id."""
+    from .models import SearchResult, normalize_search_result
     stored: Dict[str, Optional[list]] = {}
-    for entry in list_entries(knowledge, scope):
+    try:
+        found = knowledge.memory.get_all(**scope, limit=1_000_000)
+    except Exception as e:
+        logger.debug("Could not list stored knowledge: %s", e)
+        return stored
+    for entry in (found if isinstance(found, SearchResult) else normalize_search_result(found)).results:
         source_id = (entry.metadata or {}).get("knowledge_source")
         if source_id:
             stored.setdefault(source_id, []).append(entry)
@@ -572,6 +567,7 @@ def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dic
 
 
 def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[str, Optional[list]]) -> None:
+    from .cloud import is_cloud_source
     is_file = os.path.exists(source)
     source_id = _source_id(source)
     entries = stored.get(source_id, [])
@@ -585,22 +581,33 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
         config.get("chunker"),
         embedder.get("provider"), (embedder.get("config") or {}).get("model"),
     ], sort_keys=True, default=str).encode("utf-8")).hexdigest()
-    if entries and all(e.metadata.get("source_hash") == source_hash for e in entries) \
+    # The object behind a cloud URI can change while the URI does not: always fetch it.
+    if entries and not is_cloud_source(source) \
+            and all(e.metadata.get("source_hash") == source_hash for e in entries) \
             and len(entries) >= entries[0].metadata.get("chunks", 1):
         return
-    _delete_entries(knowledge, entries)
     stored[source_id] = None
+    # Old entries stay readable until the new ones are stored. mem0 may instead
+    # merge new text into an old entry, so there they have to go first.
+    if entries and getattr(knowledge.memory, "merges_entries", False):
+        _delete_entries(knowledge, entries)
+        entries = []
     metadata = {"knowledge_source": source_id, "source_hash": source_hash}
-    if not is_file:
-        knowledge.store(source, metadata=metadata, **scope)
-        return
     try:
-        knowledge.add(source, metadata=metadata, **scope)
+        result = (knowledge.add if is_file else knowledge.store)(source, metadata=metadata, **scope)
+    except ValueError:
+        _delete_entries(knowledge, entries)  # the file no longer has any text to read
+        raise
     except (Exception, KeyboardInterrupt, SystemExit, GeneratorExit):
         raise
     except BaseException as e:
         # A native backend's panic must not end the process (issue #4376).
         raise RuntimeError(f"Knowledge indexing backend crashed on {source}") from e
+    failed = result.get("failed_chunks") if isinstance(result, dict) else not getattr(result, "success", True)
+    if result and not failed:
+        _delete_entries(knowledge, entries)
+    elif entries:
+        logger.warning("Could not update %s in the knowledge store; keeping its old entries", source_id)
 
 
 def _delete_entries(knowledge: Any, entries: Optional[list]) -> None:

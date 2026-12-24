@@ -529,7 +529,7 @@ class SQLiteKnowledgeAdapter:
         
         conn = self._get_conn()
         
-        sql = "SELECT id, content, metadata FROM knowledge WHERE 1=1"
+        sql = "SELECT id, content, metadata, agent_id FROM knowledge WHERE 1=1"
         params = []
         
         if user_id:
@@ -577,6 +577,8 @@ class SQLiteKnowledgeAdapter:
         items = []
         for row in rows:
             metadata = json.loads(row[2] or "{}")
+            if row[3]:
+                metadata["agent_id"] = row[3]  # as in the Chroma and mem0 results
             items.append(SearchResultItem(
                 id=row[0],
                 text=row[1],
