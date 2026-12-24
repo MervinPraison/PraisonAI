@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from functools import partial, wraps
 from io import StringIO
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 from typing import Any, Dict, List, Optional, Union, Literal, Callable, TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
@@ -527,6 +528,13 @@ def _bind_agent_request_limiter(llm, limiter, cancel_token=None):
 
 class _AgentRequestCancelled(InterruptedError, PraisonAIError):
     """An Agent turn stopped while waiting to submit a provider request."""
+
+
+class _ResponsesEndpointMissing(InterruptedError, PraisonAIError):
+    """A custom base_url has no /responses route: send this turn to Chat Completions.
+
+    An ``InterruptedError``, so that model middleware may not retry or answer in its place.
+    """
 
 
 class LLMResponseError(Exception):
@@ -1998,7 +2006,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     
                 return result
 
-            except _AgentRequestCancelled:
+            except (_AgentRequestCancelled, _ResponsesEndpointMissing):
                 raise
             except Exception as e:
                 last_error = e
@@ -2114,7 +2122,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     
                 return result
 
-            except _AgentRequestCancelled:
+            except (_AgentRequestCancelled, _ResponsesEndpointMissing):
                 raise
             except Exception as e:
                 last_error = e
@@ -4017,6 +4025,7 @@ Respond with ONLY a valid JSON tool call in this format:
             from ._continuation import OutputContinuation, is_structured
             # Schema-enforced output cannot be continued as a text suffix.
             _continuation = OutputContinuation(False if (output_json or output_pydantic or is_structured(getattr(self, "response_format", None))) else output_continuation)
+            responses_missing = False  # this turn's server answered 404/405 on /responses
 
             while iteration_count < max_iterations:
                 # Continue only when *this* response hit the length limit, not on a
@@ -4045,7 +4054,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     # ── Responses API path ──────────────────────────────────
                     # OpenAI models use the Responses API which returns text
                     # and tool calls as separate output items — no content:null.
-                    if self._supports_responses_api():
+                    if not responses_missing and self._should_use_responses_api(kwargs):
                         # A refusal belongs to one provider response. If that
                         # response also requested tools, classify the follow-up
                         # independently without clearing stronger loop outcomes.
@@ -5147,6 +5156,8 @@ Respond with ONLY a valid JSON tool call in this format:
                         final_response_text = response_text.strip() if response_text else ""
                         break
                         
+                except _ResponsesEndpointMissing:
+                    responses_missing = True  # repeat this step on Chat Completions
                 except (LLMResponseError, ToolExecutionError, BudgetExceededError, _AgentRequestCancelled):
                     raise
                 except Exception as e:
@@ -5643,7 +5654,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Responses API models stream over the Responses API, as
                     # get_response() does (F-05). Tool turns keep the Chat
                     # Completions stream below, which runs the tool loop.
-                    if self._supports_responses_api() and not formatted_tools:
+                    if self._should_use_responses_api(kwargs) and not formatted_tools:
                         responses_params = self._build_responses_params(
                             messages=messages,
                             temperature=temperature,
@@ -5651,14 +5662,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             output_pydantic=output_pydantic,
                             **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'},
                         )
-                        _responses_text, _, _responses_final = yield from self._stream_responses_api_events(
-                            responses_params, verbose=verbose, on_text_delta=_commit_stream)
-                        if _responses_final is not None:
-                            self._track_token_usage(_responses_final, self.model)
-                        if _responses_text and _responses_text.strip():
-                            _get_display_functions()['execute_sync_callback'](
-                                'llm_content', content=_responses_text.strip(), agent_name=agent_name)
-                        return
+                        try:
+                            _responses_text, _, _responses_final = yield from self._stream_responses_api_events(
+                                responses_params, verbose=verbose, on_text_delta=_commit_stream)
+                        except _ResponsesEndpointMissing:
+                            pass  # no text was sent: use the Chat Completions stream below
+                        else:
+                            if _responses_final is not None:
+                                self._track_token_usage(_responses_final, self.model)
+                            if _responses_text and _responses_text.strip():
+                                _get_display_functions()['execute_sync_callback'](
+                                    'llm_content', content=_responses_text.strip(), agent_name=agent_name)
+                            return
                     
                     stream_iterator = self._completion_with_retry(
                         **self._build_completion_params(
@@ -6615,6 +6630,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             from ._continuation import OutputContinuation, is_structured
             # Schema-enforced output cannot be continued as a text suffix.
             _continuation = OutputContinuation(False if (output_json or output_pydantic or is_structured(getattr(self, "response_format", None))) else output_continuation)
+            responses_missing = False  # this turn's server answered 404/405 on /responses
 
             while iteration_count < max_iterations:
                 # Continue only when *this* response hit the length limit, not on a
@@ -6641,7 +6657,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 ollama_tool_result_mapping: Dict[str, Any] = {}
                 
                 # ── Responses API path (async) ──────────────────────────
-                if self._supports_responses_api():
+                if not responses_missing and self._should_use_responses_api(kwargs):
                     if iteration_count > 0 and self._last_stop_reason == "refused":
                         self._last_stop_reason = "completed"
                     responses_params = self._build_responses_params(
@@ -6654,21 +6670,25 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                     current_time = time.time()
 
-                    if stream:
-                        response_text, tool_calls, stream_response = await self._stream_responses_api_async(
-                            responses_params,
-                            stream_callback=kwargs.get('stream_callback'),
-                            emit_events=kwargs.get('emit_events', False),
-                        )
-                        # Streamed calls still incur real token cost; track
-                        # usage from the final response.completed event.
-                        if stream_response is not None:
-                            self._track_token_usage(stream_response, self.model)
-                            _final_llm_response = stream_response
-                    else:
-                        resp = await self._call_responses_api_async(**responses_params)
-                        response_text, tool_calls, _reasoning = self._extract_from_responses_output(resp)
-                        _final_llm_response = resp
+                    try:
+                        if stream:
+                            response_text, tool_calls, stream_response = await self._stream_responses_api_async(
+                                responses_params,
+                                stream_callback=kwargs.get('stream_callback'),
+                                emit_events=kwargs.get('emit_events', False),
+                            )
+                            # Streamed calls still incur real token cost; track
+                            # usage from the final response.completed event.
+                            if stream_response is not None:
+                                self._track_token_usage(stream_response, self.model)
+                                _final_llm_response = stream_response
+                        else:
+                            resp = await self._call_responses_api_async(**responses_params)
+                            response_text, tool_calls, _reasoning = self._extract_from_responses_output(resp)
+                            _final_llm_response = resp
+                    except _ResponsesEndpointMissing:
+                        responses_missing = True  # repeat this step on Chat Completions
+                        continue
 
                     # Build Chat-Completions-compatible final_response
                     final_response = {
@@ -7610,26 +7630,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         unrecognised finish reasons are a no-op — zero overhead on success.
         """
         try:
-            finish_reason = None
-            refusal = None
-            if isinstance(response, dict):
-                choices = response.get("choices") or []
-                if choices:
-                    choice = choices[0]
-                    finish_reason = choice.get("finish_reason")
-                    msg = choice.get("message") or {}
-                    if isinstance(msg, dict):
-                        refusal = msg.get("refusal")
-                    else:
-                        refusal = getattr(msg, "refusal", None)
+            choices = _field(response, "choices") or []
+            if choices:
+                choice = choices[0]
+                finish_reason = _field(choice, "finish_reason")
+                msg = _field(choice, "message")
+                refusal = _field(msg, "refusal")
+                if not refusal:
+                    # LiteLLM can keep the provider's refusal in this mapping.
+                    refusal = _field(_field(msg, "provider_specific_fields"), "refusal")
             else:
-                choices = getattr(response, "choices", None) or []
-                if choices:
-                    choice = choices[0]
-                    finish_reason = getattr(choice, "finish_reason", None)
-                    msg = getattr(choice, "message", None)
-                    refusal = getattr(msg, "refusal", None) if msg is not None else None
-            if not choices:
                 from .openai_client import OpenAIClient
                 finish_reason = OpenAIClient._responses_incomplete_finish_reason(response)
                 refusal = OpenAIClient._extract_responses_refusal(response)
@@ -8028,6 +8038,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Override with any provided parameters
         base_model = params.get("model")
         params.update(override_params)
+        if self._responses_fallback_marked(self._responses_target_url(override_params)):
+            self._rename_responses_options(params)
+            # Stay on the same server: completion() lets base_url win, responses() api_base.
+            if override_params.get("api_base"):
+                params["base_url"] = override_params["api_base"]
 
         # A per-call or failover-profile model override bypasses
         # _resolve_openai_compatible_model, so route nvidia/ ids here too.
@@ -8284,6 +8299,81 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
     # ── Responses API support ───────────────────────────────────────────
     # These methods add a Responses API call path alongside the existing
     # Chat Completions path.  Model detection gates which path is used.
+
+    # Custom endpoints (vLLM, LM Studio, a gateway) found to have no /responses.
+    _responses_unsupported_bases: frozenset = frozenset()
+
+    def _should_use_responses_api(self, overrides: Dict[str, Any]) -> bool:
+        """Whether this request's model and server take the Responses route."""
+        return self._supports_responses_api() and not self._responses_fallback_marked(
+            self._responses_target_url(overrides))
+
+    def _responses_target_url(self, params: Dict[str, Any]) -> Optional[str]:
+        """Base URL a Responses call with ``params`` is sent to; None is OpenAI's own."""
+        return (params.get("api_base") or params.get("base_url") or getattr(self, "base_url", None)
+                or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE"))
+
+    @staticmethod
+    def _responses_endpoint_key(url: Optional[str]) -> str:
+        """Scheme, host, port and path of ``url``: no credentials or query string."""
+        parsed = urlsplit(str(url or ""))
+        if not parsed.hostname:
+            return ""
+        port = parsed.port or {"http": 80, "https": 443}.get(parsed.scheme)
+        return f"{parsed.scheme}://{parsed.hostname}:{port}{parsed.path.rstrip('/')}"
+
+    def _responses_fallback_marked(self, url: Optional[str]) -> bool:
+        marked = self._responses_unsupported_bases
+        return bool(marked) and self._responses_endpoint_key(url) in marked
+
+    def _mark_responses_fallback(self, url: Optional[str]) -> None:
+        key = self._responses_endpoint_key(url)
+        self._responses_unsupported_bases |= {key}
+        logger.info("%s has no Responses API; using Chat Completions from now on", key)
+
+    def _custom_responses_missing(self, error: BaseException, params: Dict[str, Any]) -> bool:
+        """True for a 404/405 that means a custom server has no /responses route.
+
+        On OpenAI and Azure hosts it is a real model error. An expired
+        ``previous_response_id`` is a 404 from a server that has the route, and
+        Chat Completions cannot load the turns behind an id the caller passed.
+        """
+        if params.get("previous_response_id"):
+            return False
+        from .error_classifier import _extract_status_code
+        host = urlsplit(str(self._responses_target_url(params) or "")).hostname
+        if not host or f".{host}".endswith((
+                ".api.openai.com", ".openai.azure.com", ".services.ai.azure.com", ".cognitiveservices.azure.com")):
+            return False
+        status, seen = None, []
+        current: Optional[BaseException] = error
+        while current is not None and current not in seen:
+            seen.append(current)
+            if "previous_response_not_found" in f"{current} {getattr(current, 'code', '')} {getattr(current, 'body', '')}":
+                return False
+            if status in (None, 400):  # LiteLLM can wrap a 405 in a 400
+                status = _extract_status_code(current)
+            current = current.__cause__ or current.__context__
+        return status in (404, 405)
+
+    @staticmethod
+    def _rename_responses_options(params: Dict[str, Any]) -> None:
+        """Give the options a caller spelled the Responses way their Chat Completions names."""
+        limit, text, choice = params.pop("max_output_tokens", None), params.pop("text", None), params.get("tool_choice")
+        if limit is not None:
+            params["max_tokens"] = limit
+        if isinstance(text, dict) and text.get("format"):
+            spec = dict(text["format"])
+            kind = spec.pop("type", None)
+            params["response_format"] = {"type": kind, kind: spec} if kind == "json_schema" else {"type": kind}
+        if isinstance(choice, dict) and choice.get("type") == "function" and "function" not in choice:
+            params["tool_choice"] = {"type": "function", "function": {"name": choice.get("name")}}
+
+    def _raise_if_responses_missing(self, error: Exception, params: Dict[str, Any]) -> None:
+        """Remember a server without /responses and send the caller to Chat Completions."""
+        if self._custom_responses_missing(error, params):
+            self._mark_responses_fallback(self._responses_target_url(params))
+            raise _ResponsesEndpointMissing("this base_url has no /responses route") from error
 
     def _supports_responses_api(self) -> bool:
         """
@@ -8623,17 +8713,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         import litellm
 
         def call_responses(**provider_params):
-            request = self._prepare_responses_continuation(provider_params)
-            if request is None:
-                return litellm.responses(**provider_params)
-            # The outer retry driver already acquired permits for the first
-            # submission. Continuation fallback sends a second request.
-            response = request.call(litellm.responses, before_fallback=self._acquire_responses_request_limits)
-            text, calls, _reasoning = self._extract_from_responses_output(response)
-            message = {"role": "assistant", "content": text, "tool_calls": calls}
-            output = self._build_responses_params([message])["input"]
-            request.complete(response, output)
-            return response
+            try:
+                request = self._prepare_responses_continuation(provider_params)
+                if request is None:
+                    return litellm.responses(**provider_params)
+                # The outer retry driver already acquired permits for the first
+                # submission. Continuation fallback sends a second request.
+                response = request.call(litellm.responses, before_fallback=self._acquire_responses_request_limits)
+                text, calls, _reasoning = self._extract_from_responses_output(response)
+                message = {"role": "assistant", "content": text, "tool_calls": calls}
+                output = self._build_responses_params([message])["input"]
+                request.complete(response, output)
+                return response
+            except Exception as exc:
+                self._raise_if_responses_missing(exc, provider_params)
+                raise
 
         return self._call_with_retry(call_responses, **params)
 
@@ -8665,17 +8759,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         import litellm
 
         async def call_responses(**provider_params):
-            request = self._prepare_responses_continuation(provider_params)
-            if request is None:
-                return await litellm.aresponses(**provider_params)
-            response = await request.acall(
-                litellm.aresponses, before_fallback=self._acquire_responses_request_limits_async
-            )
-            text, calls, _reasoning = self._extract_from_responses_output(response)
-            message = {"role": "assistant", "content": text, "tool_calls": calls}
-            output = self._build_responses_params([message])["input"]
-            request.complete(response, output)
-            return response
+            try:
+                request = self._prepare_responses_continuation(provider_params)
+                if request is None:
+                    return await litellm.aresponses(**provider_params)
+                response = await request.acall(
+                    litellm.aresponses, before_fallback=self._acquire_responses_request_limits_async
+                )
+                text, calls, _reasoning = self._extract_from_responses_output(response)
+                message = {"role": "assistant", "content": text, "tool_calls": calls}
+                output = self._build_responses_params([message])["input"]
+                request.complete(response, output)
+                return response
+            except Exception as exc:
+                self._raise_if_responses_missing(exc, provider_params)
+                raise
 
         response = await self._call_with_retry_async(call_responses, **params)
         if _track_usage:
@@ -9009,6 +9107,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
+            if not state["text"].tell():
+                self._raise_if_responses_missing(exc, params)
             fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
             if fb is None:
                 raise
@@ -9078,6 +9178,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
+            if not state["text"].tell():
+                self._raise_if_responses_missing(exc, params)
             fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
             if fb is None:
                 raise

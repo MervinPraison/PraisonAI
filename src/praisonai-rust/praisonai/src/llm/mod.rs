@@ -4,7 +4,7 @@
 //! OpenAI-compatible endpoints, Anthropic and Gemini are called directly over HTTP.
 //!
 //! The types shared by every provider live here. The rest is split by concern:
-//! `openai` (Chat Completions), `anthropic`
+//! `openai` (Chat Completions), `responses` (OpenAI's Responses API), `anthropic`
 //! and `gemini` (providers and their request bodies), `route` (which of them
 //! answers for a model), `driver` (what all of them do the same), `endpoint`
 //! (URL, credentials, one call), `http` (client, URL rules, bounded reads),
@@ -37,6 +37,7 @@ mod noted;
 mod openai;
 mod output;
 mod reply;
+mod responses;
 mod retry;
 mod route;
 mod schema;
@@ -59,6 +60,7 @@ pub use output::OutputSchema;
 pub use route::provider_for;
 pub(crate) use route::{has_base_url, native_provider};
 pub(crate) use reply::parse_reply;
+pub use responses::OpenAiResponsesProvider;
 pub(crate) use retry::{jittered, with_retries, DEFAULT_MAX_RETRIES, MAX_RETRY_AFTER};
 
 /// Message role in a conversation
@@ -155,8 +157,10 @@ impl Message {
 /// wrote it, and in that conversation. For a message whose reasoning was changed,
 /// or that is kept while something before it is not.
 ///
-/// That is Claude's thinking. Gemini's thought signatures stay: its docs ask for
-/// them unchanged, and do not say that they depend on what came before.
+/// That is the reasoning of Claude and of OpenAI's models. OpenAI drops what no
+/// longer fits by itself, but the summary in it can be what a hook took out.
+/// Gemini's thought signatures stay: its docs ask for them unchanged, and do not
+/// say that they depend on what came before.
 pub(crate) fn forget_context<'a>(calls: impl IntoIterator<Item = &'a mut ToolCall>) {
     noted::forget(calls);
 }

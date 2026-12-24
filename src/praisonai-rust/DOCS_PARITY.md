@@ -63,7 +63,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Plugins | 11 | 1 | 113 |
 | ✅ Process | 2 | 1 | 285 |
 | ✅ Prompts | 4 | 1 | 80 |
-| ✅ Providers | 6 | 1 | 183 |
+| ✅ Providers | 7 | 1 | 183 |
 | ✅ Query | 5 | 1 | 57 |
 | ✅ RAG | 6 | 1 | 150 |
 | ✅ Realtime | 3 | 1 | 70 |

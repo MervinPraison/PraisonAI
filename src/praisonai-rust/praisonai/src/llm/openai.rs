@@ -61,6 +61,7 @@ pub(super) const NO_TEMPERATURE: Fallback = Fallback {
 pub(super) const NO_SCHEMAS: &[&str] = &[
     "response_format",
     "response format",
+    "text.format",
     "json_schema",
     "json mode",
     "response mime type",
@@ -181,6 +182,8 @@ impl OpenAiProvider {
 struct Family {
     is_luna: bool,
     is_reasoning: bool,
+    /// Known not to reason. For an unknown model both are false.
+    never_reasons: bool,
 }
 
 impl Family {
@@ -190,12 +193,18 @@ impl Family {
         // Fine-tuned models are named `ft:<base model>:<organization>:...`.
         let bare = bare.strip_prefix("ft:").unwrap_or(&bare);
         let is_one_of = |families: &[&str]| families.iter().any(|name| in_family(bare, name));
+        let never_reasons = is_one_of(&["gpt-3.5", "gpt-4", "gpt-4o", "chatgpt-4o", "gpt-5-chat"]);
         Self {
             is_luna: in_family(bare, "gpt-6-luna"),
-            is_reasoning: is_one_of(&["gpt-5", "gpt-6", "o1", "o3", "o4"])
-                && !in_family(bare, "gpt-5-chat"),
+            is_reasoning: is_one_of(&["gpt-5", "gpt-6", "o1", "o3", "o4"]) && !never_reasons,
+            never_reasons,
         }
     }
+}
+
+/// Whether OpenAI's `model` is known to refuse the reasoning of earlier replies.
+pub(super) fn never_reasons(model: &str) -> bool {
+    Family::of(model).never_reasons
 }
 
 /// The effort and the temperature to send. Reasoning models take no temperature,
@@ -1222,7 +1231,7 @@ mod tests {
     fn what_our_providers_noted_does_not_go_to_gateways() {
         let google = json!({"google": {"thought_signature": "sig"}});
         let claude = json!({super::super::anthropic::EXTRA: {"content": [{"type": "thinking"}]}});
-        let openai = json!({"praisonai_openai": {"items": [{"type": "reasoning"}]}});
+        let openai = json!({super::super::responses::EXTRA: {"items": [{"type": "reasoning"}]}});
         let mut all = google.clone();
         for ours in [&claude, &openai] {
             let ours = ours.as_object().unwrap().clone();
