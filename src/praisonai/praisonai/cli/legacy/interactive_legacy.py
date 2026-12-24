@@ -313,8 +313,10 @@ def _start_interactive_mode(self, args):
                             console.print(f"[dim]─── End Task #{task_id} ───[/dim]")
                         console.print()
                     
-                    # Check for error tasks to display
-                    if worker_state['error_tasks']:
+                    # Show buffered chunks before the failure that ended the stream.
+                    if worker_state['error_tasks'] and (
+                        stream_deltas is None or stream_deltas.empty()
+                    ):
                         task = worker_state['error_tasks'].pop(0)
                         error = task.get('error', '')
                         
@@ -1866,18 +1868,12 @@ def _start_execution_worker(self, tools_list, console, session_state):
                                         stream_deltas.put(chunk)
                             streamed = True
                         except Exception as stream_exc:
-                            # If chunks were already emitted to the live display,
-                            # do NOT re-run the prompt via chat() — that would show
-                            # partial streamed tokens followed by a full second
-                            # answer. Keep the partial streamed text as-is and let
-                            # the display finalise it. Only fall back to the
-                            # non-streamed path when nothing streamed yet.
+                            # A visible partial reply cannot be replayed or committed.
                             if response_str:
-                                streamed = True
                                 note = f"\n\n[The reply was cut off by an error: {type(stream_exc).__name__}]"
-                                response_str += note  # not a finished answer
                                 if stream_deltas is not None:
                                     stream_deltas.put(note)
+                                raise
                             elif getattr(stream_exc, "_praisonai_tools_ran", False):
                                 raise  # a second run would repeat the finished tools
                             else:
@@ -2091,14 +2087,10 @@ def _process_interactive_prompt(self, prompt, tools_list, console, show_profilin
                 console.print()  # Final newline
         except Exception as stream_exc:
             if response_str:
-                # Chunks were already printed to the console — do NOT re-run the
-                # prompt via chat(), otherwise the user sees partial streamed
-                # output followed by a full second answer. Keep the partial
-                # streamed text and just terminate the line.
-                streamed = True
+                # The partial reply is already visible. Leave it out of history.
                 note = f"\n\n[The reply was cut off by an error: {type(stream_exc).__name__}]"
-                response_str += note  # not a finished answer
                 console.print(note, markup=False)
+                return
             elif getattr(stream_exc, "_praisonai_tools_ran", False):
                 raise  # a second run would repeat the finished tools
             else:
