@@ -32,32 +32,18 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { getDataDir } from '../../utils/data-dir';
 import { Logger } from '../../utils/logger';
+import { nodeRequire } from '../../utils/node-require';
 import { resolveInside } from '../../utils/safe-path';
+import { builtinSqlite } from './builtin-sqlite';
 import { LearnBackendNotAvailableError, type LearnEntryData, type LearnProtocol } from './protocols';
 
 // ============================================================================
 // Paths (Python parity: praisonaiagents/paths.py)
 // ============================================================================
 
-/**
- * PraisonAI data directory.
- * Python parity: praisonaiagents/paths.py:126-136 (`get_data_dir`) - the
- * priority order is `PRAISONAI_HOME`, existing `~/.praisonai`, legacy
- * `~/.praison`, `$XDG_DATA_HOME/praisonai`, then `~/.praisonai`.
- */
-export function getDataDir(): string {
-  const envHome = process.env.PRAISONAI_HOME;
-  if (envHome) return path.resolve(envHome);
-  const home = os.homedir();
-  const modern = path.join(home, '.praisonai');
-  if (fs.existsSync(modern)) return modern;
-  const legacy = path.join(home, '.praison');
-  if (fs.existsSync(legacy)) return legacy;
-  const xdg = process.env.XDG_DATA_HOME;
-  if (xdg) return path.join(xdg, 'praisonai');
-  return modern;
-}
+export { getDataDir };
 
 /**
  * Directory holding the learning stores (`<data dir>/learn`).
@@ -160,8 +146,9 @@ export interface LearnStorageBackend {
  *
  * Same schema as Python (`key TEXT PRIMARY KEY, data TEXT, created_at,
  * updated_at`) so a database written by either SDK is readable by the other.
- * Requires the optional `better-sqlite3` package; throws
- * {@link LearnBackendNotAvailableError} at construction when it is missing.
+ * Uses `better-sqlite3` when it is installed, else the driver built into Node
+ * 22.5 and later; without either it throws {@link LearnBackendNotAvailableError}
+ * at construction.
  */
 export class SQLiteLearnBackend implements LearnStorageBackend {
   readonly dbPath: string;
@@ -185,14 +172,14 @@ export class SQLiteLearnBackend implements LearnStorageBackend {
     let Database: any;
     try {
       // Optional dependency; resolved synchronously so the store API stays sync like Python.
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      Database = require('better-sqlite3');
+      Database = nodeRequire()('better-sqlite3');
     } catch (err) {
-      throw new LearnBackendNotAvailableError(
+      Database = builtinSqlite();
+      if (!Database) throw new LearnBackendNotAvailableError(
         'sqlite',
         `Learn backend 'sqlite' requires the optional 'better-sqlite3' package, which could not be loaded: ${
           (err as Error)?.message ?? String(err)
-        }`,
+        }. Install it with: npm install better-sqlite3`,
         'npm install better-sqlite3',
       );
     }

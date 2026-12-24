@@ -83,7 +83,7 @@ export function defineTool<TInput = any, TOutput = any>(
  * });
  * 
  * const result = await generateText({
- *   model: 'gpt-4o',
+ *   model: 'gpt-6-luna',
  *   prompt: 'What is the weather in Paris?',
  *   tools
  * });

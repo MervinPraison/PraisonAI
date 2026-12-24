@@ -4,20 +4,25 @@
  * Provides route handlers and React hooks for Next.js applications.
  */
 
-import type { RouteAgent } from './request-agent';
+import type { RouteAgentSource } from './request-agent';
 
 export interface RouteHandlerConfig {
   /**
    * Agent that answers `{ message }` or `{ messages }`. Each request is its own
-   * conversation; send `messages` to continue one. That is for an `Agent`: any
-   * other object with `chat()` serves every request itself and gets only the last
-   * message, so use `handler` if it needs the earlier ones.
+   * conversation; send `messages` to continue one. An `Agent` or a `Router` is
+   * copied for each request; the copies share a memory file or custom memory store. Any other object with `chat()` serves every request
+   * itself and gets the earlier messages as part of the prompt; if it remembers
+   * what was said, pass a function that makes one: `agent: () => new MyAgent()`.
    */
-  agent?: RouteAgent;
+  agent?: RouteAgentSource;
   /** Handler function, when not using `agent` */
   handler?: (input: any) => Promise<any>;
-  /** Enable streaming (default: true for a handler that returns a stream, false for an agent) */
-  streaming?: boolean;
+  /**
+   * Enable streaming (default: true for a handler that returns a stream, false for an agent).
+   * `'ui-message'` streams in the format that `useChat` of the AI SDK (ai 5 and later) reads,
+   * with the agent's tool calls.
+   */
+  streaming?: boolean | 'ui-message';
   /** Maximum duration in seconds */
   maxDuration?: number;
   /** CORS configuration */
@@ -38,7 +43,7 @@ export interface RouteHandlerConfig {
  * export const POST = createRouteHandler({
  *   handler: async (input) => {
  *     return await streamText({
- *       model: 'gpt-4o',
+ *       model: 'gpt-6-luna',
  *       messages: input.messages
  *     });
  *   }
@@ -56,6 +61,12 @@ export interface RouteHandlerConfig {
  * // With `streaming: true` it sends events: data: { "type": "text", "content": "..." }
  * export const POST = createRouteHandler({ agent });
  * ```
+ *
+ * @example With the `useChat` hook of the AI SDK
+ * ```typescript
+ * export const POST = createRouteHandler({ agent, streaming: 'ui-message' });
+ * // In the page: const { messages, sendMessage } = useChat(); // from '@ai-sdk/react'
+ * ```
  */
 export function createRouteHandler(config: RouteHandlerConfig) {
   const run = resolveRun(config);
@@ -67,6 +78,8 @@ export function createRouteHandler(config: RouteHandlerConfig) {
     try {
       // Parse request body
       const body = await request.json();
+
+      if (config.streaming === 'ui-message') return await uiMessageResponse(config, body, visitor);
 
       // Execute handler
       const result = await run(body, visitor.signal);
@@ -119,7 +132,7 @@ export function createRouteHandler(config: RouteHandlerConfig) {
       });
     } catch (error: any) {
       const badRequest = error.name === 'BadRequestError';
-      if (!badRequest) console.error('Route handler error:', error);
+      if (!badRequest && !visitor.signal.aborted) console.error('Route handler error:', error);
       return new Response(
         JSON.stringify({ error: error.message || 'Internal server error' }),
         {
@@ -145,7 +158,7 @@ export function createRouteHandler(config: RouteHandlerConfig) {
  * export default createPagesHandler({
  *   handler: async (input) => {
  *     return await streamText({
- *       model: 'gpt-4o',
+ *       model: 'gpt-6-luna',
  *       messages: input.messages
  *     });
  *   }
@@ -174,6 +187,20 @@ export function createPagesHandler(config: RouteHandlerConfig) {
       // Sent when the visitor leaves, and harmlessly after a finished answer.
       res.on?.('close', () => visitor.abort());
 
+      if (config.streaming === 'ui-message') {
+        const response = await uiMessageResponse(config, req.body, visitor);
+        res.status(response.status);
+        response.headers.forEach((value, name) => res.setHeader(name, value));
+        if (!response.body) return res.end();
+        const reader = response.body.getReader();
+        const leave = () => { reader.cancel().catch(() => {}); };
+        if (visitor.signal.aborted) return leave();
+        visitor.signal.addEventListener('abort', leave, { once: true });
+        for (let piece = await reader.read(); !piece.done; piece = await reader.read()) res.write(piece.value);
+        res.end();
+        return;
+      }
+
       // Execute handler
       const result = await run(req.body, visitor.signal);
 
@@ -197,6 +224,7 @@ export function createPagesHandler(config: RouteHandlerConfig) {
 
       res.status(200).json(responseData);
     } catch (error: any) {
+      if (visitor.signal.aborted) return;
       const badRequest = error.name === 'BadRequestError';
       if (!badRequest) console.error('Pages handler error:', error);
       res.status(badRequest ? 400 : 500).json({ error: error.message || 'Internal server error' });
@@ -208,13 +236,28 @@ export function createPagesHandler(config: RouteHandlerConfig) {
 function resolveRun(config: RouteHandlerConfig): (body: any, signal: AbortSignal) => Promise<any> {
   const { agent, handler } = config;
   if (typeof handler === 'function') return body => handler(body);
-  if (typeof agent?.chat === 'function') {
+  if (typeof agent === 'function' || typeof agent?.chat === 'function') {
     return async (body, signal) => {
       const { runAgentRequest } = await import('./request-agent');
       return runAgentRequest(agent, body, config.streaming === true, signal);
     };
   }
   throw new Error('A route handler needs an `agent` or a `handler` function.');
+}
+
+/** The answer to a request body in the format `useChat` reads. */
+async function uiMessageResponse(config: RouteHandlerConfig, body: any, visitor: AbortController): Promise<Response> {
+  const { toUIMessageStreamResponse } = await import('./ui-message');
+  const headers = getCorsHeaders(config.cors);
+  if (typeof config.handler !== 'function') {
+    const { streamAgentRequest } = await import('./request-agent');
+    return toUIMessageStreamResponse(await streamAgentRequest(config.agent!, body, visitor), { headers });
+  }
+  const result = await config.handler(body);
+  if (result instanceof Response) return result;
+  if (result?.textStream || result?.[Symbol.asyncIterator]) return toUIMessageStreamResponse(result, { headers });
+  const text = typeof result === 'string' ? result : String(await result?.text ?? '');
+  return toUIMessageStreamResponse((async function* () { yield text; })(), { headers });
 }
 
 /** Server-sent events for a text stream. `signal` aborts when nobody reads them any more. */
@@ -225,7 +268,10 @@ async function* sseEvents(
 ): AsyncGenerator<string, void> {
   const event = (data: unknown) => `data: ${JSON.stringify(data)}\n\n`;
   if (!fromAgent) {
-    for await (const chunk of textStream) yield event({ text: chunk });
+    const pieces = textStream[Symbol.asyncIterator]();
+    // The answer of `streamText()` lets go of its model at once, not at the next piece.
+    signal.addEventListener('abort', () => { pieces.return?.().catch(() => {}); }, { once: true });
+    for await (const chunk of { [Symbol.asyncIterator]: () => pieces }) yield event({ text: chunk });
     yield 'data: [DONE]\n\n';
     return;
   }
@@ -235,7 +281,7 @@ async function* sseEvents(
     yield event({ type: 'done' });
   } catch (error: any) {
     if (signal.aborted) return;
-    console.error('Route handler error:', error);
+    if (error?.code !== 'CANCELLED') console.error('Route handler error:', error);
     yield event({ type: 'error', error: error?.message || 'Internal server error' });
   }
 }

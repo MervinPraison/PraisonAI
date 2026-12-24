@@ -152,7 +152,7 @@ contractCase('A retry after a tool ran does not run the tool again', async ({ se
   let failures = 0;
   const server = await serve((request) => {
     if (!request.toolMessages.length) return { tools: [{ name: 'pay', args: { to: 'bob' } }] };
-    return failures++ < 3 ? { status: 429, headers: soon } : { text: 'paid' };
+    return failures++ < 2 ? { status: 429, headers: soon } : { text: 'paid' };
   });
   let paid = 0;
   const pay = (to: string) => { paid++; return `sent to ${to}`; };

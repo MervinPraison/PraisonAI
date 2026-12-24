@@ -4,6 +4,9 @@
  * Provides Slack bot adapters for building AI-powered Slack bots.
  */
 
+import * as crypto from 'crypto';
+import { optionalImport } from '../utils/optional-import';
+
 export interface SlackConfig {
   /** Slack Bot Token (xoxb-...) */
   botToken: string;
@@ -138,7 +141,7 @@ export class SlackBot {
 
     try {
       // @ts-ignore - Optional dependency
-      const { App } = await import('@slack/bolt');
+      const { App } = await optionalImport<any>('@slack/bolt', () => import('@slack/bolt'), { neededBy: 'SlackBot' });
       
       this.boltApp = new App({
         token: this.config.botToken,
@@ -205,10 +208,7 @@ export class SlackBot {
 
       return this.boltApp;
     } catch (error: any) {
-      throw new Error(
-        `Failed to initialize Slack Bolt: ${error.message}. ` +
-        'Install with: npm install @slack/bolt'
-      );
+      throw new Error(`Failed to initialize Slack Bolt: ${error.message}`);
     }
   }
 
@@ -283,7 +283,6 @@ export function verifySlackSignature(
   if (!signingSecret || typeof signature !== 'string' || !/^\d+$/.test(String(timestamp))) return false;
   if (Math.abs(Date.now() / 1000 - Number(timestamp)) > SLACK_MAX_AGE_SECONDS) return false;
 
-  const crypto = require('crypto');
   const baseString = `v0:${timestamp}:${body}`;
   const hmac = crypto.createHmac('sha256', signingSecret);
   hmac.update(baseString);

@@ -362,12 +362,10 @@ test("no AI SDK provider package is bundled into the shipping app", async () => 
   );
 
   // The pair, so "nothing was found" cannot mean "nothing was looked at": the
-  // packages `ai` itself is built from ARE expected, and their presence proves
-  // bundledPackages reads a graph that really contains @ai-sdk scopes.
-  assert.ok(
-    shipped.includes("@ai-sdk/provider-utils"),
-    `expected ai's own @ai-sdk/* internals in the bundle; got ${shipped.join(", ")}`,
-  );
+  // packages praisonai really calls ARE expected. `ai` is not: it only drives
+  // those providers.
+  assert.ok(shipped.includes("openai"), `expected openai in the bundle; got ${shipped.join(", ")}`);
+  assert.ok(!shipped.includes("ai"), "ai is of no use without a provider package");
 });
 
 test("a literal import of a provider package IS reported -- the pair", async () => {

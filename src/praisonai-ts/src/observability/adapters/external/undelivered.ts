@@ -19,6 +19,7 @@ import type {
   SpanContext,
   SpanKind,
   SpanStatus,
+  TraceData,
   AttributionContext,
   ObservabilityToolConfig
 } from '../../types';
@@ -85,6 +86,11 @@ export abstract class UndeliveredObservabilityAdapter implements ObservabilityAd
 
   endSpan(spanId: string, status?: SpanStatus, attributes?: Record<string, unknown>): void {
     this.memory.endSpan(spanId, status, attributes);
+  }
+
+  /** The traces recorded so far, to read or send yourself. */
+  getAllTraces(): TraceData[] {
+    return this.memory.getAllTraces();
   }
 
   addEvent(spanId: string, name: string, attributes?: Record<string, unknown>): void {

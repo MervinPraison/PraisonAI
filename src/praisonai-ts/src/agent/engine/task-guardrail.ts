@@ -37,11 +37,11 @@ export interface GuardrailJudge {
 }
 
 /** Ask with the agent's own model client, so its key and endpoint apply to the judge too. */
-export function judgeOf(agent: any): GuardrailJudge {
+export function judgeOf(agent: any, signal?: AbortSignal): GuardrailJudge {
     return {
         model: agent?.getModel?.(),
         complete: typeof agent?.completeOnce === 'function'
-            ? (prompt) => agent.completeOnce([{ role: 'user', content: prompt }])
+            ? (prompt) => agent.completeOnce([{ role: 'user', content: prompt }], { signal })
             : undefined,
     };
 }

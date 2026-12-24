@@ -7,6 +7,7 @@
 import type { ToolMetadata, PraisonTool, ToolExecutionContext, ToolParameterSchema } from '../registry/types';
 import { getToolsRegistry } from '../registry/registry';
 import { toToolParameters } from '../../schema/to-json-schema';
+import { nodeRequire } from '../../utils/node-require';
 
 export interface CustomToolConfig<TInput = unknown, TOutput = unknown> {
   /** Unique tool identifier */
@@ -152,7 +153,7 @@ export async function registerLocalTool(
 ): Promise<PraisonTool<unknown, unknown>> {
   try {
     // Resolve the path
-    const resolvedPath = require.resolve(filePath, { paths: [process.cwd()] });
+    const resolvedPath = nodeRequire().resolve(filePath, { paths: [process.cwd()] });
     const pkg = await import(resolvedPath);
     
     const toolExport = toolName 

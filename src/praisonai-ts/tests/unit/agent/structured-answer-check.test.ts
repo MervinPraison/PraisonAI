@@ -1,0 +1,149 @@
+import { startModelServer, type ModelScript, type ModelServer } from '../../helpers/http-model-server';
+import { z } from 'zod';
+import { Agent, AgentTeam, Task } from '../../../src/index';
+import { checkAnswer } from '../../../src/schema/check-answer';
+
+let server: ModelServer;
+afterEach(async () => { await server?.close(); });
+const serve = async (script: ModelScript) => (server = await startModelServer(script));
+const agent = (config: Record<string, unknown> = {}) =>
+  new Agent({ instructions: 'Help.', llm: 'gpt-4o-mini', apiKey: 'test', baseURL: server.url, verbose: false, stream: false, ...config } as any);
+
+const city = { type: 'object', properties: { city: { type: 'string' }, people: { type: 'integer' } }, required: ['city'], additionalProperties: false };
+const zodCity = z.object({ city: z.string(), people: z.number().optional() });
+
+describe('an answer that must fit a schema', () => {
+  it.each([
+    ['outputSchema', { outputSchema: city }, {}],
+    ['outputSchema (zod)', { outputSchema: zodCity }, {}],
+    ['outputJson', {}, { outputJson: city }],
+    ['outputPydantic', {}, { outputPydantic: zodCity }],
+  ])('is rejected with the reason when it does not (%s)', async (_, config, options) => {
+    await serve(() => ({ text: '{"city":5}' }));
+    const a = agent(config);
+    await expect(a.chat('where', undefined, undefined, options as any)).rejects.toMatchObject({
+      code: 'INVALID_OUTPUT', partialText: '{"city":5}', message: expect.stringContaining('city'),
+    });
+    expect(server.requests).toHaveLength(1);
+    expect(a.getHistory()).toEqual([]);
+  });
+
+  it('is given back as it is when it fits, and without its code fence', async () => {
+    await serve([{ text: '{ "city": "Paris" }' }, { text: 'Here:\n```json\n{"city":"Rome"}\n```' }]);
+    const a = agent({ outputSchema: city });
+    expect(await a.chat('one')).toBe('{ "city": "Paris" }');
+    expect(await a.chat('two')).toBe('{"city":"Rome"}');
+  });
+
+  it('is asked for again within maxGuardrailRetries', async () => {
+    await serve([{ text: '{"town":"Paris"}' }, { text: '{"city":"Paris"}' }]);
+    const a = agent({ outputSchema: city, maxGuardrailRetries: 1 });
+    expect(await a.chat('where')).toBe('{"city":"Paris"}');
+    expect(JSON.stringify(server.requests[1].messages)).toMatch(/rejected: .*city/);
+  });
+
+  it('is reported as cut off, not as wrong, when the length limit ended it', async () => {
+    await serve(() => ({ text: '{"city":"Par', finish: 'length' }));
+    await expect(agent({ outputSchema: city }).chat('where')).rejects.toMatchObject({ code: expect.not.stringMatching('INVALID_OUTPUT') });
+  });
+
+  it('is checked after tools ran', async () => {
+    await serve([{ tools: [{ name: 'look', args: {} }] }, { text: 'It is Paris.' }, { text: 'Paris' }]);
+    await expect(agent({ outputSchema: city, tools: [function look() { return 'Paris'; }] }).chat('where')).rejects.toMatchObject({ code: 'INVALID_OUTPUT' });
+  });
+});
+
+describe('on Claude and Gemini, whose built-in clients do not check the answer', () => {
+  const providers = ['anthropic/claude-sonnet-4-5', 'google/gemini-2.5-flash'];
+  const list = z.array(z.object({ n: z.number() }));
+
+  it.each(providers)('%s: a zod schema is checked, and prose or a wrong answer goes back to the model', async (llm) => {
+    await serve([{ text: '{"city":5}' }, { text: 'Sorry.' }, { text: '{"city":"Paris"}' }]);
+    expect(await agent({ llm, outputSchema: zodCity, maxGuardrailRetries: 2 }).chat('where')).toBe('{"city":"Paris"}');
+    expect(server.requests).toHaveLength(3);
+  });
+
+  it.each(providers)('%s: prose is reported with the answer', async (llm) => {
+    await serve(() => ({ text: 'Sorry.' }));
+    await expect(agent({ llm, outputSchema: city }).chat('where')).rejects.toMatchObject({ code: 'INVALID_OUTPUT', partialText: 'Sorry.' });
+  });
+
+  it.each(providers)('%s: a list is not cut down to its first object', async (llm) => {
+    await serve([{ text: '[{"n":1},{"n":2}]' }, { text: '```json\n[{"n":1}]\n```' }]);
+    const a = agent({ llm, outputSchema: list });
+    expect(await a.chat('one')).toBe('[{"n":1},{"n":2}]');
+    expect(await a.chat('two')).toBe('[{"n":1}]');
+  });
+});
+
+describe('outputPydantic of a call and the schemas of a task', () => {
+  const node = { type: 'object', properties: { v: { type: 'number' }, next: { $ref: '#/$defs/node' } }, required: ['v'] };
+  /** ArkType schemas are functions. */
+  const callable = Object.assign(() => undefined, {
+    '~standard': {
+      version: 1, vendor: 'arktype',
+      validate: (value: any) => (typeof value?.v === 'number' ? { value } : { issues: [{ message: 'must be a number', path: ['v'] }] }),
+      jsonSchema: { input: () => node },
+    },
+  });
+
+  it.each<[string, any]>([['a $ref at the top', { $ref: '#/$defs/node', $defs: { node } }], ['a schema that is a function', callable]])(
+    'are used with %s', async (_, schema) => {
+      await serve(() => ({ text: '{"v":"x"}' }));
+      await expect(agent().chat('q', undefined, undefined, { outputPydantic: schema })).rejects.toMatchObject({ code: 'INVALID_OUTPUT' });
+      const a = agent();
+      const team = new AgentTeam({ agents: [a], tasks: [new Task({ name: 't', description: 'd', agent: a, outputJson: schema, maxRetries: 0 })], verbose: false } as any);
+      await expect(team.start()).rejects.toMatchObject({ code: 'INVALID_OUTPUT' });
+      expect(server.requests.map((request) => !!request.body.response_format)).toEqual([true, true]);
+    });
+});
+
+describe('checkAnswer', () => {
+  it('takes what JSON cannot hold in the form the model was asked for', async () => {
+    const schema = z.object({ day: z.date(), id: z.bigint(), tags: z.set(z.string()), n: z.number() });
+    const answer = '{"day":"2026-01-02T00:00:00Z","id":12,"tags":["a"],"n":1}';
+    expect(await checkAnswer(schema, answer)).toEqual({ text: answer });
+    // The answer is given back as it is, so a number has to be one.
+    expect(await checkAnswer(schema, answer.replace('"n":1', '"n":"1"'))).toEqual({ problem: expect.stringMatching(/^n: /) });
+    expect(await checkAnswer(schema, answer.replace('2026', 'x'))).toEqual({ problem: expect.stringMatching(/^day: /) });
+  });
+
+  const problem = async (schema: any, value: unknown) => {
+    const checked = await checkAnswer(schema, JSON.stringify(value));
+    return 'problem' in checked ? checked.problem : undefined;
+  };
+
+  it.each([
+    [{ type: 'integer' }, 1, 1.5],
+    [{ type: ['string', 'null'] }, null, 1],
+    [{ type: 'string', nullable: true }, null, 1],
+    [{ enum: ['a', 'b'] }, 'a', 'c'],
+    [{ const: { a: 1, b: 2 } }, { b: 2, a: 1 }, { a: 2, b: 2 }],
+    [{ type: 'number', minimum: 1, maximum: 3 }, 3, 4],
+    [{ type: 'number', minimum: 1, exclusiveMinimum: true }, 2, 1],
+    [{ type: 'number', minimum: 1, exclusiveMinimum: false }, 1, 0],
+    [{ type: 'number', exclusiveMaximum: 3 }, 2, 3],
+    [{ type: 'string', minLength: 2, maxLength: 2 }, '👍👍', '👍'],
+    [{ type: 'string', pattern: '^a' }, 'ab', 'b'],
+    [{ type: 'array', items: { type: 'number' }, minItems: 1 }, [1], ['1']],
+    [{ type: 'array', prefixItems: [{ type: 'string' }], items: { type: 'number' } }, ['a', 1], [1, 1]],
+    [{ type: 'object', additionalProperties: { type: 'number' } }, { a: 1 }, { a: 'x' }],
+    [{ anyOf: [{ type: 'string' }, { type: 'number' }] }, 1, true],
+    [{ allOf: [{ required: ['a'] }, { required: ['b'] }] }, { a: 1, b: 1 }, { a: 1 }],
+    [{ $defs: { n: { type: 'object', properties: { next: { $ref: '#/$defs/n' }, v: { type: 'number' } } } }, $ref: '#/$defs/n' }, { next: { v: 1 } }, { next: { v: 'x' } }],
+    [{ type: 'object', required: ['toString'] }, { toString: 1 }, {}],
+  ])('%j takes %j and not %j', async (schema, good, bad) => {
+    expect(await problem(schema, good)).toBeUndefined();
+    expect(await problem(schema, bad)).toEqual(expect.any(String));
+  });
+
+  it('leaves alone what it does not know', async () => {
+    expect(await problem({ type: 'string', format: 'email' }, 'x')).toBeUndefined();
+    expect(await problem({ type: 'string', pattern: '(?<bad' }, 'x')).toBeUndefined();
+    expect(await problem({ type: 'date' }, 'x')).toBeUndefined();
+  });
+
+  it('says where the problem is', async () => {
+    expect(await problem({ type: 'array', items: city }, [{ city: 'a' }, { city: 1 }])).toBe('1.city: expected string, received number');
+  });
+});

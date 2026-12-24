@@ -8,7 +8,9 @@ import { Loop, type LoopConfig } from './loop';
 import {
   chatInScope, effectiveWorkers, forkContext, mergeForks, mergeIncluded, noteStepAgent, noteWrite, runPool, shareFork, sharedAgents,
 } from './loop-scope';
-import { Repeat } from './repeat';
+import { Repeat, type RepeatConfig } from './repeat';
+import { tracedStep } from './step-trace';
+import { traced } from '../trace/active';
 import {
   If, Parallel, Route, Include,
   MAX_NESTING_DEPTH,
@@ -573,6 +575,11 @@ export class AgentFlow<TInput = any, TOutput = any> {
    *
    * await workflow.run("AI in 2025");
    * ```
+   *
+   * `{{name}}` in the task is replaced by the flow's variable (or the output of the
+   * step) with that name, `{{input}}` by what the flow was started with, and
+   * `{{previous_output}}` by the output of the step before. Without the last one,
+   * that output is added at the end.
    */
   agent(agentInstance: { chat: (prompt: string) => Promise<string>; name?: string }, task?: string): this {
     const agentName = (agentInstance as any).name || 'Agent';
@@ -582,9 +589,7 @@ export class AgentFlow<TInput = any, TOutput = any> {
       name: stepName,
       execute: async (input: any, context: WorkflowContext) => {
         // Build prompt from task and previous step output
-        const prompt = task
-          ? `${task}\n\nInput: ${typeof input === 'string' ? input : JSON.stringify(input)}`
-          : typeof input === 'string' ? input : JSON.stringify(input);
+        const prompt = task ? agentStepPrompt(task, input, context) : textOf(input);
 
         return chatInScope(agentInstance, prompt, context);
       }
@@ -599,6 +604,16 @@ export class AgentFlow<TInput = any, TOutput = any> {
   async run(
     input: TInput,
     options: AgentFlowRunOptions = {}
+  ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
+    return traced('workflow', this.name, () => ({
+      input,
+      outcome: ({ output, results }) => ({ output, failed: results[results.length - 1]?.status === 'failed' }),
+    }), () => this.runSteps(input, options));
+  }
+
+  private async runSteps(
+    input: TInput,
+    options: AgentFlowRunOptions
   ): Promise<{ output: TOutput | undefined; results: StepResult[]; context: WorkflowContext }> {
     const context = createContext(this.id);
     shareFork(options, context);
@@ -644,7 +659,18 @@ export class AgentFlow<TInput = any, TOutput = any> {
    * Execute one step at a given nesting depth. Patterns recurse with depth + 1;
    * anything deeper than MAX_NESTING_DEPTH throws (Python parity).
    */
-  private async executeStep(
+  private executeStep(
+    step: FlowStep,
+    input: any,
+    context: WorkflowContext,
+    depth: number,
+    index: number,
+    state: RunState
+  ): Promise<NestedStepResult> {
+    return tracedStep(step, index, () => this.executeStepUntraced(step, input, context, depth, index, state));
+  }
+
+  private async executeStepUntraced(
     step: FlowStep,
     input: any,
     context: WorkflowContext,
@@ -1051,6 +1077,18 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const textOf = (value: any): string => (typeof value === 'string' ? value : JSON.stringify(value));
+
+/** The prompt of an agent step (Python: `_substitute_action_variables`). What an answer or the input contains is never filled in. */
+function agentStepPrompt(task: string, input: any, context: WorkflowContext): string {
+  const isFirst = context.stepResults.size === 0;
+  const outputs: Record<string, any> = {};
+  for (const [name, { output }] of context.stepResults) if (output !== undefined) outputs[name] = output;
+  const prompt = substituteWorkflowVariables(task, { ...outputs, ...context.metadata }, isFirst ? undefined : input, context.input);
+  const placed = (isFirst ? /\{\{\s*input\s*\}\}/ : /\{\{\s*previous_output\s*\}\}/).test(task);
+  return placed ? prompt : `${prompt}\n\nInput: ${textOf(input)}`;
+}
+
 function describeStep(step: unknown): string {
   if (step === null) return 'null';
   if (step === undefined) return 'undefined';
@@ -1183,10 +1221,17 @@ async function repeatWhile<T>(
 /**
  * Repeat helper - Execute N times
  */
-export async function repeat<T>(
-  execute: (iteration: number) => Promise<T>,
-  times: number
-): Promise<T[]> {
+export function repeat<T>(execute: (iteration: number) => Promise<T>, times: number): Promise<T[]>;
+/**
+ * Run an agent, function or step again and again until it is done:
+ * `repeat(agent, { until: (ctx) => ctx.iteration >= 2 }).run('Improve this')`.
+ */
+export function repeat<TStep = any>(step: TStep, config?: RepeatConfig): Repeat<TStep>;
+export function repeat(step: any, second?: any): any {
+  return typeof second === 'number' ? repeatTimes(step, second) : new Repeat(step, second);
+}
+
+async function repeatTimes<T>(execute: (iteration: number) => Promise<T>, times: number): Promise<T[]> {
   const results: T[] = [];
   for (let i = 0; i < times; i++) {
     results.push(await execute(i));

@@ -21,6 +21,7 @@
  * instead of fixed.
  */
 import * as esbuild from "esbuild";
+import { readFileSync } from "node:fs";
 
 /** Node builtins that must never be reachable at import time from an entry a
  *  webview loads. */
@@ -39,7 +40,7 @@ const FORBIDDEN = new Set([
  * server and the tool registry, none of which a phone loads, and gating on it
  * would report failures nobody can act on.
  */
-export const WEBVIEW_ENTRIES = ["src/mobile.ts", "src/agent/simple.ts"];
+export const WEBVIEW_ENTRIES = ["src/core.ts", "src/mobile.ts", "src/agent/simple.ts"];
 
 /**
  * The BUILT entries, which are what a consumer actually resolves.
@@ -60,7 +61,17 @@ export const WEBVIEW_ENTRIES = ["src/mobile.ts", "src/agent/simple.ts"];
  * Checked only when `dist/` exists, so the gate still runs on a fresh clone;
  * CI builds first.
  */
-export const BUILT_ENTRIES = ["dist/esm/mobile.js", "dist/esm/agent/simple.js"];
+export const BUILT_ENTRIES = ["dist/esm/core.js", "dist/esm/mobile.js", "dist/esm/agent/simple.js"];
+
+/**
+ * Builtins that `browser` in package.json replaces with an empty module. That is
+ * allowed for `praisonai/core`: its AgentTeam reads a task's `inputFile` with a
+ * method that is not async, so `fs` has to be there at import on Node. The other
+ * entries must stay free of builtins without that help.
+ */
+const { browser } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+const EMPTY_IN_BROWSER = new Set(Object.keys(browser).filter((name) => browser[name] === false));
+const mayBeEmpty = (entry, name) => /\bcore\.[jt]s$/.test(entry) && EMPTY_IN_BROWSER.has(name);
 
 /** The webview baseline. iOS ships WKWebView with the OS, so the floor is the
  *  oldest iOS worth supporting rather than the newest Safari. */
@@ -124,7 +135,7 @@ export async function inspect(entry) {
     for (const imported of input.imports ?? []) {
       if (imported.external !== true || imported.path.startsWith(".")) continue;
       const name = imported.path.replace(/^node:/, "").split("/")[0];
-      if (!FORBIDDEN.has(name)) continue;
+      if (!FORBIDDEN.has(name) || mayBeEmpty(entry, name)) continue;
       // Static wins: one static import anywhere is import-time fatal, whatever
       // else is true of the same module elsewhere.
       if (imported.kind !== "dynamic-import") {
@@ -170,8 +181,6 @@ if (invokedDirectly) {
       failed = true;
       console.error(`  FAIL ${entry}: does not bundle for ${FLOOR_TARGET} (the Android 8 WebView floor):`);
       for (const err of floor.errors) console.error(`       - ${err}`);
-      console.error(`       A top-level await here usually means a file on the graph still uses`);
-      console.error(`       require()/__dirname and got the esm-shim createRequire banner.`);
     } else {
       console.log(`  OK   ${entry}: bundles for ${FLOOR_TARGET}`);
     }

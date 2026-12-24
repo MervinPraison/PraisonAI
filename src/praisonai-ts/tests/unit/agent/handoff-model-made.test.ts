@@ -112,10 +112,10 @@ describe('handoffs made by the model', () => {
     it('each ends with its own stop reason', async () => {
       script.TRIAGE = (body) => (question(body) === 'loop'
         ? { tool: { name: 'look', args: { q: 'x' } } }
-        : { text: 'ok', delayMs: 100 });
+        : question(body) === 'fine' ? { text: 'ok', delayMs: 100 } : { text: 'cut short' });
       const a = agent('Triage', { maxIterations: 1, tools: [async function look(q: string) { return q; }] });
       const slow = a.chat('fine');
-      await expect(a.chat('loop')).rejects.toThrow('maximum tool-call iterations');
+      await expect(a.chat('loop')).resolves.toBe('cut short');
       expect(a.lastStopReason).toBe('max_steps');
       await slow;
       expect(a.lastStopReason).toBe('completed');
@@ -226,6 +226,18 @@ describe('handoffs made by the model', () => {
       ]);
       await triage.start('now');
       expect(talk(sentTo('SPEC')[0])).toEqual(expected);
+    });
+
+    it('shows the target what the user said when an earlier turn used tools', async () => {
+      const lookup = async function lookup(id: string) { return `order ${id}`; };
+      const triage = agent('Triage', { tools: [lookup], handoffs: [handoff({ agent: agent('Spec') })] });
+      script.TRIAGE = (body) => (toolResult(body) ? { text: 'It is on its way.' } : { tool: { name: 'lookup', args: { id: '7' } } });
+      await triage.start('My order is 7');
+      script.TRIAGE = passOn('transfer_to_spec');
+      await triage.start('I was charged twice');
+      expect(sentTo('SPEC')[0].messages.slice(1).map((m: any) => `${m.role}: ${m.content}`)).toEqual([
+        'user: My order is 7', 'assistant: ', 'tool: order 7', 'assistant: It is on its way.', 'user: I was charged twice',
+      ]);
     });
 
     it('drops half of a tool exchange that the policy cut in two', async () => {

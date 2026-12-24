@@ -1,11 +1,15 @@
-import OpenAI from 'openai';
+import type OpenAI from 'openai';
 import { buildOpenAIClientOptions, resolveOpenAIApiKey, getEnv, isOpenAIHost } from './openaiClientOptions';
 import { Logger } from '../utils/logger';
 import { logErrorOnce } from '../utils/log-once';
 import { checkModelRequest } from '../model-harness/guard';
-import { cancelledOr, tokenLimitError, untilFinished } from './answer-outcome';
+import { cancelledOr, readUntilFinished, tokenLimitError } from './answer-outcome';
+import { OpenAIFetchClient, type ChatClient } from './openai-fetch';
 import { createChat } from './chat-request';
+import { activeTracer } from '../trace/active';
 import { ToolCallCollector } from './tool-call-collector';
+import { openAIToolCalls } from './tool-arguments';
+import { toOpenAIContent } from './providers/image-parts';
 import type { ChatCompletionTool, ChatCompletionToolChoiceOption, ChatCompletionMessageParam, ChatCompletionReasoningEffort } from 'openai/resources/chat/completions';
 
 // The API-key check lives in getOpenAIClient(), where the client is actually
@@ -49,11 +53,9 @@ interface ChatMessage {
 function convertToOpenAIMessage(message: ChatMessage): ChatCompletionMessageParam {
     // Basic conversion for common message types
     if (message.role === 'system' || message.role === 'user' || message.role === 'assistant') {
-        return {
-            role: message.role,
-            content: message.content || '',
-            ...(message.tool_calls ? { tool_calls: message.tool_calls } : {})
-        } as ChatCompletionMessageParam;
+        const converted: ChatMessage = { role: message.role, content: toOpenAIContent(message.content) || '' };
+        if (message.tool_calls) converted.tool_calls = openAIToolCalls(message.tool_calls);
+        return converted as ChatCompletionMessageParam;
     }
     
     // Handle tool messages
@@ -107,7 +109,8 @@ function convertToOpenAITool(tool: any): ChatCompletionTool {
 let cachedClient: OpenAI | null = null;
 let cachedIdentity: string | null = null;
 
-// Get cached OpenAI client instance. Rebuilds when the API key or base URL
+// Get cached client instance of the `openai` package, for its other features (our
+// own requests do not go through it). Rebuilds when the API key or base URL
 // changes so a rotated/updated credential is picked up without a restart.
 export async function getOpenAIClient(): Promise<OpenAI> {
     const apiKey = resolveOpenAIApiKey();
@@ -120,11 +123,12 @@ export async function getOpenAIClient(): Promise<OpenAI> {
     if (cachedClient !== null && cachedIdentity === identity) {
         return cachedClient;
     }
-    // Build synchronously and capture in a local before any await. Returning
+    const { default: Client } = await import('openai');
+    // Build and cache in one step, and capture in a local before the next await. Returning
     // the local (not the shared field) makes the result immune to a concurrent
     // credential change or resetOpenAIClient() that runs during the await —
     // each caller keeps the client it actually built for its own identity.
-    const client = new OpenAI(buildOpenAIClientOptions({
+    const client = new Client(buildOpenAIClientOptions({
         apiKey,
         ...(baseURL ? { baseURL } : {})
     }));
@@ -163,11 +167,15 @@ export interface OpenAIServiceOptions {
     baseURL?: string;
     fetch?: typeof fetch;
     dangerouslyAllowBrowser?: boolean;
+    /** Tries after a failed one (default 2); 0 when the caller retries. */
+    maxRetries?: number;
     /**
      * Receives each call's provider `usage`. When set, streamed requests also
      * ask for usage (`stream_options.include_usage`).
      */
     onUsage?: (usage: unknown) => void;
+    /** Warn when a server cannot count its streamed answers, as a spending cap then misses them. */
+    warnUncounted?: boolean;
     /**
      * Receives each call's finish reason (`stop`, `length`, `tool_calls`,
      * `content_filter`, ...), for the calls that return only text.
@@ -309,9 +317,49 @@ export async function warnUnverifiedStreamFallback(model: string, warned: Set<st
     );
 }
 
+/**
+ * What rejected `stream_options`, so that later streams skip it: a server by its
+ * base URL. OpenAI itself accepts it, so there it was the caller's own `fetch`,
+ * and only that client is remembered.
+ */
+const REFUSES_STREAM_USAGE = new Set<unknown>();
+const CLIENTS_REFUSING_STREAM_USAGE = new WeakSet<ChatClient>();
+
+/**
+ * Whether a server may have refused a request because of `stream_options`: it
+ * says so, or answers without the usual `error` field, as vLLM before 0.4.3 and
+ * FastAPI servers do.
+ */
+function mayRefuseStreamUsage(err: any): boolean {
+    if (err?.status !== 400 && err?.status !== 422) return false;
+    return !err.error || /stream_options|include_usage/i.test(`${JSON.stringify(err.error)} ${err.message}`);
+}
+
+/**
+ * Open a chat stream that reports its token usage. Some OpenAI-compatible
+ * servers reject `stream_options`; then stream without it (`counted: false`).
+ */
+export async function openCountedStream(
+    client: ChatClient, params: Record<string, any>, options: { signal?: AbortSignal; maxRetries?: number }
+): Promise<{ stream: AsyncIterable<any>; counted: boolean }> {
+    const [refused, key]: [Pick<Set<unknown>, 'has' | 'add'>, unknown] = isOpenAIHost(client.baseURL)
+        ? [CLIENTS_REFUSING_STREAM_USAGE as any, client] : [REFUSES_STREAM_USAGE, client.baseURL];
+    if (!refused.has(key)) {
+        try {
+            const stream = await createChat(client, { ...params, stream_options: { include_usage: true }, stream: true }, options);
+            return { stream, counted: true };
+        } catch (err) {
+            if (!mayRefuseStreamUsage(err)) throw err;
+        }
+    }
+    const stream = await createChat(client, { ...params, stream: true }, options);
+    refused.add(key);
+    return { stream, counted: false };
+}
+
 export class OpenAIService {
     private model: string;
-    private client: OpenAI | null = null;
+    private client: ChatClient | null = null;
     private options: OpenAIServiceOptions;
     private unverifiedStreamWarned = new Set<string>();
 
@@ -322,24 +370,16 @@ export class OpenAIService {
     }
 
     // Lazy initialization of client
-    private async getClient(hasTools = false): Promise<OpenAI> {
+    private async getClient(hasTools = false): Promise<ChatClient> {
         checkModelRequest(this.model);
         if (!this.client) {
-            // When explicit credentials/transport are supplied, build a
-            // dedicated client so they are honoured instead of the shared
-            // env-only singleton.
-            const { apiKey, baseURL, fetch, dangerouslyAllowBrowser } = this.options;
-            if (apiKey != null || baseURL || fetch) {
-                this.client = new OpenAI(buildOpenAIClientOptions(
-                    {
-                        apiKey: resolveOpenAIApiKey(apiKey, baseURL || undefined),
-                        ...(baseURL ? { baseURL } : {}),
-                    },
-                    { fetch, dangerouslyAllowBrowser }
-                ));
-            } else {
-                this.client = await getOpenAIClient();
-            }
+            const { baseURL, fetch, dangerouslyAllowBrowser } = this.options;
+            const apiKey = resolveOpenAIApiKey(this.options.apiKey, baseURL || undefined);
+            if (apiKey === undefined) throw new Error('OPENAI_API_KEY not found in environment variables');
+            this.client = new OpenAIFetchClient(buildOpenAIClientOptions(
+                { apiKey, baseURL: baseURL || undefined },
+                { fetch, dangerouslyAllowBrowser }
+            ));
         }
         if (hasTools) assertChatToolsSupported(this.model, this.client.baseURL);
         return this.client;
@@ -355,46 +395,36 @@ export class OpenAIService {
         else if (finishReason === 'length') void Logger.warn(`${this.model}: the answer was cut at the token limit`);
     }
 
-    /** The chunks of a chat stream; rejects if the stream stops before the answer is finished. */
+    /** Give the choice of every chunk to `onChoice`; rejects if the stream stops before the answer is finished. */
     private readStream(
         stream: AsyncIterable<any>,
+        onChoice: (choice: any) => void,
         signal?: AbortSignal,
         onFinish?: (finishReason: string) => void
-    ): AsyncIterable<any> {
-        return untilFinished(stream, (chunk) => {
+    ): Promise<void> {
+        // A server may repeat the usage as it grows: the last one is the call's.
+        let usage: unknown;
+        return readUntilFinished(stream, (chunk) => {
+            usage = chunk.usage ?? usage;
             const choice = chunk.choices?.[0];
             if (choice?.finish_reason) this.reportFinish(choice.finish_reason, onFinish);
+            if (choice) onChoice(choice);
             return { text: choice?.delta?.content, finished: choice?.finish_reason };
-        }, signal);
+        }, signal, () => this.reportUsage(usage));
     }
 
-    /** Ask a stream for its usage only when someone is listening. */
-    private streamUsageParams(): { stream_options?: { include_usage: true } } {
-        return this.options.onUsage ? { stream_options: { include_usage: true } } : {};
-    }
+    private uncountedWarned = false;
 
-    /** Set once the server has rejected `stream_options`; later streams skip it. */
-    private streamUsageRejected = false;
-
-    /**
-     * Open a chat stream, asking for usage when metered. Some OpenAI-compatible
-     * servers reject `stream_options`; then stream without it (unmetered) for
-     * the rest of this service's life, and warn once.
-     */
-    private async createChatStream(client: OpenAI, params: any, signal?: AbortSignal): Promise<any> {
-        const usage = this.streamUsageRejected ? {} : this.streamUsageParams();
-        try {
-            return await createChat(client, { ...params, ...usage, stream: true }, { signal });
-        } catch (err) {
-            const status = (err as { status?: number } | null)?.status;
-            const message = String((err as { message?: unknown } | null)?.message ?? '');
-            if (!usage.stream_options || (status !== 400 && status !== 422) || !/stream_options|include_usage/i.test(message)) {
-                throw err;
-            }
-            this.streamUsageRejected = true;
-            void Logger.warn(`[budget] ${this.model}: the server rejected stream_options; streamed calls are not counted toward maxBudget`);
-            return await createChat(client, { ...params, stream: true }, { signal });
+    /** Open a chat stream, asking for its usage only when a budget or a trace needs it. */
+    private async createChatStream(client: ChatClient, params: any, signal?: AbortSignal): Promise<any> {
+        const options = { signal, maxRetries: this.options.maxRetries };
+        if (!this.options.onUsage && !activeTracer()) return createChat(client, { ...params, stream: true }, options);
+        const { stream, counted } = await openCountedStream(client, params, options);
+        if (!counted && this.options.warnUncounted && !this.uncountedWarned) {
+            this.uncountedWarned = true;
+            void Logger.warn(`${this.model}: the server does not accept stream_options, so its streamed answers are not counted toward maxBudget. Set stream: false to count them`);
         }
+        return stream;
     }
 
     private samplingParams(temperature: number, hasTools = false): {
@@ -437,7 +467,7 @@ export class OpenAIService {
                     tools: openAITools,
                     tool_choice,
                     ...(responseFormat ? { response_format: responseFormat } : {})
-                }, { signal })
+                }, { signal, maxRetries: this.options.maxRetries })
             );
 
             this.reportUsage(completion.usage);
@@ -467,7 +497,7 @@ export class OpenAIService {
         } catch (error) {
             await Logger.stopSpinner(false);
             const failure = cancelledOr(error, signal);
-            await logErrorOnce('Error generating text', failure);
+            await logErrorOnce('Error generating text', failure, signal);
             throw failure;
         }
     }
@@ -497,7 +527,7 @@ export class OpenAIService {
                     tools: openAITools,
                     tool_choice,
                     ...(responseFormat ? { response_format: responseFormat } : {})
-                }, { signal })
+                }, { signal, maxRetries: this.options.maxRetries })
             );
 
             this.reportUsage(completion.usage);
@@ -525,7 +555,7 @@ export class OpenAIService {
         } catch (error) {
             await Logger.stopSpinner(false);
             const failure = cancelledOr(error, signal);
-            await logErrorOnce('Error generating chat response', failure);
+            await logErrorOnce('Error generating chat response', failure, signal);
             throw failure;
         }
     }
@@ -568,11 +598,11 @@ export class OpenAIService {
             };
             let stream;
             try {
-                stream = await createChat(client, { ...requestParams, stream: true }, { signal });
+                stream = await createChat(client, { ...requestParams, stream: true }, { signal, maxRetries: this.options.maxRetries });
             } catch (streamError) {
                 if (!isUnverifiedStreamError(streamError)) throw streamError;
                 await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
-                const completion = await createChat(client, { ...requestParams, stream: false }, { signal });
+                const completion = await createChat(client, { ...requestParams, stream: false }, { signal, maxRetries: this.options.maxRetries });
                 this.reportFinish(completion.choices[0]?.finish_reason);
                 const msg = completion.choices[0]?.message;
                 if (msg?.content) onToken(msg.content);
@@ -585,9 +615,7 @@ export class OpenAIService {
             let fullResponse = '';
             const toolCalls: Record<number, any> = {};
             
-            for await (const chunk of this.readStream(stream, signal)) {
-                const delta = chunk.choices?.[0]?.delta;
-                
+            await this.readStream(stream, ({ delta }) => {
                 // Handle content tokens
                 if (delta?.content) {
                     const token = delta.content;
@@ -622,12 +650,12 @@ export class OpenAIService {
                         }
                     }
                 }
-            }
+            }, signal);
 
             await Logger.debug('Stream completed successfully');
         } catch (error) {
             const failure = cancelledOr(error, signal);
-            await logErrorOnce('Error in text stream', failure);
+            await logErrorOnce('Error in text stream', failure, signal);
             throw failure;
         }
     }
@@ -659,7 +687,7 @@ export class OpenAIService {
             } catch (streamError) {
                 if (!isUnverifiedStreamError(streamError)) throw streamError;
                 await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
-                const completion = await createChat(client, { ...requestParams, stream: false }, { signal });
+                const completion = await createChat(client, { ...requestParams, stream: false }, { signal, maxRetries: this.options.maxRetries });
                 this.reportUsage(completion.usage);
                 const finishReason = completion.choices[0]?.finish_reason;
                 this.reportFinish(finishReason, onFinish);
@@ -672,16 +700,14 @@ export class OpenAIService {
             let fullResponse = '';
             let finishReason: string | undefined;
 
-            for await (const chunk of this.readStream(stream, signal, onFinish)) {
-                this.reportUsage(chunk.usage);
-                const delta = chunk.choices?.[0]?.delta;
-                finishReason = chunk.choices?.[0]?.finish_reason ?? finishReason;
+            await this.readStream(stream, ({ delta, finish_reason }) => {
+                finishReason = finish_reason ?? finishReason;
                 if (delta?.content) {
                     const token = delta.content;
                     fullResponse += token;
                     onToken(token);
                 }
-            }
+            }, signal, onFinish);
 
             if (!fullResponse && finishReason === 'length') throw tokenLimitError();
 
@@ -689,7 +715,7 @@ export class OpenAIService {
             return fullResponse;
         } catch (error) {
             const failure = cancelledOr(error, signal);
-            await logErrorOnce('Error in chat stream', failure);
+            await logErrorOnce('Error in chat stream', failure, signal);
             throw failure;
         }
     }
@@ -736,7 +762,7 @@ export class OpenAIService {
             } catch (streamError) {
                 if (!isUnverifiedStreamError(streamError)) throw streamError;
                 await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
-                const completion = await createChat(client, { ...requestParams, stream: false }, { signal });
+                const completion = await createChat(client, { ...requestParams, stream: false }, { signal, maxRetries: this.options.maxRetries });
                 this.reportUsage(completion.usage);
                 const finishReason = completion.choices[0]?.finish_reason;
                 this.reportFinish(finishReason);
@@ -755,11 +781,9 @@ export class OpenAIService {
             let finishReason: string | undefined;
             const toolCalls = new ToolCallCollector();
 
-            for await (const chunk of this.readStream(stream, signal)) {
-                this.reportUsage(chunk.usage);
-                const delta = chunk.choices?.[0]?.delta;
-                finishReason = chunk.choices?.[0]?.finish_reason ?? finishReason;
-                if (!delta) continue;
+            await this.readStream(stream, ({ delta, finish_reason }) => {
+                finishReason = finish_reason ?? finishReason;
+                if (!delta) return;
 
                 // Stream text deltas as they arrive.
                 if (delta.content) {
@@ -769,7 +793,7 @@ export class OpenAIService {
                 }
 
                 for (const piece of delta.tool_calls ?? []) toolCalls.add(piece);
-            }
+            }, signal);
 
             const result: LLMResponse = {
                 content: fullResponse,
@@ -786,7 +810,7 @@ export class OpenAIService {
             return result;
         } catch (error) {
             const failure = cancelledOr(error, signal);
-            await logErrorOnce('Error in chat stream with tools', failure);
+            await logErrorOnce('Error in chat stream with tools', failure, signal);
             throw failure;
         }
     }

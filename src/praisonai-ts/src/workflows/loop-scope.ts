@@ -42,8 +42,9 @@ export async function chatInScope(agent: any, prompt: string, context?: Workflow
     history = [...(outer?.histories.get(agent) ?? agent.getHistory())];
     fork.histories.set(agent, history);
   }
-  const response = await agent.chat(prompt, undefined, undefined, withRunScope(undefined, { history: [...history], branch: true }));
-  history.push({ role: 'user', content: prompt }, { role: 'assistant', content: response });
+  const toolRounds: any[] = [];
+  const response = await agent.chat(prompt, undefined, undefined, withRunScope(undefined, { history: [...history], branch: true, toolRounds }));
+  history.push({ role: 'user', content: prompt }, ...toolRounds, { role: 'assistant', content: response });
   return response;
 }
 
@@ -52,12 +53,16 @@ export function noteStepAgent(step: object, agent: object): void {
   agentsOfTasks.set(step, agent);
 }
 
+/** The agent that is this step, or that `AgentFlow.agent()` made it for. */
+export function agentOfStep(step: any): object | undefined {
+  return typeof step?.chat === 'function' ? step : agentsOfTasks.get(step);
+}
+
 /** Every agent a step runs on, including inside nested patterns (Python: `_step_agents`). */
 function stepAgents(step: any, found = new Set<object>(), seen = new Set<object>()): Set<object> {
   if (!step || typeof step !== 'object' || seen.has(step)) return found;
   seen.add(step);
-  if (typeof step.chat === 'function') return found.add(step);
-  const agent = agentsOfTasks.get(step);
+  const agent = agentOfStep(step);
   if (agent) return found.add(agent);
   const children = Array.isArray(step) ? step : [
     step.step, step.steps, step.thenSteps, step.elseSteps, step.default, step.workflow, ...Object.values(step.routes ?? {}),

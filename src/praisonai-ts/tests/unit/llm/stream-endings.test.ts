@@ -195,6 +195,22 @@ describe('AI SDK', () => {
   });
 });
 
+describe('a token sink that throws', () => {
+  // `EPIPE` is also how a broken connection to the model looks.
+  const broken = Object.assign(new Error('the browser has gone'), { code: 'EPIPE' });
+  const onToken = () => { throw broken; };
+
+  it.each([
+    ['streamText', () => service().streamText('hi', '', 0.7, onToken)],
+    ['streamChat', () => service().streamChat(messages, 0.7, onToken)],
+    ['streamChatWithTools', () => service().streamChatWithTools(messages, 0.7, [], onToken)],
+  ])('gives its own error back from %s', async (_, run) => {
+    body = answer + event(finish('stop')) + event('[DONE]');
+    await expect(run()).rejects.toBe(broken);
+    expect(broken).not.toHaveProperty('partialText');
+  });
+});
+
 describe('structured answers at the token limit', () => {
   const generate = {
     openai: () => provider().generateObject({ messages, schema: {} }),

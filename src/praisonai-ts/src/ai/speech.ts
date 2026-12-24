@@ -4,6 +4,7 @@
  * Provides speech generation and transcription utilities.
  */
 
+import { getEnv, resolveOpenAIApiKey } from '../llm/openaiClientOptions';
 import { checkModelRequest } from '../model-harness/guard';
 
 // ============================================================================
@@ -114,12 +115,12 @@ export async function generateSpeech(options: GenerateSpeechOptions): Promise<Ge
 }
 
 async function generateSpeechOpenAI(model: string, options: GenerateSpeechOptions): Promise<GenerateSpeechResult> {
-  const apiKey = process.env.OPENAI_API_KEY;
+  const apiKey = resolveOpenAIApiKey();
   if (!apiKey) {
     throw new Error('OPENAI_API_KEY environment variable is required for OpenAI speech generation');
   }
 
-  const response = await fetch('https://api.openai.com/v1/audio/speech', {
+  const response = await fetch(openAIUrl('/audio/speech'), {
     method: 'POST',
     headers: {
       'Authorization': `Bearer ${apiKey}`,
@@ -236,7 +237,7 @@ export function transcriptionLanguageField(model: string): string {
 }
 
 async function transcribeOpenAI(model: string, options: TranscribeOptions): Promise<TranscribeResult> {
-  const apiKey = process.env.OPENAI_API_KEY;
+  const apiKey = resolveOpenAIApiKey();
   if (!apiKey) {
     throw new Error('OPENAI_API_KEY environment variable is required for OpenAI transcription');
   }
@@ -258,7 +259,7 @@ async function transcribeOpenAI(model: string, options: TranscribeOptions): Prom
   }
 
   const formData = new FormData();
-  formData.append('file', new Blob([audioData.buffer as ArrayBuffer]), 'audio.mp3');
+  formData.append('file', new Blob([audioData as BlobPart]), 'audio.mp3');
   const sttModel = model || 'gpt-transcribe';
   formData.append('model', sttModel);
   if (options.language) formData.append(transcriptionLanguageField(sttModel), options.language);
@@ -266,7 +267,7 @@ async function transcribeOpenAI(model: string, options: TranscribeOptions): Prom
   if (options.temperature) formData.append('temperature', String(options.temperature));
   formData.append('response_format', options.format === 'verbose_json' ? 'verbose_json' : 'json');
 
-  const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+  const response = await fetch(openAIUrl('/audio/transcriptions'), {
     method: 'POST',
     headers: {
       'Authorization': `Bearer ${apiKey}`,
@@ -323,6 +324,11 @@ async function transcribeAISDK(options: TranscribeOptions): Promise<TranscribeRe
 // ============================================================================
 // Utilities
 // ============================================================================
+
+/** An OpenAI endpoint, on `OPENAI_BASE_URL` when it is set. */
+function openAIUrl(path: string): string {
+  return (getEnv('OPENAI_BASE_URL') || 'https://api.openai.com/v1').replace(/\/+$/, '') + path;
+}
 
 function parseModel(model: string): [string, string] {
   if (model.includes('/')) {

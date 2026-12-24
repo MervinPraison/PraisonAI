@@ -1,0 +1,58 @@
+/**
+ * Takes credentials out of recorded content, best effort.
+ * Python parity: `praisonaiagents/trace/redact.py` (`redact_dict`, `redact_string`).
+ */
+
+const REDACT_KEYS = [
+  'api_key', 'apikey', 'api-key', 'secret', 'secret_key', 'secretkey', 'private_key', 'privatekey',
+  'password', 'passwd', 'pwd', 'token', 'bearer', 'authorization', 'auth', 'auth_token', 'access_token', 'refresh_token',
+  'cookie', 'session', 'session_id', 'sessionid', 'credential', 'credentials',
+  'connection_string', 'connectionstring', 'database_url', 'db_url', 'dburl', 'db_password', 'db_pass',
+  'aws_secret', 'aws_secret_access_key', 'azure_key', 'gcp_key', 'openai_api_key', 'anthropic_api_key',
+].sort((a, b) => b.length - a.length);
+const KEYS = REDACT_KEYS.join('|');
+const SENSITIVE_KEY = new RegExp(KEYS);
+// An auth scheme is taken together with its value, so that the secret goes and not the word `Bearer`.
+const KEY_VALUE = new RegExp(`(["']?)(${KEYS})(["']?\\s*[:=]\\s*["']?)(?:(?:Bearer|Basic|Token|Digest)\\s+)?([^"'\\s,}\\]]+)`, 'gi');
+const URL_USER = /([a-z0-9+.-]:\/\/)[^/?#\s]+@/gi;
+const URL_BOT_TOKEN = /\/bot\d+:[A-Za-z0-9_-]+/g;
+/** A key on its own, as provider errors quote them: OpenAI, Anthropic, Groq, xAI, Google, GitHub, Slack, AWS. */
+const BARE_KEY = /\b(?:sk-|gsk_|xai-|AIza|gh[oprsu]_|github_pat_|xox[abeoprs]-|AKIA)[A-Za-z0-9_-]{12,}/g;
+
+const REDACTED = '[REDACTED]';
+/** Longest text kept, as in Python (`DEFAULT_TOOL_RESULT_LIMIT`). */
+const TEXT_LIMIT = 50_000;
+const MAX_DEPTH = 12;
+/** Objects copied from one value. A tool can return something that links to half the program. */
+const MAX_OBJECTS = 10_000;
+
+export function redactText(text: string): string {
+  const kept = text.length > TEXT_LIMIT ? `${text.slice(0, TEXT_LIMIT)}...[${text.length} chars]` : text;
+  return kept
+    .replace(URL_USER, `$1${REDACTED}@`)
+    .replace(URL_BOT_TOKEN, `/bot${REDACTED}`)
+    .replace(KEY_VALUE, `$1$2$3${REDACTED}`)
+    .replace(BARE_KEY, REDACTED);
+}
+
+/** A copy of `value` that is safe to turn into JSON, without the credentials in it. */
+export function redact(value: unknown): unknown {
+  return copyOf(value, [], { left: MAX_OBJECTS });
+}
+
+function copyOf(value: unknown, inside: object[], objects: { left: number }): unknown {
+  if (typeof value === 'string') return redactText(value);
+  if (typeof value === 'bigint' || typeof value === 'function' || typeof value === 'symbol') return String(value);
+  if (value === null || typeof value !== 'object') return value;
+  if (value instanceof Date) return value.toISOString();
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return `[${value.byteLength} bytes]`;
+  if (inside.includes(value)) return '[circular]';
+  if (inside.length > MAX_DEPTH || --objects.left < 0) return '[...]';
+  const path = [...inside, value];
+  if (Array.isArray(value)) return value.map((item) => copyOf(item, path, objects));
+  const copy: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    copy[key] = SENSITIVE_KEY.test(key.toLowerCase().replace(/[- ]/g, '_')) ? REDACTED : copyOf(item, path, objects);
+  }
+  return copy;
+}

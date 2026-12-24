@@ -210,11 +210,17 @@ export function praisonaiRoot() {
  * 1750 onto an unrelated open PR in reaction to a red check (reverted, see
  * #4873), and the 1700 above -- so the bar is a measurement, not a round number.
  *
+ * Lowered to 640kB for praisonai 1.12, by the same two bounds. `ai` and what it
+ * is built from left the bundle, because praisonai no longer names it inside an
+ * `import()`: it only drives provider packages that a phone cannot load. openai 6
+ * (223kB) took the place of openai 4 (108kB). Measured: 570.4kB, so the floor is
+ * 600.4 and the lid 670.4.
+ *
  * `tools/depgraph.test.mjs` pins both values; `bundle.test.mjs` proves each
  * can fail, and that neither is the other in disguise.
  */
 export const SHELL_BUDGET_BYTES = 400 * 1024;
-export const LAZY_BUDGET_BYTES = 1000 * 1024;
+export const LAZY_BUDGET_BYTES = 640 * 1024;
 
 /**
  * Every bare (non-relative) import esbuild could not resolve.

@@ -8,7 +8,8 @@ import { startTeamModelServer, type SeenRequest, type TeamModelServer } from './
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { Agent, AgentTeam, Task, type TeamTask } from '../../../src/index';
+import { Agent, AgentTeam, Task, type AgentTeamStartOptionsInput, type TeamTask } from '../../../src/index';
+import type { TeamResult } from '../../../src/agent/team-run';
 import { runOrder } from '../../../src/agent/team-runner';
 import { ApprovalManager, getApprovalManager, setApprovalManager } from '../../../src/ai/tool-approval';
 import { ModelAnswerError } from '../../../src/llm/answer-outcome';
@@ -396,7 +397,7 @@ describe('outputFile', () => {
   const save = (over: object) => {
     const task: TeamTask = new Task({ description: 'Write.', agent: agent('W'), ...over });
     const team = new AgentTeam({ tasks: [task], ...quiet });
-    return { task, run: () => team.start() };
+    return { task, run: (options?: AgentTeamStartOptionsInput) => team.start(undefined, options) };
   };
 
   it('is on disk after the run, and a later run replaces it', async () => {
@@ -409,9 +410,9 @@ describe('outputFile', () => {
 
   it('makes the folder only when asked, and a missing folder does not fail the task', async () => {
     const without = save({ outputFile: 'new/out.md' });
-    expect(await without.run()).toEqual(['answer1']);
-    expect(without.task.status).toBe('completed');
-    expect(without.task.nonFatalErrors.join()).toContain('could not save outputFile');
+    const { tasks } = await without.run({ returnResult: true }) as TeamResult;
+    expect(tasks).toMatchObject([{ status: 'completed', result: 'answer1' }]);
+    expect(tasks[0].warnings!.join()).toMatch(/could not save outputFile new\/out\.md: the folder .* does not exist.*createDirectory: true/);
     await save({ outputFile: 'new/{{name}}.md', variables: { name: 'kai' }, createDirectory: true }).run();
     expect(fs.readFileSync(path.join(folder, 'new/kai.md'), 'utf8')).toBe('answer2');
   });

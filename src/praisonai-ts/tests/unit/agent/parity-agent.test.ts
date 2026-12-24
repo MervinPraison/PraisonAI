@@ -488,6 +488,8 @@ describe('Agent.chat parity: per-call options', () => {
     const agent = new Agent({ instructions: 'x', ...quiet });
     const schema = { type: 'object', properties: { answer: { type: 'string' } } };
 
+    mockLlm.chatQueue.push(...Array(3).fill({ content: '{"answer":"x"}', role: 'assistant' }));
+
     // Structured output without tools goes through generateChat(messages,
     // temperature, tools, tool_choice, responseFormat, signal).
     await agent.chat('hi', undefined, undefined, { outputJson: schema });

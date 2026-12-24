@@ -224,7 +224,7 @@ export function getDevToolsUrl(): string | null {
  * 
  * @example
  * ```typescript
- * const model = wrapModel(openai('gpt-4o'), createDevToolsMiddleware());
+ * const model = wrapModel(openai('gpt-6-luna'), createDevToolsMiddleware());
  * ```
  */
 export function createDevToolsMiddleware(): any {

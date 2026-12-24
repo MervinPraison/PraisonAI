@@ -166,7 +166,8 @@ export class ImageAgent {
         }
       }
 
-      const response = await client.images.generate(params);
+      // openai 6 has a streamed form too, which is not asked for here.
+      const response = await client.images.generate(params) as { data?: Array<{ url?: string; b64_json?: string }> };
 
       const images = (response.data ?? [])
         .map((img) => img.url || (img.b64_json ? `data:image/png;base64,${img.b64_json}` : ''))

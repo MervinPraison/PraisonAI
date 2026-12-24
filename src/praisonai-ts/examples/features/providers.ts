@@ -11,7 +11,7 @@ async function main() {
   console.log("=== OpenAI Agent ===");
   const openaiAgent = new Agent({
     instructions: "You are a helpful assistant.",
-    llm: "gpt-4o-mini"  // or just omit for default
+    llm: "gpt-6-luna"  // or just omit for default
   });
   await openaiAgent.chat("Hello from OpenAI!");
 
@@ -36,8 +36,8 @@ async function main() {
   // Model string formats
   console.log("\n=== Model String Formats ===");
   console.log("Supported formats:");
-  console.log("  - 'gpt-4o-mini' (defaults to OpenAI)");
-  console.log("  - 'openai/gpt-4o'");
+  console.log("  - 'gpt-6-luna' (defaults to OpenAI)");
+  console.log("  - 'openai/gpt-6-luna'");
   console.log("  - 'anthropic/claude-3-sonnet-20240229'");
   console.log("  - 'google/gemini-1.5-pro'");
 }

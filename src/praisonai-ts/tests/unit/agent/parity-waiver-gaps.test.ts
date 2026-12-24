@@ -133,6 +133,15 @@ describe('default model follows the available credential (Python: _resolve_defau
     expect(resolveDefaultModel()).toBe('google/gemini-3.8-flash');
   });
 
+  it('a Groq or Cohere-only environment gets a model that is not retired', () => {
+    process.env.GROQ_API_KEY = 'gq-test';
+    expect(resolveDefaultModel()).toBe('groq/openai/gpt-oss-120b');
+    delete process.env.GROQ_API_KEY;
+
+    process.env.COHERE_API_KEY = 'co-test';
+    expect(resolveDefaultModel()).toBe('cohere/command-a-03-2025');
+  });
+
   it('control: an OpenAI-only environment is unchanged', () => {
     process.env.OPENAI_API_KEY = 'sk-test';
 

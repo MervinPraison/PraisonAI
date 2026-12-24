@@ -1,8 +1,31 @@
 /** Sending Chat Completions requests to OpenAI and to servers that speak its protocol. */
 
-import type OpenAI from 'openai';
 import type { ChatCompletion } from 'openai/resources/chat/completions';
+import { ChatStream, type ChatClient } from './openai-fetch';
 import { watchForDone } from './sse';
+import { withRetries } from './retry';
+import { activeTracer } from '../trace/active';
+import { isOpenAIHost } from './openaiClientOptions';
+
+interface ChatRequestOptions {
+  signal?: AbortSignal;
+  /** Tries after the first one (default 2). */
+  maxRetries?: number;
+  /** Milliseconds. */
+  timeout?: number;
+  headers?: Record<string, string>;
+}
+
+type Choice = ChatCompletion['choices'][number];
+
+/** An answer. We offer function tools only, so a model calls no other kind; openai 6 has types for more. */
+type ChatAnswer = Omit<ChatCompletion, 'choices'> & {
+  choices: Array<Omit<Choice, 'message'> & {
+    message: Omit<Choice['message'], 'tool_calls'> & {
+      tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
+    };
+  }>;
+};
 
 /** `<base URL> <model>` pairs that take tools only without reasoning. */
 const toolsNeedNoReasoning = new Set<string>();
@@ -10,15 +33,23 @@ const toolsNeedNoReasoning = new Set<string>();
 /**
  * `client.chat.completions.create(params, options)`, except that
  *
+ * - a failed request is sent again as {@link withRetries} describes, not by the client;
  * - a stream always says how it finished (see {@link withFinishReason});
  * - when the server refuses tools together with the model's default reasoning,
  *   the request is sent again with `reasoning_effort: "none"`, and later ones
  *   start with it. The refusal is a 400 with "Function tools with
  *   reasoning_effort are not supported ...".
  */
-export function createChat(client: OpenAI, params: Record<string, any> & { stream: true }, options?: { signal?: AbortSignal }): Promise<AsyncIterable<any>>;
-export function createChat(client: OpenAI, params: Record<string, any> & { stream?: false }, options?: { signal?: AbortSignal }): Promise<ChatCompletion>;
-export async function createChat(client: OpenAI, params: any, options?: { signal?: AbortSignal }): Promise<any> {
+export function createChat(client: ChatClient, params: Record<string, any> & { stream: true }, options?: ChatRequestOptions): Promise<AsyncIterable<any>>;
+export function createChat(client: ChatClient, params: Record<string, any> & { stream?: false }, options?: ChatRequestOptions): Promise<ChatAnswer>;
+export function createChat(client: ChatClient, params: any, options?: ChatRequestOptions): Promise<any> {
+  const tracer = activeTracer();
+  if (!tracer) return request(client, params, options);
+  const provider = isOpenAIHost(client.baseURL) ? 'openai' : 'openai-compatible';
+  return tracer.chat(provider, params, options?.signal, () => request(client, params, options));
+}
+
+async function request(client: ChatClient, params: any, options?: ChatRequestOptions): Promise<any> {
   if (!(params.tools?.length > 0) || params.reasoning_effort !== undefined) return send(client, params, options);
   const key = `${client.baseURL} ${params.model}`;
   const sendWithoutReasoning = () => send(client, { ...params, reasoning_effort: 'none' }, options);
@@ -38,11 +69,19 @@ export async function createChat(client: OpenAI, params: any, options?: { signal
   }
 }
 
-async function send(client: OpenAI, params: any, options?: { signal?: AbortSignal }): Promise<any> {
-  const request: any = client.chat.completions.create(params, options);
+function send(client: ChatClient, params: any, options?: ChatRequestOptions): Promise<any> {
+  return withRetries(() => sendOnce(client, params, options), options);
+}
+
+async function sendOnce(client: ChatClient, params: any, options?: ChatRequestOptions): Promise<any> {
+  const request: any = client.chat.completions.create(params, { ...options, maxRetries: 0 });
   if (!params.stream) return request;
-  // A stand-in client has no response to watch; trust that its stream is whole.
-  if (typeof request?.withResponse !== 'function') return withFinishReason(await request, () => true, options?.signal);
+  if (typeof request?.withResponse !== 'function') {
+    const stream = await request;
+    // A stand-in client has no response to watch; trust that its stream is whole.
+    const endedWithDone = () => !(stream instanceof ChatStream) || stream.endedWithDone;
+    return withFinishReason(stream, endedWithDone, options?.signal);
+  }
   const { data, response } = await request.withResponse();
   return withFinishReason(data, watchForDone(response), options?.signal);
 }

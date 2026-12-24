@@ -40,6 +40,24 @@ describe('provider request shape', () => {
     });
   });
 
+  it.each(['generateText', 'generateObject'] as const)('declares the tools of an earlier round to Claude when the turn has none (%s)', async (method) => {
+    server.setScript(() => ({ text: '{}' }));
+    await (claude()[method] as any)({ messages: parallelTurn(['a', 'b']), schema: {} });
+    expect(sent().tools.map((t: any) => t.name)).toEqual(['sun', 'rain']);
+    expect(sent().tool_choice).toEqual({ type: 'none' });
+    await claude().generateText({ messages: hi });
+    expect(server.requests[1].body).not.toHaveProperty('tools');
+  });
+
+  it('begins with a user message, as Claude and Gemini ask', async () => {
+    const [, ...round] = parallelTurn(['a', 'b']);
+    await claude().generateText({ messages: [{ role: 'assistant', content: 'Hello!' }, ...hi] });
+    expect(sent().messages.map((m: any) => m.role)).toEqual(['user', 'assistant', 'user']);
+    await gemini().generateText({ messages: round });
+    expect(server.requests[1].body.contents.map((c: any) => c.role)).toEqual(['user', 'model', 'user']);
+    expect(server.requests[1].body.contents[0].parts[0].text).toBeTruthy();
+  });
+
   it('answers parallel Gemini function calls in one content, each with its id', async () => {
     await gemini().generateText({ messages: parallelTurn(['a', 'b']) });
     expect(sent().contents.slice(1)).toEqual([
