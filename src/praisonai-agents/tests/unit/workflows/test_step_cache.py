@@ -392,7 +392,6 @@ class TestKeys:
         assert a == b
 
     @pytest.mark.parametrize("previous, released", [
-        (None, "bc0e06b7971274d228dad74c2b50c369"),
         ("prev", "001ab66a14cab1b88ca9ec8193ef6099"),
         ({"a": 1}, "e259927f18ae90977dba41dfc1b31e29"),
     ])
@@ -400,6 +399,13 @@ class TestKeys:
         """Caches on disk were written with these keys; changing one makes a
         saved run call its models again."""
         assert make_step_key("step", previous, "in", {"x": 1}) == released
+
+    def test_ambiguous_previous_outputs_no_longer_use_the_released_key(self):
+        released = "bc0e06b7971274d228dad74c2b50c369"
+        missing = make_step_key("step", None, "in", {"x": 1})
+        text = make_step_key("step", "None", "in", {"x": 1})
+
+        assert len({missing, text, released}) == 3
 
     @pytest.mark.parametrize("changed", [
         {"step": "other"}, {"previous_output": "different"},
