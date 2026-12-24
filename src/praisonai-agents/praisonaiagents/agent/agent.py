@@ -87,6 +87,14 @@ def _knowledge_scope(agent: "Agent") -> Dict[str, Any]:
     return {**scope, "visible_to": getattr(agent, "_agent_id", None) or ""}
 
 
+def _knowledge_call(agent: "Agent", kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """``kwargs`` of a retrieval call, on top of the agent's own scope."""
+    scope = _knowledge_scope(agent)
+    if "agent_id" in kwargs:  # The caller chose, also with None: every entry of the user
+        scope.pop("visible_to", None)
+    return {**scope, **kwargs}
+
+
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
 
 
@@ -2740,7 +2748,7 @@ Your Role: {self.role}
         clone._llm_explicit = self._llm_explicit
         # retrieval_config= is not a clone argument. Without it the clone would use
         # another store, or rebuild the sources it shares with this agent.
-        clone._retrieval_config = self._retrieval_config
+        clone._retrieval_config = copy.copy(self._retrieval_config)
         clone._knowledge_agent_id = self._knowledge_agent_id
         # Memory and knowledge are scoped to the user.
         clone.user_id, clone._user_named = self.user_id, self._user_named
@@ -5679,6 +5687,8 @@ Summary:"""
 
             # Process all knowledge sources
             stored = stored_entries(self.knowledge, self._knowledge_partition)
+            if stored is None:
+                return  # Storing now could duplicate every source; the next use tries again
             for source in self._knowledge_sources:
                 self._process_knowledge(source, stored)
             
@@ -5841,7 +5851,7 @@ Summary:"""
         if not self.rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
-        kwargs = {**_knowledge_scope(self), **kwargs}
+        kwargs = _knowledge_call(self, kwargs)
         
         return self.rag.retrieve(query, **kwargs)
     
@@ -5876,7 +5886,7 @@ Summary:"""
         if not self.rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
-        kwargs = {**_knowledge_scope(self), **kwargs}
+        kwargs = _knowledge_call(self, kwargs)
         
         return self.rag.query(question, **kwargs)
     
@@ -5911,7 +5921,7 @@ Summary:"""
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
         # Pass agent context
-        kwargs = {**_knowledge_scope(self), **kwargs}
+        kwargs = _knowledge_call(self, kwargs)
         
         return self.rag.query(question, **kwargs)
     

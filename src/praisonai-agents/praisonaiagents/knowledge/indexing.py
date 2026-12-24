@@ -527,16 +527,26 @@ def partition_key(name: Optional[str], sources: List[Any]) -> str:
     return f"kb-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:32]}"
 
 
-def stored_entries(knowledge: Any, scope: Dict[str, Any]) -> Dict[str, Optional[list]]:
-    """Group the entries that ``index_source`` stored in ``scope`` by source id."""
+def stored_entries(knowledge: Any, scope: Dict[str, Any]) -> Optional[Dict[str, Optional[list]]]:
+    """Group the entries that ``index_source`` stored in ``scope`` by source id.
+
+    Returns None when the store failed to list them, which does not mean it is empty.
+    """
     from .models import SearchResult, normalize_search_result
     stored: Dict[str, Optional[list]] = {}
     try:
         found = knowledge.memory.get_all(**scope, limit=1_000_000)
-    except Exception as e:
-        logger.debug("Could not list stored knowledge: %s", e)
+    except (AttributeError, TypeError, NotImplementedError) as e:
+        logger.debug("The knowledge store cannot list its entries: %s", e)
         return stored
-    for entry in (found if isinstance(found, SearchResult) else normalize_search_result(found)).results:
+    except Exception as e:
+        found = SearchResult(metadata={"error": str(e)})
+    if not isinstance(found, SearchResult):
+        found = normalize_search_result(found)
+    if (found.metadata or {}).get("error"):
+        logger.warning("Could not list the stored knowledge, so nothing is indexed now: %s", found.metadata["error"])
+        return None
+    for entry in found.results:
         source_id = (entry.metadata or {}).get("knowledge_source")
         if source_id:
             stored.setdefault(source_id, []).append(entry)
@@ -568,7 +578,8 @@ def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dic
 
 def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[str, Optional[list]]) -> None:
     from .cloud import is_cloud_source
-    is_file = os.path.exists(source)
+    from .knowledge import EmptySourceError
+    is_file, is_cloud = os.path.exists(source), is_cloud_source(source)
     source_id = _source_id(source)
     entries = stored.get(source_id, [])
     if entries is None:
@@ -579,27 +590,30 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
     source_hash = hashlib.sha256(json.dumps([
         FileTracker().get_file_info(source)["hash"] if is_file else source_id,
         config.get("chunker"),
-        embedder.get("provider"), (embedder.get("config") or {}).get("model"),
+        embedder.get("provider"), (embedder.get("config") or {}).get("model")
+        or os.environ.get("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),  # as Chroma does
     ], sort_keys=True, default=str).encode("utf-8")).hexdigest()
     # The object behind a cloud URI can change while the URI does not: always fetch it.
-    if entries and not is_cloud_source(source) \
+    if entries and not is_cloud \
             and all(e.metadata.get("source_hash") == source_hash for e in entries) \
             and len(entries) >= entries[0].metadata.get("chunks", 1):
         return
     stored[source_id] = None
-    if not is_cloud_source(source):
-        # What a cut-short run left goes first: two such halves would count as a whole.
-        _delete_entries(knowledge, [e for e in entries if e.metadata.get("source_hash") == source_hash])
-        entries = [e for e in entries if e.metadata.get("source_hash") != source_hash]
     # Old entries stay readable until the new ones are stored. mem0 may instead
-    # merge new text into an old entry, so there they have to go first.
-    if entries and getattr(knowledge.memory, "merges_entries", False):
-        _delete_entries(knowledge, entries)
-        entries = []
+    # merge new text into an old entry, so there they have to go first. So does what
+    # a cut-short run left: two such halves would count as a whole.
+    merges = getattr(knowledge.memory, "merges_entries", False)
+    first, later = [], []
+    for e in entries:
+        cut_short = not is_cloud and e.metadata.get("source_hash") == source_hash
+        (first if merges or cut_short else later).append(e)
+    if not _delete_entries(knowledge, first):
+        raise RuntimeError(f"Could not remove outdated entries of {source_id}; trying again on the next start")
+    entries = later
     metadata = {"knowledge_source": source_id, "source_hash": source_hash}
     try:
-        result = (knowledge.add if is_file else knowledge.store)(source, metadata=metadata, **scope)
-    except ValueError:
+        result = (knowledge.add if is_file or is_cloud else knowledge.store)(source, metadata=metadata, **scope)
+    except EmptySourceError:
         _delete_entries(knowledge, entries)  # the file no longer has any text to read
         raise
     except (Exception, KeyboardInterrupt, SystemExit, GeneratorExit):
@@ -614,7 +628,9 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
         logger.warning("Could not update %s in the knowledge store; keeping its old entries", source_id)
 
 
-def _delete_entries(knowledge: Any, entries: Optional[list]) -> None:
-    for entry in entries or []:
-        if knowledge.memory.delete(entry.id) is False:
-            logger.warning("Could not delete outdated knowledge entry %s", entry.id)
+def _delete_entries(knowledge: Any, entries: Optional[list]) -> bool:
+    """Delete ``entries``; False when the store kept any of them."""
+    failed = [entry.id for entry in entries or [] if knowledge.memory.delete(entry.id) is False]
+    if failed:
+        logger.warning("Could not delete outdated knowledge entries %s", failed)
+    return not failed

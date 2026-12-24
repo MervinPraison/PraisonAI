@@ -409,8 +409,9 @@ class ChromaKnowledgeAdapter:
             
             return SearchResult(results=items)
             
-        except Exception:
-            return SearchResult(results=[])
+        except Exception as e:
+            logger.warning(f"ChromaDB get_all failed: {e}")
+            return SearchResult(results=[], metadata={"error": str(e)})
     
     def update(self, item_id: str, content: Any, **kwargs: Any):
         """Update an existing item in ChromaDB."""

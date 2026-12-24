@@ -63,6 +63,10 @@ DOCUMENT_EXTENSIONS = {
 SUPPORTED_EXTENSIONS = sum(DOCUMENT_EXTENSIONS.values(), ())
 
 
+class EmptySourceError(ValueError):
+    """A source was read, but there is no text in it."""
+
+
 class Knowledge:
     # {agent.agent_id: {"user_id", "agent_id"}}, set by the Agent that owns this
     # store, so its per-instance id selects the rows it keeps under a stable key.
@@ -480,7 +484,8 @@ class Knowledge:
         """Search, leaving out rows whose ``agent_id`` is not ``visible_to``.
 
         Stores can only match an id, so the rows are filtered here. When that
-        leaves too few, a wider search looks past the rows of other agents.
+        leaves too few, a wider search looks past the rows of other agents: up to
+        1000 rows for more entries, and through the whole store for a first one.
         """
         def owner(row):
             if isinstance(row, dict):
@@ -492,9 +497,10 @@ class Knowledge:
             found = self.memory.search(query, limit=fetch, **kwargs)
             rows = (found.get("results") if isinstance(found, dict) else getattr(found, "results", found)) or []
             visible = [row for row in rows if owner(row) in (None, "", visible_to)]
-            if len(visible) == len(rows) or len(visible) >= limit or len(rows) < fetch or fetch >= 1000:
+            if (len(visible) == len(rows) or len(visible) >= limit or len(rows) < fetch
+                    or fetch >= (1000 if visible else 1_000_000)):
                 return visible[:limit]
-            fetch = min(fetch * 10, 1000)
+            fetch = min(fetch * 10, 1000) if fetch < 1000 else 1_000_000
 
     def update(self, memory_id, data):
         """Update a memory."""
@@ -679,7 +685,7 @@ class Knowledge:
                     with open(input_path, 'r', encoding='utf-8') as file:
                         content = file.read().strip()
                     if not content:
-                        raise ValueError("Empty text file")
+                        raise EmptySourceError("Empty text file")
                     # Chunk like every other branch. This one used to store the
                     # whole file as a single memory and lowercase it, so
                     # chunk_size/chunk_overlap were inert on .md/.txt/.csv/.json
@@ -696,7 +702,7 @@ class Knowledge:
                     result = self.markdown.convert(input_path)
                     content = result.text_content
                     if not content:
-                        raise ValueError("No content could be extracted from file")
+                        raise EmptySourceError("No content could be extracted from file")
                     chunks = self.chunker.chunk(content)
                     memories = [chunk.text.strip() if hasattr(chunk, 'text') else str(chunk).strip() 
                               for chunk in chunks if chunk]
@@ -724,7 +730,7 @@ class Knowledge:
                         f"Cannot read {input_path} as UTF-8 text: {read_error}"
                     ) from read_error
                 if not content:
-                    raise ValueError("Empty text file")
+                    raise EmptySourceError("Empty text file")
                 chunks = self.chunker.chunk(content)
                 memories = [chunk.text.strip() if hasattr(chunk, 'text') else str(chunk).strip()
                             for chunk in chunks if chunk] or [content]

@@ -187,6 +187,10 @@ class MongoDBKnowledgeAdapter:
                     embedding = response.data[0].embedding
                 except Exception as e:
                     logger.warning(f"Failed to generate embedding: {e}")
+                    if self.use_vector_search and self._is_atlas_connection():
+                        # Vector search cannot find this row. Without the hash the
+                        # next start stores its source again (knowledge/indexing.py).
+                        metadata = {k: v for k, v in (metadata or {}).items() if k != "source_hash"}
             
             # Prepare document
             document = {
@@ -417,7 +421,7 @@ class MongoDBKnowledgeAdapter:
             return SearchResult(results=items)
         except Exception as e:
             logger.error(f"Failed to get_all from MongoDB: {e}")
-            return SearchResult(results=[])
+            return SearchResult(results=[], metadata={"error": str(e)})
 
     def update(self, item_id: str, content: Any, **kwargs):
         """Update an existing document's content/metadata by ID.

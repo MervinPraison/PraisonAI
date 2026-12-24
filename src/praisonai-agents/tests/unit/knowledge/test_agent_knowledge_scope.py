@@ -272,6 +272,33 @@ def test_entries_of_other_agents_do_not_crowd_out_the_shared_ones(db_path):
     assert "private" in agent.retrieve("office", agent_id="someone-else").context
 
 
+def test_shared_entry_is_found_behind_any_number_of_other_agents_entries(db_path):
+    kb = Knowledge(config={"vector_store": {"provider": "sqlite", "config": {"db_path": str(db_path)}}})
+    conn = kb.memory._get_conn()
+    conn.executemany(
+        "INSERT INTO knowledge (id, content, metadata, user_id, agent_id) VALUES (?, ?, '{}', 'praison', 'other')",
+        [(f"p{i}", f"The office memo {i} is private.") for i in range(1200)])
+    conn.commit()
+    kb.store("The office opens at nine.", user_id="praison")
+    agent = Agent(name="A", instructions="x", knowledge=kb, output="silent")
+    for use_rag in (False, True):
+        ctx = _context(agent, "office", use_rag)
+        assert "nine" in ctx and "private" not in ctx
+
+
+def test_agent_id_given_to_a_call_replaces_the_agents_own_visibility(db_path):
+    """agent_id=None asks for all entries of the user, as ``praisonai query -u`` does."""
+    kb = Knowledge(config={"vector_store": {"provider": "sqlite", "config": {"db_path": str(db_path)}}})
+    kb.store("The office opens at nine.", user_id="praison", agent_id="someone-else")
+    agent = Agent(name="A", instructions="x", knowledge=kb, output="silent")
+    assert agent.retrieve("office").context == ""
+    assert "nine" in agent.retrieve("office", agent_id=None).context
+    calls = []
+    agent.rag.query = lambda question, **kwargs: calls.append(kwargs)
+    agent.query("office", agent_id=None)
+    assert calls == [{"user_id": "praison", "agent_id": None}]
+
+
 def test_shared_instance_returns_as_many_entries_as_top_k_asks_for(db_path):
     kb = Knowledge(config={"vector_store": {"provider": "sqlite", "config": {"db_path": str(db_path)}}})
     for i in range(30):
@@ -475,6 +502,119 @@ def test_emptied_file_loses_its_old_entries(db_path, tmp_path):
     assert _context(_agent(db_path, [doc]), "refund window") == ""
 
 
+@pytest.mark.parametrize("name", ["guide.md", "guide.py"])
+def test_unreadable_file_keeps_its_old_entries(db_path, tmp_path, name):
+    doc = tmp_path / name
+    doc.write_text("The refund window is 30 days.")
+    _agent(db_path, [doc])._ensure_knowledge_processed()
+    doc.write_bytes("Die Rückgabefrist beträgt 14 Tage.".encode("latin-1"))
+    assert "30 days" in _context(_agent(db_path, [doc]), "refund window")
+
+
+def test_failed_listing_does_not_store_the_sources_twice(db_path, tmp_path, monkeypatch):
+    doc = tmp_path / "guide.md"
+    doc.write_text("The refund window is 30 days.")
+    _agent(db_path, [doc])._ensure_knowledge_processed()
+
+    def locked(self, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    agent = _agent(db_path, [doc])
+    with monkeypatch.context() as m:
+        m.setattr("praisonaiagents.knowledge.adapters.factories.SQLiteKnowledgeAdapter.get_all", locked)
+        assert "30 days" in _context(agent, "refund window")
+        assert _row_count(db_path) == 1
+    # The next use tries again.
+    doc.write_text("The refund window is 14 days.")
+    assert "14 days" in _context(agent, "refund window")
+    assert _row_count(db_path) == 1
+
+
+@pytest.mark.parametrize("backend", ["chroma", "mongodb", "mem0"])
+def test_a_store_reports_that_it_could_not_list_its_entries(backend):
+    from praisonaiagents.knowledge.adapters.factories import ChromaKnowledgeAdapter
+    from praisonaiagents.knowledge.adapters.mem0_adapter import Mem0Adapter
+    from praisonaiagents.knowledge.adapters.mongodb_adapter import MongoDBKnowledgeAdapter
+    from praisonaiagents.knowledge.indexing import stored_entries
+
+    class Offline:
+        def get(self, **kwargs):
+            raise RuntimeError("connection lost")
+
+        get_all = get
+
+        def find(self, *args):
+            raise RuntimeError("connection lost")
+
+    cls = {"chroma": ChromaKnowledgeAdapter, "mongodb": MongoDBKnowledgeAdapter, "mem0": Mem0Adapter}[backend]
+    adapter = cls.__new__(cls)
+    adapter.collection = adapter._memory = Offline()
+    knowledge = Knowledge()
+    knowledge.__dict__["memory"] = adapter
+    assert adapter.get_all(user_id="u").results == []
+    assert stored_entries(knowledge, {"user_id": "u"}) is None
+
+
+def test_failed_cleanup_of_a_partial_file_waits_for_the_next_start(db_path, tmp_path, monkeypatch):
+    from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
+    doc = tmp_path / "guide.md"
+    doc.write_text("\n\n".join(f"Section {i} covers topic number {i} in detail." for i in range(40)))
+    settings = {"chunk_size": 60, "chunk_overlap": 0}
+    real_store = Knowledge.store
+    calls = []
+
+    def failing(self, text, **kwargs):
+        calls.append(text)
+        return real_store(self, text, **kwargs) if len(calls) <= 5 else []
+
+    monkeypatch.setattr(Knowledge, "store", failing)
+    _agent(db_path, [doc], **settings)._ensure_knowledge_processed()
+    monkeypatch.setattr(Knowledge, "store", real_store)
+    assert _row_count(db_path) == 5
+    with monkeypatch.context() as m:
+        m.setattr(SQLiteKnowledgeAdapter, "delete", lambda self, item_id: False)
+        _agent(db_path, [doc], **settings)._ensure_knowledge_processed()
+    assert _row_count(db_path) == 5
+    _agent(db_path, [doc], **settings)._ensure_knowledge_processed()
+    assert _row_count(db_path) == len(calls)
+
+
+def test_embedding_model_from_the_environment_counts_as_a_setting(db_path, monkeypatch):
+    stored, real_store = [], Knowledge.store
+    monkeypatch.setattr(
+        Knowledge, "store", lambda self, text, **kw: stored.append(text) or real_store(self, text, **kw))
+    source = "The office opens at nine."
+    monkeypatch.delenv("OPENAI_EMBEDDING_MODEL", raising=False)
+    _agent(db_path, [source])._ensure_knowledge_processed()
+    monkeypatch.setenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-large")
+    for _ in range(2):
+        _agent(db_path, [source])._ensure_knowledge_processed()
+    assert stored == [source] * 2
+    assert _row_count(db_path) == 1
+
+
+def test_mongodb_entry_without_an_embedding_is_not_marked_as_stored():
+    """Atlas cannot find it by vector, so the next start has to store it again."""
+    from types import SimpleNamespace
+    from praisonaiagents.knowledge.adapters.mongodb_adapter import MongoDBKnowledgeAdapter
+
+    def embedding(**kwargs):
+        if not online:
+            raise RuntimeError("embedding service down")
+        return SimpleNamespace(data=[SimpleNamespace(embedding=[1.0])])
+
+    rows = []
+    adapter = MongoDBKnowledgeAdapter.__new__(MongoDBKnowledgeAdapter)
+    adapter.connection_string, adapter.use_vector_search = "mongodb+srv://host", True
+    adapter.embedding_model, adapter.embedding_model_name = SimpleNamespace(embedding=embedding), "m"
+    adapter.collection = SimpleNamespace(
+        insert_one=lambda row: rows.append(row) or SimpleNamespace(inserted_id=len(rows)))
+    metadata = {"knowledge_source": "/a.md", "source_hash": "h"}
+    for online in (False, True):
+        adapter.add("text", metadata=metadata, user_id="u")
+    assert [row["metadata"] for row in rows] == [{"knowledge_source": "/a.md"}, metadata]
+
+
 def test_store_that_merges_entries_is_cleared_before_an_update():
     """mem0 can put new text in an old entry, which must not be deleted afterwards."""
     from types import SimpleNamespace
@@ -490,17 +630,18 @@ def test_store_that_merges_entries_is_cleared_before_an_update():
     assert order == [("delete", "1"), ("store", "some text")]
 
 
-def test_cloud_object_is_fetched_on_every_start_and_replaced(db_path, tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["policy.txt", "policy.md", "policy"])
+def test_cloud_object_is_fetched_on_every_start_and_replaced(db_path, tmp_path, monkeypatch, name):
     content = ["The refund window is 30 days."]
 
     def fetch(uri, dest_dir):
-        path = f"{dest_dir}/policy.txt"
+        path = f"{dest_dir}/{name}"
         with open(path, "w") as f:
             f.write(content[0])
         return path
 
     monkeypatch.setattr("praisonaiagents.knowledge.knowledge.fetch_cloud_source", fetch)
-    source = "s3://bucket/policy.txt"
+    source = f"s3://bucket/{name}"
     assert "30 days" in _context(_agent(db_path, [source]), "refund window")
     content[0] = "The refund window is 14 days."
     ctx = _context(_agent(db_path, [source]), "refund window")
@@ -533,6 +674,13 @@ def test_partition_from_retrieval_config_wins_and_survives_cloning(db_path):
 
     private = _agent(db_path, ["x y z"])
     assert _partition(private.clone_for_channel()) == _partition(private)
+
+
+def test_channel_clone_has_its_own_retrieval_settings(db_path):
+    agent = _agent(db_path, ["x y z"], retrieval_config={"top_k": 3})
+    clone = agent.clone_for_channel()
+    clone.retrieval_config.enabled = False
+    assert agent.retrieval_config.enabled and clone.retrieval_config.top_k == 3
 
 
 def test_channel_clone_reuses_the_store_and_the_chunks_of_its_agent(db_path, tmp_path, monkeypatch):
