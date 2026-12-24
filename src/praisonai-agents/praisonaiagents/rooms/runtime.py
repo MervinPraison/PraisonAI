@@ -33,6 +33,22 @@ logger = logging.getLogger(__name__)
 # An agent turn: given the rendered transcript, produce this speaker's reply.
 AgentReply = Callable[[str], Awaitable[str]]
 
+# Line breaks that a model or UI may treat as a new line.
+_LINE_BREAKS = ("\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\u0085", " ", " ")
+
+
+def _quote_turn(content: str) -> str:
+    """Keep one turn's text inside its own ``speaker:`` block.
+
+    Every line break becomes ``\\n`` followed by an indent, and other control
+    characters are dropped. Single-line text is unchanged.
+    """
+    text = str(content)
+    for sep in _LINE_BREAKS:
+        text = text.replace(sep, "\n")
+    text = "".join(ch for ch in text if ch >= " " or ch in "\n\t")
+    return text.replace("\n", "\n    ")
+
 
 @dataclass
 class RoomConfig:
@@ -175,9 +191,14 @@ class Room:
 
     @staticmethod
     def _default_render(transcript: List[RoomEvent]) -> str:
-        """Render the transcript as ``speaker: content`` lines."""
+        """Render the transcript as ``speaker: content`` blocks.
+
+        A turn's text is data, not transcript structure: continuation lines are
+        indented, so a reply cannot start a line that reads as another
+        speaker's turn.
+        """
         return "\n".join(
-            f"{ev.speaker}: {ev.content}" for ev in transcript if ev.content
+            f"{ev.speaker}: {_quote_turn(ev.content)}" for ev in transcript if ev.content
         )
 
     def _current_round(self) -> int:
