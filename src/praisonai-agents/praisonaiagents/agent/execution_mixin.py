@@ -138,10 +138,6 @@ _OutputT = TypeVar("_OutputT", bound="BaseModel")
 class ExecutionMixin:
     """Mixin providing execution methods for the Agent class."""
 
-    def _safe_sleep(self, duration: float) -> None:
-        """Synchronous sleep - safe for sync contexts only."""
-        time.sleep(duration)
-
     def generate_task(self) -> 'Task':
         """Generate a Task object from the agent's instructions"""
         from ..task.task import Task
