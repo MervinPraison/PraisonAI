@@ -62,7 +62,8 @@ def engine(request, monkeypatch):
 
 def make(tmp_path, rules, *tools, approved=False, mode=None):
     manager = PermissionManager(storage_dir=str(tmp_path / "perm"), workspace_root=os.getcwd())
-    manager.load_rules_from_config(rules)
+    # Secret files ask only when a rule concerns reads.
+    manager.load_rules_from_config(rules or {"read:*": "allow"})
     agent = Agent(name="searcher", instructions="x", tools=list(tools))
     agent._permission_manager = manager
     agent._approval_backend = Backend(approved)
@@ -240,7 +241,8 @@ def test_fast_context_keeps_the_note_apart_from_the_files(workspace):
 
 def test_regex_rules_and_saved_refusals_apply(tmp_path, engine):
     agent = make(tmp_path, {}, grep)
-    agent._permission_manager.add_rule(PermissionRule(r"read:.*notes", PermissionAction.DENY, is_regex=True))
+    agent._permission_manager.add_rule(PermissionRule(
+        r"read:.*notes", PermissionAction.DENY, is_regex=True, priority=100))
     assert "notes.py" not in run(agent, "grep", {"pattern": "VALUE"})
     agent._permission_manager.clear_rules()
     agent._permission_manager.approve("read:private/*", False, scope="session")
