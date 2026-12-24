@@ -19,7 +19,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 1 | 195 |
 | ✅ AI SDK | 38 | 8 | 1211 |
-| ✅ Agent | 110 | 7 | 2998 |
+| ✅ Agent | 113 | 7 | 2998 |
 | ✅ Agent-to-Agent (A2A) | 15 | 1 | 342 |
 | ✅ Approval | 18 | 1 | 640 |
 | ✅ Audio | 8 | 1 | 166 |
@@ -49,14 +49,14 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Flow | 5 | 1 | 164 |
 | ✅ Gateway | 10 | 1 | 452 |
 | ✅ Guardrails | 18 | 3 | 749 |
-| ✅ Handoffs | 16 | 1 | 447 |
+| ✅ Handoffs | 17 | 1 | 447 |
 | ✅ Hooks | 8 | 1 | 203 |
 | ✅ Image | 4 | 2 | 347 |
 | ✅ Jobs | 20 | 1 | 156 |
 | ✅ Knowledge | 37 | 2 | 370 |
 | ✅ LLM | 29 | 2 | 279 |
 | ✅ Loops | 11 | 1 | 241 |
-| ✅ MCP | 21 | 4 | 966 |
+| ✅ MCP | 22 | 4 | 966 |
 | ✅ Memory | 24 | 4 | 861 |
 | ✅ Middleware | 2 | 1 | 162 |
 | ✅ OCR | 7 | 1 | 253 |
@@ -82,7 +82,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Skills | 9 | 2 | 380 |
 | ✅ Streaming | 2 | 4 | 1217 |
 | ✅ Tasks | 8 | 1 | 320 |
-| ✅ Teams | 1 | 1 | 200 |
+| ✅ Teams | 3 | 1 | 200 |
 | ✅ Telemetry | 6 | 2 | 270 |
 | ✅ Templates | 1 | 2 | 598 |
 | ✅ Token Management | 1 | 1 | 159 |
