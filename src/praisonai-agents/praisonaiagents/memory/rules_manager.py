@@ -352,6 +352,7 @@ class RulesManager:
         # prompt built from them (e.g. Agent) know when to rebuild it.
         self._revision = 0
         self._source_stats: Dict[str, tuple] = {}
+        self._import_paths: set = set()
         self._load_all_rules()
     
     def _log(self, msg: str, level: int = logging.INFO):
@@ -449,6 +450,9 @@ class RulesManager:
                                    import_path, file_path)
                     return match.group(0)
                 try:
+                    self._import_paths.add(
+                        os.path.normcase(str(file_path.resolve()))
+                    )
                     imported_content = file_path.read_text(encoding="utf-8")
                     # Recursively process imports in imported content
                     imported_content = self._process_imports(
@@ -662,6 +666,7 @@ class RulesManager:
         previous_rules = self._rules
         self._rules = {}
         self._explicit_rule_keys = set()
+        self._import_paths = set()
         
         # Find git root for monorepo support
         workspace = _resolve(self.workspace_path)
@@ -776,7 +781,7 @@ class RulesManager:
             resolved = Path(path).resolve()
             st = resolved.stat()
             return os.path.normcase(str(resolved)), (st.st_mtime_ns, st.st_size)
-        except OSError:
+        except (OSError, RuntimeError):
             return None
 
     def _note_rule_file(self, entries: Dict[str, tuple], path: Union[str, Path]) -> None:
@@ -802,6 +807,8 @@ class RulesManager:
         for rule in self._rules.values():
             if rule.file_path:
                 self._note_rule_file(entries, rule.file_path)
+        for import_path in self._import_paths:
+            self._note_rule_file(entries, import_path)
 
         workspace = _resolve(self.workspace_path)
         git_root = self._find_git_root()
@@ -823,6 +830,20 @@ class RulesManager:
                 self._scan_rules_tree(
                     entries, directory / rules_dir_name.replace("/", os.sep)
                 )
+
+        stop_at = git_root if git_root else workspace
+        current = _resolve(Path.cwd())
+        if not current.is_relative_to(stop_at):
+            current = stop_at
+        while current != stop_at and current != current.parent:
+            self._scan_rules_tree(
+                entries, current / self.RULES_DIR_NAME.replace("/", os.sep)
+            )
+            for rules_dir_name in self.ADDITIONAL_RULES_DIRS:
+                self._scan_rules_tree(
+                    entries, current / rules_dir_name.replace("/", os.sep)
+                )
+            current = current.parent
 
         self._scan_rules_tree(entries, self.global_rules_path)
 

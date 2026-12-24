@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 from dataclasses import dataclass
 from typing import Any, Optional, Tuple
@@ -12,16 +13,30 @@ DEFAULT_BASE_INSTRUCTIONS = (
 )
 
 RULES_RELOAD_NOTICE = "↻ rules reloaded"
+_AGENT_REVISION_ATTR = "_cli_rules_revision"
 
 
-@dataclass
-class InteractiveRulesSession:
-    """Shared ``RulesManager`` + instruction baseline for a warm agent."""
+def manager_is_stale(manager: Any) -> bool:
+    """Whether the on-disk snapshot changed (no-op on older ``RulesManager``)."""
+    fn = getattr(manager, "is_stale", None)
+    if not callable(fn):
+        return False
+    return bool(fn())
 
-    manager: Any
-    base_instructions: str
-    max_chars: int
-    auto_reload: bool
+
+def manager_reload(manager: Any, *, force: bool = False) -> bool:
+    """Reload rules; supports legacy managers without ``force``/``bool`` return."""
+    fn = getattr(manager, "reload", None)
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if force and "force" in params:
+        return bool(fn(force=True))
+    fn()
+    return True
 
 
 def resolve_rules_policy(
@@ -51,6 +66,16 @@ def compose_instructions(base: str, rules_context: Optional[str]) -> str:
     if rules_context:
         return f"{rules_context}\n\n{base}"
     return base
+
+
+@dataclass
+class InteractiveRulesSession:
+    """Shared ``RulesManager`` + instruction baseline for a warm agent."""
+
+    manager: Any
+    base_instructions: str
+    max_chars: int
+    auto_reload: bool
 
 
 def create_rules_session(
@@ -83,8 +108,31 @@ def build_instructions(session: InteractiveRulesSession) -> str:
     return compose_instructions(session.base_instructions, context or None)
 
 
+def _manager_revision(session: InteractiveRulesSession) -> int:
+    return int(getattr(session.manager, "_revision", 0))
+
+
+def _agent_revision(agent: Any) -> int:
+    return int(getattr(agent, _AGENT_REVISION_ATTR, -1))
+
+
+def mark_rules_applied(agent: Any, session: InteractiveRulesSession) -> None:
+    setattr(agent, _AGENT_REVISION_ATTR, _manager_revision(session))
+
+
+def agent_needs_rules(session: InteractiveRulesSession, agent: Any) -> bool:
+    return _agent_revision(agent) != _manager_revision(session)
+
+
 def apply_rules_to_agent(agent: Any, session: InteractiveRulesSession) -> None:
-    agent.instructions = build_instructions(session)
+    """Patch the fields ``_build_system_prompt()`` actually renders."""
+    text = build_instructions(session)
+    agent.instructions = text
+    agent.backstory = text
+    cache = getattr(agent, "_system_prompt_cache", None)
+    if cache is not None and hasattr(cache, "clear"):
+        cache.clear()
+    mark_rules_applied(agent, session)
 
 
 def refresh_rules_on_agent(
@@ -93,15 +141,17 @@ def refresh_rules_on_agent(
     *,
     force: bool = False,
 ) -> Optional[str]:
-    """Reload when stale (or *force*) and patch the agent's instructions."""
-    if not force and not session.auto_reload:
+    """Reload when stale (or *force*) and patch the agent's prompt sources."""
+    if agent is None:
         return None
+    disk_changed = False
     if force:
-        session.manager.reload(force=True)
-    elif session.manager.is_stale():
-        if not session.manager.reload():
-            return None
-    else:
+        disk_changed = manager_reload(session.manager, force=True)
+    elif session.auto_reload and manager_is_stale(session.manager):
+        disk_changed = manager_reload(session.manager)
+
+    if not disk_changed and not agent_needs_rules(session, agent):
         return None
+
     apply_rules_to_agent(agent, session)
-    return RULES_RELOAD_NOTICE
+    return RULES_RELOAD_NOTICE if disk_changed else None

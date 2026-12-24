@@ -807,12 +807,13 @@ class AsyncTUI:
         from praisonai_code.cli.interactive.session_rules import (
             RULES_RELOAD_NOTICE,
             apply_rules_to_agent,
+            manager_reload,
         )
 
         session = self._ensure_rules_session()
         if session is None:
             return "Project rules are disabled (--no-rules) or unavailable."
-        session.manager.reload(force=True)
+        manager_reload(session.manager, force=True)
         for agent in (self._agent, self._review_agent):
             if agent is not None:
                 apply_rules_to_agent(agent, session)
@@ -836,11 +837,18 @@ class AsyncTUI:
                 from praisonai_code.cli.interactive.session_rules import (
                     DEFAULT_BASE_INSTRUCTIONS,
                     build_instructions,
+                    manager_is_stale,
+                    manager_reload,
+                    mark_rules_applied,
                 )
 
                 session = self._ensure_rules_session()
-                if session and session.manager.is_stale():
-                    session.manager.reload()
+                if (
+                    session
+                    and session.auto_reload
+                    and manager_is_stale(session.manager)
+                ):
+                    manager_reload(session.manager)
                 instructions = (
                     build_instructions(session)
                     if session
@@ -858,6 +866,8 @@ class AsyncTUI:
                     "llm": self.config.model,
                     "tools": tools,
                 }
+                if session:
+                    agent_config["rules"] = False
                 
                 # Enable autonomy for complex task handling when autonomy_mode is on
                 if self.config.autonomy_mode:
@@ -894,6 +904,8 @@ class AsyncTUI:
 
                 logger.debug(f"Agent config: model={self.config.model}, tools={len(tools) if tools else 0}")
                 agent = Agent(**agent_config)
+                if session:
+                    mark_rules_applied(agent, session)
                 logger.debug("Agent created successfully")
 
                 # When resuming (bare `praisonai -c/--session` or `/continue`),
