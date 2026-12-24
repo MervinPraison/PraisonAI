@@ -281,14 +281,18 @@ impl<W: Wire> Driver<W> {
             finished_at: None,
             reply: W::Stream::new(call.may_be_empty),
             pending: VecDeque::new(),
-            ended: false,
         };
         let first = events.advance().await;
         let first = first.map_err(|failure| redact(failure, call.endpoint.key()))?;
-        events.ended = matches!(first, LlmEvent::Completed(_));
-        let rest = futures::stream::unfold(events, |mut events| async move {
-            let event = events.next().await?;
-            Some((event.map_err(Error::from), events))
+        let rest = futures::stream::unfold(events.after(&first), |events| async move {
+            let mut events = events?;
+            match events.next().await {
+                Ok(event) => {
+                    let events = events.after(&event);
+                    Some((Ok(event), events))
+                }
+                Err(failure) => Some((Err(Error::from(failure)), None)),
+            }
         });
         Ok(Box::pin(
             futures::stream::once(futures::future::ready(Ok(first))).chain(rest),
@@ -309,21 +313,34 @@ struct EventReader<S> {
     finished_at: Option<Instant>,
     reply: S,
     pending: VecDeque<LlmEvent>,
-    ended: bool,
+}
+
+/// Read what follows a complete reply, usually no more than the end of the body.
+/// Over HTTP/1.1 only a body that was read to its end leaves the connection open
+/// for the next call. Nobody waits for this, and it is not worth much time.
+async fn read_to_end(mut response: Response) {
+    let rest = async { while let Ok(Some(_)) = response.chunk().await {} };
+    let _ = tokio::time::timeout(Duration::from_secs(1), rest).await;
 }
 
 /// How long to wait for the usage chunk once the reply itself is complete.
 const USAGE_GRACE: Duration = Duration::from_secs(5);
 
 impl<S: StreamReader> EventReader<S> {
-    /// The next event, or `None` after `Completed` or an error.
-    async fn next(&mut self) -> Option<Result<LlmEvent, LlmFailure>> {
-        if self.ended {
-            return None;
-        }
+    /// The next event. An error is the end, and so is `Completed`, see
+    /// [`after`](Self::after).
+    async fn next(&mut self) -> Result<LlmEvent, LlmFailure> {
         let event = self.advance().await;
-        self.ended = matches!(event, Err(_) | Ok(LlmEvent::Completed(_)));
-        Some(event.map_err(|failure| sanitize(failure, self.key.as_deref())))
+        event.map_err(|failure| sanitize(failure, self.key.as_deref()))
+    }
+
+    /// What there is to read after `event`: nothing once the reply is complete.
+    fn after(self, event: &LlmEvent) -> Option<Self> {
+        if !matches!(event, LlmEvent::Completed(_)) {
+            return Some(self);
+        }
+        tokio::spawn(read_to_end(self.response));
+        None
     }
 
     async fn advance(&mut self) -> Result<LlmEvent, LlmFailure> {
@@ -415,4 +432,52 @@ impl<S: StreamReader> EventReader<S> {
 
 fn is_json(text: &str) -> bool {
     serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::llm::{LlmProvider, Message, OpenAiProvider};
+
+    #[tokio::test]
+    async fn a_connection_is_used_again_after_a_streamed_reply() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            // One connection only. The end of each body comes after `[DONE]`.
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let mut received = vec![0; 64 * 1024];
+            loop {
+                let mut length = 0;
+                while !received[..length].ends_with(b"}") {
+                    match connection.read(&mut received[length..]).await.unwrap() {
+                        0 => return,
+                        more => length += more,
+                    }
+                }
+                let events = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\
+                              \"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                     Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{events}\r\n",
+                    events.len()
+                );
+                connection.write_all(reply.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                connection.write_all(b"0\r\n\r\n").await.unwrap();
+            }
+        });
+
+        let config = LlmConfig::new("m").base_url(base_url).max_retries(0);
+        let provider = OpenAiProvider::new(config.timeout(Duration::from_secs(5)));
+        let messages = [Message::user("Hi")];
+        for _ in 0..3 {
+            let events = provider.chat_events(&messages, None);
+            let events: Vec<_> = events.await.unwrap().collect().await;
+            assert!(matches!(events.last(), Some(Ok(LlmEvent::Completed(_)))));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
