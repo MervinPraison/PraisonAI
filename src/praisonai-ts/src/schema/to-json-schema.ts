@@ -11,14 +11,22 @@
  *
  * The result describes what the model has to SEND, so a field with a default
  * is optional and a transformed field has the type it had before the transform.
+ * An optional field or union member that JSON cannot carry is left out; a
+ * required one throws.
  */
 
 type Json = Record<string, any>;
 
 /** zod types with no JSON form. zod's own converter would turn them into `{}`. */
 const NO_JSON_FORM = new Set([
-  'symbol', 'undefined', 'void', 'nan', 'function', 'transform', 'custom', 'map', 'set',
+  'symbol', 'undefined', 'void', 'nan', 'function', 'transform', 'map', 'set',
 ]);
+
+/** zod types of which a model can never send a value. */
+const NEVER_SENT = new Set(['undefined', 'void', 'never', 'nan', 'symbol', 'function']);
+
+/** Top-level types that mean "this tool takes no arguments". */
+const NO_ARGUMENTS = new Set(['undefined', 'void', 'never', 'null']);
 
 /** zod string formats that are also JSON Schema formats. */
 const FORMATS: Record<string, string> = {
@@ -40,13 +48,20 @@ function isZod(value: any): boolean {
 /** Convert any supported schema to JSON Schema (draft 7). Throws when it cannot. */
 export function toJsonSchema(schema: any): Json {
   if (isZod(schema)) {
-    return typeof schema.toJSONSchema === 'function' ? zod4ToJsonSchema(schema) : readZod(schema);
+    if (typeof schema.toJSONSchema !== 'function') return readZod(schema);
+    try {
+      return zod4ToJsonSchema(schema);
+    } catch {
+      return readZod(schema); // leaves out what may be left out, or says what is wrong
+    }
   }
   const standard = schema?.['~standard']?.jsonSchema;
   if (typeof standard?.input === 'function') return withoutDialect(standard.input({ target: 'draft-07' }));
   if (typeof schema?.toJSONSchema === 'function') return withoutDialect(schema.toJSONSchema());
+  // A JSON Schema may carry helper functions; without `properties` it is some other library's schema.
+  const validator = typeof schema?.parse === 'function' || typeof schema?.validate === 'function';
   if (!schema || typeof schema !== 'object' || Array.isArray(schema) || isSchemaObject(schema) ||
-      typeof schema.parse === 'function' || typeof schema.validate === 'function') {
+      (validator && !schema.properties)) {
     throw new TypeError('expected a zod schema or a JSON Schema object');
   }
   if (Object.values(schema).some(isZod)) {
@@ -61,7 +76,9 @@ export function toJsonSchema(schema: any): Json {
  * `owner` names the tool in the error, e.g. `Tool 'weather'`.
  */
 export function toToolParameters(schema: any, owner: string): any {
-  if (!schema) return { type: 'object', properties: {}, required: [] };
+  if (!schema || (isZod(schema) && NO_ARGUMENTS.has(typeOf(schema)))) {
+    return { type: 'object', properties: {}, required: [] };
+  }
   try {
     const converted = toJsonSchema(schema);
     if (converted === schema) return schema;
@@ -83,25 +100,56 @@ function withoutDialect(json: Json): Json {
   return rest;
 }
 
-/** Model APIs reject `$ref` and `allOf` at the top level, so resolve them there. */
-function flattenRoot(json: Json): Json {
+/** Model APIs reject `$ref`, `allOf` and `anyOf` at the top level, so resolve them there. */
+function flattenRoot(json: Json, definitions: Json = json.definitions ?? {}): Json {
   const name = /^#\/definitions\/(.+)$/.exec(json.$ref ?? '')?.[1];
-  if (name && json.definitions?.[name]) {
+  if (name && definitions[name]) {
     const { $ref, ...rest } = json;
-    return flattenRoot({ ...json.definitions[name], ...rest });
+    return flattenRoot({ ...definitions[name], ...rest }, definitions);
   }
-  if (Array.isArray(json.allOf) && json.allOf.every((part: Json) => part.type === 'object' && part.properties)) {
-    const { allOf, ...rest } = json;
-    const properties: Json = {};
-    for (const part of allOf) {
-      for (const [key, value] of Object.entries(part.properties)) {
-        properties[key] = Object.prototype.hasOwnProperty.call(properties, key) ? { allOf: [properties[key], value] } : value;
-      }
-    }
-    const required = [...new Set(allOf.flatMap((part: Json) => part.required ?? []))];
-    return { ...rest, type: 'object', properties, required };
+  for (const [key, merge] of [['allOf', joinObjects], ['anyOf', eitherObject]] as const) {
+    if (!Array.isArray(json[key])) continue;
+    const { [key]: list, ...rest } = json;
+    const parts = list.map((part: Json) => flattenRoot(part, definitions)).filter((part: Json) => part.type !== 'null');
+    if (parts.length && parts.every((part: Json) => part.type === 'object')) return { ...(parts.length === 1 ? parts[0] : merge(parts)), ...rest };
   }
   return json;
+}
+
+/** Every schema given for each field, in order. */
+function fieldsOf(parts: Json[]): Map<string, Json[]> {
+  const fields = new Map<string, Json[]>();
+  for (const part of parts) {
+    for (const [key, value] of Object.entries<Json>(part.properties ?? {})) {
+      fields.set(key, [...(fields.get(key) ?? []), value]);
+    }
+  }
+  return fields;
+}
+
+/** One object with the fields of all `parts` (an intersection). */
+function joinObjects(parts: Json[]): Json {
+  const properties = Object.fromEntries([...fieldsOf(parts)].map(([key, all]) => [key, all.length === 1 ? all[0] : { allOf: all }]));
+  return { type: 'object', properties, required: [...new Set(parts.flatMap(part => part.required ?? []))] };
+}
+
+/** One object that allows each of `parts` (a union): only what all of them require is required. */
+function eitherObject(parts: Json[]): Json {
+  const properties = Object.fromEntries([...fieldsOf(parts)].map(([key, all]) => {
+    const distinct = distinctSchemas(all);
+    if (distinct.length === 1) return [key, distinct[0]];
+    // The field that tells the options apart: { enum: ['a'] } or { enum: ['b'] }.
+    const onlyValues = distinct.every(one => one.enum && one.type === distinct[0].type && Object.keys(one).length === 2);
+    return [key, onlyValues
+      ? { type: distinct[0].type, enum: [...new Set(distinct.flatMap(one => one.enum))] }
+      : { anyOf: distinct }];
+  }));
+  const required = (parts[0].required ?? []).filter((key: string) => parts.every(part => part.required?.includes(key)));
+  return { type: 'object', properties, required };
+}
+
+function distinctSchemas(all: Json[]): Json[] {
+  return [...new Map(all.map(one => [JSON.stringify(one), one])).values()];
 }
 
 // ------------------------------------------------------- zod 4.2+: its own converter
@@ -152,7 +200,7 @@ function tidy(json: Json, type: string): void {
 /** Positional `items` arrays are rejected by several model APIs; one item schema is not. */
 function tupleItems(items: Json[], rest: Json | undefined): Json {
   const choices = [...items, ...(rest ? [rest] : [])];
-  const distinct = [...new Map(choices.map(item => [JSON.stringify(item), item])).values()];
+  const distinct = distinctSchemas(choices);
   return {
     items: distinct.length === 1 ? distinct[0] : distinct.length ? { anyOf: distinct } : {},
     minItems: items.length,
@@ -233,6 +281,7 @@ function readType(schema: any, reader: Reader): Json {
       return { type: 'string', format: 'date-time' };
     case 'any':
     case 'unknown':
+    case 'custom': // your own check, on any value
       return {};
     case 'never':
       return { not: {} };
@@ -245,8 +294,10 @@ function readType(schema: any, reader: Reader): Json {
       const properties: Json = {};
       const required: string[] = [];
       for (const [key, field] of Object.entries(typeof def.shape === 'function' ? def.shape() : def.shape)) {
+        const optional = mayBeLeftOut(field);
+        if (optional && isNeverSent(field)) continue;
         properties[key] = at(key, field);
-        if (!mayBeLeftOut(field)) required.push(key);
+        if (!optional) required.push(key);
       }
       const extra = def.catchall && typeOf(def.catchall) !== 'never' ? at('*', def.catchall) : undefined;
       return {
@@ -259,11 +310,9 @@ function readType(schema: any, reader: Reader): Json {
     }
     case 'array':
       return { type, items: at('[]', v4 ? def.element : def.type), ...readLength(def, v4, 'Items') };
-    case 'set': // zod 4 itself says that sets and maps have no JSON form
-      if (v4) break;
+    case 'set':
       return { type: 'array', uniqueItems: true, items: at('[]', def.valueType) };
     case 'map':
-      if (v4) break;
       return { type: 'array', items: { type: 'array', ...tupleItems([at('key', def.keyType), at('value', def.valueType)], undefined) } };
     case 'tuple':
       return {
@@ -280,11 +329,14 @@ function readType(schema: any, reader: Reader): Json {
     }
     case 'union':
     case 'discriminatedunion': {
-      const options = [...def.options.values()].filter(option => v4 || typeOf(option) !== 'undefined');
+      const options = [...def.options.values()].filter(option => !isNeverSent(option));
+      if (options.length === 0) break;
       return { anyOf: options.map((option: any, i: number) => at(String(i), option)) };
     }
-    case 'intersection':
-      return flattenRoot({ allOf: [at('0', def.left), at('1', def.right)] });
+    case 'intersection': {
+      const parts = [at('0', def.left), at('1', def.right)];
+      return parts.every(part => part.type === 'object' && part.properties) ? joinObjects(parts) : { allOf: parts };
+    }
     case 'nullable':
       return { anyOf: [read(def.innerType, reader), { type: 'null' }] };
     case 'optional':
@@ -319,9 +371,21 @@ function typeOf(schema: any): string {
   return schema._zod ? schema._zod.def.type : String(schema._def?.typeName).replace(/^Zod/, '').toLowerCase();
 }
 
+/** Whether no JSON value fits this schema. */
+function isNeverSent(schema: any): boolean {
+  const type = typeOf(schema);
+  const wrapped = ['optional', 'default', 'readonly'].includes(type);
+  return wrapped ? isNeverSent((schema._zod?.def ?? schema._def).innerType) : NEVER_SENT.has(type);
+}
+
 /** Whether the model may leave this field out. */
 function mayBeLeftOut(schema: any, seen = new Set<unknown>()): boolean {
-  if (schema._zod) return schema._zod.optin !== undefined;
+  if (schema._zod) {
+    const { optin, def } = schema._zod;
+    // Newer zod 4 wants the key there, holding undefined: JSON can only leave it out.
+    return optin !== undefined || def.type === 'undefined' ||
+      (def.type === 'union' && def.options.some((option: any) => mayBeLeftOut(option)));
+  }
   if (seen.has(schema)) return false;
   seen.add(schema);
   const def = schema._def;

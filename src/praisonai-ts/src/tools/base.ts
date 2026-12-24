@@ -122,9 +122,10 @@ export abstract class BaseTool<TParams = any, TResult = any> {
     };
   }
 
-  /** The schema an Agent sends to the model (same as {@link getSchema}). */
+  /** The schema an Agent sends to the model: {@link getSchema}, unless an override gives another format or name. */
   toOpenAITool(): { type: string; function: any } {
-    return this.getSchema();
+    const own = this.getSchema();
+    return own?.type === 'function' && own.function?.name === this.name ? own : BaseTool.prototype.getSchema.call(this);
   }
 
   /**

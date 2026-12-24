@@ -104,6 +104,42 @@ describe.each(flavours)('tool parameters from %s', (_name, z, own) => {
     expect(() => convert({ city: z.string() })).toThrow(/z\.object/);
   });
 
+  it('takes a choice between objects at the top level', () => {
+    const save = z.object({ kind: z.literal('save'), path: z.string(), note: z.string() });
+    const load = z.object({ kind: z.literal('load'), path: z.string(), note: z.number().optional() });
+    const either = obj({
+      kind: { type: 'string', enum: ['save', 'load'] },
+      path: { type: 'string' },
+      note: { anyOf: [{ type: 'string' }, { type: 'number' }] },
+    }, ['kind', 'path']);
+    expect(convert(own(z.discriminatedUnion('kind', [save, load])))).toEqual(either);
+    expect(convert(own(z.union([save, load])))).toEqual(either);
+    expect(convert(own(z.object({ id: z.string() }).and(z.union([save, load]))))).toEqual(
+      { ...either, properties: { id: { type: 'string' }, ...either.properties }, required: ['id', 'kind', 'path'] });
+    expect(convert(own(z.object({ a: z.string() }).nullable()))).toEqual(obj({ a: { type: 'string' } }));
+  });
+
+  it('gives a tool without arguments an empty list', () => {
+    for (const none of [z.void(), z.undefined(), z.null(), z.never()]) expect(convert(own(none))).toEqual(obj({}));
+  });
+
+  it('leaves out what JSON cannot carry when it is optional', () => {
+    expect(convert(own(z.object({
+      a: z.union([z.string(), z.undefined()]),
+      n: z.union([z.number(), z.nan()]),
+      gone: z.undefined(),
+      no: z.never().optional(),
+    })))).toEqual(obj({ a: { anyOf: [{ type: 'string' }] }, n: { anyOf: [{ type: 'number' }] } }, ['n']));
+  });
+
+  it('accepts custom checks, sets and maps', () => {
+    const json = convert(own(z.object({
+      any: z.custom(() => true), day: z.instanceof(Date).optional(), s: z.set(z.string()), m: z.map(z.string(), z.number()),
+    })));
+    expect(json.properties).toMatchObject({ any: {}, day: {}, s: { type: 'array', items: { type: 'string' } }, m: { type: 'array' } });
+    expect(json.required).toEqual(['any', 's', 'm']);
+  });
+
   it('is used by tool(), createTool() and createCustomTool()', () => {
     const parameters = own(z.object({ place: z.object({ city: z.string() }) }));
     const expected = obj({ place: obj({ city: { type: 'string' } }) });
@@ -119,6 +155,8 @@ describe('schemas that are not zod', () => {
     const schema = { type: 'object', properties: { a: { type: 'string' } } };
     expect(convert(schema)).toBe(schema);
     expect(convert(undefined)).toEqual(obj({}));
+    const withHelper = { ...schema, validate: () => true };
+    expect(convert(withHelper)).toBe(withHelper);
   });
 
   it('asks a Standard JSON Schema for its input form', () => {

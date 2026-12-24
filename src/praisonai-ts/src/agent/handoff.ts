@@ -17,7 +17,7 @@
  * `./handoff-context`.
  */
 
-import { toToolParameters } from '../schema/to-json-schema';
+import { isSchemaObject, toToolParameters } from '../schema/to-json-schema';
 import type { EnhancedAgent } from './enhanced';
 import type { Agent } from './simple';
 import { timerDelay } from '../utils/timers';
@@ -1090,8 +1090,10 @@ export class Handoff {
    * tool signature); otherwise a free-text `reason` is offered.
    */
   getToolDefinition(): { name: string; description: string; parameters: any } {
+    // An object with only a `parse` function cannot say what it accepts; `validateInput()` still applies it.
+    const described = isParseableSchema(this.inputType) && !isSchemaObject(this.inputType) ? undefined : this.inputType;
     const parameters = this.inputType
-      ? toToolParameters(this.inputType, `Handoff '${this.name}'`)
+      ? toToolParameters(described, `Handoff '${this.name}'`)
       : {
           type: 'object',
           properties: {
