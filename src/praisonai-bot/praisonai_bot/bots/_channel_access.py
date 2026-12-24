@@ -6,6 +6,7 @@ settings. ``BotConfig`` has no field for ``blocklist``, ``admin_users`` and
 ``user_allowed_commands``; they travel in its ``metadata``.
 """
 
+import inspect
 from typing import Any, Dict, Iterable, List, Mapping
 
 ACCESS_KEYS = (
@@ -46,6 +47,12 @@ def channel_access_kwargs(cfg: Mapping[str, Any]) -> Dict[str, Any]:
     if metadata:
         kwargs["metadata"] = metadata
     return kwargs
+
+
+def accepts(adapter_cls: Any, name: str) -> bool:
+    """Whether the adapter's constructor takes the keyword *name*."""
+    params = inspect.signature(adapter_cls).parameters
+    return name in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
 
 
 def access_setting(config: Any, key: str) -> Any:

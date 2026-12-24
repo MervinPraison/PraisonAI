@@ -85,6 +85,16 @@ def is_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:
     return getattr(config, "unknown_user_policy", "deny") == "allow"
 
 
+def is_open_channel_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:
+    """``is_sender_allowed`` for a channel that is open until ``allowed_users`` is set.
+
+    An unset ``${VAR}`` placeholder counts as no ``allowed_users``.
+    """
+    if any(not str(u).startswith("${") for u in adapter.config.allowed_users):
+        return is_sender_allowed(adapter, user_id, channel_id)
+    return not is_sender_blocked(adapter.config, user_id, getattr(adapter, "platform", ""))
+
+
 class UnknownUserHandler:
     """Handles unknown user messages and orchestrates pairing approval."""
     

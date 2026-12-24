@@ -1573,7 +1573,9 @@ class BotOS:
             # No policy on the adapter: build one from its config.
             from ._commands import build_command_access_policy
 
-            policy = build_command_access_policy(getattr(adapter, "config", None))
+            policy = build_command_access_policy(
+                getattr(adapter, "config", None), platform
+            )
         if not policy.is_configured:
             # The built-in handler copies a conversation elsewhere, so it is
             # off until the operator names who may run it. Only this handler

@@ -38,7 +38,8 @@ class CommandAccessPolicy:
     def __init__(
         self, 
         admin_users: Optional[Set[str]] = None,
-        user_allowed_commands: Optional[Set[str]] = None
+        user_allowed_commands: Optional[Set[str]] = None,
+        platform: str = "",
     ):
         """Initialize command access policy.
         
@@ -46,7 +47,9 @@ class CommandAccessPolicy:
             admin_users: Set of user IDs who can run any command
             user_allowed_commands: Set of commands regular users can run.
                 None means all commands allowed (backward compatibility)
+            platform: Channel platform; phone ids compare by their digits
         """
+        self.platform = platform
         self.admin_users = admin_users or set()
         self.user_allowed_commands = user_allowed_commands
 
@@ -69,8 +72,10 @@ class CommandAccessPolicy:
         Returns:
             True if user can run the command
         """
+        from ._channel_access import is_listed
+
         # Admins can run any command
-        if user_id in self.admin_users:
+        if is_listed(user_id, self.admin_users, self.platform):
             return True
         
         # Always-allowed commands are available to everyone
@@ -680,14 +685,14 @@ def get_command_registry() -> CommandRegistry:
     return _global_registry
 
 
-def build_command_access_policy(config: Any) -> CommandAccessPolicy:
+def build_command_access_policy(config: Any, platform: str = "") -> CommandAccessPolicy:
     """Build a :class:`CommandAccessPolicy` from a bot config.
 
     Shared by all adapters (Telegram, Slack, Discord) so per-command
     authorization is expressed consistently across channels. Reads the optional
     ``admin_users`` and ``user_allowed_commands`` settings (a list or a
-    comma-separated string) from ``config`` or its ``metadata``; when neither is set the policy is permissive,
-    preserving legacy behaviour.
+    comma-separated string) from ``config`` or its ``metadata``; when neither is
+    set the policy is permissive, preserving legacy behaviour.
 
     Args:
         config: Bot configuration object.
@@ -709,6 +714,7 @@ def build_command_access_policy(config: Any) -> CommandAccessPolicy:
     return CommandAccessPolicy(
         admin_users=admin_users,
         user_allowed_commands=user_allowed_commands,
+        platform=platform,
     )
 
 

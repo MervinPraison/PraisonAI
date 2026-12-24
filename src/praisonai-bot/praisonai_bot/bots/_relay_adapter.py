@@ -76,6 +76,10 @@ class RelayAdapter:
         return self._platform
 
     @property
+    def config(self) -> Optional[Any]:
+        return self._config
+
+    @property
     def capabilities(self) -> Optional[Any]:
         """The :class:`CapabilityDescriptor` attested at handshake (post-start)."""
         return self._capabilities
@@ -149,10 +153,13 @@ class RelayAdapter:
         transport. Manually-registered ``on_message`` handlers still fire so
         application-level hooks keep working.
         """
-        from ._channel_access import is_sender_blocked
+        from ._unknown_user import is_open_channel_sender_allowed
 
-        if is_sender_blocked(self._config, getattr(message, "sender_id", ""), self._platform):
-            logger.debug("Relayed message dropped: sender is on the channel blocklist")
+        sender_id = getattr(message, "sender_id", "")
+        if self.config is not None and not is_open_channel_sender_allowed(
+            self, sender_id, getattr(message, "session_id", "") or sender_id
+        ):
+            logger.warning("Dropped relayed message from %s: sender not allowed", sender_id)
             return
         if self._agent is not None:
             await self._route_to_agent(message)

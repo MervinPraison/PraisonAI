@@ -47,14 +47,13 @@ from praisonaiagents.bots import (
     MessageType,
 )
 
-from ._channel_access import is_sender_blocked
 from ._commands import format_status, format_help, handle_stop_command
 from ._failure import failure_reply_text
 from ._session import BotSessionManager
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
-from ._unknown_user import is_sender_allowed
+from ._unknown_user import is_open_channel_sender_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -573,7 +572,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     cmd_handler = self._command_handlers.get(cmd_name)
                     if cmd_handler:
                         try:
-                            response = await cmd_handler(bot_message)
+                            response = self.command_denial(sender_jid, cmd_name) or await cmd_handler(bot_message)
                             if response:
                                 await self._web_send(chat_jid_obj or chat_jid, response)
                         except Exception as e:
@@ -782,12 +781,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         msg_id = msg.get("id", "")
         timestamp = msg.get("timestamp", "")
 
-        # Before any media download. A channel with no allowed_users admits
-        # everyone, as before; an unset ``${VAR}`` placeholder is no number.
-        limited = any(c.isdigit() for u in self.config.allowed_users for c in str(u))
-        if is_sender_blocked(self.config, sender_id, "whatsapp") or (
-            limited and not is_sender_allowed(self, sender_id, sender_id)
-        ):
+        # Before any media download.
+        if not is_open_channel_sender_allowed(self, sender_id, sender_id):
             logger.warning("Dropped WhatsApp message from %s: sender not allowed", sender_id)
             return
 
@@ -907,7 +902,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             handler = self._command_handlers.get(cmd_name)
             if handler:
                 try:
-                    response = await handler(bot_message)
+                    response = self.command_denial(sender_id, cmd_name) or await handler(bot_message)
                     if response:
                         await self.send_message(sender_id, response)
                 except Exception as e:

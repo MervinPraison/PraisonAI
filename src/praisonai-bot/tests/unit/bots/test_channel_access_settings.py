@@ -36,16 +36,14 @@ def _message(sender):
 
 
 def _assert_applied(bot):
-    from praisonai_bot.bots._commands import build_command_access_policy
     from praisonai_bot.bots._unknown_user import is_sender_allowed
 
     assert is_sender_allowed(bot, "1", "c") and is_sender_allowed(bot, "55", "c")
     assert not is_sender_allowed(bot, "2", "c") and not is_sender_allowed(bot, "9", "c")
     assert bot.fire_message_received(_message("9"))["drop"]
     assert not bot.fire_message_received(_message("55"))["drop"]
-    policy = getattr(bot, "_command_policy", None) or build_command_access_policy(bot.config)
-    assert policy.can_run("7", "learn")
-    assert policy.can_run("1", "status") and not policy.can_run("1", "learn")
+    assert bot.command_denial("7", "learn") is None and bot.command_denial("1", "status") is None
+    assert "/learn" in bot.command_denial("1", "learn")
 
 
 @pytest.mark.parametrize("platform", ["telegram", "slack", "discord", "email"])
@@ -107,14 +105,29 @@ def test_no_access_settings_leaves_the_adapter_config_alone():
     assert Bot("telegram", token="t")._adapter_config() is None
 
 
-def test_custom_adapter_without_config_parameter_still_builds():
+class _ConfigOnly:
+    def __init__(self, token="", agent=None, config=None):
+        self.config = config
+
+
+class _Plain:
+    def __init__(self, token="", agent=None):
+        self.config = None
+
+
+class _OwnUsers:
+    def __init__(self, token="", agent=None, allowed_users=None):
+        self.config = SimpleNamespace(allowed_users=allowed_users)
+
+
+@pytest.mark.parametrize("adapter, users", [(_ConfigOnly, ["1"]), (_Plain, None), (_OwnUsers, ["1"])])
+def test_custom_adapter_gets_only_the_arguments_it_takes(adapter, users, caplog):
     from praisonai_bot.bots import Bot
 
-    class Plain:
-        def __init__(self, token="", agent=None, allowed_users=None):
-            pass
-
-    assert Bot("telegram", token="t", allowed_users=["1"])._adapter_config(Plain) is None
+    with patch("praisonai_bot.bots._registry.resolve_adapter", return_value=adapter):
+        built = Bot("custom", token="t", allowed_users=["1"], blocklist=["9"])._build_adapter()
+    assert getattr(built.config, "allowed_users", None) == users
+    assert ("takes no config" in caplog.text) is (adapter is not _ConfigOnly)
 
 
 def test_blocklist_wins_over_owner_pairing_and_allowed_users():
@@ -176,6 +189,80 @@ def test_relay_applies_the_blocklist(sender, reached):
     relay._agent, relay._session = object(), _Session()
     asyncio.run(relay._on_inbound(SimpleNamespace(content="hi", sender_id=sender, session_id="c")))
     assert bool(relay._session.seen) is reached
+
+
+@pytest.mark.parametrize("config, sender, reached", [
+    ({}, "2", True),
+    ({"allowed_users": ["${UNSET}"]}, "2", True),
+    ({"allowed_users": ["1"]}, "2", False),
+    ({"allowed_users": ["1"]}, "1", True),
+    ({"allowed_users": ["1"], "unknown_user_policy": "allow"}, "2", True),
+])
+def test_relay_applies_allowed_users(config, sender, reached):
+    from praisonai_bot.bots._relay_adapter import RelayAdapter
+
+    relay = RelayAdapter(MagicMock(), "telegram", agent=object(), config=BotConfig(**config))
+    relay._session = _Session()
+    asyncio.run(relay._on_inbound(SimpleNamespace(content="hi", sender_id=sender, session_id="c")))
+    assert bool(relay._session.seen) is reached
+
+
+COMMAND_CONFIG = {"unknown_user_policy": "allow",
+                  "metadata": {"admin_users": ["+1 555-0001"], "user_allowed_commands": ["status"]}}
+
+
+@pytest.mark.parametrize("sender, runs", [("15550001", True), ("15550002", False)])
+@pytest.mark.parametrize("platform", ["whatsapp", "signal"])
+def test_phone_channels_apply_the_command_settings(platform, sender, runs):
+    from praisonai_bot.bots.signal import SignalBot
+    from praisonai_bot.bots.whatsapp import WhatsAppBot
+
+    bot = {"whatsapp": WhatsAppBot, "signal": SignalBot}[platform](
+        token="t", config=BotConfig(**COMMAND_CONFIG))
+    bot.send_message, handler = AsyncMock(), AsyncMock(return_value="done")
+    bot.register_command("deploy", handler)
+    if platform == "whatsapp":
+        inbound = bot._handle_incoming_message(
+            {"type": "text", "from": sender, "id": "m", "text": {"body": "/deploy"}}, {}, {})
+    else:
+        inbound = bot._handle_envelope({"source": f"+{sender}", "dataMessage": {"message": "/deploy"}})
+    asyncio.run(inbound)
+    assert handler.await_count == runs
+    assert ("not permitted" in bot.send_message.await_args.args[1]) is not runs
+
+
+@pytest.mark.parametrize("sender, runs", [("7", True), ("8", False)])
+@pytest.mark.parametrize("module, name", [("email", "EmailBot"), ("agentmail", "AgentMailBot")])
+def test_mail_channels_apply_the_command_settings(module, name, sender, runs):
+    import importlib
+
+    bot = getattr(importlib.import_module(f"praisonai_bot.bots.{module}"), name)(
+        token="t", config=BotConfig(unknown_user_policy="allow", metadata={
+            "admin_users": ["7"], "user_allowed_commands": []}))
+    handler = bot._command_handlers["deploy"] = AsyncMock()
+    message = _message(sender)
+    message.metadata["subject"] = "/deploy"
+    asyncio.run(bot._handle_message(message))
+    assert handler.await_count == runs
+
+
+@pytest.mark.parametrize("sender, runs", [("7", True), ("8", False)])
+@pytest.mark.parametrize("platform", ["telegram", "slack", "discord"])
+def test_command_buttons_apply_the_command_settings(platform, sender, runs):
+    from praisonaiagents.bots import InteractiveContext
+    from praisonai_bot.bots import DiscordBot, SlackBot, TelegramBot
+
+    bot = {"telegram": TelegramBot, "slack": SlackBot, "discord": DiscordBot}[platform](
+        token="t", config=BotConfig(metadata={"admin_users": ["7"], "user_allowed_commands": []}))
+    handler = bot._command_handlers["deploy"] = AsyncMock()
+    event = AsyncMock()
+    ctx = InteractiveContext(
+        callback_data="cmd:/deploy", user_id=sender, message_id="m", chat_id="c", bot_adapter=bot,
+        platform_data={"query": event, "interaction": event, "action": {"value": "x"},
+                       "body": {"channel": {"id": "c"}}},
+    )
+    asyncio.run(bot._interactive_registry.dispatch(ctx))
+    assert handler.await_count == runs
 
 
 @pytest.mark.parametrize("value", [7, "7, 8", ["7", 8]])

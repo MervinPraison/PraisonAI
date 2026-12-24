@@ -396,6 +396,9 @@ class EmailBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if subject.startswith(self.config.command_prefix):
             command = subject[len(self.config.command_prefix):].split()[0].lower()
             if command in self._command_handlers:
+                if self.command_denial(sender, command):
+                    logger.warning("Dropped /%s from %s: not permitted", command, sender)
+                    return
                 try:
                     await self._command_handlers[command](message)
                 except Exception as e:

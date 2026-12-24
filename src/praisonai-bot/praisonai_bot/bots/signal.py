@@ -449,7 +449,7 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             cmd_handler = self._command_handlers.get(cmd_name)
             if cmd_handler:
                 try:
-                    response = await cmd_handler(bot_message)
+                    response = self.command_denial(source, cmd_name) or await cmd_handler(bot_message)
                     if response:
                         await self.send_message(chat_id, response, group=is_group)
                 except Exception as e:  # noqa: BLE001
