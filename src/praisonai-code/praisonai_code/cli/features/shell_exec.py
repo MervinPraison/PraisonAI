@@ -284,7 +284,7 @@ def _run_real_shell(
     # The model chose this command: it gets the allowlisted environment (plus
     # PRAISONAI_SHELL_ENV_ALLOWLIST names and the caller's env), never the
     # operator's keys -- contained or not.
-    from praisonaiagents.utils.process import end_process
+    from praisonaiagents.utils.process import end_process, ends_with_program
     from praisonaiagents.tools.shell_tools import build_subprocess_env
 
     proc_env = build_subprocess_env(env)
@@ -318,7 +318,8 @@ def _run_real_shell(
             **popen_kwargs,
         )
         try:
-            out, err = _communicate(proc, timeout)
+            with ends_with_program(proc):
+                out, err = _communicate(proc, timeout)
         except _Cancelled:
             out, err = end_process(proc)
             return {

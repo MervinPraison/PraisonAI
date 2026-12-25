@@ -264,6 +264,7 @@ async def test_whatsapp_send_propagates_durable_failure():
         _phone_number_id = "pid"
         _token = "tok"
         _http_session = None
+        _graph_api_base = "https://graph.example"
         _bot_user = None
         _rate_limiter = _RateLimiter()
 

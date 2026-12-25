@@ -9,7 +9,7 @@
 
 import { outputJson, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
-import { ERROR_CODES } from '../output/errors';
+import { ERROR_CODES, exitMissingArg } from '../output/errors';
 import type { EmbeddingBatchResult } from '../../llm/embeddings';
 
 // Simple success formatter for embed command
@@ -260,12 +260,7 @@ async function queryCommand(args: string[], options: EmbedOptions, outputFormat:
   }
   
   if (!dataFile) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide --file with embeddings data'));
-    } else {
-      await pretty.error('Please provide --file with embeddings data');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGS);
+    return exitMissingArg(outputFormat, 'Please provide --file with embeddings data');
   }
 
   try {

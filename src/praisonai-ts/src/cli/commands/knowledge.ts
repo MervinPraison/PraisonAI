@@ -6,6 +6,7 @@ import { SavedList, openStore } from '../runtime/local-store';
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { exitMissingArg, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -218,25 +219,14 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Knowledge Command');
-    await pretty.plain('Manage knowledge base for RAG\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(25)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.plain('Options:');
-    for (const opt of help.options) {
-      await pretty.plain(`  ${opt.name.padEnd(20)} ${opt.description}`);
-    }
-    await pretty.newline();
-    await pretty.dim('Examples:');
-    await pretty.dim('  praisonai-ts knowledge add "Important fact"');
-    await pretty.dim('  praisonai-ts knowledge add ./docs');
-    await pretty.dim('  praisonai-ts chat "What do the docs say?" --knowledge');
-    await pretty.dim('  praisonai-ts knowledge list --db sqlite:./data.db');
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Knowledge Command',
+    description: 'Manage knowledge base for RAG\n',
+    examples: [
+      'praisonai-ts knowledge add "Important fact"',
+      'praisonai-ts knowledge add ./docs',
+      'praisonai-ts chat "What do the docs say?" --knowledge',
+      'praisonai-ts knowledge list --db sqlite:./data.db',
+    ],
+  });
 }
