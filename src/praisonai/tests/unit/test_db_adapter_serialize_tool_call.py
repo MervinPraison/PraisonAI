@@ -25,3 +25,13 @@ def test_serialize_tool_call_handles_non_json_native_args():
 def test_serialize_tool_call_json_native_args_unchanged():
     out = PraisonAIDB._serialize_tool_call("t", {"a": 1, "b": [1, "x"]}, "r")
     assert json.loads(out) == {"tool": "t", "args": {"a": 1, "b": [1, "x"]}, "result": "r"}
+
+
+def test_lists_and_counts_under_tokens_are_kept_and_credentials_are_not():
+    key = "sk-proj-" + "a1B2" * 12
+    kept = {"tokens": ["the", "cat"], "usage": {"tokens": {"input": 5}}, "count": 3}
+    for value in (kept, json.dumps(kept)):
+        assert PraisonAIDB._redact_tool_value(value) == value
+    stored = PraisonAIDB._redact_tool_value({"tokens": [key], "token": "abc", "passwords": ["hunter2"]})
+    assert key not in str(stored)
+    assert stored["token"] == stored["passwords"] == "***REDACTED***"

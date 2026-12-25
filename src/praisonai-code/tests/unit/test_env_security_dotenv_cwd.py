@@ -195,6 +195,40 @@ def test_exported_variable_wins_over_the_project_env(cli_in_project, monkeypatch
     assert cli_in_project("run", "hi") == ["exported"]
 
 
+def test_run_leaves_a_model_named_in_the_project_env_to_the_agent(
+    cli_in_project, isolated_config_env, monkeypatch
+):
+    """The agent also serves names of a local endpoint, which litellm does not know."""
+    from pathlib import Path
+
+    import typer
+
+    # setenv first, so that monkeypatch also removes what the .env sets.
+    for name in ("OPENAI_MODEL_NAME", "OPENAI_BASE_URL"):
+        monkeypatch.setenv(name, "x")
+        monkeypatch.delenv(name)
+    with Path(".env").open("a") as env:
+        env.write("\nOPENAI_BASE_URL=http://127.0.0.1:9/v1\nOPENAI_MODEL_NAME=llama3.2:3b\n")
+    calls = []
+
+    def gate(*args, **kwargs):
+        calls.append((args, kwargs, os.environ.get("OPENAI_MODEL_NAME")))
+        raise typer.Exit(0)
+
+    monkeypatch.setattr("praisonai_code.llm.credentials.ensure_configured_or_onboard", gate)
+    cli_in_project("run", "hi")
+    (args, kwargs, env_model), = calls
+    assert env_model == "llama3.2:3b"
+    assert "llama3.2:3b" not in args and "llama3.2:3b" not in kwargs.values()
+
+
+def test_a_project_env_that_is_not_utf8_is_skipped(cli_in_project):
+    from pathlib import Path
+
+    Path(".env").write_bytes(f"{_KEY}=caf\xe9\n".encode("latin-1"))
+    assert cli_in_project("run", "hi") == [None]
+
+
 def test_gateway_keeps_its_own_order_of_env_files():
     from praisonai_code.cli.app import _PROJECT_ENV_COMMANDS
 

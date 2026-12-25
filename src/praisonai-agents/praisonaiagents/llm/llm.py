@@ -8153,10 +8153,23 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if creds and getattr(creds, "base_url", None):
                 effective_base_url = creds.base_url
         if not effective_base_url:
-            return model
+            # LiteLLM's OpenAI client reads the address from the environment itself.
+            # Only a name that LiteLLM cannot place needs the prefix to get there.
+            from .openai_client import _env_base_url
+            if not _env_base_url() or self._litellm_knows(model):
+                return model
         if self._detect_provider() != "openai":
             return model
         return f"openai/{model}"
+
+    @staticmethod
+    def _litellm_knows(model: str) -> bool:
+        import litellm
+        try:
+            litellm.get_llm_provider(model)
+        except litellm.BadRequestError:
+            return False
+        return True
 
     @staticmethod
     def _crosses_nim_boundary(old_model: Any, new_model: Any) -> bool:
