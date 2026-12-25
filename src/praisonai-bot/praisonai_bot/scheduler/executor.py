@@ -1142,13 +1142,11 @@ class ScheduledAgentExecutor:
         def _drain(stream) -> None:
             nonlocal retained, truncated
             for line in read_output(stream):
-                if retained < cap:
-                    room = cap - retained
+                room = cap - retained
+                if room > 0:
                     chunks.append(line[:room])
                     retained += min(len(line), room)
-                    if retained >= cap:
-                        truncated = True
-                else:
+                if len(line) > room:
                     truncated = True
 
         proc = None
