@@ -229,10 +229,11 @@ def _call_with_names(func: Callable, values: Dict, given: int = 0, flat: bool = 
     except (TypeError, ValueError):
         return (), values
     named, options, rest = dict(values), {}, ()
+    extra = given > sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in params)
     for p in params:
         if p.kind is p.VAR_KEYWORD and not flat:
             options = named.pop(p.name, {})
-        elif p.kind is p.VAR_POSITIONAL:
+        elif p.kind is p.VAR_POSITIONAL and (extra or not flat):  # else an option has that name
             rest = named.pop(p.name, ())
             rest = (rest,) if isinstance(rest, str) else tuple(rest)
     args = []
@@ -258,10 +259,10 @@ def _call_with_edits(func: Callable, args: tuple, kwargs: Dict, decision: Approv
         values = dict(sig.bind_partial(*args, **kwargs).arguments)
     except (TypeError, ValueError):  # no signature, or a call that fails anyway
         return args, {**kwargs, **edits}
-    values.update(edits)
     for p in sig.parameters.values():
-        if flat and p.kind is p.VAR_KEYWORD and p.name in edits and p.name in kwargs:  # one of the options has that name
-            values[p.name] = {**kwargs, p.name: edits[p.name]}
+        if flat and p.kind is p.VAR_KEYWORD and p.name in edits:  # an option with the name of **kwargs
+            edits = {**edits, p.name: {**values.get(p.name, {}), p.name: edits[p.name]}}
+    values.update(edits)
     return _call_with_names(func, values, len(args))
 
 

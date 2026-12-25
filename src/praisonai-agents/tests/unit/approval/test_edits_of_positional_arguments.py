@@ -42,8 +42,9 @@ class _Page:
     (_names_only, (), {"b": 1}, {"b": 5}, {"b": 5}),
     (_echo, (1,), {}, {"rest": [9]}, (1, 0, (9,), {})),
 ], ids=["positional", "default", "variadic", "options", "unchanged", "positional_only", "method", "names_only", "new_variadic"])
-def test_an_approver_may_change_a_positional_argument(func, args, kwargs, edits, result, is_async):
-    """A decorated tool that is called directly raised TypeError here."""
+def test_an_approver_may_change_a_positional_argument(monkeypatch, func, args, kwargs, edits, result, is_async):
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+
     async def as_coroutine(*a, **k):
         return func(*a, **k)
 
@@ -124,6 +125,27 @@ def test_code_mode_reads_an_option_by_its_own_name(monkeypatch, edits, policy_y,
         return None, {**arguments, "y": policy_y}
 
     assert _code(monkeypatch, _options, (), {"kwargs": {"x": 1}, "y": 1}, edits, policy) == result
+
+
+@pytest.mark.parametrize("edit", [7, {"z": 1}])
+def test_code_mode_adds_an_option_with_the_name_of_the_options(monkeypatch, edit):
+    result = _code(monkeypatch, _options, (), {"x": 1}, {"kwargs": edit}, None)
+    assert result == {"x": 1, "kwargs": edit}
+
+
+def test_code_mode_keeps_an_option_with_the_name_of_the_extra_arguments(monkeypatch):
+    def policy(name, arguments):
+        return None, {**arguments, "a": 1}
+
+    assert _code(monkeypatch, _echo, (0,), {"rest": [9]}, {}, policy) == (1, 0, (), {"rest": [9]})
+
+
+@pytest.mark.parametrize("edits", [{}, {"b": 5}], ids=["before", "after"])
+def test_code_mode_follows_a_policy_that_changes_only_a_type(monkeypatch, edits):
+    def policy(name, arguments):
+        return None, {**arguments, "a": bool(arguments["a"])}
+
+    assert _code(monkeypatch, _echo, (1,), {}, edits, policy)[0] is True
 
 
 @pytest.mark.parametrize("args,kwargs,call", [((), {"a": 1}, ((), {"a": 2})), ((7,), {"a": 1}, ((7,), {"a": 2}))])

@@ -251,10 +251,12 @@ def _invoke_with_approval(
     effective_kwargs = _bind_kwargs(callable_tool, args, kwargs)
 
     if policy_hook is not None:
+        from ..agent.tool_execution import _is_same
+
         rewritten = _run_policy_hook(policy_hook, name, dict(effective_kwargs))
         # Compare by value (not identity): the hook is handed a copy, so an
         # allow-with-no-rewrite still returns a distinct, equal object.
-        if rewritten != effective_kwargs:
+        if not _is_same(dict(rewritten), effective_kwargs):
             effective_kwargs = dict(rewritten)
             args, kwargs = _call_with_names(callable_tool, effective_kwargs, len(args), flat=True)
 
@@ -301,7 +303,7 @@ def _invoke_with_approval(
             if policy_hook is not None:
                 effective_kwargs = _bind_kwargs(callable_tool, args, kwargs)
                 rewritten = _run_policy_hook(policy_hook, name, dict(effective_kwargs))
-                if rewritten != effective_kwargs:
+                if not _is_same(dict(rewritten), effective_kwargs):
                     args, kwargs = _call_with_names(callable_tool, dict(rewritten), len(args), flat=True)
 
     return _call_and_resolve(callable_tool, args, kwargs)
