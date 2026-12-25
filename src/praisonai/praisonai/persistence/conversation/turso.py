@@ -10,7 +10,7 @@ import os
 from contextlib import nullcontext
 from typing import Any, Optional
 
-from .base import validate_identifier
+from .base import ConversationStore, ConversationSession, ConversationMessage, validate_identifier  # noqa: F401
 from ._sqlite_base import _SQLiteConversationStoreBase
 
 logger = logging.getLogger(__name__)

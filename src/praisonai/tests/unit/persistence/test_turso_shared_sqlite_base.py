@@ -194,3 +194,9 @@ def test_empty_user_and_agent_are_filters(store):
     store.create_session(_session())
     assert store.list_sessions(user_id="") == []
     assert store.list_sessions(agent_id="") == []
+
+
+def test_base_classes_are_importable_from_the_turso_module():
+    assert turso.ConversationSession is ConversationSession
+    assert turso.ConversationMessage is ConversationMessage
+    assert issubclass(turso.TursoConversationStore, turso.ConversationStore)
