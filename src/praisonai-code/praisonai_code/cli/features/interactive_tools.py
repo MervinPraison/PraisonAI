@@ -30,6 +30,7 @@ Usage:
     tools = get_interactive_tools(disable=["lsp"])
 """
 
+import functools
 import logging
 import os
 import sys
@@ -270,6 +271,40 @@ def _load_basic_tools() -> Dict[str, Callable]:
         logger.debug("web_crawl not available")
     
     return tools
+
+
+def _bind_basic_tools(tools: Dict[str, Callable], workspace: str) -> None:
+    """Make the file tools and the shell in *tools* work in *workspace*.
+
+    They follow the process directory, which is not the workspace under
+    ``code --workspace <dir>`` or when an editor names another project folder.
+    The search and edit tools are bound to the workspace already.
+    """
+    from pathlib import Path
+
+    root = os.path.realpath(workspace)
+    if root == os.path.realpath(os.getcwd()):
+        return
+
+    names = [name for name in ("read_file", "write_file", "list_files") if name in tools]
+    try:
+        from praisonaiagents.tools.file_tools import create_file_tools
+        from praisonaiagents.workspace import Workspace
+
+        bound = create_file_tools(Workspace(root=Path(root)))
+        tools.update({name: getattr(bound, name) for name in names})
+    except Exception as e:
+        logger.warning(f"File tools disabled: workspace containment unavailable: {e}")
+        for name in names:
+            del tools[name]
+
+    run = tools.get("execute_command")
+    if run is not None:
+        @functools.wraps(run)
+        def execute_command(command, cwd=None, *args, **kwargs):
+            return run(command, os.path.join(root, os.path.expanduser(cwd or "")), *args, **kwargs)
+
+        tools["execute_command"] = execute_command
 
 
 def _load_mcp_tools(verbose: bool = False) -> Dict[str, Callable]:
@@ -876,6 +911,7 @@ def get_interactive_tools(
     # Load basic tools (always available, no runtime needed)
     if config.enable_basic and not (disable and "basic" in disable):
         basic_tools = _load_basic_tools()
+        _bind_basic_tools(basic_tools, config.workspace)
         all_tools.update(basic_tools)
     
     # Load the human-in-the-loop clarify tool (gated on an interactive channel;
