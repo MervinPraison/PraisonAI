@@ -81,6 +81,21 @@ describe('chunkText', () => {
     expect(chunkText('abcdefghij', 4)).toEqual(['abcd', 'efgh', 'ij']);
   });
 
+  it('splits a long line at a space, and a long word between two whole characters', () => {
+    expect(chunkText('one two three four', 9)).toEqual(['one two', 'three', 'four']);
+    expect(chunkText('one two three', 7)).toEqual(['one two', 'three']);
+    // Never a blank message: the platforms refuse one.
+    expect(chunkText('  abcdefgh', 5)).toEqual(['  abc', 'defgh']);
+    expect(chunkText('one two   ', 7)).toEqual(['one two']);
+    const family = '👨‍👩‍👧‍👦';
+    for (const emoji of ['😀', '👍🏽', '🇬🇧', family, 'e\u0301']) {
+      const chunks = chunkText('a' + emoji.repeat(300), 100);
+      expect(chunks.join('')).toBe('a' + emoji.repeat(300));
+      expect(chunks.every((c) => c.length <= 100 && c.replace(/^a/, '').split(emoji).join('') === '')).toBe(true);
+    }
+    expect(chunkText('x'.repeat(5) + family, 4).join('')).toBe('x'.repeat(5) + family);
+  });
+
   it('control: a chunk longer than the limit never appears', () => {
     const chunks = chunkText('word '.repeat(200), 13);
     expect(chunks.some((c) => c.length > 13)).toBe(false);
