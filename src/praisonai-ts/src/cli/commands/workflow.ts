@@ -91,6 +91,37 @@ async function runFlowFile(content: string, results: StepResults, model: string 
   }
 }
 
+/** The variables a task or a condition names: `{{one.title}}` names `one`. A condition without braces is searched for the name itself. */
+function namesAny({ task = '', condition }: Task, names: string[]): boolean {
+  const texts = [task, String(condition ?? '')];
+  const placed = texts.flatMap((text) => [...text.matchAll(/\{\{([^}]+)\}\}/g)].map(([, name]) => name.trim()));
+  const words = texts[1].includes('{{') ? '' : ` ${texts[1]} `;
+  return names.some((name) => placed.some((one) => one === name || one.startsWith(`${name}.`))
+    || words.split(name).some((before, i, all) => i + 1 < all.length && /\W$/.test(before) && /^\W/.test(all[i + 1])));
+}
+
+/**
+ * With --parallel, the steps that each step waits for: those in `depends_on`, and the earlier
+ * ones its task or condition names. Throws when steps wait for each other.
+ *
+ * @param last - the names that stand for the last answer before the step.
+ */
+function planParallel(steps: Task[], last: string[]): Map<Task, Task[]> {
+  const waits = new Map(steps.map((step, i): [Task, Task[]] => {
+    const all = !step.depends_on!.length && namesAny(step, last);
+    return [step, steps.filter((other, at) => other !== step
+      && (step.depends_on!.includes(other.name) || (at < i && (all || namesAny(step, [other.name])))))];
+  }));
+  const ready = new Set<Task>();
+  for (let before = -1; before < ready.size;) {
+    before = ready.size;
+    for (const [step, others] of waits) if (others.every((other) => ready.has(other))) ready.add(step);
+  }
+  const stuck = steps.filter((step) => !ready.has(step));
+  if (stuck.length) throw new Error(`These steps wait for each other, so --parallel cannot start them: ${stuck.map(({ name }) => name).join(', ')}`);
+  return waits;
+}
+
 const INPUT = /\{\{\s*input\s*\}\}/;
 
 /** Record what runs from here on. The returned function prints it to stderr, so that `--json` stays JSON. */
@@ -217,20 +248,23 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
     // Every step used to be marked 'completed' without an agent being built or
     // a model being called, so a typo'd agent name, a missing task or an absent
     // API key all reported success. Steps run in declaration order so each can
-    // see what came before; --parallel runs them together without that context.
+    // see what came before; --parallel starts each one as soon as those it depends on are done.
     const failures: Array<{ step: string; error: string }> = [];
     const outputs: Record<string, string> = {};
 
     // A step's context is its declared `depends_on` outputs when given, else
     // every earlier step's output. Honouring depends_on means a dependent no
     // longer receives unrelated steps' text.
+    const lastNames = ['previous_output', 'result'].filter((name) => !(name in (workflow.variables ?? {})) && !steps.some((step) => step.name === name));
     const contextFor = (step: Task): string[] => {
-      if (options.parallel) return [];
       const deps = step.depends_on ?? [];
       if (deps.length) {
         return deps.map(d => outputs[d]).filter((o): o is string => o != null);
       }
-      return Object.values(outputs);
+      if (!options.parallel) return Object.values(outputs);
+      // Together with others, a step gets the earlier answers only when it asks for the last one.
+      if (!namesAny(step, lastNames)) return [];
+      return steps.slice(0, steps.indexOf(step)).map(({ name }) => outputs[name]).filter((o) => o != null);
     };
 
     /** The answer, or undefined when the condition of the step is false. */
@@ -283,8 +317,29 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
     };
 
     if (options.parallel) {
-      const settled = await Promise.allSettled(steps.map(step => runStep(step, [])));
-      steps.forEach((step, i) => record(step, settled[i]));
+      const waits = planParallel(steps, lastNames);
+      const work = new Map<Task, Promise<string | undefined>>();
+      const notRun = new Set<Task>();
+      const start = (step: Task): Promise<string | undefined> => {
+        let running = work.get(step);
+        if (!running) {
+          running = (async () => {
+            const before = await Promise.allSettled(waits.get(step)!.map(start));
+            // As without --parallel, nothing is asked of a step whose dependency failed.
+            if (before.some(({ status }) => status === 'rejected')) {
+              notRun.add(step);
+              throw new Error('a step before it failed');
+            }
+            const output = await runStep(step, contextFor(step));
+            if (output !== undefined) outputs[step.name] = output;
+            return output;
+          })();
+          work.set(step, running);
+        }
+        return running;
+      };
+      const settled = await Promise.allSettled(steps.map(start));
+      steps.forEach((step, i) => { if (!notRun.has(step)) record(step, settled[i]); });
     } else {
       for (const step of isFlow ? [] : steps) {
         const settled = await Promise.allSettled([runStep(step, contextFor(step))]);
