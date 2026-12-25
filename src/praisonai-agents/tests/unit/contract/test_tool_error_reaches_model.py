@@ -164,3 +164,16 @@ def test_a_constructor_error_is_not_blamed_on_arguments_that_do_not_fit(mode):
     else:
         result = asyncio.run(agent.execute_tool_async("Broken", {"query": "x"}))
     assert (result, len(built)) == ({"error": "card declined"}, 1)
+
+
+def test_the_parameter_names_are_those_of_the_method_that_runs():
+    class Both:
+        def run(self, other):
+            return other
+
+        def _run(self, query):
+            return query
+
+    agent = Agent(name="a", instructions="x", llm="gpt-4o-mini", tools=[Both])
+    assert agent._tool_parameter_hint(Both)["required"] == ["query"]
+    assert agent._resolve_callable_signature_target(Both) is Both._run

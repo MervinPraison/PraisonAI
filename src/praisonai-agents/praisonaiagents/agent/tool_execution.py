@@ -4970,9 +4970,9 @@ class ToolExecutionMixin:
         except ImportError:
             pass
         if inspect.isclass(func):
-            run = getattr(func, 'run', None) or getattr(func, '_run', None)
+            run = _class_tool_method(func)
             if run is not None:
-                target = run
+                target = getattr(func, run)
         return target
 
     def _is_argument_binding_error(self, func, arguments) -> bool:
@@ -5027,7 +5027,7 @@ class ToolExecutionMixin:
             if isinstance(func, BaseTool):
                 target = func.run
             elif inspect.isclass(func):
-                target = getattr(func, 'run', None) or getattr(func, '_run', None)
+                target = getattr(func, _class_tool_method(func) or 'run', None)
             if target is None or not callable(target):
                 return None
             sig = inspect.signature(target)

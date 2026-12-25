@@ -24,6 +24,7 @@ Usage:
     )
 """
 
+import json
 import sys
 import time
 import threading
@@ -432,6 +433,15 @@ def enable_status_output(
     # Register callbacks with the display system
     from ..main import register_display_callback
     
+    def _error_of(tool_output):
+        """The error alone: the rest of a failed result is output, which may be hidden."""
+        try:
+            result = json.loads(tool_output)
+        except (TypeError, ValueError):
+            result = None
+        error = result.get("error") if isinstance(result, dict) else tool_output
+        return str(error or "failed")[:200]
+
     def on_tool_call(message: str = None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, success: bool = True, **kwargs):
         """Callback for tool calls."""
         if not _status_output_enabled or _status_output is None:
@@ -447,7 +457,7 @@ def enable_status_output(
                     tool_name,
                     status="ok" if success else "error",
                     result_summary=summary if success else None,
-                    error_message=None if success else summary or "failed",
+                    error_message=None if success else _error_of(tool_output),
                 )
     
     def on_interaction(message: str = None, response: str = None, agent_name: str = None, generation_time: float = None, **kwargs):

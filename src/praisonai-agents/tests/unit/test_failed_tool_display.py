@@ -41,6 +41,11 @@ def test_a_failed_tool_is_marked_as_failed(show, module, mark, output):
     assert mark not in text and "42" in text
 
 
+def test_the_status_display_shows_the_error_and_not_the_output_of_a_failed_tool(show):
+    text = show(status, '{"stdout": "private rows", "error": "exit code 1"}', False)
+    assert "exit code 1" in text and "private rows" not in text
+
+
 @pytest.mark.parametrize("error,failed", [("", False), ("card declined", True)], ids=["empty", "error"])
 @pytest.mark.parametrize("route", ROUTES)
 @pytest.mark.parametrize("mode", MODES)
