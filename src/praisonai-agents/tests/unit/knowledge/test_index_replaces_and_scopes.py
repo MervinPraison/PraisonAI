@@ -148,6 +148,8 @@ def test_older_state_without_ids_does_not_store_twice(knowledge, docs):
     assert knowledge.index(str(docs), user_id="u1").files_skipped == 1
     assert knowledge.index(str(docs), user_id="u2").files_indexed == 1
     assert texts(knowledge, user_id="u1") == texts(knowledge, user_id="u2") == BOTH
+    knowledge.index(str(docs), user_id="u1", force=True)
+    assert texts(knowledge, user_id="u1") == texts(knowledge, user_id="u2") == BOTH
 
 
 def test_nothing_is_indexed_when_the_store_cannot_tell_what_an_older_state_means(knowledge, docs, monkeypatch):
@@ -200,3 +202,76 @@ def test_smart_retriever_accepts_the_graph_relations_of_mem0():
 
     found = SmartRetriever(knowledge=Store()).retrieve("q")
     assert not found.retrieval_failed and [c["text"] for c in found.chunks] == ["x"]
+
+
+def test_older_state_without_ids_tells_files_of_one_name_apart(knowledge, docs):
+    """The store names only README.md, so its text shows which of the two is stored."""
+    for name in "xy":
+        (docs / name).mkdir()
+        (docs / name / "README.md").write_text(f"licence\nabout {name}\n")
+    knowledge.index(str(docs), user_id="u1")
+    knowledge.index(str(docs / "y"), user_id="u2")
+    for state in (docs / "y" / ".praisonai").iterdir():
+        state.unlink()
+    older_state(docs, lambda record: record.pop("memory_ids"))
+
+    result = knowledge.index(str(docs), user_id="u2")
+
+    assert (result.files_skipped, result.files_indexed) == (1, 2)  # y was there; a.txt and x were not
+    assert set(texts(knowledge, user_id="u2")) == {*BOTH, "licence", "about x", "about y"}
+    assert knowledge.index(str(docs), user_id="u1").files_skipped == 3
+    (docs / "y" / "README.md").write_text("new y\n")
+    knowledge.index(str(docs), user_id="u1")
+    stored = texts(knowledge, user_id="u1")
+    assert "new y" in stored and "about x" in stored and "about y" not in stored
+
+
+def test_a_chunk_that_keeps_failing_does_not_pile_up_the_others(knowledge, docs, monkeypatch):
+    add = knowledge.memory.add
+
+    def fails_for_two(*args, **kwargs):
+        if "two" in str((args, kwargs)):
+            raise RuntimeError("too long")
+        return add(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge.memory, "add", fails_for_two)
+        for _ in range(3):
+            assert not knowledge.index(str(docs), user_id="u1").success
+            assert texts(knowledge, user_id="u1") == ["alpha one"]
+    knowledge.index(str(docs), user_id="u1")
+    assert texts(knowledge, user_id="u1") == BOTH
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge.memory, "add", fails_for_two)
+        for _ in range(3):  # the complete older set stays, next to one incomplete set
+            knowledge.index(str(docs), user_id="u1", force=True)
+            assert texts(knowledge, user_id="u1") == ["alpha one", *BOTH]
+    knowledge.index(str(docs), user_id="u1")
+    assert texts(knowledge, user_id="u1") == BOTH
+
+
+def test_mem0_entries_are_replaced(knowledge, docs):
+    """mem0 returns its ids in a list, and one chunk can add or change several entries."""
+    from praisonaiagents.knowledge.adapters.mem0_adapter import Mem0Adapter
+
+    class Memory:
+        rows = {"other": "of another file"}
+        count = 0
+
+        def add(self, messages, **kwargs):
+            events = [{"id": "other", "event": "UPDATE"}]
+            for word in messages[0]["content"].split():
+                self.count += 1
+                self.rows[str(self.count)] = word
+                events.append({"id": str(self.count), "event": "ADD"})
+            return {"results": events}
+
+        def delete(self, item_id):
+            del self.rows[item_id]
+
+    adapter = Mem0Adapter()
+    adapter._memory = Memory()
+    knowledge.__dict__["memory"] = adapter
+    for _ in range(3):
+        assert knowledge.index(str(docs), user_id="u1", force=True).success
+        assert sorted(Memory.rows.values()) == ["alpha", "alpha", "of another file", "one", "two"]

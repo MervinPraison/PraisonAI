@@ -792,7 +792,10 @@ class Knowledge:
                                         raise RuntimeError(
                                             memory_result.message or "Failed to store chunk"
                                         )
-                                    all_results.append(memory_result.id)
+                                    # mem0 can make several entries of one chunk.
+                                    raw = memory_result.metadata.get("raw_result")
+                                    raw = raw.get("results") if isinstance(raw, dict) else raw
+                                    all_results.extend(raw if raw and isinstance(raw, list) else [memory_result.id])
                                 elif isinstance(memory_result, str):  # a bare id, as MongoDB's
                                     all_results.append(memory_result)
                                 elif hasattr(memory_result, 'results'):
@@ -1031,6 +1034,7 @@ class Knowledge:
                 # indexing keeps them; mem0 may merge new text into an old
                 # entry, so there they go first.
                 old_ids = tracker.get_memory_ids(filepath)
+                partial_ids = tracker.get_memory_ids(filepath, "partial_ids")
                 delete_first = bool(old_ids) and getattr(self.memory, "merges_entries", False)
                 if delete_first:
                     old_ids = self._delete_stale_chunks(old_ids, filepath)
@@ -1053,8 +1057,10 @@ class Knowledge:
                     total_chunks += chunks
                     for entry in results_list:
                         if isinstance(entry, dict) and entry.get('id') is not None:
-                            new_memory_ids.append(entry['id'])
-                        elif isinstance(entry, str):
+                            # mem0 also names entries it only changed: maybe another file's.
+                            if entry.get('event', 'ADD') == 'ADD':
+                                new_memory_ids.append(entry['id'])
+                        elif entry and isinstance(entry, str):
                             new_memory_ids.append(entry)
 
                     # A file that stored only some of its chunks is indexed but
@@ -1067,10 +1073,13 @@ class Knowledge:
                             f"chunk(s) failed to index"
                         )
                 
-                if not delete_first and not failed_chunks:
-                    # A store that derives ids from the text can return an old one.
-                    old_ids = self._delete_stale_chunks(
-                        [i for i in old_ids if i not in new_memory_ids], filepath)
+                # A store that derives ids from the text can return an old one.
+                old_ids = [i for i in old_ids if i not in new_memory_ids]
+                if not delete_first:
+                    # An incomplete run replaces only what an incomplete one left.
+                    stale = [i for i in old_ids if not failed_chunks or i in partial_ids]
+                    failed = self._delete_stale_chunks(stale, filepath)
+                    old_ids = [i for i in old_ids if i not in stale or i in failed]
 
                 # Mark as indexed (with memory IDs for future stale-chunk
                 # cleanup). Any old IDs that failed to delete are retained so the
@@ -1078,6 +1087,7 @@ class Knowledge:
                 file_info = tracker.get_file_info(filepath)
                 if failed_chunks:
                     file_info["hash"] = None  # incomplete: index it again next time
+                    file_info["partial_ids"] = [i for i in old_ids if i in partial_ids] + new_memory_ids
                 tracker.mark_indexed(filepath, file_info, memory_ids=old_ids + new_memory_ids)
                 
                 result.files_indexed += 1

@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -450,12 +451,15 @@ class FileTracker:
             record["memory_ids"] = list(memory_ids)
         self._tracked[filepath] = record
 
-    def get_memory_ids(self, filepath: str) -> List[str]:
-        """Return the memory IDs previously stored for a file (empty if none)."""
+    def get_memory_ids(self, filepath: str, key: str = "memory_ids") -> List[str]:
+        """Return the memory IDs previously stored for a file (empty if none).
+
+        ``key="partial_ids"``: only those that an incomplete run left.
+        """
         tracked = self._tracked.get(filepath)
         if not tracked:
             return []
-        return list(tracked.get("memory_ids", []))
+        return list(tracked.get(key, []))
     
     def has_changed(self, filepath: str) -> bool:
         """
@@ -521,6 +525,36 @@ class FileTracker:
                 pass
 
 
+def _find_stored_files(paths: List[str], entries: list) -> Dict[str, List[str]]:
+    """Those of ``paths`` that ``entries`` come from, with the ids that are surely theirs.
+
+    For records without ids. An entry names its file but not the folder, so files
+    of one name are told apart by the text: it has to stand in only one of them.
+    """
+    named: Dict[str, list] = {}
+    for entry in entries:
+        named.setdefault(entry.metadata.get("filename"), []).append(entry)
+    files: Dict[str, Dict[str, str]] = {}
+    for path in paths:
+        name = os.path.basename(path)
+        if name in named:
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    files.setdefault(name, {})[path] = f.read()
+            except OSError:
+                continue  # gone: there is nothing to skip
+    found: Dict[str, List[str]] = {}
+    for name, contents in files.items():
+        if len(contents) == 1:  # the name is enough, as the text of a PDF is not in the file
+            found[next(iter(contents))] = []
+        times = Counter(e.text for e in named[name])
+        for e in named[name]:
+            owners = [path for path, content in contents.items() if e.text and e.text in content]
+            if len(owners) == 1 and times[e.text] == 1:
+                found.setdefault(owners[0], []).append(e.id)
+    return found
+
+
 def load_file_tracker(knowledge: Any, state_dir: str, scope: Dict[str, Any]) -> FileTracker:
     """The state of the folder's files as indexed for one scope (user, agent, run).
 
@@ -543,13 +577,15 @@ def load_file_tracker(knowledge: Any, state_dir: str, scope: Dict[str, Any]) -> 
         raise RuntimeError("The stored knowledge could not be listed, so nothing is indexed now")
     # A search for a user also finds what that user stored for one agent or run.
     own = [e for e in entries if not any(e.metadata.get(k) for k, value in scope.items() if value is None)]
-    stored, names = {e.id for e in own}, {e.metadata.get("filename") for e in own}
+    stored = {e.id for e in own}
+    ids = {path: [i for i in record.get("memory_ids") or [] if i] for path, record in shared._tracked.items()}
+    found = _find_stored_files([path for path in ids if not ids[path]], own)
     for path, record in shared._tracked.items():
-        recorded = record.get("memory_ids") or []
-        held = [i for i in recorded if i in stored]
+        recorded = ids[path]
+        held = [i for i in recorded if i in stored] or found.get(path, [])
         if len(held) < len(recorded):
             record = {**record, "hash": None}  # not complete here: index it again
-        if held or (not recorded and os.path.basename(path) in names):
+        if held or path in found:
             tracker._tracked[path] = {**record, "memory_ids": held}
     return tracker
 
