@@ -80,17 +80,7 @@ export interface ApprovalBackendDecision {
 }
 
 /** Fields accepted by {@link approvalRequest}. */
-export interface ApprovalRequestInit {
-  toolName: string;
-  arguments: Record<string, unknown>;
-  riskLevel: string;
-  agentName?: string | null;
-  sessionId?: string | null;
-  context?: Record<string, unknown>;
-  approvalId?: string;
-  authorizedReviewers?: string[] | null;
-  liveness?: (() => boolean) | null;
-}
+export type ApprovalRequestInit = ApprovalBackendRequest;
 
 /**
  * Build an {@link ApprovalBackendRequest} with the Python dataclass defaults

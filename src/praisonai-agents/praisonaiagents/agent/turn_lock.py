@@ -206,28 +206,29 @@ def _waiting(agent, lock):
 
 
 @contextmanager
-def reports_begin(event):
-    """Keep ``event`` set, except while the first turn started in here queues for its agent."""
+def reports_begin(event, agent):
+    """Keep ``event`` set, except while the first turn started in here is ``agent``'s and queues for it."""
     event.set()
-    token = _begun.set([event])
+    token = _begun.set([(event, agent)])
     try:
         yield
     finally:
         _begun.reset(token)
 
 
-def _first_turn():
-    """The event of ``reports_begin``, for its first turn only: later turns get None."""
+def _first_turn(agent):
+    """The event of ``reports_begin``, for its first turn only: later turns and other agents get None."""
     try:
-        return _begun.get().pop()
+        event, target = _begun.get().pop()
     except (AttributeError, IndexError):
         return None
+    return event if target is agent else None
 
 
 @contextmanager
-def _queued():
-    """Around the wait for an agent: gives a function to call when the turn begins."""
-    event = _first_turn()
+def _queued(agent):
+    """Around the wait for ``agent``: gives a function to call when the turn begins."""
+    event = _first_turn(agent)
     if event is not None:
         event.clear()
     yield event.set if event is not None else lambda: None
@@ -290,11 +291,11 @@ def serial_turn(method):
     def wrapper(self, *args, **kwargs):
         held = _held.get()
         if held.get(id(self)):
-            _first_turn()  # it runs at once
+            _first_turn(self)  # it runs at once
             with _bind_turn_id(self):
                 return method(self, *args, **kwargs)
         lock = _thread_lock(self)
-        with _waiting(self, lock) as waiter, _queued() as begun, lock, _running(lock, waiter), _bind_turn_id(self):
+        with _waiting(self, lock) as waiter, _queued(self) as begun, lock, _running(lock, waiter), _bind_turn_id(self):
             begun()
             token = _held.set({**held, id(self): True})
             try:
@@ -310,11 +311,11 @@ def serial_aturn(method):
     async def wrapper(self, *args, **kwargs):
         held = _held.get()
         if held.get(id(self)):
-            _first_turn()  # it runs at once
+            _first_turn(self)  # it runs at once
             with _bind_turn_id(self):
                 return await method(self, *args, **kwargs)
         lock = _loop_lock(self)
-        with _waiting(self, lock), _queued() as begun:
+        with _waiting(self, lock), _queued(self) as begun:
             async with lock:
                 begun()
                 token = _held.set({**held, id(self): True})

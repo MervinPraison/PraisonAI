@@ -104,7 +104,7 @@ def test_secret_env_is_not_passed_into_the_jail(monkeypatch, tmp_path):
     real_popen = shell_exec.subprocess.Popen
 
     def _popen(argv, env=None, **kw):
-        seen["env"] = env
+        seen.setdefault("env", env)  # the first process is the command's
         return real_popen(argv, env=env, **kw)
 
     monkeypatch.setattr(shell_exec.subprocess, "Popen", _popen)
@@ -138,7 +138,7 @@ def test_caller_env_never_reaches_the_launcher(monkeypatch, tmp_path):
     real_popen = shell_exec.subprocess.Popen
 
     def _popen(argv, env=None, **kw):
-        seen["env"] = env
+        seen.setdefault("env", env)  # the first process is the command's
         return real_popen(argv, env=env, **kw)
 
     monkeypatch.setattr(shell_exec.subprocess, "Popen", _popen)

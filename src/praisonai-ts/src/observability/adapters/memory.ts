@@ -87,7 +87,7 @@ class MemoryTraceContext implements TraceContext {
  */
 export class MemoryObservabilityAdapter implements ObservabilityAdapter {
   readonly name: string = 'memory';
-  readonly isEnabled = true;
+  readonly isEnabled: boolean = true;
   
   private traces: Map<string, TraceData> = new Map();
   private spans: Map<string, SpanData> = new Map();
