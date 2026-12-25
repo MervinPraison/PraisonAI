@@ -4,6 +4,8 @@ AG-UI Message Conversion
 Converts between AG-UI message format and PraisonAI message format.
 """
 
+from itertools import groupby
+
 from praisonaiagents._logging import get_logger
 from typing import Any, Dict, List, Optional, Set
 
@@ -18,13 +20,15 @@ def content_to_text(content: Any) -> str:
     if not isinstance(content, list):
         return content if isinstance(content, str) else ""
     texts = []
-    for part in content:
-        if part.get("type") == "text":
-            texts.append(str(part.get("text") or ""))
+    for is_text, parts in groupby(content, lambda part: part.get("type") == "text"):
+        if is_text:
+            # Pieces of one text: only a note gets a space around it.
+            texts.append("".join(str(part.get("text") or "") for part in parts))
             continue
-        source = part.get("source") or {}
-        where = source.get("value") if source.get("type") == "url" else source.get("mimeType") or "inline"
-        texts.append(f"[{part.get('type')}: {where}]")
+        for part in parts:
+            source = part.get("source") or {}
+            where = source.get("value") if source.get("type") == "url" else source.get("mimeType") or "inline"
+            texts.append(f"[{part.get('type')}: {where}]")
     return " ".join(t for t in texts if t)
 
 def agui_messages_to_praisonai(messages: List[Message]) -> List[Dict[str, Any]]:

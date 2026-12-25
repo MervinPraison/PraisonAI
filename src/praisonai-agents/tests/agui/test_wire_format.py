@@ -140,7 +140,23 @@ def test_a_call_streamed_without_an_id_is_opened_by_its_execution():
 def test_a_second_turn_with_the_same_id_or_index_is_a_new_call(second_id):
     one_round = ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END", "TOOL_CALL_RESULT"]
     events = _run([_delta("c1")] + _one_tool_round() + [_delta(second_id)] + _one_tool_round())
-    assert _types(e for e in events if "toolCallId" in e) == one_round * 2
+    calls = [e for e in events if "toolCallId" in e]
+    assert _types(calls) == one_round * 2
+    # A client puts a call with a known id on the message that first had it.
+    ids = [e["toolCallId"] for e in calls]
+    assert ids[:4] == ["c1"] * 4 and len(set(ids[4:])) == 1 and ids[4] != "c1"
+
+
+def test_a_call_id_of_an_earlier_run_is_not_sent_again():
+    history = [
+        {"id": "m2", "role": "assistant", "toolCalls": [
+            {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"id": "m3", "role": "tool", "toolCallId": "c1", "content": "ok"},
+        *RUN_INPUT["messages"],
+    ]
+    events = _run([_delta("c1")] + _one_tool_round(), body={**RUN_INPUT, "messages": history})
+    ids = {e["toolCallId"] for e in events if "toolCallId" in e}
+    assert len(ids) == 1 and "c1" not in ids
 
 
 @pytest.mark.parametrize("error", [None, RuntimeError("boom")])
@@ -161,7 +177,8 @@ def test_content_parts_and_the_other_message_roles_are_accepted():
             {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
         {"id": "5", "role": "tool", "toolCallId": "c", "content": "ok"},
         {"id": "6", "role": "user", "content": [
-            {"type": "text", "text": "What is this?"},
+            {"type": "text", "text": "What is "},
+            {"type": "text", "text": "this?"},
             {"type": "image", "source": {"type": "url", "value": "https://example.com/a.png"}},
             {"type": "document", "source": {"type": "data", "value": "QUJD", "mimeType": "application/pdf"}},
         ]},

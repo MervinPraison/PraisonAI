@@ -57,6 +57,9 @@ class EventBuffer:
     open_tool_call_ids: Set[str] = field(default_factory=set)
     # A tool result arrived: what follows belongs to a new assistant message.
     tools_answered: bool = False
+    # The id a client sees for each call id of the model. Some servers use an id
+    # again in a later turn, and a client puts such a call on the first message.
+    wire_tool_call_ids: Dict[str, str] = field(default_factory=dict)
 
     def start_tool_call(self, tool_call_id: str) -> None:
         """Start a new tool call."""
@@ -106,9 +109,15 @@ class EventBuffer:
         parent_id = self.get_parent_message_id_for_tool_call() or message_id
         self.pending_tool_calls_parent_id = parent_id
         self.open_tool_call_ids.add(tool_call_id)
+        used = tool_call_id in self.wire_tool_call_ids
+        self.wire_tool_call_ids[tool_call_id] = str(uuid.uuid4()) if used else tool_call_id
         return self.close_text_message() + [ToolCallStartEvent(
-            tool_call_id=tool_call_id, tool_call_name=name, parent_message_id=parent_id,
+            tool_call_id=self.wire_id(tool_call_id), tool_call_name=name, parent_message_id=parent_id,
         )]
+
+    def wire_id(self, tool_call_id: str) -> str:
+        """Return the id under which a client knows this call."""
+        return self.wire_tool_call_ids.get(tool_call_id, tool_call_id)
 
     def close_text_message(self) -> List[BaseEvent]:
         """End the open text message, if there is one."""
@@ -120,7 +129,7 @@ class EventBuffer:
         if tool_call_id not in self.open_tool_call_ids:
             return []
         self.open_tool_call_ids.discard(tool_call_id)
-        return [ToolCallEndEvent(tool_call_id=tool_call_id)]
+        return [ToolCallEndEvent(tool_call_id=self.wire_id(tool_call_id))]
 
     def get_parent_message_id_for_tool_call(self) -> str:
         """Get the message ID to use as parent for tool calls."""
@@ -400,7 +409,7 @@ def stream_event_to_agui_events(
         buffer.start_tool_call(tool_call_id)
         return [
             *opened,
-            ToolCallArgsEvent(tool_call_id=tool_call_id, delta=args_str),
+            ToolCallArgsEvent(tool_call_id=buffer.wire_id(tool_call_id), delta=args_str),
             *buffer.close_tool_call(tool_call_id),
         ]
 
@@ -418,7 +427,7 @@ def stream_event_to_agui_events(
         # The result is a message of its own, so it needs an id of its own.
         events: List[BaseEvent] = [
             *buffer.close_tool_call(tool_call_id),
-            create_tool_result_event(tool_call_id, str(content)),
+            create_tool_result_event(buffer.wire_id(tool_call_id), str(content)),
         ]
         if isinstance(raw_result, dict) and raw_result.get("mime_type") == A2UI_MIME_TYPE:
             events.append(
@@ -453,7 +462,7 @@ def stream_event_to_agui_events(
         # Without an open call (no id was streamed) the execution event sends the arguments.
         if delta and tool_call_id in buffer.open_tool_call_ids:
             out.append(ToolCallArgsEvent(
-                tool_call_id=tool_call_id,
+                tool_call_id=buffer.wire_id(tool_call_id),
                 delta=delta if isinstance(delta, str) else json.dumps(delta),
             ))
         return out
@@ -543,7 +552,10 @@ async def async_stream_agent_response(
 
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
-    buffer = EventBuffer()
+    # The client keeps the calls of earlier runs, so their ids are taken too.
+    buffer = EventBuffer(wire_tool_call_ids={
+        call["id"]: call["id"] for m in messages or [] for call in m.get("tool_calls") or []
+    })
     message_id = str(uuid.uuid4())
     text_started = False
     errored = False
