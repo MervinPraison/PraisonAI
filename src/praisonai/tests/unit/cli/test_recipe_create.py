@@ -99,7 +99,8 @@ agents:
         assert "agent" in prompt.lower() or "tool" in prompt.lower()
 
     @pytest.mark.parametrize("refusal", ["I am sorry, I cannot help with that request.",
-                                         "agents: I cannot help with that request.", "agents: {}"])
+                                         "agents: I cannot help with that request.", "agents: {}",
+                                         "agents: [I cannot help]", "agents: {helper: null}"])
     @patch('praisonai.cli.features.recipe_creator.RecipeCreator._get_litellm')
     def test_a_refusal_gives_the_fallback_recipe(self, mock_get_litellm, refusal):
         """A plain sentence is valid YAML, but it must not become agents.yaml."""
@@ -118,6 +119,20 @@ agents:
         mock_get_litellm.return_value.completion.assert_called_once()
         assert refusal not in written
         assert list(yaml.safe_load(written)["agents"]) == ["assistant"]
+
+    @patch('praisonai.cli.features.recipe_creator.RecipeCreator._get_litellm')
+    def test_a_recipe_with_roles_is_kept(self, mock_get_litellm, tmp_path):
+        import yaml
+        from praisonai.cli.features.recipe_creator import RecipeCreator
+
+        recipe = {"roles": {"writer": {"role": "r", "goal": "g", "tasks": {"t": {"description": "x"}}}}}
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = yaml.dump(recipe)
+        mock_get_litellm.return_value.completion.return_value = mock_response
+
+        path = RecipeCreator().create("Build a web scraper", output_dir=tmp_path)
+        assert list(yaml.safe_load((path / "agents.yaml").read_text())["roles"]) == ["writer"]
 
     @pytest.mark.parametrize("goal", ['Say "hello": now', "Fix #12 # today", "[urgent] C:\\temp", "two\nlines", "café 日本 🎉"])
     def test_the_fallback_recipe_keeps_the_goal(self, goal):

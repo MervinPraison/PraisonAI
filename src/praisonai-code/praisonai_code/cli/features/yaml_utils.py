@@ -83,6 +83,67 @@ def fix_variable_format(yaml_content: str) -> str:
     return yaml_content
 
 
+def _step_errors(step: Any, label: str, agents: Any, nested: bool = False) -> List[str]:
+    """
+    Faults of one step and of the steps inside it.
+    
+    Looks at the keys in the same order as the workflow parser, which ignores the others.
+    """
+    if not isinstance(step, dict):
+        return [f"{label} must be a dictionary"]
+
+    def inside(steps):
+        return [e for n, s in enumerate(steps, 1) for e in _step_errors(s, f"{label} step {n}", agents, True)]
+
+    form = next((k for k in ('route', 'parallel', 'loop', 'repeat', 'include', 'if') if k in step), None)
+    config = step.get(form)
+    if form == 'parallel':
+        errors = []
+        if not isinstance(config, list) or not config:
+            errors.append(f"{label} 'parallel' must be a nonempty list")
+        else:
+            for number, branch in enumerate(config, 1):
+                agent = branch.get('agent') if isinstance(branch, dict) else None
+                if not isinstance(agent, str) or not isinstance(agents, dict) or agent not in agents:
+                    errors.append(f"{label} parallel branch {number} must name a defined agent")
+                elif {'route', 'parallel', 'loop', 'repeat', 'include', 'if'} & {*branch}:
+                    errors.append(f"{label} parallel branch {number} must be a plain step")
+        if step.get('context', 'full') not in ('full', 'truncate', 'summarize'):
+            errors.append(f"{label} has an invalid parallel 'context'")
+        if step.get('on_failure', 'partial_ok') not in ('partial_ok', 'fail_fast', 'fail_all'):
+            errors.append(f"{label} has an invalid parallel 'on_failure'")
+        return errors
+    if form == 'include' and isinstance(config, str) and config:
+        return []
+    if form and (not isinstance(config, dict) or not config):
+        return [f"{label} '{form}' must be a nonempty dictionary"]
+    if form == 'route':
+        return []
+    if form == 'include':
+        return [] if config.get('recipe') else [f"{label} 'include' must name a recipe"]
+    if form == 'if':
+        errors = []
+        for key in ('then', 'else'):
+            if not isinstance(config.get(key, []), list) or (key == 'then' and not config.get(key)):
+                errors.append(f"{label} '{key}' must be a list of steps")
+            else:
+                errors += inside(config.get(key, []))
+        return errors
+    if form == 'loop':
+        steps = step.get('steps') or config.get('steps')
+        if isinstance(steps, list) and steps:
+            return inside(steps)
+        if isinstance(config.get('step'), str) or step.get('step') or 'include' in step:
+            return []
+    errors = []
+    if 'agent' not in step and not (nested and step.get('action')):
+        errors.append(f"{label} missing 'agent' field")
+    # Without an action the agent gets the output of the step before
+    if 'action' not in step and not (form or nested):
+        errors.append(f"{label} missing 'action' field")
+    return errors
+
+
 def validate_yaml_structure(yaml_content: str) -> Tuple[bool, List[str]]:
     """
     Validate YAML structure for PraisonAI recipe requirements.
@@ -100,6 +161,9 @@ def validate_yaml_structure(yaml_content: str) -> Tuple[bool, List[str]]:
         data = yaml.safe_load(yaml_content)
         if not data:
             errors.append("YAML is empty")
+            return False, errors
+        if not isinstance(data, dict):
+            errors.append("YAML must be a dictionary")
             return False, errors
         
         # Check for required sections
@@ -131,36 +195,10 @@ def validate_yaml_structure(yaml_content: str) -> Tuple[bool, List[str]]:
             errors.append("'steps' must be a list")
         else:
             # Validate each step
-            for i, step in enumerate(data['steps']):
-                if not isinstance(step, dict):
-                    errors.append(f"Step {i+1} must be a dictionary")
-                    continue
-                if 'parallel' in step and 'route' not in step:
-                    label = f"Step {i+1}"
-                    branches = step['parallel']
-                    # The workflow parser reads 'roles' only without 'agents'
-                    agents = data.get('agents') or data.get('roles')
-                    if not isinstance(branches, list) or not branches:
-                        errors.append(f"{label} 'parallel' must be a nonempty list")
-                    else:
-                        for number, branch in enumerate(branches, 1):
-                            agent = branch.get('agent') if isinstance(branch, dict) else None
-                            if not isinstance(agent, str) or not isinstance(agents, dict) or agent not in agents:
-                                errors.append(f"{label} parallel branch {number} must name a defined agent")
-                            elif {'route', 'parallel', 'loop', 'repeat', 'include', 'if'} & {*branch}:
-                                errors.append(f"{label} parallel branch {number} must be a plain step")
-                    if step.get('context', 'full') not in ('full', 'truncate', 'summarize'):
-                        errors.append(f"{label} has an invalid parallel 'context'")
-                    if step.get('on_failure', 'partial_ok') not in ('partial_ok', 'fail_fast', 'fail_all'):
-                        errors.append(f"{label} has an invalid parallel 'on_failure'")
-                    continue
-                loop = step['loop'] if isinstance(step.get('loop'), dict) else {}
-                if any(k in step for k in ('route', 'include', 'if')) or (loop and {'step', 'steps'} & {*step, *loop}):
-                    continue  # holds its steps, or names its agents, inside
-                if 'agent' not in step:
-                    errors.append(f"Step {i+1} missing 'agent' field")
-                if 'action' not in step:
-                    errors.append(f"Step {i+1} missing 'action' field")
+            # The workflow parser reads 'roles' only without 'agents'
+            agents = data.get('agents') or data.get('roles')
+            for i, step in enumerate(data['steps'], 1):
+                errors += _step_errors(step, f"Step {i}", agents)
         
         return len(errors) == 0, errors
         

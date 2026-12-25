@@ -387,3 +387,86 @@ def test_process_and_manager_are_restored(tmp_path, monkeypatch):
     applied, written = _apply(tmp_path, monkeypatch, yaml.dump({**TWO, "process": "hierarchical", "manager_llm": "m"}), yaml.dump(TWO))
     assert applied is True
     assert (yaml.safe_load(written)["process"], yaml.safe_load(written)["manager_llm"]) == ("hierarchical", "m")
+
+
+LOOP = {"over": "items"}
+ROLE_TASKS = {"roles": {"a": {**A, **TASK}, "b": B}}
+
+
+@pytest.mark.parametrize("before, after", [
+    (ROLE_TASKS, {**ROLE_TASKS, "steps": []}),
+    (ROLE_TASKS, {**ROLE_TASKS, "steps": [STEP_B]}),
+    ({**TWO, "steps": [{"include": "x"}, {"include": "y"}]}, {**TWO, "steps": [{"include": "x"}, {"include": "x"}]}),
+    ({**TWO, "includes": ["x", "y"]}, {**TWO, "includes": ["x", {"recipe": "x"}]}),
+    (_recipe(ROUTE), _recipe({"route": {"technical": ["a", "b"], "other": "c"}})),
+    (_recipe({"if": {"condition": "1", "then": [STEP_A]}}),
+     _recipe({"if": {"condition": "1", "then": [{"agent": "a", "description": "x"}]}})),
+    (_recipe({"loop": LOOP, "steps": [STEP_A]}), _recipe({"loop": LOOP, "steps": [{"agent": "a", "description": "x"}]})),
+    (_recipe({"loop": LOOP, "steps": [STEP_A, STEP_B]}), _recipe(STEP_A, STEP_B)),
+    (_recipe({"if": {"condition": "1", "then": [STEP_A], "else": [STEP_B]}}),
+     _recipe({"if": {"condition": "1", "then": [STEP_A, STEP_B]}})),
+    (_recipe({"repeat": {"until": "ok"}, **STEP_A}), _recipe(STEP_A)),
+    (_recipe({"loop": LOOP, "steps": [STEP_A, STEP_B]}), _recipe({"loop": LOOP, **STEP_A, "steps": [STEP_B]})),
+    (_recipe(STEP_A, STEP_B), _recipe(STEP_A, {**STEP_A, "steps": [STEP_B]})),
+    ({**TWO, "topic": "t"}, {**TWO, "topic": None}),
+    ({**TWO, "variables": {"x": 1}}, {**TWO, "variables": {"x": None}}),
+    ({**TWO, "process": "workflow"}, TWO),
+], ids=["role-tasks-hidden-by-empty-steps", "role-tasks-hidden-by-steps", "include-duplicated", "includes-duplicated",
+        "route-renamed", "description-in-then", "description-in-a-loop", "loop-removed", "else-merged",
+        "repeat-removed", "agent-beside-loop-steps", "steps-beside-an-agent", "emptied-text", "emptied-variable", "process"])
+def test_work_that_would_no_longer_run_keeps_the_recipe(tmp_path, monkeypatch, before, after):
+    original = yaml.dump(before)
+    applied, written = _apply(tmp_path, monkeypatch, original, yaml.dump(after))
+    assert (applied, written) == (False, original)
+
+
+@pytest.mark.parametrize("before, after", [
+    ([GROUP], [STEP_A, STEP_B, STEP_C]),
+    ([{"loop": {**LOOP, "step": "a"}}], [{"loop": LOOP, "agent": "a"}]),
+    ([{"loop": {**LOOP, "step": "a"}}], [{"loop": LOOP, "step": {"agent": "a"}}]),
+    ([{"loop": LOOP, **STEP_B, "steps": [STEP_A]}], [{"loop": LOOP, "steps": [STEP_A]}]),
+    ([STEP_A], [STEP_A, {"if": {"condition": "1", "then": [{"agent": "b"}]}}]),
+    ([STEP_A], [STEP_A, {"loop": LOOP, "include": "other"}]),
+    ([STEP_A], [STEP_A, {"repeat": {"until": "ok"}, "agent": "b"}]),
+], ids=["ungrouped", "loop-agent", "loop-step", "ignored-agent-removed", "then-without-action",
+        "loop-include", "repeat"])
+def test_the_same_work_in_another_form_is_applied(tmp_path, monkeypatch, before, after):
+    applied, written = _apply(tmp_path, monkeypatch, yaml.dump(_recipe(*before)), yaml.dump(_recipe(*after)))
+    assert applied is True
+    assert yaml.safe_load(written)["steps"] == after
+
+
+@pytest.mark.parametrize("step", [
+    {"route": None}, {"include": None}, {"include": {"input": "x"}}, {"if": None}, {"loop": None, **STEP_A},
+    {"if": {"condition": "1", "then": [STEP_A], "else": None}},
+    {"if": {"condition": "1", "then": []}},
+    {"repeat": {"steps": [STEP_A]}},
+    {"loop": LOOP, "steps": [{**GROUP, "context": "unknown"}]},
+    {"if": {"condition": "1", "then": [{"loop": LOOP}]}},
+    {"if": {"condition": "1", "then": ["a"]}},
+], ids=["route", "include", "include-without-name", "if", "loop", "else", "then", "repeat",
+        "group-in-a-loop", "loop-in-then", "name-in-then"])
+def test_a_new_step_that_cannot_run_keeps_the_recipe(tmp_path, monkeypatch, caplog, step):
+    original = yaml.dump(_recipe(STEP_A))
+    applied, written = _apply(tmp_path, monkeypatch, original, yaml.dump(_recipe(STEP_A, step)))
+    assert (applied, written) == (False, original)
+    assert "Step 2" in caplog.text
+
+
+def test_a_recipe_that_is_a_number_takes_a_complete_answer(tmp_path, monkeypatch):
+    assert _apply(tmp_path, monkeypatch, "42", yaml.dump(TWO))[0] is True
+
+
+def test_an_edit_made_during_the_optimization_is_kept(tmp_path, monkeypatch, caplog):
+    recipe = tmp_path / "agents.yaml"
+    recipe.write_text(yaml.dump(TWO))
+    optimizer = RecipeOptimizer()
+
+    def complete(*args, **kwargs):
+        recipe.write_text("# edited by hand")
+        return yaml.dump(TWO)
+
+    monkeypatch.setattr(optimizer, "_complete", complete)
+    assert optimizer.apply_improvements(tmp_path, ["x"]) is False
+    assert recipe.read_text() == "# edited by hand"
+    assert "was not changed" in caplog.text

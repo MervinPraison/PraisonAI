@@ -634,7 +634,9 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
             # Validate YAML: a refusal is valid YAML too, but not a recipe
             import yaml
             data = yaml.safe_load(yaml_content)
-            if not isinstance(data, dict) or not data.get("agents") or not isinstance(data["agents"], (dict, list)):
+            agents = (data.get("agents") or data.get("roles")) if isinstance(data, dict) else None
+            agents = list(agents.values()) if isinstance(agents, dict) else agents
+            if not agents or not isinstance(agents, list) or not all(isinstance(a, dict) for a in agents):
                 raise ValueError("the answer is not a recipe")
 
             return yaml_content

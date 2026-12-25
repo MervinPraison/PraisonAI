@@ -37,39 +37,77 @@ from praisonai_code.cli.features.yaml_utils import validate_yaml_structure
 logger = logging.getLogger(__name__)
 
 
-def _work_in(steps: Any, owner: Any = None) -> Iterator[Tuple[str, Any]]:
-    """Every step in ``steps`` at any depth and what it holds, alone and with its agent.
+def _one_step(step: Dict[str, Any], owner: Any, described: bool) -> Iterator[Tuple[str, Any]]:
+    """What a step for one agent holds, alone and with its agent."""
+    name = step.get("agent")  # a job step defines its agent here, as a mapping
+    for agent in dict.fromkeys((None, name if isinstance(name, str) else owner)):
+        yield "step", agent
+        if step.get("action") or (described and step.get("description")):
+            yield "action", agent
+        if step.get("expected_output"):
+            yield "expected output", agent
 
-    Looks where ``YAMLWorkflowParser`` looks. A mapping is a route or the tasks of ``owner``.
+
+def _work_in(steps: Any, owner: Any = None, described: bool = False) -> Iterator[Tuple[str, Any]]:
+    """The work that ``YAMLWorkflowParser`` runs for ``steps``, at any depth.
+
+    Looks at the keys in the order of its ``_parse_single_step``, which ignores the other keys.
+    ``described``: the parser takes 'description' for the action here. It does so only for the
+    steps of the recipe itself, their parallel branches and the tasks of roles.
     """
-    for step in steps.values() if isinstance(steps, dict) else steps if isinstance(steps, list) else ():
-        if isinstance(step, list):  # a route to several agents
-            yield from _work_in(step)
-            continue
+    for step in steps if isinstance(steps, list) else ():
         if not isinstance(step, dict):  # only the agent's name
             step = {"agent": step}
-        name = step.get("agent")  # a job step defines its agent here, as a mapping
-        for agent in dict.fromkeys((None, name if isinstance(name, str) else owner)):
-            yield "step", agent
-            if step.get("action") or step.get("description"):
-                yield "action", agent
-            for part in ("expected_output", "include"):
-                if step.get(part):
-                    yield part, agent
-        yield from _work_in(step.get("route"))
-        for key in ("parallel", "steps", "step", "loop", "repeat", "if", "then", "else"):
-            inner = step.get(key)
-            alone = isinstance(inner, dict) or (key == "step" and isinstance(inner, str))
-            yield from _work_in([inner] if alone else inner)
+        form = next((key for key in ("route", "parallel", "loop", "repeat", "include", "if") if key in step), None)
+        config = step.get(form)
+        inside = config if isinstance(config, dict) else {}
+        if form == "route":
+            for name, agents in inside.items():
+                yield f"route '{name}'", None
+                yield from _work_in(agents if isinstance(agents, list) else [agents])
+        elif form == "parallel":  # only a frame: its branches may also become plain steps
+            yield from _work_in(config, owner, described)
+        elif form == "include":
+            yield f"include '{inside.get('recipe') if inside else config}'", None
+        elif form == "if":
+            yield "if", None
+            yield from _work_in(inside.get("then"))
+            if inside.get("else"):
+                yield "else", None
+                yield from _work_in(inside["else"])
+        elif form:
+            yield form, None  # a loop or a repeat
+            steps_inside = (form == "loop" and step.get("steps")) or inside.get("steps")
+            chosen = inside.get("step") if isinstance(inside.get("step"), str) else step.get("step")
+            if steps_inside and not (form == "repeat" and step.get("agent")):
+                yield from _work_in(steps_inside)
+            elif form == "loop" and chosen:
+                yield from _work_in([chosen])
+            elif form == "loop" and "include" in step and not step.get("agent"):
+                yield from _work_in([{"include": step["include"]}])
+            else:
+                yield from _one_step(step, owner, described)
+        else:
+            yield from _one_step(step, owner, described)
 
 
-def _work_of(recipe: Dict[str, Any]) -> Counter:
-    """Count the work of a recipe: its steps, its tasks and the tasks inside its roles."""
-    work = Counter([*_work_in(recipe.get("steps")), *_work_in(recipe.get("tasks"))])
-    for key in ("agents", "roles"):
+def _runs_role_tasks(recipe: Dict[str, Any]) -> bool:
+    """The tasks inside the roles run only in a recipe without 'agents' and 'steps'."""
+    return "agents" not in recipe and "steps" not in recipe
+
+
+def _work_of(recipe: Dict[str, Any], role_tasks: bool = True) -> Counter:
+    """Count the work of a recipe: its steps, includes and tasks, and the tasks inside its roles."""
+    def listed(tasks):
+        return list(tasks.values()) if isinstance(tasks, dict) else tasks
+
+    includes = recipe.get("includes")
+    work = Counter([*_work_in(recipe.get("steps"), None, True), *_work_in(listed(recipe.get("tasks")), None, True),
+                    *_work_in([{"include": i} for i in includes] if isinstance(includes, list) else None)])
+    for key in ("agents", "roles") if role_tasks else ("agents",):
         for name, config in recipe[key].items() if isinstance(recipe.get(key), dict) else ():
             if isinstance(config, dict):
-                work.update(_work_in(config.get("tasks"), name))
+                work.update(_work_in(listed(config.get("tasks")), name, True))
     return work
 
 
@@ -720,30 +758,31 @@ IMPORTANT: The AFTER value must be the EXACT text to use in the YAML file.
 
         # A recipe may already miss something the checklist wants; only a new fault counts.
         # Steps may move, so a fault is known by its text without the step number.
-        number = re.compile(r"^Step \d+( parallel branch \d+)?")
+        number = re.compile(r"^Step \d+( (parallel branch|step) \d+)*")
         known = Counter(number.sub("", e) for e in self._validate_yaml_structure(current_yaml)[1] if old)
         problems = []
         for error in self._validate_yaml_structure(new_yaml)[1]:
             text = number.sub("", error)
-            if not known[text]:
+            if known[text] <= 0:
                 problems.append(error)
             known[text] -= 1
         for key, before in old.items():
             after = new.get(key)
-            if not before or key in ("process", "manager_llm"):  # apply_improvements restores these two
-                continue
-            if key not in new or (isinstance(before, (dict, list)) and type(after) is not type(before)):
+            if not before or key == "manager_llm" or (key, before) == ("process", "hierarchical"):
+                continue  # apply_improvements restores these two
+            if after is None or after == "" or (isinstance(before, (dict, list)) and type(after) is not type(before)):
                 problems.append(f"'{key}' is missing or has another shape")
             elif isinstance(before, dict):
-                lost = [str(name) for name in before if name not in after]
+                lost = [str(name) for name, value in before.items()
+                        if name not in after or (after[name] is None and value is not None)]
                 if lost:
                     problems.append(f"'{key}' lost {', '.join(lost)}")
             elif isinstance(before, list) and key not in ("steps", "tasks") and len(after) < len(before):
                 problems.append(f"'{key}' has {len(after)} entries, it had {len(before)}")
         # Steps may be grouped or moved, so they are counted at any depth, with what they hold.
-        had, has = _work_of(old), _work_of(new)
+        had, has = _work_of(old), _work_of(new, _runs_role_tasks(new) or not _runs_role_tasks(old))
         ghosts = _undefined(old, had)  # their steps cannot run: giving them to a defined agent is a repair
-        problems += [f"lost {n} {part}(s)" + (f" of '{agent}'" if agent else "")
+        problems += [f"lost {part}" + (f" of '{agent}'" if agent else "") + (f" ({n} times)" if n > 1 else "")
                      for (part, agent), n in (had - has).items() if agent not in ghosts]
         problems += [f"'{agent}' is not a defined agent"
                      for agent in _undefined(new, has) if agent not in ghosts]
@@ -839,6 +878,10 @@ Output the complete, updated agents.yaml file now:
             problems = self._problems_in_answer(current_yaml, new_yaml)
             if problems:
                 logger.warning(f"{agents_yaml_path} was not changed: {'; '.join(problems)}")
+                return False
+
+            if read_text(agents_yaml_path) != current_yaml:
+                logger.warning(f"{agents_yaml_path} was not changed: it was edited during the optimization")
                 return False
 
             # Ensure hierarchical process is preserved
