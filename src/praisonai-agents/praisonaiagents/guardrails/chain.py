@@ -48,12 +48,16 @@ class GuardrailChain:
         ``TaskOutput`` (or plain string) and expects a ``(success, result)``
         tuple. Takes exactly one positional parameter so it passes the Agent's
         guardrail signature validation. On success the original ``task_output``
-        is passed through so the downstream pipeline keeps its object; on failure
-        the error message is returned (fail-closed by default).
+        is passed through so the downstream pipeline keeps its object, unless a
+        guardrail rewrote the text (e.g. redaction), in which case the rewritten
+        string is returned; on failure the error message is returned
+        (fail-closed by default).
         """
         raw_text = task_output if isinstance(task_output, str) else getattr(task_output, "raw", str(task_output))
         is_valid, result = self.validate_output(raw_text)
         if is_valid:
+            if isinstance(result, str) and result != raw_text:
+                return True, result
             return True, task_output
         return False, result
 

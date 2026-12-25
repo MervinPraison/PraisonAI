@@ -266,6 +266,23 @@ class TestIgnoreMatcher:
         assert priv.should_ignore("/workspace/private/report.txt") is True
         assert priv.should_ignore("/workspace/privatex/report.txt") is False
 
+    def test_leading_slash_anchors_pattern_to_root(self):
+        """gitignore-style "/name" rules match only at the root."""
+        from praisonaiagents.knowledge.indexing import IgnoreMatcher
+
+        matcher = IgnoreMatcher(patterns=["/build", "/secrets.txt", "/dist/"])
+        assert matcher.should_ignore("build/out.txt") is True
+        assert matcher.should_ignore("build") is True
+        assert matcher.should_ignore("secrets.txt") is True
+        assert matcher.should_ignore("dist/app.js") is True
+        assert matcher.should_ignore("src/build/out.txt") is False
+        assert matcher.should_ignore("src/secrets.txt") is False
+        assert matcher.should_ignore("buildx/out.txt") is False
+
+        negated = IgnoreMatcher(patterns=["*.txt", "!/keep.txt"])
+        assert negated.should_ignore("keep.txt") is False
+        assert negated.should_ignore("docs/keep.txt") is True
+
     def test_recursive_patterns_keep_relative_paths_anchored(self):
         from praisonaiagents.knowledge.indexing import IgnoreMatcher
 

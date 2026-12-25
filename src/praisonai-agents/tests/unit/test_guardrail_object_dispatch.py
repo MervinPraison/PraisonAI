@@ -72,6 +72,23 @@ class TestGuardrailObjectAccepted:
         assert a._check_tool_policy_and_guardrails("ls", {"p": "/"}) == (None, {"p": "/"})
 
 
+class TestOutputRewriteIsKept:
+    def test_single_object_rewrite_reaches_the_response(self):
+        a = _agent(UpperCaser())
+        assert a._validate_with_guardrail("hello") == (True, "HELLO", None)
+
+    def test_chained_rewrite_reaches_the_response(self):
+        a = _agent([ProfanityFilter(), UpperCaser()])
+        assert a._validate_with_guardrail("hello") == (True, "HELLO", None)
+
+    def test_unchanged_output_keeps_the_task_output_object(self):
+        from praisonaiagents.main import TaskOutput
+
+        out = TaskOutput(description="d", raw="hello", agent="T")
+        assert GuardrailChain([ProfanityFilter()])(out) == (True, out)
+        assert GuardrailChain([UpperCaser()])(out) == (True, "HELLO")
+
+
 class TestUnsupportedGuardrailRaises:
     @pytest.mark.parametrize(
         "value",
