@@ -849,6 +849,7 @@ def process_stream_chunks(chunks):
         completion_tokens = 0
         prompt_tokens = 0
         cached_tokens = 0
+        reasoning_tokens = 0
         reported_cost = None
         
         content_list = []
@@ -869,6 +870,8 @@ def process_stream_chunks(chunks):
                 prompt_tokens = getattr(chunk_usage, "prompt_tokens", 0) or prompt_tokens
                 details = getattr(chunk_usage, "prompt_tokens_details", None)
                 cached_tokens = getattr(details, "cached_tokens", 0) or cached_tokens
+                completion_details = getattr(chunk_usage, "completion_tokens_details", None)
+                reasoning_tokens = getattr(completion_details, "reasoning_tokens", 0) or reasoning_tokens
                 chunk_cost = getattr(chunk_usage, "cost", None)
                 if isinstance(chunk_cost, (int, float)):
                     reported_cost = chunk_cost
@@ -939,7 +942,7 @@ def process_stream_chunks(chunks):
             completion_tokens=completion_tokens,
             prompt_tokens=prompt_tokens,
             total_tokens=completion_tokens + prompt_tokens,
-            completion_tokens_details=CompletionTokensDetails(),
+            completion_tokens_details=CompletionTokensDetails(reasoning_tokens=reasoning_tokens),
             prompt_tokens_details=PromptTokensDetails(cached_tokens=cached_tokens),
             cost=reported_cost,
         )
