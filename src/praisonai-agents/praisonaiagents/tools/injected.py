@@ -90,6 +90,20 @@ def get_current_state() -> Optional[AgentState]:
     return _current_state.get()
 
 
+def current_conversation_id() -> str:
+    """Id of the conversation this code runs in, or ``""``.
+
+    The chat a host is answering, else what the agent whose tool is running sees.
+    """
+    from ..session.context import get_session_context
+    session_id = get_session_context().session_id
+    if session_id:
+        return session_id
+    state = get_current_state()
+    session_id = getattr(state, "session_id", None)
+    return session_id if session_id and session_id != "default" else ""
+
+
 def set_current_state(state: Optional[AgentState]) -> None:
     """Set the current injection state."""
     _current_state.set(state)

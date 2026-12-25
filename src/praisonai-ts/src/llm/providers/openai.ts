@@ -13,10 +13,13 @@ import {
   warnUnverifiedStreamFallback,
 } from '../openai-service';
 import { isSchemaObject, jsonSchemaOf } from '../../schema/to-json-schema';
+import { unwrappedText, withObjectRoot } from '../../schema/object-root';
 import { BaseProvider } from './base';
 import { toOpenAIContent } from './image-parts';
 import { checkModelRequest } from '../../model-harness/guard';
-import { readObject, readStreamChunk, spokenText, untilFinished } from '../answer-outcome';
+import { spokenText } from '../answer-outcome';
+import { fitsStrictMode } from './schema-rules';
+import { openaiUsage } from './usage';
 import { OpenAIFetchClient, type ChatClient } from '../openai-fetch';
 import { createChat } from '../chat-request';
 import { ToolCallCollector } from '../tool-call-collector';
@@ -31,7 +34,6 @@ import type {
   GenerateObjectResult,
   Message,
   ToolDefinition,
-  ModelSettings,
 } from './types';
 
 export class OpenAIProvider extends BaseProvider {
@@ -54,37 +56,7 @@ export class OpenAIProvider extends BaseProvider {
 
   async generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
     return this.withRetry(async () => {
-      const tools = options.tools ? this.formatTools(options.tools) : undefined;
-      const hasCustomSampling =
-        options.topP !== undefined ||
-        options.frequencyPenalty !== undefined ||
-        options.presencePenalty !== undefined;
-      const sampling = openaiSamplingParams(
-        this.modelId,
-        options.temperature ?? 0.7,
-        this.needsNoReasoning(tools),
-        hasCustomSampling,
-        this.client.baseURL
-      );
-      const tokenLimit = openaiTokenLimitParam(this.modelId, options.maxTokens ?? this.config.maxTokens);
-      const reasoningActive =
-        'max_completion_tokens' in openaiTokenLimitParam(this.modelId, 1) &&
-        (sampling.reasoning_effort as string | undefined) !== 'none';
-      const response = await createChat(this.client, this.withSettings({
-        model: this.modelId,
-        messages: this.formatMessages(options.messages),
-        ...sampling,
-        ...tokenLimit,
-        tools,
-        tool_choice: options.toolChoice as any,
-        ...(!reasoningActive
-          ? {
-              top_p: options.topP,
-              frequency_penalty: options.frequencyPenalty,
-              presence_penalty: options.presencePenalty,
-            }
-          : {}),
-      }, { seed: options.seed, reasoningEffort: options.reasoningEffort, stop: options.stop }), { signal: options.signal, maxRetries: 0 });
+      const response = await createChat(this.client, this.requestBody(options), { signal: options.signal, maxRetries: 0 });
 
       const choice = response.choices[0];
       const message = choice.message;
@@ -99,11 +71,7 @@ export class OpenAIProvider extends BaseProvider {
             arguments: tc.function.arguments,
           },
         })),
-        usage: {
-          promptTokens: response.usage?.prompt_tokens || 0,
-          completionTokens: response.usage?.completion_tokens || 0,
-          totalTokens: response.usage?.total_tokens || 0,
-        },
+        usage: openaiUsage(response.usage),
         finishReason: this.mapFinishReason(choice.finish_reason),
         raw: response,
       };
@@ -113,20 +81,12 @@ export class OpenAIProvider extends BaseProvider {
   async streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>> {
     const self = this;
     
-    return untilFinished<StreamChunk>({
+    return this.whole({
       async *[Symbol.asyncIterator]() {
         checkModelRequest(self.modelId);
-        const tools = options.tools ? self.formatTools(options.tools) : undefined;
         let stream: AsyncIterable<ChatCompletionChunk>;
         try {
-          ({ stream } = await openCountedStream(self.client, self.withSettings({
-            model: self.modelId,
-            messages: self.formatMessages(options.messages),
-            ...openaiSamplingParams(self.modelId, options.temperature ?? 0.7, self.needsNoReasoning(tools), false, self.client.baseURL),
-            ...openaiTokenLimitParam(self.modelId, options.maxTokens ?? self.config.maxTokens),
-            tools,
-            tool_choice: options.toolChoice as any,
-          }, options), { signal: options.signal, maxRetries: self.config.maxRetries }));
+          ({ stream } = await openCountedStream(self.client, self.requestBody(options), { signal: options.signal, maxRetries: self.config.maxRetries }));
         } catch (err) {
           if (!isUnverifiedStreamError(err)) throw err;
           await warnUnverifiedStreamFallback(self.modelId, self.unverifiedStreamWarned);
@@ -160,11 +120,7 @@ export class OpenAIProvider extends BaseProvider {
           
           const finishReason = chunk.choices[0]?.finish_reason;
           if (!usageSent && chunk.usage) {
-            latestUsage = {
-              promptTokens: chunk.usage.prompt_tokens,
-              completionTokens: chunk.usage.completion_tokens,
-              totalTokens: chunk.usage.total_tokens,
-            };
+            latestUsage = openaiUsage(chunk.usage);
           }
           const hasTerminalUsage = chunk.usage && (finishReason || chunk.choices.length === 0);
           const usage = !usageSent && hasTerminalUsage ? latestUsage : undefined;
@@ -184,50 +140,49 @@ export class OpenAIProvider extends BaseProvider {
         }
         if (!usageSent && latestUsage) yield { usage: latestUsage };
       },
-    }, readStreamChunk, options.signal);
+    }, options.signal);
   }
 
   async generateObject<T = any>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
+    const asked = jsonSchemaOf(options.schema);
+    const { schema, wrapped } = withObjectRoot(asked);
     return this.withRetry(async () => {
-      const response = await createChat(this.client, this.withSettings({
-        model: this.modelId,
-        messages: this.formatMessages(options.messages),
-        ...openaiSamplingParams(this.modelId, options.temperature ?? 0.7),
-        ...openaiTokenLimitParam(this.modelId, options.maxTokens ?? this.config.maxTokens),
+      const response = await createChat(this.client, {
+        ...this.requestBody(options),
         response_format: {
           type: 'json_schema',
-          json_schema: {
-            name: 'response',
-            schema: jsonSchemaOf(options.schema),
-            // Strict mode refuses optional fields and open objects, which a
-            // converted zod schema may have; your own JSON Schema stays strict.
-            strict: !isSchemaObject(options.schema),
-          },
+          json_schema: { name: 'response', schema, strict: !isSchemaObject(options.schema) && fitsStrictMode(asked) },
         },
-      }, options), { signal: options.signal, maxRetries: 0 });
+      }, { signal: options.signal, maxRetries: 0 });
 
-      const choice = response.choices[0];
-      const content = spokenText(choice.message) || (['length', 'content_filter'].includes(choice.finish_reason) ? '' : '{}');
-
+      const { message, finish_reason: reason } = response.choices[0];
+      const refused = message.refusal ? 'content_filter' : this.mapFinishReason(reason);
+      const answer = spokenText(message) || (refused === 'length' ? '' : '{}');
       return {
-        object: readObject<T>(content, choice.finish_reason === 'length'),
-        usage: {
-          promptTokens: response.usage?.prompt_tokens || 0,
-          completionTokens: response.usage?.completion_tokens || 0,
-          totalTokens: response.usage?.total_tokens || 0,
-        },
+        object: await this.objectIn<T>(wrapped ? unwrappedText(answer) : answer, refused, options.schema),
+        usage: openaiUsage(response.usage),
         raw: response,
       };
     }, options.maxRetries, options.signal);
   }
 
+  /** The same request for a whole answer, a streamed one and a structured one. */
+  private requestBody(options: GenerateTextOptions | GenerateObjectOptions): Record<string, any> {
+    const { tools: given, toolChoice } = options as GenerateTextOptions;
+    const tools = given && this.formatTools(given);
+    const { baseURL } = this.client;
+    return withOpenAISettings({
+      model: this.modelId,
+      messages: this.formatMessages(options.messages),
+      ...openaiSamplingParams(this.modelId, options.temperature, this.needsNoReasoning(tools), false, baseURL),
+      ...openaiTokenLimitParam(this.modelId, options.maxTokens ?? this.config.maxTokens),
+      ...(given ? { tools, tool_choice: toolChoice } : {}),
+    }, openaiSettings(this.modelId, options), isOpenAIHost(baseURL));
+  }
+
   /** Chat Completions takes tools with some models only when they do not reason; the Responses API always does. */
   private needsNoReasoning(tools?: unknown[]): boolean {
     return Boolean(tools?.length) && this.config.api !== 'responses';
-  }
-
-  private withSettings(params: Record<string, any>, settings: ModelSettings): Record<string, any> {
-    return withOpenAISettings(params, openaiSettings(this.modelId, settings), isOpenAIHost(this.client.baseURL));
   }
 
   protected formatMessages(messages: Message[]): ChatCompletionMessageParam[] {

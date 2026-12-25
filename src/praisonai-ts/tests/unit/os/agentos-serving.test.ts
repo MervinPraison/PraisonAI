@@ -85,7 +85,7 @@ describe('POST /api/chat/stream', () => {
     await serve({ agents: [newAgent()] });
     const events = frames(await (await post('/api/chat/stream', { message: 'x' })).text());
     expect(events).toHaveLength(1);
-    expect(events[0].error).toMatch('no such model');
+    expect(events[0].error).toBe('The model call failed: format error (status 400).');
     expect((await post('/api/chat/stream', {})).status).toBe(400);
     expect((await post('/api/chat/stream', { message: 'x', agent_name: 'nobody' })).status).toBe(404);
   });
@@ -134,7 +134,7 @@ describe('teams and flows', () => {
     for (const path of ['/api/teams/t/run', '/api/flows/f/run']) {
       const response = await post(path, { message: 'x' });
       expect([path, response.status]).toEqual([path, 500]);
-      expect((await response.json() as any).error).toMatch('broken');
+      expect((await response.json() as any).error).toBe('The model call failed: format error (status 400).');
     }
   });
 });
@@ -179,7 +179,7 @@ describe('the web server', () => {
     await serve({ agents: [newAgent({ llm: 'anthropic/claude-x', apiKey: 'plainkey1\nplainkey2' })] });
     for (const path of ['/api/chat', '/api/chat/stream']) {
       const text = await (await post(path, { message: 'x' })).text();
-      expect(text).toMatch('is an invalid header value');
+      expect(text).toMatch('The model call failed: auth.');
       expect(text).not.toMatch('plainkey');
     }
   });

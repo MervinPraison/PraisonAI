@@ -3,7 +3,6 @@ import { AgentTeam as SimpleAgentTeam } from './team';
 import { Agent as TaskAgent, TaskAgentTeam, TaskAgentConfig } from './types';
 import { Task } from './types';
 import { resolveModelInput } from './features/model-input';
-import type { ChatCompletionTool } from 'openai/resources/chat/completions';
 
 export interface ProxyAgentConfig extends Partial<SimpleAgentConfig>, Partial<Omit<TaskAgentConfig, 'llm'>> {
   task?: Task;

@@ -35,7 +35,7 @@ describe('forkAgent and memory', () => {
     await copy.chat('office');
     expect(systemOf(server.requests[1])).toContain('the office opens at nine');
     await copy.chat('more');
-    expect(copy.memory.size).toBe(3);
+    expect(copy.getMemory().size).toBe(3);
     expect(memory.size).toBe(3);
   });
 
