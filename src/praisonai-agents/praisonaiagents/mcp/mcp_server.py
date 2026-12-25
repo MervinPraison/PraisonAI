@@ -202,19 +202,9 @@ class ToolsMCPServer:
             docstring = inspect.getdoc(func)
             description = docstring.split('\n')[0] if docstring else tool_name
         
-        # Create wrapper that preserves signature
-        if asyncio.iscoroutinefunction(func):
-            @mcp.tool(name=tool_name, description=description)
-            async def tool_wrapper(**kwargs):
-                return await func(**kwargs)
-        else:
-            @mcp.tool(name=tool_name, description=description)
-            def tool_wrapper(**kwargs):
-                return func(**kwargs)
-        
-        # Copy signature for proper schema generation
-        tool_wrapper.__signature__ = inspect.signature(func)
-        tool_wrapper.__annotations__ = getattr(func, '__annotations__', {})
+        # Register the function itself: FastMCP reads the parameters from its
+        # signature at this moment, and awaits it when it is asynchronous.
+        mcp.add_tool(func, name=tool_name, description=description, structured_output=False)
     
     def run(self, transport: str = "stdio") -> None:
         """Run the MCP server.
