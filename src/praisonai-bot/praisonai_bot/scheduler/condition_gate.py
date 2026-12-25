@@ -215,12 +215,14 @@ class MonitorGate:
             retained = 0
             for chunk in read_output(stream):
                 room = cap - retained
+                exceeded = stop_on_limit and len(chunk) > room
+                if exceeded:
+                    output_exceeded.set()  # first, so that cut text is never reported without it
                 if room > 0:
                     chunks.append(chunk[:room])
                     retained += min(len(chunk), room)
                 # Once reported, it is a process left behind that writes: let it go on.
-                if len(chunk) > room and stop_on_limit and not reported.is_set():
-                    output_exceeded.set()
+                if exceeded and not reported.is_set():
                     kill_tree(proc)
                     break
 
