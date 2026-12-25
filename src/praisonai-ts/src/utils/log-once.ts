@@ -9,7 +9,8 @@ export function expectAbort(reason: unknown): void {
 }
 
 /**
- * Log an error that passes through several layers only at the first one that reports it.
+ * Log an error that passes through several layers only at the first one that reports it: its
+ * message, and the rest of it (stack, cause, status) at debug level. The caller has the error itself.
  * A run that `signal` stopped did not fail: that is one line, without the partial answer.
  */
 export async function logErrorOnce(message: string, error: unknown, signal?: AbortSignal): Promise<void> {
@@ -23,6 +24,9 @@ export async function logErrorOnce(message: string, error: unknown, signal?: Abo
     return Logger.info(code === 'TIME_LIMIT' ? limit! : 'The request was cancelled.');
   }
   // Providers repeat a wrong key in their answer, and logs are read by more people than have the key.
-  const { redactError, redactText } = await import('../observability/redact');
-  await Logger.error(`${message}: ${redactText(error instanceof Error ? error.message : String(error))}`, redactError(error));
+  const redact = await import('../observability/redact').catch(() => undefined);
+  // A page that lost its connection cannot load it either. It still has to be told why the request failed.
+  if (!redact) return Logger.error(message);
+  const { redactError, redactText } = redact;
+  await Logger.error(`${message}: ${redactText(error instanceof Error ? error.message : String(error))}`, Logger.detailed ? redactError(error) : undefined);
 }

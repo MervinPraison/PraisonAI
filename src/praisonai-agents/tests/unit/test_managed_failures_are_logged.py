@@ -5,38 +5,15 @@ the same fallback values come back, but a debug record with the traceback now
 says what went wrong.
 """
 
-import ast
 import logging
-from pathlib import Path
 
-import praisonaiagents.managed as managed_pkg
 from praisonaiagents.managed import _compute_bridge, _sandbox_adapter
 from praisonaiagents.managed.shared_compute import CAPABILITY_PROMPT, SharedCompute
+from tests.source_scan import silent_handlers
 
-MANAGED_DIR = Path(managed_pkg.__file__).parent
 
 # (file, function) pairs deliberately left as broad silent handlers. None.
 KEPT_SILENT = set()
-
-
-def _silent_broad_handlers():
-    found = set()
-    for path in sorted(MANAGED_DIR.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for func in ast.walk(tree):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for node in ast.walk(func):
-                if not (isinstance(node, ast.ExceptHandler) and len(node.body) == 1
-                        and isinstance(node.body[0], ast.Pass)):
-                    continue
-                t = node.type
-                names = ([t.id] if isinstance(t, ast.Name)
-                         else [e.id for e in t.elts if isinstance(e, ast.Name)]
-                         if isinstance(t, ast.Tuple) else [])
-                if t is None or {"Exception", "BaseException"} & set(names):
-                    found.add((path.relative_to(MANAGED_DIR).as_posix(), func.name))
-    return found
 
 
 def _debug_records_with_traceback(caplog, logger_name):
@@ -45,7 +22,7 @@ def _debug_records_with_traceback(caplog, logger_name):
 
 
 def test_only_deliberate_silent_handlers_remain():
-    assert _silent_broad_handlers() == KEPT_SILENT
+    assert {(file, function) for file, function, _ in silent_handlers("managed")} == KEPT_SILENT
 
 
 def test_entry_point_discovery_failure_is_logged_and_returns_empty(monkeypatch, caplog):

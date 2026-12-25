@@ -1,6 +1,6 @@
 /** Pinecone stores only vectors and metadata: a document's text has to survive the round trip. */
 import { createPineconeStore } from '../../../src/integrations/vector/pinecone';
-import { searchKnowledge } from '../../../src/agent/features/knowledge-input';
+import { searchKnowledge } from '../../../src/agent/features/knowledge-search';
 
 describe('PineconeVectorStore content', () => {
   let stored: any[];

@@ -249,6 +249,18 @@ _LAZY_COMMANDS: Dict[str, Tuple[str, str, str]] = {
     "up": (".commands.up", "app", "Start unified PraisonAI stack (Langfuse + Langflow)"),
 }
 
+# Commands that never build an agent skip loading the permission rules, which may
+# fetch a managed config. ``run`` loads them itself, with its flags on top.
+_SKIP_PERMISSION_RULES = frozenset({
+    "auth", "backends", "completion", "config", "models", "paths", "port",
+    "run", "traces", "uninstall", "upgrade", "usage", "version",
+})
+
+# Commands that call a model and read the ``.env`` of the working directory before
+# they look for a key (``None``: plain ``praisonai``). Commands left out read it
+# themselves or must not: ``gateway`` lets ``~/.praisonai/.env`` win over it.
+_PROJECT_ENV_COMMANDS = frozenset({None, "run", "chat", "code", "loop", "tracker", "eval"})
+
 # C9: Bot/channel commands implemented in ``praisonai_bot.cli.commands.*``.
 # Their ``_LAZY_COMMANDS`` entries point there; ``get_command()`` serves them only
 # when the bot package is installed; standalone ``praisonai-code`` hides them from ``--help``.
@@ -756,6 +768,7 @@ class LazyCommandGroup(TyperGroup):
         if agents_config:
             try:
                 from praisonaiagents import Agent
+                from .features._approval_bridge import attach_file_permissions
                 
                 for agent_data in agents_config:
                     if isinstance(agent_data, dict):
@@ -765,6 +778,7 @@ class LazyCommandGroup(TyperGroup):
                             instructions=agent_data.get('instructions', agent_data.get('goal', '')),
                             llm=agent_data.get('llm'),
                         )
+                        attach_file_permissions(agent, agent_data, config_data)
                         agents.append(agent)
                         console.print(f"[green]✓ Loaded agent: {agent.name}[/green]")
             except Exception as e:
@@ -907,6 +921,15 @@ def main_callback(
                 "Choose one of: langfuse, langextract."
             )
     
+    # Config ``permissions`` hold for every agent this command builds.
+    if ctx.invoked_subcommand not in _SKIP_PERMISSION_RULES:
+        from .features._approval_bridge import apply_user_permissions
+        apply_user_permissions(ctx=ctx)
+
+    if ctx.invoked_subcommand in _PROJECT_ENV_COMMANDS:
+        from .legacy.env_security import _load_env_once
+        _load_env_once()
+
     # Determine output mode
     if state.quiet:
         mode = OutputMode.QUIET

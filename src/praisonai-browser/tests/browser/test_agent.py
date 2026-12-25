@@ -437,8 +437,7 @@ class TestGpt6LunaVisionSupport:
         completion.assert_not_called()
         assert result["reason"] == "Vision not supported by model"
 
-    def test_check_api_key_valid_fallback_when_model_capabilities_missing_helpers(self):
-        """Backward-compat: check_api_key_valid works on older praisonaiagents installs."""
+    def test_check_api_key_valid_request_fits_the_model(self):
         import sys
         import types
         from praisonai_browser.diagnostics import check_api_key_valid, DiagnosticStatus
@@ -450,17 +449,9 @@ class TestGpt6LunaVisionSupport:
             msg = types.SimpleNamespace(content="ok")
             return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
 
-        # Simulate an older praisonaiagents.llm.model_capabilities without is_gpt6_luna_model
-        legacy_caps = types.ModuleType("praisonaiagents.llm.model_capabilities")
         fake_litellm = types.SimpleNamespace(completion=_fake_completion)
 
-        with patch.dict(
-            sys.modules,
-            {
-                "litellm": fake_litellm,
-                "praisonaiagents.llm.model_capabilities": legacy_caps,
-            },
-        ):
+        with patch.dict(sys.modules, {"litellm": fake_litellm}):
             res_4o = check_api_key_valid("gpt-4o")
             res_luna = check_api_key_valid("gpt-6-luna")
 

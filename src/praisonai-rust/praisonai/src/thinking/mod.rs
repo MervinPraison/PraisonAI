@@ -169,14 +169,7 @@ impl ThinkingBudget {
 
     /// Convert to HashMap for serialization.
     pub fn to_map(&self) -> HashMap<String, serde_json::Value> {
-        let mut map = HashMap::new();
-        map.insert("max_tokens".to_string(), serde_json::json!(self.max_tokens));
-        map.insert("max_time_seconds".to_string(), serde_json::json!(self.max_time_seconds));
-        map.insert("adaptive".to_string(), serde_json::json!(self.adaptive));
-        map.insert("level".to_string(), serde_json::json!(self.level));
-        map.insert("min_tokens".to_string(), serde_json::json!(self.min_tokens));
-        map.insert("complexity_multiplier".to_string(), serde_json::json!(self.complexity_multiplier));
-        map
+        crate::values::to_map(self)
     }
 }
 

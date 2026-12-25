@@ -20,6 +20,7 @@ it.each([
   ['max_iterations', 3, /"max_iterations".*Did you mean maxIterations\?/],
   ['guardrials', 'x', /"guardrials".*Did you mean guardrails\?/],
   ['max_tokens', 3, /"max_tokens".*llm: \{ model, maxTokens \}/],
+  ['prompt_caching', true, /"prompt_caching".*llm: \{ model, promptCaching \}/],
   ['messages', [], /"messages".*setHistory/],
   ['zzzzzz', 1, /"zzzzzz".*Options: .*instructions/],
   ['rules', 'Be polite', /rules has no effect.*instructions/],

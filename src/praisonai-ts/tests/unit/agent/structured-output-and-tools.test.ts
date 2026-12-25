@@ -41,7 +41,7 @@ describe('OpenAIService response_format and temperature', () => {
     expect(create.mock.calls[0][0]).not.toHaveProperty('response_format');
   });
 
-  it('omits default temperature for reasoning-family models, keeps it otherwise', async () => {
+  it('sends no temperature that nobody chose', async () => {
     const reasoning = new OpenAIService('gpt-5-nano');
     const classic = new OpenAIService('gpt-4o-mini');
     const a = capture();
@@ -53,7 +53,7 @@ describe('OpenAIService response_format and temperature', () => {
     await classic.generateChat([{ role: 'user', content: 'hi' }]);
 
     expect(a.create.mock.calls[0][0]).not.toHaveProperty('temperature');
-    expect(b.create.mock.calls[0][0].temperature).toBe(0.7);
+    expect(b.create.mock.calls[0][0]).not.toHaveProperty('temperature');
   });
 });
 

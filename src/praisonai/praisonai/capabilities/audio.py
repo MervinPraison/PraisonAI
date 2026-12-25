@@ -7,6 +7,8 @@ Provides audio transcription and text-to-speech functionality via LiteLLM.
 from dataclasses import dataclass, field
 from typing import Optional, Union, List, Any, BinaryIO, Dict
 
+from ._request import call_kwargs
+
 
 @dataclass
 class TranscriptionResult:
@@ -48,6 +50,20 @@ def _hint_options(model: str, language: Optional[str], temperature: Optional[flo
     if temperature is not None and not (is_gpt_transcribe and temperature == 0):
         options['temperature'] = temperature
     return options
+
+
+def _to_transcription(
+    response: Any, model: str, language: Optional[str], metadata: Optional[Dict[str, Any]]
+) -> TranscriptionResult:
+    return TranscriptionResult(
+        text=getattr(response, 'text', str(response)),
+        duration=getattr(response, 'duration', None),
+        language=getattr(response, 'language', language),
+        segments=getattr(response, 'segments', None),
+        words=getattr(response, 'words', None),
+        model=model,
+        metadata=metadata or {},
+    )
 
 
 def transcribe(
@@ -98,43 +114,23 @@ def transcribe(
         file_obj = open(audio, 'rb')
     
     try:
-        # Build kwargs for litellm
-        call_kwargs = {
-            'model': model,
-            'file': file_obj,
-            'timeout': timeout,
-        }
-        
-        call_kwargs.update(_hint_options(model, language, temperature))
-        if prompt:
-            call_kwargs['prompt'] = prompt
-        if response_format:
-            call_kwargs['response_format'] = response_format
-        if timestamp_granularities:
-            call_kwargs['timestamp_granularities'] = timestamp_granularities
-        if api_key:
-            call_kwargs['api_key'] = api_key
-        if api_base:
-            call_kwargs['api_base'] = api_base
-        
-        # Add any extra kwargs
-        call_kwargs.update(kwargs)
-        
-        # Add metadata for tracing
-        if metadata:
-            call_kwargs['metadata'] = metadata
-        
-        response = litellm.transcription(**call_kwargs)
-        
-        return TranscriptionResult(
-            text=getattr(response, 'text', str(response)),
-            duration=getattr(response, 'duration', None),
-            language=getattr(response, 'language', language),
-            segments=getattr(response, 'segments', None),
-            words=getattr(response, 'words', None),
-            model=model,
-            metadata=metadata or {},
-        )
+        response = litellm.transcription(**call_kwargs(
+            {
+                'model': model,
+                'file': file_obj,
+                'timeout': timeout,
+                **_hint_options(model, language, temperature),
+            },
+            {
+                'prompt': prompt,
+                'response_format': response_format,
+                'timestamp_granularities': timestamp_granularities,
+                'api_key': api_key,
+                'api_base': api_base,
+            },
+            kwargs, metadata,
+        ))
+        return _to_transcription(response, model, language, metadata)
     finally:
         # Close file if we opened it
         if isinstance(audio, str) and hasattr(file_obj, 'close'):
@@ -169,44 +165,61 @@ async def atranscribe(
         file_obj = await open_binary_file(audio, open)
     
     try:
-        # Build kwargs for litellm
-        call_kwargs = {
-            'model': model,
-            'file': file_obj,
-            'timeout': timeout,
-        }
-        
-        call_kwargs.update(_hint_options(model, language, temperature))
-        if prompt:
-            call_kwargs['prompt'] = prompt
-        if response_format:
-            call_kwargs['response_format'] = response_format
-        if timestamp_granularities:
-            call_kwargs['timestamp_granularities'] = timestamp_granularities
-        if api_key:
-            call_kwargs['api_key'] = api_key
-        if api_base:
-            call_kwargs['api_base'] = api_base
-        
-        call_kwargs.update(kwargs)
-        
-        if metadata:
-            call_kwargs['metadata'] = metadata
-        
-        response = await litellm.atranscription(**call_kwargs)
-        
-        return TranscriptionResult(
-            text=getattr(response, 'text', str(response)),
-            duration=getattr(response, 'duration', None),
-            language=getattr(response, 'language', language),
-            segments=getattr(response, 'segments', None),
-            words=getattr(response, 'words', None),
-            model=model,
-            metadata=metadata or {},
-        )
+        response = await litellm.atranscription(**call_kwargs(
+            {
+                'model': model,
+                'file': file_obj,
+                'timeout': timeout,
+                **_hint_options(model, language, temperature),
+            },
+            {
+                'prompt': prompt,
+                'response_format': response_format,
+                'timestamp_granularities': timestamp_granularities,
+                'api_key': api_key,
+                'api_base': api_base,
+            },
+            kwargs, metadata,
+        ))
+        return _to_transcription(response, model, language, metadata)
     finally:
         if isinstance(audio, str) and hasattr(file_obj, 'close'):
             file_obj.close()
+
+
+def _speech_kwargs(
+    text, model, voice, response_format, speed, timeout, api_key, api_base, metadata, extra
+) -> Dict[str, Any]:
+    from praisonaiagents.llm.speech import default_speech_model
+
+    return call_kwargs(
+        {
+            'model': model or default_speech_model(
+                extra.get("base_url") or api_base,
+                provider=extra.get("custom_llm_provider"),
+                compatible="tts-1",
+            ),
+            'input': text,
+            'voice': voice,
+            'response_format': response_format,
+            'speed': speed,
+            'timeout': timeout,
+        },
+        {'api_key': api_key, 'api_base': api_base},
+        extra,
+        dict(metadata or {}),  # LiteLLM adds to it
+    )
+
+
+def _to_speech(
+    response: Any, response_format: str, model: str, metadata: Optional[Dict[str, Any]]
+) -> SpeechResult:
+    return SpeechResult(
+        audio=response.content if hasattr(response, 'content') else bytes(response),
+        content_type=f"audio/{response_format}",
+        model=model,
+        metadata=metadata or {},
+    )
 
 
 def speech(
@@ -247,44 +260,13 @@ def speech(
         ...     f.write(result.audio)
     """
     import litellm
-    from praisonaiagents.llm.speech import default_speech_model, speech as _speech
+    from praisonaiagents.llm.speech import speech as _speech
 
-    model = model or default_speech_model(
-        kwargs.get("base_url") or api_base,
-        provider=kwargs.get("custom_llm_provider"),
-        compatible="tts-1",
+    options = _speech_kwargs(
+        text, model, voice, response_format, speed, timeout, api_key, api_base, metadata, kwargs
     )
-    
-    call_kwargs = {
-        'model': model,
-        'input': text,
-        'voice': voice,
-        'response_format': response_format,
-        'speed': speed,
-        'timeout': timeout,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = dict(metadata)  # LiteLLM adds to it
-    
-    response = _speech(litellm, **call_kwargs)
-    
-    # Get audio content
-    audio_content = response.content if hasattr(response, 'content') else bytes(response)
-    
-    return SpeechResult(
-        audio=audio_content,
-        content_type=f"audio/{response_format}",
-        model=model,
-        metadata=metadata or {},
-    )
+    response = _speech(litellm, **options)
+    return _to_speech(response, response_format, options['model'], metadata)
 
 
 async def aspeech(
@@ -305,40 +287,10 @@ async def aspeech(
     See speech() for full documentation.
     """
     import litellm
-    from praisonaiagents.llm.speech import aspeech as _aspeech, default_speech_model
+    from praisonaiagents.llm.speech import aspeech as _aspeech
 
-    model = model or default_speech_model(
-        kwargs.get("base_url") or api_base,
-        provider=kwargs.get("custom_llm_provider"),
-        compatible="tts-1",
+    options = _speech_kwargs(
+        text, model, voice, response_format, speed, timeout, api_key, api_base, metadata, kwargs
     )
-    
-    call_kwargs = {
-        'model': model,
-        'input': text,
-        'voice': voice,
-        'response_format': response_format,
-        'speed': speed,
-        'timeout': timeout,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = dict(metadata)  # LiteLLM adds to it
-    
-    response = await _aspeech(litellm, **call_kwargs)
-    
-    audio_content = response.content if hasattr(response, 'content') else bytes(response)
-    
-    return SpeechResult(
-        audio=audio_content,
-        content_type=f"audio/{response_format}",
-        model=model,
-        metadata=metadata or {},
-    )
+    response = await _aspeech(litellm, **options)
+    return _to_speech(response, response_format, options['model'], metadata)

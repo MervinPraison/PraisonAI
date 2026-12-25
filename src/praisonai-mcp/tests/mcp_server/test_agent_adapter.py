@@ -147,3 +147,45 @@ def test_serve_agents_rejects_unknown_transport():
 
     with pytest.raises(ValueError):
         serve_agents([FakeAgent("support")], transport="websocket")
+
+
+def _litellm_cut(agent, reason="timeout"):
+    """End a turn of the fake ``agent`` as the LiteLLM route does: reply with a notice and record it."""
+    from types import SimpleNamespace
+
+    from praisonaiagents.agent import chat_mixin
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+    turn = chat_mixin._enter_turn(agent, SimpleNamespace(timed_out=reason == "timeout"))
+    notice = _active_turn_cancel.get()[2]["notice"] = f"Task interrupted: {reason}"
+    chat_mixin._exit_turn(agent, turn)
+    return notice
+
+
+@pytest.mark.parametrize("way", ["achat", "chat", "start"])
+def test_a_cut_turn_is_an_error_and_no_part_of_the_history(way):
+    """LiteLLM replies with a notice when a limit or a cancel ends a turn; the native route raises."""
+    seen = []
+
+    class CutAgent:
+        name, chat_history = "support", []
+
+        def _turn(self, message):
+            seen.append(list(self.chat_history))
+            return _litellm_cut(self) if message == "slow" else "Task interrupted: timeout"
+
+    if way == "achat":
+        async def achat(self, message):
+            return self._turn(message)
+        CutAgent.achat = achat
+    else:
+        setattr(CutAgent, way, CutAgent._turn)
+
+    server = Server()
+    register_agents(server, [CutAgent()])
+    registry = server._tool_registry
+    with pytest.raises(InterruptedError):
+        _call(registry, "ask_support", message="slow", session_id="cut")
+    # The model's own answer may read like the notice.
+    assert _call(registry, "ask_support", message="go", session_id="cut")["structuredContent"]["status"] == "ok"
+    assert seen == [[], []]

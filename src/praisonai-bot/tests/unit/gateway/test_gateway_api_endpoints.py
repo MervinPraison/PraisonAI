@@ -15,6 +15,8 @@ REPO_ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai"))
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-agents"))
 
+import pytest
+
 from praisonaiagents.gateway import GatewayConfig, ApiConfig
 from praisonai_bot.gateway.api_endpoints import GatewayApiEndpoints, _extract_text
 
@@ -854,6 +856,18 @@ def test_session_reused_per_caller_key():
     assert "conv-42" in gw.created_sessions[0][1]
 
 
+def test_session_id_holds_no_part_of_the_bearer_token():
+    gw = _FakeGateway()
+    ep = GatewayApiEndpoints(gw)
+    body = {"model": "assistant", "messages": [{"role": "user", "content": "x"}]}
+    for token in ("shared-token-0123456789", "shared-token-0123456789", "shared-token-0123-other"):
+        asyncio.run(ep.openai_chat(_FakeReq(body, headers={"authorization": f"Bearer {token}"})))
+    first, again, other = (created[1] for created in gw.created_sessions)
+    # One session per token, also for tokens that start alike.
+    assert first == again != other
+    assert "shared" not in first
+
+
 def test_construct_gateway_with_api_flags():
     from praisonai_bot.gateway.server import WebSocketGateway
 
@@ -1379,3 +1393,60 @@ def test_background_idempotency_key_survives_run_eviction():
     assert gw._agent.calls == ep._responses_max * 2 + 1
     assert _body(second)["status"] == "completed"
     assert _body(second)["output_text"] == "echo:ping"
+
+
+class _CutAgent(_FakeAgent):
+    turns = 0
+
+    async def achat(self, content):
+        self.turns += 1
+        raise InterruptedError("Agent turn stopped: timeout")
+
+
+def _cut_gateway(gateway):
+    gateway._agent = _CutAgent()
+    return gateway, GatewayApiEndpoints(gateway)
+
+
+@pytest.mark.parametrize("gateway", [_FakeGateway, _StreamGateway])
+def test_a_cut_turn_ends_the_stream_with_an_error_frame(gateway):
+    _, ep = _cut_gateway(gateway())
+
+    async def run():
+        resp = await ep.openai_chat(_FakeReq({"messages": [{"role": "user", "content": "hi"}], "stream": True}))
+        return [part async for part in resp.body_iterator]
+
+    frames = asyncio.run(run())
+    error = json.loads(frames[-1][len("data: "):])["error"]
+    assert (error["code"], error["type"]) == ("timeout", "server_error")
+    assert not any('"finish_reason": "stop"' in frame for frame in frames)
+
+
+@pytest.mark.parametrize("route, body", [
+    ("openai_chat", {"messages": [{"role": "user", "content": "hi"}]}),
+    ("openai_responses", {"input": "hi"}),
+])
+def test_a_cut_turn_is_not_run_again_for_its_key(route, body):
+    gw, ep = _cut_gateway(_FakeGateway())
+
+    async def run():
+        return [await getattr(ep, route)(_FakeReq(body, {"idempotency-key": "k"})) for _ in range(2)]
+
+    first, again = asyncio.run(run())
+    assert first.status_code == again.status_code == 500
+    assert _body(first) == _body(again) and _body(first)["error"]["code"] == "timeout"
+    assert first.headers["x-should-retry"] == again.headers["x-should-retry"] == "false"
+    assert gw._agent.turns == 1
+
+
+def test_a_background_run_that_was_cancelled_is_not_reported_as_failed():
+    gw = _FakeGateway()
+    ep = GatewayApiEndpoints(gw)
+
+    async def cut(agent, content, on_complete=None, interrupt=None):
+        interrupt.request("user")
+        raise InterruptedError("Agent turn stopped: user")
+
+    gw._dispatch_agent_turn = cut
+    _submit, data = _run_background_flow(gw, ep, {"input": "ping", "background": True})
+    assert (ep._responses[data["id"]]["status"], ep._responses[data["id"]]["error"]) == ("cancelled", None)

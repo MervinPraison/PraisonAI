@@ -111,3 +111,36 @@ async def test_symlink_then_read_does_not_return_the_secret(tmp_path):
         assert result.error
     finally:
         await sandbox.stop()
+
+
+@pytest.mark.parametrize("command, blocked", [
+    ("git add . && git commit -m 'add file'", None),
+    ("ls /srv/address; git show dd34fa1", None),
+    ("dd if=/dev/zero of=x", "dd"),
+    ("cd /x\n/bin/dd if=a", "dd"),
+    ("echo $(dd if=a)|sudo dd", "dd"),
+    ("mkfs.ext4 /dev/x", "mkfs"),
+    ("cd /x;rm -rfv data", "rm -rf"),
+])
+@pytest.mark.parametrize("backend", ["shared", "docker"])
+def test_a_blocked_name_is_matched_as_a_word(command, blocked, backend):
+    from praisonai_sandbox._policy import screen_command
+    from praisonai_sandbox.docker import DockerSandbox
+
+    policy = SecurityPolicy(allow_subprocess=True)
+    check = screen_command if backend == "shared" else DockerSandbox()._validate_command_against_policy
+    expected = blocked and f"Blocked command pattern: {blocked}"
+    assert check(["bash", "-c", command], policy) == expected
+
+
+@pytest.mark.parametrize("entry, command, refused", [
+    ("pip", "pip3 install x", True),
+    ("pip", "pipeline x", False),
+    ("/dev/sd", "cat /dev/sda", True),
+    ("curl http", "curl https://example.com", True),
+    ("", "ls", False),
+])
+def test_other_blocked_entries(entry, command, refused):
+    from praisonai_sandbox._policy import blocked_command
+
+    assert bool(blocked_command(command, SecurityPolicy(blocked_commands=[entry]))) is refused

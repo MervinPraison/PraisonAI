@@ -242,6 +242,14 @@ def _clean_display_content(content: str, max_length: int = 20000) -> str:
     
     return content.strip()
 
+def _shown_task(task_description, prompt):
+    """The task text for the screen: a team task's own words, not its built prompt.
+
+    The built prompt also carries the recalled memory and earlier tasks' results.
+    Those go to the model, the debug log and the callbacks, not to the screen.
+    """
+    return _clean_display_content(task_description) if task_description else prompt
+
 def _sanitize_renderable(renderable, stream):
     """Replace unencodable decorative glyphs in a Rich renderable/str.
 
@@ -379,6 +387,7 @@ def display_interaction(message, response, markdown=True, generation_time=None, 
             metrics_line += f" · {model}"
         response_content = response + metrics_line
 
+    message = _shown_task(task_description, message)
     # Task is inline (less visual weight), Response keeps panel (it's the main content)
     # Format: 📝 Task message
     task_prefix = "[bold #FF9B9B]📝[/]"
@@ -640,6 +649,7 @@ async def adisplay_interaction(message, response, markdown=True, generation_time
         task_description=task_description,
         task_id=task_id
     )
+    message = _shown_task(task_description, message)
 
     # Rest of the display logic...
     if generation_time:

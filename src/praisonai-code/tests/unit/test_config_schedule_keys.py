@@ -8,6 +8,7 @@ def test_validate_accepts_schedule_store_keys():
         "schedules": {"job-a": {"name": "job-a"}},
         "scheduler": {"timezone": "UTC"},
         "job_state": {"job-a": {"cursor": 1}},
+        "migrated_schedules": ["job-a"],
     }
     messages = validate_config_data(data, source="test-config.yaml")
     assert messages == []

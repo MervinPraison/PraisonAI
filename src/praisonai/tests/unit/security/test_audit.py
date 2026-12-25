@@ -102,6 +102,24 @@ class TestAuditLogHook:
         assert "status" in logged
         assert len(logged) == 55
 
+    def test_the_error_of_a_tool_is_redacted_like_its_output(self, tmp_path):
+        from praisonai.security.audit import AuditLogHook
+        from praisonaiagents.hooks import AfterToolInput
+
+        key = "sk-proj-" + "a1B2" * 10
+        log_path = tmp_path / "audit.jsonl"
+        hook = AuditLogHook(log_path=str(log_path))
+        for error in (f"401 for key {key}", "login failed password=fixture-private-value", None):
+            hook.create_after_tool_hook()(AfterToolInput(
+                session_id="s", cwd=str(tmp_path), event_name="after_tool", timestamp="0",
+                agent_name="a", tool_name="tool", tool_input={}, execution_time_ms=1.0, tool_error=error))
+        hook.close()
+
+        first, second, third = (json.loads(line)["error"] for line in log_path.read_text().splitlines())
+        assert key not in first and first.startswith("401 for key ")
+        assert "fixture-private-value" not in second and second.startswith("login failed password=")
+        assert third is None
+
     @pytest.mark.parametrize("encoded", [False, True])
     def test_audit_formats_custom_redactor_result(self, tmp_path, encoded):
         from praisonai.security.audit import AuditLogHook

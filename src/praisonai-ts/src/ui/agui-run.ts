@@ -3,9 +3,9 @@ import { randomUUID } from 'crypto';
 import { completeToolRounds } from '../agent/features/conversation-window';
 import { isSdkAgent } from '../agent/fork';
 import type { Answerer } from '../agent/served-events';
-import { redactError, redactText } from '../observability/redact';
+import { redactError } from '../observability/redact';
 import { AgentSessions } from '../os/agent-sessions';
-import { errorText } from '../utils/web-server';
+import { errorText, toolErrorText } from '../utils/web-server';
 import { a2uiMessagesOf, A2UI_MIME_TYPE } from './a2ui';
 import { promptOf, type Part } from './parts';
 
@@ -81,7 +81,7 @@ export class AGUIRuns {
             break;
           }
           case 'tool_result': {
-            const content = event.ok ? event.output : redactText(event.output);
+            const content = event.ok ? event.output : toolErrorText(event);
             yield { type: 'TOOL_CALL_RESULT', messageId: randomUUID(), toolCallId: event.callId, content, role: 'tool' };
             const messages = a2uiMessagesOf(event.output);
             if (messages) {

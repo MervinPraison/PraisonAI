@@ -1035,3 +1035,49 @@ def test_wait_for_loses_nothing_on_an_older_python(loses):
             asyncio.run(main())
     else:
         assert asyncio.run(main()) == ("done", 1)
+
+
+@pytest.mark.parametrize("fails_with_left, counted", [(None, ["usage"]), (2, []), (1, ["usage"])])
+def test_a_stream_that_outlives_its_turn_is_counted_and_closed(monkeypatch, fails_with_left, counted):
+    """A caller such as the scheduler gives up on the turn, but still wants to know the cost."""
+    over, seen, logged = [], [], []
+    monkeypatch.setattr(turn_limit.logger, "debug", lambda *args, **kwargs: logged.append(args[0]))
+
+    class Stream:
+        chunks = [SimpleNamespace(usage=usage) for usage in (None, None, "usage", None)]
+
+        def __init__(self):
+            self.closed = asyncio.Event()
+            self.left = list(self.chunks)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if len(self.left) == fails_with_left:
+                raise ConnectionError
+            if not self.left:
+                raise StopAsyncIteration
+            return self.left.pop(0)
+
+        async def aclose(self):
+            self.closed.set()
+
+    def check():
+        if over:
+            raise InterruptedError
+
+    async def main():
+        stream = Stream()
+        limited = turn_limit.LimitedStream(check, stream, lambda reply: seen.append(reply.usage))
+        await limited.__anext__()
+        over.append(1)
+        with pytest.raises(InterruptedError):
+            await limited.__anext__()
+        await asyncio.wait_for(stream.closed.wait(), 10)
+        await asyncio.sleep(0)  # the reply is handed over right after
+        await asyncio.sleep(0)
+
+    asyncio.run(main())
+    assert seen == counted
+    assert logged == ["Reading an abandoned stream failed"] * (fails_with_left is not None)

@@ -8,13 +8,21 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const { after, before, test } = require('node:test');
 
-module.exports = ({ Agent, AgentTeam, tool }, { mockModel, toolCall, expectToolCalled, expectToolNotCalled }) => {
+/** `otherFormat` gives the package as the other module format has it. */
+module.exports = (praisonai, testing, otherFormat) => {
+  const { Agent, AgentTeam, tool, Logger, StructuredFormatter, getLogger } = praisonai;
+  const { mockModel, toolCall, expectToolCalled, expectToolNotCalled, allowModelRequests, noModelRequests } = testing;
+
   /** An OpenAI-compatible model: calls the tool it is offered once, otherwise repeats the question. */
   const server = http.createServer((req, res) => {
     let raw = '';
     req.on('data', (part) => { raw += part; });
     req.on('end', () => {
-      const { messages, tools, stream } = JSON.parse(raw);
+      const { model, messages, tools, stream } = JSON.parse(raw);
+      if (model === 'no-such-model') {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: { message: 'The model does not exist', type: 'invalid_request_error', code: 'model_not_found' } }));
+      }
       const last = messages[messages.length - 1];
       const call = tools && last.role !== 'tool'
         && [{ index: 0, id: 'c1', type: 'function', function: { name: tools[0].function.name, arguments: '{"city":"Paris"}' } }];
@@ -81,5 +89,84 @@ module.exports = ({ Agent, AgentTeam, tool }, { mockModel, toolCall, expectToolC
     assert.throws(() => expectToolCalled(model, 'weather', { city: 'Rome' }), /but not with/);
     assert.throws(() => expectToolNotCalled(model, 'weather'), /ran/);
     model.assertComplete();
+  });
+
+  test('a scripted answer that is no JSON fails as that of a real model does', async () => {
+    const output = { type: 'object', properties: { a: { type: 'number' } }, required: ['a'], additionalProperties: false };
+    for (const config of [{ llm: mockModel('Sorry, no.') }, {}]) {
+      await assert.rejects(agent(config).run('q', { output }), { name: 'ModelAnswerError', code: 'INVALID_OUTPUT' });
+    }
+  });
+
+  test('a blocked model request names the line that made it', async () => {
+    allowModelRequests(false);
+    try {
+      for (const llm of ['gpt-4o-mini', 'anthropic/claude-x', 'google/gemini-x']) {
+        for (const how of ['chat', 'start', 'run']) {
+          async function refund() { await agent({ llm })[how]('hi'); }
+          await assert.rejects(refund(), (error) => {
+            assert.equal(error.name, 'ModelRequestBlocked');
+            assert.match(error.callSite ?? 'no call site', /^async refund \(.*cases\.cjs:\d+:\d+\)$/, `${llm} ${how}`);
+            return true;
+          });
+        }
+      }
+    } finally {
+      allowModelRequests(true);
+    }
+  });
+
+  test('model requests are blocked in both module formats at once', async () => {
+    const other = new (await otherFormat()).Agent({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'test', baseURL, verbose: false });
+    await assert.rejects(noModelRequests(() => other.chat('hi')), { name: 'ModelRequestBlocked', callSite: /cases\.cjs/ });
+    assert.equal(await other.chat('hi'), 'heard: hi');
+  });
+
+  /** What `work` prints on stderr, a text for each call. */
+  const errorsOf = async (work) => {
+    const { error } = console;
+    const lines = [];
+    console.error = (line) => { lines.push(line); };
+    try {
+      await work();
+    } finally {
+      console.error = error;
+    }
+    return lines;
+  };
+
+  test('a log line names the code that logged', async () => {
+    Logger.setFormatter(new StructuredFormatter());
+    try {
+      function placeOrder() { return Logger.error('no stock'); }
+      function payOrder() { return getLogger('shop').error('no money'); }
+      const lines = (await errorsOf(async () => { await placeOrder(); await payOrder(); })).map((line) => JSON.parse(line));
+      assert.deepEqual(lines.map((line) => [line.module, line.function]), [['cases', 'placeOrder'], ['cases', 'payOrder']]);
+    } finally {
+      Logger.setFormatter(null);
+    }
+    assert.equal(getLogger().name, 'praisonaiagents.cases');
+    assert.equal(praisonai.getLogger().name, 'praisonaiagents.cases');
+  });
+
+  test('a failed model call prints one line, and its details at debug level', async () => {
+    const fail = () => agent({ llm: 'no-such-model' }).run('hi', { returnOutcome: true });
+    const lines = await errorsOf(fail);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^\[ERROR\] .*The model does not exist.*$/);
+    const { log } = console;
+    console.log = () => {};
+    Logger.setLevel('debug');
+    try {
+      assert.match((await errorsOf(fail)).join('\n'), /"stack"/);
+    } finally {
+      Logger.setLevel('info');
+      console.log = log;
+    }
+  });
+
+  test("'praisonai/index' is 'praisonai'", async () => {
+    assert.equal((await import('praisonai/index')).Agent, (await import('praisonai')).Agent);
+    assert.equal(require('praisonai/index').Agent, require('praisonai').Agent);
   });
 };

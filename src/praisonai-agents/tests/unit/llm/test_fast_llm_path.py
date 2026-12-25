@@ -1497,9 +1497,9 @@ class _RawServer:
     """A loopback HTTP(S) server for the threaded path that counts what it sees.
 
     ``plan(n)`` says what to do with the n-th request (from 1): ``"reply"`` with a
-    completion (keep-alive) or ``"hang"``: read it, never answer, and wait for the
-    client to close. ``handshake=False`` (TLS only) accepts TCP but never answers
-    the ClientHello. Every socket has a timeout so a broken client can't hang it.
+    completion (keep-alive), ``"late"``: the same after a moment, or ``"hang"``:
+    read it, never answer, and wait for the client to close. ``handshake=False``
+    (TLS only) accepts TCP but never answers the ClientHello. Every socket has a timeout so a broken client can't hang it.
     """
 
     def __init__(self, tls=None, plan=lambda n: "reply", handshake=True):
@@ -1573,9 +1573,12 @@ class _RawServer:
                     self.requests.append(body)
                     n = len(self.requests)
                     self.cond.notify_all()
-                if self.plan(n) == "hang":
+                plan = self.plan(n)
+                if plan == "hang":
                     self._drain(conn)
                     return
+                if plan == "late":
+                    time.sleep(0.05)
                 payload = json.dumps(completion(f"reply {n}")).encode()
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                              b"Content-Length: %d\r\n\r\n" % len(payload) + payload)
@@ -1835,6 +1838,31 @@ def test_sync_bridge_call_after_cancel_works_and_nothing_is_resent(threaded):
         assert asyncio.run(run()) == [(200, "reply 2"), (200, "reply 3")]
         assert server.requests == [b'{"n": 1}', b'{"n": 2}', b'{"n": 3}']
         assert server.count("connections") == 2  # the cancelled one, then one reused for 2 and 3
+    finally:
+        server.close()
+
+
+def test_sync_bridge_a_cancelled_call_leaves_no_error_for_the_next_one_on_its_thread(threaded):
+    """The worker thread of a cancelled call serves later calls, also on pooled connections."""
+    from concurrent.futures import ThreadPoolExecutor
+    native = threaded
+    server = _RawServer(tls=native.tls, plan=lambda n: "hang" if n % 2 == 0 else "late")
+    url = server.url + "/chat/completions"
+    pooled = f"https://localhost:{server.port}/v1/chat/completions"  # a connection of its own
+    last = 21  # whether a cancelled read ends in an error or in an end of file is a race: try ten
+
+    async def run():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+        for n in range(1, last + 1):
+            if n % 2 == 0:
+                await _cancel_hung_request(native, server, url, body=b'{"n": %d}' % n)
+            else:
+                assert (await native.asend("POST", pooled, {}, b'{"n": %d}' % n, (5, 5)))[0] == 200
+
+    try:
+        asyncio.run(run())
+        assert server.requests == [b'{"n": %d}' % n for n in range(1, last + 1)]
+        assert server.count("connections") == 1 + last // 2  # every good call used the same one
     finally:
         server.close()
 

@@ -13,9 +13,10 @@ use super::super::openai::{
     NO_SCHEMAS, NO_STREAMING, NO_TEMPERATURE,
 };
 use super::super::output::instruction;
+use super::super::reply::refused;
 use super::super::{LlmConfig, LlmRequest, Message, Role, ToolCall};
 use super::EXTRA;
-use crate::error::{LlmErrorKind, LlmFailure};
+use crate::error::LlmFailure;
 use crate::tools::ToolDefinition;
 
 pub(super) const FALLBACKS: &[Fallback] = &[
@@ -130,10 +131,7 @@ fn conversation(messages: &[Message]) -> Result<(String, Vec<Value>), LlmFailure
         input.extend(system.map(|text| json!({"role": "system", "content": text})));
     }
     if input.is_empty() {
-        return Err(LlmFailure::new(
-            LlmErrorKind::InvalidRequest,
-            "the conversation has no message with content",
-        ));
+        return Err(refused("the conversation has no message with content"));
     }
     Ok((system.join("\n\n"), input))
 }
@@ -269,6 +267,7 @@ mod tests {
     use super::super::super::{LlmEvent, LlmProvider, OutputSchema};
     use super::super::{OpenAiResponsesProvider, Responses};
     use super::*;
+    use crate::error::LlmErrorKind;
     use futures::StreamExt;
     use std::time::Duration;
     use LlmErrorKind::*;

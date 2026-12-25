@@ -6,10 +6,16 @@ Covers:
 - register/get/list/clear racing safely without KeyError or iteration errors
 """
 
+import sys
 import threading
 
 import pytest
 
+from praisonaiagents.knowledge.index import IndexRegistry, get_index_registry
+from praisonaiagents.knowledge.query_engine import (
+    QueryEngineRegistry,
+    get_query_engine_registry,
+)
 from praisonaiagents.knowledge.retrieval import (
     RetrieverRegistry,
     get_retriever_registry,
@@ -21,7 +27,9 @@ from praisonaiagents.knowledge.rerankers import (
 )
 
 
-@pytest.mark.parametrize("factory", [get_retriever_registry, get_reranker_registry])
+@pytest.mark.parametrize("factory", [
+    get_retriever_registry, get_reranker_registry, get_query_engine_registry, get_index_registry,
+])
 def test_singleton_identity_under_concurrent_construction(factory):
     """Simultaneous construction must return one shared instance."""
     start = threading.Barrier(16)
@@ -130,3 +138,54 @@ def test_get_returns_none_for_unknown_name():
 
     rr = get_reranker_registry()
     assert rr.get("missing") is None
+
+
+REGISTRIES = [
+    (RetrieverRegistry, "list_retrievers", "retriever"),
+    (RerankerRegistry, "list_rerankers", "reranker"),
+    (QueryEngineRegistry, "list_engines", "query engine"),
+    (IndexRegistry, "list_indices", "index"),
+]
+
+
+@pytest.mark.parametrize("cls, list_name, kind", REGISTRIES)
+def test_register_get_list_and_clear(monkeypatch, cls, list_name, kind):
+    """Each registry keeps its own entries and reports a failing factory in its own words."""
+    for other, _, _ in REGISTRIES[:3]:
+        monkeypatch.setattr(other, "_instance", None)
+    warnings = []
+    monkeypatch.setattr(sys.modules[cls.__module__].logger, "warning", warnings.append)
+    registry = cls()
+
+    registry.register("made", dict)
+    registry.register("broken", lambda: 1 / 0)
+    assert registry.get("made", top_k=3) == {"top_k": 3}
+    assert registry.get("broken") is None
+    assert registry.get("missing") is None
+    assert warnings == [f"Failed to initialize {kind} 'broken': division by zero"]
+    assert getattr(registry, list_name)() == ["made", "broken"]
+    for other, other_list, _ in REGISTRIES:
+        if other is not cls:
+            assert getattr(other(), other_list)() == []
+
+    registry.clear()
+    assert getattr(registry, list_name)() == []
+
+
+def test_only_the_index_registry_can_be_created_twice():
+    """IndexRegistry() is a new registry each time; default() is the shared one."""
+    assert IndexRegistry() is not IndexRegistry()
+    assert get_index_registry() is IndexRegistry.default()
+    assert "keyword" in get_index_registry().list_indices()
+    assert all(cls() is cls() for cls, _, _ in REGISTRIES[:3])
+
+
+def test_an_index_registry_subclass_may_take_arguments():
+    class Named(IndexRegistry):
+        def __init__(self, name):
+            super().__init__()
+            self.name = name
+
+    registry = Named("mine")
+    registry.register("made", dict)
+    assert (registry.name, registry.list_indices()) == ("mine", ["made"])

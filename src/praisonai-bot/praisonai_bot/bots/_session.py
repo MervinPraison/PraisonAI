@@ -25,7 +25,7 @@ import re
 import threading
 import time
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
@@ -62,6 +62,12 @@ _SHARED_AGENT_STATE_GUARD = threading.Lock()
 
 # Bound warm lookup metadata independently of configured overrides and pending writes.
 _MODEL_OVERRIDE_LOOKUP_LIMIT = 10_000
+
+# The reply to a message that arrives while the bot is draining for a restart.
+RESTART_NOTICE = "🔄 I'm restarting. Please send your message again in a minute."
+
+# A reply leaves just after its turn ends, so a drain waits this long after the last turn.
+_REPLY_GRACE_SECONDS = 1.0
 
 
 class _AgentTurnLock(asyncio.Lock):
@@ -371,6 +377,8 @@ class BotSessionManager:
         # Receiving channel/account name stamped by the gateway or BotOS so
         # per-turn ``SessionSource`` preserves account provenance (#7863).
         self._account: Optional[str] = None
+        # Tells two bots of one platform apart in the shared inbound journal.
+        self._bot_key = ""
         self._last_active: Dict[str, float] = {}
         self._last_reset: Dict[str, float] = {}  # Track last reset time per user
         # Issue #3804: per-session in-flight turn counter (storage_key -> depth).
@@ -444,6 +452,10 @@ class BotSessionManager:
         # Run timeout and active run tracking for cancellation support
         self._run_timeout = run_timeout
         self._active_runs: Dict[str, Any] = {}  # user_id -> InterruptController
+        self._draining = False  # set once by ``drain()``: new messages get RESTART_NOTICE
+        self._queued_turns = 0  # accepted turns that wait for a free run slot
+        self._sends = 0  # messages that are on their way to the platform
+        self._last_work = float("-inf")  # when a turn or a send last ended
         # id(controller) -> (controller, raw platform sender id, chat id). One entry
         # per run: two runs of one sender can share a key in ``_active_runs``.
         self._run_origins: Dict[int, Tuple[Any, str, str]] = {}
@@ -1856,6 +1868,12 @@ class BotSessionManager:
         and ``message_id`` is provided, the message is journaled with deduplication
         and claim/complete semantics for crash-safe, exactly-once processing.
         """
+        if self._draining:
+            return RESTART_NOTICE
+
+        from ._defaults import mark_served_to_others
+
+        mark_served_to_others()
         # Consume any per-route toolset scope staged by a routing handler that
         # could not thread it through this call directly (Issue #2298). The
         # staged policy is always popped (so it applies exactly once and never
@@ -1919,7 +1937,7 @@ class BotSessionManager:
                 payload["authority"] = _authority
             journal_key = self._ingress_journal.receive(
                 platform=self._platform or "unknown",
-                account=account or "default",
+                account=":".join(filter(None, (account or "default", self._bot_key))),
                 channel_id=chat_id or user_id,
                 message_id=message_id,
                 payload=payload
@@ -2030,10 +2048,14 @@ class BotSessionManager:
                 origin=origin,
                 reachable_targets=reachable_targets,
             )
-            try:
-                ctx_token = _set_ctx(**_ctx_kwargs, account=self._account or "")
-            except TypeError:
-                ctx_token = _set_ctx(**_ctx_kwargs)
+            _account = {"account": self._account or ""}
+            _session = {"session_id": self._session_key(user_id, **route)}
+            for _extra in ({**_account, **_session}, _account, {}):
+                try:
+                    ctx_token = _set_ctx(**_ctx_kwargs, **_extra)
+                    break
+                except TypeError:  # an older core SDK without that field
+                    continue
         except Exception:  # pragma: no cover — defensive
             _clear_ctx = None  # type: ignore[assignment]
 
@@ -2160,7 +2182,11 @@ class BotSessionManager:
                         _human_wait_prev = HUMAN_WAIT_SCOPE.get()
                     except Exception:  # pragma: no cover - older core
                         _human_wait_scope = None
-                    await _admission_cm.__aenter__()
+                    self._queued_turns += 1
+                    try:
+                        await _admission_cm.__aenter__()
+                    finally:
+                        self._queued_turns -= 1
                     _admission_active = True
                 except AdmissionRejected as _rej:
                     # Over capacity and the wait queue is full: shed this turn
@@ -2962,6 +2988,36 @@ class BotSessionManager:
             logger.debug("BotSessionManager: reaped %d stale sessions", len(stale))
         return len(stale)
 
+    async def drain(self, timeout: float) -> int:
+        """Turn new messages away and let running turns send their replies.
+
+        For a session manager about to be discarded: it takes no turns afterwards.
+        Returns how many turns still run after ``timeout`` seconds.
+        """
+        self._draining = True
+        deadline = time.monotonic() + timeout
+        while (now := time.monotonic()) < deadline:
+            if self.running_turns():
+                self._last_work = now
+            elif now - self._last_work >= _REPLY_GRACE_SECONDS:
+                break
+            await asyncio.sleep(0.1)
+        return self.running_turns()
+
+    def running_turns(self) -> int:
+        """How many accepted turns have not ended: they wait for a run slot, run or reply."""
+        return sum(self._in_flight.values()) + self._queued_turns or self._sends
+
+    @contextmanager
+    def sending(self):
+        """Marks a send to the platform, so that a drain waits for it."""
+        self._sends += 1
+        try:
+            yield
+        finally:
+            self._sends -= 1
+            self._last_work = time.monotonic()
+
     def _finish_in_flight(self, storage_key: Optional[str]) -> None:
         if storage_key is None:
             return
@@ -2970,7 +3026,7 @@ class BotSessionManager:
             self._in_flight[storage_key] = remaining
         else:
             self._in_flight.pop(storage_key, None)
-        self._last_active[storage_key] = time.monotonic()
+        self._last_work = self._last_active[storage_key] = time.monotonic()
 
     def warm_sessions(self) -> "List[WarmSession]":
         """Snapshot the warm per-session caches as :class:`WarmSession` facts.
@@ -3275,18 +3331,30 @@ class BotSessionManager:
 
         return existed
 
-    def cancel_run(self, user_id: str, reason: str = "user_cancel") -> bool:
+    def cancel_run(
+        self, user_id: str, reason: str = "user_cancel", chat_id: str = ""
+    ) -> bool:
         """Cancel an active run for a user.
         
         Args:
             user_id: Raw platform user id
             reason: Reason for cancellation
+            chat_id: Prefer the user's run in this chat
             
         Returns:
             bool: True if there was an active run to cancel, False otherwise
         """
-        storage_key = self._storage_key(user_id)
-        controller = self._active_runs.get(storage_key)
+        # Only the turn itself knows its route's profile, which is part of its
+        # key, so the user's runs are also looked up by sender, newest first.
+        runs = [
+            (run, chat) for run, sender, chat in reversed(list(self._run_origins.values()))
+            if sender == str(user_id)
+        ]
+        controller = (
+            next((run for run, chat in runs if chat_id and chat == str(chat_id)), None)
+            or self._active_runs.get(self._storage_key(user_id))
+            or next((run for run, _ in runs), None)
+        )
         if controller:
             controller.request(reason)
             return True
@@ -3652,7 +3720,8 @@ def _build_durable_components(config, platform: str):
 
 
 def build_session_manager(
-    config, platform: str, *, run_control=None, relayed: bool = False, opened: bool = False
+    config, platform: str, *, run_control=None, relayed: bool = False, opened: bool = False,
+    everyone: Optional[bool] = None,
 ) -> BotSessionManager:
     """Build a BotSessionManager with standard configuration from a BotConfig.
     
@@ -3669,14 +3738,18 @@ def build_session_manager(
         run_control: Optional run control for Telegram (keyword-only)
         relayed: The channel's messages come through a relay (keyword-only)
         opened: The adapter's own arguments name who may write (keyword-only)
+        everyone: Whether they admit everyone; ``None`` when *config* decides (keyword-only)
     
     Returns:
         Configured BotSessionManager instance
     """
     # Every adapter builds its session here, so each start route reports these once.
-    from ._channel_access import pairing_note, warn_if_only_listed_chats, warn_unmatched_ids
+    from ._channel_access import (
+        access_note, pairing_note, warn_if_only_listed_chats, warn_unmatched_ids,
+    )
 
-    if not opened and (note := pairing_note(config, platform, relayed)):
+    if note := (not opened and pairing_note(config, platform, relayed)) or access_note(
+            config, platform, relayed, everyone):
         logger.warning("%s: %s", platform, note)
     warn_if_only_listed_chats(config, platform)
     warn_unmatched_ids(config, platform)
@@ -3751,7 +3824,7 @@ def build_session_manager(
     # redelivery never silently loses or double-processes a message.
     ingress_journal, dlq = _build_durable_components(config, platform)
 
-    return BotSessionManager(
+    manager = BotSessionManager(
         max_history=max_history,
         store=store,
         platform=platform,
@@ -3765,6 +3838,9 @@ def build_session_manager(
         timestamps=timestamps,
         timestamp_template=timestamp_template,
     )
+    if token := str(getattr(config, "token", "") or ""):
+        manager._bot_key = hashlib.sha256(token.encode()).hexdigest()[:12]
+    return manager
 
 
 class _ChainedToolFilter:

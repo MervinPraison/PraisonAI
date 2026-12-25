@@ -29,9 +29,17 @@ export interface ToolDefinition {
 }
 
 export interface TokenUsage {
+  /** Everything the model read, from its cache or not. */
   promptTokens: number;
+  /** Everything it wrote, with its reasoning. */
   completionTokens: number;
   totalTokens: number;
+  /** The part of `promptTokens` that came from the provider's cache. */
+  cachedTokens?: number;
+  /** The part of `promptTokens` that was put into the cache. */
+  cacheWriteTokens?: number;
+  /** The part of `completionTokens` that was reasoning. */
+  reasoningTokens?: number;
 }
 
 /** What an Agent sets for every request. A model takes what it knows. */
@@ -44,6 +52,11 @@ export interface ModelSettings {
   seed?: number;
   /** How much to think before answering: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. */
   reasoningEffort?: string;
+  /**
+   * Keep the conversation in the provider's cache, for less cost when it is sent
+   * again. Claude has to be asked for it; OpenAI and Gemini do it by themselves.
+   */
+  promptCaching?: boolean;
 }
 
 export interface GenerateTextOptions extends ModelSettings {

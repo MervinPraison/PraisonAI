@@ -80,11 +80,28 @@ export async function* readLines(response: Response): AsyncGenerator<string[], v
   yield held ? [last, ''] : [last];
 }
 
-/** The value of each `data:` line of a response. */
-export async function* readEventData(response: Response): AsyncGenerator<string, void, undefined> {
+/** A line of an event stream: a field, a comment, or the empty line after an event. */
+const EVENT_LINE = /^(?:\s*$|:|(?:data|event|id|retry)(?::|$))/;
+/** Enough for the longest error; of a page only the beginning is shown. */
+const LONGEST_OTHER_TEXT = 100_000;
+
+/** `text`, which came in place of events, with the next line of the response, if that is no part of an event either. */
+export const addOtherText = (text: string, line: string): string =>
+  (EVENT_LINE.test(line) || text.length > LONGEST_OTHER_TEXT ? text : `${text}${line}\n`);
+
+/** The value of each `data:` line of a response. `noEvents` makes the error for a response that has other text and no such line. */
+export async function* readEventData(response: Response, noEvents?: (text: string) => Error): AsyncGenerator<string, void, undefined> {
+  let started = false;
+  let other = '';
   for await (const lines of readLines(response)) {
-    for (const line of lines) if (line.startsWith('data:')) yield line.replace(/^data: ?/, '');
+    for (const line of lines) {
+      if (line.startsWith('data:')) {
+        started = true;
+        yield line.replace(/^data: ?/, '');
+      } else if (!started) other = addOtherText(other, line);
+    }
   }
+  if (noEvents && !started && other) throw noEvents(other);
 }
 
 /** Enough bytes to hold the closing `data: [DONE]` and a comment after it. */

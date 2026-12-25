@@ -785,7 +785,7 @@ def format_help(
     return "\n".join(lines)
 
 
-def handle_stop_command(session_manager, user_id: str) -> str:
+def handle_stop_command(session_manager, user_id: str, chat_id: str = "") -> str:
     """Handle a /stop command to cancel an active run.
     
     This function works with both the legacy BotSessionManager approach
@@ -794,6 +794,7 @@ def handle_stop_command(session_manager, user_id: str) -> str:
     Args:
         session_manager: BotSessionManager instance or SessionRunControl
         user_id: User ID to cancel run for
+        chat_id: Chat the command came from; a run there is cancelled first
         
     Returns:
         Response message indicating success or failure
@@ -821,7 +822,9 @@ def handle_stop_command(session_manager, user_id: str) -> str:
     
     # Handle BotSessionManager (legacy approach)
     elif hasattr(session_manager, 'cancel_run'):
-        was_cancelled = session_manager.cancel_run(user_id, "user_stop_command")
+        was_cancelled = session_manager.cancel_run(
+            user_id, "user_stop_command", **({"chat_id": chat_id} if chat_id else {})
+        )
         if was_cancelled:
             return "✅ Current task cancelled. Send a new message to start fresh."
         else:
@@ -1145,6 +1148,14 @@ def check_code_skew(session_manager) -> Optional[str]:
     return None
 
 
+def _storage_key_for(session_manager, user_id: str) -> str:
+    """The key *user_id*'s session is stored under, or the user id itself."""
+    try:
+        return session_manager._storage_key(user_id)
+    except Exception:
+        return user_id
+
+
 def handle_model_command(
     session_manager,
     user_id: str,
@@ -1186,12 +1197,7 @@ def handle_model_command(
 
     # Resolve the storage key so the override is keyed identically to how
     # chat() looks it up (handles cross-platform identity resolution).
-    storage_key = user_id
-    if hasattr(session_manager, '_storage_key'):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     # Adapters forward the raw remainder of the command, so parse the flags
     # here rather than in each channel.
@@ -1359,23 +1365,9 @@ def handle_compress_command(
             return "ℹ️ Conversation too short to compress (need at least 10 messages)."
         
         # Import optimizer
-        try:
-            from praisonaiagents.context.optimizer import SummarizeOptimizer
-            from praisonaiagents.context.tokens import estimate_messages_tokens
-        except ImportError:
-            # Fallback to simple truncation
-            original_len = len(history)
-            # Keep system messages and last 5 exchanges
-            system_msgs = [m for m in history if m.get("role") == "system"]
-            other_msgs = [m for m in history if m.get("role") != "system"]
-            compressed = system_msgs + other_msgs[-10:]  # Keep last 5 exchanges (10 messages)
-            
-            session_manager._histories[storage_key] = compressed
-            removed = original_len - len(compressed)
-            
-            return f"✅ Compressed conversation: removed {removed} older messages."
-        
-        # Use SummarizeOptimizer if available
+        from praisonaiagents.context.optimizer import SummarizeOptimizer
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
         original_tokens = estimate_messages_tokens(history)
         optimizer = SummarizeOptimizer(preserve_recent=10)
         
@@ -1423,12 +1415,7 @@ def handle_recap_command(
     Returns:
         A short recap block, or guidance when there is nothing to recap.
     """
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     history: List[Dict[str, Any]] = []
     if hasattr(session_manager, "_histories"):
@@ -1777,12 +1764,7 @@ def handle_sessions_command(
     # Scope every lookup to the requesting user's storage key so one user can
     # never enumerate another user's sessions (the in-memory `_histories` map
     # is a *shared* dict keyed by per-user storage key).
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     keys: List[str] = []
     list_fn = getattr(session_manager, "list_sessions", None)
@@ -1877,12 +1859,7 @@ def get_last_user_message(
     Returns:
         The previous user message text, or ``None`` if there is nothing to retry.
     """
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     history: List[Dict[str, Any]] = []
     if hasattr(session_manager, "_histories"):
@@ -1948,12 +1925,7 @@ def handle_reasoning_command(
     Returns:
         Response message reflecting the new visibility state.
     """
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     store = getattr(session_manager, "_reasoning_visibility", None)
     if store is None:
@@ -1993,12 +1965,7 @@ def is_reasoning_visible(session_manager, user_id: str) -> bool:
     Returns:
         ``True`` if reasoning output should be shown, else ``False``.
     """
-    storage_key = user_id
-    if hasattr(session_manager, "_storage_key"):
-        try:
-            storage_key = session_manager._storage_key(user_id)
-        except Exception:
-            storage_key = user_id
+    storage_key = _storage_key_for(session_manager, user_id)
 
     store = getattr(session_manager, "_reasoning_visibility", None)
     if not isinstance(store, dict):

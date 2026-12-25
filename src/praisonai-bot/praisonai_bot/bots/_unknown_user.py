@@ -13,9 +13,9 @@ from praisonaiagents.bots.pairing_types import PairingReply, UnknownUserPolicy
 from praisonai_bot.gateway.pairing import PairingStore
 
 from ._channel_access import (
-    access_setting,
     bare_id,
     chat_key,
+    denies_unknown,
     is_direct_chat,
     is_listed,
     is_sender_blocked,
@@ -70,7 +70,7 @@ def _is_restricted(config: Any) -> bool:
     they admit the owner and users who are already paired.
     """
     return bool(
-        config.allowed_users or access_setting(config, "deny_unknown_users")
+        config.allowed_users or denies_unknown(config)
         or getattr(config, "unknown_user_policy", None) == "pair")
 
 

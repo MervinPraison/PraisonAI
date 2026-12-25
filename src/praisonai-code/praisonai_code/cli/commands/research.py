@@ -9,7 +9,7 @@ import typer
 app = typer.Typer(help="Research and analysis")
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 def research_main(
     ctx: typer.Context,
     query: str = typer.Argument(None, help="Research query"),

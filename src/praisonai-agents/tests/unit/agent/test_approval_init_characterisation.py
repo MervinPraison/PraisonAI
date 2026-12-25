@@ -167,6 +167,18 @@ def test_approval_config_fields_are_copied():
     assert a._permission_manager is None
 
 
+@pytest.mark.parametrize("make", [lambda **kw: ApprovalConfig(**kw), dict])
+@pytest.mark.parametrize("value, mode", [
+    ("bypass", PermissionMode.BYPASS), ("yolo", PermissionMode.BYPASS),
+    ("bypass_permissions", PermissionMode.BYPASS), ("PLAN", PermissionMode.PLAN),
+    ("dont-ask", PermissionMode.DONT_ASK), ("unknown", None), (None, None),
+])
+def test_permission_mode_field_takes_the_same_names_as_approval(make, value, mode):
+    a = _agent(approval=make(permission_mode=value))
+    assert a._permission_mode is mode
+    assert a._is_bypass_mode() is (mode is PermissionMode.BYPASS)
+
+
 def test_dict_is_read_as_approval_config():
     b = object()
     a = _agent(approval={"backend": b, "all_tools": True, "timeout": 5})

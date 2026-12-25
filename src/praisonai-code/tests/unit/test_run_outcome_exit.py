@@ -300,6 +300,7 @@ def test_actions_stream_reports_truncated_run_not_ok(monkeypatch):
     # real modules, so the stub swap below can never be the module's first load.
     import importlib
     importlib.import_module("praisonai_code.cli.state.project_sessions")
+    importlib.import_module("praisonaiagents.agent.chat_mixin")  # the run starts its agent through it
 
     monkeypatch.setitem(sys.modules, "praisonaiagents", pkg)
     monkeypatch.setitem(sys.modules, "praisonaiagents.session", session_pkg)
@@ -737,3 +738,76 @@ def test_standalone_text_run_surfaces_stop_reason_exit_two(monkeypatch):
         run_cmd._run_prompt("big task", output_mode=None, no_save=True)
 
     assert exc.value.exit_code == 2
+
+
+@pytest.mark.parametrize("reason", ["timeout", "cancelled"])
+@pytest.mark.parametrize("route", ["native", "litellm"])
+@pytest.mark.parametrize("mode", ["json", "stream", "actions", "stream-json"])
+def test_a_cut_turn_is_a_failed_run_on_every_route(monkeypatch, mode, route, reason, capsys, litellm_cut):
+    """LiteLLM replies with a notice where the native route raises; neither is an answer."""
+    class _CutAgent(_CapturingAgent):
+        def start(self, prompt):
+            if route == "native":
+                raise InterruptedError(f"Task interrupted: {reason}")
+            return litellm_cut(self, reason)
+
+    _install_inprocess_agent_stubs(monkeypatch, _CutAgent)
+    monkeypatch.setattr(run_cmd, "_try_attach_runtime", lambda *a, **k: False)  # no daemon of the developer
+    output = _make_output(monkeypatch, json_mode=(mode == "json"))
+    with pytest.raises(typer.Exit) as exc:
+        run_cmd._run_prompt("big task", output_mode=mode, no_save=True)
+    assert exc.value.exit_code == 1
+    assert output.errors and output.results == []
+    out = capsys.readouterr().out
+    if mode == "json":
+        import json as _json
+        assert _json.loads(out.strip()) == {"result": None, "status": "failed"}
+    else:
+        assert out.strip() == ""
+
+
+def test_an_answer_that_reads_like_the_notice_is_still_a_success(monkeypatch, capsys):
+    class _InTimeAgent(_CapturingAgent):
+        last_stop_reason = "timeout"
+
+        def start(self, prompt):
+            return "Task interrupted: timeout"
+
+    _install_inprocess_agent_stubs(monkeypatch, _InTimeAgent)
+    _make_output(monkeypatch)
+    run_cmd._run_prompt("go", output_mode="stream", no_save=True)
+    assert capsys.readouterr().out.strip() == "Task interrupted: timeout"
+
+
+@pytest.mark.parametrize("surface", ["custom agent", "profile"])
+def test_a_cut_turn_fails_a_custom_agent_and_a_profiled_run(monkeypatch, capsys, surface, litellm_cut):
+    class _CutAgent(_CapturingAgent):
+        def start(self, prompt):
+            return litellm_cut(self, "timeout")
+
+    _install_inprocess_agent_stubs(monkeypatch, _CutAgent)
+    output = _make_output(monkeypatch)
+    if surface == "profile":
+        with pytest.raises(typer.Exit) as exc:
+            run_cmd._run_prompt_profiled("go", no_save=True)
+    else:
+        with pytest.raises(typer.Exit) as exc:
+            run_cmd._run_custom_agent({"name": "a"}, "go", no_save=True)
+    assert exc.value.exit_code == 1 and output.errors
+    out = capsys.readouterr().out
+    assert "Task interrupted" not in out
+    assert surface != "profile" or "Total" in out  # the profile is still shown
+
+
+@pytest.mark.parametrize("method", ["start", "chat"])
+def test_a_cut_turn_of_the_wrapper_text_path_raises(method, litellm_cut):
+    """Every agent call of the wrapper's ``handle_direct_prompt()`` goes through this method."""
+    from praisonai_code.cli.legacy.praison_ai import PraisonAI
+
+    def turn(answer):
+        agent = SimpleNamespace(last_stop_reason="timeout", **{method: lambda prompt: answer(agent)})
+        return PraisonAI._execute_agent_with_budget_handling(None, agent, method, "go")
+
+    with pytest.raises(InterruptedError, match="timeout$"):
+        turn(lambda agent: litellm_cut(agent, "timeout"))
+    assert turn(lambda agent: "Task interrupted: timeout") == "Task interrupted: timeout"

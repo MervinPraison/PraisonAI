@@ -19,13 +19,17 @@ def chat_with_transcript_filter(
 
     Tools still run and usage is recorded while producing the reply. The filter
     controls whether the resulting turn becomes part of the shared conversation.
-    A failed chat's recorded error is raised to the caller before any commit.
+    A failed chat's recorded error is raised to the caller before any commit, and
+    so is a turn that a limit or a cancel cut.
     """
+    from .chat_mixin import _chat_or_raise_if_cut
+
     agent._init_db_session()
     agent._init_session_store()
     fork = agent._fork_history()
-    # The outer call owns the source Agent's synchronous turn lock.
-    fork.__dict__.pop("_turn_lock", None)
+    if agent._is_ephemeral():  # the fork is another object: tell it that nothing is stored
+        fork._is_ephemeral = agent._is_ephemeral
+    add_result = agent._deferred_result_sink()
     owned = []
     writes = []
     deferred = []
@@ -54,7 +58,7 @@ def chat_with_transcript_filter(
             if committed is None:
                 deferred.append(message)
             elif committed:
-                agent._append_to_chat_history(message)
+                add_result(message)
 
     def checkpoint(result, messages=None, compacted=None, captured=None, compactor=None):
         # Passing a message snapshot keeps the default store's anchoring check
@@ -93,7 +97,7 @@ def chat_with_transcript_filter(
         # tracking scope. Collect both scopes on the staging fork.
         token = fork._begin_turn_tracking()
         try:
-            reply = fork.chat(message, **kwargs)
+            reply = _chat_or_raise_if_cut(fork, message, **kwargs)
             if reply is None:
                 if fork._last_error is not None:
                     raise fork._last_error

@@ -6,7 +6,8 @@ import { checkArguments } from '../schema/check-arguments';
 import { toToolParameters } from '../schema/to-json-schema';
 import { isToolCallResult, toolCallOutput } from '../mcp/result';
 import { MCP_TOOL } from '../utils/mcp-pagination';
-import { describeFunction } from './from-function';
+import { askWhenNeeded } from '../agent/features/approval-gate';
+import { describeFunction, takesValues } from './from-function';
 
 /** One entry of an Agent's `tools`: a function, a tool object, or a named set of tool objects. */
 export type AgentTool = ((...args: any[]) => any) | object;
@@ -62,6 +63,15 @@ export function functionTool(name: string, fn: Function): NormalizedTool {
   };
 }
 
+/**
+ * A function of `toolFunctions` that has no definition. It gets one object with
+ * all arguments, unless it plainly takes the values themselves: `(city) => ...`.
+ */
+export function namedFunctionTool(name: string, fn: Function): NormalizedTool & { run: Function } {
+  const { definition, run } = functionTool(name, fn);
+  return { name, definition, run: (args) => (takesValues(fn, args) ? run!(args) : fn(args)) };
+}
+
 /** `{ weather: tool, search: tool }`; an entry's key is its name. */
 function namedSet(tools: Record<string, any>): NormalizedTool[] | undefined {
   if (isExecutable(tools)) return undefined;
@@ -70,7 +80,12 @@ function namedSet(tools: Record<string, any>): NormalizedTool[] | undefined {
   return entries.map(([name, tool]) => normalizeTool(tool, `tools.${name}`, name));
 }
 
-function normalizeTool(tool: Record<string, any>, place: string, key?: string): NormalizedTool {
+/** Tool search holds the tools of an MCP server back, whatever their names. Not enumerable: it is not for the provider. */
+const deferrable = (definition: object) => Object.defineProperty(definition, '__praisonai_deferrable__', { value: true });
+
+function normalizeTool(given: Record<string, any>, place: string, key?: string): NormalizedTool {
+  // An Agent has an execute() too, but that takes a task and not the arguments of a call.
+  const tool: Record<string, any> = isExecutable(given) && typeof given.asTool === 'function' ? given.asTool() : given;
   const name: string | undefined = key ?? (tool.name || tool.function?.name);
   if (!isExecutable(tool)) {
     // The list a server gave: it says what the tool takes, and nothing here could call it.
@@ -87,37 +102,51 @@ function normalizeTool(tool: Record<string, any>, place: string, key?: string): 
   const execute = typeof tool.execute === 'function' ? 'execute' : 'run';
   // Tools of this SDK describe themselves and check their own arguments.
   if (typeof tool.toOpenAITool === 'function') {
-    const definition = tool.toOpenAITool();
+    const own = tool.toOpenAITool();
+    const definition = key && key !== tool.name ? { ...own, function: { ...own.function, name } } : own;
     return {
       name,
-      definition: key && key !== tool.name ? { ...definition, function: { ...definition.function, name } } : definition,
+      definition: MCP_TOOL in tool ? deferrable(definition) : definition,
       run: async (args, context) => tool[execute](args, context),
       tool,
     };
   }
   // MCP and the AI SDK name the schema `inputSchema`.
   const schema = tool.parameters ?? tool.inputSchema ?? tool.function?.parameters;
+  const definition = {
+    type: 'function',
+    function: {
+      name,
+      description: tool.description || tool.function?.description || `Function ${name}`,
+      parameters: toToolParameters(schema, `Tool '${name}'`),
+    },
+  };
   return {
     name,
-    definition: {
-      type: 'function',
-      function: {
-        name,
-        description: tool.description || tool.function?.description || `Function ${name}`,
-        parameters: toToolParameters(schema, `Tool '${name}'`),
-      },
-    },
+    definition: MCP_TOOL in tool ? deferrable(definition) : definition,
     run: async (args, context) => {
+      const checked = await checkArguments(schema, args, name);
+      const agreed = await askWhenNeeded(name, tool, checked, context);
       const result = await tool[execute](
-        await checkArguments(schema, args, name),
+        agreed === checked ? checked : await checkArguments(schema, agreed, name),
         // AI SDK tools read `{ toolCallId, messages, abortSignal }` from it.
         tool.inputSchema ? { messages: [], ...context } : context,
       );
+      // An AI SDK tool may yield what it has so far; the last value is its answer.
+      if (tool.inputSchema && isObject(result) && Symbol.asyncIterator in result) {
+        return lastOf(result as AsyncIterable<unknown>, context?.signal);
+      }
       // Tools of `createMCP()` and `@ai-sdk/mcp` give the answer as MCP sends it.
       return (tool.inputSchema || MCP_TOOL in tool) && isToolCallResult(result) ? toolCallOutput(name, result) : result;
     },
     tool,
   };
+}
+
+async function lastOf(values: AsyncIterable<unknown>, signal?: AbortSignal): Promise<unknown> {
+  let last: unknown;
+  for await (last of values) signal?.throwIfAborted(); // leaving the loop also ends the generator
+  return last;
 }
 
 function notATool(value: unknown, place: string): TypeError {

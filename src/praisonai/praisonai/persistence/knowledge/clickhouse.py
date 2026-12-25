@@ -199,12 +199,11 @@ class ClickHouseKnowledgeStore(KnowledgeStore):
         """Get documents by IDs."""
         table = self._table_name(collection)
         
-        # Escape single quotes to prevent SQL injection
-        id_list = ", ".join([f"'{i.replace(chr(39), chr(39)+chr(39))}'" for i in ids])
+        # The driver quotes the ids; a tuple becomes the list after IN.
         result = self._client.query(f"""
             SELECT id, content, content_hash, created_at, embedding
-            FROM {table} WHERE id IN ({id_list})
-        """)
+            FROM {table} WHERE id IN %(ids)s
+        """, parameters={"ids": tuple(ids)})
         
         documents = []
         for row in result.result_rows:
@@ -230,9 +229,9 @@ class ClickHouseKnowledgeStore(KnowledgeStore):
         table = self._table_name(collection)
         
         if ids:
-            # Escape single quotes to prevent SQL injection
-            id_list = ", ".join([f"'{i.replace(chr(39), chr(39)+chr(39))}'" for i in ids])
-            self._client.command(f"ALTER TABLE {table} DELETE WHERE id IN ({id_list})")
+            self._client.command(
+                f"ALTER TABLE {table} DELETE WHERE id IN %(ids)s", parameters={"ids": tuple(ids)}
+            )
             return len(ids)
         return 0
     

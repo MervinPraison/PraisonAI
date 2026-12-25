@@ -3,6 +3,8 @@
  * responses, with an adapter for Node servers (`http`, Express, Next.js pages).
  */
 import type { IncomingMessage, ServerResponse } from 'http';
+import { MODEL_FAILURE } from '../errors-base';
+import { visitorText } from '../llm/model-error';
 import { redactError, redactText } from '../observability/redact';
 
 /** Longest accepted request body. */
@@ -32,16 +34,23 @@ export function jsonResponse(body: unknown, status = 200, headers: Record<string
 }
 
 /**
- * What a caller is told about a failure: its message, without the credentials
- * it may quote. A provider names the refused key, and Node the header or the URL
- * that it cannot send.
+ * `text`, which tells of `error`, for a caller: see {@link visitorText}. Credentials go from
+ * any text, as Node names the header or the URL that it cannot send.
  */
+export const publicText = (error: unknown, text: string): string => redactText(visitorText(error, text));
+
+/** What a caller is told about a failure. */
 export const errorText = (error: unknown, otherwise = 'Internal server error'): string =>
-  redactText(String((error as Error | undefined)?.message || otherwise));
+  publicText(error, String((error as Error | undefined)?.message || otherwise));
+
+/** What a caller is told about a tool that failed. */
+export const toolErrorText = (event: { output: string }): string =>
+  publicText((event as { [MODEL_FAILURE]?: unknown })[MODEL_FAILURE], String(event.output));
 
 /** The answer to a request that failed. A 413 leaves the body unread, so that connection cannot be used again. */
 export function errorResponse(error: unknown): Response {
   const status = error instanceof HttpError ? error.status : 500;
+  if (status === 500) console.error('Request failed:', redactError(error));
   return jsonResponse({ error: errorText(error) }, status, status === 413 ? { Connection: 'close' } : {});
 }
 

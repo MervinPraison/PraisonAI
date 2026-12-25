@@ -53,6 +53,8 @@ from typing import (
     TYPE_CHECKING,
 )
 
+from ._command_output import LAST_OUTPUT_SECONDS, read_output
+
 if TYPE_CHECKING:
     from praisonaiagents.scheduler import ScheduleRunner, ScheduleJob
     from praisonaiagents.scheduler.models import DeliveryTarget
@@ -61,11 +63,6 @@ if TYPE_CHECKING:
     RunPolicy = Any  # optional wrapper ``praisonai.scheduler.run_policy.RunPolicy``
 
 logger = logging.getLogger(__name__)
-
-# On POSIX, start the command in its own session so a timeout can kill the whole
-# process group (shell + children) rather than orphaning them. Mirrors the
-# pattern used by the pre-run ``ShellConditionGate``.
-_POSIX = os.name == "posix"
 
 # Bound the delivered output so a chatty command cannot flood the channel or
 # disk. stdout is truncated to this many characters (with a marker) verbatim.
@@ -638,6 +635,13 @@ class ScheduledAgentExecutor:
                     )
 
             chat = agent.chat
+            try:
+                # A turn that a limit or a cancel cut raises on every model route.
+                from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+
+                chat = partial(chat_or_raise_if_cut, agent)
+            except ImportError:  # older Core: LiteLLM's notice counts as an answer
+                pass
             if session_target == "main":
                 from praisonaiagents import Agent
 
@@ -1128,11 +1132,10 @@ class ScheduledAgentExecutor:
         or runaway command in the long-running gateway cannot grow the capture
         past ``_MAX_COMMAND_OUTPUT_CHARS`` (+ marker), so it cannot exhaust
         gateway memory. The wall-clock ``timeout`` still bounds total runtime and
-        kills the process group on breach.
+        kills the process group on breach. A process that the command left behind
+        may keep running and hold the output; it is not waited for after that.
         """
-        popen_kwargs: dict = {}
-        if _POSIX:
-            popen_kwargs["start_new_session"] = True
+        from praisonaiagents.utils.process import kill_tree
 
         # Hard cap the number of chars we retain in memory regardless of how much
         # the command emits; once past the cap we keep reading (to let the pipe
@@ -1145,14 +1148,12 @@ class ScheduledAgentExecutor:
 
         def _drain(stream) -> None:
             nonlocal retained, truncated
-            for line in iter(stream.readline, ""):
-                if retained < cap:
-                    room = cap - retained
+            for line in read_output(stream):
+                room = cap - retained
+                if room > 0:
                     chunks.append(line[:room])
                     retained += min(len(line), room)
-                    if retained >= cap:
-                        truncated = True
-                else:
+                if len(line) > room:
                     truncated = True
 
         proc = None
@@ -1165,7 +1166,7 @@ class ScheduledAgentExecutor:
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
-                **popen_kwargs,
+                start_new_session=True,  # for kill_tree()
             )
             reader = threading.Thread(
                 target=_drain, args=(proc.stdout,), daemon=True,
@@ -1190,15 +1191,9 @@ class ScheduledAgentExecutor:
                 if proc.poll() is None and time.monotonic() >= deadline:
                     # Genuinely past the deadline and still running → timed out.
                     timed_out = True
-                    try:
-                        if _POSIX:
-                            os.killpg(os.getpgid(proc.pid), 9)
-                        else:  # pragma: no cover - non-POSIX
-                            proc.kill()
-                    except (ProcessLookupError, PermissionError, OSError):  # pragma: no cover
-                        proc.kill()
+                    kill_tree(proc)
             proc.wait(timeout=5)
-            reader.join(timeout=5)
+            reader.join(timeout=LAST_OUTPUT_SECONDS)
             code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 0)
         except Exception:  # pragma: no cover - defensive: reap and surface
             if proc is not None:
@@ -1207,12 +1202,6 @@ class ScheduledAgentExecutor:
                 except Exception:
                     pass
             raise
-        finally:
-            if proc is not None and proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except Exception:  # pragma: no cover
-                    pass
 
         output = "".join(chunks)
         if timed_out:

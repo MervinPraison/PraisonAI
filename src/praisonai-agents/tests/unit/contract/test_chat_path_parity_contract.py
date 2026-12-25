@@ -49,14 +49,45 @@ def test_tool_calls_stop_at_the_turn_cap(stub, mode, route, rounds, batch, least
     assert least <= len(calls) <= 2
 
 
+@pytest.mark.parametrize("steps", [1, 2])
 @pytest.mark.parametrize("mode,route", _cells())
-def test_tool_rounds_stop_at_max_steps(stub, mode, route):
-    """``max_steps`` bounds the tool rounds. What the caller gets back then is not settled here."""
+def test_tool_rounds_stop_at_max_steps(stub, mode, route, steps):
+    """``max_steps`` bounds the tool rounds; one more request, without tools, gets the answer."""
     STATE["tool_rounds"] = 5
     calls = []
+    agent = _agent(route, stub, tools=[_counting_lookup(calls)], execution=ExecutionConfig(max_steps=steps))
+    assert _turn(agent, mode) == "hello"
+    assert len(calls) == steps and len(REQUESTS) == steps + 1
+    assert not contract._may_call(REQUESTS[-1][1])
+    assert agent.last_stop_reason == "max_steps"
+    assert agent.chat_history[-1] == {"role": "assistant", "content": "hello"}
+
+
+@pytest.mark.parametrize("route", ["openai_client", "litellm_chat"])
+@pytest.mark.parametrize("mode", contract.MODES)
+@pytest.mark.parametrize("reply", ["tool-call", "nothing"])
+def test_max_steps_ends_the_turn_without_an_answer(stub, monkeypatch, mode, route, reply):
+    STATE.update(tool_rounds=9, ignore_tools=reply == "tool-call")
+    answer = contract._chat_reply
+    if reply == "nothing":
+        monkeypatch.setattr(contract, "_chat_reply", lambda req: answer(req) if contract._may_call(req) else (
+            {"role": "assistant", "content": ""}, "stop"))
+    calls = []
     agent = _agent(route, stub, tools=[_counting_lookup(calls)], execution=ExecutionConfig(max_steps=2))
-    _turn(agent, mode)
-    assert len(calls) == 2
+    message = "Reached the step limit before finishing this task."
+    assert _turn(agent, mode) == message
+    assert len(calls) == 2 and agent.last_stop_reason == "max_steps"
+    assert agent.chat_history[-1] == {"role": "assistant", "content": message}
+
+
+@pytest.mark.parametrize("last", [({"refusal": "no"}, "stop"), ({}, "content_filter")], ids=["refusal", "filter"])
+def test_a_stream_that_is_refused_at_max_steps_does_not_blame_the_steps(stub, monkeypatch, last):
+    STATE["tool_rounds"], answer = 9, contract._chat_reply
+    monkeypatch.setattr(contract, "_chat_reply", lambda req: answer(req) if contract._may_call(req) else (
+        {"role": "assistant", "content": "", **last[0]}, last[1]))
+    agent = _agent("openai_client", stub, tools=[_counting_lookup([])], execution=ExecutionConfig(max_steps=2))
+    with pytest.raises(RuntimeError, match="no answer"):
+        _turn(agent, "stream")
 
 
 @pytest.mark.parametrize("mode,route", _cells())

@@ -20,8 +20,10 @@
 //      and leave an error for run time when it is not.
 //      In dist, a package for ES modules only is loaded with a real import(),
 //      because `require` refuses it.
-//   5. Comments are taken out of the .js files: they were a third of the package.
+//   5. Comments and indentation are taken out of the .js files: they were 40% of the package.
 //      The .d.ts files keep them, and that is where editors read the docs.
+//   6. In dist, the helpers that tsc repeats in every file (`__importStar` and
+//      others, 0.9 MB in all) are taken from one file, dist/utils/cjs-helpers.js.
 //
 // Source files are never touched.
 
@@ -37,7 +39,7 @@ const ESM_DIR = path.join(DIST_DIR, 'esm');
 function walk(dir) {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) return walk(full);
+    if (entry.isDirectory()) return entry.name === 'joined' ? [] : walk(full); // join-esm.js writes those anew
     return entry.isFile() && full.endsWith('.js') ? [full] : [];
   });
 }
@@ -172,8 +174,28 @@ function transformCjs(code, file) {
 /** Comments that a bundler or a license reads. */
 const KEPT_COMMENT = /[@#]__[A-Z_]+__|(?:webpack|turbopack|vite)[\w-]*ignore|^\/\*!|@license|@preserve/i;
 
-/** The code without comments and blank lines. Line breaks stay where they end a statement. */
-function stripComments(code, file) {
+const HELPERS_FILE = path.join(DIST_DIR, 'utils', 'cjs-helpers.js');
+
+/** Takes tsc's own `var __importStar = ...` out of a file, into `helpers`, and asks for the ones it uses. */
+function shareHelpers(code, file, helpers) {
+  const source = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const own = new Map();
+  for (const node of source.statements) {
+    const name = ts.isVariableStatement(node) && node.declarationList.declarations[0].name.text;
+    if (name && /^__(createBinding|setModuleDefault|importStar|importDefault|exportStar)$/.test(name)) own.set(name, node);
+  }
+  if (own.size === 0 || file === HELPERS_FILE) return code;
+  const nodes = [...own.values()];
+  const rest = nodes.reduceRight((text, node) => text.slice(0, node.getFullStart()) + text.slice(node.end), code);
+  for (const [name, node] of own) helpers.set(name, node.getText());
+  const used = [...own.keys()].filter((name) => rest.includes(`${name}(`));
+  const from = path.relative(path.dirname(file), HELPERS_FILE).split(path.sep).join('/').replace(/^(?!\.)/, './');
+  // After "use strict", which has to stay the first statement.
+  return used.length === 0 ? rest : rest.replace(/^((?:#!.*\n)?"use strict";)/, `$1\nconst { ${used.join(', ')} } = require('${from}');`);
+}
+
+/** The code without comments, blank lines and indentation. Line breaks stay where they end a statement. */
+function stripComments(code, file, alsoKeep = /(?!)/) {
   const source = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   const shebang = ts.getShebang(code) ?? '';
   let out = shebang;
@@ -189,20 +211,19 @@ function stripComments(code, file) {
   };
   const gap = (from, to) => {
     const space = code.slice(from, to);
-    if (!/\/[/*]/.test(space)) return space.replace(/\n\s*\n/g, '\n');
+    if (!/\/[/*]/.test(space)) return space.includes('\n') ? '\n' : space;
     const comments = [...(ts.getTrailingCommentRanges(code, from) ?? []), ...(ts.getLeadingCommentRanges(code, from) ?? [])];
     let text = '';
     let end = from;
     for (const comment of comments.sort((a, b) => a.pos - b.pos)) {
       if (comment.pos < end) continue;
       const body = code.slice(comment.pos, comment.end);
-      text += code.slice(end, comment.pos) + (KEPT_COMMENT.test(body) ? body : body.includes('\n') ? '\n' : ' ');
+      text += code.slice(end, comment.pos) + (KEPT_COMMENT.test(body) || alsoKeep.test(body) ? body : body.includes('\n') ? '\n' : ' ');
       end = comment.end;
     }
     text += code.slice(end, to);
-    if (KEPT_COMMENT.test(text)) return text;
-    const lines = text.split('\n');
-    return lines.length > 1 ? `\n${lines[lines.length - 1]}` : text.trim() ? text : from === shebang.length ? '' : ' ';
+    if (/\/[/*]/.test(text)) return text.replace(/\n\s+/g, '\n');
+    return text.includes('\n') ? '\n' : text.trim() ? text : from === shebang.length ? '' : ' ';
   };
   visit(source);
   return out.trim() + '\n';
@@ -215,11 +236,13 @@ function main() {
 
   const files = walk(DIST_DIR);
   const problems = [];
+  const helpers = new Map();
   for (const file of files) {
     const original = fs.readFileSync(file, 'utf8');
     const inEsm = !path.relative(ESM_DIR, file).startsWith('..');
     try {
-      const code = stripComments((inEsm ? transformEsm : transformCjs)(original, file), file);
+      const shared = inEsm ? transformEsm(original, file) : shareHelpers(transformCjs(original, file), file, helpers);
+      const code = stripComments(shared, file);
       if (code !== original) fs.writeFileSync(file, code);
     } catch (error) {
       problems.push(error.message);
@@ -228,6 +251,11 @@ function main() {
   if (problems.length > 0) {
     console.error(problems.join('\n'));
     process.exit(1);
+  }
+
+  if (helpers.size > 0) {
+    const text = [...helpers.values(), `module.exports = { ${[...helpers.keys()].join(', ')} };`].join('\n');
+    fs.writeFileSync(HELPERS_FILE, stripComments(`"use strict";\n${text}`, HELPERS_FILE));
   }
 
   fs.writeFileSync(
@@ -243,4 +271,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { transformEsm, transformCjs, stripComments, isOptionalPackage };
+module.exports = { transformEsm, transformCjs, shareHelpers, stripComments, isOptionalPackage };

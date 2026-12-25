@@ -225,8 +225,8 @@ class CrewAIAdapter(BaseFrameworkAdapter):
 
                 # Create the crew (kickoff is driven by run/arun so the same
                 # crew can be executed synchronously or asynchronously).
-                # Honour the top-level memory/process/manager_llm/verbose keys
-                # CrewAI supports natively instead of silently dropping them.
+                # Honour the top-level keys CrewAI supports natively instead of
+                # silently dropping them.
                 crew_kwargs = {
                     "agents": list(agents.values()),
                     "tasks": tasks,
@@ -238,6 +238,12 @@ class CrewAIAdapter(BaseFrameworkAdapter):
                     from crewai import Process
                     crew_kwargs["process"] = Process.hierarchical
                     crew_kwargs["manager_llm"] = self._crewai_llm(config.get('manager_llm'), llm_config)
+                if config.get('planning'):
+                    crew_kwargs["planning"] = True
+                    crew_kwargs["planning_llm"] = self._crewai_llm(config.get('planning_llm'), llm_config)
+                for key in ("max_rpm", "output_log_file", "embedder"):
+                    if config.get(key):
+                        crew_kwargs[key] = config[key]
                 crew = Crew(**crew_kwargs)
 
                 logger.debug("Final Crew Configuration:")

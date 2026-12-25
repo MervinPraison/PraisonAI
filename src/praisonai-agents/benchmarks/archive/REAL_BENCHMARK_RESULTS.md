@@ -72,3 +72,5 @@ export OPENAI_API_KEY=your_key
 cd praisonai-agents
 python benchmarks/real_benchmark.py
 ```
+
+The script `real_benchmark.py` was removed later. It can be found in commit 477452ab2; `execution_benchmark.py` is the present one.

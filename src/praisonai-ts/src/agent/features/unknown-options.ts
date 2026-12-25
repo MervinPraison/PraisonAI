@@ -1,11 +1,12 @@
 /**
- * Says which options of `new Agent({...})` nothing reads. Loaded only when there is a key
- * that does not look like an option, so a normal agent does not pay for this list.
+ * Says which options of `new Agent({...})`, or of one call, nothing reads. Loaded only when
+ * there is a key that does not look like an option, so a normal agent does not pay for this list.
  */
 import { suggest_similar } from '../../config';
 import { connectionOf } from '../../llm/openaiClientOptions';
 import { silenced } from '../../utils/parity-notice';
-import type { SimpleAgentConfig } from '../simple';
+import type { AgentOptions } from '../options';
+import { RUN_OPTIONS, type OnlySomeRead } from './chat-options';
 import { MODEL_OPTIONS, OTHER_NAMES } from './model-settings';
 
 const OPTIONS = Object.keys({
@@ -17,7 +18,7 @@ const OPTIONS = Object.keys({
   role: 1, rules: 1, runId: 1, runOn: 1, runtime: 1, sandbox: 1, selfImprove: 1, sessionId: 1, signal: 1, skills: 1,
   stream: 1, telemetry: 1, templates: 1, toolConfig: 1, toolFunctions: 1, toolSearch: 1, tools: 1, toolsRunOn: 1,
   toolsets: 1, verbose: 1, web: 1,
-} satisfies Record<keyof SimpleAgentConfig, 1>);
+} satisfies Record<keyof AgentOptions, 1>);
 
 /** Where to go from names that no spelling check would find. */
 const INSTEAD: Record<string, string> = {
@@ -39,35 +40,94 @@ const INSTEAD: Record<string, string> = {
   maxretries: 'retry: { maxRetries }',
 };
 
-function nearest(key: string): string | undefined {
-  const plain = key.replace(/_/g, '').toLowerCase();
-  const same = (option: string) => option.toLowerCase() === plain;
-  const option = OPTIONS.find(same);
-  if (option) return option;
-  const setting = MODEL_OPTIONS.find(same);
-  if (setting) return `llm: { model, ${setting} }`;
-  if (Object.prototype.hasOwnProperty.call(INSTEAD, plain)) return INSTEAD[plain];
+/** The same for one call. */
+const INSTEAD_IN_CALL: Record<string, string> = {
+  ontoken: 'agent.start(prompt, options, onToken) or agent.stream()',
+  onevent: 'agent.streamEvents()',
+  abortsignal: 'signal',
+  canceltoken: 'signal',
+  timeout: 'signal: AbortSignal.timeout(milliseconds)',
+  images: 'attachments',
+  files: 'attachments',
+  schema: 'output',
+  responseformat: 'output',
+  verbose: 'output',
+};
+
+const plainly = (key: string) => key.replace(/_/g, '').toLowerCase();
+const sameName = (key: string, options: Iterable<string>) => [...options].find((option) => option.toLowerCase() === plainly(key));
+const own = (names: Record<string, string>, key: string) => (Object.prototype.hasOwnProperty.call(names, key) ? names[key] : undefined);
+
+/** The option that `key` is a misspelling of. */
+function similar(key: string, options: Iterable<string>): string | undefined {
+  const plain = plainly(key);
   const difference = (option: string) => Math.abs(option.length - plain.length);
-  return suggest_similar(plain, OPTIONS, plain.length < 5 ? 1 : 2).sort((a, b) => difference(a) - difference(b))[0];
+  return suggest_similar(plain, [...options], plain.length < 5 ? 1 : 2).sort((a, b) => difference(a) - difference(b))[0];
+}
+
+/** What to write instead of `key` in `new Agent({ ... })`. */
+function forAgent(key: string): string | undefined {
+  const option = sameName(key, OPTIONS);
+  if (option) return option;
+  const setting = sameName(key, MODEL_OPTIONS);
+  if (setting) return `llm: { model, ${setting} }`;
+  const instead = own(INSTEAD, plainly(key));
+  if (instead) return instead;
+  const ofCall = sameName(key, RUN_OPTIONS);
+  return ofCall ? `agent.start(prompt, { ${ofCall} })` : similar(key, OPTIONS);
+}
+
+/** What to write instead of `key` in the options of one call. */
+function forCall(key: string): string | undefined {
+  const known = sameName(key, RUN_OPTIONS) ?? own(INSTEAD_IN_CALL, plainly(key));
+  if (known) return known;
+  const setting = sameName(key, MODEL_OPTIONS);
+  if (setting) return `new Agent({ llm: { model, ${setting} } })`;
+  const ofAgent = sameName(key, OPTIONS);
+  if (ofAgent) return `new Agent({ ${ofAgent} })`;
+  const misspelt = similar(key, RUN_OPTIONS);
+  if (misspelt) return misspelt;
+  const instead = own(INSTEAD, plainly(key)) ?? similar(key, OPTIONS);
+  return instead && (instead.startsWith('agent.') ? instead : `new Agent({ ${instead} })`);
 }
 
 const said = new Set<string>();
 
-/** Warn about each unknown option once: a server makes an Agent for every request. */
+/** Each is said once: a server makes an Agent, or a call, for every request. */
+function say(where: string, key: string, text: string): void {
+  if (said.has(where + key)) return;
+  said.add(where + key);
+  console.warn(`[praisonai] ${where}: ${text}`);
+}
+
+const hint = (option: string | undefined, options: Iterable<string>) =>
+  option ? `Did you mean ${option}?` : `Options: ${[...options].join(', ')}`;
+
 export function reportUnknownOptions(config: object): void {
   if (silenced()) return;
-  const say = (key: string, text: string) => {
-    if (said.has(key)) return;
-    said.add(key);
-    console.warn(`[praisonai] Agent: ${text}`);
-  };
   for (const [key, value] of Object.entries(config)) {
     if (key === 'rules' && typeof value === 'string') {
-      say(key, 'a text as rules has no effect. Put it in instructions, or pass true, Rule[] or a RulesManager.');
+      say('Agent', key, 'a text as rules has no effect. Put it in instructions, or pass true, Rule[] or a RulesManager.');
     }
     // `checkModelSettings` has spoken of its names; `connectionOf` reads other names of the key and the address.
     if (value === undefined || OPTIONS.includes(key) || MODEL_OPTIONS.includes(key) || key in OTHER_NAMES || Object.values(connectionOf({ [key]: '?' })).includes('?')) continue;
-    const option = nearest(key);
-    say(key, `nothing reads the option "${key}". ${option ? `Did you mean ${option}?` : `Options: ${OPTIONS.join(', ')}`}`);
+    say('Agent', key, `nothing reads the option "${key}". ${hint(forAgent(key), OPTIONS)}`);
+  }
+}
+
+/** The same for what comes after the prompt in `agent.start('Hi', { ... })`. */
+export function reportUnknownRunOptions(options: object, notHere: OnlySomeRead = []): void {
+  if (silenced()) return;
+  const where = 'Options of one call';
+  if (typeof options === 'function') {
+    return say(where, 'function', 'a function in their place has no effect. Write agent.start(prompt, options, onToken).');
+  }
+  for (const name of notHere) {
+    if ((options as Record<string, unknown>)[name]) say(where, name, `${name} has no effect here. Use ${name === 'errorsAsNull' ? 'agent.chat()' : 'agent.run(), start() or chat()'}.`);
+  }
+  if ('aborted' in options) return say(where, 'signal', 'a signal in their place has no effect. Write { signal }.');
+  for (const [key, value] of Object.entries(options)) {
+    if (value === undefined || RUN_OPTIONS.has(key)) continue;
+    say(where, key, `nothing reads "${key}". ${hint(forCall(key), RUN_OPTIONS)}`);
   }
 }

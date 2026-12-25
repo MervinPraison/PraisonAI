@@ -80,7 +80,7 @@ describe('OpenAIService', () => {
 
       await openAIService.generateChat(
         [{ role: 'user', content: 'Say hello' }],
-        0.7,
+        undefined,
         [{ type: 'function', function: { name: 'say_hello' } }],
       );
 
@@ -118,7 +118,7 @@ describe('OpenAIService', () => {
 
       await prefixed.generateChat(
         [{ role: 'user', content: 'Use tool' }],
-        0.7,
+        undefined,
         [{ type: 'function', function: { name: 'lookup' } }],
       );
       expect(create.mock.calls[1][0]).toMatchObject({

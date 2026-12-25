@@ -22,6 +22,8 @@ _NAMES = _ROOT.list_commands(typer.Context(_ROOT))
 @pytest.fixture(autouse=True)
 def _no_background_update_check(monkeypatch):
     monkeypatch.setenv("PRAISONAI_NO_UPDATE_CHECK", "1")
+    # Do not read a .env in or above the folder the tests start in.
+    monkeypatch.setattr("praisonai_code.cli.legacy.env_security._env_loaded", True)
 
 
 def _run(args, **kwargs):

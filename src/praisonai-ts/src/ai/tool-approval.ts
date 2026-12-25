@@ -175,6 +175,21 @@ function decideUnlessAborted(decision: Promise<boolean>, signal: AbortSignal): P
   });
 }
 
+interface AutoRule {
+  toolName: string | RegExp;
+  inputPattern?: RegExp | ((input: unknown) => boolean);
+}
+
+/** Whether one of the rules is for this call. */
+function matchesRule(rules: AutoRule[], toolName: string, input: unknown): boolean {
+  for (const { toolName: name, inputPattern } of rules) {
+    if (typeof name === 'string' ? name !== toolName : !matchesRegex(name, toolName)) continue;
+    if (!inputPattern) return true;
+    if (typeof inputPattern === 'function' ? inputPattern(input) : matchesRegex(inputPattern, JSON.stringify(input))) return true;
+  }
+  return false;
+}
+
 // ============================================================================
 // Approval Manager
 // ============================================================================
@@ -212,8 +227,8 @@ export class ApprovalManager extends SimpleEventEmitter {
 
   private handlers: ApprovalHandler[] = [];
   private defaultTimeout: number;
-  private autoApprovePatterns: Array<{ toolName: string | RegExp; inputPattern?: RegExp | ((input: unknown) => boolean) }> = [];
-  private autoDenyPatterns: Array<{ toolName: string | RegExp; inputPattern?: RegExp | ((input: unknown) => boolean) }> = [];
+  private autoApprovePatterns: AutoRule[] = [];
+  private autoDenyPatterns: AutoRule[] = [];
 
   constructor(options?: { defaultTimeout?: number }) {
     super();
@@ -239,50 +254,6 @@ export class ApprovalManager extends SimpleEventEmitter {
    */
   addAutoDeny(toolName: string | RegExp, inputPattern?: RegExp | ((input: unknown) => boolean)): void {
     this.autoDenyPatterns.push({ toolName, inputPattern });
-  }
-
-  /**
-   * Check if a tool call should be auto-approved.
-   */
-  private checkAutoApprove(toolName: string, input: unknown): boolean {
-    for (const pattern of this.autoApprovePatterns) {
-      const nameMatches = typeof pattern.toolName === 'string'
-        ? pattern.toolName === toolName
-        : matchesRegex(pattern.toolName, toolName);
-      
-      if (!nameMatches) continue;
-      
-      if (!pattern.inputPattern) return true;
-      
-      if (typeof pattern.inputPattern === 'function') {
-        if (pattern.inputPattern(input)) return true;
-      } else {
-        if (matchesRegex(pattern.inputPattern, JSON.stringify(input))) return true;
-      }
-    }
-    return false;
-  }
-
-  /**
-   * Check if a tool call should be auto-denied.
-   */
-  private checkAutoDeny(toolName: string, input: unknown): boolean {
-    for (const pattern of this.autoDenyPatterns) {
-      const nameMatches = typeof pattern.toolName === 'string'
-        ? pattern.toolName === toolName
-        : matchesRegex(pattern.toolName, toolName);
-      
-      if (!nameMatches) continue;
-      
-      if (!pattern.inputPattern) return true;
-      
-      if (typeof pattern.inputPattern === 'function') {
-        if (pattern.inputPattern(input)) return true;
-      } else {
-        if (matchesRegex(pattern.inputPattern, JSON.stringify(input))) return true;
-      }
-    }
-    return false;
   }
 
   /**
@@ -315,13 +286,13 @@ export class ApprovalManager extends SimpleEventEmitter {
     const toolInvocationId = options.toolInvocationId || randomUUID();
     
     // Check auto-deny first (safety)
-    if (this.checkAutoDeny(options.toolName, options.input)) {
+    if (matchesRule(this.autoDenyPatterns, options.toolName, options.input)) {
       this.emit('auto-denied', { toolName: options.toolName, input: options.input });
       return false;
     }
     
     // Check auto-approve
-    const autoApproved = options.autoApprove || this.checkAutoApprove(options.toolName, options.input);
+    const autoApproved = options.autoApprove || matchesRule(this.autoApprovePatterns, options.toolName, options.input);
     // A rule's own check may have cancelled the run.
     if (signal?.aborted) return false;
     if (autoApproved) {
@@ -357,7 +328,7 @@ export class ApprovalManager extends SimpleEventEmitter {
           if (signal?.aborted) return false;
           const changed = details?.modifiedArgs;
           // The rule was only asked about the first arguments.
-          if (approved && changed && this.checkAutoDeny(options.toolName, changed)) {
+          if (approved && changed && matchesRule(this.autoDenyPatterns, options.toolName, changed)) {
             this.emit('auto-denied', { toolName: options.toolName, input: changed });
             return false;
           }

@@ -49,7 +49,7 @@ def _parse_memory_flag(memory: Optional[str], no_memory: bool) -> Union[bool, st
     return memory
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 @scopes_no_plugins
 def chat_main(
     ctx: typer.Context,
@@ -370,6 +370,7 @@ def _run_profiled_chat(
     toolset: Optional[str] = None,
 ):
     """Run chat with profiling enabled."""
+    from praisonai_code.cli.commands.run import _start_agent
     from praisonai_code.cli.features.cli_profiler import (
         CLIProfileConfig,
         CLIProfiler,
@@ -432,7 +433,7 @@ def _run_profiled_chat(
     failed = False
     profiler.mark_exec_start()
     try:
-        response = agent.start(prompt)
+        response = _start_agent(agent, prompt)
     except Exception as exc:  # noqa: BLE001 - surface any failure via exit code
         typer.echo(f"Error: {exc}", err=True)
         failed = True

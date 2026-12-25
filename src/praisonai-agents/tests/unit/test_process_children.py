@@ -135,6 +135,59 @@ def test_interrupt_ends_the_children(child, monkeypatch, command_ended):
     assert child.is_gone()
 
 
+_PROGRAM = """
+import sys, threading
+from praisonaiagents import _process
+kind, command, ready, last_ready = sys.argv[1:]
+_process._GUARD = _process._GUARD.replace("wait $!", f"echo > '{ready}'; wait $!")
+_process._LAST_GUARD = f"echo > '{last_ready}'; {_process._LAST_GUARD}"
+
+def hook():
+    from praisonaiagents.hooks import BeforeToolInput, HookEvent, HookRegistry, HookRunner
+    registry = HookRegistry()
+    registry.register_command(HookEvent.BEFORE_TOOL, command)
+    HookRunner(registry).execute_sync(HookEvent.BEFORE_TOOL, BeforeToolInput(
+        session_id="s", cwd=".", event_name="before_tool", timestamp="", tool_name="t", tool_input={}))
+
+def script():
+    _process.run_command(["sh", "-c", command], timeout=None)
+
+worker = threading.Thread(target=globals()[kind])  # as a tool call: Ctrl-C does not reach it
+worker.start()
+worker.join()
+"""
+
+
+@pytest.mark.parametrize("signum,whole_group", [
+    (signal.SIGINT, True), (signal.SIGHUP, True), (signal.SIGTERM, True), (signal.SIGKILL, False), (signal.SIGKILL, True)])
+@pytest.mark.parametrize("kind", ["hook", "script"])
+def test_the_command_ends_with_the_program(kind, signum, whole_group, child, tmp_path):
+    """Ctrl-C, a closed terminal and a killed program, while a thread waits for a command."""
+    guards = []
+    for name in ("guard", "last_guard"):
+        (tmp_path / name).mkdir()
+        guards.append(Child(tmp_path / name))
+    program = subprocess.Popen(
+        [sys.executable, "-c", _PROGRAM, kind, child.command(), *(str(g.path) for g in guards)],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "PRAISONAI_HOME": str(tmp_path)},
+        stdout=subprocess.DEVNULL, start_new_session=True)
+    try:
+        child.wait_until_up()
+        for guard in guards:
+            assert select.select([guard.fd], [], [], 60)[0], "nothing watches the command"
+        if whole_group:
+            os.killpg(program.pid, signum)  # as the terminal does, or a parent at its time limit
+        else:
+            program.send_signal(signum)
+        assert child.is_gone()
+        program.wait(30)
+    finally:
+        program.kill()
+        program.wait()
+        for guard in guards:
+            os.close(guard.fd)
+
+
 def test_an_id_that_was_given_out_again_is_not_signalled(monkeypatch):
     killpg = MagicMock()
     monkeypatch.setattr(os, "killpg", killpg)
@@ -206,9 +259,11 @@ def test_output_that_is_not_text_does_not_hide_the_timeout(child, monkeypatch):
 
 
 def test_windows_uses_the_helper_of_the_shell_tool(windows):
-    process = SimpleNamespace(pid=4321)
+    process = MagicMock(pid=4321)
+    process.kill.side_effect = PermissionError("ending")
     _process.kill_tree(process)
     assert [call[0] for call in windows] == [process]
+    process.kill.assert_called_once_with()  # the helper stops at a child that it may not end
 
 
 @pytest.mark.asyncio

@@ -32,7 +32,7 @@ class TestA2UITool:
             result = send_a2ui_messages(
                 messages=[{"createSurface": {"surfaceId": "x", "catalogId": "c"}}]
             )
-            assert result["mime_type"] == "application/json+a2ui"
+            assert result["mime_type"] == "application/a2ui+json"
             assert len(result["messages"]) == 1
 
 
@@ -72,6 +72,12 @@ class TestA2UIAdapterSmoke:
 
         with patch.object(adapter.importlib.util, "find_spec", side_effect=find_spec):
             part = adapter.create_a2ui_part({"messages": [{"createSurface": {"surfaceId": "main"}}]})
-        assert part.root.data["messages"][0]["createSurface"]["surfaceId"] == "main"
-        assert part.root.metadata["mimeType"] == "application/json+a2ui"
-        assert adapter.is_a2ui_part(part) is True
+            surface = {"createSurface": {"surfaceId": "main"}}
+            parts = [adapter.create_a2ui_part(data) for data in (surface, [surface])]
+            old = adapter.create_a2ui_part({"beginRendering": {"surfaceId": "main", "root": "r"}})
+        for part in (part, *parts):  # "It MUST be an array of messages" since v0.9
+            assert part.root.data == [surface]
+            assert part.root.metadata["mimeType"] == "application/a2ui+json"
+            assert adapter.is_a2ui_part(part) is True
+        assert old.root.data == {"beginRendering": {"surfaceId": "main", "root": "r"}}
+        assert old.root.metadata["mimeType"] == "application/json+a2ui"

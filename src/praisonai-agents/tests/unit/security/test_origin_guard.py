@@ -76,6 +76,54 @@ def test_mcp_sse_default_server_refuses_rebound_host(monkeypatch):
     assert local.status_code != 403
 
 
+@pytest.mark.parametrize("auth_token", [None, "a-token"])
+def test_a2a_server_on_loopback_answers_this_machine_only_without_a_token(monkeypatch, auth_token):
+    pytest.importorskip("fastapi")
+    from types import SimpleNamespace
+
+    from starlette.testclient import TestClient
+
+    from praisonaiagents.ui.a2a import A2A
+
+    monkeypatch.delenv("PRAISONAI_LAUNCH_AUTH_TOKEN", raising=False)
+    asked = []
+    agent = SimpleNamespace(name="a", role="r", goal="g", chat=lambda text: asked.append(text) or "ok")
+    with patch("uvicorn.run") as run:
+        A2A(agent=agent, auth_token=auth_token).serve(port=8000)
+    client = TestClient(run.call_args.args[0], base_url="http://127.0.0.1:8000")
+    body = {"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": {
+        "message": {"messageId": "m", "role": "user", "parts": [{"text": "hi"}]}}}
+
+    def status(**headers):
+        if auth_token:
+            headers["Authorization"] = f"Bearer {auth_token}"
+        return client.post("/a2a", json=body, headers=headers).status_code
+
+    # With a token the caller proves itself, also through a proxy with another name.
+    other = 200 if auth_token else 403
+    assert status() == 200
+    assert status(Origin="http://localhost:3000") == 200
+    assert status(Origin="https://foreign.example") == other
+    assert status(Host="foreign.example:8000", Origin="http://foreign.example:8000") == other
+    assert len(asked) == (4 if auth_token else 2)
+
+
+def test_guard_accepts_an_app_with_the_agui_router():
+    pytest.importorskip("fastapi")
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+
+    from praisonaiagents.ui.agui import AGUI
+
+    app = FastAPI()
+    app.include_router(AGUI(agent=SimpleNamespace(name="a", role="r")).get_router())
+    client = TestClient(guard_loopback_requests(app, "127.0.0.1"), base_url="http://127.0.0.1:8000")
+    assert client.get("/status").status_code == 200
+    assert client.get("/status", headers={"Host": "foreign.example"}).status_code == 403
+
+
 def test_unknown_bind_checks_origin_only():
     app = guard_loopback_requests(_ok, None)
     assert _status(app, {"host": "testserver"}) == 200

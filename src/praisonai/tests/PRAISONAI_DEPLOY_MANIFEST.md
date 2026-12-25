@@ -20,7 +20,7 @@ praisonaiagents → praisonai-code + praisonai-bot + praisonai-train + praisonai
 | `praisonai_deploy/docker.py` | Docker build/run/push |
 | `praisonai_deploy/providers/` | AWS, Azure, GCP cloud providers |
 | `praisonai_deploy/providers/_registry.py` | `CloudProviderRegistry` + entry-point group `praisonai.deploy.providers` |
-| `praisonai_deploy/_plugin_registry.py` | Lazy `PluginRegistry` bridge to `praisonai_code` |
+| `praisonai_deploy/_plugin_registry.py` | Re-export of the core `PluginRegistry` |
 | `praisonai_deploy/cli/features/deploy.py` | `DeployHandler` + `handle_deploy_command` |
 | `praisonai_deploy/cli/commands/deploy.py` | Typer: `run`, `doctor`, `init`, `validate`, `plan`, `status`, `destroy`, cloud shortcuts |
 | `praisonai_deploy/scheduler/deployment.py` | `DeploymentScheduler` for scheduled deploys |
@@ -78,7 +78,7 @@ Backend extras on `praisonai-deploy`: `[api]`, `[all]`.
 
 ## Regression gates
 
-- `scripts/check_c14_deploy_imports.sh`
+- `scripts/check_c10_c14_imports.sh deploy`
 - `src/praisonai/tests/unit/test_c14_deploy_backward_compat.py`
 - `src/praisonai-deploy/tests/` (moved from wrapper)
 

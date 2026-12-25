@@ -4,6 +4,7 @@ Enables running browser agent from CLI without manual sidepanel interaction.
 """
 
 import asyncio
+import json
 import logging
 import os
 import platform
@@ -81,6 +82,16 @@ def find_extension_path() -> Optional[str]:
             return os.path.abspath(candidate)
     
     return None
+
+
+def count_extensions(health: dict) -> int:
+    """How many Chrome extensions the bridge's /health reply reports.
+
+    ``connections`` also counts command line clients, so it is used only for
+    older bridges that do not report ``extension_connections``.
+    """
+    extensions = health.get("extension_connections")
+    return health.get("connections", 0) if extensions is None else extensions
 
 
 class BrowserLauncher:
@@ -192,7 +203,7 @@ class BrowserLauncher:
                     async with session.get(f"http://localhost:{self.server_port}/health") as resp:
                         if resp.status == 200:
                             data = await resp.json()
-                            return data.get("connections", 0) >= 1
+                            return count_extensions(data) >= 1
             except Exception:
                 pass
             return False
@@ -248,7 +259,7 @@ class BrowserLauncher:
         import aiohttp
         
         async def wait_for_extension(max_wait=25):
-            """Poll /health until 1+ connections (extension)."""
+            """Poll /health until an extension is connected."""
             health_url = f"http://localhost:{self.server_port}/health"
             start = time.time()
             while time.time() - start < max_wait:
@@ -257,9 +268,8 @@ class BrowserLauncher:
                         async with session.get(health_url) as resp:
                             if resp.status == 200:
                                 data = await resp.json()
-                                connections = data.get("connections", 0)
-                                logger.debug(f"Server connections: {connections}")
-                                if connections >= 1:  # Just need extension connected
+                                logger.debug(f"Bridge health: {data}")
+                                if count_extensions(data) >= 1:
                                     return True
                 except Exception:
                     pass
@@ -278,9 +288,12 @@ class BrowserLauncher:
         try:
             async with websockets.connect(ws_url, ping_interval=30) as ws:
                 # Start session - server will broadcast to extension
-                await ws.send(
-                    f'{{"type": "start_session", "goal": "{goal}", "model": "{self.model}"}}'
-                )
+                await ws.send(json.dumps({
+                    "type": "start_session",
+                    "goal": goal,
+                    "model": self.model,
+                    "max_steps": self.max_steps,
+                }))
                 
                 start_time = time.time()
                 session_id = None
@@ -288,7 +301,6 @@ class BrowserLauncher:
                 while time.time() - start_time < timeout:
                     try:
                         message = await asyncio.wait_for(ws.recv(), timeout=10)
-                        import json
                         data = json.loads(message)
                         
                         if data.get("type") == "status":

@@ -13,6 +13,9 @@
  * lifecycle, not a terminal outcome, so its values are incompatible and it is
  * not reused.
  */
+import type { AgentCostSummary } from './features/budget';
+import type { RunStep } from './loop/types';
+import type { AgentMessage, StopReason } from './simple';
 
 // ============================================================================
 // RunStatus / TerminationReason (praisonaiagents/run_outcome.py)
@@ -316,7 +319,12 @@ export type TerminalReason =
   | 'cancelled'
   | 'aborted'
   | 'failed'
+  /** The provider's filter withheld a part of the answer. The rest is in `text`. */
   | 'content_filtered'
+  /**
+   * There is no answer that can be used, because the model or the provider's filter refused: the error
+   * code is `REFUSED`. A refusal in words, where no schema was asked for, is an answer: `completed`.
+   */
   | 'refused'
   | 'length_truncated';
 
@@ -351,12 +359,20 @@ export const TERMINAL_REASON_PRECEDENCE: Readonly<Record<TerminalReason, number>
  * Constructor fields of `RunOutcome`.
  * Python parity: praisonaiagents/agent/run_outcome.py:65-67
  */
-export interface RunOutcomeInit {
+export interface RunOutcomeInit<T = string> {
   reason: TerminalReason;
-  /** Partial or final text, if any. */
-  output?: string;
-  /** Redacted message when `reason === "failed"`. */
+  /** Partial or final text, if any; the typed value of a run with an `output` schema. */
+  output?: T;
+  /** What went wrong. */
   error?: string;
+  // What `returnOutcome` adds:
+  text?: string;
+  cause?: unknown;
+  steps?: readonly RunStep[];
+  messages?: readonly AgentMessage[];
+  usage?: AgentCostSummary;
+  stopReason?: StopReason | null;
+  durationMs?: number;
 }
 
 /** Lower-cased error name substrings that classify an exception. */
@@ -390,16 +406,50 @@ function nameMatches(exc: unknown, needles: readonly string[]): boolean {
  * Closed, canonical description of how an agent run ended. Instances are
  * frozen (Python: `@dataclass(frozen=True)`).
  * Python parity: praisonaiagents/agent/run_outcome.py:55-117 (`RunOutcome`)
+ *
+ * `agent.run(prompt, { returnOutcome: true })` resolves to one, which also says
+ * what the run did. An outcome that was made by hand has only the first three fields.
  */
-export class RunOutcome {
+export class RunOutcome<T = string> {
+  /** How the run ended. A run that was stopped by `maxIterations` and still answered is `'completed'`: see `stopReason`. */
   readonly reason: TerminalReason;
-  readonly output?: string;
+  /** The answer: the text, or the typed value of a run with an `output` schema. */
+  readonly output?: T;
+  /** What went wrong, in words. */
   readonly error?: string;
+  /** The answer as text; when the run did not get to its end, the part of it that had arrived. */
+  readonly text: string;
+  /** The error that the run would have thrown. */
+  readonly cause?: unknown;
+  /**
+   * Each answer of the model with the tools it led to, oldest first, also one that `reflection` had
+   * written again or that broke off. A request that failed before any text came is not among them, and
+   * what is asked beside the answer (a plan, a critique, the verdict of a judge) only counts in `usage`.
+   */
+  readonly steps: readonly RunStep[];
+  /** What the run added, or would have added, to the conversation. */
+  readonly messages: readonly AgentMessage[];
+  /**
+   * Tokens, USD and model calls of this run alone, those of the agents it handed
+   * work to included. `NaN` where that cannot be known: runs of one agent that
+   * overlap in a browser, which has no `AsyncLocalStorage`.
+   */
+  readonly usage: AgentCostSummary;
+  /** As `agent.lastStopReason`, but of this run. */
+  readonly stopReason: StopReason | null;
+  readonly durationMs: number;
 
-  constructor(init: RunOutcomeInit) {
+  constructor(init: RunOutcomeInit<T>) {
     this.reason = init.reason;
     this.output = init.output;
     this.error = init.error;
+    this.text = init.text ?? (typeof init.output === 'string' ? init.output : '');
+    this.cause = init.cause;
+    this.steps = init.steps ?? [];
+    this.messages = init.messages ?? [];
+    this.usage = init.usage ?? { tokensIn: 0, tokensOut: 0, cost: 0, llmCalls: 0 };
+    this.stopReason = init.stopReason ?? null;
+    this.durationMs = init.durationMs ?? 0;
     Object.freeze(this);
   }
 
@@ -436,6 +486,12 @@ export class RunOutcome {
     return new RunOutcome({ reason: 'failed', output, error: message });
   }
 }
+
+/** What `returnOutcome` resolves to. Once `succeeded` is checked, `output` is there. */
+export type EndedRun<T = string> = RunOutcome<T> & (
+  | { readonly succeeded: true; readonly output: T }
+  | { readonly succeeded: false }
+);
 
 /**
  * Map a provider `finish_reason`/refusal signal to a terminal reason.

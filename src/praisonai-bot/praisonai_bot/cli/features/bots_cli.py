@@ -22,7 +22,10 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
-from praisonai_bot.bots._channel_access import ACCESS_KEYS, channel_access_kwargs
+from praisonai_bot.bots._channel_access import (
+    ACCESS_KEYS, channel_access_kwargs, denies_unknown, split_ids, user_ids,
+    whatsapp_filter,
+)
 from praisonai_bot.bots._streaming import StreamingConfig
 
 logger = logging.getLogger(__name__)
@@ -223,33 +226,11 @@ class BotHandler:
     def _load_dotenv() -> None:
         """Load the nearest .env without the settings only the operator may choose."""
         before = set(os.environ)
-        env_path = os.path.join(os.getcwd(), ".env")
-        try:
-            from dotenv import find_dotenv, load_dotenv
-            env_path = find_dotenv(usecwd=True)
-            load_dotenv(env_path)
-            logger.debug(".env file loaded")
-        except ImportError:
-            # Also try manual .env loading as fallback
-            if os.path.exists(env_path):
-                try:
-                    with open(env_path, "r") as f:
-                        for line in f:
-                            line = line.strip()
-                            if line and not line.startswith("#") and "=" in line:
-                                key, _, value = line.partition("=")
-                                key = key.strip()
-                                value = value.strip()
-                                # Don't override existing env vars
-                                if key and key not in os.environ:
-                                    os.environ[key] = value
-                    logger.debug(f".env file loaded manually from {env_path}")
-                except Exception as e:
-                    logger.debug(f"Could not load .env: {e}")
-        try:
-            from praisonaiagents.config.project_env import drop_project_env
-        except ImportError:  # an older praisonaiagents: the file loads as it did
-            return
+        from dotenv import find_dotenv, load_dotenv
+        env_path = find_dotenv(usecwd=True)
+        load_dotenv(env_path)
+        logger.debug(".env file loaded")
+        from praisonaiagents.config.project_env import drop_project_env
         drop_project_env(env_path, before)
     
     def start_from_config(self, config_file: str) -> None:
@@ -375,6 +356,9 @@ class BotHandler:
                 agent_config_dict=agent_config_dict,
             )
         elif platform == "whatsapp":
+            only = whatsapp_filter(dict(channel))
+            only["allowed_numbers"] = [
+                *(only["allowed_numbers"] or []), *user_ids(dict(channel))] or None
             self.start_whatsapp(
                 token=token or None,
                 phone_number_id=channel.phone_number_id or None,
@@ -389,12 +373,12 @@ class BotHandler:
                 agent_config_dict=agent_config_dict,
                 mode=channel.whatsapp_mode if hasattr(channel, 'whatsapp_mode') and channel.whatsapp_mode else "cloud",
                 creds_dir=channel.creds_dir if hasattr(channel, 'creds_dir') else None,
-                allowed_numbers=[*channel.allowed_users, *channel.allowlist] or None,
-                allowed_groups=None,  # Could be extracted from allowlist
-                respond_to_all=not (
+                graph_api_version=getattr(channel, "graph_api_version", None),
+                **{**only, "respond_to_all": not (
                     channel.allowed_users or channel.allowlist or channel.blocklist
                     or channel.unknown_user_policy in ("deny", "pair")
-                ),
+                ) and (not (only["allowed_numbers"] or only["allowed_groups"])
+                       if only["respond_to_all"] is None else only["respond_to_all"])},
             )
         elif platform == "email":
             self.start_email(
@@ -756,6 +740,7 @@ class BotHandler:
         allowed_numbers: Optional[List[str]] = None,
         allowed_groups: Optional[List[str]] = None,
         respond_to_all: bool = False,
+        graph_api_version: Optional[str] = None,
     ) -> None:
         """Start a WhatsApp bot.
         
@@ -767,9 +752,10 @@ class BotHandler:
             agent_file: Optional path to agent configuration file
             capabilities: Optional capabilities configuration
             agent_config_dict: Optional agent config dict from bot YAML
+            graph_api_version: Meta Graph API version (Cloud mode, or WHATSAPP_GRAPH_API_VERSION env var)
             mode: Connection mode — 'cloud' (default) or 'web' (experimental)
             creds_dir: Credentials directory for Web mode
-            allowed_numbers: Phone numbers the bot may respond to (besides self)
+            allowed_numbers: Phone numbers the bot may respond to (besides self in Web mode)
             allowed_groups: Group JIDs the bot may respond in
             respond_to_all: If True, respond to every message (no filtering)
         """
@@ -816,6 +802,8 @@ class BotHandler:
             )
         
         agent = self._load_agent(agent_file, capabilities, agent_config_dict=agent_config_dict)
+        if allowed_numbers == []:
+            allowed_numbers = [""]  # --respond-to is written, but names nobody
         bot = WhatsAppBot(
             token=token or "",
             phone_number_id=phone_number_id or "",
@@ -827,22 +815,25 @@ class BotHandler:
             allowed_numbers=allowed_numbers,
             allowed_groups=allowed_groups,
             respond_to_all=respond_to_all,
+            graph_api_version=graph_api_version or "",
             config=self._policy_config(token, capabilities),
         )
         
         if mode == "web":
             self._print_startup_info("WhatsApp (Web mode)", capabilities)
             chats = bot.config.allowed_channels
+            numbers = split_ids([*split_ids(allowed_numbers), *bot.config.allowed_users])
+            groups = split_ids(allowed_groups)
             if respond_to_all and not chats:
                 print("Filtering: responding to ALL messages")
-            elif allowed_numbers or allowed_groups:
+            elif numbers or groups:
                 parts = []
-                if allowed_numbers:
-                    parts.append(f"numbers: {', '.join(allowed_numbers)}")
-                if allowed_groups:
-                    parts.append(f"groups: {', '.join(allowed_groups)}")
+                if numbers:
+                    parts.append(f"numbers: {', '.join(numbers)}")
+                if groups:
+                    parts.append(f"groups: {', '.join(groups)}")
                 print(f"Filtering: self + {' + '.join(parts)}")
-            elif (bot.config.metadata.get("deny_unknown_users")
+            elif (denies_unknown(bot.config)
                   or bot.config.unknown_user_policy == "pair"):
                 print("Filtering: self + the owner and paired users")
             elif chats:
@@ -1613,8 +1604,8 @@ Examples:
         # Parse respond-to flags
         respond_to_raw = getattr(args, "respond_to", None)
         respond_to_groups_raw = getattr(args, "respond_to_groups", None)
-        allowed_numbers = [n.strip() for n in respond_to_raw.split(",") if n.strip()] if respond_to_raw else None
-        allowed_groups = [g.strip() for g in respond_to_groups_raw.split(",") if g.strip()] if respond_to_groups_raw else None
+        allowed_numbers = None if respond_to_raw is None else split_ids(respond_to_raw)
+        allowed_groups = None if respond_to_groups_raw is None else split_ids(respond_to_groups_raw)
         handler.start_whatsapp(
             token=getattr(args, "token", None),
             phone_number_id=getattr(args, "phone_id", None),

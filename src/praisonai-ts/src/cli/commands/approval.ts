@@ -6,6 +6,7 @@ import { getApprovalManager } from '../../ai/tool-approval';
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 
 export interface ApprovalOptions {
@@ -231,20 +232,11 @@ async function showHelp(outputFormat: string): Promise<void> {
     ],
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Approval Command');
-    await pretty.plain('Manage tool approval requests for safe AI agent execution.\n');
-    
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-    }
-    
-    await pretty.plain('\nExamples:');
-    for (const ex of help.examples) {
-      await pretty.plain(`  ${ex}`);
-    }
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Approval Command',
+    description: 'Manage tool approval requests for safe AI agent execution.\n',
+    width: 20,
+    examples: help.examples,
+    plain: true,
+  });
 }

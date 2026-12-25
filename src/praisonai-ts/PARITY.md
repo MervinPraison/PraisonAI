@@ -22,15 +22,15 @@
 
 | Metric | Count |
 |--------|-------|
-| Python Core Features | 433 |
+| Python Core Features | 435 |
 | Python Wrapper Features | 21 |
-| TypeScript Features | 2257 |
-| **Gap Count** | **3** |
+| TypeScript Features | 2270 |
+| **Gap Count** | **4** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
 | P1 (High) | 0 |
 | P2 (Medium) | 0 |
-| P3 (Low) | 3 |
+| P3 (Low) | 4 |
 
 ## Gap Matrix
 
@@ -176,12 +176,13 @@
 | `validate` | ✅ | ✅ | low | ✅ exported |
 | `validate\_metadata` | ✅ | ✅ | low | ✅ exported |
 
-### P3_Advanced (303 exported, 0 stub, 3 missing)
+### P3_Advanced (304 exported, 0 stub, 4 missing)
 
 | Feature | Python | TypeScript | Effort | Status |
 |---------|--------|------------|--------|--------|
 | `DecisionTriageRouter` | ✅ | ❌ | high | ⏳ missing |
 | `asystem\_one` | ✅ | ❌ | low | ⏳ missing |
+| `require\_approval` | ✅ | ❌ | low | ⏳ missing |
 | `triage\_decision` | ✅ | ❌ | low | ⏳ missing |
 | `A2A` | ✅ | ✅ | low | ✅ exported |
 | `A2UI` | ✅ | ✅ | low | ✅ exported |
@@ -374,6 +375,7 @@
 | `TaskOutput` | ✅ | ✅ | high | ✅ exported |
 | `TemplateConfig` | ✅ | ✅ | low | ✅ exported |
 | `TerminationReason` | ✅ | ✅ | high | ✅ exported |
+| `ToolConfig` | ✅ | ✅ | low | ✅ exported |
 | `ToolExecutionError` | ✅ | ✅ | low | ✅ exported |
 | `ToolPluginProtocol` | ✅ | ✅ | medium | ✅ exported |
 | `ToolSearchConfig` | ✅ | ✅ | low | ✅ exported |
@@ -510,10 +512,10 @@ from praisonaiagents import AgentManager, AgentTeam, AutoAgents, AutoRagAgent, A
 </details>
 
 <details>
-<summary><strong>app</strong> (6 exports)</summary>
+<summary><strong>app</strong> (7 exports)</summary>
 
 ```python
-from praisonaiagents import AgentAppConfig, AgentAppProtocol, AgentOSConfig, AgentOSProtocol, AutoApproveBackend, ConsoleBackend
+from praisonaiagents import AgentAppConfig, AgentAppProtocol, AgentOSConfig, AgentOSProtocol, AutoApproveBackend, ConsoleBackend, require_approval
 ```
 
 </details>
@@ -537,7 +539,7 @@ from praisonaiagents import ConditionProtocol, DictCondition, ExpressionConditio
 </details>
 
 <details>
-<summary><strong>config</strong> (78 exports)</summary>
+<summary><strong>config</strong> (79 exports)</summary>
 
 ```python
 from praisonaiagents import AUTONOMY_PRESETS, ArrayMode, AutonomyLevel, CACHING_PRESETS, CONTEXT_PRESETS, CachingConfig, ChunkingStrategy, ConfigValidationError, DefaultsConfig, EXECUTION_PRESETS...
@@ -757,10 +759,10 @@ from praisonaiagents import AgentFlow, If, Include, Loop, MAX_NESTING_DEPTH, Par
 **Path:** `src/praisonai-ts/src`
 
 <details>
-<summary><strong>agent</strong> (230 exports)</summary>
+<summary><strong>agent</strong> (240 exports)</summary>
 
 ```typescript
-import { AGENT_RUN_STATUSES, Agent, AgentAsTool, AgentChatCallOptions, AgentChatOptions, AgentCostSummary, AgentEvent, AgentExecuteTask, AgentGuardrailEntry, AgentGuardrailFunction... } from 'praisonai';
+import { AGENT_RUN_STATUSES, Agent, AgentAnswerEvent, AgentAnswerOptions, AgentAsTool, AgentChatCallOptions, AgentChatOptions, AgentCostSummary, AgentEvent, AgentExecuteTask... } from 'praisonai';
 ```
 
 </details>
@@ -991,10 +993,10 @@ import { AgentStats, AgentTelemetry, MetricEntry, MinimalTelemetry, PerformanceM
 </details>
 
 <details>
-<summary><strong>tools</strong> (142 exports)</summary>
+<summary><strong>tools</strong> (145 exports)</summary>
 
 ```typescript
-import { ArxivDownloadTool, ArxivPaper, ArxivSearchTool, BaseTool, BudgetExceededError, DelegatorConfig, FunctionTool, InstallHints, MCP, MCPConnectionOptions... } from 'praisonai';
+import { ArxivDownloadTool, ArxivPaper, ArxivSearchTool, BaseTool, BudgetExceededError, DelegatorConfig, FunctionTool, Infer, InstallHints, JsonSchema... } from 'praisonai';
 ```
 
 </details>

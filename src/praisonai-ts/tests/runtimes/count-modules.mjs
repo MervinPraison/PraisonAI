@@ -1,4 +1,5 @@
-// Prints how many files `import 'praisonai'` or `require('praisonai')` loads. Needs Node 22.15 or later.
+// Prints how many files a program loads before it makes an agent. Needs Node 22.15 or later.
+//   node count-modules.mjs import|require [praisonai/core]
 import { createRequire, registerHooks } from 'node:module';
 
 const loaded = new Set();
@@ -8,7 +9,8 @@ registerHooks({
     return next(url, context);
   },
 });
-if (process.argv[2] === 'require') createRequire(import.meta.url)('praisonai');
-else await import('praisonai');
+const [, , how, entry = 'praisonai'] = process.argv;
+// Read: a name of the CommonJS entry loads its module when it is read.
+void (how === 'require' ? createRequire(import.meta.url)(entry) : await import(entry)).Agent;
 console.log(loaded.size);
 process.exit();

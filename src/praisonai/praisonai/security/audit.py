@@ -237,8 +237,8 @@ class AuditLogHook:
                     pass
                 else:
                     safe = self._redactor(decoded)
-                    return redact_outbound(json.dumps(safe, ensure_ascii=False, default=str))
-            return redact_outbound(str(self._redactor(deepcopy(raw))))
+                    return redact_outbound(json.dumps(safe, ensure_ascii=False, default=str), assignments=True)
+            return redact_outbound(str(self._redactor(deepcopy(raw))), assignments=True)
         except Exception:
             logger.warning("Could not redact audit tool output")
             return _REDACTED
@@ -259,6 +259,7 @@ class AuditLogHook:
 
         def _audit_hook(data: Any) -> None:
             raw_input = getattr(data, "tool_input", {})
+            error = getattr(data, "tool_error", None)
             entry = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "session_id": getattr(data, "session_id", "unknown"),
@@ -269,7 +270,7 @@ class AuditLogHook:
                     if hook._redactor else raw_input
                 ),
                 "execution_time_ms": getattr(data, "execution_time_ms", 0.0),
-                "error": getattr(data, "tool_error", None),
+                "error": hook._format_tool_output(error) if error else error,
             }
             if hook._include_output:
                 raw = getattr(data, "tool_output", None)
