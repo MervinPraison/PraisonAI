@@ -22,6 +22,7 @@ import importlib
 import subprocess
 from functools import partial
 
+from praisonai_train import _trainer_common
 from praisonai_train.train.llm.model_compat import (
     FINETUNE_SELECTORS,
     align_eos,
@@ -1163,16 +1164,7 @@ class TrainModel:
                 f"{sorted(have) or 'none'}. A {method} dataset needs "
                 f"{list(columns)} per row.")
 
-    @staticmethod
-    def _flag(value, default=False):
-        """Coerce a config flag to bool. Accepts real YAML booleans and the string
-        forms ('true'/'false') that older configs use, so `train: true` and
-        `train: "true"` both work instead of crashing on `.lower()`."""
-        if value is None:
-            return default
-        if isinstance(value, bool):
-            return value
-        return str(value).strip().lower() in ("true", "1", "yes", "on")
+    _flag = staticmethod(_trainer_common.flag)
 
     @staticmethod
     def _has_hf_credentials():
@@ -1192,13 +1184,9 @@ class TrainModel:
         `response_markers: [user_opener, assistant_opener]` in the config, then
         the markers read off the tokenizer's actual template (any family, no
         table), then the name table as a last resort."""
-        given = self.config.get("response_markers")
+        given = _trainer_common.configured_response_markers(self.config)
         if given:
-            if not (isinstance(given, (list, tuple)) and len(given) == 2
-                    and all(isinstance(m, str) and m for m in given)):
-                raise ValueError("response_markers must be two non-empty strings: "
-                                 "[user turn opener, assistant turn opener].")
-            return tuple(given)
+            return given
         tok = getattr(self, "hf_tokenizer", None)
         if tok is not None and has_usable_template(tok):
             derived = derive_response_markers(tok, chat_template_kwargs(self.config))
@@ -1243,32 +1231,13 @@ class TrainModel:
         return 1 in mask
 
     def print_system_info(self):
-        _debug("DEBUG: PyTorch version:", torch.__version__)
-        _debug("DEBUG: CUDA version:", torch.version.cuda)
-        if torch.cuda.is_available():
-            _debug("DEBUG: CUDA Device Capability:", torch.cuda.get_device_capability())
-        else:
-            _debug("DEBUG: CUDA is not available")
-        _debug("DEBUG: Python Version:", sys.version)
-        _debug("DEBUG: Python Path:", sys.executable)
+        _trainer_common.print_system_info(torch, _debug)
 
     def check_gpu(self):
-        # Guard the CUDA query: get_device_properties(0) raises a raw error on a
-        # CPU-only box. validate_config already fails fast for training, but this
-        # keeps other entry points (e.g. export) from crashing here.
-        if not torch.cuda.is_available():
-            print("NOTE: No CUDA GPU available.")
-            return
-        gpu_stats = torch.cuda.get_device_properties(0)
-        _debug(f"DEBUG: GPU = {gpu_stats.name}. Max memory = {round(gpu_stats.total_memory/(1024**3),3)} GB.")
+        _trainer_common.check_gpu(torch, _debug)
 
     def check_ram(self):
-        ram_gb = virtual_memory().total / 1e9
-        _debug(f"DEBUG: Your runtime has {ram_gb:.1f} gigabytes of available RAM")
-        if ram_gb < 20:
-            _debug("DEBUG: Not using a high-RAM runtime")
-        else:
-            _debug("DEBUG: You are using a high-RAM runtime!")
+        _trainer_common.check_ram(virtual_memory().total, _debug)
 
     def _model_config_dict(self):
         """Raw config.json of the base model (cached); None when unreadable."""
@@ -2321,12 +2290,8 @@ class TrainModel:
         raise RuntimeError(f"Hugging Face upload to '{repo}' failed: {exc}") from exc
 
     def _clean_local_repo_dir(self):
-        """Remove a stale LOCAL output dir before an export — but only when
-        hf_model_name is a plain local directory name, never a namespaced Hub repo
-        id like 'user/model' (which must not be interpreted as a path to delete)."""
-        name = self.config["hf_model_name"]
-        if "/" not in name.strip("/") and os.path.isdir(name):
-            shutil.rmtree(name)
+        from praisonai_train._hub import clean_local_repo_dir
+        clean_local_repo_dir(self.config["hf_model_name"])
 
     def hub_push_kwargs(self):
         """Options shared by every Hub push. See praisonai_train/_hub.py."""

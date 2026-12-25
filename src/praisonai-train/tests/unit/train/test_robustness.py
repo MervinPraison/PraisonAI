@@ -194,6 +194,21 @@ def test_check_gpu_no_crash_on_cpu(monkeypatch, capsys):
     assert "No CUDA GPU" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("debug", ["0", "1"])
+def test_ram_lines_are_debug_only_in_the_text_trainer(monkeypatch, capsys, debug):
+    from praisonai_train.train_vision import TrainVisionModel
+    memory = types.SimpleNamespace(virtual_memory=lambda: types.SimpleNamespace(total=64e9))
+    monkeypatch.setitem(sys.modules, "psutil", memory)
+    monkeypatch.setattr(trainer_mod, "virtual_memory", memory.virtual_memory, raising=False)
+    monkeypatch.setenv("PRAISON_DEBUG", debug)
+    lines = ("DEBUG: Your runtime has 64.0 gigabytes of available RAM\n"
+             "DEBUG: You are using a high-RAM runtime!\n")
+    TrainVisionModel.__new__(TrainVisionModel).check_ram()
+    assert capsys.readouterr().out == lines
+    trainer_mod.TrainModel.__new__(trainer_mod.TrainModel).check_ram()
+    assert capsys.readouterr().out == (lines if debug == "1" else "")
+
+
 # --------------------------------------------------------------------------- #
 # 3. Unknown-key warning with suggestion
 # --------------------------------------------------------------------------- #
