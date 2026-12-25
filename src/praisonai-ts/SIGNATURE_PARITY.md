@@ -220,7 +220,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5477`
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5490`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:4455`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 3 TS-only of 20
 
@@ -280,7 +280,7 @@ TS-only members: `condition`?, `contextPolicy`?, `maxContextTokens`?, `maxContex
 
 ### `LLM.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:935`
+- Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:948`
 - TypeScript: `src/praisonai-ts/src/llm/index.ts:245` (ctor `src/praisonai-ts/src/llm/index.ts:440`)
 - Counts: 26 python params: 8 exact, 16 camelCase, 1 alias, 0 flattened, 1 missing; 1 mismatches; 2 waived; 3 TS-only of 28
 
