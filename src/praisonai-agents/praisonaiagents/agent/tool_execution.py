@@ -4802,7 +4802,7 @@ class ToolExecutionMixin:
             if not any(tools is t for t in turn):
                 yield from _expand(tools)
             return
-        for tool in tools if isinstance(tools, (list, tuple)) else []:
+        for tool in tools if isinstance(tools, (list, tuple, set, frozenset)) else []:
             if not self._is_plugin_tool_active(tool) or any(tool is t for t in turn):
                 continue
             yield from _expand(tool)

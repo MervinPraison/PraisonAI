@@ -259,3 +259,31 @@ def test_a_set_of_tools_gets_clean_names(call):
     agent = Agent(name="a", instructions="i", tools={look})
     call(agent, "look", {"City": "A"})
     assert seen == ["A"] and "more than once" in str(call(agent, "look", {"city": "A", "City": "B"}))
+
+
+@pytest.mark.parametrize("kind", [list, tuple, set, frozenset])
+def test_a_turn_keeps_out_the_other_tools_of_the_agent(kind):
+    from praisonaiagents.agent.tool_execution import _turn_tool_scope
+
+    def one():
+        return "one ran"
+
+    def two():
+        return "two ran"
+
+    agent = Agent(name="a", instructions="i", tools=kind([one, two]))
+    assert agent.execute_tool("two", {}) == "two ran"
+    token = agent._enter_turn_tool_scope([one])
+    try:
+        assert agent.execute_tool("one", {}) == "one ran"
+        assert agent.execute_tool("two", {})["permission_denied"] is True
+    finally:
+        _turn_tool_scope.reset(token)
+
+
+@pytest.mark.parametrize("name", ["cwd", "cwd=", " CWD "])
+def test_an_answer_for_another_folder_names_that_folder(name):
+    from praisonaiagents.approval.registry import _session_target
+
+    assert _session_target("execute_command", {"command": "ls", name: "/x"}) == _session_target(
+        "execute_command", {"command": "ls", "cwd": "/x"}) != _session_target("execute_command", {"command": "ls"})

@@ -192,7 +192,9 @@ def _session_target(tool_name: str, arguments: Optional[Dict]) -> str:
     from .utils import build_permission_target, hash_tool_args
 
     target = build_permission_target(tool_name, arguments)
-    rest = {k: v for k, v in (arguments or {}).items() if str(k).lower() in _CALL_CONTEXT_ARGS and v}
+    # An edited call comes as the approver wrote it, so its names may still end in ``=``.
+    rest = {name: v for k, v in (arguments or {}).items()
+            if (name := str(k).strip(" \t\n=").lower()) in _CALL_CONTEXT_ARGS and v}
     return f"{hash_tool_args(rest)} {target}" if rest and not target.startswith("tool:") else target
 
 
