@@ -2073,7 +2073,7 @@ class PermissionManager:
 
     def _read_bases(self, root: Optional[str]) -> List[str]:
         """Return the directories that a relative path of a read may start from."""
-        return list(dict.fromkeys(str(b) for b in (root, self.workspace_root, os.getcwd()) if b))
+        return list(dict.fromkeys(str(b) for b in (root, self.workspace_root, working_folder()) if b))
 
     def _spell_paths(self, paths, root) -> list:
         """Return ``(path, spellings)`` for each file that *paths* lead to."""

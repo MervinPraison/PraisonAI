@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from praisonaiagents import Agent, ExecutionConfig
-from praisonaiagents.permissions.user_rules import set_user_permissions
+from praisonaiagents.permissions.user_rules import let_user_rules_approve, set_user_permissions
 from praisonaiagents.tools import execute_command
 
 
@@ -104,8 +104,11 @@ def test_only_tools_the_rule_can_name_are_offered(rule, tools):
     set_user_permissions({rule: "allow"})
     agent = Agent(name="a", instructions="i")
     assert {name for name in names if agent._tool_name_allowed(name)} == tools
-    agent._user_rules_approve = False  # an agent that serves others
-    assert not any(map(agent._tool_name_allowed, names))
+    before = let_user_rules_approve(False)  # as in a process that serves others
+    try:
+        assert not any(map(agent._tool_name_allowed, names))
+    finally:
+        let_user_rules_approve(before)
     set_user_permissions({rule: {"action": "allow", "agent_name": "other"}})
     assert not any(map(Agent(name="a", instructions="i")._tool_name_allowed, names))
 

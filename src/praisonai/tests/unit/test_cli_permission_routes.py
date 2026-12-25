@@ -69,6 +69,7 @@ def built(tmp_path, monkeypatch):
     # not by its dotted name: the package has a function called ``embedding`` too
     monkeypatch.setattr(importlib.import_module("praisonaiagents.embedding.embed"), "embedding", _no_embedding)
     monkeypatch.setattr("praisonaiagents.task.task.Task.store_in_memory", lambda *a, **k: None)
+    monkeypatch.setattr("praisonaiagents.task.task.Task.execute_callback_sync", lambda *a, **k: None)  # asks a model
     monkeypatch.setattr(Agent, "achat", _aturn)
     monkeypatch.setattr(Agent, "astart", _aturn)
     monkeypatch.setattr("praisonai_code.cli.configuration.resolver._default_resolver", None)
