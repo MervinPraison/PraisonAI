@@ -1,6 +1,7 @@
 """
 Mixins for bot protocol implementations.
 
+ChatAdapterMixin — run state, agent and handler registration of a chat adapter.
 ChatCommandMixin — ``register_command`` / ``list_commands`` (DRY).
 MessageHookMixin — fire MESSAGE_RECEIVED / MESSAGE_SENDING / MESSAGE_SENT hooks (DRY).
 """
@@ -10,12 +11,52 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
 
 from praisonaiagents.bots import ChatCommandInfo
 
+if TYPE_CHECKING:
+    from praisonaiagents import Agent
+    from praisonaiagents.bots import BotUser
+
 logger = logging.getLogger(__name__)
 _MAX_SENT_MESSAGES = 1_024
+
+
+class ChatAdapterMixin:
+    """Run state, agent and handler registration shared by the chat adapters.
+
+    Expects the host class to set ``_is_running``, ``_bot_user``, ``_agent``,
+    ``_message_handlers`` and ``_command_handlers``.
+    """
+
+    @property
+    def is_running(self) -> bool:
+        return self._is_running
+
+    @property
+    def bot_user(self) -> Optional["BotUser"]:
+        return self._bot_user
+
+    def set_agent(self, agent: "Agent") -> None:
+        """Set the agent that handles messages."""
+        self._agent = agent
+
+    def get_agent(self) -> Optional["Agent"]:
+        """Get the current agent."""
+        return self._agent
+
+    def on_message(self, handler: Callable) -> Callable:
+        """Register a message handler."""
+        self._message_handlers.append(handler)
+        return handler
+
+    def on_command(self, command: str) -> Callable:
+        """Decorator to register a command handler."""
+        def decorator(func: Callable) -> Callable:
+            self._command_handlers[command] = func
+            return func
+        return decorator
 
 
 class ChatCommandMixin:

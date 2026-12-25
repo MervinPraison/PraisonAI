@@ -36,7 +36,7 @@ from urllib.parse import quote
 if TYPE_CHECKING:
     from praisonaiagents import Agent
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
@@ -86,7 +86,7 @@ class SignalDescriptor:
     )
 
 
-class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
+class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Signal bot runtime for PraisonAI agents (via a signal-cli-rest-api bridge).
 
     Example:
@@ -214,30 +214,10 @@ class SignalBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
     # ── Properties ──────────────────────────────────────────────────
 
     @property
-    def is_running(self) -> bool:
-        return self._is_running
-
-    @property
     def platform(self) -> str:
         return "signal"
 
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        return self._bot_user
-
-    # ── Agent management ────────────────────────────────────────────
-
-    def set_agent(self, agent: "Agent") -> None:
-        self._agent = agent
-
-    def get_agent(self) -> Optional["Agent"]:
-        return self._agent
-
     # ── Message handlers ────────────────────────────────────────────
-
-    def on_message(self, handler: Callable) -> Callable:
-        self._message_handlers.append(handler)
-        return handler
 
     def on_command(self, command: str) -> Callable:
         def decorator(func: Callable) -> Callable:

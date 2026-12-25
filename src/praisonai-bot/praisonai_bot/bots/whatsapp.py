@@ -40,7 +40,7 @@ if TYPE_CHECKING:
         PresentationLimits,
     )
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
@@ -163,7 +163,7 @@ class WhatsAppIdentityCanonicalizer:
         return f"{phone_bare}@{_PHONE_DOMAIN}"
 
 
-class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
+class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """WhatsApp bot runtime for PraisonAI agents.
 
     Connects an agent to WhatsApp via the Cloud API, handling messages,
@@ -329,10 +329,6 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
     # ── Properties ──────────────────────────────────────────────────
 
     @property
-    def is_running(self) -> bool:
-        return self._is_running
-
-    @property
     def platform(self) -> str:
         return "whatsapp"
 
@@ -341,10 +337,6 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         """Connection mode: 'cloud' (Meta Cloud API) or 'web' (neonize)."""
         return self._mode
 
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        return self._bot_user
-    
     @property
     def capabilities(self) -> Dict[str, Any]:
         """WhatsApp has limited capabilities."""
@@ -357,20 +349,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             "reaction_rate_limit": 0,
         }
 
-    # ── Agent management ────────────────────────────────────────────
-
-    def set_agent(self, agent: "Agent") -> None:
-        self._agent = agent
-
-    def get_agent(self) -> Optional["Agent"]:
-        return self._agent
-
     # ── Message handlers ────────────────────────────────────────────
-
-    def on_message(self, handler: Callable) -> Callable:
-        """Register a message handler."""
-        self._message_handlers.append(handler)
-        return handler
 
     def on_command(self, command: str) -> Callable:
         """Decorator to register a command handler."""

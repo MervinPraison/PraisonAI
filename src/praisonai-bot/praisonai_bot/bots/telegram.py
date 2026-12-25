@@ -22,7 +22,7 @@ if TYPE_CHECKING:
         PresentationLimits,
     )
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
@@ -84,7 +84,7 @@ from ..gateway.pairing import PairingStore
 logger = logging.getLogger(__name__)
 
 
-class TelegramBot(ChatCommandMixin, MessageHookMixin):
+class TelegramBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Telegram bot runtime for PraisonAI agents.
     
     Connects an agent to Telegram, handling messages, commands,
@@ -656,16 +656,8 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             logger.debug("Failed to auto-wire approval backend: %s", e)
     
     @property
-    def is_running(self) -> bool:
-        return self._is_running
-    
-    @property
     def platform(self) -> str:
         return "telegram"
-    
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        return self._bot_user
     
     @property
     def capabilities(self) -> Dict[str, Any]:
@@ -1823,14 +1815,6 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         
         logger.info("Telegram bot stopped")
     
-    def set_agent(self, agent: "Agent") -> None:
-        """Set the agent that handles messages."""
-        self._agent = agent
-    
-    def get_agent(self) -> Optional["Agent"]:
-        """Get the current agent."""
-        return self._agent
-    
     async def send_message(
         self,
         channel_id: str,
@@ -2292,18 +2276,6 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         except Exception as e:
             logger.error(f"Delete message error: {e}")
             return False
-    
-    def on_message(self, handler: Callable[[BotMessage], Any]) -> Callable:
-        """Register a message handler."""
-        self._message_handlers.append(handler)
-        return handler
-    
-    def on_command(self, command: str) -> Callable:
-        """Decorator to register a command handler."""
-        def decorator(func: Callable) -> Callable:
-            self._command_handlers[command] = func
-            return func
-        return decorator
     
     async def send_typing(self, channel_id: str) -> None:
         """Send typing indicator."""

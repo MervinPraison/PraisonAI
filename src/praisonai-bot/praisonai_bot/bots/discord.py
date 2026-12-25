@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from praisonaiagents import Agent
     from .delivery import ChannelRef
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
@@ -67,7 +67,7 @@ from ..gateway.pairing import PairingStore
 logger = logging.getLogger(__name__)
 
 
-class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
+class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """Discord bot runtime for PraisonAI agents.
     
     Connects an agent to Discord, handling messages, slash commands,
@@ -167,10 +167,6 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         logger.debug("DiscordBot: streaming configured, mode=%s", config.mode)
 
     @property
-    def is_running(self) -> bool:
-        return self._is_running
-    
-    @property
     def platform(self) -> str:
         return "discord"
 
@@ -193,10 +189,6 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             classes = [classes]
         return {str(c).strip().lower() for c in classes}
 
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        return self._bot_user
-    
     @property
     def capabilities(self) -> Dict[str, Any]:
         """Discord supports edit, reactions, and typing."""
@@ -770,14 +762,6 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         
         logger.info("Discord bot stopped")
     
-    def set_agent(self, agent: "Agent") -> None:
-        """Set the agent that handles messages."""
-        self._agent = agent
-    
-    def get_agent(self) -> Optional["Agent"]:
-        """Get the current agent."""
-        return self._agent
-    
     def _reply_senders(self, message: Any) -> Dict[str, Callable[..., Any]]:
         """Streamer senders: the answer points at *message*, its later chunks do not."""
         # The answer is still sent if the question was deleted meanwhile.
@@ -954,18 +938,6 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         except Exception as e:
             logger.error(f"Delete message error: {e}")
         return False
-    
-    def on_message(self, handler: Callable[[BotMessage], Any]) -> Callable:
-        """Register a message handler."""
-        self._message_handlers.append(handler)
-        return handler
-    
-    def on_command(self, command: str) -> Callable:
-        """Decorator to register a command handler."""
-        def decorator(func: Callable) -> Callable:
-            self._command_handlers[command] = func
-            return func
-        return decorator
     
     async def send_typing(self, channel_id: str) -> None:
         """Send typing indicator."""
