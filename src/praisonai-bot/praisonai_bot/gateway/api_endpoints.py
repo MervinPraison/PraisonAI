@@ -257,6 +257,7 @@ class GatewayApiEndpoints:
         response_id: str,
         payload: dict,
         status_code: int = 200,
+        headers: Optional[Dict[str, str]] = None,
     ) -> None:
         """Commit the run produced for a reserved ``Idempotency-Key``.
 
@@ -280,6 +281,7 @@ class GatewayApiEndpoints:
         entry["response_id"] = response_id
         entry["payload"] = payload
         entry["status_code"] = status_code
+        entry["headers"] = headers
         entry["pending"] = None
         if pending is not None and not pending.done():
             pending.set_result(True)
@@ -317,7 +319,9 @@ class GatewayApiEndpoints:
         if run is not None:
             return self._stored_response_json(run)
         return JSONResponse(
-            entry.get("payload") or {}, status_code=entry.get("status_code") or 200
+            entry.get("payload") or {},
+            status_code=entry.get("status_code") or 200,
+            headers=entry.get("headers"),
         )
 
     def _idem_conflict(self):
@@ -689,9 +693,9 @@ class GatewayApiEndpoints:
         """
         from starlette.responses import JSONResponse
 
-        obj = self._turn_error(exc)
-        self._idem_record(idem_key, body, response_id, obj, 500)
-        return JSONResponse(obj, status_code=500, headers={"x-should-retry": "false"})
+        obj, headers = self._turn_error(exc), {"x-should-retry": "false"}
+        self._idem_record(idem_key, body, response_id, obj, 500, headers)
+        return JSONResponse(obj, status_code=500, headers=headers)
 
     # ── OpenAI: models ─────────────────────────────────────────────────
     async def openai_models(self, request):

@@ -1423,7 +1423,7 @@ def test_a_cut_turn_is_not_run_again_for_its_key(route, body):
     first, again = asyncio.run(run())
     assert first.status_code == again.status_code == 500
     assert _body(first) == _body(again) and _body(first)["error"]["code"] == "timeout"
-    assert first.headers["x-should-retry"] == "false"
+    assert first.headers["x-should-retry"] == again.headers["x-should-retry"] == "false"
     assert gw._agent.turns == 1
 
 
