@@ -322,6 +322,24 @@ def _call_handler(handler: Callable, context: Any) -> Any:
     return result
 
 
+def _check_step_guardrail(guardrail: Callable, output: Any) -> Tuple[bool, Any]:
+    """Run a step guardrail and return ``(is_valid, feedback)``.
+
+    Besides the ``(bool, feedback)`` tuple, a guardrail may return a
+    ``GuardrailResult`` or raise ``GuardrailRetry``, as it can for an Agent or
+    a Task. Both are rejections here too, not guardrail errors.
+    """
+    from ..guardrails import GuardrailResult, GuardrailRetry
+
+    try:
+        result = guardrail(StepResult(output=output))
+    except GuardrailRetry as e:
+        return False, e.feedback
+    if isinstance(result, GuardrailResult):
+        return result.success, (result.result if result.success else result.error)
+    return result
+
+
 def _step_output_schema(step: Any) -> Tuple[Any, Any]:
     """Return (output_json, output_pydantic) declared on a workflow step."""
     output_json = getattr(step, "output_json", None) or getattr(step, "_output_json", None)
@@ -2596,7 +2614,7 @@ class AgentFlow:
                 guardrail = getattr(step, 'guardrails', None) or getattr(step, 'guardrail', None)
                 if guardrail and output and not step_error:
                     try:
-                        is_valid, feedback = guardrail(StepResult(output=output))
+                        is_valid, feedback = _check_step_guardrail(guardrail, output)
                         if not is_valid:
                             validation_feedback = str(feedback)
                             guardrail_failed = True
@@ -3926,7 +3944,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             guardrail = getattr(step, 'guardrails', None) or getattr(step, 'guardrail', None)
             if guardrail and output and not step_error:
                 try:
-                    is_valid, feedback = guardrail(StepResult(output=output))
+                    is_valid, feedback = _check_step_guardrail(guardrail, output)
                     if not is_valid:
                         validation_feedback = str(feedback)
                         retry_count += 1
