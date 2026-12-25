@@ -5002,9 +5002,9 @@ class ChatMixin:
                     ]
                     or None
                 ),
-                              task_name=None,  # Not available in this context
-                              task_description=None,  # Not available in this context
-                              task_id=None)  # Not available in this context
+                              task_name=task_name,
+                              task_description=task_description,
+                              task_id=task_id)
             self._final_display_shown = True
 
     def _display_generating(self, content: str, start_time: float):
