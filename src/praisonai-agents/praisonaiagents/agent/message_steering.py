@@ -279,6 +279,34 @@ class SteeringMixin:
         
         return None
 
+    def _take_interrupting_note(self) -> Optional[str]:
+        """Take the next note if it has high priority; other notes stay for the model loop.
+
+        Called before a tool runs. The caller must send a returned note to the
+        model, because it has left the queue.
+        """
+        steering = self._message_steering
+        if steering is None or not any(map(self._interrupts, steering.get_pending_messages())):
+            return None
+        context: Dict[str, Any] = {}
+        steering.process_steering(context)
+        notes = context.get("steering_messages") or []
+        if not notes or self._interrupts(notes[-1]):
+            return self._format_steering_note(notes[-1]["content"], notes[-1]["priority"]) if notes else None
+        # A parallel call took the interrupt first: this is the note behind it.
+        for note in notes:
+            steering.queue_message(note["content"], SteeringPriority[note["priority"]].value)
+        return None
+
+    @staticmethod
+    def _interrupts(note: Any) -> bool:
+        """Whether a note has high priority or above; a custom steering object may hold dicts."""
+        priority = note.get("priority") if isinstance(note, dict) else getattr(note, "priority", None)
+        if isinstance(priority, str):
+            priority = getattr(SteeringPriority, priority.upper(), None)
+        priority = getattr(priority, "value", priority)
+        return isinstance(priority, int) and priority >= SteeringPriority.HIGH.value
+
     def _drain_steering_messages(self) -> List[str]:
         """
         Drain all pending steering messages for mid-run injection.

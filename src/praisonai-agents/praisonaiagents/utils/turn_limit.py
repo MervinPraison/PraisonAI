@@ -58,6 +58,27 @@ def request_timeout(configured, left):
     return min(left, configured) if isinstance(configured, (int, float)) and configured > 0 else left
 
 
+def yield_bound(bind, stream):
+    """Yield from ``stream``, entering ``bind()`` around each step and leaving it before the yield.
+
+    A consumer may drive each step in another context or between steps of another stream,
+    so a generator cannot keep context variables set while it is paused.
+    """
+    try:
+        while True:
+            with bind():
+                try:
+                    chunk = next(stream)
+                except StopIteration as stop:
+                    return stop.value
+            yield chunk
+    finally:
+        close = getattr(stream, "close", None)
+        if callable(close):
+            with bind():
+                close()
+
+
 def _close(stream):
     """Close a stream or its LiteLLM transport; an async one returns its awaitable."""
     for owner in (stream, getattr(stream, "response", None), getattr(stream, "completion_stream", None)):
@@ -191,25 +212,25 @@ class _Reader:
     """The daemon thread that reads one synchronous stream, a chunk each time it is asked."""
 
     def __init__(self, stream):
-        self.stream, self.reading, self.closed = stream, False, False
+        self.stream, self.reading, self.closed, self.last = stream, False, False, False
         self._asks, self._answers = queue.SimpleQueue(), queue.SimpleQueue()
-        threading.Thread(target=self._work, daemon=True, name="turn-step").start()
+        self._thread = threading.Thread(target=self._work, daemon=True, name="turn-step")
+        self._thread.start()
 
     def _work(self):
-        chunks, last = None, False
-        while not last and (context := self._asks.get()) is not None:
+        chunks = None
+        while not self.last and (context := self._asks.get()) is not None:
             try:
                 if chunks is None:
                     chunks = context.run(iter, self.stream)
                 answer = context.run(next, chunks, _END), None
             except BaseException as error:  # noqa: BLE001 - raised on the caller's thread
                 answer = None, error
-            last = answer[0] is _END or answer[1] is not None
+            self.last = answer[0] is _END or answer[1] is not None
             self.reading = False
             self._answers.put(answer)
-            if self.closed:
-                _close(self.stream)
-                return
+        if self.closed:
+            _close(self.stream)
 
     def next(self, check):
         self.reading = True
@@ -221,13 +242,15 @@ class _Reader:
                 check()
 
     def close(self):
-        """Close the stream; the reader thread does it if a read is still running."""
+        """Close the stream on the thread that read it: what it holds may be bound to that thread."""
         self.closed = True
         self._asks.put(None)
         if self.reading:
             _unblock_read(self.stream)
-        else:
+        elif self.last or sys.is_finalizing():  # that thread has ended
             _close(self.stream)
+        elif self._thread is not threading.current_thread():  # it is if garbage collection ran there
+            self._thread.join(1)
 
 
 class LimitedStream:

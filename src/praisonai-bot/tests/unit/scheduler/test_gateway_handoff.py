@@ -363,6 +363,7 @@ def test_slow_channel_delays_no_job_and_no_other_channel(monkeypatch, tmp_path):
     async def scenario():
         nonlocal release
         release = asyncio.Event()
+        before = asyncio.all_tasks()  # Python 3.11 runs wait_for() in a second task
         await gw._scheduled_outbox.enqueue("a", "whatsapp:1", {"text": "stuck"})
         await gw._scheduled_outbox.enqueue("b", "telegram:8", {"text": "queued"})
         gw._start_scheduler_tick(interval=0.05)
@@ -376,8 +377,7 @@ def test_slow_channel_delays_no_job_and_no_other_channel(monkeypatch, tmp_path):
             await until(lambda: gw._scheduled_outbox.status_for("a") == "sent")
         finally:
             gw._scheduler_task.cancel()
-            await asyncio.sleep(0.05)
-        assert len(asyncio.all_tasks()) == 1  # the drains stopped with the tick
+        await until(lambda: asyncio.all_tasks() <= before)  # the drains stop with the tick
 
     release = None
     asyncio.run(asyncio.wait_for(scenario(), 20))
