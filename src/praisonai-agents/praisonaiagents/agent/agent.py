@@ -619,20 +619,22 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 "Install with: pip install praisonai"
             )
     
+    def _declared_tool(self, name):
+        """The tool of this Agent that ``name`` stands for, or None."""
+        # Only declared tools: never globals() or __main__, which execution
+        # refuses too (see ToolExecutionMixin._execute_tool_impl).
+        for tool in self.tools:
+            if callable(tool) and getattr(tool, '__name__', '') == name:
+                return tool
+        return None
+
     def _generate_tool_definition(self, function_name):
         """
         Generate a tool definition from a function name by inspecting the function.
         """
         logger.debug(f"Attempting to generate tool definition for: {function_name}")
 
-        # Only declared tools: never globals() or __main__, which execution
-        # refuses too (see ToolExecutionMixin._execute_tool_impl).
-        func = None
-        for tool in self.tools:
-            if callable(tool) and getattr(tool, '__name__', '') == function_name:
-                func = tool
-                break
-
+        func = self._declared_tool(function_name)
         logger.debug(f"Looking for {function_name} in agent tools: {func is not None}")
 
         if not func or not callable(func):

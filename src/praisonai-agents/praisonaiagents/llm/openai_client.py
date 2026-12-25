@@ -581,6 +581,9 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
                 params.setdefault("max_completion_tokens", params.pop("max_tokens"))
             for key in _REASONING_UNSUPPORTED_PARAMS:
                 params.pop(key, None)
+    if "tool_choice" in params:
+        from ..tools.schema import _settle_tool_choice
+        _settle_tool_choice(params)
     return params
 
 # Constants
@@ -1495,6 +1498,8 @@ class OpenAIClient:
                     responses_tools.append(tool)
             params["tools"] = responses_tools
             params["tool_choice"] = kwargs.pop("tool_choice", "auto")
+            from ..tools.schema import _settle_tool_choice
+            _settle_tool_choice(params)
 
         # ── Scalar params ────────────────────────────────────────────────
         if temperature is not None:

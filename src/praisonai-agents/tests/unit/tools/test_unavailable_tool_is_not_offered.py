@@ -111,3 +111,67 @@ def test_tool_choice_is_not_sent_without_tools(tools, key, monkeypatch):
     key["set"] = True
     agent.chat("hi", stream=False, tool_choice="required")
     assert requests == [([], None), (["charge_card"], "required")]
+
+
+NAMED = {"type": "function", "function": {"name": "charge_card"}}
+
+
+def _request(route, tools, choice):
+    """The request parameters that ``route`` makes from the tools an Agent offers."""
+    messages = [{"role": "user", "content": "hi"}]
+    if route.startswith("litellm"):
+        from praisonaiagents.llm.llm import LLM
+        llm = LLM(model="gpt-4o-mini")
+        tools = llm._format_tools_for_litellm(tools)
+        if route == "litellm-responses":
+            return llm._build_responses_params(messages, tools=tools, tool_choice=choice)
+        return llm._build_completion_params(messages=messages, tools=tools, tool_choice=choice)
+    agent = Agent(name="a", instructions="x", model="gpt-4o-mini", tools=tools)
+    tools = agent._format_tools_for_completion()
+    if route == "openai-responses":
+        return agent._openai_client._build_responses_input(
+            messages, "gpt-4o-mini", None, tools, tool_choice=choice)
+    from praisonaiagents.llm.openai_client import _normalize_chat_params
+    return _normalize_chat_params(
+        {"model": "gpt-4o-mini", "messages": messages, "tools": tools, "tool_choice": choice})
+
+
+@pytest.mark.parametrize("route", ["litellm-chat", "litellm-responses", "openai-chat", "openai-responses"])
+def test_tool_choice_fits_the_tools_that_are_left(route, tools, key, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "not-needed")
+    for choice in ("required", NAMED):
+        assert "tool_choice" not in _request(route, tools[:2], choice)  # none is left
+    assert _request(route, tools, "required")["tool_choice"] == "required"
+    assert _request(route, tools, NAMED)["tool_choice"] == "auto"  # the named one is gone
+    key["set"] = True
+    assert _request(route, tools, NAMED)["tool_choice"] == NAMED
+
+
+def test_a_tool_passed_by_name_follows_the_check(tools, key):
+    agent = Agent(name="a", instructions="x", model="gpt-4o-mini", tools=tools)
+    named = ["charge_card", "lookup"]
+
+    def offered():
+        in_prompt = "charge_card" in agent._build_system_prompt(tools=named)
+        return _names(agent._format_tools_for_completion(named)), in_prompt
+
+    assert offered() == (["lookup"], False)
+    key["set"] = True
+    assert offered() == (["charge_card", "lookup"], True)
+    key.clear()
+    assert offered() == (["lookup"], False)
+
+
+def test_a_registered_tool_passed_by_name_follows_the_check(tools, key):
+    from praisonaiagents.llm.llm import LLM
+    from praisonaiagents.tools.registry import get_registry
+
+    registry = get_registry()
+    registry.register(tools[0], name="pay_by_name")
+    try:
+        llm = LLM(model="gpt-4o-mini")
+        assert llm._format_tools_for_litellm(["pay_by_name"]) is None
+        key["set"] = True
+        assert _names(llm._format_tools_for_litellm(["pay_by_name"])) == ["charge_card"]
+    finally:
+        registry.unregister("pay_by_name")

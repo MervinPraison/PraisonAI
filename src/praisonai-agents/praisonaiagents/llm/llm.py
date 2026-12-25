@@ -3754,10 +3754,11 @@ Respond with ONLY a valid JSON tool call in this format:
             for tool in tools
         ]
         
+        from ..tools.registry import get_registry
         from ..tools.schema import _has_dynamic_tool_schema, _is_tool_available
 
         # Asked on every request, before the cache: a tool may become available later.
-        tools = [tool for tool in tools if _is_tool_available(tool)]
+        tools = [tool for tool in tools if _is_tool_available(tool, get_registry().get)]
         if not tools:
             return None
         tools_key = None if _has_dynamic_tool_schema(tools) else self._get_tools_cache_key(tools)
@@ -8384,8 +8385,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 
                 logger.debug(f"Claude memory tool enabled with beta header: {beta_header}")
 
-        if not params.get('tools'):
-            params.pop('tool_choice', None)  # providers reject it alone; no tool may be available now
+        from ..tools.schema import _settle_tool_choice
+        _settle_tool_choice(params)
 
         # Map hosted MCP tools to Anthropic mcp_servers + mcp_toolset + beta header
         model_lower = str(params.get("model") or self.model or "").lower()
@@ -8771,6 +8772,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                           'frequency_penalty', 'logit_bias'):
                 params.pop(param, None)
 
+        from ..tools.schema import _settle_tool_choice
+        _settle_tool_choice(params)
         return params
 
     def _prepare_responses_continuation(self, params: Dict[str, Any]) -> Any:

@@ -2013,10 +2013,8 @@ class AgentFlow:
                             result = self._run_impl(input, llm, verbose, stream)
                         finally:
                             self._active_shared_compute = None
-                if _run is not None and isinstance(result, dict) and result.get("status") == "failed":
+                if _run is not None and isinstance(result, dict) and result.get("status") in ("failed", "cancelled"):
                     _run["status"] = "failed"
-                if self.status == "failed" and _stopped():  # the stop cut a step short
-                    self.status = result["status"] = "cancelled"
                 return result
         except Exception:
             self.status = "cancelled" if _stopped() else "failed"
@@ -2815,7 +2813,9 @@ class AgentFlow:
         # step with on_error="continue" that still failed) instead of always
         # reporting "completed". A prior on_error="stop" break already set
         # self.status = "failed".
-        if self.status != "failed" and any(
+        if _stopped():  # also when the step that ran at the cancel was the last one
+            self.status = "cancelled"
+        elif self.status != "failed" and any(
             r.get("status") == "failed" for r in results
         ):
             self.status = "failed"
@@ -2828,7 +2828,7 @@ class AgentFlow:
         final_result = {
             # A failed run must not expose an earlier step's value as its
             # output; partial results stay available under "steps".
-            "output": None if self.status == "failed" else previous_output,
+            "output": previous_output if self.status == "completed" else None,
             "steps": results,
             "variables": all_variables,
             "status": self.status
@@ -2836,7 +2836,7 @@ class AgentFlow:
         # Surface *why* a failed run failed. Callers (the CLI included) read
         # result["error"]; without it a genuine failure printed
         # "Workflow failed: Unknown error".
-        if self.status == "failed":
+        if self.status != "completed":
             reasons = [
                 f"{r.get('step')}: {r.get('error')}"
                 for r in results
@@ -2851,7 +2851,7 @@ class AgentFlow:
                 ]
                 final_result["error"] = (
                     "step(s) failed: " + ", ".join(failed_names)
-                    if failed_names else "workflow failed"
+                    if failed_names else f"workflow {self.status}"
                 )
         
         # Call on_workflow_complete callback
@@ -3190,14 +3190,16 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                         status = replay.get("status", status)
                     _replay_step_end(replay, status, output, replay.get("variables"))
         
-        if failure_reason is None:
+        if _stopped():
+            self.status, failure_reason = "cancelled", failure_reason or "workflow cancelled"
+        elif failure_reason is None:
             self.status = "completed"
         
         self._reset_approval_token()
         
         final_result = {
             # Same contract as the sequential path: no stale output on failure.
-            "output": None if self.status == "failed" else previous_output,
+            "output": previous_output if self.status == "completed" else None,
             "steps": results,
             "variables": all_variables,
             "status": self.status
