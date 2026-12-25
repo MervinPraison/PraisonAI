@@ -2,6 +2,7 @@
 import asyncio
 import gc
 import threading
+import weakref
 
 import pytest
 from pydantic import BaseModel
@@ -146,3 +147,42 @@ def test_an_async_timeout_says_whether_the_target_began(release, typed, reached)
     error = asyncio.run(main())
     assert error.target_started is reached
     assert error.is_retryable  # the caller may still decide to try again
+
+
+@pytest.mark.parametrize("ran_a_tool", [True, False])
+def test_waiting_for_a_busy_target_is_not_its_turn(release, ran_a_tool):
+    """The target answers somebody else, or it has run a tool that waits for a busy agent."""
+    busy, charged = threading.Event(), []
+
+    def own_turn(request):
+        busy.set()
+        release.wait(10)
+        return "own"
+
+    def work():
+        """Work with the third agent."""
+        charged.append(1)
+        return third.chat("nested")
+
+    third = Agent(name="third", instructions="x", llm=ScriptedModel([own_turn, "later"]))
+    script = [ScriptedModel.tool_call("work", {}), "late"] if ran_a_tool else [own_turn, "late"]
+    target = Agent(name="target", instructions="x", tools=[work], llm=ScriptedModel(script))
+    holder = threading.Thread(target=(third if ran_a_tool else target).chat, args=("own",), daemon=True)
+    holder.start()
+    assert busy.wait(5)
+    source = Agent(name="source", instructions="x", tools=[work], llm=ScriptedModel(["unused"]))
+    with pytest.raises(HandoffTimeoutError) as error:
+        Handoff(target, config=HandoffConfig(timeout_seconds=LIMIT)).execute_programmatic(source, "go")
+    release.set()
+    holder.join(5)
+    assert error.value.target_started is ran_a_tool
+    assert len(charged) == ran_a_tool
+
+
+def test_an_ended_turn_is_freed_at_once(release):
+    from praisonaiagents.agent.turn_lock import _Turn
+
+    turn = _Turn()
+    gone = weakref.ref(turn)
+    del turn
+    assert gone() is None

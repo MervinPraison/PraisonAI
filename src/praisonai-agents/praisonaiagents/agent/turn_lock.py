@@ -31,8 +31,10 @@ class _Turn:
     wants = None  # the lock it waits for
     lent = False  # whether a worker or task may run as it
 
+    whole = property(lambda self: self._of or self)  # the turn that a branch belongs to
+
     def __init__(self, whole=None):
-        self.whole = whole or self  # the turn that a branch belongs to
+        self._of = whole  # not self: a cycle would leave every ended turn to the collector
         self.branches = []  # calls that the turn runs side by side; it goes on after the last
 
     @contextmanager
@@ -66,6 +68,8 @@ _create_guard = threading.Lock()
 # id(agent) -> a mark that is true while the turn holds the agent. A stream may end in another
 # context than one that it ran in, so it empties its mark instead of only dropping it.
 _held = contextvars.ContextVar("praisonai_agent_turn_held", default={})
+# The Event of a handoff that is about to start its target's turn.
+_begun = contextvars.ContextVar("praisonai_agent_turn_begun", default=None)
 _turn_ids = contextvars.ContextVar("praisonai_agent_turn_ids", default={})
 
 
@@ -202,6 +206,29 @@ def _waiting(agent, lock):
 
 
 @contextmanager
+def reports_begin(event):
+    """Keep ``event`` set, except while the first turn started in here queues for its agent."""
+    event.set()
+    token = _begun.set(event)
+    try:
+        yield
+    finally:
+        _begun.reset(token)
+
+
+@contextmanager
+def _queued():
+    """Around the wait for an agent: gives a function to call when the turn begins."""
+    event, token = _begun.get(), _begun.set(None)  # turns inside this one do not count
+    if event is not None:
+        event.clear()
+    try:
+        yield event.set if event is not None else lambda: None
+    finally:
+        _begun.reset(token)
+
+
+@contextmanager
 def _running(lock, waiter=None):
     turn = _owners[lock] = _Turn()
     token = _turn.set(turn)
@@ -261,7 +288,8 @@ def serial_turn(method):
             with _bind_turn_id(self):
                 return method(self, *args, **kwargs)
         lock = _thread_lock(self)
-        with _waiting(self, lock) as waiter, lock, _running(lock, waiter), _bind_turn_id(self):
+        with _waiting(self, lock) as waiter, _queued() as begun, lock, _running(lock, waiter), _bind_turn_id(self):
+            begun()
             token = _held.set({**held, id(self): True})
             try:
                 return method(self, *args, **kwargs)
@@ -279,8 +307,9 @@ def serial_aturn(method):
             with _bind_turn_id(self):
                 return await method(self, *args, **kwargs)
         lock = _loop_lock(self)
-        with _waiting(self, lock):
+        with _waiting(self, lock), _queued() as begun:
             async with lock:
+                begun()
                 token = _held.set({**held, id(self): True})
                 try:
                     with _running(lock), _bind_turn_id(self):

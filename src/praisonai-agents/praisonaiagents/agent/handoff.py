@@ -824,6 +824,7 @@ class Handoff:
     ) -> Any:
         """Apply a shared deadline to admission, history locking and execution."""
         from .async_safety import _LockAcquireTimeout
+        from .turn_lock import reports_begin
 
         timeout = self.config.timeout_seconds
         if timeout != timeout:  # NaN must not silently disable the deadline.
@@ -887,7 +888,8 @@ class Handoff:
                     started.set()
                     if remaining() == 0.0:
                         raise timeout_error()
-                    return call()
+                    with reports_begin(started):
+                        return call()
             finally:
                 _handoff_targets_var.reset(token)
                 if semaphore is not None:
@@ -952,11 +954,11 @@ class Handoff:
         effective_tools: Optional[List[Any]], 
         context: Dict[str, Any],
         prior_messages: Optional[List[Any]] = None,
-        on_start: Callable[[], None] = lambda: None,
+        started: Optional[threading.Event] = None,
     ) -> str:
         """Execute handoff through the target agent's full async chat pipeline.
 
-        ``on_start`` is called when the target's turn begins, after the wait for its history.
+        ``started`` is set when the target's turn begins, after the wait for its history.
         """
         target_model_ref = self._extract_model_ref(self.agent)
         logger.debug(
@@ -966,13 +968,16 @@ class Handoff:
             _get_handoff_depth(),
         )
         from .chat_mixin import _achat_or_raise_if_cut
+        from .turn_lock import reports_begin
 
         async with self._seed_target_history_async(prior_messages):
-            on_start()
             async_chat = getattr(self.agent, 'achat', None)
             if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
-                response = await _achat_or_raise_if_cut(self.agent, prompt, tools=effective_tools)
+                with reports_begin(started or threading.Event()):
+                    response = await _achat_or_raise_if_cut(self.agent, prompt, tools=effective_tools)
             else:
+                if started is not None:
+                    started.set()
                 loop = asyncio.get_running_loop()
                 response = await loop.run_in_executor(
                     None, lambda: self.agent.chat(prompt, tools=effective_tools)
@@ -1283,7 +1288,7 @@ class Handoff:
                 # Resolve runtime at turn-time for async execution
                 response = await self._execute_with_runtime_resolution_async(
                     source_agent, full_prompt, effective_tools, kwargs,
-                    prior_messages=handoff_data.messages, on_start=started.set,
+                    prior_messages=handoff_data.messages, started=started,
                 )
                 
                 result = HandoffResult(
@@ -2166,7 +2171,7 @@ class TypedHandoff(Handoff, Generic[T]):
                 
                 response = await self._execute_with_runtime_resolution_async(
                     source_agent, full_prompt, self._compute_effective_tools(source_agent),
-                    kwargs, prior_messages=handoff_data.messages, on_start=started.set,
+                    kwargs, prior_messages=handoff_data.messages, started=started,
                 )
                 
                 return HandoffResult(
