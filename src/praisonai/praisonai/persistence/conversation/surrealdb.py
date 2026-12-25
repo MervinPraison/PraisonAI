@@ -257,6 +257,8 @@ class SurrealDBConversationStore(ConversationStore):
         ]
     
     def delete_messages(self, session_id: str, message_ids: Optional[List[str]] = None) -> int:
+        if message_ids is not None and not message_ids:
+            return 0
         if message_ids:
             self._run_sync(
                 self._client.query(

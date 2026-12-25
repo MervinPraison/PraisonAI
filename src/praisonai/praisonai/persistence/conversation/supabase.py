@@ -263,6 +263,8 @@ class SupabaseConversationStore(ConversationStore):
         ]
     
     def delete_messages(self, session_id: str, message_ids: Optional[List[str]] = None) -> int:
+        if message_ids is not None and not message_ids:
+            return 0
         if message_ids:
             result = self._client.table(self.messages_table).delete().eq("session_id", session_id).in_("id", message_ids).execute()
         else:
