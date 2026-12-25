@@ -13,6 +13,7 @@ import {
   type LLMEvent,
 } from '../../../src/llm/index';
 import { tool } from '../../../src/tools/decorator';
+import { quickBackOff } from './quick-back-off';
 
 const mockCreate = jest.fn<(...args: any[]) => any>();
 
@@ -152,12 +153,14 @@ describe('BaseLLM tool loop', () => {
         return alwaysCallsTool();
       });
       const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const restoreTimers = quickBackOff();
       try {
         const llm = new BaseLLM({ model: 'gpt-4o-mini' });
         const result = await llm.generateWithTools([{ role: 'user', content: 'loop' }], [add], { maxIter: 1 });
         expect(result.stopReason).toBe('max_steps');
         expect(result.text).toBe(STEP_LIMIT_FALLBACK_MESSAGE);
       } finally {
+        restoreTimers();
         warn.mockRestore();
       }
     });

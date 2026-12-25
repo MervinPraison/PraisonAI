@@ -11,6 +11,7 @@ import { OpenAIProvider } from '../../../src/llm/providers/openai';
 import { AnthropicProvider } from '../../../src/llm/providers/anthropic';
 import { GoogleProvider } from '../../../src/llm/providers/google';
 import { AISDKBackend } from '../../../src/llm/providers/ai-sdk/backend';
+import { quickBackOff } from './quick-back-off';
 
 type Mode = 'ok' | 'end' | 'reset' | 'length' | 'error' | 'hang' | 'http500' | 'emptyLength';
 
@@ -205,14 +206,8 @@ describe('a cancelled request before any answer', () => {
 });
 
 describe('opening a stream', () => {
-  const quickTimers = () => {
-    const real = setTimeout;
-    jest.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number, ...args: unknown[]) =>
-      real(fn, ms !== undefined && ms >= 500 && ms < 30000 ? 1 : ms, ...(args as []))) as typeof setTimeout);
-  };
-
   it.each(PATHS.filter(([name]) => name === 'AnthropicProvider' || name === 'GoogleProvider'))('%s retries a failed open', async (_name, run) => {
-    quickTimers();
+    quickBackOff();
     mode = 'http500';
     failuresLeft = 2;
     expect((await run(() => {})).text).toBe('half answer');

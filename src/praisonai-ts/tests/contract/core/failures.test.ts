@@ -1,5 +1,6 @@
 /** Providers fail in many ways: recover from the short ones, report the rest honestly. */
 import { contractCase, mentions, outcome, PATHS } from './support';
+import { quickBackOff } from '../../unit/llm/quick-back-off';
 
 /** Tells the client to retry almost at once, so no test waits for a back-off. */
 const soon = { 'retry-after-ms': '1' };
@@ -30,7 +31,8 @@ contractCase('The Retry-After header is honoured', async ({ serve, agent }) => {
 
 contractCase('A connection reset before the reply is recovered', async ({ serve, agent }) => {
   const server = await serve([{ reset: true }, { text: 'ok' }]);
-  expect(await agent(server).chat('go')).toBe('ok');
+  const restore = quickBackOff();
+  expect(await agent(server).chat('go').finally(restore)).toBe('ok');
   expect(server.requests).toHaveLength(2);
 });
 
