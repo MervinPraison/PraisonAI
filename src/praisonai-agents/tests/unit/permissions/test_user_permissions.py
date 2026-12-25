@@ -18,6 +18,7 @@ DENY_TXT = {"read:*.txt": "deny"}
 def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    monkeypatch.delenv("PRAISONAI_TOOL_SAFETY", raising=False)
     monkeypatch.setattr("praisonaiagents.permissions.manager.DEFAULT_PERMISSIONS_DIR", str(tmp_path / "perms"))
     monkeypatch.chdir(tmp_path)
     previous = set_user_permissions(None)
@@ -1029,3 +1030,104 @@ def test_an_agent_with_rules_can_be_deep_copied(rules, no_answer):
     assert _denied(twin) and not _decide(twin, WRITE, False)
     assert twin._permission_manager is not agent._permission_manager
     assert twin._permission_manager._lock is not agent._permission_manager._lock
+
+
+@pytest.mark.parametrize("source", ["user", "python", "file"])
+@pytest.mark.parametrize("value", [
+    {"priority": "5"}, {"priority": "high"}, {"priority": None}, {"agent_name": ["a"]}, {"is_regex": []},
+])
+def test_the_users_denials_hold_next_to_a_rule_with_an_unreadable_value(source, value):
+    rules = {"web:a": {"action": "ask", **value}, "web:b": {"action": "allow", **value}, "web:c": "allow"}
+    set_user_permissions({**(rules if source == "user" else {}), **DENY_TXT})
+    agent = Agent(name="a", instructions="x", approval={"permissions": rules} if source == "python" else None)
+    if source == "file":
+        attach_file_permissions(agent, {}, {"permissions": rules})
+    assert _denied(agent) and not _denied(agent, "a.md")
+    assert agent._permission_manager.check("web:a").action == PermissionAction.ASK
+
+
+@pytest.mark.parametrize("rule", [
+    {"action": "deny", "priority": "high"}, {"action": "deny", "agent_name": ["a"]}, " Deny ",
+])
+def test_a_deny_with_an_unreadable_value_still_denies(rule):
+    set_user_permissions({"read:*.txt": rule, "web:*": "allow"})
+    assert _denied(Agent(name="a", instructions="x"))
+
+
+def test_a_rule_that_cannot_be_read_at_all_is_left_out():
+    set_user_permissions({404: "deny", "(": {"action": "deny", "is_regex": True}, **DENY_TXT})
+    agent = Agent(name="a", instructions="x")
+    assert _denied(agent) and not _denied(agent, "a.md")
+
+
+def test_a_priority_must_be_a_number():
+    assert PermissionRule("a", priority="5").priority == 5
+    for value in ("high", None, float("nan")):
+        with pytest.raises(ValueError, match="priority must be a number"):
+            PermissionRule("a", priority=value)
+
+
+def test_rules_are_attached_when_the_current_directory_is_gone(tmp_path, monkeypatch):
+    def gone():
+        raise FileNotFoundError(2, "No such file or directory")
+
+    set_user_permissions({"read:*.txt": "deny", "write:*": "allow"})
+    agent = Agent(name="a", instructions="x")
+    monkeypatch.setattr(os, "getcwd", gone)
+    managers = [Agent(name="a", instructions="x")._permission_manager]
+    agent._permission_manager = None
+    attach_file_permissions(agent, {}, {"permissions": {"web:*": "deny"}})
+    for manager in (*managers, agent._permission_manager):
+        assert manager.check("read:a.txt").action == PermissionAction.DENY
+        assert manager.check(f"write:{tmp_path}/a").action == PermissionAction.ASK  # outside the workspace
+
+
+def test_an_agent_is_not_built_without_the_rules_of_the_user(monkeypatch):
+    def fail(*args, **kwargs):
+        raise RuntimeError("no manager")
+
+    monkeypatch.setattr(PermissionManager, "__init__", fail)
+    set_user_permissions(DENY_TXT)
+    with pytest.raises(ValueError, match="could not be applied to agent 'a': no manager"):
+        Agent(name="a", instructions="x")
+
+
+@pytest.mark.parametrize("nearer, outer, call, expected", [
+    ({"write:[ab].txt": "deny", "write:*": "allow"}, {"write:*.txt": "deny"}, "write:a.txt", "deny"),
+    ({"write:a*": "deny", "write:a.txt": "allow", "write:*": "allow"}, {"write:*.txt": "deny"}, "write:a.txt", "deny"),
+    ({"bash:git *": "allow"}, {"bash:* --force*": "deny"}, "bash:git push --force", "deny"),
+    ({"bash:git *": "allow"}, {"bash:* --force*": "deny"}, "bash:git push", "allow"),
+    ({"write:*": "allow"}, {"write:a*": "ask", "write:?*": "deny"}, "write:ab", "ask"),
+    ({"bash:*": "allow"}, {"^bash:rm": {"action": "deny", "is_regex": True}}, "bash:rm x", "deny"),
+    ({"bash:*--force*": "ask", "bash:git push *": "allow"}, {"bash:git *": "deny"}, "bash:git push x", "allow"),
+    # A rule that is not in force replaces nothing.
+    ({"write:*": "nope"}, {"write:*": "deny"}, "write:a", "deny"),
+    ({"write:*": {"action": "allow", "enabled": False}}, {"write:*": "deny"}, "write:a", "deny"),
+    ({"write:*": {"action": "allow", "priority": "x"}}, {"write:*": "deny"}, "write:a", "deny"),
+])
+def test_file_blocks_keep_each_others_denials(tmp_path, nearer, outer, call, expected):
+    from praisonaiagents.permissions.manager import combine_file_permissions
+
+    assert _manager(tmp_path, combine_file_permissions(nearer, outer)).check(call).action.value == expected
+
+
+@pytest.mark.parametrize("off", [{"enabled": False}, {"agent_name": "b"}])
+def test_an_ask_of_a_file_yields_only_to_a_user_rule_in_force(off):
+    set_user_permissions({"execute_command": {"action": "allow", **off}, "bash:echo *": "allow"})
+    agent = Agent(name="a", instructions="x")
+    attach_file_permissions(agent, {}, {"permissions": {"execute_command": "ask"}})
+    assert agent._permission_manager.check_call("execute_command", "bash:echo hi").action == PermissionAction.ASK
+
+
+@pytest.mark.parametrize("off", [{"enabled": False}, {"agent_name": "b"}])
+def test_a_file_rule_that_is_not_in_force_takes_no_action_of_the_user(off):
+    set_user_permissions({"write:*": "allow"})
+    agent = Agent(name="a", instructions="x")
+    attach_file_permissions(agent, {}, {"permissions": {"write:*": {"action": "deny", **off}, "write:*.txt": "deny"}})
+    assert agent._permission_manager.check("write:a.txt").action == PermissionAction.DENY
+
+
+def test_a_narrower_deny_of_the_user_counts_after_a_wildcard(tmp_path):
+    set_user_permissions({"write:*": "allow", "write:?": "deny"})
+    manager = _manager(tmp_path)
+    assert [manager.check(f"write:{p}").action.value for p in ("a", "ab")] == ["deny", "allow"]

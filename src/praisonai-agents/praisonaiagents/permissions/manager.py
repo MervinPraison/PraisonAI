@@ -290,11 +290,93 @@ def _warn_once(message: str, *args: Any) -> None:
         logger.warning(text)
 
 
+def working_folder() -> str:
+    """The current directory, or a path that holds no file once that directory is gone."""
+    try:
+        return os.getcwd()
+    except OSError:
+        return os.devnull
+
+
+_STRICTNESS = ("allow", "ask", "deny")
+_WILDCARD_RE = re.compile(r"\[!?\]?[^\]]*\]|[*?]")
+_NOT_LITERAL_RE = re.compile(r"[*?\[\]~$%]|\./|//")  # a wildcard, or text with more than one spelling
+
+
+def _action_of(rule: Any) -> Optional[str]:
+    """The action of a rule in a ``permissions`` block, ``None`` for one that is not in force."""
+    if isinstance(rule, dict):
+        fields, rule = rule, rule.get("action", "ask") if rule.get("enabled", True) else None
+        if isinstance(rule, str) and rule.strip().lower() == "allow":
+            priority = fields.get("priority")
+            try:  # as ``load_rules_from_config``, which leaves out what it cannot read
+                PermissionRule.from_config("*", rule, agent_name=fields.get("agent_name"),
+                                           priority=0 if priority is None else priority)
+            except ValueError:
+                return None
+    action = rule.strip().lower() if isinstance(rule, str) else ""
+    return action if action in _STRICTNESS else None
+
+
+def _covers(pattern: str, rule: Any, narrower: str) -> bool:
+    """Whether *pattern* matches all that *narrower* does. In doubt it does not."""
+    if isinstance(rule, dict) and rule.get("is_regex"):
+        return PermissionRule(pattern, is_regex=True).matches(narrower)
+    # Text for the wildcards of *narrower*: a ``*`` may stand for nothing or for a lot.
+    pattern = pattern.replace("[!", "[!\0")  # and any other character may be the one left out
+    return all(fnmatch.fnmatch(_WILDCARD_RE.sub(lambda m: star if m[0] == "*" else "\0", narrower), pattern)
+               for star in ("", "\0" * len(pattern)))
+
+
+def _may_overlap(one: str, rule_one: Any, two: str, rule_two: Any) -> bool:
+    """Whether both patterns may match one call. In doubt they do."""
+    if any(isinstance(r, dict) and r.get("is_regex") for r in (rule_one, rule_two)):
+        return True
+    if fnmatch.fnmatch(one, two) or fnmatch.fnmatch(two, one):
+        return True
+    (start, *_, end), (start2, *_, end2) = (
+        (parts[0], parts[-1]) for parts in (_NOT_LITERAL_RE.split(os.path.normcase(p)) for p in (one, two)))
+    return start.startswith(start2[:len(start)]) and end.endswith(end2[-len(end):] if end else "")
+
+
+def _place_deny(rules: Dict[str, Any], nearer: set, pattern: str, deny: Any) -> Dict[str, Any]:
+    """Add a ``deny`` of an outer block to *rules*, of which the first match decides.
+
+    It goes before the *nearer* rules that permit or ask about the same calls.
+    What is narrower than the denial stays before it, with the stricter action
+    where an earlier rule decided some of its calls.
+    """
+    keys = list(rules)
+    action = {k: _action_of(rules[k]) for k in keys}
+    narrower = [k for k in keys if action[k] and _covers(pattern, deny, k)]
+    wider = [k for k in keys if k in nearer and k not in narrower and action[k] in ("allow", "ask")
+             and _may_overlap(k, rules[k], pattern, deny)]
+    # An ask yields as well, unless a narrower allow would then have to ask for all its calls.
+    for first in wider[:1] + [k for k in wider if action[k] == "allow"][:1]:
+        at = keys.index(first)
+        moved, exact = {}, True
+        for k in narrower:
+            decided = action[k]
+            for p in keys[at:max(at, keys.index(k))]:  # what decided before *k* so far
+                if p in narrower or not action[p] or not _may_overlap(p, rules[p], k, rules[k]):
+                    continue
+                whole = _covers(p, rules[p], k)
+                if action[p] == "deny" and not whole:
+                    moved[p] = rules[p]
+                elif _STRICTNESS.index(action[p]) > _STRICTNESS.index(decided):
+                    decided, exact = action[p], exact and whole
+            moved[k] = rules[k] if decided == action[k] else (
+                {**rules[k], "action": decided} if isinstance(rules[k], dict) else decided)
+        if exact or action[first] == "allow":
+            return {**{k: rules[k] for k in keys[:at]}, **moved, pattern: deny, **rules, **moved}
+    return {**rules, pattern: deny}
+
+
 def combine_file_permissions(*blocks: Any) -> Dict[str, Any]:
     """Merge ``permissions`` blocks of YAML files, the nearest to the agent first.
 
-    The first rule for a pattern counts. A ``deny`` of a later block also holds
-    behind a broader ``allow`` of an earlier one.
+    The first rule in force for a pattern counts. A ``deny`` of a later block
+    also holds next to an ``allow`` of an earlier one that is not narrower.
     """
     rules: Dict[str, Any] = {}
     for block in blocks:
@@ -309,18 +391,15 @@ def combine_file_permissions(*blocks: Any) -> Dict[str, Any]:
         nearer = set(rules)
         for pattern, rule in block.items():
             if pattern in rules:
-                continue
-            action = rule.get("action") if isinstance(rule, dict) else rule
-            broader = next((p for p in rules if p in nearer and fnmatch.fnmatch(pattern, p)), None)
-            if broader is None or str(action).strip().lower() != "deny":
+                if _action_of(rules[pattern]) or not _action_of(rule):
+                    continue
+                _warn_once("The rule %r for pattern '%s' is not in force, the next one for it counts.",
+                           rules.pop(pattern), pattern)
+                nearer.discard(pattern)
+            if _action_of(rule) == "deny":
+                rules = _place_deny(rules, nearer, pattern, rule)
+            else:
                 rules[pattern] = rule
-                continue
-            # The first match decides: put it just before the broader rule, after what is narrower.
-            keys = list(rules)
-            narrower = {k: next(v for p, v in rules.items() if fnmatch.fnmatch(k, p))  # as decided so far
-                        for k in keys if fnmatch.fnmatch(k, pattern)}
-            rules = {**{k: rules[k] for k in keys[:keys.index(broader)]}, **narrower, pattern: rule,
-                     **rules, **narrower}
     return rules
 
 
@@ -343,7 +422,7 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
     manager = getattr(agent, "_permission_manager", None)
     if manager is None:
         manager = agent._permission_manager = PermissionManager(
-            agent_name=getattr(agent, "name", None), workspace_root=os.getcwd()
+            agent_name=getattr(agent, "name", None), workspace_root=working_folder()
         )
     # The user's valid rules for this agent; a rule that is not in force replaces nothing.
     replaced = {r.pattern: r.action for r in reversed(manager._user_rules)
@@ -358,7 +437,9 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
     # Above rules from the command line, so a catch-all there cannot hide these.
     known = set(manager._declared_ids)
     manager.load_rules_from_config(
-        {p: replaced[p].value if p in replaced else a for p, a in rules.items() if p not in saved}, priority_base=60)
+        {p: a if p not in replaced or not _action_of(a)
+         else {**a, "action": replaced[p].value} if isinstance(a, dict) else replaced[p].value
+         for p, a in rules.items() if p not in saved}, priority_base=60)
     added = manager._declared_ids - known
     manager._host_ids |= added
     # A backend with rules of its own answers for this agent, so it needs these too:
@@ -888,8 +969,11 @@ class PermissionManager:
             aside = aside | {r.id for r in self._user_rules + self._rules
                              if r.action == PermissionAction.ALLOW and r.matches(tool_name)}
             by_user = self._user_rule(agent, lambda r: r.matches(tool_name) or r.matches(f"tool:{tool_name}"))
-            theirs = {r.pattern for r in self._user_rules}
-            declared = [r for r in self._rules if r.id in self._declared_ids]
+            theirs, declared = (  # those in force for this agent
+                [r for r in rules if r.enabled and (not r.agent_name or not agent or r.agent_name == agent)]
+                for rules in (self._user_rules, self._rules))
+            theirs = {r.pattern for r in theirs}
+            declared = [r for r in declared if r.id in self._declared_ids]
             if any(r.action == PermissionAction.ASK and r.id not in aside and r.pattern not in theirs
                    and (r.matches(tool_name) or r.matches(f"tool:{tool_name}")) for r in declared):
                 # A file asks, which only a saved answer lifts.
@@ -965,7 +1049,7 @@ class PermissionManager:
                 continue
             if found is None or rule.priority == found.priority and not rule.is_regex \
                     and strictness(rule.action) > strictness(found.action) \
-                    and not fnmatch.fnmatch(found.pattern, rule.pattern):
+                    and not _covers(rule.pattern, None, found.pattern):
                 found = rule
         return found
 
@@ -2147,15 +2231,25 @@ class PermissionManager:
                     elif isinstance(config, dict):
                         # Detailed format: pattern -> {action, description, ...}
                         action = config.get("action", "ask")
-                        rule = PermissionRule.from_config(
-                            pattern,
-                            action,
+                        fields = dict(
                             description=config.get("description"),
                             is_regex=config.get("is_regex", False),
                             priority=config.get("priority", priority_base),
                             agent_name=config.get("agent_name"),
                             enabled=config.get("enabled", True),
                         )
+                        if fields["priority"] is None:
+                            fields["priority"] = priority_base
+                        # An ask or deny also holds when one of these cannot be read.
+                        for name, usual in (("priority", priority_base), ("agent_name", None)) \
+                                if _action_of(action) in ("ask", "deny") else ():
+                            try:
+                                PermissionRule.from_config("*", action, **{name: fields[name]})
+                            except ValueError as e:
+                                fields[name] = usual
+                                _warn_once("Permission rule for pattern '%s': %s. The rule holds without it.",
+                                           pattern, e)
+                        rule = PermissionRule.from_config(pattern, action, **fields)
                     else:
                         _warn_once(
                             "Invalid permission config for pattern '%s': %r. "
