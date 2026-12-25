@@ -58,6 +58,26 @@ def test_the_delivery_target_reaches_the_daemon(commands):
     assert commands[0][-2:] == ["--deliver", "telegram:123:7"]
 
 
+def test_deliver_replaces_the_target_of_the_yaml_file(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from praisonai.cli.features.agent_scheduler import AgentSchedulerHandler
+    from praisonai.scheduler import AgentScheduler
+
+    path = tmp_path / "agents.yaml"
+    path.write_text(
+        "agents:\n  - name: News\n    role: Reporter\n    instructions: Report\n"
+        "task: Check AI news\nschedule:\n  interval: hourly\n  deliver: telegram:111\n"
+    )
+    started = []
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.setattr(AgentScheduler, "start_from_yaml_config",
+                        lambda self: started.append(self) and False)
+    AgentSchedulerHandler.handle_schedule_command(
+        SimpleNamespace(schedule_deliver="telegram:222"), [str(path)])
+    assert started[0]._delivery._deliver == "telegram:222"
+
+
 def test_a_zero_budget_reaches_the_daemon(commands):
     assert _invoke("start", "news", "Check AI news", "--max-cost", "0").exit_code == 0
     assert commands[0][-2:] == ["--max-cost", "0.0"]
