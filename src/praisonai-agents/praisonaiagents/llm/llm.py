@@ -547,6 +547,9 @@ from ..tools.hosted import is_hosted_tool  # noqa: E402
 # tracked call made by that ``llm`` reports its response to ``callback`` so the
 # Agent's cost/token counters and ``max_budget`` cover the whole tool loop.
 _usage_sink = contextvars.ContextVar("praisonai_llm_usage_sink", default=None)
+# (llm, callable(reason)) of the Agent whose turn runs in this context: agents may share an LLM.
+_stop_reason_sink = contextvars.ContextVar("praisonai_llm_stop_reason_sink", default=None)
+_outer_stop_reason_sink = contextvars.ContextVar("praisonai_llm_outer_stop_reason_sink", default=None)
 _agent_request_limiter = contextvars.ContextVar("praisonai_llm_agent_request_limiter", default=None)
 _deferred_history_sink = contextvars.ContextVar("praisonai_llm_deferred_history_sink", default=None)
 # ``(llm, notify, anotify, backoff)``: the owning Agent's ``ON_RETRY`` hooks and the waits of its ``retry=``.
@@ -6316,6 +6319,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     yield self._finalise_on_limit(
                                         messages, "", temperature=temperature, agent_name=agent_name, **kwargs)
                                     break
+                                self._last_stop_reason = "completed"  # not that of a turn a tool ran meanwhile
                                 self._notify_llm_start(agent_name)
 
                                 follow_up_response = self._completion_with_retry(
@@ -6569,6 +6573,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 yield f"Task interrupted: {_stream_cancel_reason()}"
                                 return
                             inject_steering(messages, steering_drain)
+                            self._last_stop_reason = "completed"  # not that of a turn a tool ran meanwhile
                             self._notify_llm_start(agent_name)
                         messages = self._manage_context_in_loop(messages)
                         # Chaining references are scoped to one assistant turn;
@@ -8039,7 +8044,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
     @contextmanager
     def _stop_reason_scope(self):
-        """Restore an active parent's binding when a nested call returns."""
+        """Restore an active parent's binding when a nested call returns.
+
+        A call that ends normally reports its reason again: a tool may have run
+        another turn of the same agent, which reported its own meanwhile.
+        """
         owner = self._stop_reason_context()
         active = getattr(self, "_stop_reason_active_var", None)
         if active is None:
@@ -8052,14 +8061,22 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             reason = contextvars.ContextVar("last_stop_reason", default=None)
             self._last_stop_reason_var = reason
         reason_token = reason.set((owner, "completed"))
+        sink = _stop_reason_sink.get()
+        own_call = nested and _outer_stop_reason_sink.get() is sink  # not another agent's turn
+        sink_token = _outer_stop_reason_sink.set(sink)
         try:
             yield
+            if not own_call:
+                self._report_stop_reason(reason.get()[1])
         finally:
+            _outer_stop_reason_sink.reset(sink_token)
             result = reason.get()
             reason.reset(reason_token)
             active.reset(active_token)
             if nested:
                 self._last_stop_reason_fallback = reason.get()
+                if own_call:
+                    self._report_stop_reason(reason.get()[1])
             else:
                 reason.set(result)
                 self._last_stop_reason_fallback = result
@@ -8100,6 +8117,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         binding = (self._stop_reason_context(), reason)
         var.set(binding)
         self._last_stop_reason_fallback = binding
+        self._report_stop_reason(reason)
+
+    def _report_stop_reason(self, reason: str) -> None:
+        """Tell the Agent whose turn this LLM serves, if any, why it stopped."""
+        sink = _stop_reason_sink.get()
+        if sink is not None and sink[0] is self:
+            sink[1](reason)
 
     @property
     def current_agent_name(self) -> Optional[str]:

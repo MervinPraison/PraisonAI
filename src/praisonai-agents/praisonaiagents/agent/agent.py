@@ -3616,17 +3616,14 @@ Summary:"""
         deadline), ``"planning_failed"`` (a planned turn failed), or ``"error"``. Lets CLI/CI callers
         branch on the terminal reason instead of parsing a magic string.
         """
-        # The OpenAI-native routes record their reason on the agent: agents share
-        # the client, whose own field may describe another agent's turn. Prefer it
-        # so a provider block/refusal isn't masked by a backend default of "completed".
+        # Each turn records its reason on the agent: agents may share the OpenAI client
+        # or an LLM object, whose own field may describe another agent's turn.
         own = getattr(self, '_last_stop_reason', None)
-        # Prefer a specific agent-owned provider block/refusal/truncation before
-        # any backend fallback so a stale backend reason (e.g. ``max_steps``)
-        # cannot mask the OpenAI-native classification recorded for this turn.
-        if own and own != "completed":
-            return own
-        reason = getattr(getattr(self, 'llm_instance', None), '_last_stop_reason', None)
-        return reason or own or "completed"
+        llm = getattr(self, 'llm_instance', None)
+        if (own and own != "completed") or hasattr(type(llm), '_report_stop_reason'):
+            return own or "completed"
+        # An LLM look-alike does not report to the agent.
+        return getattr(llm, '_last_stop_reason', None) or own or "completed"
 
     @property
     def agent_id(self) -> str:

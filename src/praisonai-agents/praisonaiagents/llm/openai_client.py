@@ -3413,6 +3413,7 @@ class OpenAIClient:
                 # The SDK gives up after about 1.5 s, so the agent waits on after it.
                 if followup_backoff:
                     kwargs["_wrap_create"] = _wrap_followup
+                _set_stop_reason(stop_reason)  # not that of a turn a tool ran meanwhile
                 iteration_count += 1
                 if iteration_count >= max_iterations:
                     _set_stop_reason("max_steps")

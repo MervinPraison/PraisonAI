@@ -4082,7 +4082,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     used=current_cost,
                     agent_id=self.name
                 )
-        from ..llm.llm import LLM, _bind_deferred_tool_history, _retry_hook_sink, _usage_sink
+        from ..llm.llm import (
+            LLM, _bind_deferred_tool_history, _retry_hook_sink, _stop_reason_sink, _usage_sink,
+        )
         from ..utils.cost_utils import _lookup_model_pricing
 
         llm = llm if llm is not None else self.llm_instance
@@ -4115,10 +4117,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             token = _usage_sink.set((llm, record))
             retry_token = _retry_hook_sink.set((llm, self._notify_llm_retry, self._anotify_llm_retry,
                                                 self._policy_backoff if self._explicit_retries() else None))
+            stops = _stop_reason_sink.set((llm, partial(setattr, self, "_last_stop_reason")))
             try:
                 with bind_middleware(llm, middleware), _bind_deferred_tool_history(llm, self._deferred_result_sink()):
                     yield
             finally:
+                _stop_reason_sink.reset(stops)
                 _retry_hook_sink.reset(retry_token)
                 _usage_sink.reset(token)
         return bind
@@ -8789,6 +8793,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                             _deferred.release(_store_round)
                             _round_open = False
+                            self._last_stop_reason = "completed"  # not that of a turn a tool ran meanwhile
 
                             # Ask the model for the answer now that the tools have
                             # run. Without this the generator ends here: the tool
