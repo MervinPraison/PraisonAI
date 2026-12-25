@@ -77,3 +77,14 @@ def test_after_llm_sees_the_plan(stub, planner):  # noqa: F811
                    hooks=_hooks(HookEvent.AFTER_LLM, lambda data: seen.append((data.model, data.response))))
     assert agent.start("go") == "hello"
     assert seen[0] == ("gpt-4o" if planner == "other_model" else "gpt-4o-mini", "hello")
+
+
+def test_a_plan_after_switch_model_uses_the_new_model(stub):  # noqa: F811
+    seen = []
+    agent = _agent("custom_llm" if "custom_llm" in ROUTES else ROUTES[-1], stub, planning=True,
+                   hooks=_hooks(HookEvent.BEFORE_LLM, lambda data: seen.append(data.model)))
+    agent.start("go")
+    REQUESTS.clear(), seen.clear()
+    agent.switch_model("openai/gpt-4o")
+    agent.start("go again")
+    assert seen[0] == "openai/gpt-4o" and "gpt-4o" == REQUESTS[0][1]["model"]

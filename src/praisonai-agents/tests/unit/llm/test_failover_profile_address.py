@@ -50,6 +50,12 @@ class _Handler(BaseHTTPRequestHandler):
             {"index": 0, "message": message, "finish_reason": "stop"}]}).encode())
 
 
+@pytest.fixture(autouse=True)
+def _home(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.fixture
 def servers(monkeypatch):
     """``first`` and ``default`` (where a request without an address goes), and what they received."""
@@ -159,6 +165,23 @@ def test_a_profile_without_a_key_does_not_get_the_key_of_the_one_before():
     assert (kwargs["api_key"], kwargs["base_url"]) == ("shared", "http://second/v1")
 
 
+def test_an_nvidia_key_from_the_environment_stays_with_its_profile(monkeypatch):
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    llm = _llm({"api_key": "", "model": "nvidia/nemotron-super"}, {"api_key": ""}, model="gpt-4o-mini", api_key="shared")
+    first, second = llm._failover_manager.list_profiles()
+    request = llm._apply_profile_to_kwargs(first, {"model": "gpt-4o-mini", "api_key": "shared"}, second)
+    assert request["api_key"] == "nv"
+    assert llm._apply_profile_to_kwargs(second, request, first)["api_key"] == "shared"
+
+
+def test_an_address_given_for_one_call_is_kept_within_a_provider():
+    llm = _llm({"api_key": "k1", "model": "groq/llama"}, {"api_key": "k2", "model": "groq/llama2"})
+    second = llm._failover_manager.list_profiles()[1]
+    request = {"model": "groq/llama", "api_key": "k1", "base_url": "http://mine/v1"}
+    kwargs = llm._apply_profile_to_kwargs(second, request)
+    assert (kwargs["model"], kwargs["api_key"], kwargs["base_url"]) == ("groq/llama2", "k2", "http://mine/v1")
+
+
 def test_values_given_for_one_call_are_kept():
     llm = _llm({"api_key": "k1", "base_url": "http://first/v1"}, {"api_key": "k2"})
     kwargs = llm._apply_profile_to_kwargs(
@@ -191,6 +214,7 @@ def test_a_profile_of_another_provider_without_a_model_is_passed_over(servers, m
     ("gpt-4o-mini", "claude-3-5-haiku-20241022", False),
     ("gpt-4o-mini", "openai/gpt-4o", True),
     ("my-own-model", "gpt-4o-mini", True),
+    ("nvidia/nemotron-super", "nvidia/nemotron-super", True),
 ])
 def test_the_shared_key_stays_with_its_provider(model, own, keeps_key):
     llm = _llm({"model": own, "api_key": ""}, model=model, api_key="shared")

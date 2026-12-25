@@ -20,7 +20,9 @@ def list_items() -> str:
 
 
 @pytest.fixture
-def agent():
+def agent(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     return Agent(name="shop", instructions="x", model="gpt-4o-mini", tools=[fetch_price, list_items])
 
 

@@ -13,6 +13,7 @@ RULES = PolicyConfig(rules=[{"resource": "tool:fetch_*", "action": "deny"}])
 @pytest.fixture(autouse=True)
 def _env(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENAI_API_KEY", "x")
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
 
 

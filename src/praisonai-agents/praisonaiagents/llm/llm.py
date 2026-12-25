@@ -1763,8 +1763,9 @@ Respond with ONLY a valid JSON tool call in this format:
     @staticmethod
     def _other_provider(model: Any, new_model: Any) -> bool:
         """True when the two models name different providers; an unknown bare name counts as OpenAI-compatible."""
-        from .model_providers import resolve_provider
-        first, second = (resolve_provider(str(name or "")) or "openai" for name in (model, new_model))
+        from .model_providers import resolve_provider, to_litellm_nvidia_nim
+        first, second = (resolve_provider(to_litellm_nvidia_nim(name) or str(name or "")) or "openai"
+                         for name in (model, new_model))
         return first != second
 
     def _serves_shared_model(self, profile: "AuthProfile") -> bool:
@@ -1807,9 +1808,13 @@ Respond with ONLY a valid JSON tool call in this format:
         from .model_providers import to_litellm_nvidia_nim
         own_model = profile.model and kwargs.get("model") in (
             profile.model, f"openai/{profile.model}", to_litellm_nvidia_nim(profile.model))
+        own_key = profile.api_key
         if own_model:
+            if not own_key and str(kwargs["model"]).startswith("nvidia_nim/"):
+                # The key that _apply_nvidia_nim_credentials gave the request.
+                own_key = os.getenv("NVIDIA_NIM_API_KEY") or os.getenv("NVIDIA_API_KEY") or "not-used"
             kwargs["model"] = self._shared_route["model"]
-        for key, own in (("base_url", profile.base_url), ("api_base", profile.base_url), ("api_key", profile.api_key)):
+        for key, own in (("base_url", profile.base_url), ("api_base", profile.base_url), ("api_key", own_key)):
             if (own and kwargs.get(key) == own) or (own_model and key not in kwargs):
                 # None, not a missing key: this request goes to the default address.
                 kwargs[key] = self._shared_route[key]
@@ -1826,6 +1831,7 @@ Respond with ONLY a valid JSON tool call in this format:
         """
         kwargs = dict(kwargs)
         previous = previous or self._current_profile
+        model_before = kwargs.get("model")
         if previous and previous is not profile:
             self._leave_profile(previous, kwargs)
         if profile.model:
@@ -1835,8 +1841,11 @@ Respond with ONLY a valid JSON tool call in this format:
             if self._other_provider(kwargs.get("model"), new_model):
                 # A key or endpoint carried over to another provider is the
                 # wrong vendor's; the profile's own values are re-applied below.
+                # What the caller gave for the provider just left stays with it.
+                left = not self._other_provider(model_before, new_model)
                 for key in ("api_key", "base_url", "api_base"):
-                    kwargs.pop(key, None)
+                    if not left or kwargs.get(key) == self._shared_route[key]:
+                        kwargs.pop(key, None)
             kwargs["model"] = new_model
         if profile.api_key:
             kwargs["api_key"] = profile.api_key
@@ -3277,6 +3286,12 @@ Respond with ONLY a valid JSON tool call in this format:
         # Find the target function
         target_function = None
         for tool in available_tools:
+            if isinstance(tool, dict):  # definitions that a hook rewrote
+                definition = tool.get("function") or {}
+                accepted = (definition.get("parameters") or {}).get("properties")
+                if definition.get("name") == function_name and accepted:
+                    return {name: value for name, value in arguments.items() if name in accepted}
+                continue
             tool_name = getattr(tool, '__name__', str(tool))
             if tool_name == function_name:
                 target_function = tool

@@ -416,7 +416,9 @@ def _called_actions(chain: List[Any], given: List[Any]) -> List[Any]:
                     return [bound["action"]]
         elif not inspect.isroutine(level):
             target = None if inspect.isclass(level) else getattr(level, "_signature_target", None)
-            entry = target() if target else getattr(level, "run", None) or getattr(level, "_run", level)
+            # A class is run by the method that the agent picks for it, ``_run`` first.
+            first, second = ("_run", "run") if inspect.isclass(level) else ("run", "_run")
+            entry = target() if target else getattr(level, first, None) or getattr(level, second, level)
         try:
             params = inspect.signature(entry).parameters
         except (TypeError, ValueError):

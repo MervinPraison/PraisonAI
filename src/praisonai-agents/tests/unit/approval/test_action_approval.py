@@ -60,7 +60,11 @@ class Backend:
 
 
 @pytest.fixture(autouse=True)
-def _no_standing_grant(monkeypatch):
+def _own_state(monkeypatch, tmp_path):
+    from praisonaiagents.tools import registry
+    monkeypatch.setattr(registry, "_global_registry", registry.ToolRegistry())
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
 
 
@@ -234,3 +238,26 @@ def test_modes_that_never_ask_refuse_the_action(permission_mode):
     assert "did list" in str(agent.execute_tool("mail", {"action": "list"}))
     assert agent.execute_tool("mail", {"action": "send"})["approval_denied"]
     assert mail.ran == ["list"] and not backend.requests
+
+
+def test_a_class_asks_for_the_method_that_runs():
+    class Mail:
+        approval_actions = {"list": None, "send": "high"}
+
+        def run(self, action="list"):
+            return action
+
+        def _run(self, action="send"):
+            return action
+
+    assert action_approval_risk(Mail, {}) == "high"
+    assert action_approval_risk(Mail(), {}) is None
+
+
+def test_the_action_that_runs_is_the_one_that_is_checked():
+    from praisonaiagents.tools.tool_proxy import _bind_kwargs
+
+    def mail(action, /, **kwargs):
+        return action
+
+    assert _bind_kwargs(mail, ("send",), {"action": "list", "to": "a"}) == {"action": "send", "to": "a"}

@@ -898,10 +898,12 @@ class ExecutionMixin:
 
     def _get_planning_agent(self):
         """Lazy load PlanningAgent for planning mode."""
+        model = self._planning_model_name()
+        if getattr(self, "_planning_agent_model", model) != model:
+            self._planning_agent = None  # built before switch_model()
         if self._planning_agent is None and self.planning:
             from ..planning import PlanningAgent
 
-            model = self._planning_model_name()
             planner = PlanningAgent(
                 llm=model,
                 tools=self.planning_tools,
@@ -916,7 +918,7 @@ class ExecutionMixin:
             else:
                 ask = partial(self._ask_planner_model, planner)
             planner._completer = partial(self._request_plan, ask)
-            self._planning_agent = planner
+            self._planning_agent, self._planning_agent_model = planner, model
         return self._planning_agent
 
     @serial_aturn
