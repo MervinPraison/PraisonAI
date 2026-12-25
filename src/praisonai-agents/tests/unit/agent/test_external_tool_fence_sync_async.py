@@ -119,9 +119,7 @@ def test_external_tool_output_is_fenced(stub, mode, route):
 
 
 @pytest.mark.parametrize("mode,route", [
-    ("chat", "openai_client"), ("achat", "openai_client"), ("chat", "custom_llm"),
-    pytest.param("achat", "custom_llm", marks=pytest.mark.xfail(
-        strict=True, reason="this route does not advertise an MCP server given in a tools list")),
+    ("chat", "openai_client"), ("achat", "openai_client"), ("chat", "custom_llm"), ("achat", "custom_llm"),
 ])
 def test_mcp_tool_output_is_fenced(stub, mode, route, monkeypatch):
     from praisonaiagents.mcp.mcp import MCP
