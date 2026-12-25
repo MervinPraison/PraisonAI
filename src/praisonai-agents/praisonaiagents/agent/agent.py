@@ -6526,6 +6526,7 @@ Answer:"""
                 current_response = self._completion_text(response).strip()
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
+                self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
                 raise Exception(f"Agent {self.name} guardrail retry failed: {e}")
 
         return current_response
@@ -6623,6 +6624,7 @@ Answer:"""
                 current_response = self._completion_text(response).strip()
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
+                self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
                 raise Exception(f"Agent {self.name} guardrail retry failed: {e}")
 
         return current_response

@@ -2751,7 +2751,8 @@ class OpenAIClient:
             display_fn: Display function for streaming
             reasoning_steps: Whether to show reasoning
             verbose: Whether to show verbose output
-            max_iterations: Maximum tool calling iterations
+            max_iterations: Maximum tool calling iterations. When they are spent, one
+                more request without tools asks for the answer.
             stream_callback: Optional callback for StreamEvent emission (can be sync or async)
             emit_events: Whether to emit StreamEvents (requires stream_callback)
             **kwargs: Additional API parameters
@@ -3343,6 +3344,12 @@ class OpenAIClient:
                     _choice.message.content = _continuation.stitch(_choice.message.content)
                 if _truncated and _choice.message.content and stop_reason == "completed":
                     _set_stop_reason("length_truncated")
+                if _answer_only:
+                    _choice.message.tool_calls = None  # a server may call tools it was not offered
+                    if not _choice.message.content and classify_finish_reason(
+                            getattr(_choice, "finish_reason", None), getattr(_choice.message, "refusal", None)) is None:
+                        from .llm import LLM
+                        _choice.message.content = LLM.STEP_LIMIT_FALLBACK_MESSAGE
                 break
 
         # Usage is recorded per iteration inside the loop above so every billed
