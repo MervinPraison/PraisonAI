@@ -43,10 +43,15 @@ class BasicRAGSchemaProvider(RAGSchemaProvider):
     Basic schema provider: simpler validation, and defaults in the CLI mappings.
     """
     
+    # This provider's flag map is public, and a replaced map is used
+    _cli_flag_map = property(
+        lambda self: self.cli_flag_map,
+        lambda self, value: setattr(self, "cli_flag_map", value),
+    )
+    
     def __init__(self):
         super().__init__()
         self.schema_class = BasicRAGSchema
-        self.cli_flag_map = self._cli_flag_map
     
     def validate(self, config: Dict[str, Any]) -> ValidationResult:
         """Basic validation without Pydantic."""

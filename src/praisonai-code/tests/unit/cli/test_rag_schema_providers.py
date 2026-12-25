@@ -33,6 +33,12 @@ def test_basic_provider_keeps_its_own_texts_and_defaults():
     assert provider.cli_flag_map["max-context"] == "max_context_tokens"
 
 
+def test_basic_provider_uses_a_replaced_flag_map():
+    provider = BasicRAGSchemaProvider()
+    provider.cli_flag_map = {"k": "top_k"}
+    assert provider.cli_to_python({"k": 3, "top_k": 4}) == {"top_k": 3}
+
+
 def test_full_provider_leaves_cli_defaults_unset():
     mappings = {m.field_name: m for m in RAGSchemaProvider().get_cli_mapping()}
     assert all(m.default is None for m in mappings.values())
