@@ -215,5 +215,10 @@ async def test_a_second_cancellation_still_closes_the_pipes(windows):
         with pytest.raises(asyncio.CancelledError):
             await end_async_process(process)
     thread.return_value.start.assert_called_once_with()
+    # Cancellation can land before Windows has enumerated descendants.
+    process._transport.close.assert_not_called()
+    thread.call_args.kwargs["target"]()
+    await asyncio.sleep(0)
+    assert [call[0] for call in windows] == [process]
     process.stdin.transport.abort.assert_called_once_with()
     process._transport.close.assert_called_once_with()

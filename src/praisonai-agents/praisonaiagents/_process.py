@@ -50,25 +50,52 @@ def end_process(process: subprocess.Popen) -> Tuple[str, str]:
         return tuple((part or b"").decode(errors="replace") for part in (exc.output, exc.stderr))
 
 
+def _close_process_pipes(process: asyncio.subprocess.Process) -> None:
+    if process.stdin is not None and process.stdin.transport.get_write_buffer_size():
+        process.stdin.transport.abort()  # close() would wait until a child reads the rest
+    process._transport.close()
+
+
 async def end_async_process(process: asyncio.subprocess.Process) -> None:
     """Kill an asyncio command and its children, and close its pipes."""
-    if os.name == "nt":  # may take seconds, and must go on if this call is cancelled
-        threading.Thread(target=kill_tree, args=(process,), name="end-process").start()
+    windows = os.name == "nt"
+    if windows:
+        loop = asyncio.get_running_loop()
+        pipes_closed = asyncio.Event()
+
+        def close_windows_pipes():
+            try:
+                _close_process_pipes(process)
+            finally:
+                pipes_closed.set()
+
+        def end_windows_tree():
+            try:
+                kill_tree(process)
+            finally:
+                # Closing the transport can terminate the leader. Leave it
+                # open until Windows has attempted to clean up the tree.
+                try:
+                    loop.call_soon_threadsafe(close_windows_pipes)
+                except RuntimeError:
+                    if not loop.is_closed():
+                        raise
+
+        threading.Thread(target=end_windows_tree, name="end-process").start()
     else:
         kill_tree(process)
     try:
         # Not process.wait(): on Python 3.11 it returns only once every holder
         # of the pipes has closed them.
         for _ in range(500):
-            if process.returncode is not None:
+            if process.returncode is not None and (not windows or pipes_closed.is_set()):
                 break
             await asyncio.sleep(0.01)
         else:
-            logger.warning("Process %s did not end after it was killed", process.pid)
+            logger.warning("Process %s cleanup did not finish", process.pid)
     finally:
-        if process.stdin is not None and process.stdin.transport.get_write_buffer_size():
-            process.stdin.transport.abort()  # close() would wait until a child reads the rest
-        process._transport.close()
+        if not windows:
+            _close_process_pipes(process)
 
 
 def run_command(args, *, timeout, **kwargs) -> subprocess.CompletedProcess:
