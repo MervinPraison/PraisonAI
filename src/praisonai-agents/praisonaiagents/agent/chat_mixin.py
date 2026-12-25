@@ -657,7 +657,8 @@ class ChatMixin:
         # A budget stop, a cancel or a tool's own error is no failed model call.
         if not callback or isinstance(exc, (BudgetExceededError, InterruptedError, ToolExecutionError)):
             return
-        stop_reason = getattr(self, "_last_stop_reason", None)
+        # The callback may ask the agent again: that turn must not replace what is known of this one.
+        kept = {name: getattr(self, name, None) for name in ("_last_stop_reason", "_last_error")}
         try:
             from ..errors import LLMError
             from ..llm.error_classifier import classify_llm_error, is_shutdown_error
@@ -675,7 +676,8 @@ class ChatMixin:
         except Exception as hook_error:
             logger.debug(f"Error in on_error hook: {hook_error}")
         finally:
-            self._last_stop_reason = stop_reason  # the callback may have asked the agent again
+            for name, value in kept.items():
+                setattr(self, name, value)
 
     def _on_error_input(self, exc):
         """Build the terminal event for a failed turn with ON_ERROR observers."""

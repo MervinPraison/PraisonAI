@@ -388,14 +388,18 @@ def test_after_model_recognises_an_internal_request(stub, mode, route):  # noqa:
     assert _is_internal(steps) == [True, False, True][:3 - (mode == "stream")]
 
 
+@pytest.mark.parametrize("in_place", [False, True])
 @pytest.mark.parametrize("mode", ["chat", "stream"])
-def test_a_request_replaced_by_a_hook_still_gives_the_reply_a_context(stub, mode):  # noqa: F811
+def test_a_request_replaced_by_a_hook_still_gives_the_reply_a_context(stub, mode, in_place):  # noqa: F811
     from praisonaiagents.hooks import ModelRequest
 
     steps = []
 
     @before_model
     def replace(request):
+        if in_place:
+            request.context = None
+            return request
         return ModelRequest(messages=request.messages, model=request.model)
 
     assert _turn(_agent("openai_client", stub, hooks=[replace, _observer(steps)]), mode) == "answer s3cret"

@@ -238,8 +238,9 @@ class ModelMiddleware:
         """The request as ``before_model`` leaves it."""
         with _hooks(self.failures):
             request = self._request(params)
+            context = request.context  # a hook may change the request itself
             sent = self.manager.run_before_model(request)
-            self.context = sent.context or request.context
+            self.context = sent.context or context
             return self._sent(params, sent)
 
     def _settle(self, response, last, shape):

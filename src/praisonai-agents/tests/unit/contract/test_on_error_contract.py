@@ -155,6 +155,19 @@ def test_on_error_may_use_the_agent_and_the_error_stays(server, monkeypatch):  #
     assert agent._last_stop_reason == "error"
 
 
+def test_a_turn_of_the_callback_leaves_no_error_of_its_own():
+    from praisonaiagents import Agent
+    agent = Agent(name="a", instructions="x")
+    before = agent._last_error = ValueError("the failed turn")
+
+    def ask_again(error):
+        agent._last_error, agent._last_stop_reason = RuntimeError("the callback's turn"), "completed"
+
+    agent.on_error, agent._last_stop_reason = ask_again, "error"
+    agent._call_on_error(before)
+    assert (agent._last_error, agent._last_stop_reason) == (before, "error")
+
+
 @pytest.mark.parametrize("mode", faults.MODES)
 def test_on_error_is_called_once_when_the_knowledge_search_fails(server, monkeypatch, mode):  # noqa: F811
     agent = faults._agent("native_chat", server, monkeypatch, fallbacks=False, retry=False)
