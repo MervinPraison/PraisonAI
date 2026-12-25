@@ -137,6 +137,17 @@ async def test_a_claude_with_a_long_error_output_does_not_hang(child, exit_code)
 
 
 @pytest.mark.asyncio
+async def test_a_claude_stream_reads_a_long_line_in_the_given_folder(child, tmp_path):
+    code = "import json, os; print(json.dumps({'content': 'x' * 1_000_000 + os.getcwd()})); print('end')"
+    child.cli = [sys.executable, "-c", code]
+    backend = _backend(ClaudeCodeBackend, child)
+    backend.config.input = "arg"
+    folder = os.path.realpath(tmp_path)
+    contents = [delta.content async for delta in backend.stream("hi", cwd=folder)]
+    assert [len(contents[0]), contents[0].lstrip("x"), *contents[1:]] == [1_000_000 + len(folder), folder, "end"]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_claude_stream_does_not_wait_for_a_child(child, limit_when_up):
     """The CLI has ended, but its child holds stderr."""
     child.cli = child.failed_cli

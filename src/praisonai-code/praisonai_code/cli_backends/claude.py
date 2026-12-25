@@ -19,6 +19,9 @@ from ._process import communicate, end_async_process, ends_with_program, running
 
 logger = logging.getLogger(__name__)
 
+# One event is one line, with a whole message or tool result in it. asyncio allows 64 KB.
+MAX_LINE_BYTES = 64 * 1024 * 1024
+
 try:
     from praisonaiagents import CliBackendProtocol, CliBackendConfig, CliSessionBinding, CliBackendResult, CliBackendDelta
 except ImportError:
@@ -208,8 +211,10 @@ class ClaudeCodeBackend:
                 stdin=asyncio.subprocess.PIPE if self.config.input == "stdin" else None,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                cwd=kwargs.get("cwd"),
                 env=self._get_env(),
                 start_new_session=True,
+                limit=MAX_LINE_BYTES,
             )
             running.add(process)
             guard.enter_context(ends_with_program(process))

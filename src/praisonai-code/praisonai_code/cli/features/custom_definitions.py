@@ -888,7 +888,7 @@ class TemplateInterpolator:
             finally:
                 if process.stderr is not None:
                     process.stderr.close()
-            stderr = errors.decode("utf-8", errors="replace").strip()
+            stderr = errors[-SHELL_SUBSTITUTION_MAX_BYTES:].decode("utf-8", errors="replace").strip()
             raise ShellSubstitutionError(
                 f"Shell substitution {command!r} exited with "
                 f"{returncode}: {stderr}"
