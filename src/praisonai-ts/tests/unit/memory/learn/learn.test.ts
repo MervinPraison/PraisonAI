@@ -2,6 +2,7 @@
  * Unit tests for src/memory/learn (Python parity: praisonaiagents/memory/learn).
  * Every store writes under a fresh temp directory; nothing touches the network.
  */
+import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -153,6 +154,64 @@ describe('persistence across manager instances', () => {
     });
     expect(fs.existsSync(path.join(dir, 'persona.json'))).toBe(true);
   });
+});
+
+describe.each(['file', 'sqlite'])('two programs that learn under one name (%s)', (kind) => {
+  const open = () => {
+    if (kind === 'file') return new PersonaStore({ storePath: path.join(tmpRoot, 'persona.json') });
+    return new PersonaStore({ backend: new SQLiteLearnBackend(path.join(tmpRoot, 'learn.db')) });
+  };
+  const saved = () => open().listAll().map(({ content }) => content).sort();
+
+  it('keep what the other one changed, whatever they do', () => {
+    const [mine, theirs] = [open(), open()];
+    const a = mine.add('a');
+    const b = theirs.add('b');
+    mine.listAll(); // counts the use of what it knows, and writes
+    expect(saved()).toEqual(['a', 'b']);
+    mine.update(a.id, 'a2');
+    expect(theirs.search('a').map(({ content }) => content)).toEqual(['a2']);
+    expect(saved()).toEqual(['a2', 'b']);
+    theirs.delete(b.id);
+    mine.listAll();
+    expect(saved()).toEqual(['a2']);
+    theirs.add('c');
+    expect(mine.clear()).toBe(2);
+    expect(saved()).toEqual([]);
+  });
+
+  it('lose nothing when they write at the same time', async () => {
+    const source = path.resolve(__dirname, '../../../../src/memory/learn/stores.ts');
+    const program = (name: string) => `
+      const { PersonaStore, SQLiteLearnBackend } = require(${JSON.stringify(source)});
+      const store = new PersonaStore(${kind === 'file'
+    ? `{ storePath: ${JSON.stringify(path.join(tmpRoot, 'persona.json'))} }`
+    : `{ backend: new SQLiteLearnBackend(${JSON.stringify(path.join(tmpRoot, 'learn.db'))}) }`});
+      process.stdout.write('ready');
+      process.stdin.once('data', () => {
+        for (let i = 0; i < 20; i++) store.add('${name} ' + i);
+        process.exit();
+      });`;
+    if (kind === 'sqlite') open();
+    const programs = ['p', 'q', 'r'].map((name) =>
+      spawn(process.execPath, ['-r', 'ts-node/register/transpile-only', '-e', program(name)], { stdio: ['pipe', 'pipe', 'inherit'] }));
+    const ended = programs.map((one) => new Promise((resolve) => one.on('exit', resolve)));
+    await Promise.all(programs.map((one) => new Promise((resolve) => one.stdout.once('data', resolve))));
+    for (const one of programs) one.stdin.write('go');
+    expect(await Promise.all(ended)).toEqual([0, 0, 0]);
+    expect(saved()).toHaveLength(60);
+    expect(fs.readdirSync(tmpRoot).filter((name) => /\.(lock|tmp)$/.test(name))).toEqual([]);
+  }, 30_000);
+});
+
+it('a lock that a killed program left behind is not waited for', () => {
+  const file = path.join(tmpRoot, 'persona.json');
+  fs.writeFileSync(`${file}.lock`, '');
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(`${file}.lock`, old, old);
+  new PersonaStore({ storePath: file }).add('a');
+  expect(Object.keys(readJson(file))).toHaveLength(1);
+  expect(fs.existsSync(`${file}.lock`)).toBe(false);
 });
 
 describe('scope semantics (stores.py:121-126: <scope>/<userId> selects the directory)', () => {
