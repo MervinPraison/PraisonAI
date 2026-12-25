@@ -12,10 +12,13 @@ from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from pydantic import BaseModel, Field, PrivateAttr, RootModel, computed_field, model_serializer
+from pydantic import (VERSION, BaseModel, ConfigDict, Field, PrivateAttr, RootModel, computed_field, field_serializer,
+                      model_serializer)
 
 from praisonaiagents import Agent, BaseTool
 from praisonaiagents.tools.result_encoding import EMPTY_TOOL_RESULT, serialize_tool_result
+
+PYDANTIC_VERSION = tuple(map(int, VERSION.split(".")[:2]))
 
 
 class Order(BaseModel):
@@ -118,6 +121,22 @@ class Holder(BaseModel):
 
 class Color(Enum):
     RED = "red"
+    NONE = None
+
+
+class Measurement(BaseModel):
+    value: float = 1.2
+    error: float = 0.1
+
+
+class Feed(BaseModel):
+    """Its serializer can run only once."""
+
+    _rows: object = PrivateAttr(default_factory=lambda: iter([1, 2]))
+
+    @model_serializer
+    def dump(self):
+        return {"rows": list(self._rows)}
 
 
 class TestSerializeToolResult:
@@ -266,8 +285,102 @@ class TestSerializeToolResult:
                     return {"name": self.name, "number": "***", "token": self.token, "login": self.login}
 
         login = {"user": "u", "account": {"name": "a"}}
-        number = "1234" if mode == "text" else "***"  # no dict to pick the shown fields from
-        assert json.loads(serialize_tool_result([Card()])) == [{"name": "a", "number": number, "login": login}]
+        expected = "a ***" if mode == "text" else {"name": "a", "number": "***", "login": login}
+        assert json.loads(serialize_tool_result([Card()])) == [expected]
+
+    @pytest.mark.parametrize("written, expected", [
+        (lambda v: "***", "***"),
+        (lambda v: v, {"name": "a", "password": "pw"}),
+        (lambda v: {"profile": [v, v]}, {"profile": [{"name": "a", "password": "pw"}] * 2}),
+        (lambda v: {"name": "***"}, {"name": "***"}),
+    ], ids=["mask", "same", "reshaped", "shorter"])
+    @pytest.mark.parametrize("kind", ["field", "computed", "model"])
+    def test_a_parents_serializer_is_respected(self, kind, written, expected):
+        class User(BaseModel):
+            name: str = "a"
+            password: str = "pw"
+            token: str = Field(default="t0k", repr=False)
+
+        class Outer(BaseModel):
+            if kind == "computed":
+                @computed_field
+                @property
+                def user(self) -> User:
+                    return User()
+            else:
+                user: User = User()
+
+            if kind == "model":
+                @model_serializer
+                def dump(self):
+                    return {"user": written(self.user)}
+            else:
+                @field_serializer("user")
+                def dump(self, value):
+                    return written(value)
+
+        assert json.loads(serialize_tool_result(Outer())) == {"user": expected}
+
+    def test_a_parents_serializer_is_respected_for_a_class_with_its_own_text(self):
+        class Outer(BaseModel):
+            badge: Badge = Badge()
+            plain: Badge = Badge()
+
+            @field_serializer("badge")
+            def dump(self, value):
+                return {"name": "***"}
+
+        assert json.loads(serialize_tool_result(Outer())) == {"badge": {"name": "***"}, "plain": "Badge(a)"}
+
+    def test_a_parents_serializer_may_replace_what_json_cannot_hold(self):
+        class Client(BaseModel):
+            password: str = "pw"
+            token: str = Field(default="t0k", repr=False)
+            handle: object = Field(default_factory=object)
+
+        class Outer(BaseModel):
+            client: Client = Field(default_factory=Client)
+            shown: Client = Field(default_factory=Client)
+
+            @field_serializer("client", "shown")
+            def dump(self, value, info):
+                return "***" if info.field_name == "client" else {"id": 1, "token": value.token}
+
+        assert json.loads(serialize_tool_result(Outer())) == {"client": "***", "shown": {"id": 1}}
+
+    def test_the_declared_type_decides_which_fields_are_sent(self):
+        class PublicUser(BaseModel):
+            name: str = "a"
+            token: str = Field(default="t0k", repr=False)
+
+        class InternalUser(PublicUser):
+            password: str = "pw"
+
+        class Outer(BaseModel):
+            user: PublicUser = InternalUser()
+            users: list[PublicUser] = [InternalUser(), PublicUser(name="b")]
+
+            @computed_field
+            @property
+            def owner(self) -> PublicUser:
+                return InternalUser()
+
+        assert json.loads(serialize_tool_result(Outer())) == {
+            "user": {"name": "a"}, "users": [{"name": "a"}, {"name": "b"}], "owner": {"name": "a"}}
+
+    @pytest.mark.skipif(PYDANTIC_VERSION < (2, 11), reason="serialize_by_alias is new in Pydantic 2.11")
+    def test_aliases_are_kept_beside_hidden_fields(self):
+        class Outer(BaseModel):
+            model_config = ConfigDict(serialize_by_alias=True)
+            login: Account = Field(default=Account("a"), serialization_alias="account")
+            pin: str = Field(default="t0k", repr=False, serialization_alias="code")
+
+            @computed_field(alias="boss")
+            @property
+            def owner(self) -> Account:
+                return Account("b")
+
+        assert json.loads(serialize_tool_result(Outer())) == {"account": {"name": "a"}, "boss": {"name": "b"}}
 
     def test_serializers_without_hidden_fields_are_used_as_written(self):
         class Price(BaseModel):
@@ -388,6 +501,7 @@ def stub(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENAI_BASE_URL", base)
     monkeypatch.setenv("OPENAI_API_BASE", base)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     yield base
     server.shutdown()
 
@@ -418,6 +532,7 @@ VALUES = {
     "own_repr_model": (BadgeModel(), '"BadgeModel(a)"'),
     "own_str_model": (LabelModel(), '"LabelModel a"'),
     "own_text_nested": (Holder(item=[Badge(), LabelModel()]), '{"name": "h", "item": ["Badge(a)", "LabelModel a"]}'),
+    "error_field": (Measurement(), '{"value": 1.2, "error": 0.1}'),
     "tuple_key": ({("k", 1): "v"}, json.dumps({"result": str({("k", 1): "v"})})),
 }
 
@@ -445,7 +560,7 @@ def test_every_path_sends_the_same_content(stub, route, mode, value, expected):
 
 @pytest.mark.parametrize("route", ["native", "litellm"])
 @pytest.mark.parametrize("mode", ["chat", "achat"])
-@pytest.mark.parametrize("key", ["none", "text", "tamil", "surrogate", "model", "hidden_field_nested", "tuple_key"])
+@pytest.mark.parametrize("key", ["none", "text", "tamil", "surrogate", "model", "hidden_field_nested", "error_field", "tuple_key"])
 def test_durable_runs_send_the_same_content(stub, tmp_path, route, mode, key):
     """Any result keeps a durable turn alive and reads as on a normal one."""
     from praisonaiagents import ExecutionConfig
@@ -465,6 +580,24 @@ def test_durable_runs_send_the_same_content(stub, tmp_path, route, mode, key):
     assert answer == "All done now."
     sent = [m["content"] for r in REQUESTS for m in r["messages"] if m.get("role") == "tool"]
     assert sent and sent[-1] == expected
+
+
+@pytest.mark.parametrize("route", ["native", "litellm"])
+@pytest.mark.parametrize("mode", ["chat", "achat", "iter_stream"])
+def test_showing_a_call_does_not_use_up_its_result(stub, route, mode):
+    test_every_path_sends_the_same_content(stub, route, mode, Feed(), '{"rows": [1, 2]}')
+
+
+def test_a_durable_run_returns_the_result_as_the_tool_gave_it(tmp_path):
+    from praisonaiagents.agent.durable import DurableRunContext
+    from praisonaiagents.runtime.journal import RunJournal
+
+    journal = RunJournal(str(tmp_path / "journal.db"))
+    journal.open_run("run", task="go")
+    execute = DurableRunContext(journal, "run", replaying=False).wrap_sync(lambda *a, **k: Color.NONE)
+    assert execute("fetch", {}, tool_call_id="c1") is Color.NONE
+    assert execute("fetch", {}, tool_call_id="c1") is Color.NONE
+    journal.close()
 
 
 @pytest.mark.parametrize("value, expected", VALUES.values(), ids=VALUES.keys())

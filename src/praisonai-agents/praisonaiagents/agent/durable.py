@@ -374,12 +374,12 @@ class DurableRunContext:
                     )
                 )
                 self._recorded_iterations.add(global_iteration)
-            self._results_by_tool_call_id[tool_call_id] = safe_result
+            self._results_by_tool_call_id[tool_call_id] = result
             self._replay[(seq, KIND_TOOL_RESULT)] = {
                 "tool_call_id": tool_call_id,
                 "result": safe_result,
             }
-        return safe_result
+        return result  # as the tool gave it: the loop treats it as on any other run
 
     def _record_terminal_failure(
         self,

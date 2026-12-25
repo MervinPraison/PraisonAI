@@ -168,8 +168,10 @@ def notify_tool_call(tool_name, tool_input, tool_result, elapsed_time=None, succ
     if tool_result is None:
         result_str = "empty"  # no output at all would read as "still running"
     else:
-        from ..tools.result_encoding import serialize_tool_result
-        result_str = serialize_tool_result(tool_result)
+        try:
+            result_str = json.dumps(tool_result)
+        except (TypeError, ValueError):
+            result_str = str(tool_result)
     if isinstance(tool_result, dict) and tool_result.get("error") is not None:
         success = False
     from ..main import execute_sync_callback  # logs and ignores a failing callback

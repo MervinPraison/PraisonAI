@@ -27,8 +27,9 @@ class _Shape:
     """What the author of a Pydantic model or dataclass shows and hides."""
 
     names: tuple  # (name, exclude_if) of the fields to send
-    hidden: set  # ``repr=False`` names
+    hidden: set  # ``repr=False`` names, and the keys Pydantic writes them under
     computed: dict  # visible computed fields: may the value hold more than plain data?
+    aliases: dict  # name of a field by the key Pydantic writes it under
     text: list  # ``repr`` and ``str``, where the class replaces the generated one
 
 
@@ -56,22 +57,22 @@ def _shape(cls: type) -> Any:
         return None
     fields = [(f.name, f) for f in (dataclasses.fields(cls) if dataclasses.is_dataclass(cls) else ())]
     fields += getattr(cls, "__pydantic_fields__", {}).items()
-    hidden, computed = {n for n, f in fields if not f.repr}, {}
-    if getattr(cls, "__pydantic_root_model__", False):
-        hidden = set()  # its text always shows the root
-    elif hasattr(cls, "__pydantic_decorators__"):
-        made = cls.__pydantic_decorators__
-        # A serializer of its own decides how a computed field reads.
-        formatted = {n for d in made.field_serializers.values() for n in d.info.fields}
-        infos = {n: d.info for n, d in made.computed_fields.items()}
-        hidden.update(n for n, i in infos.items() if not i.repr)
-        computed = {n: not (made.model_serializers or formatted & {n, "*"} or i.return_type in _PLAIN)
-                    for n, i in infos.items() if i.repr}
+    made = getattr(cls, "__pydantic_decorators__", None)
+    computed = {n: d.info for n, d in made.computed_fields.items()} if made else {}
+    # The text of a root model always shows the root.
+    hidden = set() if getattr(cls, "__pydantic_root_model__", False) else {
+        n for n, f in (*fields, *computed.items()) if not f.repr}
     unsent = hidden.union(n for n, f in fields if getattr(f, "exclude", None))
     names = {n: getattr(f, "exclude_if", None) for n, f in fields if n not in unsent}
+    config = getattr(cls, "model_config", None) or getattr(cls, "__pydantic_config__", None) or {}
+    aliases = {}
+    if config.get("serialize_by_alias"):
+        aliases = {getattr(f, "serialization_alias", None): n for n, f in fields}
+        aliases.update((i.alias, n) for n, i in computed.items())
     text = [f for f, methods in ((repr, ("__repr__",)), (str, ("__str__", "__repr_args__", "__repr_str__")))
             if not all(_lists_every_field(cls, m) for m in methods)]
-    return _Shape(tuple(names.items()), hidden, computed, text)
+    return _Shape(tuple(names.items()), hidden.union(k for k, n in aliases.items() if n in hidden),
+                  {n: i.return_type not in _PLAIN for n, i in computed.items() if i.repr}, aliases, text)
 
 
 def _shown_fields(value: Any, shape: _Shape) -> dict:
@@ -82,19 +83,28 @@ def _shown_fields(value: Any, shape: _Shape) -> dict:
     return shown
 
 
-def hides_fields(value: Any) -> bool:
-    """True if Pydantic's dump of ``value`` could show what the text of a class in it does not."""
+def _shapes(value: Any) -> Any:
+    """The ``_Shape`` of each model and dataclass in ``value``."""
     cls = type(value)
     if cls in _PLAIN:
-        return False
+        return
     if isinstance(value, dict):
-        return any(map(hides_fields, value.values())) or any(map(hides_fields, value))
-    if isinstance(value, _LISTS):
-        return any(map(hides_fields, value))
-    shape = _shape(cls)
-    return shape is not None and (
-        bool(shape.hidden or shape.text) or any(shape.computed.values())
-        or any(map(hides_fields, _shown_fields(value, shape).values())))
+        inside = (*value, *value.values())
+    elif isinstance(value, _LISTS):
+        inside = value
+    elif (shape := _shape(cls)) is None:
+        return
+    else:
+        yield shape
+        inside = [*_shown_fields(value, shape).values()]
+        inside += [getattr(value, n) for n, nests in shape.computed.items() if nests]
+    for item in inside:
+        yield from _shapes(item)
+
+
+def hides_fields(value: Any) -> bool:
+    """True if Pydantic's dump of ``value`` could show what the text of a class in it does not."""
+    return any(shape.hidden or shape.text for shape in _shapes(value))
 
 
 def own_text(value: Any, top: bool = False) -> Any:
@@ -106,36 +116,56 @@ def own_text(value: Any, top: bool = False) -> Any:
     return shape.text[-1 if top else 0](value) if shape and shape.text else None
 
 
-def _with_json_keys(value: Any) -> Any:
-    """``value`` with dict keys JSON can hold: Pydantic converts them, ``json`` raises."""
-    if isinstance(value, dict):
-        return {k if type(k) in _PLAIN else str(encode_leaf(k)): _with_json_keys(v) for k, v in value.items()}
-    return [_with_json_keys(v) for v in value] if isinstance(value, (list, tuple)) else value
+def _drop_keys(data: Any, names: set) -> Any:
+    if isinstance(data, dict):
+        return {k: _drop_keys(v, names) for k, v in data.items() if k not in names}
+    return [_drop_keys(v, names) for v in data] if isinstance(data, list) else data
 
 
-def _encode_model(value: Any) -> Any:
-    """A Pydantic model without what is hidden in it.
+def _wrote_itself(value: Any, data: Any) -> bool:
+    """False where a parent's serializer or a declared type made ``data`` something else."""
+    from pydantic import TypeAdapter
+    try:
+        return repr(data) == repr(TypeAdapter(Any).dump_python(value, mode="json"))  # NaN has no equal
+    except ValueError:  # JSON cannot hold it: a parent replaced it
+        return False
 
-    ``model_dump`` writes a whole tree by itself, so a field that hides
-    something is returned as it is: the JSON encoder then asks for it in turn.
+
+def _without_hidden(value: Any, data: Any) -> Any:
+    """``data``, which Pydantic wrote for ``value``, less what the text of a class in ``value`` leaves out.
+
+    It only takes away, so a parent's serializer, a declared type and an alias keep their effect.
     """
-    cls = type(value)
-    shape = _shape(cls)
-    shown = _shown_fields(value, shape)
-    raw = {n: _with_json_keys(v) for n, v in shown.items() if hides_fields(v)}
-    if cls.__pydantic_root_model__ and raw:
-        return raw["root"]
-    # Read once: a computed field may consume what it reads.
-    raw.update((n, _with_json_keys(getattr(value, n))) for n, nests in shape.computed.items() if nests)
-    exclude = shape.hidden.union(raw)
-    if not exclude:
-        return value.model_dump(mode="json")
-    data = value.model_dump(mode="json", exclude=exclude)
-    if cls.__pydantic_decorators__.model_serializers:  # its output is not subject to ``exclude``
-        if not isinstance(data, dict):
-            return shown
-        data = {n: v for n, v in data.items() if n in shown or n in shape.computed}
-    return {**data, **raw}
+    if not hides_fields(value):
+        return data
+    shape = _shape(type(value))
+    hidden = set().union(*(s.hidden for s in _shapes(value)))
+    if shape and shape.text and _wrote_itself(value, data):
+        return own_text(value)
+    if getattr(value, "__pydantic_root_model__", False):
+        return _without_hidden(value.root, data)
+    if shape and isinstance(data, dict):
+        shown, out = _shown_fields(value, shape), {}
+        for key, item in data.items():
+            name = shape.aliases.get(key, key)
+            if key in shape.hidden:
+                continue
+            if name in shown:
+                out[key] = _without_hidden(shown[name], item)
+            elif name in shape.computed:
+                out[key] = _without_hidden(getattr(value, name), item) if shape.computed[name] else item
+            elif not _wrote_itself(value, data):  # else a key that only the class's own serializer knows
+                out[key] = _drop_keys(item, hidden)
+        return out
+    if shape and isinstance(data, str):  # a serializer made one text of it
+        for secret in (getattr(value, name, None) for name in shape.hidden):
+            data = data.replace(secret, "***") if secret and isinstance(secret, str) else data
+        return data
+    if isinstance(value, dict) and isinstance(data, dict) and len(value) == len(data):
+        return {k: _without_hidden(v, d) for v, (k, d) in zip(value.values(), data.items())}
+    if isinstance(value, _LISTS) and isinstance(data, list) and len(value) == len(data):
+        return [_without_hidden(v, d) for v, d in zip(value, data)]
+    return _drop_keys(data, hidden)
 
 
 def encode_leaf(value: Any, top: bool = False) -> Any:
@@ -145,7 +175,7 @@ def encode_leaf(value: Any, top: bool = False) -> Any:
         if shape.text:
             return own_text(value, top)
         if hasattr(value, "__pydantic_root_model__"):
-            return _encode_model(value)
+            return _without_hidden(value, value.model_dump(mode="json"))
         return _shown_fields(value, shape)
     if isinstance(value, (datetime.date, datetime.time)):
         return value.isoformat()
