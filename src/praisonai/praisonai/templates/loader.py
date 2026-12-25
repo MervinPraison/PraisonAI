@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 
-from praisonaiagents.utils.text_file import read_text
+from praisonaiagents.utils.text_file import open_text
 
 from .resolver import ResolvedTemplate  # noqa: F401 - used by registry
 from .cache import TemplateCache
@@ -158,7 +158,8 @@ class TemplateLoader:
                 path=template_dir
             )
         
-        raw = yaml.safe_load(read_text(template_file)) or {}
+        with open_text(template_file) as f:
+            raw = yaml.safe_load(f) or {}
         
         # Sanitize config
         raw = self.security.sanitize_template_config(raw)
@@ -233,7 +234,8 @@ class TemplateLoader:
         """
         import yaml
         
-        raw = yaml.safe_load(read_text(agents_file)) or {}
+        with open_text(agents_file) as f:
+            raw = yaml.safe_load(f) or {}
         
         # Extract metadata block if present
         metadata = raw.get("metadata", {})
@@ -336,7 +338,8 @@ class TemplateLoader:
                 else:
                     raise ValueError(f"Workflow file not found: {workflow_file}")
             else:
-                config = yaml.safe_load(read_text(workflow_file)) or {}
+                with open_text(workflow_file) as f:
+                    config = yaml.safe_load(f) or {}
         else:
             raise ValueError(f"Invalid workflow configuration type: {type(template.workflow_file)}")
         
@@ -366,7 +369,8 @@ class TemplateLoader:
             # Try workflow file for inline agents
             return {}
         
-        config = yaml.safe_load(read_text(agents_file)) or {}
+        with open_text(agents_file) as f:
+            config = yaml.safe_load(f) or {}
         
         # Substitute variables
         config = self._substitute_variables(config, template.defaults)

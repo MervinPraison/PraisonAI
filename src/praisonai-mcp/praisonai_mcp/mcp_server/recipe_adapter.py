@@ -218,7 +218,8 @@ class RecipeMCPAdapter:
         """Load YAML file."""
         try:
             import yaml
-            with open(path, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(path) as f:
                 return yaml.safe_load(f)
         except Exception as e:
             logger.warning(f"Failed to load YAML file {path}: {e}")

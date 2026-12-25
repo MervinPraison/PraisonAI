@@ -210,7 +210,7 @@ def recipe_info(
     from rich.panel import Panel
     from rich.syntax import Syntax
     import yaml
-    from praisonaiagents.utils.text_file import read_text
+    from praisonaiagents.utils.text_file import open_text, read_text
     
     console = Console()
     
@@ -254,7 +254,8 @@ def recipe_info(
     # Load agents.yaml
     yaml_path = recipe_path / "agents.yaml"
     try:
-        config = yaml.safe_load(read_text(yaml_path))
+        with open_text(yaml_path) as f:
+            config = yaml.safe_load(f)
     except Exception as e:
         console.print(f"[red]❌ Error loading recipe: {e}[/red]")
         raise typer.Exit(1)

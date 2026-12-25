@@ -80,7 +80,8 @@ class ConfigValidator:
             )
         
         try:
-            with open(path, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(path) as f:
                 config_dict = yaml.safe_load(f)
         except yaml.YAMLError as e:
             return ValidationResult(

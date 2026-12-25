@@ -2413,7 +2413,7 @@ def _detect_yaml_structure(yaml_file: str) -> dict:
     """
     from pathlib import Path
     import yaml
-    from praisonaiagents.utils.text_file import read_text
+    from praisonaiagents.utils.text_file import open_text
     
     result = {"structure": "simple", "agent_map": {}, "roles": {}, "recipe_goal": ""}
     
@@ -2422,7 +2422,8 @@ def _detect_yaml_structure(yaml_file: str) -> dict:
         if not yaml_path.exists():
             return result
         
-        data = yaml.safe_load(read_text(yaml_path))
+        with open_text(yaml_path) as f:
+            data = yaml.safe_load(f)
         
         if not data:
             return result

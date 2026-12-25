@@ -51,7 +51,8 @@ class YAMLToLangflowConverter:
         
         # Extract metadata from parsed YAML for direct access
         yaml_file = Path(yaml_path)
-        with open(yaml_file, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_file) as f:
             import yaml
             raw_yaml = yaml.safe_load(f)
         

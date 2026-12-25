@@ -930,7 +930,8 @@ def _load_yaml_file(path: Path) -> Dict[str, Any]:
         return {}
     try:
         import yaml
-        with open(path, encoding="utf-8") as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(path) as f:
             data = yaml.safe_load(f) or {}
         return data if isinstance(data, dict) else {}
     except Exception:

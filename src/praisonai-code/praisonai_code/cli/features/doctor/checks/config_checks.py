@@ -35,7 +35,8 @@ def _validate_yaml_syntax(file_path: str) -> tuple:
     """Validate YAML syntax and return (valid, data, error)."""
     try:
         import yaml
-        with open(file_path, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(file_path) as f:
             data = yaml.safe_load(f)
         return True, data, None
     except ImportError:

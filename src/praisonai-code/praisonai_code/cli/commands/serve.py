@@ -423,7 +423,8 @@ def _load_gateway_agents(agents_file: str, output):
         output.print_error(f"Agent file not found: {agents_file}")
         raise typer.Exit(2)
     try:
-        with open(agents_file, "r") as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(agents_file) as f:
             config = yaml.safe_load(f)
     except (OSError, yaml.YAMLError) as e:
         output.print_error(f"Could not read agent file {agents_file}: {e}")

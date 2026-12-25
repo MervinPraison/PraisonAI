@@ -749,7 +749,8 @@ class LazyCommandGroup(TyperGroup):
         import yaml
         
         try:
-            with open(config_path, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(config_path) as f:
                 config_data = yaml.safe_load(f)
         except Exception as e:
             console.print(f"[red]Error loading config: {e}[/red]")

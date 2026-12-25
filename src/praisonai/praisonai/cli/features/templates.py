@@ -1115,11 +1115,12 @@ class TemplatesHandler:
     def _read_metadata(entry: Path) -> Optional[Dict[str, Any]]:
         """What a template folder says about itself, with the loader's defaults; None if it holds no template."""
         import yaml
+        from praisonaiagents.utils.text_file import read_text
 
         if (entry / "TEMPLATE.yaml").exists():
-            return yaml.safe_load((entry / "TEMPLATE.yaml").read_text(encoding="utf-8")) or {}
+            return yaml.safe_load(read_text(entry / "TEMPLATE.yaml")) or {}
         if (entry / "agents.yaml").exists():
-            raw = yaml.safe_load((entry / "agents.yaml").read_text(encoding="utf-8")) or {}
+            raw = yaml.safe_load(read_text(entry / "agents.yaml")) or {}
             return {"name": entry.name, "version": "1.0.0", "workflow": "agents.yaml", **(raw.get("metadata") or {})}
         return None
 
