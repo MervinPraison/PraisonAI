@@ -623,6 +623,7 @@ class ChatMixin:
         kept on ``agent._last_error`` and a FutureWarning names the change, so
         callers can detect the failure today. Raising instead is a 2.0 decision.
         """
+        self._call_on_error(exc)  # first: a callback that uses the agent again resets _last_error
         self._last_error = exc
         turn = _active_turn_cancel.get()
         if turn and turn[0] is self and len(turn) > 2:
@@ -644,6 +645,34 @@ class ChatMixin:
         except FutureWarning:
             pass
         return True
+
+    def _call_on_error(self, exc):
+        """Tell the ``on_error`` callback, if set, that a turn has failed. A fault in it is only logged.
+
+        Called once per failed turn on every route, sync also from async code, where the turn
+        returns None or raises; not per request, which may be retried. It gets an ``LLMError``
+        with the error category, and the provider's error as its cause.
+        """
+        callback = getattr(self, "on_error", None)
+        # A budget stop, a cancel or a tool's own error is no failed model call.
+        if not callback or isinstance(exc, (BudgetExceededError, InterruptedError, ToolExecutionError)):
+            return
+        try:
+            from ..errors import LLMError
+            from ..llm.error_classifier import classify_llm_error, is_shutdown_error
+            if is_shutdown_error(exc):
+                return
+            error = exc
+            if not isinstance(exc, LLMError) or "error_category" not in exc.context:
+                model = self.llm if isinstance(self.llm, str) else "unknown"
+                found = classify_llm_error(exc, provider="", model=model)
+                if not isinstance(exc, LLMError):
+                    error = LLMError(str(exc), model_name=model, agent_id=self.name, is_retryable=found.is_retryable)
+                    error.__cause__ = exc
+                error.context.update(error_category=found.error_category, user_message=found.user_message)
+            callback(error)
+        except Exception as hook_error:
+            logger.debug(f"Error in on_error hook: {hook_error}")
 
     def _on_error_input(self, exc):
         """Build the terminal event for a failed turn with ON_ERROR observers."""
@@ -3451,17 +3480,7 @@ class ChatMixin:
                 "user_message": classification.user_message,
             },
         )
-        self._call_on_error(failure, error)
         raise failure from error
-
-    def _call_on_error(self, error, cause):
-        """Pass a failed turn's error to ``on_error``, if set. A fault in the callback is only logged."""
-        error.__cause__ = cause  # the callback can read the provider's status and headers
-        if getattr(self, "on_error", None):
-            try:
-                self.on_error(error)
-            except Exception as hook_error:
-                logger.debug(f"Error in on_error hook: {hook_error}")
 
     def _reply_counter(self, model):
         """Record one paid reply of ``model`` on the native route."""
@@ -4400,7 +4419,6 @@ class ChatMixin:
                 },
             )
             
-            self._call_on_error(error, e)
             raise error from e
 
     async def _handle_async_llm_error(
@@ -4577,11 +4595,6 @@ class ChatMixin:
             _resume.update(messages=messages, _retry_depth=_retry_depth + 1,
                            _fallback_index=_fallback_index, _dispatcher=_dispatcher)
 
-        # Once the turn has failed, as on sync, not before the retry loop asks again (ON_RETRY says that).
-        asks_again = _resume is not None and error.is_retryable and _retry_depth < self._retry_config.max_retries
-        if not asks_again:
-            self._call_on_error(error, exc)  # a sync callback, also from async code: existing ones rely on it
-        
         # Raise the enriched error, keeping the provider error as its cause
         raise error from exc
 
@@ -5439,6 +5452,10 @@ class ChatMixin:
                 durable_context.finalize("cancelled")
                 self.execution.resume_run_id = None
             raise
+        except Exception as exc:
+            if _is_fatal_model_error(exc):  # raised to the caller instead of returning None
+                self._call_on_error(exc)
+            raise
         finally:
             try:
                 if self._current_run_id is not None and self._current_run_id != previous_run_id:
@@ -6199,6 +6216,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 await durable_context.afinalize("cancelled")
                 self.execution.resume_run_id = None
             raise
+        except Exception as exc:
+            if _is_fatal_model_error(exc):  # raised to the caller instead of returning None
+                self._call_on_error(exc)
+            raise
         finally:
             try:
                 if self._current_run_id is not None and self._current_run_id != previous_run_id:
@@ -6690,10 +6711,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # The streaming client logs a failed request and returns None.
                         if response is None and not (_cancel is not None and getattr(_cancel, "is_set", lambda: False)()):
                             from ..errors import LLMError
-                            failure = LLMError("The model call returned no response; the log has the cause.",
-                                               model_name=self.llm, agent_id=self.name, is_retryable=None)  # not known
-                            self._call_on_error(failure, None)
-                            raise failure
+                            raise LLMError("The model call returned no response; the log has the cause.",
+                                           model_name=self.llm, agent_id=self.name, is_retryable=None)  # not known
                         # Process response - mirror sync _chat_impl behavior (lines ~1544-1602)
                         if not response:
                             # Rollback chat history on response failure
@@ -7414,7 +7433,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if durable_context is not None:
                     end_durable_run(durable_token)
                     stream = _yield_bound(partial(bind_durable_run, durable_context), stream)
-            status = yield from stream
+            try:
+                status = yield from stream
+            except Exception as exc:
+                # The fallback request is a chat() turn, which has told on_error itself.
+                if not getattr(exc, "_praisonai_stream_fallback_exhausted", False):
+                    self._call_on_error(exc)
+                raise
             if durable_context is not None:
                 durable_context.finalize(status or "succeeded")
                 self.execution.resume_run_id = None
