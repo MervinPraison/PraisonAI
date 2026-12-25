@@ -373,6 +373,32 @@ class VideoAgent:
             "HTTP-Referer": os.getenv("OPENROUTER_REFERER", "https://praison.ai"),
             "X-Title": os.getenv("OPENROUTER_APP_TITLE", "PraisonAI"),
         }
+
+    def _job_params(self, kwargs: Dict[str, Any], video_id: Optional[str] = None) -> Dict[str, Any]:
+        """Add this agent's key and endpoint to a call about an existing video.
+
+        generate() sends them, so polling and downloading must too. They go only
+        to the agent's own provider: a video id can name another one.
+        """
+        config = self._video_config
+        connection = {
+            "api_key": config.api_key or self.api_key,
+            "api_base": config.api_base or self.base_url,
+            "api_version": config.api_version or self.api_version,
+        }
+        connection = {k: v for k, v in connection.items() if v}
+        if not connection:
+            return kwargs
+        from litellm import get_llm_provider
+        from litellm.types.videos.utils import decode_video_id_with_provider
+
+        own = get_llm_provider(model=self.llm, api_base=connection.get("api_base"))[1]
+        target = kwargs.get("custom_llm_provider")
+        if not target and video_id:
+            target = decode_video_id_with_provider(video_id).get("custom_llm_provider")
+        if target and target != own:
+            return kwargs
+        return {"custom_llm_provider": own, **connection, **kwargs}
     
     # ─────────────────────────────────────────────────────────────────────────
     # Core Video Operations (5 operations, sync + async)
@@ -504,11 +530,15 @@ class VideoAgent:
         Returns:
             VideoObject with updated status
         """
-        return self.video_module["video_status"](video_id=video_id, **kwargs)
+        return self.video_module["video_status"](
+            video_id=video_id, **self._job_params(kwargs, video_id)
+        )
     
     async def astatus(self, video_id: str, **kwargs) -> Any:
         """Async version of status()."""
-        return await self.video_module["avideo_status"](video_id=video_id, **kwargs)
+        return await self.video_module["avideo_status"](
+            video_id=video_id, **self._job_params(kwargs, video_id)
+        )
     
     def content(self, video_id: str, **kwargs) -> bytes:
         """
@@ -521,11 +551,15 @@ class VideoAgent:
         Returns:
             Raw video bytes (MP4 format)
         """
-        return self.video_module["video_content"](video_id=video_id, **kwargs)
+        return self.video_module["video_content"](
+            video_id=video_id, **self._job_params(kwargs, video_id)
+        )
     
     async def acontent(self, video_id: str, **kwargs) -> bytes:
         """Async version of content()."""
-        return await self.video_module["avideo_content"](video_id=video_id, **kwargs)
+        return await self.video_module["avideo_content"](
+            video_id=video_id, **self._job_params(kwargs, video_id)
+        )
     
     def list(self, **kwargs) -> List[Any]:
         """
@@ -539,11 +573,11 @@ class VideoAgent:
         Returns:
             List of VideoObject
         """
-        return self.video_module["video_list"](**kwargs)
+        return self.video_module["video_list"](**self._job_params(kwargs))
     
     async def alist(self, **kwargs) -> List[Any]:
         """Async version of list()."""
-        return await self.video_module["avideo_list"](**kwargs)
+        return await self.video_module["avideo_list"](**self._job_params(kwargs))
     
     def remix(self, video_id: str, prompt: str, **kwargs) -> Any:
         """
@@ -560,7 +594,7 @@ class VideoAgent:
         return self.video_module["video_remix"](
             video_id=video_id,
             prompt=prompt,
-            **kwargs
+            **self._job_params(kwargs, video_id)
         )
     
     async def aremix(self, video_id: str, prompt: str, **kwargs) -> Any:
@@ -568,7 +602,7 @@ class VideoAgent:
         return await self.video_module["avideo_remix"](
             video_id=video_id,
             prompt=prompt,
-            **kwargs
+            **self._job_params(kwargs, video_id)
         )
     
     # ─────────────────────────────────────────────────────────────────────────
