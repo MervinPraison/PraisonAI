@@ -174,16 +174,19 @@ def with_file_mode(approval: Dict[str, Any], declared: Any) -> Dict[str, Any]:
     Where only the user's rules caused it, the ``plan`` or ``dont_ask`` mode of
     the file's own block (*declared*) stays: an ``allow`` does not lift it.
     """
-    if "backend" in approval:
-        return approval
+    mode = None if "backend" in approval else _strict_mode(declared)
+    # As text: a workflow file is written out again.
+    return {**approval, "permission_mode": mode.value} if mode else approval
+
+
+def _strict_mode(declared: Any) -> Any:
+    """The ``plan`` or ``dont_ask`` mode of a file's ``approval`` block, else ``None``."""
     try:
         from praisonaiagents.permissions import PermissionMode
         mode = PermissionMode.resolve(declared.get("permission_mode") if isinstance(declared, dict) else declared)
     except (ImportError, AttributeError):  # older core
-        return approval
-    if mode not in (PermissionMode.PLAN, PermissionMode.DONT_ASK):
-        return approval
-    return {**approval, "permission_mode": mode}
+        return None
+    return mode if mode in (PermissionMode.PLAN, PermissionMode.DONT_ASK) else None
 
 
 def permission_rules(block: Any, where: str) -> Dict[str, Any]:
@@ -235,6 +238,8 @@ def apply_file_approval(agent: Any, approval: Any, chosen_by_user: bool = False)
     """
     name = approval.get("backend") if isinstance(approval, dict) else None
     rules = getattr(agent, "_file_permissions", None)
+    if not chosen_by_user and getattr(getattr(agent, "_permission_manager", None), "_user_rules", None):
+        agent._permission_mode = _strict_mode(approval) or agent._permission_mode  # an ``allow`` does not lift it
     if not name or approval.get("enabled") is False or not (rules or chosen_by_user):
         return
     try:

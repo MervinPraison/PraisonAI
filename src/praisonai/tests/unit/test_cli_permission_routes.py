@@ -591,6 +591,15 @@ def test_a_strict_permission_mode_holds_next_to_permissions(built, tmp_path, mon
     assert not _writes(built[0])
 
 
+@pytest.mark.parametrize("mode", ["plan", "dont_ask"])
+def test_a_workflow_process_starts_with_a_strict_permission_mode(built, tmp_path, monkeypatch, mode):
+    (tmp_path / "work/agents.yaml").write_text(f"process: workflow\n{WORKFLOW}".replace(
+        "instructions: i", f"instructions: i, approval: {{permission_mode: {mode}}}"))
+    result = _invoke(monkeypatch, ["run", "--allow", "write:*", "agents.yaml"])
+    assert result.exit_code == 0 and built, result.output
+    assert not _writes(built[0])
+
+
 @pytest.mark.parametrize("place", PLACES)
 @pytest.mark.parametrize("mode", ["accept_edits", "bypass"])
 def test_a_deny_of_the_file_holds_in_its_own_permission_mode(built, tmp_path, monkeypatch, place, mode):
