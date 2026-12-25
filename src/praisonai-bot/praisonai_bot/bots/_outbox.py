@@ -470,6 +470,7 @@ class OutboundQueue:
             Callable[[OutboundEntry, Dict[str, Any]], Dict[str, Any]]
         ] = None,
         _checkpoint: bool = False,  # Pass a claim-scoped save callback to the sender.
+        _accept: Optional[Callable[[OutboundEntry], bool]] = None,  # Leave other rows alone.
     ) -> Tuple[int, int]:
         """Process pending messages.
         
@@ -502,6 +503,8 @@ class OutboundQueue:
         succeeded = failed = 0
         
         for entry in entries:
+            if _accept is not None and not _accept(entry):
+                continue
             # Dead-letter decision (Issue #3519): a recoverable/transient
             # failure is only terminal once it is BOTH attempt-exhausted AND
             # genuinely old, so a brief channel outage keeps retrying under

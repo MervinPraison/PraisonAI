@@ -45,6 +45,21 @@ def test_gateway_sends_when_credentials_are_missing(monkeypatch):
     assert delivery._router.sent == []
 
 
+@pytest.mark.parametrize("deliver", ["email:a@example.com", "irc:#room"])
+def test_gateway_sends_for_a_platform_without_a_direct_sender(monkeypatch, deliver):
+    delivery, asked = _delivery(monkeypatch, True, deliver=deliver)
+    assert delivery.deliver("report") is True
+    assert len(asked) == 1 and delivery._router.sent == []
+
+
+def test_error_before_the_hand_over_does_not_drop_the_result(monkeypatch):
+    monkeypatch.setattr(_handoff, "_route", lambda delivery: {}["is_running"])
+    delivery = SchedulerDelivery("whatsapp:15550100")
+    delivery._router = _Router()
+    assert delivery.deliver("report") is True
+    assert delivery._router.sent == [("whatsapp:15550100", "report")]
+
+
 def test_unconfirmed_result_is_not_sent_again(monkeypatch, caplog):
     delivery, _ = _delivery(monkeypatch, RuntimeError("has not sent it yet"))
     assert delivery.deliver("report") is False

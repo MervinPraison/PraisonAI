@@ -107,6 +107,27 @@ def test_gateway_only_channel_is_sent_once_by_the_gateway(live):
     assert len(bot.sent) == 1
 
 
+@pytest.mark.parametrize("queued", [True, False], ids=["queued-before-the-update", "handed-over"])
+def test_jid_field_dump_reaches_its_chat(live, queued):
+    """Older versions stored a WhatsApp address with colons and newlines in it."""
+    from praisonai_bot.bots.whatsapp import WhatsAppBot
+
+    class _WhatsApp(_Bot):
+        read_stored_channel_id = WhatsAppBot.read_stored_channel_id
+
+    dump = 'User: "15550100"\nRawAgent: 0\nDevice: 0\nServer: "s.whatsapp.net"\nIsEmpty: false\n'
+    bot = _WhatsApp("whatsapp")
+    gw = live(_gateway(whatsapp=bot))
+    if queued:
+        asyncio.run(gw._scheduled_outbox.enqueue("k", f"whatsapp:{dump}", {"text": "echo:hi"}))
+        asyncio.run(gw._drain_scheduled_outbox())
+    else:
+        job = _job()
+        job.delivery.channel_id = dump
+        assert asyncio.run(_run_with(gw, job)).delivered is True
+    assert bot.sent == [("15550100@s.whatsapp.net", "echo:hi")]
+
+
 def test_same_text_from_two_runs_arrives_twice(live):
     bot = _Bot("whatsapp")
     gw = live(_gateway(whatsapp=bot))
@@ -289,6 +310,107 @@ def test_crash_between_hand_over_and_send_loses_and_doubles_nothing(live, monkey
     assert bot.sent == [("15550100", "echo:hi")]
     done = asyncio.run(_executor()._execute_one(_one_shot(2)))
     assert done.delivered is True and len(bot.sent) == 1
+
+
+def test_recurring_run_repeated_after_a_crash_is_queued_once(live, monkeypatch):
+    """A store without atomic claims offers the same run again until it is recorded."""
+    monkeypatch.setattr(_handoff, "_CONFIRM_SECONDS", 0)
+    live(_gateway(whatsapp=_Bot("whatsapp")))
+    job = _job(last_run_at=1700000000.25)
+    for _ in range(2):
+        asyncio.run(_executor()._execute_one(job))
+    assert len(_rows()) == 1
+    job.last_run_at += 1  # the next run
+    asyncio.run(_executor()._execute_one(job))
+    assert len(_rows()) == 2
+
+
+@pytest.mark.parametrize("step", ["_route", "_open_outbox"])
+def test_any_error_before_the_row_exists_leaves_the_send_to_the_caller(live, monkeypatch, step):
+    live(_gateway(whatsapp=_Bot("whatsapp")))
+
+    def fail(*args):
+        raise KeyError("is_running")
+
+    monkeypatch.setattr(_handoff, step, fail)
+    result = asyncio.run(_executor()._execute_one(_job()))
+    assert "WHATSAPP_ACCESS_TOKEN" in result.delivery_error  # it went on to its own sender
+    assert _rows() == []
+
+
+def test_slow_channel_delays_no_job_and_no_other_channel(monkeypatch, tmp_path):
+    import praisonaiagents.scheduler as scheduler_pkg
+
+    clock = [0.0]
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: real_time() + clock[0])
+
+    class _Hangs(_Bot):
+        async def send_message(self, channel_id, text, thread_id=None):
+            self.sent.append((channel_id, text))
+            await release.wait()
+
+    store = FileScheduleStore(str(tmp_path / "jobs.json"))
+    store.add(_job("telegram:7", command="echo job", last_run_at=1.0))
+    monkeypatch.setattr(scheduler_pkg, "get_default_store", lambda: store)
+    slow, fast = _Hangs("whatsapp"), _Bot("telegram")
+    gw = _gateway(whatsapp=slow, telegram=fast)
+
+    async def until(condition):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+    async def scenario():
+        nonlocal release
+        release = asyncio.Event()
+        await gw._scheduled_outbox.enqueue("a", "whatsapp:1", {"text": "stuck"})
+        await gw._scheduled_outbox.enqueue("b", "telegram:8", {"text": "queued"})
+        gw._start_scheduler_tick(interval=0.05)
+        try:
+            await until(lambda: len(fast.sent) >= 2)
+            # An outbox claim lapses after five minutes, but this send still runs.
+            clock[0] = 400
+            await asyncio.sleep(0.3)
+            assert slow.sent == [("1", "stuck")]
+            release.set()
+            await until(lambda: gw._scheduled_outbox.status_for("a") == "sent")
+        finally:
+            gw._scheduler_task.cancel()
+            await asyncio.sleep(0.05)
+        assert len(asyncio.all_tasks()) == 1  # the drains stopped with the tick
+
+    release = None
+    asyncio.run(asyncio.wait_for(scenario(), 20))
+    assert fast.sent.count(("8", "queued")) == 1 and ("7", "job") in fast.sent
+    assert slow.sent == [("1", "stuck")]
+
+
+def test_a_delivery_and_the_background_drain_never_send_the_same_row():
+    class _Slow(_Bot):
+        async def send_message(self, channel_id, text, thread_id=None):
+            await asyncio.sleep(0.01)
+            return await super().send_message(channel_id, text)
+
+    bot = _Slow("whatsapp")
+    gw = _gateway(whatsapp=bot)
+    target = DeliveryTarget.parse("whatsapp:1")
+
+    async def scenario():
+        results = []
+
+        async def deliver():
+            for n in range(20):
+                results.append(await gw._deliver_scheduled_result(target, str(n), run_key=str(n)))
+
+        task = asyncio.ensure_future(deliver())
+        while not task.done():
+            await gw._drain_scheduled_outbox()
+            await asyncio.sleep(0)
+        await task
+        return results
+
+    assert asyncio.run(scenario()) == [True] * 20
+    assert sorted(bot.sent) == sorted(("1", str(n)) for n in range(20))
 
 
 def test_failed_send_is_logged_and_retried(live, caplog):

@@ -404,12 +404,12 @@ class SchedulerDelivery:
         """
         try:
             from praisonai_bot.scheduler._handoff import hand_over
-            from praisonai_bot.scheduler._standalone_sender import lacks_credentials
+            from praisonai_bot.scheduler._standalone_sender import can_send_directly
         except ImportError:
             return None
         channel = self._target.channel or ""
-        # "telegram/work" names an account, which only the gateway knows.
-        if not (self._needs_gateway_account() or "/" in channel or lacks_credentials(channel)):
+        account = getattr(self._target, "account", None)
+        if not channel or can_send_directly(channel, account=account):
             return None
         from praisonai._async_bridge import run_sync
 

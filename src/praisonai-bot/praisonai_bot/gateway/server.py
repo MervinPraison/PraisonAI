@@ -1700,6 +1700,10 @@ class WebSocketGateway:
         # "already sent". Lazily built (see ``scheduled_outbox``) so the SQLite
         # cost is only paid when a scheduled/proactive delivery occurs.
         self._scheduled_outbox: Optional[Any] = None
+        # A row has one sender at a time: the delivery that added it, or the
+        # background drain of its channel.
+        self._outbox_own_keys: Set[str] = set()
+        self._outbox_busy_channels: Set[str] = set()
         self._routing_rules: Dict[str, Dict[str, str]] = {}  # channel_name -> {context -> agent_id}
         self._routing_bindings: Dict[str, List[Any]] = {}  # channel_name -> [RouteBinding] (Issue #2225)
         # channel_name -> (config, ch_cfg) for channels that opt into shell
@@ -9165,10 +9169,7 @@ class WebSocketGateway:
             "channels": channel_status,
             "last_inbound_at": self._last_inbound_ts,
             # Other processes may add to ``scheduled_outbox``: the tick drains it.
-            "accepts_scheduled_results": bool(
-                self._scheduler_task and not self._scheduler_task.done()
-                and not self._draining
-            ),
+            "accepts_scheduled_results": self._scheduler_ticks() and not self._draining,
         }
 
         # Issue #3518: expose a single, unified degraded-owner surface so an
@@ -9499,6 +9500,7 @@ class WebSocketGateway:
                 once, whatever its text. Without it, equal text counts as a repeat.
         """
         from praisonai_bot.bots._provenance import delivery_sender
+        from praisonai_bot.bots.delivery import _read_channel_id
 
         channel = self._delivery_channel(delivery)
         channel_id = getattr(delivery, "channel_id", "") or ""
@@ -9509,12 +9511,11 @@ class WebSocketGateway:
             logger.warning("Delivery target missing channel or channel_id, skipping")
             return False
 
-        # The route is split on ":", so a platform turns an id that an older
-        # version stored in another form into today's before it is built.
-        read_id = getattr(type(self._resolve_channel_bot(channel)), "read_stored_channel_id", None)
-        if read_id is not None and read_id(channel_id) != channel_id:
+        # The reply session below is looked up under today's form of the id.
+        read_id = _read_channel_id(self._resolve_channel_bot(channel), channel_id)
+        if read_id != channel_id:
             delivery = copy.copy(delivery)
-            delivery.channel_id = channel_id = read_id(channel_id)
+            delivery.channel_id = channel_id = read_id
 
         router = self.delivery_router
         if router is not None:
@@ -9674,7 +9675,22 @@ class WebSocketGateway:
         crash time it is reconciled/re-sent per the outbox's at-least-once
         contract. The router stays the sender so the token-bucket throttle,
         dead-target suppression, and LRU still apply on top of durability.
+
+        Only this row is sent here. The scheduler tick sends the others, so a
+        backlog for a slow channel does not hold up this delivery.
         """
+        self._outbox_own_keys.add(idem)
+        try:
+            return await self._send_own_row(
+                outbox, router, route, text, idem, category, identity, source,
+            )
+        finally:
+            self._outbox_own_keys.discard(idem)
+
+    async def _send_own_row(
+        self, outbox: Any, router: Any, route: str, text: str, idem: str,
+        category: Optional[str], identity: Optional[str], source: Optional[str],
+    ) -> bool:
         try:
             await outbox.enqueue(
                 idempotency_key=idem,
@@ -9695,7 +9711,9 @@ class WebSocketGateway:
             )
 
         try:
-            await self._drain_outbox(outbox, router)
+            if not self._scheduler_ticks():  # nobody else sends the backlog
+                await self._drain_scheduled_outbox()
+            await self._drain_outbox(outbox, router, lambda row: row.idempotency_key == idem)
         except Exception as e:  # pragma: no cover - defensive
             logger.debug(
                 "Outbox drain failed for %s, falling back to router: %s",
@@ -9714,15 +9732,18 @@ class WebSocketGateway:
         # issue #3231); any other status is a genuine miss for this key.
         return outbox.status_for(idem) == "sent"
 
-    async def _drain_outbox(self, outbox: Any, router: Any) -> None:
-        """Send every row that is due, each under its own key."""
-        # The ``scheduled_outbox`` is a single shared queue, so ``drain`` may
-        # process rows other than the one a caller just enqueued. The sender must
-        # use each *row's own* idempotency key (carried in its payload), never the
-        # caller's — otherwise an older row would be sent under that key,
-        # poisoning the router's LRU so the caller's row is later suppressed as
-        # a duplicate and lost. Fall back to the row's ``target`` for any legacy
-        # payload written before this field existed.
+    def _scheduler_ticks(self) -> bool:
+        return self._scheduler_task is not None and not self._scheduler_task.done()
+
+    async def _drain_outbox(
+        self, outbox: Any, router: Any, accept: Callable[[Any], bool],
+    ) -> None:
+        """Send every accepted row that is due, each under its own key."""
+        # The sender must use each *row's own* idempotency key (carried in its
+        # payload): a row sent under another key would poison the router's LRU,
+        # so the row that owns the key is later suppressed as a duplicate and
+        # lost. Fall back to the row's ``target`` for any legacy payload written
+        # before this field existed.
         async def _send(target: str, payload: Dict[str, Any], checkpoint) -> bool:
             return await router.deliver(
                 target,
@@ -9734,22 +9755,43 @@ class WebSocketGateway:
                 _delivery_source=payload.get("source"),
             )
 
-        await outbox.drain(_send, _checkpoint=True)
+        await outbox.drain(_send, _checkpoint=True, _accept=accept)
 
     async def _drain_scheduled_outbox(self) -> None:
         """Send results left by other processes and retry earlier failures.
 
-        Runs in the scheduler task, so it never competes with
-        ``_deliver_scheduled_result`` for a row. The router logs failed sends.
+        Channels are drained side by side, so a slow one holds up only itself.
+        One that an earlier call still drains is skipped. The router logs failed
+        sends.
         """
         from praisonai_bot.scheduler._handoff import outbox_path
+
+        def channel_of(row: Any) -> str:
+            return row.target.split(":", 1)[0].lower()
+
+        async def drain(channel: str) -> None:
+            if channel in self._outbox_busy_channels:
+                return
+            self._outbox_busy_channels.add(channel)
+            try:
+                await self._drain_outbox(
+                    outbox, router,
+                    lambda row: channel_of(row) == channel
+                    and row.idempotency_key not in self._outbox_own_keys,
+                )
+            except Exception:
+                logger.exception("Could not send queued scheduled results to %s", channel)
+            finally:
+                self._outbox_busy_channels.discard(channel)
 
         try:
             if self._scheduled_outbox is None and not outbox_path().exists():
                 return
             router, outbox = self.delivery_router, self.scheduled_outbox
-            if router is not None and outbox is not None:
-                await self._drain_outbox(outbox, router)
+            if router is None or outbox is None:
+                return
+            channels = {channel_of(row) for row in outbox._get_pending_entries()}
+            await asyncio.gather(*map(drain, channels))
         except Exception:
             logger.exception("Could not send queued scheduled results")
 
@@ -9932,10 +9974,21 @@ class WebSocketGateway:
             # ending the task — otherwise scheduling would silently stop for
             # good while chat channels keep the gateway looking healthy.
             failures = 0
+            # The outbox is drained beside the jobs, never before them: a send
+            # that waits for a timeout must not delay a job, nor a long job a send.
+            drains: Set[asyncio.Task] = set()
+
+            async def _keep_draining() -> None:
+                while True:
+                    task = asyncio.create_task(self._drain_scheduled_outbox())
+                    drains.add(task)
+                    task.add_done_callback(drains.discard)
+                    await asyncio.sleep(interval)
+
+            drainer = asyncio.create_task(_keep_draining())
             try:
                 while True:
                     try:
-                        await self._drain_scheduled_outbox()
                         executor._run_policy = self._build_run_policy()
                         await executor.tick_all()
                         failures = 0
@@ -9952,6 +10005,9 @@ class WebSocketGateway:
                     )
             except asyncio.CancelledError:
                 pass
+            finally:
+                for task in (drainer, *drains):
+                    task.cancel()
 
         self._scheduler_task = asyncio.create_task(_run())
         logger.info("Scheduler tick started (interval=%ss)", interval)

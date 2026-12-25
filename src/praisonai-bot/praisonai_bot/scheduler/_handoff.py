@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sqlite3
 import time
 import uuid
 from pathlib import Path
@@ -78,10 +77,9 @@ def run_key(job: Any) -> Optional[str]:
 
 
 def _outbox_key(job: Any) -> str:
-    """The gateway's own key for this run, so whoever repeats a one-shot finds its row."""
-    if getattr(job, "_retiring", 0) and run_key(job):
-        return f"sched:{run_key(job)}"
-    return f"handoff:{uuid.uuid4().hex}"
+    """The gateway's own key for this run, so whoever repeats the run finds its row."""
+    name = run_key(job)
+    return f"sched:{name}" if name else f"handoff:{uuid.uuid4().hex}"
 
 
 async def handed_over_before(job: Any) -> bool:
@@ -115,8 +113,8 @@ async def hand_over(delivery: Any, text: str, job: Any = None) -> bool:
             "text": text, "idempotency_key": key, "category": "agent_finished",
             "identity": delivery.session_id, "source": "scheduled",
         })
-    except (OSError, sqlite3.Error) as e:
-        logger.warning("Scheduled result not given to the gateway: %s", e)
+    except Exception as e:  # no row was added, so the caller may still send it
+        logger.warning("Scheduled result not given to the gateway: %s: %s", type(e).__name__, e)
         return False
 
     deadline = time.monotonic() + _CONFIRM_SECONDS
