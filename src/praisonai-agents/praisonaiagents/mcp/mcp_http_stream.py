@@ -596,6 +596,7 @@ class HTTPStreamMCPClient:
         try:
             if ready.set_running_or_notify_cancel():
                 ready.set_result(tools)
+                del ready, tools  # The tools lead back to the client.
                 await close_event.wait()
         finally:
             client = client_ref()
