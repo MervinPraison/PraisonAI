@@ -475,3 +475,42 @@ class TestAgentMailBotHealth:
             
             assert isinstance(result, HealthResult)
             assert result.platform == "agentmail"
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_webhook_messages_in_progress(monkeypatch):
+    """A webhook message is tracked, so stop() leaves no turn running (#7860)."""
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots.agentmail import AgentMailBot
+
+    monkeypatch.setenv("AGENTMAIL_WEBHOOK_SECRET", "")
+    monkeypatch.setattr(
+        "praisonai_bot.bots.webhook_security.webhooks_require_verification", lambda: False
+    )
+    bot = AgentMailBot(token="t", inbox_id="a@agentmail.to", mode="webhook")
+    started, ended = asyncio.Event(), []
+
+    async def process(body):
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            ended.append("cancelled")
+            raise
+
+    monkeypatch.setattr(bot, "_process_webhook_payload", process)
+
+    async def read():
+        return json.dumps({"type": "message.received"}).encode()
+
+    response = await bot._handle_email_webhook(SimpleNamespace(read=read, headers={}))
+    assert response.status == 200
+    await asyncio.wait_for(started.wait(), 1)
+
+    bot._is_running = True
+    await bot.stop()
+
+    assert ended == ["cancelled"]
