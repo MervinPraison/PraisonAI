@@ -2813,6 +2813,9 @@ class OpenAIClient:
                         result = await (_in_turn(request) if cancel_token is not None else request)(**params)
                         break
                     except Exception as exc:
+                        from .error_classifier import _refuses_to_stream
+                        if _refuses_to_stream(exc, params):
+                            raise  # do not wait after a 501: the caller asks again without streaming
                         error = exc
                         if responses and not on_responses:
                             from .error_classifier import ErrorCategory, classify_error, is_unverified_stream_error

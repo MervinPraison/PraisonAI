@@ -163,6 +163,19 @@ def _replay_stream_result(span: Dict[str, Any], result: Any) -> None:
     _replay_llm_end(span)
 
 
+def _answered(response: Any, params: Dict[str, Any]) -> Any:
+    """``response``, unless LiteLLM gave up on the request: with ``drop_params`` it repeats
+    one refused with status 422 once, and then returns None instead of raising."""
+    if response is None:
+        import httpx
+        import litellm
+        raise litellm.UnprocessableEntityError(
+            f"The provider refused the {'stream' if params.get('stream') else 'request'} with status 422. "
+            "LiteLLM does not pass on its message.", model=params.get("model"), llm_provider=None,
+            response=httpx.Response(422, request=httpx.Request("POST", "http://litellm")))
+    return response
+
+
 class _ReplayStream:
     """Pass-through for a LiteLLM stream that records ``llm_response`` when it ends."""
 
@@ -1562,7 +1575,8 @@ Respond with ONLY a valid JSON tool call in this format:
         # The process is shutting down (e.g. Ctrl-C mid-call): every retry
         # fails the same way and only delays exit.
         from .error_classifier import is_shutdown_error, is_unverified_stream_error
-        shutting_down = is_shutdown_error(error) or is_unverified_stream_error(error)
+        shutting_down = (is_shutdown_error(error) or is_unverified_stream_error(error)
+                         or attempt_state.get("stream_refused"))
 
         # Non-retryable errors (includes billing errors)
         if shutting_down or error_kind in ["auth_permanent", "model_not_found", "format_error", "billing"]:
@@ -1887,6 +1901,7 @@ Respond with ONLY a valid JSON tool call in this format:
         # the provider already dedupes far less than a double tool action).
         side_effecting = bool(kwargs.get("tools"))
 
+        from .error_classifier import _refuses_to_stream
         # Use new typed failover decision instead of old classification
         decision = self.resolve_failover_decision(
             e,
@@ -1894,6 +1909,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 "attempt": attempt + 1,
                 "max_retries": self._max_retries,
                 "side_effecting": side_effecting,
+                "stream_refused": _refuses_to_stream(e, kwargs),
             },
         )
 
@@ -2045,7 +2061,7 @@ Respond with ONLY a valid JSON tool call in this format:
         """Send one provider request that ends with the turn, reads of a stream included."""
         token = self._bound_cancel_token()
         if token is None:
-            return func(*args, **params)
+            return _answered(func(*args, **params), params)
         from ..utils.turn_limit import LimitedStream, request_timeout, time_left
         # An abandoned worker must not outlive the turn, nor let the SDK retry after it:
         # its quick retries are made here instead. litellm.responses() has none.
@@ -2055,7 +2071,7 @@ Respond with ONLY a valid JSON tool call in this format:
         retries = self._take_retries(params)
         for attempt in range(retries + 1):
             try:
-                result = self._in_turn(func, *args, **params)
+                result = _answered(self._in_turn(func, *args, **params), params)
                 break
             except Exception as error:
                 delay = _sdk_retry_delay(error, attempt) if attempt < retries else None
@@ -2068,15 +2084,15 @@ Respond with ONLY a valid JSON tool call in this format:
         """Async twin of :meth:`_send_in_turn`; cancelling closes the connection."""
         token = self._bound_cancel_token()
         if token is None:
-            return await func(*args, **params)
+            return _answered(await func(*args, **params), params)
         from ..utils.turn_limit import aopen
         late = self._count_late_reply if getattr(token, "counts_cut_request", False) is True else None
         # A request that may outlive the turn is not sent again by the SDK then, but here.
         retries = self._take_retries(params) if late else 0
         for attempt in range(retries + 1):
             try:
-                return await aopen(self._check_bound_request_cancelled, func(*args, **params),
-                                   params.get("stream"), late)
+                return _answered(await aopen(self._check_bound_request_cancelled, func(*args, **params),
+                                             params.get("stream"), late), params)
             except Exception as error:
                 delay = _sdk_retry_delay(error, attempt) if attempt < retries else None
                 if delay is None:
