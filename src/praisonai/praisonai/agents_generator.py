@@ -1038,22 +1038,22 @@ class AgentsGenerator:
                 agent_overrides['handoff'] = handoff_config
         
         # Handle approval configuration using unified spec
-        from ._approval_spec import cli_approval, permission_rules
+        from ._approval_spec import cli_approval, permission_rules, with_file_mode
         approval = cli_approval(cli_config)
-        if approval:
-            agent_overrides['approval'] = approval
 
         # Handle guardrail separately
         if 'guardrail' in cli_config:
             agent_overrides['guardrails'] = cli_config['guardrail']
         
-        if agent_overrides:
+        if agent_overrides or approval:
             # Apply to all agents in the config
             roles = config.get('roles', {})
             agents = config.get('agents', {})
             
             # CLI approval replaces the file's approval settings, not its rules.
-            if 'approval' in agent_overrides:
+            if approval:
+                blocks = [(agent_config, with_file_mode(approval, agent_config.get('approval')))
+                          for agent_config in (*roles.values(), *agents.values())]
                 for name, agent_config in (*roles.items(), *agents.items()):
                     declared = agent_config.get('approval')
                     if isinstance(declared, dict) and declared.get('permissions'):
@@ -1061,6 +1061,8 @@ class AgentsGenerator:
                         own = permission_rules(agent_config.get('permissions'), f"{name}.permissions")
                         # The first rule that matches decides, so the inline ones stay first.
                         agent_config['permissions'] = {**inline, **own, **inline}
+                for agent_config, block in blocks:
+                    agent_config['approval'] = block
 
             # Apply to 'roles' section (canonical format)
             for role_name, role_config in roles.items():

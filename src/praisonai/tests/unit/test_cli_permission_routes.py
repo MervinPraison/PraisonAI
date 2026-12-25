@@ -2,6 +2,7 @@
 
 import importlib
 import io
+import os
 import sys
 
 import pytest
@@ -553,18 +554,71 @@ def test_scheduled_yaml_permissions_must_be_a_mapping(tmp_path, monkeypatch):
         create_agent_from_config(config)
 
 
-@pytest.mark.parametrize("block", [
-    "approval: {permission_mode: plan}\n    permissions: {'*': allow}",
-    "approval: {permission_mode: plan, permissions: {'*': allow}}",
-])
-def test_a_permission_mode_holds_next_to_permissions(built, tmp_path, monkeypatch, block):
+PLACES = {
+    "inline": ("approval: {%s, permissions: %s}", ""),
+    "agent": ("approval: {%s}\n    permissions: %s", ""),
+    "file": ("approval: {%s}", "permissions: %s\n"),
+}
+
+
+def _agents_file(place, settings, rules):
+    block, top = PLACES[place]
+    block = block % ((settings, rules) if not top else settings)
+    return AGENTS.replace("    role: A\n", f"    role: A\n    {block}\n") + (top and top % rules)
+
+
+def _writes(agent):
     from praisonaiagents.tools import write_file
 
-    (tmp_path / "work/agents.yaml").write_text(AGENTS.replace("    role: A\n", f"    role: A\n    {block}\n"))
-    result = _invoke(monkeypatch, ["run", "agents.yaml"])
+    agent.tools = [write_file]
+    agent.execute_tool("write_file", {"filepath": "new", "content": "x"})
+    return os.path.exists("new") and not os.remove("new")
+
+
+@pytest.mark.parametrize("flags", [[], ["--allow", "write:*"]], ids=["no user rules", "user rules"])
+@pytest.mark.parametrize("backend", ["", ", backend: none", ", backend: console", ", backend: auto"])
+@pytest.mark.parametrize("mode", ["plan", "dont_ask"])
+@pytest.mark.parametrize("place", PLACES)
+def test_a_strict_permission_mode_holds_next_to_permissions(built, tmp_path, monkeypatch, place, mode, backend, flags):
+    (tmp_path / "work/agents.yaml").write_text(_agents_file(place, f"permission_mode: {mode}{backend}", "{'*': allow}"))
+    result = _invoke(monkeypatch, ["run", *flags, "agents.yaml"])
     assert result.exit_code == 0, result.output
-    built[0].tools = [write_file]
-    assert "not read-only" in str(built[0].execute_tool("write_file", {"filepath": "a", "content": "x"}))
+    assert not _writes(built[0])
+
+
+@pytest.mark.parametrize("place", PLACES)
+@pytest.mark.parametrize("mode", ["accept_edits", "bypass"])
+def test_a_deny_of_the_file_holds_in_its_own_permission_mode(built, tmp_path, monkeypatch, place, mode):
+    for rules, writes in (("{'bash:rm *': deny}", True), ("{'write:*': deny}", False)):
+        built.clear()
+        (tmp_path / "work/agents.yaml").write_text(
+            _agents_file(place, f"permission_mode: {mode}, backend: none", rules))
+        result = _invoke(monkeypatch, ["run", "agents.yaml"])
+        assert result.exit_code == 0, result.output
+        assert _writes(built[0]) is writes
+
+
+def test_an_approval_option_replaces_the_permission_mode_of_a_file(built, tmp_path, monkeypatch):
+    (tmp_path / "work/agents.yaml").write_text(_agents_file("agent", "permission_mode: plan", "{'*': allow}"))
+    result = _invoke(monkeypatch, ["run", "--approval", "auto", "agents.yaml"])
+    assert result.exit_code == 0, result.output
+    assert _writes(built[0])
+
+
+@pytest.mark.parametrize("argv", [["run", "agents.yaml"], ["workflow", "run", "w.yaml"]], ids=" ".join)
+@pytest.mark.parametrize("flags", [[], ["--allow", "bash:ls*", "--deny", "bash:*"]], ids=["config", "flags"])
+def test_the_order_of_the_users_rules_holds_next_to_a_file(built, tmp_path, monkeypatch, argv, flags):
+    if not flags:
+        (tmp_path / "home/.praisonai/config.yaml").write_text("permissions: {'bash:ls*': allow, 'bash:*': deny}\n")
+    for name, text in (("agents", AGENTS), ("w", WORKFLOW)):
+        (tmp_path / f"work/{name}.yaml").write_text(text + "permissions: {'bash:*': allow}\n")
+    result = _invoke(monkeypatch, [*argv[:-1], *flags, argv[-1]])
+    assert result.exit_code == 0, result.output
+    from praisonaiagents.tools import execute_command
+
+    built[0].tools = [execute_command]
+    ran = [str(built[0].execute_tool("execute_command", {"command": c})) for c in ("ls", "echo a")]
+    assert ["'exit_code': 0" in r for r in ran] == [True, False], ran
 
 
 @pytest.mark.parametrize("flags, config", [(["--allow", "*"], ""), ([], "permissions: {'*': allow}\n")], ids=["flag", "config"])

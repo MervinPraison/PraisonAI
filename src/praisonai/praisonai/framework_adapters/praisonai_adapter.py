@@ -309,6 +309,16 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 # Check if permissions are specified inline
                 inline = permission_rules(approval_config.get('permissions'), 'approval.permissions')
                 permissions = {**inline, **own, **inline}
+                mode = approval_config.get('permission_mode')
+                if mode and (permissions or config.get('permissions')):
+                    from praisonaiagents.permissions import PermissionMode
+                    if PermissionMode.resolve(mode) == PermissionMode.BYPASS:
+                        # As ``--approval bypass``: the ``deny`` rules of the file hold.
+                        from praisonai_code.cli.features._approval_bridge import resolve_approval_backend
+                        return ApprovalConfig(
+                            backend=resolve_approval_backend('bypass', permissions_config=permissions),
+                            permissions=permissions or None,
+                        )
                 if permissions:
                     from praisonai_code.cli.features._approval_bridge import resolve_approval_config
 
@@ -323,11 +333,13 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                         ),
                         permissions_config=permissions,
                     )
+                    if approval is None:  # ``backend: none``; the rules are attached to the agent
+                        return ApprovalConfig(permission_mode=mode) if mode else None
                     if not approval_config.get('backend'):
                         approval.backend.ready_answers_only = True
                         approval.backend.implied_by_rules = chosen_by_user
-                    if approval_config.get('permission_mode'):
-                        approval = dataclasses.replace(approval, permission_mode=approval_config['permission_mode'])
+                    if mode:
+                        approval = dataclasses.replace(approval, permission_mode=mode)
                     return approval
                 # Otherwise map the wrapper approval dict onto the core
                 # ApprovalConfig fields. The wrapper spec carries extra keys

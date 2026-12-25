@@ -346,8 +346,18 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
             agent_name=getattr(agent, "name", None), workspace_root=os.getcwd()
         )
     # The user's valid rules for this agent; a rule that is not in force replaces nothing.
-    replaced = {r.pattern: r.action for r in reversed(manager._user_rules)
-                if r.enabled and r.agent_name in (None, manager.agent_name) and r.pattern in rules}
+    theirs = [r for r in manager._user_rules if r.enabled and r.agent_name in (None, manager.agent_name)]
+    # What the user exempts from such a rule (``bash:ls*`` allow, then ``bash:*`` deny) goes along with it.
+    strictness = (PermissionAction.ALLOW, PermissionAction.ASK, PermissionAction.DENY).index
+    declared, rules = rules, {}
+    for pattern, action in declared.items():
+        same = next((i for i, r in enumerate(theirs) if r.pattern == pattern and not r.is_regex), 0)
+        for r in theirs[:same]:
+            if strictness(r.action) < strictness(theirs[same].action) and not r.is_regex \
+                    and fnmatch.fnmatch(r.pattern, pattern):
+                rules.setdefault(r.pattern, r.action.value)
+        rules.setdefault(pattern, action)
+    replaced = {r.pattern: r.action for r in reversed(theirs) if r.pattern in rules}
     with manager._lock:
         # An answer the user saved for the pattern decides by itself.
         saved = {r.pattern for r in manager._rules if r.id not in manager._declared_ids}.intersection(replaced)
@@ -375,7 +385,7 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
                  or (r.pattern, r.agent_name, r.is_regex) not in keys] + mine,
                 key=lambda r: r.priority, reverse=True)
             backend._declared_ids |= {r.id for r in mine}
-    agent._file_permissions = rules  # for ``clone_for_channel``
+    agent._file_permissions = declared  # for ``clone_for_channel``
 
 
 class PermissionManager:
