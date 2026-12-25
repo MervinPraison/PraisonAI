@@ -8383,6 +8383,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 
                 logger.debug(f"Claude memory tool enabled with beta header: {beta_header}")
 
+        if not params.get('tools'):
+            params.pop('tool_choice', None)  # providers reject it alone; no tool may be available now
+
         # Map hosted MCP tools to Anthropic mcp_servers + mcp_toolset + beta header
         model_lower = str(params.get("model") or self.model or "").lower()
         if params.get("tools") and ("claude" in model_lower or "anthropic/" in model_lower):

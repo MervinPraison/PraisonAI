@@ -671,7 +671,8 @@ def _is_tool_available(tool: Any) -> bool:
     if not callable(check) or isinstance(tool, type):
         return True
     try:
-        available, reason = check()
+        result = check()
+        available, reason = result if isinstance(result, tuple) else (result, None)  # a plain bool will do
     except Exception as e:
         available, reason = False, f"availability check failed: {e}"
     if not available:

@@ -82,3 +82,32 @@ def test_no_tools_are_sent_when_none_is_available(tools):
     agent = Agent(name="a", instructions="x", model="anthropic/claude-x", tools=tools[:2])
     assert agent._format_tools_for_completion() == []
     assert agent.llm_instance._format_tools_for_litellm(agent.tools) is None
+
+
+@pytest.mark.parametrize("answer, offered", [(True, ["probe"]), (False, [])])
+def test_a_check_may_answer_with_a_plain_bool(answer, offered):
+    @tool(availability=lambda: answer)
+    def probe(q: str) -> str:
+        """Probe."""
+        return q
+
+    agent = Agent(name="a", instructions="x", model="gpt-4o-mini", tools=[probe])
+    assert _names(agent._format_tools_for_completion()) == offered
+
+
+def test_tool_choice_is_not_sent_without_tools(tools, key, monkeypatch):
+    litellm = pytest.importorskip("litellm")
+    requests = []
+
+    def completion(**kwargs):
+        requests.append((_names(kwargs.get("tools")), kwargs.get("tool_choice")))
+        return litellm.ModelResponse(choices=[{
+            "index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"},
+        }])
+
+    monkeypatch.setattr(litellm, "completion", completion)
+    agent = Agent(name="a", instructions="x", model="anthropic/claude-x", tools=tools[:2])
+    agent.chat("hi", stream=False, tool_choice="required")
+    key["set"] = True
+    agent.chat("hi", stream=False, tool_choice="required")
+    assert requests == [([], None), (["charge_card"], "required")]
