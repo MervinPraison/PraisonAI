@@ -1765,7 +1765,7 @@ Respond with ONLY a valid JSON tool call in this format:
             model = getattr(response, "model", None)
         return model or self.model
 
-    def _select_active_profile(self, kwargs: dict):
+    def _select_active_profile(self, kwargs: dict, profile: Optional["AuthProfile"] = None):
         """Pick the profile a fresh call should start on, honoring rotation.
 
         Defaults to the construction-time ``self._current_profile`` so existing
@@ -1775,7 +1775,10 @@ Respond with ONLY a valid JSON tool call in this format:
         long-lived, shared ``LLM`` actually spreads successful traffic across
         the equal-priority tier instead of pinning its first profile forever.
         The chosen profile travels in per-call kwargs, never on ``self``.
+        A follow-up of a refused request passes the ``profile`` it was sent with.
         """
+        if profile is not None:
+            return profile, kwargs if profile == self._current_profile else self._apply_profile_to_kwargs(profile, kwargs)
         profile = self._current_profile
         manager = self._failover_manager
         if manager is None:
@@ -2234,12 +2237,14 @@ Respond with ONLY a valid JSON tool call in this format:
                 await self._ain_turn(limiter.acquire_async())
                 self._check_bound_request_cancelled()
 
-    def _call_with_retry(self, func, *args, **kwargs):
+    def _call_with_retry(self, func, *args, _state=None, **kwargs):
         """Call a function with automatic retry on rate limit errors and failover support.
 
         Args:
             func: The function to call (e.g., litellm.completion)
             *args: Positional arguments for the function
+            _state: Dict whose ``profile`` names the auth profile to start with, and
+                is updated to the one of each attempt
             **kwargs: Keyword arguments for the function
 
         Returns:
@@ -2254,7 +2259,8 @@ Respond with ONLY a valid JSON tool call in this format:
         # failover bookkeeping (issue #3613 gap 2). When rotate_on_success is
         # configured, pick the next profile in the tier so a shared instance
         # actually rotates instead of pinning its construction-time profile.
-        active_profile, kwargs = self._select_active_profile(kwargs)
+        _state = {} if _state is None else _state
+        active_profile, kwargs = self._select_active_profile(kwargs, _state.get("profile"))
         if self._retries_for_sdk(kwargs):
             kwargs["max_retries"] = 0
 
@@ -2271,6 +2277,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     self._in_turn(self._rate_limiter.acquire)
                     self._check_bound_request_cancelled()
 
+                _state["profile"] = active_profile
                 result = self._send_in_turn(func, *args, **kwargs)
                 
                 # Mark success if failover is configured
@@ -2355,12 +2362,14 @@ Respond with ONLY a valid JSON tool call in this format:
 
         raise last_error
 
-    async def _call_with_retry_async(self, func, *args, **kwargs):
+    async def _call_with_retry_async(self, func, *args, _state=None, **kwargs):
         """Async version of _call_with_retry with failover support.
 
         Args:
             func: The async function to call
             *args: Positional arguments for the function
+            _state: Dict whose ``profile`` names the auth profile to start with, and
+                is updated to the one of each attempt
             **kwargs: Keyword arguments for the function
 
         Returns:
@@ -2375,7 +2384,8 @@ Respond with ONLY a valid JSON tool call in this format:
         # failover bookkeeping (issue #3613 gap 2). When rotate_on_success is
         # configured, pick the next profile in the tier so a shared instance
         # actually rotates instead of pinning its construction-time profile.
-        active_profile, kwargs = self._select_active_profile(kwargs)
+        _state = {} if _state is None else _state
+        active_profile, kwargs = self._select_active_profile(kwargs, _state.get("profile"))
         if self._retries_for_sdk(kwargs):
             kwargs["max_retries"] = 0
 
@@ -2392,6 +2402,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     await self._ain_turn(self._rate_limiter.acquire_async())
                     self._check_bound_request_cancelled()
 
+                _state["profile"] = active_profile
                 result = await self._asend_in_turn(func, *args, **kwargs)
                 
                 # Mark success if failover is configured
@@ -8741,9 +8752,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             kind = spec.pop("type", None)
             params["response_format"] = {"type": kind, kind: spec} if kind == "json_schema" else {"type": kind}
 
-    def _raise_if_responses_missing(self, error: Exception, params: Dict[str, Any]) -> None:
-        """Remember a server without /responses and send the caller to Chat Completions."""
-        if self._custom_responses_missing(error, params):
+    def _raise_if_responses_missing(self, error: Exception, params: Dict[str, Any], request: Any = None) -> None:
+        """Remember a server without /responses and send the caller to Chat Completions.
+
+        A server that only refused the stored conversation of ``request`` has the route.
+        """
+        if (request is None or request.refusal(error) is None) and self._custom_responses_missing(error, params):
             self._mark_responses_fallback(self._responses_target_url(params))
             raise _ResponsesEndpointMissing("this base_url has no /responses route") from error
 
@@ -9082,7 +9096,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # Tracing must never break a model call.
             logger.debug("Replay tracing could not read a Responses API result", exc_info=True)
 
-    def _call_responses_api_impl(self, **params) -> Any:
+    def _call_responses_api_impl(self, *, _state: Optional[Dict[str, Any]] = None, **params) -> Any:
         """
         Call ``litellm.responses()`` synchronously with retry support.
         Returns a ``ResponsesAPIResponse`` object.
@@ -9111,7 +9125,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._raise_if_responses_missing(exc, provider_params)
                 raise
 
-        return self._call_with_retry(call_responses, **params)
+        return self._call_with_retry(call_responses, _state=_state, **params)
 
     @around_responses
     async def _call_responses_api_async(self, **params) -> Any:
@@ -9128,7 +9142,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _replay_llm_end(span)
         return response
 
-    async def _call_responses_api_async_impl(self, *, _track_usage: bool = True, **params) -> Any:
+    async def _call_responses_api_async_impl(
+        self, *, _track_usage: bool = True, _state: Optional[Dict[str, Any]] = None, **params
+    ) -> Any:
         """
         Call ``litellm.aresponses()`` asynchronously with retry support.
         Returns a ``ResponsesAPIResponse`` object.
@@ -9157,7 +9173,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._raise_if_responses_missing(exc, provider_params)
                 raise
 
-        response = await self._call_with_retry_async(call_responses, **params)
+        response = await self._call_with_retry_async(call_responses, _state=_state, **params)
         if _track_usage:
             self._track_token_usage(response, self._response_model_for_tracking(response))
         return response
@@ -9473,16 +9489,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _emit = emit_events and stream_callback is not None
 
         def send(**provider_params):
-            state["sent"] = provider_params
+            state["sent"] = provider_params if request is None else request.without_continuation(provider_params)
             try:
                 return litellm.responses(**provider_params)
             except Exception as exc:
-                if request is None:  # else it may only have refused the stored conversation
-                    self._raise_if_responses_missing(exc, provider_params)
+                self._raise_if_responses_missing(exc, state["sent"], request)
                 raise
 
         # Repeats a request that got no reply, as for one that does not stream.
-        submit = partial(self._call_with_retry, send)
+        submit = partial(self._call_with_retry, send, _state=state)
         request = self._prepare_responses_continuation(params)
         response_stream = None
         try:
@@ -9499,11 +9514,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
             if not state["text"].tell():
-                self._raise_if_responses_missing(exc, state["sent"])
-            fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+                self._raise_if_responses_missing(exc, state["sent"], request)
+            fb = None if state["text"].tell() else _unverified_stream_fallback_params(
+                exc, logger, state["sent"].get("model", self.model), self, state["sent"])
             if fb is None:
                 raise
-            text, calls, resp = self._emit_responses_fallback(self._call_responses_api_impl(**fb), stream_callback, _emit)
+            text, calls, resp = self._emit_responses_fallback(self._call_responses_api_impl(_state=state, **fb), stream_callback, _emit)
             if text:
                 if on_text_delta is not None:
                     on_text_delta()
@@ -9557,15 +9573,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _emit = emit_events and stream_callback is not None
 
         async def send(**provider_params):
-            state["sent"] = provider_params
+            state["sent"] = provider_params if request is None else request.without_continuation(provider_params)
             try:
                 return await litellm.aresponses(**provider_params)
             except Exception as exc:
-                if request is None:  # else it may only have refused the stored conversation
-                    self._raise_if_responses_missing(exc, provider_params)
+                self._raise_if_responses_missing(exc, state["sent"], request)
                 raise
 
-        submit = partial(self._call_with_retry_async, send)
+        submit = partial(self._call_with_retry_async, send, _state=state)
         request = self._prepare_responses_continuation(params)
         response_stream = None
         try:
@@ -9578,12 +9593,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except Exception as exc:
             from .error_classifier import _unverified_stream_fallback_params
             if not state["text"].tell():
-                self._raise_if_responses_missing(exc, state["sent"])
-            fb = None if state["text"].tell() else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+                self._raise_if_responses_missing(exc, state["sent"], request)
+            fb = None if state["text"].tell() else _unverified_stream_fallback_params(
+                exc, logger, state["sent"].get("model", self.model), self, state["sent"])
             if fb is None:
                 raise
             return self._emit_responses_fallback(
-                await self._call_responses_api_async_impl(_track_usage=False, **fb),
+                await self._call_responses_api_async_impl(_track_usage=False, _state=state, **fb),
                 stream_callback,
                 _emit,
             )
