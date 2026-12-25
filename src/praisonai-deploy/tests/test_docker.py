@@ -131,12 +131,18 @@ def test_run_docker_container_with_env(mock_run):
     from praisonai_deploy.models import DockerConfig
     
     config = DockerConfig(image_name="test-app")
-    env_vars = {"MODEL": "gpt-4", "API_KEY": "secret"}
+    env_vars = {"MODEL": "gpt-4", "API_KEY": "secret\nline", "PATH": "/app/bin"}
     mock_run.return_value = Mock(returncode=0, stdout="abc123")
     
     result = run_docker_container(config, env_vars=env_vars)
     
     assert result.success is True
+    cmd, env = mock_run.call_args.args[0], mock_run.call_args.kwargs["env"]
+    given = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-e"]
+    # Values come from the environment of the docker command, not its arguments.
+    assert given == ["MODEL", "API_KEY", "PATH=/app/bin"]
+    assert (env["MODEL"], env["API_KEY"]) == ("gpt-4", "secret\nline")
+    assert env["PATH"] == os.environ["PATH"]
 
 
 @patch('subprocess.run')

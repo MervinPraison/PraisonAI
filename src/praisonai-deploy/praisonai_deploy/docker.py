@@ -215,10 +215,16 @@ def run_docker_container(
         for port in config.expose:
             cmd.extend(['-p', f"{port}:{port}"])
         
-        # Add environment variables
-        if env_vars:
-            for key, value in env_vars.items():
+        # `-e KEY` takes the value from the environment of the docker command,
+        # which other users cannot read, unlike its arguments. Names that steer
+        # the docker command itself keep the `KEY=value` form.
+        client_env = dict(os.environ)
+        for key, value in (env_vars or {}).items():
+            if key.startswith(('PATH', 'HOME', 'DOCKER_')):
                 cmd.extend(['-e', f"{key}={value}"])
+            else:
+                cmd.extend(['-e', key])
+                client_env[key] = value
         
         # Add container name
         container_name = docker_container_name(config)
@@ -238,7 +244,8 @@ def run_docker_container(
         result = subprocess.run(
             cmd,
             capture_output=True,
-            text=True
+            text=True,
+            env=client_env
         )
         
         if result.returncode == 0:
