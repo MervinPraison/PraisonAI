@@ -3971,7 +3971,11 @@ def _run_prompt_profiled(
     
     # Execution phase
     profiler.mark_exec_start()
-    response = _start_agent(agent, prompt)
+    try:
+        response = _start_agent(agent, prompt)
+    except InterruptedError as cut:
+        response = None  # the profile is still shown; the run fails below
+        typer.echo(str(cut), err=True)
     profiler.mark_exec_end()
     
     _record_session_usage(session_id or auto_save_name, model, None)

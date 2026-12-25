@@ -787,13 +787,15 @@ def test_a_cut_turn_fails_a_custom_agent_and_a_profiled_run(monkeypatch, capsys,
     _install_inprocess_agent_stubs(monkeypatch, _CutAgent)
     output = _make_output(monkeypatch)
     if surface == "profile":
-        with pytest.raises(InterruptedError):
+        with pytest.raises(typer.Exit) as exc:
             run_cmd._run_prompt_profiled("go", no_save=True)
     else:
         with pytest.raises(typer.Exit) as exc:
             run_cmd._run_custom_agent({"name": "a"}, "go", no_save=True)
-        assert exc.value.exit_code == 1 and output.errors
-    assert "Task interrupted" not in capsys.readouterr().out
+    assert exc.value.exit_code == 1 and output.errors
+    out = capsys.readouterr().out
+    assert "Task interrupted" not in out
+    assert surface != "profile" or "Total" in out  # the profile is still shown
 
 
 @pytest.mark.parametrize("method", ["start", "chat"])
