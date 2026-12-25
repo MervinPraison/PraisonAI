@@ -451,11 +451,12 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
         last_exc: Optional[Exception] = None
         attempts_made = 0
         for attempt in range(max_retries):
+            turns = ()
             try:
                 logger.info(f"Async attempt {attempt + 1}/{max_retries}")
                 
                 # Execute with timeout if specified
-                with self._attempt():
+                with self._attempt() as turns:
                     result = await asyncio.wait_for(
                         self._executor.execute(self.task),
                         timeout=self.timeout or None
@@ -503,7 +504,7 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
                 last_exc = e
                 logger.error(f"Async execution timeout on attempt {attempt + 1}: {e}")
                 attempts_made = attempt + 1
-                if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e):
+                if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e, turns):
                     logger.error(
                         "Not retrying: the agent was stopped, or a tool that is not "
                         "marked restart_safe=True may already have run"
@@ -518,7 +519,7 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
                 last_exc = e
                 logger.error(f"Async agent execution failed on attempt {attempt + 1}: {e}")
                 attempts_made = attempt + 1
-                if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e):
+                if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e, turns):
                     logger.error(
                         "Not retrying: the agent was stopped, or a tool that is not "
                         "marked restart_safe=True may already have run"

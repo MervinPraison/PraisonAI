@@ -379,6 +379,7 @@ class AgentScheduler(_BaseAgentScheduler):
         attempts_made = 0
         
         for attempt in range(max_retries):
+            turns = ()
             try:
                 logger.debug(f"Attempt {attempt + 1}/{max_retries}")
                 
@@ -386,7 +387,7 @@ class AgentScheduler(_BaseAgentScheduler):
                 # pool. A worker stuck past the timeout cannot be cancelled once
                 # running, so it is accounted as leaked and the pool recycles
                 # once enough workers are stuck (see _get_timeout_executor).
-                with self._attempt():
+                with self._attempt() as turns:
                     if self.timeout:
                         executor = self._get_timeout_executor()
                         run = contextvars.copy_context().run  # so that _attempt() sees its tools
@@ -462,7 +463,7 @@ class AgentScheduler(_BaseAgentScheduler):
                 logger.error(f"Agent execution failed on attempt {attempt + 1}: {e}")
                 attempts_made = attempt + 1
 
-                if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e):
+                if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e, turns):
                     logger.error(
                         "Not retrying: the agent was stopped, or a tool that is not "
                         "marked restart_safe=True may already have run"

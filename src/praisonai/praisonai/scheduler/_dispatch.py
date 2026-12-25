@@ -7,11 +7,13 @@ import inspect
 from typing import Any
 
 
-def _finished(result: Any) -> Any:
+def _finished(agent: Any, result: Any) -> Any:
     """Return ``result``, or raise if it reports a run that has neither success nor an answer.
 
     ``InterruptedError`` is never retried: such a run may have used its tools or spent its limit.
     """
+    if result is None and isinstance(failed := getattr(agent, "_last_error", None), Exception):
+        raise failed  # an agent returns None when its model request failed
     if getattr(result, "success", None) is not False:
         return result
     reason = getattr(result, "completion_reason", None)
@@ -61,7 +63,7 @@ async def adispatch_agent(agent: Any, task: str) -> Any:
     astart = getattr(agent, "astart", None)
 
     if inspect.iscoroutinefunction(astart):
-        return _finished(await achat_or_raise_if_cut(agent, task, _method="astart"))
+        return _finished(agent, await achat_or_raise_if_cut(agent, task, _method="astart"))
 
     # ---------------------------------------------------------------
     # Fall back to synchronous execution.
@@ -69,7 +71,7 @@ async def adispatch_agent(agent: Any, task: str) -> Any:
     start = getattr(agent, "start", None)
 
     if callable(start):
-        return _finished(await asyncio.to_thread(chat_or_raise_if_cut, agent, task, _method="start"))
+        return _finished(agent, await asyncio.to_thread(chat_or_raise_if_cut, agent, task, _method="start"))
 
     raise AttributeError(
         f"{type(agent).__name__} must expose either an async 'astart(task)' "

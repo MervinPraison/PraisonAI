@@ -8,6 +8,7 @@ import asyncio
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from types import SimpleNamespace
@@ -29,7 +30,7 @@ HELLO = {"role": "assistant", "content": "hello"}
 def world(monkeypatch):
     """The stub model, the tool ``pay`` and the events that drive them."""
     w = SimpleNamespace(over=threading.Event(), release=threading.Event(), paid=[], requests=0,
-                        tool_hangs=True, first_request_hangs=False)
+                        tool_hangs=True, first_request_hangs=False, status=200)
     lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -54,7 +55,7 @@ def world(monkeypatch):
                              "finish_reason": "tool_calls" if message is CALL else "stop"}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}).encode()
             try:
-                self.send_response(200)
+                self.send_response(w.status)
                 self.send_header("content-type", "application/json")
                 self.send_header("content-length", str(len(body)))
                 self.end_headers()
@@ -270,3 +271,77 @@ def test_a_real_run_at_its_iteration_limit_has_no_answer(world, scheduler_class)
         asyncio.run(ran)
     assert (world.paid, delivered, len(failures)) == ([1], [], 1)
     assert "max_iterations" in str(failures[0])
+
+
+def test_overlapping_runs_keep_their_own_record_of_tools(schedule, world):
+    """As after stop() and start() during a run: the second run used no tool, the first did."""
+    world.tool_hangs, calls = False, []
+
+    class Overlapped(Agent):
+        def start(self, prompt, **kwargs):
+            calls.append(1)
+            if len(calls) % 2 == 0:
+                return "nothing to pay"
+            super().start(prompt, **kwargs)
+            other = threading.Thread(target=other_run)
+            other.start()
+            other.join()
+            raise RuntimeError("the result could not be sent")
+
+        async def astart(self, prompt, **kwargs):
+            calls.append(1)
+            if len(calls) % 2 == 0:
+                return "nothing to pay"
+            await super().astart(prompt, **kwargs)
+            await scheduler._execute_with_retry(1)
+            raise RuntimeError("the result could not be sent")
+
+    agent = world.agent(Overlapped)
+    if schedule.kind == "sync":
+        scheduler = AgentScheduler(agent, "task")
+        scheduler._executor = SimpleNamespace(execute=agent.start)
+        scheduler._stop_event = SimpleNamespace(wait=lambda seconds: False)
+        other_run = partial(scheduler._execute_with_retry, 1)
+        scheduler._execute_with_retry(3)
+    else:
+        scheduler = AsyncAgentScheduler(agent, "task")
+        scheduler._sleep_or_stop = AsyncMock(return_value=False)
+        asyncio.run(scheduler._execute_with_retry(3))
+    assert len(world.paid) == 1
+    assert (scheduler._failure_count, scheduler._success_count) == (1, 1)
+
+
+@pytest.mark.parametrize("safe, runs", [(False, 1), (True, 3)])
+def test_a_handler_of_a_team_counts_as_a_tool(schedule, world, safe, runs):
+    handled = []
+
+    def book(context):
+        handled.append(1)
+        return "booked"
+
+    if safe:
+        book.restart_safe = True
+    team = AgentTeam(agents=[world.agent()], output="silent", tasks=[
+        Task(name="book", description="b", handler=book), Task(name="next", description="n", handler=book)])
+    real = {"start": team.start, "astart": team.astart}
+
+    def start(*args, **kwargs):
+        real["start"](*args, **kwargs)
+        raise RuntimeError("no network")
+
+    async def astart(*args, **kwargs):
+        await real["astart"](*args, **kwargs)
+        raise RuntimeError("no network")
+
+    team.start, team.astart, team.agents[0].tools = start, astart, []
+    scheduler = schedule(team, timeout=None)
+    assert len(handled) == 2 * runs
+    assert scheduler._failure_count == 1
+
+
+def test_a_failed_model_request_is_a_failed_run(schedule, world):
+    """The agent returns None then. It used no tool, so the run is tried again."""
+    world.status = 401
+    scheduler = schedule(world.agent(), timeout=None)
+    assert (scheduler._failure_count, scheduler._success_count) == (1, 0)
+    assert world.requests >= 3
