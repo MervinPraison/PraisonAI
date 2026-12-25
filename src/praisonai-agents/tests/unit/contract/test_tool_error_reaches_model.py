@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from praisonaiagents import Agent
 from praisonaiagents.agent import tool_execution
 from praisonaiagents.tools.retry import RetryPolicy
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
@@ -134,3 +135,9 @@ def test_an_mcp_error_without_a_message_is_named(stub, monkeypatch, route):  # n
     monkeypatch.setattr(tool_execution, "_loaded_mcp_class", lambda: Server)
     _turn(_agent(route, stub, tools=[Server()]), "chat")
     assert "KeyError" in _tool_outputs()[0]
+
+
+def test_a_constructor_error_is_not_blamed_on_an_argument_that_is_dropped():
+    agent = Agent(name="a", instructions="x", llm="gpt-4o-mini", tools=[Unavailable])
+    result = agent.execute_tool("Unavailable", {"query": "x", "unknown": 1})
+    assert result["error"] == "card declined"
