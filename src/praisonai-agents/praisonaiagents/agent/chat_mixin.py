@@ -54,10 +54,18 @@ _turn_loop_guard = contextvars.ContextVar("praisonai_turn_loop_guard", default=N
 _turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=())
 
 
+class _Turns(list):
+    """The counters of each turn. ``handlers`` are the task handlers that started, which have no turn."""
+
+    def __init__(self):
+        super().__init__()
+        self.handlers = []
+
+
 @contextlib.contextmanager
 def _record_turns():
     """Yield a list that receives the counters of each turn started in this block."""
-    turns = []
+    turns = _Turns()
     token = _turn_counters.set((*_turn_counters.get(), turns))
     try:
         yield turns
@@ -529,6 +537,15 @@ stop_scope = _stop_scope  # public name for other PraisonAI packages (G-22); the
 def _run_is_over():
     """Whether the work around this context, not just one of its turns, was stopped or ran out of time."""
     return time_left() == 0 or any(stop.is_set() for stop in _run_stops.get())
+
+
+def _start_handler(handler, context):
+    """Call a task's handler and record that it started, or raise if the run is over."""
+    for turns in _turn_counters.get():
+        turns.handlers.append(handler)
+    if _run_is_over():  # look after the record: whoever ends the run reads it after that
+        raise InterruptedError("Task handler not started: the run is over")
+    return handler(context)
 
 
 class _TurnCancelToken:
