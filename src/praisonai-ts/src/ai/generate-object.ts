@@ -5,8 +5,8 @@
  */
 
 import type { Message } from './types';
-import { loadGoogleProvider, loadOpenAIProvider, requireAISDK } from './load-ai-sdk';
-import { checkModelRequest } from '../model-harness/guard';
+import { requireAISDK } from './load-ai-sdk';
+import { resolveModel } from './models';
 import { Logger } from '../utils/logger';
 
 export interface GenerateObjectOptions<T = unknown> {
@@ -80,41 +80,6 @@ export interface StreamObjectResult<T = unknown> {
 }
 
 /**
- * Resolve model string to AI SDK model instance
- */
-async function resolveModel(modelString: string) {
-  checkModelRequest(modelString);
-  let provider = 'openai';
-  let modelId = modelString;
-  
-  if (modelString.includes('/')) {
-    const parts = modelString.split('/');
-    provider = parts[0].toLowerCase();
-    modelId = parts.slice(1).join('/');
-  } else {
-    if (modelString.startsWith('claude')) provider = 'anthropic';
-    else if (modelString.startsWith('gemini')) provider = 'google';
-  }
-
-  let providerModule: any;
-  try {
-    switch (provider) {
-      case 'openai':
-        return (await loadOpenAIProvider())(modelId);
-      case 'anthropic':
-        providerModule = await import('@ai-sdk/anthropic');
-        return providerModule.anthropic(modelId);
-      case 'google':
-        return (await loadGoogleProvider())(modelId);
-      default:
-        return (await loadOpenAIProvider())(modelId);
-    }
-  } catch (error: any) {
-    throw new Error(`Failed to load provider '${provider}': ${error.message}`);
-  }
-}
-
-/**
  * Generate a structured object using a language model.
  * 
  * @example With Zod schema
@@ -152,6 +117,7 @@ export async function generateObject<T = unknown>(
   options: GenerateObjectOptions<T>
 ): Promise<GenerateObjectResult<T>> {
   const sdk = await requireAISDK('aiGenerateObject');
+  const { fromSDKUsage, toSDKPrompt } = await import('./sdk-compat');
 
   const model = await resolveModel(options.model);
 
@@ -162,8 +128,7 @@ export async function generateObject<T = unknown>(
     schemaDescription: options.schemaDescription,
     mode: options.mode,
     prompt: options.prompt,
-    messages: options.messages,
-    system: options.system,
+    ...toSDKPrompt(options.system, options.messages, sdk),
     maxOutputTokens: options.maxTokens,
     maxTokens: options.maxTokens,
     temperature: options.temperature,
@@ -171,15 +136,16 @@ export async function generateObject<T = unknown>(
     maxRetries: options.maxRetries,
     abortSignal: options.abortSignal,
     headers: options.headers,
-    onFinish: options.onFinish,
   });
 
-  return {
+  const finished: GenerateObjectResult<T> = {
     object: result.object as T,
-    usage: result.usage || { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+    usage: fromSDKUsage(result.usage),
     finishReason: result.finishReason || 'stop',
     warnings: result.warnings,
   };
+  await options.onFinish?.(finished); // ai 4 to 6 have it only for streams.
+  return finished;
 }
 
 /**
@@ -208,6 +174,7 @@ export async function streamObject<T = unknown>(
   options: StreamObjectOptions<T>
 ): Promise<StreamObjectResult<T>> {
   const sdk = await requireAISDK('aiStreamObject');
+  const { fromSDKUsage, toSDKPrompt } = await import('./sdk-compat');
 
   const model = await resolveModel(options.model);
 
@@ -218,8 +185,7 @@ export async function streamObject<T = unknown>(
     schemaDescription: options.schemaDescription,
     mode: options.mode,
     prompt: options.prompt,
-    messages: options.messages,
-    system: options.system,
+    ...toSDKPrompt(options.system, options.messages, sdk),
     maxOutputTokens: options.maxTokens,
     maxTokens: options.maxTokens,
     temperature: options.temperature,
@@ -227,8 +193,12 @@ export async function streamObject<T = unknown>(
     maxRetries: options.maxRetries,
     abortSignal: options.abortSignal,
     headers: options.headers,
-    onFinish: options.onFinish,
+    onFinish: options.onFinish && ((event: any) => options.onFinish!({ ...event, usage: fromSDKUsage(event.usage) })),
   });
+
+  // Read when asked for, as in `ai`: a promise that nobody awaits must not fail on its own.
+  const usage = () => Reflect.get(Object.getPrototypeOf(result), 'usage', result);
+  Object.defineProperty(result, 'usage', { get: () => Promise.resolve(usage()).then(fromSDKUsage) });
 
   if (options.onPartialObject) {
     // Nothing arrives until somebody reads. The caller can still read partialObjectStream too.

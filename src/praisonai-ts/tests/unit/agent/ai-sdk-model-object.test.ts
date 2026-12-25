@@ -10,6 +10,7 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { z } from 'zod';
+import { forkAgent } from '../../../src/agent/fork';
 import { Agent } from '../../../src/agent/simple';
 import { allowModelRequests } from '../../../src/model-harness/guard';
 
@@ -55,6 +56,22 @@ describe('AI SDK 6 packages over HTTP', () => {
       expect(followUp).toContain('Let me check.');
       expect(followUp).toContain('Sunny in Paris');
       expect(followUp.indexOf('Let me check.')).toBeLessThan(followUp.indexOf('Sunny in Paris'));
+    });
+
+    it.each([false, true])('sends the ids of the agent with attribution (stream: %s)', async (stream) => {
+      server.setScript(() => ({ text: 'Hello.' }));
+      const ids = { name: 'Zoë', runId: 'r' };
+      await new Agent({ ...quiet, ...ids, llm: model(), stream, attribution: true }).chat('hi');
+      await new Agent({ ...quiet, ...ids, llm: model(), stream }).chat('hi');
+      expect(server.requests.map(({ headers }) => [headers['x-agent-id'], headers['x-run-id']])).toEqual([['Zo%C3%AB', 'r'], [undefined, undefined]]);
+    });
+
+    it('sends the ids of a copy of the agent, not those of the original', async () => {
+      server.setScript(() => ({ text: 'Hello.' }));
+      const copy = forkAgent(new Agent({ ...quiet, llm: model(), runId: 'r', attribution: true }), 'other');
+      await copy.chat('hi');
+      const [{ headers }] = server.requests;
+      expect([headers['x-run-id'], headers['x-session-id']]).toEqual([copy.runId, 'other']);
     });
 
     it('streams piece by piece', async () => {

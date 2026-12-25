@@ -42,7 +42,7 @@ export async function execute(args: string[], options: ResearchOptions): Promise
 
     const agent = createDeepResearchAgent({
       llm: config.model,
-      verbose: options.verbose,
+      verbose: options.verbose && outputFormat !== 'json',
       maxIterations: options.depth
     });
 

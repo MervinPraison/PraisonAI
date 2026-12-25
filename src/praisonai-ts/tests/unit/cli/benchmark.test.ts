@@ -58,3 +58,17 @@ it('refuses an unknown backend', async () => {
   const { code, json } = await runCli('benchmark', 'latency', '--backend', 'nosuch', '--json');
   expect([code, json.success]).toEqual([2, false]);
 });
+
+it('run --real does not ask for --real, and the unit stands apart from the number', async () => {
+  const entry = require.resolve('../../../package.json');
+  jest.doMock('../../../src/utils/node-require', () => ({ nodeRequire: () => ({ resolve: () => entry }) }));
+  try {
+    const real = await runCli('benchmark', 'run', '--real', '--iterations', '1');
+    expect(real).toMatchObject({ code: 0, out: expect.stringContaining('First-Call Latency (Real)') });
+    expect(real.out).not.toContain('--real');
+    expect((await runCli('benchmark', 'run', '--iterations', '1')).out).toContain('Use --real');
+  } finally {
+    jest.dontMock('../../../src/utils/node-require');
+  }
+  expect((await runCli('benchmark', 'embedding', '--real', '--iterations', '1')).out).toMatch(/\d +vectors\/sec/);
+});

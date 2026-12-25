@@ -33,10 +33,10 @@ const nativeFetch = async (url: string, init: RequestInit) => {
   return { ok: response.ok, status: response.status, headers: response.headers, text: async () => text, json: async () => JSON.parse(text) };
 };
 
-function load(): any {
+function load(output: object = {}): any {
   const module = { exports: {} as any };
   const globals: Record<string, unknown> = {
-    module, exports: module.exports, console: { ...console, log() {}, warn() {}, error() {} },
+    module, exports: module.exports, console: { ...console, log() {}, warn() {}, error() {}, ...output },
     // Metro finds these two by name; anything else would have failed the build.
     require: (name: string) => {
       if (!/^openai(\/|$)/.test(name)) throw new Error(`Metro could not resolve ${name}`);
@@ -64,6 +64,21 @@ it('runs an agent with tools in React Native', async () => {
   const seen: string[] = [];
   for await (const event of agent().streamEvents('weather')) seen.push(event.output ?? event.type);
   expect([seen[0], seen[1], seen[seen.length - 1]]).toEqual(['tool_call', 'Rome sunny', 'finish']);
+});
+
+it('answers from a text in React Native, and leaves out a file', async () => {
+  const warn = jest.fn();
+  const { Agent } = load({ warn });
+  const agent = new Agent({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'k', baseURL: model.url, knowledge: ['The code of the door is 4711.', './notes.md'] });
+  expect(await agent.chat('What is the code of the door?')).toBe('one two');
+  expect(JSON.stringify(model.requests[model.requests.length - 1].body)).toContain('4711');
+  expect(warn.mock.calls.flat().join()).toContain('files cannot be read here: ./notes.md');
+});
+
+it.each([{ web: true }, { skills: ['./skills'] }])('says that a feature needs a server: %j', async (option) => {
+  const { Agent } = load();
+  const agent = new Agent({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'k', baseURL: model.url, ...option });
+  await expect(agent.chat('hi')).rejects.toThrow(/needs Node\.js.*web page or a phone app.*on your server/);
 });
 
 it('is what package.json gives React Native', () => {

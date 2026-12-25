@@ -87,14 +87,19 @@ export function silenced(): boolean {
  * honoured by the TypeScript implementation. Warns once per (surface, option).
  */
 export function notYetHonoured(surface: string, option: string, detail?: string): void {
+  sayOnce(surface, option, `is accepted for parity with the Python SDK but is not yet honoured in TypeScript.${detail ? ` ${detail}` : ''}`);
+}
+
+/** The same for an option that works, only not beside the others that were given. `why` is a sentence. */
+export function hasNoEffect(surface: string, option: string, why: string): void {
+  sayOnce(surface, option, `has no effect here. ${why}`);
+}
+
+function sayOnce(surface: string, option: string, what: string): void {
   const key = `${surface}.${option}`;
   if (seen.has(key)) return;
   seen.add(key);
-  if (silenced()) return;
-  const extra = detail ? ` ${detail}` : '';
-  console.warn(
-    `[praisonai] ${surface}: option "${option}" is accepted for parity with the Python SDK but is not yet honoured in TypeScript.${extra}`
-  );
+  if (!silenced()) console.warn(`[praisonai] ${surface}: option "${option}" ${what}`);
 }
 
 /** Every (surface, option) pair reported so far, as "Surface.option" keys. */

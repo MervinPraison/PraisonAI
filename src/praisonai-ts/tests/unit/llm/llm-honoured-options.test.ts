@@ -484,6 +484,42 @@ describe('auth', () => {
     expect(sent).toEqual([]);
   });
 
+  it('never sends OPENAI_API_KEY for a key that auth leaves out', async () => {
+    const before = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = 'sk-environment';
+    try {
+      mockCreate.mockResolvedValue(reply('hi'));
+      const ask = (auth: any, apiKey?: string) => new BaseLLM({ model: 'gpt-4o-mini', auth, apiKey }).generate('hello');
+      await ask({ baseURL: 'https://auth.invalid/v1', headers: { 'x-gateway-key': 'g' } });
+      await ask(() => ({ headers: { Authorization: 'Custom g' } }));
+      await ask({ baseURL: 'https://auth.invalid/v1' }, 'sk-config');
+      expect(sent.map(({ headers }) => headers.authorization)).toEqual(['Bearer not-needed', 'Custom g', 'Bearer sk-config']);
+      await expect(ask(() => ({ apiKey: undefined }))).rejects.toThrow(/"auth" gave no apiKey, headers or baseURL/);
+      expect(sent).toHaveLength(3);
+      // The options of getClient(), also before auth was asked.
+      expect(new BaseLLM({ model: 'gpt-4o-mini', auth: () => ({}) }).buildClientOptions().apiKey).toBe('not-needed');
+    } finally {
+      if (before === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = before;
+    }
+  });
+
+  it('sends the headers of auth to no other server that has a key of its own', async () => {
+    const auth = { baseURL: 'https://auth.invalid/v1', headers: { Authorization: 'Custom g', 'x-gateway-key': 'g' } };
+    const profiles: LLMFailoverProfile[] = [
+      { name: 'same', apiKey: 'key-same', baseURL: auth.baseURL, headers: { 'x-own': '1' } },
+      { name: 'other', apiKey: 'key-other', baseURL: 'https://other.invalid/v1' },
+    ];
+    mockCreate.mockRejectedValueOnce(failWith(503, 'overloaded')).mockResolvedValueOnce(reply('hi'));
+    const llm = new BaseLLM({ model: 'gpt-4o-mini', auth, failoverManager: { getNextProfile: () => profiles.shift() } });
+    jest.spyOn(llm as any, 'sleep').mockImplementation(async () => undefined);
+    await llm.generate('hello');
+    expect(sent.map(({ url, headers }) => [new URL(url).host, headers.authorization, headers['x-gateway-key']])).toEqual([
+      ['auth.invalid', 'Custom g', 'g'],
+      ['other.invalid', 'Bearer key-other', undefined],
+    ]);
+  });
+
   it('validates the resolved shape', async () => {
     await expect(resolveAuth(() => 'nope' as any)).rejects.toThrow(/must resolve to an object/);
     await expect(resolveAuth({ apiKey: 42 as any })).rejects.toThrow(/apiKey must be a string/);

@@ -51,14 +51,16 @@ export class ConfiguredKnowledge {
   /** The settings under the names that `Knowledge` shares with Python. */
   private config(): KnowledgeStoreConfig {
     const { vectorStore, embedder, embedderConfig, rerank, rerankModel, reranker, embeddingProvider } = this.settings;
+    // Python's blocks, as `Knowledge` takes them, work here too: `reranker: { default_rerank }`, `embedder: { provider, config }`.
+    const ranks = typeof reranker?.rerank === 'function';
     const config: KnowledgeStoreConfig = {
       embeddingProvider,
       similarityThreshold: this.settings.retrievalThreshold || this.settings.similarityThreshold,
-      rerankerInstance: reranker,
-      reranker: { default_rerank: rerank ?? Boolean(reranker || rerankModel), config: { model: rerankModel } },
+      rerankerInstance: ranks ? reranker : undefined,
+      reranker: { default_rerank: rerank ?? Boolean(ranks || rerankModel), config: { model: rerankModel }, ...(!ranks && reranker) },
       ...this.settings.config,
     };
-    if (embedder || embedderConfig) config.embedder = { provider: embedder ?? 'openai', config: embedderConfig };
+    if (embedder || embedderConfig) config.embedder = typeof embedder === 'object' ? embedder : { provider: embedder, config: embedderConfig };
     if (vectorStore && (typeof vectorStore === 'string' || isVectorStore(vectorStore) || Object.keys(vectorStore).length > 0)) {
       config.vector_store = vectorStore;
     }

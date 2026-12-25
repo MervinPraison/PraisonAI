@@ -104,8 +104,10 @@ async function applyAISDKPrompt(
     ? typeof ai.defaultInstructionsMiddleware === 'function'
     : major >= 7;
   if (!usesInstructions) {
-    // Older AI SDK versions support positional system messages.
+    // Older AI SDK versions support positional system messages. Later releases of 5 and 6
+    // print a warning about each one, unless told that they are meant.
     call.messages = prompt;
+    call.allowSystemInMessages = true;
     return;
   }
 

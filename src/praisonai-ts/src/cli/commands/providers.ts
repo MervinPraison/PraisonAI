@@ -21,10 +21,10 @@ import {
   COMMUNITY_PROVIDERS,
   type ProviderInfo as AISDKProviderInfo
 } from '../../llm/providers/ai-sdk/types';
-import { getProviderKeyVariables } from '../../llm/providers/ai-sdk/provider-map';
-import { isLocalServerProvider, resolveLocalServer } from '../../llm/local-server';
+import { getProviderKeyVariables, usesCloudSignIn } from '../../llm/providers/ai-sdk/provider-map';
+import { isLocalServerProvider } from '../../llm/local-server';
 import { hasApiKey } from '../runtime/env';
-import { nameAModel, whyNoChat } from '../runtime/provider-check';
+import { nameAModel, OWN_SERVER, OWN_SERVER_ADDRESS, serverAddress, whyNoChat } from '../runtime/provider-check';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { ERROR_CODES, exitMissingArg, exitWithError } from '../output/errors';
@@ -36,6 +36,7 @@ export interface ProvidersOptions {
   json?: boolean;
   provider?: string;
   model?: string;
+  'base-url'?: string;
 }
 
 interface ProviderInfo {
@@ -78,7 +79,9 @@ const PROVIDER_MODELS: Record<string, string[]> = {
 /** Whether a provider can be asked: the variable that holds its key, if any does, or no need for one. */
 function checkKey(provider: string): { ready: boolean; variable?: string } {
   const variable = getProviderKeyVariables(provider).find((name) => process.env[name]);
-  return { ready: !!variable || isLocalServerProvider(provider), variable };
+  // A server of the user's own may need no key, but its address must be known.
+  const ready = serverAddress(provider) !== undefined || (provider !== OWN_SERVER && (!!variable || usesCloudSignIn(provider)));
+  return { ready, variable };
 }
 
 export async function execute(args: string[], options: ProvidersOptions): Promise<void> {
@@ -194,8 +197,8 @@ async function doctorCommand(providerName: string | undefined, options: Provider
     const envKey = variable ?? providerInfo.envKey;
     const hasKey = !!variable;
     const keyValue = process.env[envKey];
-    // An address, not a key, is what its variable holds.
-    const server = isLocalServerProvider(resolved) ? resolveLocalServer(resolved).baseURL : undefined;
+    const server = serverAddress(resolved);
+    const isOwnServer = resolved === OWN_SERVER;
     const maskedKey = keyValue ? `${keyValue.slice(0, 4)}...${keyValue.slice(-4)}` : 'not set';
     
     if (outputFormat === 'json') {
@@ -208,19 +211,24 @@ async function doctorCommand(providerName: string | undefined, options: Provider
         description: providerInfo.description,
         modalities: providerInfo.modalities,
         ...(server ? { base_url: server } : {}),
-        status: ready ? 'ready' : 'missing_key'
+        status: ready ? 'ready' : isOwnServer ? 'missing_base_url' : 'missing_key'
       }));
     } else {
       await pretty.heading(`Provider Doctor: ${resolved}`);
       await pretty.plain(`  Package: ${providerInfo.package}`);
       await pretty.plain(`  Description: ${providerInfo.description || 'N/A'}`);
       await pretty.plain(`  Environment Variable: ${envKey}`);
-      await pretty.plain(`  Status: ${ready ? '✅ Ready' : '❌ Missing API Key'}`);
-      if (server) {
-        await pretty.dim(`  Server: ${server} (needs no key)`);
-      } else if (hasKey) {
+      await pretty.plain(`  Status: ${ready ? '✅ Ready' : isOwnServer ? '❌ Missing Address' : '❌ Missing API Key'}`);
+      if (server) await pretty.dim(`  Server: ${server}${hasKey ? '' : isOwnServer ? ' (no key set)' : ' (needs no key)'}`);
+      if (hasKey) {
         await pretty.dim(`  Key Preview: ${maskedKey}`);
-      } else {
+      } else if (!ready && isOwnServer) {
+        await pretty.newline();
+        await pretty.info('Set the address of your server with:');
+        await pretty.dim(`  export ${OWN_SERVER_ADDRESS}=http://localhost:8000/v1`);
+      } else if (ready && !server) {
+        await pretty.dim('  Key: none, so the sign-in of your cloud is used');
+      } else if (!ready) {
         await pretty.newline();
         await pretty.info(`Set the API key with:`);
         await pretty.dim(`  export ${providerInfo.envKey}=your-api-key`);
@@ -287,8 +295,13 @@ async function testCommand(providerName: string | undefined, modelName: string |
   const noChat = whyNoChat(resolved);
   if (noChat) return exitWithError(outputFormat, noChat, { code: ERROR_CODES.INVALID_ARGS, exitCode: EXIT_CODES.INVALID_ARGUMENTS });
   
+  const baseUrl = options['base-url'];
+  if (resolved === OWN_SERVER && !baseUrl && !serverAddress(resolved)) {
+    return exitMissingArg(outputFormat, `Which server? Give its address with --base-url or ${OWN_SERVER_ADDRESS}, such as http://localhost:8000/v1`);
+  }
+
   // Check API key
-  if (!checkKey(resolved).ready) {
+  if (resolved !== OWN_SERVER && !checkKey(resolved).ready) {
     if (outputFormat !== 'json') await pretty.info(`Set it with: export ${providerInfo.envKey}=your-api-key`);
     return exitWithError(outputFormat, `Missing API key: ${providerInfo.envKey}`, { code: ERROR_CODES.MISSING_API_KEY, exitCode: EXIT_CODES.AUTH_ERROR });
   }
@@ -307,12 +320,11 @@ async function testCommand(providerName: string | undefined, modelName: string |
   try {
     // Try to use the backend resolver
     const { resolveBackend } = await import('../../llm/backend-resolver');
-    const { provider } = await resolveBackend(modelString);
+    const { provider } = await resolveBackend(modelString, baseUrl ? { config: { baseUrl } } : {});
     
     // Make a minimal test request
     const result = await provider.generateText({
       messages: [{ role: 'user', content: 'Say "test ok" and nothing else.' }],
-      temperature: 0,
       maxTokens: 512
     });
     
@@ -363,8 +375,9 @@ async function providerInfoCommand(name: string | undefined, options: ProvidersO
 
   const registry = getDefaultRegistry();
   const isRegistered = registry.has(name);
-  const isBuiltin = BUILTIN_PROVIDERS.includes(name.toLowerCase());
-  const available = isProviderAvailable(name);
+  const isLocal = isLocalServerProvider(PROVIDER_ALIASES[name.toLowerCase()] || name.toLowerCase());
+  const isBuiltin = isLocal || BUILTIN_PROVIDERS.includes(name.toLowerCase());
+  const available = isLocal || isProviderAvailable(name);
   const models = PROVIDER_MODELS[name.toLowerCase()];
 
   if (outputFormat === 'json') {
@@ -381,7 +394,7 @@ async function providerInfoCommand(name: string | undefined, options: ProvidersO
     await pretty.plain(`  Registered: ${isRegistered ? '✅ Yes' : '❌ No'}`);
     await pretty.plain(`  Available: ${available ? '✅ Yes' : '❌ No'}`);
     await pretty.plain(`  Type: ${isBuiltin ? 'Built-in' : 'Custom'}`);
-    await pretty.plain(`  API Key: ${hasApiKey(name) ? '🔑 Set' : '⚠️ Not set'}`);
+    await pretty.plain(`  API Key: ${hasApiKey(name) ? '🔑 Set' : isLocal ? 'Not needed' : '⚠️ Not set'}`);
     
     if (models && models.length > 0) {
       await pretty.plain('\n  Models:');

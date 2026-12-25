@@ -33,6 +33,9 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
 - Agents with tools work on GPT-6 Astra and GPT-6.1 to 6.3, over OpenAI's Responses API
   with nothing stored there. `llm: { model, api: 'responses' }` asks for it elsewhere.
 - `attribution: true` sends the agent, run and session ids as headers.
+- With `runtime`, the model is asked with the agent's own key, address, `fetch` and `llm`
+  settings. Toolsets, skills, knowledge, memories, `toolChoice` and the output schema
+  reach the runtime, and `guardrails` and `rules` apply to its answer.
 - `role`, `goal` and `backstory` reach the model also when `instructions` are given.
 - `baseUrl`, `base_url`, `apiBase`, `api_base` and `api_key` are read as `baseURL` and
   `apiKey`. They were ignored, and the requests went to the default server.
@@ -49,7 +52,8 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
   `history`, `toMermaid()`, a `timeout` for `Parallel`, and routes and parallel steps
   made of agents.
 - Workflow files in Python's format run, with `route`, `parallel`, `loop`, conditions,
-  schemas, limits and text over several lines. A step's `timeout` stops its request.
+  schemas, limits and text over several lines. A step's `timeout`, in seconds, stops its
+  request, and `condition: false` skips the step. Steps that name only an agent run.
 - `AgentTeam({ context: 'summarize' })` summarizes earlier answers near the limit.
 - `BackgroundRunner` runs functions and agents in the background, with a limit,
   progress, time limits and cancelling.
@@ -67,7 +71,11 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
 - Chunks end at sentences or words. `Chunking` has the strategies `recursive` and
   `semantic`, and never cuts an emoji in half.
 - `agent.query()` and `RAG` answer with numbered citations. Graph RAG can search and
-  save.
+  save. `rerank: true` uses the reranker of the knowledge, once.
+- `knowledge` of an agent takes Python's setting names, such as `vector_store`,
+  `embedder` and `reranker`. Plain texts work in React Native.
+- Every spelling of an address and a key works for embeddings: `baseUrl`, `baseURL`,
+  `base_url`, `apiBase`, `api_base`, `api_key`.
 
 ### Tools and MCP
 
@@ -77,6 +85,8 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
 - Agents open skills when they need them, and can run their scripts after approval.
 - `sandbox` and `toolsRunOn` take `docker`, `daytona`, `e2b` and `modal`.
 - `tools: mcp` takes an `MCP` object as it is.
+- A tool file may export a plain function.
+- Firecrawl and fastCRW take `apiKey` and return `rawHtml` and `screenshot`.
 - MCP clients reach local, streamable HTTP and SSE servers, with sign-in in the
   browser. `serveAgents([support, billing])` offers agents to any MCP client.
 
@@ -93,6 +103,13 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
 
 - `Bot` runs an agent on Telegram, Discord, Slack and WhatsApp, `BotOS` several of them,
   and `praisonai/gateway/server` serves agents and bots on one port.
+- The gateway gives each token its own rights (`authScopes`), lets others watch a session
+  (`sessionVisibility: 'read_only'`) and asks the connected operators before a tool runs
+  (`setApprovalBackend(gateway.approvals)`). `POST /hooks/<path>` starts an agent, and
+  `GET /metrics` is for Prometheus.
+- `praisonai-ts gateway start` and `gateway doctor` read Python's `gateway.yaml`, and so
+  does `gatewayFromConfig()` from `praisonai/gateway/config`.
+- Bots: `routes` picks another agent for direct messages or groups.
 - AgentOS streams, runs teams and workflows, and serves `/openapi.json` and `/docs`.
 - `A2A` and `AGUI` serve an agent over those protocols.
 - The handlers for Express, Hono, Fastify, Next.js and Node stream by default, report an
@@ -114,6 +131,11 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
   "every monday 9am". Several workers can share one job queue.
 - `llm json "<prompt>"` answers in JSON. `benchmark --real` fails when a request fails.
 - YAML config files with `profiles`, and `PRAISONAI_CONFIG`, work.
+- `mcp add <name> <address> --header KEY=VALUE` saves headers for a remote server.
+- `providers test` and `llm test` take `--base-url`. `openai-compatible/<model>` reads
+  `OPENAI_COMPATIBLE_BASE_URL` and needs no key.
+- `--json` prints only JSON, also with `--verbose`.
+- `chat`, `run`, `agent` and `agents` use the whole question when it has no quotes.
 - `chat`, `run` and the other commands with an agent read the instruction files of the project.
   `PRAISONAI_INSTRUCTION_FILES=false` turns that off.
 
@@ -125,9 +147,21 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
 - Models other than OpenAI's had one minute to answer. Every model has ten.
 - Agents with tools work with DeepSeek and Kimi models that think.
 - A plain name such as `mistral-large-latest` goes to its own provider, not to OpenAI,
-  unless you set an address. `aiGenerateImage` uses the provider that the model names.
+  unless you set an address. `aiGenerateText`, `aiGenerateObject`, `aiGenerateImage`,
+  `aiEmbed`, `getModel()` and `createModel()` ask the provider that the model names.
+- `google-vertex` works with `GOOGLE_VERTEX_API_KEY` or a Google Cloud sign-in, and Amazon
+  Bedrock with `AWS_BEARER_TOKEN_BEDROCK`, `AWS_PROFILE` or a role.
 - Rules given as a regular expression with the `g` flag match every time.
-- `createCachingMiddleware()` tells apart prompts that begin the same.
+- `createCachingMiddleware()` tells apart prompts that begin the same, and the providers
+  and addresses of models wrapped with `wrapModel()`.
+- `createEncryptionHooks()` decrypts the results of `search()` and accepts async functions.
+- `tools.guard()` returns `safe`, `threats` and `decision`, throws without a verdict, and
+  checks a text that starts with an address instead of opening it.
+- Memory keeps the key and address of its `embedder` beside an `embeddingModel`.
+- A failover profile with its own server and key does not get the headers of `auth`.
+- `tools test` and `tools doctor` name a missing package or login.
+- YAML: `\xE9` and `\u0BA4` in double quotes are read as letters, and whole numbers beyond
+  JavaScript's safe range stay text.
 - Error answers of the web handlers, A2A, AG-UI and AgentOS leave out keys, header
   values and passwords in addresses.
 - The file tools delete or move a link itself, not the file it points to.
@@ -154,13 +188,18 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
   does not fit, before it is sent. The estimate includes `maxTokens`, or 1,024 tokens.
 - `DeepResearchAgent` without a search tool starts a paid background job at OpenAI.
   `provider: 'litellm'` keeps the old way.
-- A `vector_store` of `Knowledge` that was ignored is now used. Await `aget()`,
+- A `vector_store` of `Knowledge`, or of an agent's `knowledge`, that was ignored is now used. Await `aget()`,
   `agetAll()` and `adelete()` with it. The same text is kept once.
 - `rerankModel` turns reranking on, also without `rerank: true`. A chat model there gets
   one paid request for each text.
 - `context: { strategy: 'summarize' }` makes an extra request each time it shortens.
-- `setEmbeddingConfig()` also applies to `embedMany()` and `EmbeddingAgent`: embed saved
-  texts again if you use it. A named embedding provider without its key is an error.
+- `setEmbeddingConfig()` also applies to `embedMany()`, `EmbeddingAgent`, `aiEmbed`,
+  knowledge, and Chroma and MongoDB memory: embed saved texts again if you use it. Its key
+  and dimensions are only for the provider they were set with. A named embedding provider
+  without its key is an error, and so is one that nobody knows, unless you give its address.
+- `agent.embed()` uses the agent's own key and address. If that server has no embedding
+  models, name another key: `setEmbeddingConfig({ apiKey })`.
+- `auth` never falls back to `OPENAI_API_KEY`.
 - `memory: { backend: 'sqlite' }` writes files; it was kept in the program's memory.
 
 **Agents and tools**
@@ -188,6 +227,11 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
 
 - A team without `tasks` gives each agent all of its instructions, not only the first
   sentence. An unknown `process` throws.
+- Conditions read a variable without `{{ }}` (`score > 80`), ignore quotes around a text,
+  and treat `off`, `no`, `none`, `null` and `0` as false: `when('{{answer}}', ...)` with the
+  answer "no" now takes the other steps.
+- `AgentTeam({ context: true })` follows the model's context window instead of 8,000 tokens,
+  so it can send more. `maxTokens` limits it.
 - `AutoAgents` makes at most 3 agents unless `maxAgents` says otherwise.
 - A task that a workflow reaches again runs again. A loop over an unknown variable
   throws.
@@ -206,7 +250,11 @@ apps. Read [Behaviour changes](#behaviour-changes-in-1130) before you upgrade.
 
 - Failed commands and unknown subcommands end with an exit code above 0. Several ended
   with 0. `eval accuracy` asks a model to judge.
-- Unknown options end with exit code 2 and the nearest name. They were ignored.
+- Unknown options end with exit code 2 and the nearest name. They were ignored. So do an
+  unknown `--profile`, `--process` or `--output`, and an option without its value.
+- `tools test --live` fails when the tool reports an error. `tools.redact()` needs `model`
+  when `OPENAI_BASE_URL` names another server.
+- A tool file whose function calls another function to make the tool must export the tool.
 
 ## 1.12.0 (December 2026)
 

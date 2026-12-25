@@ -15,6 +15,13 @@ export interface AISDKModelObject {
   doStream(options: any): PromiseLike<any>;
 }
 
+/** What an Agent adds to the calls of a model object. */
+export interface ModelObjectSettings {
+  /** The token limit of calls that name none, if any. */
+  maxTokens?(): number | undefined;
+  headers?(): Record<string, string> | undefined;
+}
+
 export function isAISDKModelObject(value: any): value is AISDKModelObject {
   return typeof value?.doGenerate === 'function' && typeof value.doStream === 'function'
     && typeof value.specificationVersion === 'string';

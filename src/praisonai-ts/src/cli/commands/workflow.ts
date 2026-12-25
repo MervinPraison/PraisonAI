@@ -4,12 +4,13 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { evaluateWorkflowCondition, substituteWorkflowVariables } from '../../workflows/patterns';
 import { parseYamlDocument } from '../../workflows/yaml-parser';
 import { resolveConfig } from '../config/resolve';
 import { printSuccess, printError, outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, normalizeError } from '../output/errors';
+import { createError, ERROR_CODES, normalizeError } from '../output/errors';
 
 export interface WorkflowOptions {
   parallel?: boolean;
@@ -27,6 +28,9 @@ interface Task {
   agent?: string;
   task?: string;
   depends_on?: string[];
+  condition?: string | number | boolean;
+  /** Seconds. */
+  timeout?: number;
 }
 
 interface WorkflowDefinition {
@@ -34,6 +38,7 @@ interface WorkflowDefinition {
   description?: string;
   agents?: Record<string, any>;
   steps?: Task[] | string;
+  variables?: Record<string, unknown>;
 }
 
 /** The file's settings. `writer: gpt-6-luna` under `agents:` is short for `writer: { llm: gpt-6-luna }`. */
@@ -50,11 +55,15 @@ export function readWorkflow(content: string): WorkflowDefinition {
   return workflow;
 }
 
-/** What only an AgentFlow file has: steps with an `action`, a pattern such as `route:`, or agents under `roles:`. */
+/**
+ * What only an AgentFlow file has: steps with an `action`, a pattern such as `route:`, or agents under `roles:`.
+ * Steps that all name just an agent are one too: each agent works on the answer before it.
+ */
 export function isFlowFile(content: string, workflow: WorkflowDefinition): boolean {
   if (/^roles:/m.test(content)) return true;
   const steps = Array.isArray(workflow.steps) ? workflow.steps : [];
-  return steps.some((step) => !('task' in step) && ['action', 'description', 'route', 'parallel', 'loop', 'repeat', 'include', 'if'].some((key) => key in step));
+  if (steps.some((step) => !('task' in step) && ['action', 'description', 'route', 'parallel', 'loop', 'repeat', 'include', 'if'].some((key) => key in step))) return true;
+  return steps.some((step) => step.agent) && !steps.some((step) => 'task' in step || 'depends_on' in step);
 }
 
 /** The flow in a file in the format of AgentFlow, which is also Python's. `input` takes the place of the file's `topic`. */
@@ -82,7 +91,7 @@ async function runFlowFile(content: string, results: StepResults, model: string 
   }
 }
 
-const INPUT = /\{\{\s*input\s*\}\}/g;
+const INPUT = /\{\{\s*input\s*\}\}/;
 
 /** Record what runs from here on. The returned function prints it to stderr, so that `--json` stays JSON. */
 async function startTrace(): Promise<() => void> {
@@ -172,8 +181,10 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
       );
     }
 
-    for (const step of steps) {
+    for (const [index, step] of steps.entries()) {
       if (!step || typeof step !== 'object') throw new Error(`An entry of 'steps:' needs a 'name', an 'agent' and a 'task', not '${step}'.`);
+      step.name ??= `step ${index + 1}`;
+      if (step.timeout != null && !(Number(step.timeout) > 0)) throw createError(ERROR_CODES.WORKFLOW_ERROR, `Step '${step.name}': timeout '${step.timeout}' is not a number of seconds above 0.`);
       step.depends_on = [step.depends_on ?? []].flat();
       const unknown = step.depends_on.find((name) => !steps.some((other) => other?.name === name));
       if (unknown !== undefined) throw new Error(`Step '${step.name}' depends on '${unknown}', which is not a step of the workflow.`);
@@ -196,9 +207,9 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
 
     // The text after the file goes where the tasks say `{{input}}`, else to the steps that nothing comes before.
     const placed = steps.some((step) => step.task?.match(INPUT));
-    const taskOf = (step: Task, first: boolean): string => {
-      if (input === undefined) return String(step.task);
-      return placed ? step.task!.replace(INPUT, () => input) : `${step.task}${first ? `\n\nInput: ${input}` : ''}`;
+    const taskOf = (step: Task, first: boolean, variables: Record<string, unknown>): string => {
+      const text = substituteWorkflowVariables(step.task!, variables);
+      return input === undefined || placed || !first ? text : `${text}\n\nInput: ${input}`;
     };
 
     const { Agent } = await import('../../agent');
@@ -222,7 +233,17 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
       return Object.values(outputs);
     };
 
-    const runStep = async (step: Task, context: string[]): Promise<string> => {
+    /** The answer, or undefined when the condition of the step is false. */
+    const runStep = async (step: Task, context: string[]): Promise<string | undefined> => {
+      // What `condition:` and `task:` can name.
+      const last = context.at(-1);
+      const variables = {
+        ...(last !== undefined && { result: last, previous_output: last }), ...workflow.variables, ...outputs, ...(input !== undefined && { input }),
+      };
+      if (step.condition != null && step.condition !== '' && !evaluateWorkflowCondition(String(step.condition), variables, last)) {
+        if (outputFormat !== 'json') await pretty.info(`Skipped step: ${step.name}, its condition is false`);
+        return undefined;
+      }
       if (outputFormat !== 'json') {
         await pretty.info(`Running step: ${step.name}`);
       }
@@ -236,18 +257,23 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
           'You are a helpful AI assistant executing one step of a workflow.',
         llm: declared.llm || config.model,
         // The steps' answers are shown as they stream; a quiet agent prints nothing.
-        verbose: config.verbose || outputFormat !== 'json',
+        verbose: outputFormat !== 'json',
       });
-      const prompt = [...context, taskOf(step, context.length === 0)].join('\n\n');
-      const output = await agent.start(prompt);
+      const prompt = [...context, taskOf(step, context.length === 0, variables)].join('\n\n');
+      const limit = step.timeout == null ? undefined : AbortSignal.timeout(Number(step.timeout) * 1000);
+      const output = await agent.start(prompt, { signal: limit }).catch((error) => {
+        throw limit?.aborted ? new Error(`timed out after ${step.timeout} s`) : error;
+      });
       if (outputFormat !== 'json') await pretty.newline();
       return String(output ?? '');
     };
 
-    const record = (step: Task, outcome: PromiseSettledResult<string>) => {
-      if (outcome.status === 'fulfilled') {
+    const record = (step: Task, outcome: PromiseSettledResult<string | undefined>) => {
+      if (outcome.status === 'fulfilled' && outcome.value === undefined) {
+        results[step.name] = { status: 'skipped' };
+      } else if (outcome.status === 'fulfilled') {
         results[step.name] = { status: 'completed', output: outcome.value };
-        outputs[step.name] = outcome.value;
+        outputs[step.name] = outcome.value!;
       } else {
         const message = outcome.reason instanceof Error
           ? outcome.reason.message : String(outcome.reason);
@@ -295,7 +321,7 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
       await pretty.success(`Workflow completed in ${duration}ms`);
       await pretty.newline();
       await pretty.keyValue({
-        'Steps executed': steps.length,
+        'Steps executed': Object.values(results).filter(({ status }) => status !== 'skipped').length,
         'Duration': `${duration}ms`
       });
     }

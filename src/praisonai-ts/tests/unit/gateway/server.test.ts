@@ -138,6 +138,23 @@ it('lets nobody in without the token, or from another web page', async () => {
   expect(JSON.stringify(gateway)).not.toContain('secret');
 });
 
+it("lets every web page in with '*', but only with the token", async () => {
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  const hello = { type: 'hello', agent_id: 'helper' };
+  const origin = 'https://any.example';
+  gateway = new WebSocketGateway({ port: 0, agents: [makeAgent()], allowedOrigins: ['*'] });
+  await gateway.start();
+  expect((await raw(gateway.url, { origin }, hello)).frames[0].code).toBe('origin_not_allowed');
+  expect(warn.mock.calls.join()).toContain('has no effect without a token');
+  await gateway.stop();
+  warn.mockRestore();
+
+  gateway = new WebSocketGateway({ port: 0, authToken: 'secret', agents: [makeAgent()], allowedOrigins: ['*'] });
+  await gateway.start();
+  expect((await raw(gateway.url, { origin }, hello)).frames[0].code).toBe('auth_required');
+  expect((await raw(gateway.url, { origin, headers: { authorization: 'Bearer secret' } }, hello)).frames[0].type).toBe('hello_ok');
+});
+
 it('without a token serves this machine only, also when a web page points its own name here', async () => {
   gateway = new WebSocketGateway({ port: 0, agents: [makeAgent()] });
   await gateway.start();

@@ -159,8 +159,10 @@ async function runAllBenchmarks(args: string[], options: BenchmarkOptions, outpu
     outputJson(formatBenchmarkSuccess(report));
   } else {
     printBenchmarkTable(results);
-    console.log('');
-    await pretty.info('Use --real flag to run benchmarks with real API calls');
+    if (!options.real) {
+      console.log('');
+      await pretty.info('Use --real flag to run benchmarks with real API calls');
+    }
   }
 }
 
@@ -497,7 +499,7 @@ async function measureEmbedding(iterations: number, backend?: Backend): Promise<
 
 function printBenchmarkTable(results: BenchmarkResult[]): void {
   const nameWidth = Math.max(30, ...results.map((r) => r.name.length + 1));
-  const line = '─'.repeat(nameWidth + 50);
+  const line = '─'.repeat(nameWidth + 53);
   console.log('Benchmark Results');
   console.log(line);
   console.log(
@@ -506,7 +508,7 @@ function printBenchmarkTable(results: BenchmarkResult[]): void {
     'Min'.padStart(10) +
     'Max'.padStart(10) +
     'P95'.padStart(10) +
-    'Unit'.padStart(10)
+    'Unit'.padStart(13)
   );
   console.log(line);
   
@@ -517,7 +519,7 @@ function printBenchmarkTable(results: BenchmarkResult[]): void {
       r.min.toFixed(2).padStart(10) +
       r.max.toFixed(2).padStart(10) +
       r.p95.toFixed(2).padStart(10) +
-      r.unit.padStart(10)
+      r.unit.padStart(13)
     );
   }
   

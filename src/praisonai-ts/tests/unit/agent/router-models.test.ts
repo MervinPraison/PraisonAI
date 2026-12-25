@@ -25,6 +25,7 @@ it('ModelRouter chooses as in Python', () => {
   expect(new ModelRouter({ costThreshold: 0, defaultModel: 'mine' }).selectModel('Explain rain')).toBe('mine');
   // gpt-4o ends in January 2027: a model that stays does the hard work of those who have OpenAI only.
   expect(router.selectModel('Refactor this code', { allowedModels: ['gpt-6-luna', 'gpt-6-sol', 'gpt-4o'] })).toBe('gpt-6-sol');
+  expect(new ModelRouter({ preferredProviders: ['openai'], models: router.models.filter(({ provider }) => provider === 'openai') }).selectModel('Refactor this code')).toBe('gpt-6.2-sol');
   // Only easier models allowed: the nearest one.
   expect(router.selectModel('Prove the theorem', { allowedModels: ['gpt-6-luna', 'openai/gpt-4o'] })).toBe('openai/gpt-4o');
   expect(() => router.selectModel('hi', { allowedModels: ['x', 'y'] })).toThrow('needs a profile');

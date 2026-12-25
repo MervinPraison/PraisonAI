@@ -112,11 +112,15 @@ export interface AsyncStore<T> {
  *
  * It is switched off again when the last `run` settles: before Node 24 one
  * store in use makes every `await` in the process about four times slower.
+ *
+ * @param storage The class itself, from code that runs on Node only and can import it (Node 18).
  */
-export function createAsyncStore<T>(): AsyncStore<T> | null {
+export function createAsyncStore<T>(storage: new () => AsyncStore<T>): AsyncStore<T>;
+export function createAsyncStore<T>(): AsyncStore<T> | null;
+export function createAsyncStore<T>(storage?: new () => any): AsyncStore<T> | null {
   try {
     const proc = (globalThis as { process?: { getBuiltinModule?: (name: string) => any } }).process;
-    const AsyncLocalStorage = proc?.getBuiltinModule?.('async_hooks')?.AsyncLocalStorage;
+    const AsyncLocalStorage = storage ?? proc?.getBuiltinModule?.('async_hooks')?.AsyncLocalStorage;
     return typeof AsyncLocalStorage === 'function' ? releasedWhenIdle<T>(new AsyncLocalStorage()) : null;
   } catch {
     return null;

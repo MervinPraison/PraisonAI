@@ -11,8 +11,10 @@ import { resolveConfig } from '../config/resolve';
 import { printSuccess, printError, outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, normalizeError } from '../output/errors';
-import { loadTools } from '../runtime/tools';
+import { createError, ERROR_CODES, normalizeError } from '../output/errors';
+import { closeTools, loadTools } from '../runtime/tools';
+import { openStore } from '../runtime/local-store';
+import type { DbAdapter } from '../../db/types';
 
 export interface AgentOptions {
   instructions?: string;
@@ -24,6 +26,7 @@ export interface AgentOptions {
   output?: 'json' | 'text' | 'pretty';
   json?: boolean;
   sessionId?: string;
+  db?: string;
   tools?: string;
 }
 
@@ -31,7 +34,7 @@ export interface AgentOptions {
  * Execute agent chat subcommand
  */
 export async function executeChat(args: string[], options: AgentOptions): Promise<void> {
-  const prompt = args[0];
+  const prompt = args.join(' ');
   
   if (!prompt) {
     if (options.json || options.output === 'json') {
@@ -54,6 +57,8 @@ export async function executeChat(args: string[], options: AgentOptions): Promis
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
 
   try {
+    const { sessionId } = options;
+    if (sessionId !== undefined && typeof sessionId !== 'string') throw createError(ERROR_CODES.MISSING_ARG, '--session-id needs a session ID', EXIT_CODES.INVALID_ARGUMENTS);
     const tools = await loadTools(options.tools);
     const agent = new Agent({
       ...(tools.length > 0 ? { tools } : {}),
@@ -61,8 +66,9 @@ export async function executeChat(args: string[], options: AgentOptions): Promis
       llm: config.model,
       stream: config.stream && outputFormat !== 'json',
       // Pretty output shows the answer as it streams; a quiet agent prints nothing.
-      verbose: config.verbose || (config.stream && outputFormat === 'pretty'),
-      sessionId: options.sessionId
+      verbose: outputFormat !== 'json' && (config.verbose || (config.stream && outputFormat === 'pretty')),
+      // Where `chat --session` keeps its conversations too: --db, PRAISONAI_DB or the CLI's own folder.
+      ...(sessionId && { sessionId, db: (await openStore(options)).store as DbAdapter })
     });
 
     const response = await agent.chat(prompt);
@@ -91,7 +97,9 @@ export async function executeChat(args: string[], options: AgentOptions): Promis
       await pretty.dim(`Completed in ${duration}ms`);
     }
 
+    await closeTools();
   } catch (error) {
+    await closeTools();
     const cliError = normalizeError(error);
     
     if (outputFormat === 'json') {

@@ -103,6 +103,8 @@ async function listProvidersCommand(options: ObservabilityOptions, outputFormat:
     name: tool.name,
     description: tool.description,
     package: tool.package,
+    // Traces are sent without the package, unless this is true.
+    needsPackage: tool.needsPackage === true,
     envKey: tool.envKey,
     hasEnvKey: hasObservabilityToolEnvVar(tool.name),
     delivers: tool.delivers,

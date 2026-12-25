@@ -7,6 +7,11 @@ import { Readable } from 'stream';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { runCli, runMain } from '../../helpers/run-cli';
 
+jest.mock('@ai-sdk/deepseek', () => ({
+  createDeepSeek: (options: object) => jest.requireActual('@ai-sdk/openai-compatible')
+    .createOpenAICompatible({ name: 'deepseek', baseURL: process.env.TEST_DEEPSEEK_URL, ...options }),
+}), { virtual: true });
+
 const saved = { ...process.env };
 const stdin = Object.getOwnPropertyDescriptor(process, 'stdin')!;
 let server: ModelServer;
@@ -146,7 +151,7 @@ describe('eval reliability', () => {
     await start([]);
     const { code, out } = await runCli('eval', 'reliability', '--expected-tools', 'weather', '--json');
     expect(out).toMatch(/--input is required/);
-    expect(code).toBe(1);
+    expect(code).toBe(2);
   });
 });
 
@@ -193,7 +198,7 @@ describe('eval accuracy', () => {
     await start([]);
     const { code, json } = await run(flag, value);
     expect(json.error.message).toContain(flag);
-    expect(code).toBe(1);
+    expect(code).toBe(2);
   });
 
   it('tests the first agent of a YAML file, with its instructions and tools', async () => {
@@ -330,6 +335,57 @@ describe('providers and llm test', () => {
     expect(server.requests.map(({ body }) => body.model)).toEqual(['llama3.2', 'llama3.2']);
   });
 
+  it('ask an OpenAI-compatible server at the address of --base-url or OPENAI_COMPATIBLE_BASE_URL', async () => {
+    delete process.env.OPENAI_COMPATIBLE_BASE_URL;
+    delete process.env.OPENAI_COMPATIBLE_API_KEY;
+    await start(() => ({ text: 'test ok' }));
+    const url = server.url;
+    delete process.env.OPENAI_BASE_URL;
+    const test = (command: string, ...more: string[]) => runCli(command, 'test', 'openai-compatible', '--model', 'my-model', ...more, '--json');
+
+    expect(await test('providers')).toMatchObject({ code: 2, json: { error: { message: expect.stringContaining('--base-url or OPENAI_COMPATIBLE_BASE_URL') } } });
+    expect((await test('llm')).json.error.message).toContain('OPENAI_COMPATIBLE_BASE_URL');
+    expect((await runCli('providers', 'doctor', 'openai-compatible', '--json')).json.data.status).toBe('missing_base_url');
+    expect(await runCli('llm', 'validate', 'openai-compatible', '--json')).toMatchObject({ code: 1, json: { data: { valid: false } } });
+    expect((await runCli('llm', 'providers', '--json')).json.data.providers).toContainEqual(expect.objectContaining({ id: 'openai-compatible', status: 'missing_base_url' }));
+    for (const command of ['providers', 'llm']) expect(await test(command, '--base-url', url)).toMatchObject({ code: 0, json: { success: true } });
+
+    process.env.OPENAI_COMPATIBLE_BASE_URL = url;
+    process.env.OPENAI_COMPATIBLE_API_KEY = 'own-key';
+    expect((await runCli('providers', 'doctor', 'openai-compatible', '--json')).json.data).toMatchObject({ status: 'ready', base_url: url });
+    for (const command of ['providers', 'llm']) expect(await test(command)).toMatchObject({ code: 0 });
+    expect(server.requests.map(({ path: where, headers, body }) => [where, headers.authorization, body.model])).toEqual([
+      ...Array(2).fill(['/v1/chat/completions', undefined, 'my-model']),
+      ...Array(2).fill(['/v1/chat/completions', 'Bearer own-key', 'my-model']),
+    ]);
+  });
+
+  it('send DeepSeek no temperature, which its thinking models ignore', async () => {
+    await start(() => ({ text: 'test ok' }));
+    process.env.DEEPSEEK_API_KEY = 'k';
+    process.env.TEST_DEEPSEEK_URL = server.url;
+    for (const command of ['providers', 'llm']) expect(await runCli(command, 'test', 'deepseek', '--json')).toMatchObject({ code: 0 });
+    expect(server.requests.map(({ body }) => [body.model, body.temperature])).toEqual(Array(2).fill(['deepseek-flash', undefined]));
+  });
+
+  it.each([
+    ['GOOGLE_VERTEX_API_KEY', true], ['GOOGLE_APPLICATION_CREDENTIALS', false], ['GOOGLE_VERTEX_PROJECT', false],
+  ])('take %s for Google Vertex', async (name, isKey) => {
+    const names = ['GOOGLE_VERTEX_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_VERTEX_PROJECT'];
+    names.forEach((each) => delete process.env[each]);
+    expect((await runCli('providers', 'doctor', 'google-vertex', '--json')).json.data.status).toBe('missing_key');
+    process.env[name] = 'value';
+    expect((await runCli('providers', 'doctor', 'google-vertex', '--json')).json.data).toMatchObject({ status: 'ready', has_key: isKey });
+  });
+
+  it('info says that a local server is available without a key', async () => {
+    for (const name of ['ollama', 'lmstudio']) {
+      expect((await runCli('providers', 'info', name, '--json')).json.data).toMatchObject({ available: true, is_builtin: true, has_api_key: false });
+      expect((await runCli('providers', 'info', name)).out).toMatch(/Available: ✅ Yes[^]*API Key: Not needed/);
+    }
+    expect((await runCli('providers', 'info', 'groq', '--json')).json.data.available).toBe(false);
+  });
+
   it.each(['elevenlabs', 'deepgram'])('say that %s has no chat models', async (provider) => {
     process.env[`${provider.toUpperCase()}_API_KEY`] = 'k';
     for (const command of ['providers', 'llm']) {
@@ -348,5 +404,44 @@ describe('providers and llm test', () => {
       expect(code).toBeGreaterThan(0);
       expect(json.error.message).toContain("Which model of 'togetherai'?");
     }
+  });
+});
+
+describe('what a new user types', () => {
+  it.each([['chat'], ['run'], ['agent'], ['agent', 'chat'], ['agents']])('%s %s asks the whole question when it has no quotes', async (...command) => {
+    await start(() => ({ text: 'ok' }));
+    expect(await runCli(...command, 'write', 'a', 'poem', '--model', 'gpt-4o-mini')).toMatchObject({ code: 0 });
+    expect(conversations()[0]).toEqual(['write a poem']);
+  });
+
+  it.each([
+    ['run', 'hi'], ['agent', 'hi'], ['agents', 'hi'], ['workflow', 'flow.yaml'], ['eval', 'judge', '--input', 'hi'],
+    ['eval', 'accuracy', '--input', 'hi', '--expected', 'hi'], ['research', 'hi'], ['guardrail', 'check', 'hi'],
+  ])('%s %s prints nothing but JSON with --json --verbose', async (...command) => {
+    fs.writeFileSync('flow.yaml', 'steps:\n  - {name: one, task: hi}\n');
+    await start(() => ({ text: 'ok' }));
+    const { json } = await runCli(...command, '--model', 'gpt-4o-mini', '--json', '--verbose');
+    expect(json).toHaveProperty('success');
+  });
+
+  it('keeps the warnings of the AI SDK out of the JSON on stdout', async () => {
+    const { info } = console;
+    // The SDK prints them with `console.info` while the request runs.
+    await start(() => { console.info('AI SDK Warning System'); return { text: 'ok' }; });
+    try {
+      const { err, json } = await runMain('llm', 'test', 'openai', '--json');
+      expect(json.success).toBe(true);
+      expect(err).toContain('AI SDK Warning System');
+    } finally {
+      console.info = info;
+    }
+  });
+
+  it('workflow names the steps that it skipped, and does not count them', async () => {
+    fs.writeFileSync('flow.yaml', 'steps:\n  - {name: one, task: hi}\n  - {name: two, task: hi, condition: "{{one}} contains no"}\n');
+    await start(() => ({ text: 'yes' }));
+    const { out } = await runCli('workflow', 'flow.yaml', '--model', 'gpt-4o-mini');
+    expect(out).toContain('Skipped step: two');
+    expect(out).toMatch(/Steps executed\s+1\n/);
   });
 });

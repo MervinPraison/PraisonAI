@@ -24,6 +24,7 @@ import type { BaseVectorStore } from '../integrations/vector/base';
 import { isVectorStore } from '../agent/features/knowledge-store';
 import type { KnowledgeAdapter } from './adapters';
 import { setHidden } from '../utils/hidden';
+import { embedderOptions } from '../embeddings';
 import {
   CorpusStats,
   FileTracker,
@@ -134,6 +135,8 @@ export interface KnowledgeStoreOptions extends KnowledgeScope {
 export interface KnowledgeSearchCallOptions extends KnowledgeSearchOptions {
   /** Whether to rerank. If null/undefined, uses `config.reranker.default_rerank`. */
   rerank?: boolean | null;
+  /** TS-only: the lowest score of the search itself. What is below it is not reranked. */
+  minScore?: number;
 }
 
 /** Options for `Knowledge.index()`. knowledge.py:710-720 */
@@ -281,6 +284,12 @@ export class Knowledge implements KnowledgeStoreProtocol {
     const store = this._config?.vector_store;
     if (!store || (store.provider === undefined && !store.config)) return false;
     return store.provider !== 'memory' && store.provider !== 'in_memory';
+  }
+
+  /** Whether the settings name what ranks: a model, a provider or a reranker object. Without one, the words of the query do. */
+  get hasReranker(): boolean {
+    const { rerankerInstance, reranker } = this._config ?? {};
+    return Boolean(rerankerInstance || reranker?.provider || reranker?.config?.model);
   }
 
   /** The place that `vector_store` names, opened on first use; undefined without one. */
@@ -464,7 +473,7 @@ export class Knowledge implements KnowledgeStoreProtocol {
    *   `reranker.default_rerank`), `limit` (default 10), `filters` (metadata equality)
    */
   async search(query: string, options: KnowledgeSearchCallOptions = {}): Promise<SearchResult> {
-    const { limit = 10, filters = null } = options;
+    const { limit = 10, filters = null, minScore } = options;
     let { rerank = null } = options;
     if (rerank === null || rerank === undefined) {
       rerank = Boolean(this.config.reranker?.default_rerank);
@@ -487,6 +496,7 @@ export class Knowledge implements KnowledgeStoreProtocol {
         .map((r) => toItem(r.document, r.score));
     }
 
+    if (minScore !== undefined) matched = matched.filter((item) => item.score >= minScore);
     const totalCount = matched.length;
     if (rerank && totalCount > 0) {
       matched = await this.applyRerank(query, matched.slice(0, limit * 4)); // a model may be asked about each
@@ -921,15 +931,9 @@ function vectorStoreBlock(value: VectorStoreSetting | null | undefined): VectorS
   return { provider, config: config || Object.keys(flat).length > 0 ? { ...flat, ...config } : undefined };
 }
 
-/** The embedding provider that a Python `embedder` block names. */
-function embedderFrom(embedder: Record<string, any>): EmbeddingProvider {
-  const settings = embedder.config ?? {};
-  const options = {
-    provider: embedder.provider, model: settings.model,
-    apiKey: settings.api_key ?? settings.apiKey, dimensions: settings.embedding_dims,
-    baseUrl: settings.base_url ?? settings.baseUrl ?? settings.openai_base_url ?? settings.ollama_base_url ?? settings.api_base
-      ?? (embedder.provider === 'ollama' ? 'http://localhost:11434/v1' : undefined),
-  };
+/** The embedding provider that a Python `embedder` block names, over the settings of `setEmbeddingConfig()`. */
+function embedderFrom(embedder: Record<string, any> | string): EmbeddingProvider {
+  const options = embedderOptions(embedder);
   let loaded: Promise<EmbeddingProvider> | undefined;
   const provider = () => (loaded ??= import('../llm/embeddings').then((llm) => llm.createEmbeddingProvider(options)));
   return {

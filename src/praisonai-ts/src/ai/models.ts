@@ -4,8 +4,10 @@
  * Provides model aliases and utilities for model resolution.
  */
 
-import { getEnv } from '../llm/openaiClientOptions';
-import { loadGoogleProvider, loadOpenAIProvider } from './load-ai-sdk';
+import { parseModelString } from '../llm/model-string';
+import { getEnv, resolveOpenAIApiKey } from '../llm/openaiClientOptions';
+import { checkModelObject, checkModelRequest } from '../model-harness/guard';
+import { googleKeyForAISDK, loadGoogleProvider, loadOpenAIProvider } from './load-ai-sdk';
 
 /**
  * Model aliases for common models across providers.
@@ -103,7 +105,7 @@ export function parseModel(model: ModelId): ModelConfig {
   }
   
   // Infer provider from model name
-  let provider = 'openai';
+  let provider = parseModelString(modelString).providerId;
   if (modelString.startsWith('claude')) provider = 'anthropic';
   else if (modelString.startsWith('gemini')) provider = 'google';
   else if (modelString.startsWith('deepseek')) provider = 'deepseek';
@@ -114,6 +116,21 @@ export function parseModel(model: ModelId): ModelConfig {
     modelId: modelString,
     original: model,
   };
+}
+
+/**
+ * A model of any other provider we know, from its own AI SDK package. A name we
+ * do not know stays with the OpenAI provider: it may be served at `OPENAI_BASE_URL`.
+ */
+async function otherModel(
+  { provider, modelId }: ModelConfig, options?: { baseURL?: string; apiKey?: string; headers?: Record<string, string> },
+): Promise<any> {
+  const { createAISDKProvider, isProviderSupported, parseModelString: parse } = await import('../llm/providers/ai-sdk/provider-map');
+  if (!isProviderSupported(provider)) return undefined;
+  const vendor: any = await createAISDKProvider(provider, options);
+  // Some vendors have short names for their models, such as `nvidia/nemotron-super`.
+  const name = parse(`${provider}/${modelId}`).modelId;
+  return typeof vendor === 'function' ? vendor(name) : vendor.languageModel(name);
 }
 
 /**
@@ -147,15 +164,30 @@ export async function getModel(model: ModelId): Promise<any> {
         providerModule = await import('@ai-sdk/deepseek');
         return providerModule.deepseek(config.modelId);
       default:
-        // Try OpenAI-compatible
-        return (await loadOpenAIProvider())(config.modelId);
+        return await otherModel(config) ?? (await loadOpenAIProvider())(config.modelId);
     }
   } catch (error: any) {
+    if (error?.name === 'AISDKError') throw error; // It says what to do.
     const { getInstallHint } = await import('../llm/providers/ai-sdk/provider-map');
     throw new Error(
       `Failed to load provider '${config.provider}': ${error.message}. ${getInstallHint(config.provider)}`
     );
   }
+}
+
+/**
+ * The model for `generateText()`, `generateObject()` and their streams: a model object
+ * as it is, and a name read as an Agent reads it. So a name without a provider stays at
+ * your own `OPENAI_BASE_URL`, and the aliases of `getModel()` do not apply.
+ */
+export async function resolveModel(model: unknown): Promise<any> {
+  if (typeof model !== 'string') {
+    checkModelObject(model as object);
+    return model;
+  }
+  checkModelRequest(model);
+  const { providerId, modelId } = parseModelString(model);
+  return getModel(`${providerId}/${modelId}`);
 }
 
 /**
@@ -186,7 +218,7 @@ export async function createModel(
         providerModule = await import('@ai-sdk/openai');
         const openaiProvider = providerModule.createOpenAI({
           baseURL: options?.baseURL || getEnv('OPENAI_BASE_URL'),
-          apiKey: options?.apiKey,
+          apiKey: resolveOpenAIApiKey(options?.apiKey, options?.baseURL),
           headers: options?.headers,
         });
         return openaiProvider(config.modelId);
@@ -202,15 +234,17 @@ export async function createModel(
         providerModule = await import('@ai-sdk/google');
         const googleProvider = providerModule.createGoogleGenerativeAI({
           baseURL: options?.baseURL,
-          apiKey: options?.apiKey,
+          apiKey: options?.apiKey ?? googleKeyForAISDK(),
           headers: options?.headers,
         });
         return googleProvider(config.modelId);
       default:
+        const other = await otherModel(config, options);
+        if (other) return other;
         providerModule = await import('@ai-sdk/openai');
         const defaultProvider = providerModule.createOpenAI({
           baseURL: options?.baseURL || getEnv('OPENAI_BASE_URL'),
-          apiKey: options?.apiKey,
+          apiKey: resolveOpenAIApiKey(options?.apiKey, options?.baseURL),
           headers: options?.headers,
         });
         return defaultProvider(config.modelId);

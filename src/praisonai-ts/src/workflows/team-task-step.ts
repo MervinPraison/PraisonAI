@@ -13,7 +13,8 @@ import { substituteWorkflowVariables } from './patterns';
 import { flowVariables, unplacedInput } from './step-prompt';
 
 export async function runTeamTask(task: TeamTask, input: unknown, context: WorkflowContext): Promise<any> {
-  const variables: Record<string, any> = { ...flowVariables(context), previous_output: input, input: context.input };
+  const variables: Record<string, any> = { ...flowVariables(context), previous_output: input };
+  if (context.input !== undefined) variables.input = context.input;
   // A team knows its variables by their whole name.
   for (const [placeholder, name] of `${task.description} ${task.expected_output} ${task.outputFile}`.matchAll(/\{\{\s*([^{}]+\.[^{}]+?)\s*\}\}/g)) {
     const value = substituteWorkflowVariables(placeholder, variables);

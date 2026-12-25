@@ -108,6 +108,17 @@ describe('checkpoints', () => {
     expect(asked()).toHaveLength(4);
   });
 
+  it('goes on with long answers in a shared context', async () => {
+    const make = () => strings({ context: true, tasks: [`one ${'long '.repeat(5000)}`, `two ${'long '.repeat(5000)}`, 'three'] });
+    await crash(make());
+    const team = make();
+    await team.restoreSessionState('run-1');
+    await team.start();
+    expect(asked()[0]).toContain('did one long');
+    expect(asked()[0]).toContain('did two');
+    expect(team.getContextManager()!.getBudget().maxTokens).toBe(128000);
+  });
+
   it('works for agents without a name, and after a run of the same team', async () => {
     const make = () => new AgentTeam({ agents: [agent()], tasks: ['one', 'two', 'three'] });
     await crash(make());

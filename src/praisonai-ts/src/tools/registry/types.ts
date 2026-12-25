@@ -106,6 +106,8 @@ export interface ToolMetadata {
   requiredEnv: string[];
   /** Optional environment variables */
   optionalEnv: string[];
+  /** Sets of variables that each sign in. One of the sets has to be complete. */
+  loginEnv?: string[][];
   /** Install commands for package managers */
   install: InstallHints;
   /** Documentation slug (relative path in docs) */
@@ -118,6 +120,13 @@ export interface ToolMetadata {
   needsPackage?: boolean;
   /** Version constraint (semver) */
   versionConstraint?: string;
+}
+
+/** The variables that a tool still needs. A login that can be done in several ways is one entry with all of them. */
+export function missingEnv({ requiredEnv, loginEnv }: ToolMetadata, env: NodeJS.ProcessEnv = process.env): string[] {
+  const missing = requiredEnv.filter((name) => !env[name]);
+  const signedIn = !loginEnv || loginEnv.some((names) => names.every((name) => env[name]));
+  return signedIn ? missing : [...missing, loginEnv.map((names) => names.join(' + ')).join(' or ')];
 }
 
 /**
@@ -155,6 +164,8 @@ export interface PraisonTool<TInput = unknown, TOutput = unknown> {
   parallel?: boolean;
   /** Execute the tool */
   execute: (input: TInput, context?: ToolExecutionContext) => Promise<TOutput>;
+  /** End what the tool keeps open between calls, such as a browser. An Agent does not call it, the command line does. */
+  close?: () => Promise<void>;
 }
 
 /**

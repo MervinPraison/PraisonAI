@@ -18,7 +18,7 @@ export interface MongodbMemoryConfig {
   database?: string;
   /** Search by meaning first, through an Atlas index named `vector_index`. Default: false. */
   useVectorSearch?: boolean;
-  /** Embedding model for that. Default `"text-embedding-3-small"`. */
+  /** Embedding model for that. Default: that of `setEmbeddingConfig()`, else `"text-embedding-3-small"`. */
   embeddingModel?: string;
   embedder?: MemoryEmbedder;
   /** A `MongoClient` of your own. It is used as it is, and never closed. */

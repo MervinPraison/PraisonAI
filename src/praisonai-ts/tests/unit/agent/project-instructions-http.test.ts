@@ -113,17 +113,18 @@ it('orders them: named files, local ones, the nearest folder, tool folders, the 
   write('packages/app/AGENTS.md', 'of the app');
   const nearest = await system({ rules: { workspacePath: join(dir, 'packages', 'app') } });
   expect(nearest.indexOf('of the app')).toBeLessThan(nearest.indexOf('of the repository'));
-  expect(nearest).not.toContain('style');
+  expect(nearest.indexOf('of the repository')).toBeLessThan(nearest.indexOf('## style'));
 });
 
 it('gives the rules of a subfolder once, the nearest first', async () => {
   write('packages/.praisonai/rules/style.md', 'of the packages');
   write('packages/app/.praisonai/rules/style.md', 'of the app');
   write('packages/app/.claude/rules/c.md', 'claude');
+  write('.praisonai/rules/style.md', 'of the repository');
   const app = join(dir, 'packages', 'app');
   jest.spyOn(process, 'cwd').mockImplementation(() => app);
   const text = await system();
-  expect(text.match(/^(of the|claude).*/gm)).toEqual(['claude', 'of the app', 'of the packages']);
+  expect(text.match(/^(of the|claude).*/gm)).toEqual(['claude', 'of the app', 'of the packages', 'of the repository']);
 });
 
 it('leaves out manual rules and settings it cannot read, and adds file rules when the file is named', async () => {

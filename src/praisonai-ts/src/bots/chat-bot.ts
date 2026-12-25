@@ -55,6 +55,8 @@ export interface BotAgent {
 export interface ChatBotOptions extends BotConfigOptions {
   /** Answers the messages. Each chat talks to its own copy of an `Agent`. */
   agent?: BotAgent;
+  /** Another agent for direct messages or for groups. */
+  routes?: { dm?: BotAgent; group?: BotAgent };
   /** Settings made elsewhere; options written next to it win. */
   config?: BotConfig | BotConfigOptions;
   /** User ids that never get an answer, whatever else allows them. */
@@ -86,7 +88,7 @@ const REMEMBERED_IDS = 2000;
 
 /** The settings, from `config` and from the options written next to it. */
 export function readBotConfig(options: ChatBotOptions): BotConfig {
-  const { agent: _a, config, blocklist: _b, sessionScope: _s, maxSessions: _m, pairingStore: _p, webhookHost: _w, ...own } = options;
+  const { agent: _a, routes: _r, config, blocklist: _b, sessionScope: _s, maxSessions: _m, pairingStore: _p, webhookHost: _w, ...own } = options;
   const written = Object.fromEntries(Object.entries(own).filter(([, value]) => value !== undefined));
   return new BotConfig({ ...(config as BotConfigOptions | undefined), ...written });
 }
@@ -279,6 +281,10 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     return [...this.commands.values()].map((c) => c.info).filter((info) => !info.hidden);
   }
 
+  private agentFor({ isGroup }: IncomingChatMessage): BotAgent | undefined {
+    return this.options.routes?.[isGroup ? 'group' : 'dm'] ?? this.agent;
+  }
+
   /** Give the bot another agent. Conversations start again. */
   setAgent(agent: BotAgent): void {
     this.agent = agent;
@@ -322,11 +328,12 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
       const reply = await handler(message);
       if (reply !== undefined) return this.answer(message, reply);
     }
-    if (!this.agent) return;
+    const agent = this.agentFor(message);
+    if (!agent) return;
     if (!message.text.trim()) {
       return message.isGroup ? undefined : this.answer(message, 'I can only read text messages.');
     }
-    await this.runAgent(this.agent, message);
+    await this.runAgent(agent, message);
   }
 
   /** Python parity: effective_group_policy and resolve_ingress_admission. */
@@ -478,8 +485,9 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
 
   /** Group policy 'observe': the agent knows what was said when it is asked next. */
   private async remember(message: IncomingChatMessage): Promise<void> {
-    if (!isSdkAgent(this.agent)) return;
-    await this.sessions.run(this.agent as ChatAgent, this.sessionKey(message), async (one) => {
+    const agent = this.agentFor(message);
+    if (!isSdkAgent(agent)) return;
+    await this.sessions.run(agent as ChatAgent, this.sessionKey(message), async (one) => {
       const own = one as Agent;
       await own['initDbSession']?.();
       own.setHistory([...own.getHistory(), { role: 'user', content: `${message.userName ?? message.userId}: ${message.text}` }]);
@@ -487,8 +495,9 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
   }
 
   private async forget(message: IncomingChatMessage): Promise<void> {
-    if (!isSdkAgent(this.agent)) return;
-    await this.sessions.run(this.agent as ChatAgent, this.sessionKey(message), async (own) => (own as Agent).clearHistory());
+    const agent = this.agentFor(message);
+    if (!isSdkAgent(agent)) return;
+    await this.sessions.run(agent as ChatAgent, this.sessionKey(message), async (own) => (own as Agent).clearHistory());
   }
 
   // ---- Answers ------------------------------------------------------------
@@ -532,7 +541,8 @@ export abstract class ChatBot extends BasePlatformAdapter implements ChatCommand
     add('status', 'Show whether the bot is working', (message) =>
       `Online. ${this.active.has(this.sessionKey(message)) ? 'Working on an answer.' : 'Ready.'}`);
     add('new', 'Start a new conversation', async (message) => {
-      if (this.agent && !isSdkAgent(this.agent)) return 'This agent keeps no conversation that can be reset.';
+      const agent = this.agentFor(message);
+      if (agent && !isSdkAgent(agent)) return 'This agent keeps no conversation that can be reset.';
       this.cancelTurns(this.sessionKey(message));
       await this.forget(message);
       return 'Started a new conversation.';

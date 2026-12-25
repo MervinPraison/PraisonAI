@@ -293,3 +293,40 @@ describe("AgentTeam with context: 'summarize'", () => {
     expect(warn).not.toHaveBeenCalled();
   });
 });
+
+describe('AgentTeam with context: true', () => {
+  const long = 'word '.repeat(9000);
+  const team = (llm: string, context: any, tasks = ['Task 1', 'Task 2', 'Task 3']) => new AgentTeam({
+    agents: ['a', 'b'].map((name) => agent({ name, llm, context: undefined })), tasks, context, verbose: false,
+  });
+
+  it('holds what the model can read, and says which answers it has no room for', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const script: ModelScript = (_request, index) => ({ text: index === 0 ? long : 'short' });
+      await serve(script);
+      const wide = team('gpt-4o-mini', true);
+      await wide.start();
+      expect(String(server.requests[2].messages.at(-1)!.content)).toContain(long.trim());
+      expect(wide.getContextManager()!.getBudget().maxTokens).toBe(128000);
+      expect(warn.mock.calls.flat().join(' ')).not.toContain('shared context');
+
+      await server.close();
+      await serve(script);
+      await team('gpt-4o-mini', { maxTokens: 8000 }).start();
+      expect(String(server.requests[1].messages.at(-1)!.content)).not.toContain('word');
+      expect(warn.mock.calls.flat().join(' ')).toMatch(/shared context holds 7000 tokens and is full, so later tasks do not get the answer of '/);
+
+      // The last answer pushes an earlier one out, but no task is left that would read it.
+      warn.mockClear();
+      await server.close();
+      await serve((_request, index) => ({ text: index < 2 ? 'word '.repeat(3000) : 'short' }));
+      const narrow = team('gpt-4o-mini', { maxTokens: 6000 }, ['Task 1', 'Task 2']);
+      await narrow.start();
+      expect(narrow.getContextManager()!.getByRole('assistant')).toHaveLength(1);
+      expect(warn.mock.calls.flat().join(' ')).not.toContain('shared context');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});

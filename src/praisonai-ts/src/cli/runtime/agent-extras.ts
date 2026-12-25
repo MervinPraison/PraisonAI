@@ -5,7 +5,7 @@
 import type { AgentMemoryStore, SimpleAgentConfig } from '../../agent/simple';
 import { mcpServers, openMcpTools } from './mcp-servers';
 import { SavedList, openStore } from './local-store';
-import { loadTools } from './tools';
+import { closeTools, loadTools } from './tools';
 
 export interface ExtrasOptions {
   /** Comma-separated tool names or files. */
@@ -22,7 +22,7 @@ export interface ExtrasOptions {
 
 export interface AgentExtras {
   config: Pick<SimpleAgentConfig, 'tools' | 'memory'>;
-  /** Ends the MCP servers that were started. */
+  /** Ends the MCP servers that were started, and what the tools keep open. */
   close(): Promise<void>;
 }
 
@@ -56,7 +56,7 @@ export async function openExtras(options: ExtrasOptions): Promise<AgentExtras | 
   if (!names && !mcp && !options.memory && !options.knowledge) return undefined;
 
   const tools: any[] = await loadTools(names);
-  const closers: Array<() => Promise<void>> = [];
+  const closers: Array<() => Promise<void>> = [closeTools];
   const close = async () => { await Promise.all(closers.map((end) => end())); };
   try {
     for (const server of mcp ? mcpServers(mcp) : []) {

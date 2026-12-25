@@ -267,10 +267,8 @@ export class Loop<TStep = any, TItem = any, TOutput = string> {
     }
 }
 
-/**
- * Create a Loop context
- */
-function createLoopContext(): WorkflowContext {
+/** The context of a `loop()` or `repeat()` that runs outside a flow. */
+export function createLoopContext(): WorkflowContext {
     return {
         workflowId: randomUUID(),
         stepResults: new Map(),

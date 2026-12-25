@@ -36,7 +36,7 @@ async function ask(extras: AgentExtras | undefined, prompt: string, history: Tur
 }
 
 export async function execute(args: string[], options: ChatOptions): Promise<void> {
-  const prompt = args[0];
+  const prompt = args.join(' ');
   
   if (!prompt) {
     if (options.json || options.output === 'json') {

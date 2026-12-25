@@ -28,6 +28,7 @@ export const COMMAND_LOADERS: Readonly<Record<string, () => Promise<CommandModul
   'external-agents': () => import('../commands/external-agents'),
   'fast-context': () => import('../commands/fast-context'),
   flow: () => import('../commands/flow'),
+  gateway: () => import('../commands/gateway'),
   git: () => import('../commands/git'),
   'graph-rag': () => import('../commands/graph-rag'),
   guardrail: () => import('../commands/guardrail'),
