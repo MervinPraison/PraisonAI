@@ -75,7 +75,7 @@ class DataPart(BaseModel):
     
     Based on A2A Protocol Specification Section 4.1.8.
     """
-    data: Dict[str, Any]
+    data: Any  # any JSON value; A2UI sends a list of messages
     metadata: Optional[Dict[str, Any]] = None
 
 

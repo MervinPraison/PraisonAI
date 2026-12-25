@@ -5,6 +5,7 @@
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 
 export interface HooksOptions {
@@ -156,18 +157,15 @@ async function showHelp(outputFormat: string): Promise<void> {
         ]
     };
 
-    if (outputFormat === 'json') {
-        outputJson(formatSuccess(help));
-    } else {
-        await pretty.heading('Hooks Command');
-        await pretty.plain('Manage hooks and callbacks for agent operations\n');
-        await pretty.plain('Subcommands:');
-        for (const cmd of help.subcommands) {
-            await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-        }
-        await pretty.plain('\nExamples:');
-        await pretty.plain('  praisonai-ts hooks list');
-        await pretty.plain('  praisonai-ts hooks display-types --json');
-        await pretty.plain('  praisonai-ts hooks stats');
-    }
+    await printCommandHelp(outputFormat, help, {
+        heading: 'Hooks Command',
+        description: 'Manage hooks and callbacks for agent operations\n',
+        width: 20,
+        examples: [
+            'praisonai-ts hooks list',
+            'praisonai-ts hooks display-types --json',
+            'praisonai-ts hooks stats',
+        ],
+        plain: true,
+    });
 }

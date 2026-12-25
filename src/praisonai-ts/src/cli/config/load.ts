@@ -5,7 +5,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { CONFIG_FILES } from '../spec/cli-spec';
-import { FullConfig, validateConfig, DEFAULT_CONFIG } from './schema';
+import { FullConfig, mergeConfigs, validateConfig, DEFAULT_CONFIG } from './schema';
 import { loadEnvConfig } from '../runtime/env';
 import { parseYamlDocument } from '../../workflows/yaml-parser';
 
@@ -121,16 +121,5 @@ export function loadConfig(options: LoadConfigOptions = {}): FullConfig {
   const configPath = options.configPath ?? loadEnvConfig().configPath;
   if (configPath) configs.push(loadConfigFile(configPath));
   
-  // Merge all configs
-  const result: FullConfig = { ...DEFAULT_CONFIG };
-  for (const config of configs) {
-    if (config.model !== undefined) result.model = config.model;
-    if (config.verbose !== undefined) result.verbose = config.verbose;
-    if (config.stream !== undefined) result.stream = config.stream;
-    if (config.profiles !== undefined) {
-      result.profiles = { ...result.profiles, ...config.profiles };
-    }
-  }
-  
-  return result;
+  return mergeConfigs(...configs);
 }
