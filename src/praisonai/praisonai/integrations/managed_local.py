@@ -48,6 +48,9 @@ logger = logging.getLogger(__name__)
 # as ``--upgrade`` or ``-r``) are rejected separately at the call site.
 _PIP_SPECIFIER_RE = re.compile(r'^[A-Za-z0-9._\-\[\]<>=,~!+ ]+$')
 
+# Names that can be exported in a shell without quoting tricks.
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
 _DEFAULT_SYSTEM = "You are a helpful coding assistant."
 
 _DEFAULT_TOOLS = [
@@ -407,51 +410,93 @@ class LocalManagedAgent(ManagedBackendBase):
         self._tool_resolver = resolver
         return resolver
 
+    def _run_in_compute(self, command: str, timeout: Optional[int] = None) -> str:
+        """Run a shell command in the compute and return its output as text.
+
+        Without a timeout the provider's own default applies.
+        """
+        from .._async_bridge import run_sync
+
+        try:
+            if self._compute_instance_id is None:
+                run_sync(self.provision_compute())
+            if timeout and timeout > 0:
+                # run_sync stops waiting after 300 s by default. Give it longer
+                # than the command, so that the provider reports the time limit.
+                result = run_sync(
+                    self._compute.execute(self._compute_instance_id, command, timeout=timeout),
+                    timeout=timeout + 30,
+                )
+            else:
+                result = run_sync(self._compute.execute(self._compute_instance_id, command))
+        except Exception as e:
+            # A TimeoutError from run_sync has no text of its own.
+            return f"Compute execution error: {str(e) or type(e).__name__}"
+
+        exit_code = result.get("exit_code", 0)
+        stdout = result.get("stdout") or ""
+        if exit_code == 0:
+            return stdout
+        # Test runners and compilers report on stdout, most other tools on
+        # stderr. The model needs both.
+        streams = (stdout, result.get("stderr") or "")
+        output = "\n".join(text.rstrip("\n") for text in streams if text.strip())
+        return f"Command failed (exit {exit_code}): {output}"
+
     def _create_compute_bridge_tool(self, tool_name: str, original_func: Callable) -> Callable:
         """Create a compute-bridged version of a tool.
-        
+
         Wraps the original tool function to execute commands in the compute
         environment instead of on the host.
         """
         import inspect
-        import asyncio
-        
-        def compute_bridged_tool(*args, **kwargs):
-            """Compute-bridged tool wrapper."""
-            # Auto-provision compute if needed
-            if self._compute_instance_id is None:
-                from .._async_bridge import run_sync
-                run_sync(self.provision_compute())
-            
-            if tool_name == "execute_command":
-                # For execute_command, directly route to compute
-                command = args[0] if args else kwargs.get("command", "")
+
+        if tool_name == "execute_command":
+            # Not the signature of the local tool: background runs, spill files
+            # and output limits work only on the host. The model is offered
+            # what the compute can do.
+            def execute_command(
+                command: str,
+                cwd: Optional[str] = None,
+                timeout: Optional[int] = None,
+                env: Optional[Dict[str, str]] = None,
+            ) -> str:
+                """Run a shell command in the compute environment.
+
+                Args:
+                    command: Shell command to run. Pipes and redirects work
+                    cwd: Directory in the compute environment to run it in
+                    timeout: Maximum execution time in seconds
+                    env: Environment variables for this command
+                """
                 if not command:
                     return "Error: No command specified"
-                
-                try:
-                    from .._async_bridge import run_sync
-                    result = run_sync(
-                        self._compute.execute(self._compute_instance_id, command)
-                    )
-                    
-                    # Format result similar to local execute_command
-                    if result.get("exit_code", 0) == 0:
-                        return result.get("stdout", "")
-                    else:
-                        return f"Command failed (exit {result.get('exit_code', 1)}): {result.get('stderr', '')}"
-                        
-                except Exception as e:
-                    return f"Compute execution error: {e}"
-                    
-            elif tool_name in {"read_file", "write_file", "list_files"}:
+                lines = []
+                if cwd:
+                    # Before the exports: HOME or CDPATH in env must not change
+                    # the folder. A quoted ~ is not expanded, so it stays outside
+                    # the quotes. A leading - would be read as an option.
+                    home, rest = ("~/", cwd[2:]) if (cwd + "/").startswith("~/") else ("", cwd)
+                    if rest.startswith("-"):
+                        rest = f"./{rest}"
+                    lines.append(f"cd {home}{shlex.quote(rest) if rest else ''} || exit 1")
+                for name, value in (env or {}).items():
+                    if not _ENV_NAME_RE.fullmatch(name):
+                        return f"Error: Invalid environment variable name: {name!r}"
+                    lines.append(f"export {name}={shlex.quote(str(value))}")
+                lines.append(command)
+                return self._run_in_compute("\n".join(lines), timeout)
+
+            return execute_command
+
+        def compute_bridged_tool(*args, **kwargs):
+            """Compute-bridged tool wrapper."""
+            if tool_name in {"read_file", "write_file", "list_files"}:
                 # For file operations, convert to shell commands in compute
                 return self._bridge_file_tool(tool_name, *args, **kwargs)
-            
-            else:
-                # Fallback to original tool (shouldn't happen for bridged tools)
-                return original_func(*args, **kwargs)
-        
+            # Fallback to original tool (shouldn't happen for bridged tools)
+            return original_func(*args, **kwargs)
+
         # Copy function metadata
         compute_bridged_tool.__name__ = tool_name
         compute_bridged_tool.__doc__ = original_func.__doc__ or f"Compute-bridged {tool_name}"
@@ -467,8 +512,6 @@ class LocalManagedAgent(ManagedBackendBase):
 
     def _bridge_file_tool(self, tool_name: str, *args, **kwargs) -> str:
         """Bridge file operations to compute environment."""
-        import asyncio
-        
         if tool_name == "read_file":
             filepath = args[0] if args else kwargs.get("filepath", "")
             if not filepath:
@@ -499,19 +542,7 @@ class LocalManagedAgent(ManagedBackendBase):
         else:
             return f"Error: Unsupported bridged tool: {tool_name}"
         
-        try:
-            from .._async_bridge import run_sync
-            result = run_sync(
-                self._compute.execute(self._compute_instance_id, command)
-            )
-            
-            if result.get("exit_code", 0) == 0:
-                return result.get("stdout", "")
-            else:
-                return f"Command failed (exit {result.get('exit_code', 1)}): {result.get('stderr', '')}"
-                
-        except Exception as e:
-            return f"Compute execution error: {e}"
+        return self._run_in_compute(command)
 
     # ------------------------------------------------------------------
     # Inner agent (lazy)
