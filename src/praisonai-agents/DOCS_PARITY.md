@@ -18,22 +18,22 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 640 |
-| ✅ Agent | 22 | 65 | 20367 |
+| ✅ Agent | 22 | 65 | 20366 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3183 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 711 |
 | ✅ Approval | 1 | 10 | 4886 |
-| ✅ Audio | 2 | 12 | 1023 |
+| ✅ Audio | 2 | 12 | 1043 |
 | ✅ Auto Generation | 5 | 12 | 4066 |
 | ✅ Autonomy | 3 | 7 | 3099 |
 | ✅ Bots | 7 | 42 | 17394 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 128 | 39254 |
+| ✅ CLI | 5 | 128 | 39275 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 4673 |
 | ✅ Conditions | 1 | 3 | 1444 |
 | ✅ Configuration | 3 | 8 | 3465 |
-| ✅ Context Management | 16 | 37 | 13862 |
+| ✅ Context Management | 16 | 37 | 13863 |
 | ✅ Deep Research | 8 | 2 | 591 |
 | ✅ Display | 6 | 3 | 854 |
 | ✅ Embeddings | 6 | 23 | 2078 |
@@ -43,13 +43,13 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Failover | 2 | 1 | 576 |
 | ✅ Files | 2 | 7 | 2720 |
 | ✅ Flow | 1 | 3 | 811 |
-| ✅ Gateway | 7 | 112 | 42147 |
+| ✅ Gateway | 7 | 112 | 42170 |
 | ✅ Guardrails | 5 | 5 | 2973 |
 | ✅ Handoffs | 11 | 6 | 3007 |
 | ✅ Hooks | 2 | 9 | 5577 |
 | ✅ Image | 1 | 12 | 1850 |
 | ✅ Knowledge | 4 | 17 | 5494 |
-| ✅ LLM | 3 | 19 | 7622 |
+| ✅ LLM | 3 | 19 | 7626 |
 | ✅ Loops | 4 | 5 | 1650 |
 | ✅ MCP | 1 | 70 | 18258 |
 | ✅ Memory | 6 | 17 | 6823 |

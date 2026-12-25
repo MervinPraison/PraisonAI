@@ -340,7 +340,7 @@ class IgnoreMatcher:
         """
         patterns = []
         try:
-            with open(filepath, "r", encoding="utf-8") as f:
+            with open(filepath, "r", encoding="utf-8-sig") as f:
                 patterns = f.read().splitlines()
         except (OSError, IOError):
             pass
@@ -365,7 +365,7 @@ class IgnoreMatcher:
         praison_ignore = os.path.join(directory, ".praisonignore")
         if os.path.exists(praison_ignore):
             try:
-                with open(praison_ignore, "r", encoding="utf-8") as f:
+                with open(praison_ignore, "r", encoding="utf-8-sig") as f:
                     patterns.extend(f.read().splitlines())
             except (OSError, IOError):
                 pass
@@ -374,7 +374,7 @@ class IgnoreMatcher:
         git_ignore = os.path.join(directory, ".gitignore")
         if os.path.exists(git_ignore):
             try:
-                with open(git_ignore, "r", encoding="utf-8") as f:
+                with open(git_ignore, "r", encoding="utf-8-sig") as f:
                     patterns.extend(f.read().splitlines())
             except (OSError, IOError):
                 pass
