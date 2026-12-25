@@ -93,3 +93,28 @@ def test_fusion_keeps_passages_apart_that_start_alike():
     fused = reciprocal_rank_fusion([[first, second], [second]])
 
     assert [r.text for r in fused] == [second.text, first.text]
+
+
+@pytest.mark.parametrize("hybrid", [None, False])
+def test_a_plain_retrieve_sends_the_store_no_new_option(hybrid):
+    """AutoRagAgent passes ``hybrid=False`` on every turn; not every store knows the option."""
+    sent = []
+
+    class Strict(Store):
+        def search(self, query, limit=5, **kwargs):
+            sent.append(kwargs)
+            return super().search(query, limit)
+
+    store = Strict()
+    pack = RAG(store, config=RAGConfig(top_k=2)).retrieve("E42", hybrid=hybrid)
+    assert [c.source for c in pack.citations] == TEXTS[:2]
+    assert sent == [{}] and store.calls == [2]
+
+
+def test_a_strategy_given_as_text_works():
+    rag = RAG(Store(), llm=LLM(), config=RAGConfig(top_k=2, retrieval_strategy="basic"))
+    assert list(rag.stream("E42")) == ["answer"]
+    assert [c.source for c in rag.get_citations("E42")] == TEXTS[:2]
+    rag.config.retrieval_strategy = "hybrid"
+    assert rag.get_citations("E42")[0].source == TEXTS[4]
+    assert rag.retrieve("E42", hybrid=False).metadata["retrieval_strategy"] == "basic"

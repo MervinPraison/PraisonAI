@@ -219,11 +219,12 @@ class RAG:
     def _strategy_name(self, hybrid: Optional[bool]) -> str:
         """The strategy of one call, given the caller's ``hybrid`` (``None`` if omitted)."""
         strategy = self.config.retrieval_strategy
+        strategy = getattr(strategy, "value", strategy)  # a plain string is accepted too
         if hybrid:
-            strategy = RetrievalStrategy.HYBRID
-        elif hybrid is not None and strategy is RetrievalStrategy.HYBRID:
-            strategy = RetrievalStrategy.BASIC
-        return strategy.value
+            return RetrievalStrategy.HYBRID.value
+        if hybrid is not None and strategy == RetrievalStrategy.HYBRID.value:
+            return RetrievalStrategy.BASIC.value
+        return strategy
 
     @staticmethod
     def _fuse_keyword_ranks(query: str, results: List[Any]) -> List[Any]:
@@ -426,7 +427,8 @@ class RAG:
             filters=filters,
             top_k=eff_top_k,
             rerank=rerank,
-            hybrid=hybrid,
+            # False is the default: the store hears of it only when the config says otherwise.
+            hybrid=None if self._strategy_name(None) == self._strategy_name(hybrid) else hybrid,
             **kwargs,
         )
         
