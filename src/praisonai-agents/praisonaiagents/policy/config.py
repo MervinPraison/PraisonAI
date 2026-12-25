@@ -25,6 +25,8 @@ class PolicyConfig:
     """Configuration for the policy engine.
     
     Pass it to ``PolicyEngine`` and set that engine as an agent's ``policy``.
+    This replaces the engine that holds the rules of policy plugins. To keep
+    them, use ``agent.policy.add_policy(...)`` when ``agent.policy`` is set.
     
     Attributes:
         enabled: Whether policy evaluation is enabled.
@@ -47,8 +49,8 @@ class PolicyConfig:
         # With inline rules
         agent.policy = PolicyEngine(PolicyConfig(
             rules=[
-                {"resource": "tool:pip *", "action": "allow"},
-                {"resource": "tool:rm *", "action": "deny"},
+                {"resource": "tool:pip*", "action": "allow"},
+                {"resource": "tool:rm*", "action": "deny"},
             ],
         ))
     """
