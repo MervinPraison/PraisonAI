@@ -31,14 +31,23 @@ def knowledge_profiler(enabled: bool, profile_out: Optional[Path], profile_top: 
         yield profile_data
 
 
+def _backend_config(backend: str, collection: str) -> dict:
+    """Knowledge config of a ``--backend`` value."""
+    if backend == "mem0":
+        return {"vector_store": {"provider": "qdrant", "config": {"collection_name": collection}}}
+    from .rag import _chroma_store_config
+
+    return {"vector_store": _chroma_store_config(collection)}
+
+
 @app.command("index")
 def knowledge_index(
     sources: List[str] = typer.Argument(..., help="Source files, directories, or URLs to index"),
     collection: str = typer.Option("default", "--collection", "-c", help="Collection/knowledge base name"),
-    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (required for mem0 backend)"),
+    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping"),
     agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
     run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
-    backend: str = typer.Option("mem0", "--backend", "-b", help="Knowledge backend: mem0, chroma, internal"),
+    backend: str = typer.Option("chroma", "--backend", "-b", help="Knowledge backend: chroma (default; shared with `praisonai rag`), internal, mem0"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
     profile: bool = typer.Option(False, "--profile", help="Enable performance profiling"),
@@ -66,35 +75,14 @@ def knowledge_index(
             # Lazy import to avoid startup cost
             from praisonaiagents.knowledge import Knowledge
             
-            # Validate scope for mem0 backend
-            if backend == "mem0" and not any([user_id, agent_id, run_id]):
-                console.print("[yellow]Warning:[/yellow] mem0 backend requires at least one scope identifier.")
+            # Every backend refuses a call without a scope
+            if not any([user_id, agent_id, run_id]):
+                console.print("[yellow]Warning:[/yellow] A knowledge base requires at least one scope identifier.")
                 console.print("Use --user-id, --agent-id, or --run-id to scope your knowledge.")
                 console.print("Defaulting to user_id='default_user'")
                 user_id = "default_user"
             
-            # Build config based on backend
-            if backend == "chroma":
-                from praisonai_code.cli.configuration.paths import get_knowledge_store_path
-                knowledge_config = {
-                    "vector_store": {
-                        "provider": "chroma",
-                        "config": {
-                            "collection_name": collection,
-                            "path": get_knowledge_store_path(collection),
-                        }
-                    }
-                }
-            else:
-                # mem0 or internal backend
-                knowledge_config = {
-                    "vector_store": {
-                        "provider": "qdrant",
-                        "config": {
-                            "collection_name": collection,
-                        }
-                    }
-                }
+            knowledge_config = _backend_config(backend, collection)
             
             # Load config file if provided
             if config and config.exists():
@@ -148,10 +136,10 @@ def knowledge_index(
 def knowledge_search(
     query: str = typer.Argument(..., help="Search query"),
     collection: str = typer.Option("default", "--collection", "-c", help="Collection to search"),
-    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (required for mem0 backend)"),
+    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping"),
     agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
     run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
-    backend: str = typer.Option("mem0", "--backend", "-b", help="Knowledge backend: mem0, chroma, internal"),
+    backend: str = typer.Option("chroma", "--backend", "-b", help="Knowledge backend: chroma (default; shared with `praisonai rag`), internal, mem0"),
     top_k: int = typer.Option(5, "--top-k", "-k", help="Number of results to retrieve"),
     hybrid: bool = typer.Option(False, "--hybrid", help="Use hybrid retrieval (dense + BM25)"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path"),
@@ -180,35 +168,14 @@ def knowledge_search(
         try:
             from praisonaiagents.knowledge import Knowledge
             
-            # Validate scope for mem0 backend
-            if backend == "mem0" and not any([user_id, agent_id, run_id]):
-                console.print("[yellow]Warning:[/yellow] mem0 backend requires at least one scope identifier.")
+            # Every backend refuses a call without a scope
+            if not any([user_id, agent_id, run_id]):
+                console.print("[yellow]Warning:[/yellow] A knowledge base requires at least one scope identifier.")
                 console.print("Use --user-id, --agent-id, or --run-id to scope your search.")
                 console.print("Defaulting to user_id='default_user'")
                 user_id = "default_user"
             
-            # Build config based on backend
-            if backend == "chroma":
-                from praisonai_code.cli.configuration.paths import get_knowledge_store_path
-                knowledge_config = {
-                    "vector_store": {
-                        "provider": "chroma",
-                        "config": {
-                            "collection_name": collection,
-                            "path": get_knowledge_store_path(collection),
-                        }
-                    }
-                }
-            else:
-                # mem0 or internal backend
-                knowledge_config = {
-                    "vector_store": {
-                        "provider": "qdrant",
-                        "config": {
-                            "collection_name": collection,
-                        }
-                    }
-                }
+            knowledge_config = _backend_config(backend, collection)
             
             # Add hybrid retrieval config if enabled
             if hybrid:
@@ -302,6 +269,10 @@ def knowledge_search(
 def knowledge_add(
     sources: List[str] = typer.Argument(..., help="Source files, directories, or URLs to index"),
     collection: str = typer.Option("default", "--collection", "-c", help="Collection/knowledge base name"),
+    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping"),
+    agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
+    run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
+    backend: str = typer.Option("chroma", "--backend", "-b", help="Knowledge backend: chroma (default; shared with `praisonai rag`), internal, mem0"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
     profile: bool = typer.Option(False, "--profile", help="Enable performance profiling"),
@@ -321,6 +292,10 @@ def knowledge_add(
     knowledge_index(
         sources=sources,
         collection=collection,
+        user_id=user_id,
+        agent_id=agent_id,
+        run_id=run_id,
+        backend=backend,
         config=config,
         verbose=verbose,
         profile=profile,
