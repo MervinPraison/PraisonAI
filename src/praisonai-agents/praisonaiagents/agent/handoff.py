@@ -410,6 +410,12 @@ def _filter_handoff_tools(tools: List[Any], allowed: Callable[[tuple], bool]) ->
     return kept
 
 
+class _SharedTools(list):
+    """The tools that a handoff gives the target, with the agents whose rules come with them."""
+
+    shared_by: tuple = ()
+
+
 def _source_permits_tool(agent: 'Agent', tool_name: str) -> bool:
     """Whether the source agent's own rules let it use ``tool_name`` (#7944).
 
@@ -753,10 +759,15 @@ class Handoff:
                 for names, _ in _handoff_tool_members(tool)
                 if all(_source_permits_tool(source_agent, name) for name in set(names[:2]))
             }
-            effective_tools = _filter_handoff_tools(
+            effective_tools = _SharedTools(_filter_handoff_tools(
                 target_tools,
                 lambda names: names[0] in source_tool_names and not blocked(names),
-            )
+            ))
+            # An ``ask`` or a rule on arguments is decided at each call of the target.
+            from .agent import Agent as AgentCls
+            if isinstance(source_agent, AgentCls):
+                from .tool_execution import _tools_shared_with
+                effective_tools.shared_by = (*_tools_shared_with(source_agent), source_agent)
             
             # In intersect mode, empty list means no tools allowed - this is the security boundary
             return effective_tools

@@ -112,13 +112,20 @@ _active_turn_cancel: "contextvars.ContextVar[Optional[tuple]]" = contextvars.Con
     "praisonai_active_turn_cancel", default=None
 )
 
-# Per-turn tool allow-set as ``(agent, frozenset_of_names)``. Set by
+# Per-turn tool allow-set as ``(agent, frozenset_of_names, tools, shared_by)``. Set by
 # ``chat``/``achat`` only when the caller passed ``tools=[...]`` (e.g. a handoff
 # ``intersect`` policy) so the subset is enforced at dispatch, not only in the
 # schema sent to the model.
 _turn_tool_scope: "contextvars.ContextVar[Optional[tuple]]" = contextvars.ContextVar(
     "praisonai_turn_tool_scope", default=None
 )
+
+
+def _tools_shared_with(agent) -> tuple:
+    """The agents that shared the tools of *agent*'s current turn in a handoff."""
+    scope = _turn_tool_scope.get()
+    return scope[3] if scope is not None and scope[0] is agent and len(scope) > 3 else ()
+
 
 # ``(agent, tools_override)`` of the async call whose paths are being checked.
 _checked_tools: "contextvars.ContextVar[Optional[tuple]]" = contextvars.ContextVar(
@@ -3048,6 +3055,12 @@ class ToolExecutionMixin:
         own_name_risk = _server_name_risk(self, tool_name)
 
         backend = getattr(self, '_approval_backend', None)
+        if manager_forces_approval and _tools_shared_with(self) and (
+                backend is None or getattr(backend, "attached_by_default", False) is True
+        ) and get_approval_registry()._configured_backend(getattr(self, "name", None)) is None:
+            # Nobody was named to answer for this agent: ask whom the agent that shared the tool asks.
+            backend = next((source._approval_backend for source in reversed(_tools_shared_with(self))
+                            if source._approval_backend is not None), backend)
         approve_all = getattr(self, '_approve_all_tools', False)
         
         # Check tool trust level if available
@@ -3674,6 +3687,21 @@ class ToolExecutionMixin:
     def _permission_manager_restriction(self, function_name, arguments=None, consume=True):
         """Return ``ASK`` or ``DENY`` when an explicit rule restricts *function_name*, else ``None``.
 
+        The rules of an agent that shared the tool in a handoff count as well.
+        """
+        action = self._own_rule_restriction(function_name, arguments, consume)
+        for source in _tools_shared_with(self):
+            if action == "deny":
+                break
+            # What the source is not asked about by its mode, nobody is.
+            if not source._is_bypass_mode() and not (
+                    getattr(source, "_permission_mode", None) == "accept_edits" and self._is_edit_tool(function_name)):
+                action = source._own_rule_restriction(function_name, arguments, consume) or action
+        return action
+
+    def _own_rule_restriction(self, function_name, arguments=None, consume=True):
+        """:meth:`_permission_manager_restriction` by the rules of this agent.
+
         With *arguments*, a read tool is also gated by the rules on its path
         and by the default ``ask`` for secret files.
 
@@ -3943,7 +3971,12 @@ class ToolExecutionMixin:
         name-only decision: once a shell tool was allowed by name, no rule could
         narrow it. The argument target reuses ``build_permission_target`` so it
         speaks the same vocabulary as the allow side's scoped grants.
+
+        The rules of an agent that shared the tool in a handoff count as well.
         """
+        for source in _tools_shared_with(self):
+            if (denial := source._check_permission_manager_deny(function_name, arguments)) is not None:
+                return denial
         manager = self._deny_manager()
         if manager is None:
             return None
@@ -5259,14 +5292,17 @@ class ToolExecutionMixin:
         }
 
     def _enter_turn_tool_scope(self, tools):
-        """Bind the per-turn ``tools=`` allow-set for dispatch; ``None`` = inherit."""
+        """Bind the per-turn ``tools=`` allow-set for dispatch; ``None`` = inherit.
+
+        Tools that a handoff shares also name the agents whose rules come with them.
+        """
         if tools is None:
             return None
         objs = tuple(
             t for t in (tools if isinstance(tools, (list, tuple)) else [tools])
             if not isinstance(t, (str, dict))
         )
-        return _turn_tool_scope.set((self, self._turn_tool_names(tools), objs))
+        return _turn_tool_scope.set((self, self._turn_tool_names(tools), objs, getattr(tools, "shared_by", ())))
 
     def _turn_scope_tools(self):
         """Tool objects passed for the current turn via ``tools=`` (empty when none)."""
