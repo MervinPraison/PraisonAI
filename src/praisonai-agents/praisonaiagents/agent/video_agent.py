@@ -109,7 +109,7 @@ class VideoAgent:
     A specialized agent for generating videos using AI models.
     
     This agent provides a simple, agent-centric interface for video generation
-    with support for multiple providers (Google Veo on Vertex AI, Azure, RunwayML, OpenRouter).
+    with support for multiple providers (Google Veo on Vertex AI, Azure, RunwayML, Replicate, fal, DashScope).
     
     Supported Providers:
         - Azure: azure/sora-2, azure/sora-2-pro
@@ -118,15 +118,16 @@ class VideoAgent:
             - vertex_ai/veo-3.1-fast-generate-001   # GA Fast (default)
             - vertex_ai/veo-3.1-lite-generate-001   # Lite (preview)
         - RunwayML: runwayml/gen4_turbo (requires input_reference)
-        - OpenRouter (uses OPENROUTER_API_KEY, requires the openrouter/ prefix):
-            - openrouter/google/veo-3.1, openrouter/kling/kling-3.0-std,
-              openrouter/minimax/hailuo-3, openrouter/bytedance/seedance-2.0, ...
-            - Discover exact model ids via GET https://openrouter.ai/api/v1/videos/models
-            - OpenRouter body fields (duration, resolution, aspect_ratio,
-              generate_audio, seed, ...) are passed straight through as kwargs to
-              generate(); e.g. agent.generate(prompt, duration=6, resolution="720p").
-            - HTTP-Referer / X-Title attribution headers are added automatically
-              (override via OPENROUTER_REFERER / OPENROUTER_APP_TITLE env vars).
+        - With litellm 1.113 or newer, each with the provider's own model id and key:
+            - replicate/<owner>/<model> (REPLICATE_API_KEY)
+            - fal_ai/<model id> (FAL_AI_API_KEY)
+            - dashscope/<wan model> (DASHSCOPE_API_KEY)
+            - Provider fields (resolution, aspect_ratio, seed, ...) are passed straight
+              through as kwargs to generate().
+
+    OpenRouter: openrouter/<model> is accepted and its attribution headers are added,
+    but LiteLLM (checked up to 1.115) has no video backend for it, so generate() raises
+    ValueError.
 
     Switched off by the provider (naming one still sends the request, which fails):
         - openai/sora-2, openai/sora-2-pro (September 24, 2026)
