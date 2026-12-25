@@ -125,21 +125,23 @@ def test_run_preserves_provider_content_filter(monkeypatch):
     assert model.request_count == 1
 
 
-@pytest.mark.parametrize("agent_output, start_output, shown", [
-    (None, None, True),
-    ("silent", None, False),
-    ("json", None, False),
-    (None, "silent", False),
-    ("status", None, True),
-    ("silent", "verbose", True),
+@pytest.mark.parametrize("agent_output, start_options, shown", [
+    (None, {}, True),
+    ("silent", {}, False),
+    ("json", {}, False),
+    (None, {"output": "silent"}, False),
+    ("status", {}, True),
+    ("silent", {"output": "verbose"}, True),
+    (None, {"show_progress": False}, False),
+    ("silent", {"show_progress": True}, True),
 ])
-def test_start_prints_the_plan_unless_the_output_is_quiet(capsys, agent_output, start_output, shown):
+def test_start_plan_progress_respects_output_and_explicit_override(capsys, agent_output, start_options, shown):
     options = {"output": agent_output} if agent_output else {}
     agent = Agent(name="planner", instructions="x", planning=True, rules=False, **options)
     agent._get_planning_agent = lambda: _FakePlanner()
     agent.chat = lambda prompt, **kwargs: "ok"
 
-    assert agent.start("do it", **({"output": start_output} if start_output else {})) == "ok"
+    assert agent.start("do it", **start_options) == "ok"
 
     out = capsys.readouterr().out
     assert ("Generated Plan" in out) is shown
