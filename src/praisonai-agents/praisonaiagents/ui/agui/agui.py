@@ -49,6 +49,12 @@ class AGUI:
         app = FastAPI()
         app.include_router(agui.get_router())
     
+    The router has no authentication of its own: add it to the app or in front
+    of it. For an app that only this machine uses, refuse the pages of other
+    sites when you serve it:
+        from praisonaiagents.agent.origin_guard import guard_loopback_requests
+        uvicorn.run(guard_loopback_requests(app, "127.0.0.1"), host="127.0.0.1")
+    
     Args:
         agent: Single PraisonAI Agent instance
         agents: Agents instance for multi-agent workflows

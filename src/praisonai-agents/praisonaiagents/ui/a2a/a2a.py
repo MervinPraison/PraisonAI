@@ -136,6 +136,8 @@ class A2A:
             host: Host to bind to (default: 127.0.0.1). A non-loopback host
                 without ``auth_token`` uses ``PRAISONAI_LAUNCH_AUTH_TOKEN`` or
                 a generated token that is printed once, like ``Agent.launch()``.
+                On a loopback host without a token the server answers requests
+                that name this machine only (``Host`` and any ``Origin``).
             port: Port to bind to (default: 8000)
         """
         import uvicorn
@@ -156,6 +158,10 @@ class A2A:
         
         app = FastAPI(title=self.name, version=self.version)
         app.include_router(self.get_router())
+        if not token:
+            from praisonaiagents.agent.origin_guard import guard_loopback_requests
+
+            app = guard_loopback_requests(app, host)
         uvicorn.run(app, host=host, port=port)
     
     def get_router(self) -> "APIRouter":
