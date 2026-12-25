@@ -316,6 +316,39 @@ class _ToolArgumentError(ValueError, PraisonAIError):
     """A model-typed tool argument failed validation; reported to the LLM as the tool error."""
 
 
+def _clean_argument_names(func, arguments):
+    """*arguments* under the names *func* takes them by: ``Command`` and ``command=`` are ``command``.
+
+    Raises ``_ToolArgumentError`` when two of them are the same argument.
+    """
+    from ..tools.decorator import FunctionTool
+    owner = getattr(func, "__self__", func)
+    if isinstance(owner, FunctionTool):  # its run() takes **kwargs: read the wrapped function
+        func = owner._func
+    if inspect.isfunction(func) and not hasattr(func, "__wrapped__") and not hasattr(func, "__signature__"):
+        code = func.__code__  # most calls name them right: no signature needed
+        names = code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]
+        if "self" not in arguments and all(name in names for name in arguments):
+            return arguments
+    try:
+        names = [name for name in inspect.signature(func).parameters if name != "self"]
+    except Exception:  # noqa: BLE001 - a tool without a readable signature still runs
+        names = []
+    if all(name in names for name in arguments):
+        return arguments
+    folded = {name.lower(): name for name in reversed(names)}
+    clean = {}
+    for name, value in arguments.items():
+        if isinstance(name, str):
+            while name != (name := name.strip().rstrip("=")):
+                pass  # so that settling the names twice gives the same names
+            name = name if name in names else folded.get(name.lower(), name)
+        if name in clean and name != "idempotency_key":  # a durable run sets that one itself
+            raise _ToolArgumentError(f"Argument '{name}' was given more than once; give it once.")
+        clean[name] = value
+    return clean
+
+
 def _coerce_value(value, annotation, *, strict_model=False):
     """Best-effort cast of an LLM-supplied value to ``annotation``.
 
@@ -1313,25 +1346,8 @@ class ToolExecutionMixin:
                 hints = typing.get_type_hints(func)
             except Exception:
                 hints = {}
-            valid_params = set(sig.parameters.keys()) - {'self'}
             casted_args = {}
-            
-            # Sanitize argument names: strip trailing '=', whitespace, and
-            # other invalid chars that LLMs sometimes hallucinate in kwarg names
-            sanitized = {}
-            for raw_name, arg_value in arguments.items():
-                clean = raw_name.strip().rstrip('=').strip()
-                # If the cleaned name matches a valid param, use it;
-                # otherwise try case-insensitive match
-                if clean in valid_params:
-                    sanitized[clean] = arg_value
-                elif clean.lower() in {p.lower() for p in valid_params}:
-                    # Case-insensitive fuzzy match
-                    matched = next(p for p in valid_params if p.lower() == clean.lower())
-                    sanitized[matched] = arg_value
-                else:
-                    sanitized[clean] = arg_value
-            arguments = sanitized
+            arguments = _clean_argument_names(func, arguments)
             if bind_idempotency_key:
                 from ..tools.injected import get_current_state
 
@@ -1354,6 +1370,44 @@ class ToolExecutionMixin:
         except Exception as e:
             logger.debug(f"Type casting failed for {getattr(func, '__name__', 'unknown function')}: {e}")
             return arguments
+
+    def _clean_tool_arguments(self, function_name, arguments, tools=None):
+        """The arguments under the names the tool takes them by, before a check reads them.
+
+        The arguments of an MCP tool stay as they are: its server gets them that way.
+        """
+        if not arguments or not isinstance(arguments, dict):
+            return arguments
+        if tools is None:
+            agent, tools = _checked_tools.get() or (None, None)
+            tools = tools if agent is self else None
+        if tools is None and self._find_mcp_tool(function_name) is not None:
+            return arguments
+        from ..tools.base import BaseTool
+        func = self._find_declared_tool(function_name, tools)
+        if func is None and tools is None and getattr(self, "_allow_global_tools", False):
+            from ..tools.registry import get_registry
+            func = get_registry().get(function_name)
+        if func is None and tools is None:  # dispatch finds it by a similar name, or in a named MCP server
+            name, func = self._self_repair_tool_match(function_name) or (function_name, None)
+            if name != function_name and self._find_mcp_tool(name) is not None:
+                return arguments
+        if func is None:
+            return arguments
+        if isinstance(func, BaseTool):
+            func = func._signature_target()
+        else:
+            method = _class_tool_method(func)
+            func = getattr(func, method) if method else func
+        return _clean_argument_names(func, arguments)
+
+    def _update_tool_arguments(self, function_name, arguments, changes, tools=None):
+        """Apply the arguments a hook changed, under the names the tool takes them by."""
+        try:
+            changes = self._clean_tool_arguments(function_name, changes, tools)
+        except _ToolArgumentError:
+            pass  # refused when the call is checked
+        arguments.update(changes)
 
     def _current_cancel_event(self):
         """Return a cancellation Event a running tool body can observe, or None.
@@ -1458,6 +1512,11 @@ class ToolExecutionMixin:
                 function_name in ("tool_search", "tool_describe", "tool_call")):
             return self._handle_bridge_tool_call(function_name, arguments, tool_call_id)
         
+        try:  # hooks and traces see the names the tool will get
+            arguments = self._clean_tool_arguments(function_name, arguments)
+        except _ToolArgumentError:
+            pass  # refused in _execute_tool_impl
+
         # NOTE: tool_call callback is triggered by display_tool_call in openai_client.py
         # Do NOT call it here to avoid duplicate output
         
@@ -1930,7 +1989,7 @@ class ToolExecutionMixin:
                 # Update arguments if modified by hooks
                 for res in tool_hook_results:
                     if res.output and res.output.modified_input:
-                        arguments.update(res.output.modified_input)
+                        self._update_tool_arguments(function_name, arguments, res.output.modified_input)
 
             # Loop guard check - prevent tool execution loops with graduated response
             if hasattr(self, '_ensure_loop_guard'):
@@ -3011,9 +3070,10 @@ class ToolExecutionMixin:
                             )
                     try:
                         if sticky and getattr(decision, "approved", False) is True:
-                            approval_registry.mark_approved(
-                                tool_name, tool_args, agent_name_for_registry, scope_id
-                            )
+                            if not getattr(decision, "modified_args", None):
+                                approval_registry.mark_approved(
+                                    tool_name, tool_args, agent_name_for_registry, scope_id
+                                )
                         approval_registry._persist_scoped_decision(
                             agent_name_for_registry, tool_name, tool_args,
                             decision, scope_id, backend=backend,
@@ -3631,7 +3691,7 @@ class ToolExecutionMixin:
         run = {}
         if arguments:
             try:
-                from ..approval.utils import build_call_target, build_permission_target
+                from ..approval.utils import build_call_target, build_permission_target, named_targets
                 # Normalise argument keys the same way ``_cast_arguments`` does
                 # before dispatch (strip trailing '='/whitespace LLMs hallucinate)
                 # so ``command=`` still resolves to the ``command`` command-key
@@ -3650,6 +3710,7 @@ class ToolExecutionMixin:
                     scoped_target = build_call_target(function_name, normalized_args)
                 if scoped_target and scoped_target != function_name:
                     targets.append(scoped_target)
+                targets += [t for t in named_targets(function_name, arguments) if t not in targets]
                 if function_name == "execute_command" and isinstance(arguments, dict):
                     # Judge the call ``ShellTools.execute_command`` will run:
                     # names are cleaned and fold case in one pass over the raw
@@ -3806,7 +3867,7 @@ class ToolExecutionMixin:
             return {"error": error_msg, "approval_denied": True}
         
         if decision.modified_args:
-            arguments = decision.modified_args
+            arguments = self._clean_tool_arguments(function_name, decision.modified_args)
             logger.info(f"Using modified arguments: {arguments}")
             # Re-authorize: an approval backend may have rewritten the arguments
             # into a command that an argument-scoped deny rule prohibits. The
@@ -3862,7 +3923,7 @@ class ToolExecutionMixin:
             return {"error": error_msg, "approval_denied": True}
         
         if decision.modified_args:
-            arguments = decision.modified_args
+            arguments = self._clean_tool_arguments(function_name, decision.modified_args)
             logger.info(f"Using modified arguments: {arguments}")
             # Re-authorize modified args against the deny gate — see the sync
             # path for rationale. BYPASS still opts out entirely.
@@ -4188,10 +4249,11 @@ class ToolExecutionMixin:
         given, never from a same-named tool registered elsewhere.
         """
         candidates = tools if tools is not None else self._dispatch_tools()
-        if not isinstance(candidates, (list, tuple)):
+        if not isinstance(candidates, (list, tuple, set, frozenset)):
             return None
+        plugin_owners = getattr(self, "_plugin_tool_owners", None)
         for tool_obj in candidates:
-            if not self._is_plugin_tool_active(tool_obj):
+            if plugin_owners and not self._is_plugin_tool_active(tool_obj):
                 continue
             if getattr(tool_obj, "name", None) == function_name:
                 return tool_obj
@@ -4469,10 +4531,13 @@ class ToolExecutionMixin:
 
         # Check if approval is required for this tool (protocol-driven)
         try:
+            arguments = self._clean_tool_arguments(function_name, arguments)
             result = self._check_tool_approval_sync(function_name, arguments)
             if isinstance(result, dict):
                 return result  # Error dict
             _, arguments = result
+        except _ToolArgumentError as e:
+            return {"error": str(e), "_praison_retryable": False}
         except Exception as e:
             error_msg = f"Error during approval process: {str(e)}"
             logger.error(error_msg)
@@ -4738,7 +4803,7 @@ class ToolExecutionMixin:
             if not any(tools is t for t in turn):
                 yield from _expand(tools)
             return
-        for tool in tools if isinstance(tools, (list, tuple)) else []:
+        for tool in tools if isinstance(tools, (list, tuple, set, frozenset)) else []:
             if not self._is_plugin_tool_active(tool) or any(tool is t for t in turn):
                 continue
             yield from _expand(tool)
@@ -4937,7 +5002,7 @@ class ToolExecutionMixin:
         ``Task(tools=...)`` / ``chat(tools=...)`` are advertised to the model, so
         they must also be dispatchable even when absent from ``Agent(tools=...)``.
         """
-        own = list(self.tools) if isinstance(self.tools, (list, tuple)) else []
+        own = list(self.tools) if isinstance(self.tools, (list, tuple, set, frozenset)) else []
         turn = self._turn_scope_tools()
         if not turn:
             return own
@@ -4951,12 +5016,13 @@ class ToolExecutionMixin:
     def _turn_tool_names(self, tools):
         """Names of every tool in a per-turn ``tools=`` list (MCP containers expanded)."""
         MCP = _loaded_mcp_class()
-        names = set()
-        for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
+        names, given = set(), set()  # given: by the tools passed as callables
+        pending = list(tools) if isinstance(tools, (list, tuple)) else [tools]
+        for tool in pending:
             if isinstance(tool, str):
                 names.add(tool)
             elif isinstance(tool, (list, tuple)):  # e.g. the definitions of a whole MCP server
-                names |= self._turn_tool_names(tool)
+                pending.extend(tool)
             elif isinstance(tool, dict):
                 fn = tool.get('function') if isinstance(tool.get('function'), dict) else tool
                 if isinstance(fn.get('name'), str):
@@ -4972,10 +5038,11 @@ class ToolExecutionMixin:
             else:
                 name = self._get_tool_display_name(tool)
                 if name:
-                    names.add(name)
+                    given.add(name)
         # A call is checked under the name of the tool it runs, see _canonical_tool_name().
         names.update([name for name, tool in self._iter_active_named_tools()
-                      if getattr(tool, '__name__', None) in names])
+                      if getattr(tool, '__name__', None) in names - given])
+        names |= given
         return frozenset(names)
 
     def _resolve_callable_signature_target(self, func):
@@ -5058,6 +5125,7 @@ class ToolExecutionMixin:
         from ..approval.registry import DEFAULT_DANGEROUS_TOOLS
         from ..approval.utils import build_diff_preview
 
+        arguments = self._clean_tool_arguments(function_name, arguments)
         diff_preview = build_diff_preview(function_name, arguments)
         request = ApprovalRequest(
             tool_name=function_name,

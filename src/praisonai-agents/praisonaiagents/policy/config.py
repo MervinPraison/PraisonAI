@@ -24,7 +24,7 @@ DEFAULT_RULES_FILE = os.path.join(DEFAULT_RULES_DIR, "default.rules")
 class PolicyConfig:
     """Configuration for the policy engine.
     
-    Give it to a ``PolicyEngine`` and set that as the ``policy`` of an agent.
+    Pass it to ``PolicyEngine`` and set that engine as an agent's ``policy``.
     
     Attributes:
         enabled: Whether policy evaluation is enabled.
@@ -41,12 +41,15 @@ class PolicyConfig:
     
     Usage::
     
-        from praisonaiagents import Agent
-        from praisonaiagents.policy import PolicyConfig, PolicyEngine
+        # Also apply the rules saved with save_learned_rule
+        agent.policy = PolicyEngine(PolicyConfig(learn=True))
         
-        agent = Agent(name="Assistant")
-        agent.policy = PolicyEngine(config=PolicyConfig(
-            rules=[{"resource": "tool:delete_*", "action": "deny"}],
+        # With inline rules
+        agent.policy = PolicyEngine(PolicyConfig(
+            rules=[
+                {"resource": "tool:pip *", "action": "allow"},
+                {"resource": "tool:rm *", "action": "deny"},
+            ],
         ))
     """
     enabled: bool = True
