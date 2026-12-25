@@ -479,7 +479,7 @@ def _refused_by_openai(function: Any) -> Optional[str]:
     if not isinstance(function, dict):
         return None
     name, parameters = function.get("name"), function.get("parameters")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(name)):
+    if not (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)):
         return "its name may only have letters, digits, '_' and '-', up to 64 of them"
     if parameters and not (isinstance(parameters, dict) and parameters.get("type") == "object"):
         return 'its parameters must be a JSON schema with "type": "object"'

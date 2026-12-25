@@ -190,6 +190,8 @@ def _load_for_litellm(origin: str, now: bool = False) -> Optional[str]:
             return None
         # find_dotenv() looks at the file of its caller, so call it as code of litellm's file.
         path = eval(compile("find_dotenv()", origin, "eval"), {"find_dotenv": dotenv.find_dotenv})
+        if now and not os.path.isfile(path):  # a named pipe can be read only once: leave it to litellm
+            return None
         override = os.environ.get("LITELLM_DEV_ENV_HOT_RELOAD") == "True"
         values = dotenv.DotEnv(path, encoding="utf-8", override=override).dict() if path else {}
     except (ImportError, OSError, ValueError):
@@ -199,13 +201,13 @@ def _load_for_litellm(origin: str, now: bool = False) -> Optional[str]:
     skipped = sorted(n for n, v in new.items() if is_operator_only(n.upper() if os.name == "nt" else n, v))
     if skipped and is_user_source(path):
         skipped = []
-    regular = os.path.isfile(path)  # a named pipe can be read only once
+    regular = os.path.isfile(path)
     if not path or (regular and not skipped and not now):
         return None
     os.environ.update((n, v) for n, v in new.items() if n not in skipped)
     if skipped:
         _ignored(path, skipped)
-    if (now and regular) or os.environ.get("LITELLM_MODE", "DEV") != "DEV":  # the latter: set by the file
+    if now or os.environ.get("LITELLM_MODE", "DEV") != "DEV":  # the latter: set by the file
         return None  # litellm may read the file again: this rule applies again
     mode = os.environ.get("LITELLM_MODE")  # exported, or "DEV" from the file
     os.environ["LITELLM_MODE"] = "PRODUCTION"  # litellm must not read the file again

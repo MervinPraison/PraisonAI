@@ -2,7 +2,8 @@
 
 ``praisonaiagents.llm`` already normalises its own requests. These helpers cover
 the few places that call litellm themselves. Every other model keeps the
-parameters it was given, and a custom endpoint receives the caller's values.
+parameters it was given, and a custom endpoint receives the caller's
+values, with reasoning off unless the caller chose an effort.
 """
 
 import os

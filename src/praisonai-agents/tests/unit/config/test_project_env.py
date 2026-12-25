@@ -394,3 +394,13 @@ def test_nothing_is_loaded_when_litellm_would_load_nothing(env):
     """litellm lives outside the project here, so a program does not get the project's file."""
     call = "; from praisonaiagents.config.project_env import load_env_beside_litellm as f; f()"
     assert _run_outside(env, _AGENT + call + _SHOW, script=True).stdout.strip() == "[None, None, None]"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_a_named_pipe_is_left_to_litellm(env):
+    """It can be read only once, and litellm still has to read it."""
+    code = ("import os, sys, shutil; shutil.move(sys.argv[1], '.venv'); sys.path.insert(0, '.venv'); "
+            "os.remove('.env'); os.mkfifo('.env'); "
+            "from praisonaiagents.config.project_env import load_env_beside_litellm as f; f()" + _SHOW)
+    out = _run_outside(env, code, script=True, cwd="repo")
+    assert out.stdout.strip() == "[None, None, None]", out.stderr
