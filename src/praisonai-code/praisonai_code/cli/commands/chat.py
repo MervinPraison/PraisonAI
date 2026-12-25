@@ -157,7 +157,7 @@ def chat_main(
     Examples:
         praisonai chat
         praisonai chat "Hello, how are you?"
-        praisonai chat --model gpt-4o --memory
+        praisonai chat --model gpt-6-luna --memory
         praisonai chat --continue  # Resume last session
         praisonai chat "Summarize this" --file README.md
         praisonai chat "What is 2+2?" --profile

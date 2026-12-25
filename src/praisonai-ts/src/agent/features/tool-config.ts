@@ -9,6 +9,8 @@
  */
 
 import { timerDelay } from '../../utils/timers';
+import { ranOutOfTime } from './turn-end';
+import { warnUnknownFields } from '../../utils/parity-notice';
 
 /** Python `RetryPolicy` (the subset the Agent honours). */
 export interface ToolRetryPolicy {
@@ -61,6 +63,7 @@ export function resolveToolRetryPolicy(input: unknown): ToolRetryPolicy | undefi
   if (input === undefined || input === null || input === false) return undefined;
   const raw: Record<string, unknown> = input === true ? {} : (input as Record<string, unknown>);
   if (typeof raw !== 'object') throw new Error('toolConfig.retryPolicy must be an object');
+  warnUnknownFields('toolConfig.retryPolicy', raw, ['maxAttempts', 'initialDelay', 'backoffFactor', 'maxDelay', 'shouldRetry']);
   const shouldRetry = raw.shouldRetry ?? raw.should_retry;
   return {
     maxAttempts: Math.max(1, num(raw, 'maxAttempts', 'max_attempts') ?? 3),
@@ -76,6 +79,7 @@ export function resolveToolConfig(input: boolean | Record<string, unknown> | und
   if (input === undefined || input === null || input === false) return undefined;
   const raw: Record<string, unknown> = input === true ? {} : input;
   if (typeof raw !== 'object') throw new Error('toolConfig must be a boolean or an object');
+  warnUnknownFields('toolConfig', raw, ['timeout', 'retryPolicy', 'outputLimit', 'outputMaxLines', 'outputDirection', 'allowGlobalTools', 'parallel']);
   const direction = (raw.outputDirection ?? raw.output_direction ?? 'both') as string;
   if (direction !== 'head' && direction !== 'tail' && direction !== 'both') {
     throw new Error(`toolConfig.outputDirection must be "head", "tail" or "both" (got "${direction}")`);
@@ -131,7 +135,8 @@ export async function executeWithToolConfig(
       return config.timeout !== undefined ? await withTimeout(run, toolName, config.timeout) : await run;
     } catch (error) {
       // The same arguments will not fit the schema next time either; the model has to correct them.
-      if ((error as Error | undefined)?.name === 'ToolValidationError') throw error;
+      // An agent that ran out of its own time would run, tools and all, a second time.
+      if ((error as Error | undefined)?.name === 'ToolValidationError' || ranOutOfTime(error)) throw error;
       const policy = config.retryPolicy;
       const retryable = policy ? (policy.shouldRetry ? policy.shouldRetry(error) : true) : false;
       if (!policy || !retryable || attempt >= attempts || signal?.aborted) throw error;
@@ -152,7 +157,7 @@ export function truncateToolOutput(config: ToolConfig, output: string): string {
       text = keepEnds(lines, config.outputMaxLines, config.outputDirection, `[... ${dropped} lines truncated ...]`).join('\n');
     }
   }
-  const bytes = Buffer.byteLength(text, 'utf8');
+  const bytes = new TextEncoder().encode(text).length;
   if (bytes > config.outputLimit) {
     const dropped = bytes - config.outputLimit;
     const chars = Array.from(text);

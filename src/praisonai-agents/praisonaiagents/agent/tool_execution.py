@@ -717,6 +717,11 @@ def format_tool_result_messages(
     return [tool_message, followup_message]
 
 
+# The text of a media-only tool reply: while the media is attached, and in later turns.
+MEDIA_ATTACHED_NOTE = "[tool returned media; see attached content]"
+MEDIA_DROPPED_NOTE = "[tool returned media; not kept in history]"
+
+
 def build_tool_result_message_pair(
     result: Any,
     tool_call_id: str,
@@ -767,7 +772,7 @@ def build_tool_result_message_pair(
         return None
 
     text_summary = "\n".join(c for c in text_summary_chunks if c).strip()
-    tool_text = text_fallback or text_summary or "[tool returned media; see attached content]"
+    tool_text = text_fallback or text_summary or MEDIA_ATTACHED_NOTE
 
     tool_message = {
         "role": "tool",
@@ -891,15 +896,15 @@ class ToolExecutionMixin:
 
     def _resolve_tool_names(self, tool_names):
         """Resolve tool names via the canonical resolver chain."""
-        from ..tools.resolver import resolve_tool_names
+        from ..tools import resolver  # the package first: see _lazy._import_module
 
-        return resolve_tool_names(tool_names)
+        return resolver.resolve_tool_names(tool_names)
 
     def _resolve_tools_list(self, tools):
         """Resolve any tool-name strings inside a mixed ``tools=`` list."""
-        from ..tools.resolver import resolve_tools_list
+        from ..tools import resolver
 
-        return resolve_tools_list(tools)
+        return resolver.resolve_tools_list(tools)
 
     @staticmethod
     def _tool_name_for_plugin_merge(tool):
@@ -1872,17 +1877,14 @@ class ToolExecutionMixin:
 
         blocked_result = None
         try:
-            # Check for steering messages before tool execution
+            # A high-priority steering note stops the call and is answered as its result
             _refusal = None
-            if hasattr(self, '_check_steering_messages'):
+            if hasattr(self, '_take_interrupting_note'):
                 try:
-                    steering_msg = self._check_steering_messages()
+                    steering_msg = self._take_interrupting_note()
                     if steering_msg:
-                        # Check if steering message indicates interruption priority
-                        # (SteeringMixin formats HIGH/URGENT as "[URGENT USER GUIDANCE]" and INTERRUPT as "[INTERRUPT USER GUIDANCE]")
-                        if "[URGENT USER GUIDANCE]" in steering_msg or "[INTERRUPT USER GUIDANCE]" in steering_msg:
-                            logger.info(f"Tool {function_name} execution interrupted by high-priority steering")
-                            _refusal = f"Tool execution interrupted by user guidance: {steering_msg}"
+                        logger.info(f"Tool {function_name} execution interrupted by high-priority steering")
+                        _refusal = f"Tool execution interrupted by user guidance: {steering_msg}"
                 except Exception as e:
                     logger.warning(f"Steering check failed, continuing with tool execution: {e}")
             if _refusal is not None:
@@ -3143,22 +3145,12 @@ class ToolExecutionMixin:
             # ``doom_loop`` policy alias before consulting a backend, so an
             # Agent-level ``tool:doom_loop=allow`` continues (and ``deny`` stops)
             # without being overridden by the default critical prompt.
-            manager = getattr(self, "_permission_manager", None)
-            if manager is not None:
-                try:
-                    from ..permissions import PermissionAction
-                    action = manager.resolve_tool_action(
-                        "doom_loop", getattr(self, "name", None)
-                    )
-                    if action == PermissionAction.ALLOW:
-                        return True
-                    if action == PermissionAction.DENY:
-                        return False
-                except Exception as e:  # noqa: BLE001
-                    logger.debug(
-                        "doom_loop permission-manager resolve failed (%s); "
-                        "falling through to backend", e,
-                    )
+            from ..permissions import PermissionAction
+            action = self._permission_manager_tool_action("doom_loop")
+            if action == PermissionAction.ALLOW:
+                return True
+            if action == PermissionAction.DENY:
+                return False
 
             registry = get_approval_registry()
             request_args = {
@@ -3208,22 +3200,12 @@ class ToolExecutionMixin:
             from ..approval import get_approval_registry
             from ..approval.registry import DOOM_LOOP_TARGET
 
-            manager = getattr(self, "_permission_manager", None)
-            if manager is not None:
-                try:
-                    from ..permissions import PermissionAction
-                    action = manager.resolve_tool_action(
-                        "doom_loop", getattr(self, "name", None)
-                    )
-                    if action == PermissionAction.ALLOW:
-                        return True
-                    if action == PermissionAction.DENY:
-                        return False
-                except Exception as e:  # noqa: BLE001
-                    logger.debug(
-                        "doom_loop permission-manager resolve failed (%s); "
-                        "falling through to backend", e,
-                    )
+            from ..permissions import PermissionAction
+            action = self._permission_manager_tool_action("doom_loop")
+            if action == PermissionAction.ALLOW:
+                return True
+            if action == PermissionAction.DENY:
+                return False
 
             registry = get_approval_registry()
             request_args = {
@@ -3283,6 +3265,29 @@ class ToolExecutionMixin:
         except Exception:  # noqa: BLE001 — fingerprint is best-effort scoping
             return str(function_name)
 
+    def _permission_manager_tool_action(self, function_name, consume=True):
+        """Return the ``PermissionManager`` action for a tool name.
+
+        ``None`` without a manager and when no rule or saved approval applies.
+        A manager that cannot answer counts as ``ask``.
+        """
+        manager = getattr(self, "_permission_manager", None)
+        resolve = getattr(manager, "resolve_tool_action", None)
+        if resolve is None:
+            return None
+        name = getattr(self, "name", None)
+        try:
+            if consume:
+                return resolve(function_name, name)
+            options = _class_tool_arguments(resolve, {"consume": False})
+            if not options and hasattr(manager, "_preview"):  # overridden without the keyword
+                return manager._preview(function_name, name, decide=resolve)
+            return resolve(function_name, name, **options)
+        except Exception as e:  # noqa: BLE001
+            from ..permissions import PermissionAction
+            logger.warning("Permission check failed for %s, asking for approval: %s", function_name, e)
+            return PermissionAction.ASK
+
     def _permission_manager_read_action(self, function_name, arguments, consume=True):
         """Return the ``PermissionManager`` action for the paths a read tool names.
 
@@ -3315,8 +3320,8 @@ class ToolExecutionMixin:
             call = self._read_call("resolve_read_action", function_name, arguments)
             name = getattr(self, "name", None)
             if call is None or getattr(self, "_approve_all_tools", False) \
-                    or self._permission_manager.resolve_tool_action(
-                        function_name, name, consume=False) == PermissionAction.ASK:
+                    or self._permission_manager_tool_action(
+                        function_name, consume=False) == PermissionAction.ASK:
                 return ""
             resolve, paths, context = call
             kind = {**self._read_kind(function_name), **context, "consume": False}
@@ -3387,30 +3392,33 @@ class ToolExecutionMixin:
         ``action="ask"`` actually drives the approval prompt at execution time
         (previously only a hard ``deny`` had any effect). ``allow``/``deny`` and
         the "no matching rule" default are not treated as approval-forcing here
-        (``deny`` is already handled by ``_check_permission_manager_deny``).
+        (``_check_permission_manager_deny`` already refused a ``deny``; one that
+        only an overridden ``resolve_tool_action`` returns still asks). An error
+        while asking the manager requires approval.
         """
-        manager = getattr(self, "_permission_manager", None)
-        if manager is None:
+        if getattr(self, "_permission_manager", None) is None:
             return False
         try:
-            from ..permissions import PermissionAction
+            from ..permissions import PermissionAction, PermissionManager
             # For a read, the check of its paths below uses up one-time approvals.
             is_read = arguments is not None and self._read_call(
                 "resolve_read_action", function_name, arguments) is not None
-            action = manager.resolve_tool_action(
-                function_name, getattr(self, "name", None), **({"consume": False} if is_read else {})
-            )
+            action = self._permission_manager_tool_action(function_name, consume=not is_read)
             if action == PermissionAction.ASK:
                 return True
+            if action == PermissionAction.DENY:
+                # A deny from the rules was lifted by a one-time approval.
+                manager = self._permission_manager
+                if not isinstance(manager, PermissionManager) or PermissionManager.resolve_tool_action(
+                    manager, function_name, getattr(self, "name", None), consume=False
+                ) != PermissionAction.DENY:
+                    return True
             return is_read and self._permission_manager_read_action(
                 function_name, arguments, consume=consume
             ) == PermissionAction.ASK
         except Exception as e:  # noqa: BLE001
-            logger.debug(
-                "permission manager resolve_tool_action failed for %s: %s",
-                function_name, e,
-            )
-            return False
+            logger.warning("Permission check failed for %s, asking for approval: %s", function_name, e)
+            return True
 
     def _resolve_permission_mode_decision(self, function_name, is_async=False, arguments=None):
         """Apply ``PermissionMode`` to *function_name*, if a mode is set.

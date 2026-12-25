@@ -8,6 +8,7 @@
  * returns something else, rejects the answer.
  */
 
+import type { Agent } from '../simple';
 import type { Task, TaskOutput } from '../types';
 import { buildTaskOutput } from './task-output';
 
@@ -40,8 +41,8 @@ export interface GuardrailJudge {
 export function judgeOf(agent: any, signal?: AbortSignal): GuardrailJudge {
     return {
         model: agent?.getModel?.(),
-        complete: typeof agent?.completeOnce === 'function'
-            ? (prompt) => agent.completeOnce([{ role: 'user', content: prompt }], { signal })
+        complete: typeof (agent as Agent | undefined)?.['completeOnce'] === 'function'
+            ? (prompt) => (agent as Agent)['completeOnce']([{ role: 'user', content: prompt }], { signal })
             : undefined,
     };
 }

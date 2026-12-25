@@ -507,9 +507,11 @@ export class Task {
         for (const option of ENGINE_LEVEL_OPTIONS) {
             if (config[option] !== undefined) notYetHonoured('Task', option);
         }
-        // 'decision' is honoured: the runner reads it to drive the routing table
-        // (see team-runner.ts). Anything else still has no meaning here.
-        if (config.taskType !== undefined && config.taskType !== 'task' && config.taskType !== 'decision') {
+        // The runner reads 'decision' and 'loop' to drive the routing table (see
+        // team-runner.ts), and a loop needs something to go over. Anything else has no meaning here.
+        const { taskType } = config;
+        const loops = taskType === 'loop' && (config.inputFile !== undefined || config.loopOver !== undefined);
+        if (taskType !== undefined && taskType !== 'task' && taskType !== 'decision' && !loops) {
             notYetHonoured('Task', 'taskType');
         }
 

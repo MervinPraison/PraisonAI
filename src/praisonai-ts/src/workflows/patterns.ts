@@ -29,6 +29,7 @@
  */
 
 import type { StepResult, WorkflowContext, Task } from './index';
+import type { Task as TeamTask } from '../agent/types';
 import type { Loop } from './loop';
 import type { Repeat } from './repeat';
 
@@ -64,7 +65,7 @@ export interface AgentLikeStep {
 export interface IncludableWorkflow {
   name?: string;
   id?: string;
-  run(input: any, options?: { variables?: Record<string, any>; includeChain?: Set<unknown> }): Promise<{
+  run(input: any, options?: { variables?: Record<string, any>; includeChain?: Set<unknown>; signal?: AbortSignal }): Promise<{
     output: any;
     results: StepResult[];
     context: WorkflowContext;
@@ -78,6 +79,7 @@ export interface IncludableWorkflow {
  */
 export type FlowStep =
   | Task
+  | TeamTask
   | Loop
   | Repeat
   | If
@@ -159,28 +161,39 @@ export class Route {
  * Execute multiple steps concurrently and combine their outputs.
  *
  * Failure strategies (Python parity):
- * - `partial_ok` (default): keep going; failed branches contribute `null`
+ * - `partial_ok` (default): keep going; a failed branch is `null` in `parallel_outputs` and left out of the combined text
  * - `fail_fast`: stop scheduling new branches and throw on the first failure
  * - `fail_all`: wait for every branch, then throw if any failed
  *
- * Python: Parallel(steps, max_workers=None, on_failure="partial_ok")
+ * Python: Parallel(steps, max_workers=None, on_failure="partial_ok", timeout=None)
  */
 export class Parallel {
   readonly steps: FlowStep[];
   /** Cap on concurrent branches. `null` = min(DEFAULT_MAX_PARALLEL_WORKERS, steps.length). */
   readonly maxWorkers: number | null;
   readonly onFailure: ParallelOnFailure;
+  /** Milliseconds the whole block may take before it throws. `null` = no limit. (Python counts in seconds.) */
+  readonly timeout: number | null;
 
-  constructor(steps: FlowStep[], maxWorkers: number | null = null, onFailure: ParallelOnFailure = 'partial_ok') {
+  constructor(
+    steps: FlowStep[],
+    maxWorkers: number | null = null,
+    onFailure: ParallelOnFailure = 'partial_ok',
+    timeout: number | null = null
+  ) {
     if (!PARALLEL_ON_FAILURE_MODES.includes(onFailure)) {
       throw new Error(
         `Invalid onFailure='${onFailure}'. Must be one of ${JSON.stringify(PARALLEL_ON_FAILURE_MODES)}. ` +
         'See Parallel docstring for semantics.'
       );
     }
+    if (timeout !== null && !(timeout > 0)) {
+      throw new Error(`Invalid timeout=${timeout}. Must be a positive number of milliseconds, or null for no limit.`);
+    }
     this.steps = steps ?? [];
     this.maxWorkers = maxWorkers;
     this.onFailure = onFailure;
+    this.timeout = timeout;
   }
 }
 
@@ -282,9 +295,10 @@ export function routePattern(routes: Record<string, FlowStep[]>, defaultSteps: F
 export function parallelPattern(
   steps: FlowStep[],
   maxWorkers: number | null = null,
-  onFailure: ParallelOnFailure = 'partial_ok'
+  onFailure: ParallelOnFailure = 'partial_ok',
+  timeout: number | null = null
 ): Parallel {
-  return new Parallel(steps, maxWorkers, onFailure);
+  return new Parallel(steps, maxWorkers, onFailure, timeout);
 }
 
 /** Include another recipe or workflow as a step. Python: include(recipe=None, workflow=None, input=None) */

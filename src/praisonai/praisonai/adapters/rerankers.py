@@ -54,7 +54,7 @@ class LLMReranker:
         **kwargs
     ):
         self.llm = llm
-        self.model = model or "gpt-4o-mini"
+        self.model = model or "gpt-6-luna"
         self.batch_size = batch_size
         self._client = None
     
@@ -145,14 +145,15 @@ Relevance score (0-10):"""
                 response = client.chat(prompt)
             else:
                 # Use litellm for unified multi-provider support
+                import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
                 import litellm
+                from praisonai.capabilities._openai_params import prepare_chat_options
                 
-                # litellm handles model-specific quirks automatically
-                completion = litellm.completion(
+                completion = litellm.completion(**prepare_chat_options(dict(
                     model=self.model,
                     messages=[{"role": "user", "content": prompt}],
                     max_tokens=10
-                )
+                )))
                 response = completion.choices[0].message.content
             
             # Parse score

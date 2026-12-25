@@ -2,6 +2,10 @@
 Assistants Capabilities Module
 
 Provides OpenAI-style assistants functionality via LiteLLM.
+
+OpenAI shut its Assistants API down on 2026-08-26 and points to the Responses API
+instead (see ``responses_create``), so calls to ``custom_llm_provider="openai"``
+are refused. The functions stay for other endpoints that still serve the API.
 """
 
 from dataclasses import dataclass, field
@@ -40,7 +44,7 @@ def assistant_create(
     Create an assistant.
     
     Args:
-        model: Model to use for the assistant
+        model: Model (on Azure, deployment name) to use for the assistant
         name: Name of the assistant
         description: Description of the assistant
         instructions: System instructions for the assistant

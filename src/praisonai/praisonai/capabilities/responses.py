@@ -7,6 +7,8 @@ Provides response management functionality via LiteLLM.
 from dataclasses import dataclass, field
 from typing import Optional, Any, Dict, List
 
+from ._openai_params import prepare_chat_options, prepare_responses_options
+
 
 @dataclass
 class ResponseResult:
@@ -53,7 +55,7 @@ def responses_create(
         
     Example:
         >>> result = responses_create(
-        ...     model="gpt-4o-mini",
+        ...     model="gpt-6-luna",
         ...     input="What is 2+2?"
         ... )
         >>> print(result.output)
@@ -85,7 +87,7 @@ def responses_create(
     
     # Try to use responses API if available
     try:
-        response = litellm.responses(**call_kwargs)
+        response = litellm.responses(**prepare_responses_options(call_kwargs))
         
         output = None
         if hasattr(response, 'output'):
@@ -119,7 +121,7 @@ def responses_create(
         if instructions:
             messages.insert(0, {"role": "system", "content": instructions})
         
-        response = litellm.completion(
+        response = litellm.completion(**prepare_chat_options(dict(
             model=model,
             messages=messages,
             temperature=temperature,
@@ -128,7 +130,7 @@ def responses_create(
             api_key=api_key,
             api_base=api_base,
             **kwargs
-        )
+        )))
         
         output = [{
             'type': 'message',
@@ -198,7 +200,7 @@ async def aresponses_create(
         call_kwargs['metadata'] = metadata
     
     try:
-        response = await litellm.aresponses(**call_kwargs)
+        response = await litellm.aresponses(**prepare_responses_options(call_kwargs))
         
         output = None
         if hasattr(response, 'output'):
@@ -231,7 +233,7 @@ async def aresponses_create(
         if instructions:
             messages.insert(0, {"role": "system", "content": instructions})
         
-        response = await litellm.acompletion(
+        response = await litellm.acompletion(**prepare_chat_options(dict(
             model=model,
             messages=messages,
             temperature=temperature,
@@ -240,7 +242,7 @@ async def aresponses_create(
             api_key=api_key,
             api_base=api_base,
             **kwargs
-        )
+        )))
         
         output = [{
             'type': 'message',

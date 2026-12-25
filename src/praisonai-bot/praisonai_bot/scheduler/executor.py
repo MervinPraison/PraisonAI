@@ -736,7 +736,7 @@ class ScheduledAgentExecutor:
             )
         elif delivery and self._can_deliver(delivery):
             try:
-                delivered = await self._dispatch_delivery(delivery, result_str)
+                delivered = await self._dispatch_delivery(delivery, result_str, job=job)
                 if delivered:
                     logger.info(
                         "Delivered job '%s' result to %s:%s",
@@ -962,7 +962,7 @@ class ScheduledAgentExecutor:
         delivery = getattr(job, "delivery", None)
         if succeeded and text and not silent and delivery and self._can_deliver(delivery):
             try:
-                delivered = await self._dispatch_delivery(delivery, text, authored_by="external")
+                delivered = await self._dispatch_delivery(delivery, text, authored_by="external", job=job)
                 if delivered:
                     logger.info(
                         "Delivered backend job '%s' output to %s:%s",
@@ -1071,7 +1071,7 @@ class ScheduledAgentExecutor:
         delivery = getattr(job, "delivery", None)
         if text and delivery and self._can_deliver(delivery):
             try:
-                delivered = await self._dispatch_delivery(delivery, text, authored_by="external")
+                delivered = await self._dispatch_delivery(delivery, text, authored_by="external", job=job)
                 if delivered:
                     logger.info(
                         "Delivered command job '%s' output to %s:%s",
@@ -1731,6 +1731,7 @@ class ScheduledAgentExecutor:
 
     async def _dispatch_delivery(
         self, delivery: "DeliveryTarget", text: str, authored_by: str = "agent",
+        *, job: Optional["ScheduleJob"] = None,
     ) -> bool:
         """Deliver ``text`` to ``delivery``, preferring the live adapter.
 
@@ -1752,24 +1753,41 @@ class ScheduledAgentExecutor:
         ``authored_by`` (#5928) is ``"external"`` for non-agent text (command
         stdout, backend output, system notices) so a session-seeding handler
         mirrors it honestly; it is only forwarded to handlers that accept it.
+        So is ``run_key``, which names the run that produced a job's result.
+
+        ``job`` is given for a job's result, not for notices. If this process
+        cannot send the result itself, a running gateway that has the channel
+        is asked to send it (see :mod:`._handoff`).
         """
+        if job is not None:
+            from ._handoff import hand_over, handed_over_before, run_key
+
+            if await handed_over_before(job):
+                return True
         if self._deliver is not None:
             kwargs = {}
             if authored_by != "agent":
+                kwargs["authored_by"] = authored_by
+            if job is not None and run_key(job):
+                kwargs["run_key"] = run_key(job)
+            if kwargs:
                 try:
-                    if "authored_by" in inspect.signature(self._deliver).parameters:
-                        kwargs["authored_by"] = authored_by
+                    accepted = inspect.signature(self._deliver).parameters
                 except (TypeError, ValueError):  # pragma: no cover - builtins
-                    pass
+                    accepted = ()
+                kwargs = {name: value for name, value in kwargs.items() if name in accepted}
             result = self._deliver(delivery, text, **kwargs)
             if inspect.isawaitable(result):
                 result = await result
             return result is not False
-        from ._standalone_sender import resolve_standalone_sender
+        from ._standalone_sender import can_send_directly, resolve_standalone_sender
 
-        sender = resolve_standalone_sender(
-            getattr(delivery, "channel", ""), account=getattr(delivery, "account", None),
-        )
+        channel = getattr(delivery, "channel", "")
+        account = getattr(delivery, "account", None)
+        if (job is not None and not can_send_directly(channel, account=account)
+                and await hand_over(delivery, text, job)):
+            return True
+        sender = resolve_standalone_sender(channel, account=account)
         if sender is None:
             raise RuntimeError(
                 "no live adapter and no standalone sender for channel "

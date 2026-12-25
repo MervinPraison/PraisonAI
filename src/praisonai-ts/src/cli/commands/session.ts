@@ -28,7 +28,7 @@ export async function execute(args: string[], options: SessionOptions): Promise<
         await listSessions(store, outputFormat, place);
         break;
       case 'create':
-        await createSession(store, actionArgs, outputFormat, place);
+        await createSession(store, actionArgs, outputFormat, place, options.db);
         break;
       case 'get':
         await getSession(store, actionArgs, outputFormat);
@@ -77,7 +77,7 @@ async function listSessions(store: CliStore, outputFormat: string, place: string
   }
 }
 
-async function createSession(store: CliStore, args: string[], outputFormat: string, place: string): Promise<void> {
+async function createSession(store: CliStore, args: string[], outputFormat: string, place: string, db?: string): Promise<void> {
   const sessionId = args[0] || `session_${randomUUID()}`;
   if (await store.getSession(sessionId)) {
     await exitWithError(outputFormat, `Session already exists: ${sessionId}`);
@@ -93,7 +93,7 @@ async function createSession(store: CliStore, args: string[], outputFormat: stri
     }));
   } else {
     await pretty.success(`Session created: ${sessionId}`);
-    await pretty.dim(`Saved in ${place}. Use it with: praisonai-ts chat "..." --session ${sessionId}`);
+    await pretty.dim(`Saved in ${place}. Use it with: praisonai-ts chat "..." --session ${sessionId}${db ? ` --db ${place}` : ''}`);
   }
 }
 

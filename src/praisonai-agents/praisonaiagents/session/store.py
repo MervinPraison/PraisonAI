@@ -1629,6 +1629,32 @@ class DefaultSessionStore:
         self._mirror_append(session_id, [message])
         return True
 
+    def _append_messages(
+        self, session_id: str, messages: List[Dict[str, Any]], metadata: Dict[str, Any]
+    ) -> bool:
+        """Append message dicts and merge run stats in one write; False if nothing was written."""
+        now = time.time()
+        rows = [
+            SessionMessage(
+                role=message["role"],
+                content=message.get("content") or "",
+                # Spill recovery and the mirror tell rows apart by timestamp.
+                timestamp=now + index * 1e-6,
+                tool_calls=message.get("tool_calls"),
+                tool_call_id=message.get("tool_call_id"),
+            )
+            for index, message in enumerate(messages)
+        ]
+
+        def _apply(session: SessionData) -> None:
+            session.messages.extend(rows)
+            self._merge_metadata(session, metadata)
+
+        if not self._modify_session_locked(session_id, _apply, error_label="add messages to session"):
+            return False
+        self._mirror_append(session_id, rows)
+        return True
+
     def _mirror_append(
         self, session_id: str, messages: List["SessionMessage"]
     ) -> None:
@@ -2137,17 +2163,19 @@ class DefaultSessionStore:
         if not fields:
             return True
 
-        def _apply(session: SessionData) -> None:
-            for key, value in fields.items():
-                if value is None:
-                    continue
-                session.metadata[key] = value
-                if key in ("agent_id", "agent_name", "user_id"):
-                    setattr(session, key, value)
-
         return self._modify_session_locked(
-            session_id, _apply, error_label="update session metadata"
+            session_id, lambda session: self._merge_metadata(session, fields),
+            error_label="update session metadata",
         )
+
+    @staticmethod
+    def _merge_metadata(session: SessionData, fields: Dict[str, Any]) -> None:
+        for key, value in fields.items():
+            if value is None:
+                continue
+            session.metadata[key] = value
+            if key in ("agent_id", "agent_name", "user_id"):
+                setattr(session, key, value)
 
     def merge_session_metadata_map(
         self, session_id: str, key: str, updates: Dict[str, Any],

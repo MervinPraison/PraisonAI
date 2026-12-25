@@ -24,11 +24,15 @@ import { getEnv } from './openaiClientOptions';
 // the AI SDK itself: backend.ts defers `import('ai')` until the first call.
 import { createAISDKBackend, getCustomProvider, resolveProviderAlias } from './providers/ai-sdk';
 import { getInstallHint, parseModelString as parseAISDKModelString } from './providers/ai-sdk/provider-map';
-import type { AISDKBackendConfig } from './providers/ai-sdk';
+import type { AISDKBackendConfig, AttributionContext } from './providers/ai-sdk';
+import { fetchWithAttribution } from './attribution';
 import { createProvider, hasProvider, OpenAIProvider } from './providers';
 import { importAISDK } from './providers/ai-sdk/import-ai';
 import { isLocalServerProvider, resolveLocalServer } from './local-server';
 import { resolveDefaultModel } from './default-model';
+import { parseModelString } from './model-string';
+
+export { parseModelString };
 
 export type BackendSource = 'ai-sdk' | 'native' | 'custom' | 'legacy';
 
@@ -45,12 +49,8 @@ export interface ResolveBackendOptions {
   backend?: 'ai-sdk' | 'native' | 'auto';
   /** Provider configuration (API keys, timeouts, etc.) */
   config?: ProviderConfig;
-  /** Attribution context for multi-agent tracing */
-  attribution?: {
-    agentId?: string;
-    runId?: string;
-    sessionId?: string;
-  };
+  /** Ids to send with each request, as `X-Agent-Id`, `X-Run-Id`, `X-Session-Id` and so on. Without it none are sent. */
+  attribution?: AttributionContext;
 }
 
 // Cached availability check
@@ -103,30 +103,6 @@ export function getPreferredBackend(): 'ai-sdk' | 'native' | 'auto' {
 }
 
 /**
- * Parse model string into provider and model ID
- */
-export function parseModelString(model: string): { providerId: string; modelId: string } {
-  if (model.includes('/')) {
-    const [providerId, ...rest] = model.split('/');
-    return { providerId: providerId.toLowerCase(), modelId: rest.join('/') };
-  }
-  
-  // Default to OpenAI for common model prefixes
-  if (model.startsWith('gpt-') || model.startsWith('o1') || model.startsWith('o3')) {
-    return { providerId: 'openai', modelId: model };
-  }
-  if (model.startsWith('claude-')) {
-    return { providerId: 'anthropic', modelId: model };
-  }
-  if (model.startsWith('gemini-')) {
-    return { providerId: 'google', modelId: model };
-  }
-  
-  // Default to OpenAI
-  return { providerId: 'openai', modelId: model };
-}
-
-/**
  * AI SDK backend config from a resolve call. The backend keys credentials by
  * provider id (config.providers[id]) while ProviderConfig is flat, so map the
  * flat values onto the provider the backend itself will pick for this model.
@@ -149,6 +125,11 @@ function toAISDKConfig(modelString: string, options: ResolveBackendOptions): AIS
       : undefined,
     attribution: options.attribution,
   };
+}
+
+/** Provider config for a client of our own; its requests all go through `fetch`. */
+function toOwnConfig({ config, attribution }: ResolveBackendOptions): ProviderConfig | undefined {
+  return attribution ? { ...config, fetch: fetchWithAttribution(config?.fetch, () => attribution) } : config;
 }
 
 /**
@@ -195,11 +176,11 @@ export async function resolveBackend(
   modelString: string,
   options: ResolveBackendOptions = {}
 ): Promise<BackendResolutionResult> {
-  const { providerId, modelId } = parseModelString(modelString);
+  const { providerId, modelId } = parseModelString(modelString, options.config?.baseUrl);
   const preferredBackend = options.backend || getPreferredBackend();
   const warnings: string[] = [];
 
-  const local = preferredBackend === 'ai-sdk' ? undefined : createLocalProvider(providerId, modelId, options.config);
+  const local = preferredBackend === 'ai-sdk' ? undefined : createLocalProvider(providerId, modelId, toOwnConfig(options));
   if (local) {
     return { provider: local, source: 'native', providerId, modelId };
   }
@@ -240,7 +221,7 @@ export async function resolveBackend(
   
   // Try native provider registry
   try {
-    const provider = createProvider(modelString, options.config);
+    const provider = createProvider(modelString, toOwnConfig(options));
     
     return {
       provider,
@@ -270,10 +251,10 @@ export function resolveBackendSync(
   modelString: string,
   options: ResolveBackendOptions = {}
 ): BackendResolutionResult {
-  const { providerId, modelId } = parseModelString(modelString);
+  const { providerId, modelId } = parseModelString(modelString, options.config?.baseUrl);
   const preferredBackend = options.backend || getPreferredBackend();
 
-  const local = preferredBackend === 'ai-sdk' ? undefined : createLocalProvider(providerId, modelId, options.config);
+  const local = preferredBackend === 'ai-sdk' ? undefined : createLocalProvider(providerId, modelId, toOwnConfig(options));
   if (local) {
     return { provider: local, source: 'native', providerId, modelId };
   }
@@ -295,7 +276,7 @@ export function resolveBackendSync(
   }
   
   // Use native provider
-  const provider = createProvider(modelString, options.config);
+  const provider = createProvider(modelString, toOwnConfig(options));
   
   return {
     provider,

@@ -120,6 +120,63 @@ def test_config_validator_defaults_to_shared_resolver(tmp_path, monkeypatch):
     assert ConfigValidator(tool_resolver=explicit).tool_resolver is explicit
 
 
+@pytest.mark.parametrize("has_file,allowed,hinted", [
+    (True, None, True), (True, "true", False), (False, None, False)])
+def test_unknown_tool_error_names_the_switch_for_a_skipped_tools_py(tmp_path, monkeypatch, has_file, allowed, hinted):
+    from praisonai.config.validator import ConfigValidator
+    from praisonai.tool_resolver import ToolResolver
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_ALLOW_LOCAL_TOOLS", allowed or "false")
+    if has_file:
+        (tmp_path / "tools.py").write_text("def other(): pass\n")
+    result = ConfigValidator(ToolResolver()).validate_yaml_string(
+        "roles:\n  a: {role: r, goal: g, backstory: b, tools: [zz_local_only]}\n")
+    error, = [e for e in result.errors if "Unknown tool 'zz_local_only'" in e]
+    assert ("PRAISONAI_ALLOW_LOCAL_TOOLS=true in the environment" in error) is hinted
+
+
+_ONE_UNKNOWN_TOOL = "roles:\n  a: {role: r, goal: g, backstory: b, tools: [zz_local_only]}\n"
+
+
+def test_unknown_tool_error_for_a_tools_py_outside_the_working_directory(tmp_path, monkeypatch):
+    """Local tools load from the working directory only, so the switch alone would not help."""
+    from praisonai.config.validator import ConfigValidator
+    from praisonai.tool_resolver import ToolResolver
+
+    (tmp_path / "work").mkdir()
+    monkeypatch.chdir(tmp_path / "work")
+    monkeypatch.delenv("PRAISONAI_ALLOW_LOCAL_TOOLS", raising=False)
+    tools_py = tmp_path / "tools.py"
+    tools_py.write_text("def other(): pass\n")
+    result = ConfigValidator(ToolResolver(str(tools_py))).validate_yaml_string(_ONE_UNKNOWN_TOOL)
+    error, = [e for e in result.errors if "Unknown tool 'zz_local_only'" in e]
+    assert f"{tools_py.resolve()} was not loaded: it is outside the working directory" in error
+    assert "PRAISONAI_ALLOW_LOCAL_TOOLS" not in error
+
+
+def test_validation_continues_when_tools_py_cannot_be_checked(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from praisonai.config.validator import ConfigValidator
+    from praisonai.tool_resolver import ToolResolver
+
+    is_file = Path.is_file
+
+    def denied(self, *args, **kwargs):
+        if self.name == "tools.py":
+            raise PermissionError(13, "Permission denied", str(self))
+        return is_file(self, *args, **kwargs)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PRAISONAI_ALLOW_LOCAL_TOOLS", raising=False)
+    monkeypatch.setattr(Path, "is_file", denied)
+    validator = ConfigValidator(ToolResolver())
+    assert validator.validate_yaml_string("roles:\n  a: {role: r, goal: g, backstory: b}\n").valid
+    error, = validator.validate_yaml_string(_ONE_UNKNOWN_TOOL).errors
+    assert "Unknown tool 'zz_local_only'" in error and "was not loaded" not in error
+
+
 def test_yaml_runner_accepts_tool_alias(tmp_path, monkeypatch):
     import yaml
 

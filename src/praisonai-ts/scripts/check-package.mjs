@@ -35,14 +35,23 @@ function sizeOf(path) {
     .reduce((sum, entry) => sum + sizeOf(join(path, entry.name)), 0);
 }
 
-/** Gzipped size of an app that uses only `Agent`. Packages that are not installed stay out, as they do for a user. */
-async function bundleSize(from) {
+/**
+ * Gzipped size of an app that uses only `Agent`. Packages that are not installed stay out, as they do for a user.
+ *
+ * `start` counts what a web page loads before the first turn when its bundler splits the code: everything but
+ * what an `import()` brings in. Those imports are left out here instead of using esbuild's own `splitting`,
+ * which keeps every file that any other part of the package could load, and so counts code nobody downloads at
+ * the start. Rolldown splits as a user's bundler does and agrees to 3% on the code; the many small files it
+ * writes add about 10% when each is compressed by itself.
+ */
+async function bundleSize(from, { start = false } = {}) {
   const result = await build({
     stdin: { contents: `export { Agent } from '${from}';`, resolveDir: app },
     bundle: true, minify: true, write: false, platform: 'node', format: 'esm', logLevel: 'error',
     plugins: [{
       name: 'leave-out-missing-packages',
       setup({ onResolve, resolve: find }) {
+        onResolve({ filter: /.*/ }, ({ path, kind }) => (start && kind === 'dynamic-import' ? { path, external: true } : undefined));
         onResolve({ filter: /^[^./]/ }, async ({ path, pluginData, ...from }) => {
           if (pluginData === 'checked') return undefined;
           const found = await find(path, { ...from, pluginData: 'checked' });
@@ -74,6 +83,7 @@ try {
     'installed packages': Object.keys(lock.packages).length,
     'files loaded by import': Number(run(process.execPath, ['count-modules.mjs', 'import'])),
     'files loaded by require': Number(run(process.execPath, ['count-modules.mjs', 'require'])),
+    'start of praisonai, gzip kB': kB(await bundleSize('praisonai', { start: true })),
     'bundle of praisonai, gzip kB': kB(await bundleSize('praisonai')),
     'bundle of praisonai/mobile, gzip kB': kB(await bundleSize('praisonai/mobile')),
   };
@@ -81,7 +91,7 @@ try {
   if (process.argv.includes('--write')) {
     // Other people's packages grow between our releases, so the installed size gets more room.
     const limits = Object.fromEntries(Object.entries(measured).map(([name, value]) =>
-      [name, Math.ceil(value * (name.startsWith('install') ? 1.15 : 1.05))]));
+      [name, Math.ceil(value * (name.startsWith('install') ? 1.15 : 1.03))]));
     writeFileSync(limitsFile, `${JSON.stringify(limits, null, 2)}\n`);
   }
   const limits = JSON.parse(readFileSync(limitsFile, 'utf8'));

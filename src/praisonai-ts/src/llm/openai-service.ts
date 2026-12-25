@@ -3,8 +3,8 @@ import { Logger } from '../utils/logger';
 import { logErrorOnce } from '../utils/log-once';
 import { setHidden } from '../utils/hidden';
 import { checkModelRequest } from '../model-harness/guard';
-import { cancelledOr, readUntilFinished, tokenLimitError } from './answer-outcome';
-import { OpenAIFetchClient, type ChatClient } from './openai-fetch';
+import { cancelledOr, readUntilFinished, refusedError, spokenText, tokenLimitError } from './answer-outcome';
+import { OpenAIFetchClient, type ChatClient, type OpenAIApi } from './openai-fetch';
 import { createChat } from './chat-request';
 import { activeTracer } from '../trace/active';
 import { ToolCallCollector } from './tool-call-collector';
@@ -29,6 +29,8 @@ export interface LLMResponse {
     }>;
     /** The provider's finish reason. `length` means `content` was cut at the token limit. */
     finishReason?: string;
+    /** The tokens of this call, when the server reports them. */
+    usage?: unknown;
 }
 
 // Using OpenAI's types for compatibility
@@ -114,6 +116,8 @@ export type ResponseFormat =
 export interface OpenAIServiceOptions {
     apiKey?: string;
     baseURL?: string;
+    /** The API to use: see `LLMConfig.api`. */
+    api?: OpenAIApi;
     fetch?: typeof fetch;
     dangerouslyAllowBrowser?: boolean;
     /** Tries after a failed one (default 2); 0 when the caller retries. */
@@ -142,15 +146,12 @@ function bareOpenAIModel(model: string): string {
 }
 
 /**
- * How current OpenAI models accept function tools on Chat Completions.
- *
- * - `effort-none`: only with `reasoning_effort: "none"`.
- * - `responses-only`: not at all; the model needs the Responses API.
+ * OpenAI models that take tools on Chat Completions only with
+ * `reasoning_effort: "none"`. The later ones do not take them there at all: see
+ * `toolsNeedResponses`.
  *
  * Checked 24 December 2026 against:
- * - https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra
- *   (the GPT-6 rules), and https://developers.openai.com/api/docs/models/<id>
- *   for the efforts each model takes.
+ * - https://developers.openai.com/api/docs/models/<id>
  * - https://developers.openai.com/api/docs/guides/migrate-to-responses
  *   ("Starting with GPT-5.4, Chat Completions does not support tool calling
  *   with `reasoning_effort` values other than `none`.")
@@ -158,40 +159,11 @@ function bareOpenAIModel(model: string): string {
  *   ("Tool calling with reasoning models": what each model does when the effort
  *   is not sent).
  *
- * gpt-6.2-sol, gpt-6.2-astra and gpt-6.3-astra are `responses-only` because
- * they do not take `none`. GPT-5.4 to 5.6 are left out: with no effort sent,
- * GPT-5.4 defaults to `none`, and GPT-5.6 takes the tools and still reasons,
- * which `none` would switch off. Should a server refuse them, `createChat`
- * sends the request again with `none`.
+ * GPT-5.4 to 5.6 are left out: with no effort sent, GPT-5.4 defaults to `none`,
+ * and GPT-5.6 takes the tools and still reasons, which `none` would switch off.
+ * Should a server refuse them, `createChat` sends the request again with `none`.
  */
-const OPENAI_CHAT_TOOL_RULES: Readonly<Record<string, 'effort-none' | 'responses-only'>> = {
-    'gpt-6-sol': 'effort-none',
-    'gpt-6-luna': 'effort-none',
-    'gpt-6-astra': 'responses-only',
-    'gpt-6.1-sol': 'responses-only',
-    'gpt-6.1-terra': 'responses-only',
-    'gpt-6.2-sol': 'responses-only',
-    'gpt-6.2-astra': 'responses-only',
-    'gpt-6.3-astra': 'responses-only',
-};
-
-function chatToolRule(model: string): 'effort-none' | 'responses-only' | undefined {
-    const name = bareOpenAIModel(model).toLowerCase().replace(/-\d{4}-\d{2}-\d{2}$/, '');
-    return Object.prototype.hasOwnProperty.call(OPENAI_CHAT_TOOL_RULES, name) ? OPENAI_CHAT_TOOL_RULES[name] : undefined;
-}
-
-/**
- * Reject a tool request that OpenAI's Chat Completions API cannot serve, with
- * a message that says what to do. Other base URLs are left alone: a gateway
- * may translate the request to the Responses API itself.
- */
-export function assertChatToolsSupported(model: string, baseURL: string | undefined): void {
-    if (chatToolRule(model) !== 'responses-only' || !isOpenAIHost(baseURL)) return;
-    throw new Error(
-        `OpenAI model '${model}' supports tools only through the Responses API, which this SDK does not use yet. ` +
-        `Use a model that supports tools on Chat Completions, such as gpt-6-luna or gpt-6-sol, or remove the tools.`
-    );
-}
+const TOOLS_WITHOUT_REASONING_RE = /^gpt-6-(?:sol|luna)(?:-\d{4}-\d{2}-\d{2})?$/i;
 
 export function openaiSamplingParams(
     model: string,
@@ -219,7 +191,7 @@ export function openaiSamplingParams(
     if (REASONING_FAMILY_RE.test(bare)) {
         // A gateway may serve the model through the Responses API, where it can
         // reason and use tools. One that cannot gets "none" from createChat.
-        return hasTools && chatToolRule(bare) === 'effort-none' && (!baseURL || isOpenAIHost(baseURL))
+        return hasTools && TOOLS_WITHOUT_REASONING_RE.test(bare) && (!baseURL || isOpenAIHost(baseURL))
             ? { reasoning_effort: 'none' as ChatCompletionReasoningEffort }
             : {};
     }
@@ -319,23 +291,24 @@ export class OpenAIService {
     }
 
     // Lazy initialization of client
-    private async getClient(hasTools = false): Promise<ChatClient> {
+    private async getClient(): Promise<ChatClient> {
         checkModelRequest(this.model);
         if (!this.client) {
-            const { baseURL, fetch, dangerouslyAllowBrowser } = this.options;
+            const { baseURL, api, fetch, dangerouslyAllowBrowser } = this.options;
             const apiKey = resolveOpenAIApiKey(this.options.apiKey, baseURL || undefined);
             if (apiKey === undefined) throw new Error('OPENAI_API_KEY not found in environment variables. Set it, or pass `apiKey`.');
             this.client = new OpenAIFetchClient(buildOpenAIClientOptions(
-                { apiKey, baseURL: baseURL || undefined },
+                { apiKey, baseURL: baseURL || undefined, api },
                 { fetch, dangerouslyAllowBrowser }
             ));
         }
-        if (hasTools) assertChatToolsSupported(this.model, this.client.baseURL);
         return this.client;
     }
 
-    private reportUsage(usage: unknown): void {
-        if (usage && this.options.onUsage) this.options.onUsage(usage);
+    private reportUsage(usage: unknown, onUsage?: (usage: unknown) => void): void {
+        if (!usage) return;
+        onUsage?.(usage);
+        this.options.onUsage?.(usage);
     }
 
     private reportFinish(finishReason: string | null | undefined, onFinish = this.options.onFinish): void {
@@ -349,7 +322,8 @@ export class OpenAIService {
         stream: AsyncIterable<any>,
         onChoice: (choice: any) => void,
         signal?: AbortSignal,
-        onFinish?: (finishReason: string) => void
+        onFinish?: (finishReason: string) => void,
+        onUsage?: (usage: unknown) => void
     ): Promise<void> {
         // A server may repeat the usage as it grows: the last one is the call's.
         let usage: unknown;
@@ -358,8 +332,8 @@ export class OpenAIService {
             const choice = chunk.choices?.[0];
             if (choice?.finish_reason) this.reportFinish(choice.finish_reason, onFinish);
             if (choice) onChoice(choice);
-            return { text: choice?.delta?.content, finished: choice?.finish_reason };
-        }, signal, () => this.reportUsage(usage));
+            return { text: spokenText(choice?.delta), finished: choice?.finish_reason };
+        }, signal, () => this.reportUsage(usage, onUsage));
     }
 
     private uncountedWarned = false;
@@ -380,7 +354,7 @@ export class OpenAIService {
         temperature?: number;
         reasoning_effort?: ChatCompletionReasoningEffort;
     } {
-        return openaiSamplingParams(this.model, temperature, hasTools, false, this.client?.baseURL);
+        return openaiSamplingParams(this.model, temperature, hasTools && this.options.api !== 'responses', false, this.client?.baseURL);
     }
 
     async generateText(
@@ -408,7 +382,7 @@ export class OpenAIService {
             // Convert tools to OpenAI format if provided
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
             
-            const completion = await this.getClient(Boolean(openAITools?.length)).then(client =>
+            const completion = await this.getClient().then(client =>
                 createChat(client, {
                     model: this.model,
                     ...this.samplingParams(temperature, Boolean(openAITools?.length)),
@@ -434,9 +408,10 @@ export class OpenAIService {
                 return 'The model wants to use tools. Please use generateChat or chatCompletion instead.';
             }
             
-            const response = message.content;
+            const response = spokenText(message);
             if (!response) {
                 if (finishReason === 'length') throw tokenLimitError();
+                if (finishReason === 'content_filter') throw refusedError();
                 throw new Error('No content in response from OpenAI');
             }
 
@@ -468,7 +443,7 @@ export class OpenAIService {
             // Convert tools to OpenAI format if provided
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
             
-            const completion = await this.getClient(Boolean(openAITools?.length)).then(client =>
+            const completion = await this.getClient().then(client =>
                 createChat(client, {
                     model: this.model,
                     ...this.samplingParams(temperature, Boolean(openAITools?.length)),
@@ -489,9 +464,10 @@ export class OpenAIService {
 
             await Logger.stopSpinner(true);
             const result: LLMResponse = {
-                content: response.content || '',
+                content: spokenText(response),
                 role: response.role,
-                ...(finishReason ? { finishReason } : {})
+                ...(finishReason ? { finishReason } : {}),
+                ...(completion.usage ? { usage: completion.usage } : {})
             };
             
             // Add tool calls if they exist
@@ -537,7 +513,7 @@ export class OpenAIService {
             // Convert tools to OpenAI format if provided
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
             
-            const client = await this.getClient(Boolean(openAITools?.length));
+            const client = await this.getClient();
             const requestParams = {
                 model: this.model,
                 ...this.samplingParams(temperature, Boolean(openAITools?.length)),
@@ -554,7 +530,7 @@ export class OpenAIService {
                 const completion = await createChat(client, { ...requestParams, stream: false }, { signal, maxRetries: this.options.maxRetries });
                 this.reportFinish(completion.choices[0]?.finish_reason);
                 const msg = completion.choices[0]?.message;
-                if (msg?.content) onToken(msg.content);
+                if (spokenText(msg)) onToken(spokenText(msg));
                 if (msg?.tool_calls && onToolCall) {
                     for (const tc of msg.tool_calls) onToolCall(tc);
                 }
@@ -566,8 +542,8 @@ export class OpenAIService {
             
             await this.readStream(stream, ({ delta }) => {
                 // Handle content tokens
-                if (delta?.content) {
-                    const token = delta.content;
+                const token = spokenText(delta);
+                if (token) {
                     fullResponse += token;
                     onToken(token);
                 }
@@ -614,7 +590,8 @@ export class OpenAIService {
         temperature: number = 0.7,
         onToken: (token: string) => void,
         signal?: AbortSignal,
-        onFinish?: (finishReason: string) => void
+        onFinish?: (finishReason: string) => void,
+        onUsage?: (usage: unknown) => void
     ): Promise<string> {
         await Logger.debug('Starting chat stream with messages...', {
             model: this.model,
@@ -637,10 +614,10 @@ export class OpenAIService {
                 if (!isUnverifiedStreamError(streamError)) throw streamError;
                 await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
                 const completion = await createChat(client, { ...requestParams, stream: false }, { signal, maxRetries: this.options.maxRetries });
-                this.reportUsage(completion.usage);
+                this.reportUsage(completion.usage, onUsage);
                 const finishReason = completion.choices[0]?.finish_reason;
                 this.reportFinish(finishReason, onFinish);
-                const content = completion.choices[0]?.message?.content || '';
+                const content = spokenText(completion.choices[0]?.message);
                 if (content) onToken(content);
                 else if (finishReason === 'length') throw tokenLimitError();
                 return content;
@@ -651,12 +628,12 @@ export class OpenAIService {
 
             await this.readStream(stream, ({ delta, finish_reason }) => {
                 finishReason = finish_reason ?? finishReason;
-                if (delta?.content) {
-                    const token = delta.content;
+                const token = spokenText(delta);
+                if (token) {
                     fullResponse += token;
                     onToken(token);
                 }
-            }, signal, onFinish);
+            }, signal, onFinish, onUsage);
 
             if (!fullResponse && finishReason === 'length') throw tokenLimitError();
 
@@ -696,7 +673,7 @@ export class OpenAIService {
             const openAIMessages = messages.map(convertToOpenAIMessage);
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
 
-            const client = await this.getClient(Boolean(openAITools?.length));
+            const client = await this.getClient();
             const requestParams = {
                 model: this.model,
                 ...this.samplingParams(temperature, Boolean(openAITools?.length)),
@@ -716,18 +693,20 @@ export class OpenAIService {
                 const finishReason = completion.choices[0]?.finish_reason;
                 this.reportFinish(finishReason);
                 const msg = completion.choices[0]?.message;
-                const content = msg?.content || '';
+                const content = spokenText(msg);
                 if (content && onToken) onToken(content);
                 return {
                     content,
                     role: msg?.role || 'assistant',
                     ...(finishReason ? { finishReason } : {}),
+                    ...(completion.usage ? { usage: completion.usage } : {}),
                     ...(msg?.tool_calls && msg.tool_calls.length > 0 ? { tool_calls: msg.tool_calls } : {})
                 };
             }
 
             let fullResponse = '';
             let finishReason: string | undefined;
+            let usage: unknown;
             const toolCalls = new ToolCallCollector();
 
             await this.readStream(stream, ({ delta, finish_reason }) => {
@@ -735,19 +714,20 @@ export class OpenAIService {
                 if (!delta) return;
 
                 // Stream text deltas as they arrive.
-                if (delta.content) {
-                    const token = delta.content;
+                const token = spokenText(delta);
+                if (token) {
                     fullResponse += token;
                     if (onToken) onToken(token);
                 }
 
                 for (const piece of delta.tool_calls ?? []) toolCalls.add(piece);
-            }, signal);
+            }, signal, undefined, (used) => { usage = used; });
 
             const result: LLMResponse = {
                 content: fullResponse,
                 role: 'assistant',
-                ...(finishReason ? { finishReason } : {})
+                ...(finishReason ? { finishReason } : {}),
+                ...(usage ? { usage } : {})
             };
             const collected = toolCalls.list();
             if (collected.length > 0) {
@@ -779,7 +759,7 @@ export class OpenAIService {
             // Convert tools to OpenAI format if provided
             const openAITools = tools ? tools.map(convertToOpenAITool) : undefined;
             
-            const completion = await this.getClient(Boolean(openAITools?.length)).then(client =>
+            const completion = await this.getClient().then(client =>
                 createChat(client, {
                     model: this.model,
                     ...this.samplingParams(temperature, Boolean(openAITools?.length)),
@@ -798,7 +778,7 @@ export class OpenAIService {
             this.reportFinish(finishReason);
             const message = completion.choices[0].message;
             const response: LLMResponse = {
-                content: message.content || '',
+                content: spokenText(message),
                 role: message.role,
                 ...(finishReason ? { finishReason } : {})
             };

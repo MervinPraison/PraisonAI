@@ -33,13 +33,13 @@ def set_span_attr(span, key, value):
 researcher = Agent(
     name="Researcher",
     instructions="You research topics and provide detailed information.",
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
 )
 
 writer = Agent(
     name="Writer", 
     instructions="You write clear, engaging content based on research.",
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
 )
 
 # Trace the multi-agent workflow

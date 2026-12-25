@@ -13,10 +13,14 @@ import * as pretty from '../output/pretty';
 import { ERROR_CODES } from '../output/errors';
 import { printCommandHelp } from '../output/help';
 import { FALLBACK_DEFAULT_MODEL } from '../../llm/default-model';
+import { nameAModel, whyNoChat } from '../runtime/provider-check';
 import { nodeRequire } from '../../utils/node-require';
+import { resolveConfig } from '../config/resolve';
 
 export interface LLMOptions {
   verbose?: boolean;
+  config?: string;
+  profile?: string;
   output?: 'json' | 'text' | 'pretty';
   json?: boolean;
   model?: string;
@@ -37,6 +41,18 @@ const LLM_EXIT_CODES = {
   NETWORK_ERROR: 5,
   TIMEOUT: 6,
 } as const;
+
+/** Common models per provider (not exhaustive) */
+const COMMON_MODELS: Record<string, string[]> = {
+  openai: ['gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-terra'],
+  anthropic: ['claude-sonnet-5-5', 'claude-haiku-4-5-20251001', 'claude-opus-5-5'],
+  google: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
+  groq: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
+  mistral: ['mistral-large-latest', 'mistral-small-latest', 'codestral-latest'],
+  cohere: ['command-a-03-2025', 'command-r-plus-08-2024', 'command-r-08-2024'],
+  deepseek: ['deepseek-flash', 'deepseek-v4-pro'],
+  xai: ['grok-4.7', 'grok-4.6'],
+};
 
 export async function execute(args: string[], options: LLMOptions): Promise<void> {
   const subcommand = args[0] || 'providers';
@@ -173,7 +189,8 @@ async function testCommand(args: string[], options: LLMOptions, outputFormat: st
       createAISDKBackend,
       validateProviderApiKey,
       getMissingApiKeyMessage,
-      isProviderSupported
+      isProviderSupported,
+      resolveProviderAlias
     } = await import('../../llm/providers/ai-sdk');
 
     // Check if provider is supported
@@ -186,6 +203,15 @@ async function testCommand(args: string[], options: LLMOptions, outputFormat: st
       process.exit(LLM_EXIT_CODES.PROVIDER_NOT_FOUND);
       return;
     }
+
+    const refuse = async (code: string, message: string): Promise<never> => {
+      if (outputFormat === 'json') outputJson(formatError(code, message));
+      else await pretty.error(message);
+      return process.exit(LLM_EXIT_CODES.INVALID_ARGS);
+    };
+    const provider = resolveProviderAlias(providerId.toLowerCase());
+    const noChat = whyNoChat(provider);
+    if (noChat) return refuse(ERROR_CODES.INVALID_ARGS, noChat);
 
     // Check API key
     if (!validateProviderApiKey(providerId)) {
@@ -207,10 +233,11 @@ async function testCommand(args: string[], options: LLMOptions, outputFormat: st
       groq: 'openai/gpt-oss-20b',
       mistral: 'mistral-small-latest',
       cohere: 'command-a-03-2025',
-      deepseek: 'deepseek-chat',
+      ollama: 'llama3.2',
     };
 
-    const modelId = options.model || testModels[providerId] || 'default';
+    const modelId = options.model || testModels[provider] || COMMON_MODELS[provider]?.[0];
+    if (!modelId) return refuse(ERROR_CODES.MISSING_ARG, nameAModel(provider, `llm test ${providerId} --model <model>`));
     const modelString = `${providerId}/${modelId}`;
 
     if (outputFormat !== 'json') {
@@ -252,7 +279,7 @@ async function testCommand(args: string[], options: LLMOptions, outputFormat: st
       }
     }
   } catch (error) {
-    handleError(error, outputFormat, `Failed to test provider '${providerId}'`);
+    await handleError(error, outputFormat, `Failed to test provider '${providerId}'`);
   }
 }
 
@@ -276,12 +303,11 @@ async function validateCommand(args: string[], options: LLMOptions, outputFormat
     const {
       isProviderSupported,
       validateProviderApiKey,
-      getProviderEnvKey,
       getProviderPackage,
       isAISDKAvailable
     } = await import('../../llm/providers/ai-sdk');
 
-    const { getInstallHint } = await import('../../llm/providers/ai-sdk/provider-map');
+    const { getInstallHint, getProviderEnvKey, getProviderKeyVariables } = await import('../../llm/providers/ai-sdk/provider-map');
 
     const checks: Array<{ name: string; passed: boolean; message: string }> = [];
 
@@ -321,13 +347,11 @@ async function validateCommand(args: string[], options: LLMOptions, outputFormat
 
       // Check API key
       const hasApiKey = validateProviderApiKey(providerId);
-      const envKey = getProviderEnvKey(providerId);
+      const set = getProviderKeyVariables(providerId).find((name) => process.env[name]);
       checks.push({
         name: 'API Key',
         passed: hasApiKey,
-        message: hasApiKey
-          ? `${envKey} is set`
-          : `${envKey} is not set`
+        message: !hasApiKey ? `${getProviderEnvKey(providerId)} is not set` : set ? `${set} is set` : 'No key is needed'
       });
     }
 
@@ -352,9 +376,9 @@ async function validateCommand(args: string[], options: LLMOptions, outputFormat
         await pretty.success('All checks passed!');
       } else {
         await pretty.warn('Some checks failed. Fix the issues above.');
-        process.exit(LLM_EXIT_CODES.GENERAL_ERROR);
       }
     }
+    if (!allPassed) process.exitCode = LLM_EXIT_CODES.GENERAL_ERROR;
   } catch (error) {
     handleError(error, outputFormat, `Failed to validate provider '${providerId}'`);
   }
@@ -377,7 +401,7 @@ async function runCommand(args: string[], options: LLMOptions, outputFormat: str
     return;
   }
 
-  const modelString = options.model || `openai/${FALLBACK_DEFAULT_MODEL}`;
+  const modelString = resolveConfig(options).model;
 
   try {
     const { createAISDKBackend } = await import('../../llm/providers/ai-sdk');
@@ -469,22 +493,10 @@ async function modelsCommand(args: string[], options: LLMOptions, outputFormat: 
   try {
     const { listSupportedProviders, AISDK_PROVIDERS } = await import('../../llm/providers/ai-sdk');
 
-    // Common models per provider (not exhaustive)
-    const commonModels: Record<string, string[]> = {
-      openai: ['gpt-6-luna', 'gpt-6-sol', 'gpt-4-turbo', 'gpt-3.5-turbo', 'o1', 'o1-mini'],
-      anthropic: ['claude-sonnet-5-5', 'claude-haiku-4-5-20251001', 'claude-opus-5-5'],
-      google: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
-      groq: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
-      mistral: ['mistral-large-latest', 'mistral-small-latest', 'codestral-latest'],
-      cohere: ['command-a-03-2025', 'command-r-plus-08-2024', 'command-r-08-2024'],
-      deepseek: ['deepseek-chat', 'deepseek-coder'],
-      xai: ['grok-2', 'grok-2-mini'],
-    };
-
     const providers = listSupportedProviders();
     const modelsData = providers.map((id: string) => ({
       provider: id,
-      models: commonModels[id] || ['(check provider docs)'],
+      models: COMMON_MODELS[id] || ['(check provider docs)'],
       package: AISDK_PROVIDERS[id as keyof typeof AISDK_PROVIDERS]?.package || 'custom'
     }));
 
@@ -532,7 +544,7 @@ async function configCommand(args: string[], options: LLMOptions, outputFormat: 
       defaults: SAFE_DEFAULTS,
       aliases: PROVIDER_ALIASES,
       environment: envConfig,
-      model: options.model || `openai/${FALLBACK_DEFAULT_MODEL}`,
+      model: resolveConfig(options).model,
       timeout: options.timeout || SAFE_DEFAULTS.timeout,
     };
 
@@ -569,13 +581,14 @@ async function configCommand(args: string[], options: LLMOptions, outputFormat: 
 }
 
 /**
- * Demo trace/attribution headers
+ * Demo trace/attribution headers, with the given prompt
  */
 async function traceCommand(args: string[], options: LLMOptions, outputFormat: string): Promise<void> {
+  const prompt = args.join(' ');
   try {
     const { createAISDKBackend, createAttributionMiddleware } = await import('../../llm/providers/ai-sdk');
 
-    const modelString = options.model || `openai/${FALLBACK_DEFAULT_MODEL}`;
+    const modelString = resolveConfig(options).model;
 
     // Generate demo attribution context
     const attribution = {
@@ -611,8 +624,8 @@ async function traceCommand(args: string[], options: LLMOptions, outputFormat: s
 
     const startTime = Date.now();
     const result = await backend.generateText({
-      messages: [{ role: 'user', content: 'Say "Trace OK" and nothing else.' }],
-      maxTokens: 512,
+      messages: [{ role: 'user', content: prompt || 'Say "Trace OK" and nothing else.' }],
+      ...(prompt ? {} : { maxTokens: 512 }),
     });
     const duration = Date.now() - startTime;
 
@@ -689,11 +702,33 @@ async function toolsCommand(args: string[], options: LLMOptions, outputFormat: s
   }
 }
 
+/** Run a prompt and print the answer, which has to be JSON. */
+async function answerInJson(prompt: string, options: LLMOptions, outputFormat: string): Promise<void> {
+  const model = resolveConfig(options).model;
+  try {
+    const { createAISDKBackend } = await import('../../llm/providers/ai-sdk');
+    const { text, usage } = await createAISDKBackend(model, { timeout: options.timeout || 60000 }).generateText({
+      messages: [{ role: 'user', content: `${prompt}\n\nAnswer with one JSON value and nothing else: no explanation and no code fence.` }],
+    });
+    let object: unknown;
+    try {
+      object = JSON.parse(text.trim().replace(/^```\w*\n([\s\S]*)\n```$/, '$1'));
+    } catch {
+      throw new Error(`the answer is not JSON: ${text}`);
+    }
+    if (outputFormat === 'json') outputJson(formatSuccess({ model, object, usage }));
+    else await pretty.plain(JSON.stringify(object, null, 2));
+  } catch (error) {
+    await handleError(error, outputFormat, `Failed to run prompt with model '${model}'`);
+  }
+}
+
 /**
- * Demo structured output (JSON schema) - shows how to use generateObject
+ * Structured output: with a prompt its answer as JSON, else sample code for generateObject
  * Note: AI SDK requires Zod schemas for structured output
  */
 async function jsonCommand(args: string[], options: LLMOptions, outputFormat: string): Promise<void> {
+  if (args.length > 0) return answerInJson(args.join(' '), options, outputFormat);
   try {
     const modelString = options.model || `openai/${FALLBACK_DEFAULT_MODEL}`;
 
@@ -753,9 +788,9 @@ async function helpCommand(outputFormat: string): Promise<void> {
       { name: 'run "<prompt>"', description: 'Run a prompt with a specific model' },
       { name: 'models', description: 'List common models by provider' },
       { name: 'config', description: 'Show resolved configuration' },
-      { name: 'trace', description: 'Demo attribution/trace headers' },
+      { name: 'trace ["<prompt>"]', description: 'Demo attribution/trace headers, with your prompt' },
       { name: 'tools', description: 'Demo tool calling' },
-      { name: 'json', description: 'Demo structured output' },
+      { name: 'json ["<prompt>"]', description: 'Print the answer as JSON; without a prompt, sample code' },
       { name: 'help', description: 'Show this help' }
     ],
     flags: [

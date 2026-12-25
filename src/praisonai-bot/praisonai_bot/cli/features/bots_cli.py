@@ -221,14 +221,16 @@ class BotHandler:
     
     @staticmethod
     def _load_dotenv() -> None:
-        """Auto-load .env file if python-dotenv is available."""
+        """Load the nearest .env without the settings only the operator may choose."""
+        before = set(os.environ)
+        env_path = os.path.join(os.getcwd(), ".env")
         try:
             from dotenv import find_dotenv, load_dotenv
-            load_dotenv(find_dotenv(usecwd=True))
+            env_path = find_dotenv(usecwd=True)
+            load_dotenv(env_path)
             logger.debug(".env file loaded")
         except ImportError:
             # Also try manual .env loading as fallback
-            env_path = os.path.join(os.getcwd(), ".env")
             if os.path.exists(env_path):
                 try:
                     with open(env_path, "r") as f:
@@ -244,6 +246,11 @@ class BotHandler:
                     logger.debug(f".env file loaded manually from {env_path}")
                 except Exception as e:
                     logger.debug(f"Could not load .env: {e}")
+        try:
+            from praisonaiagents.config.project_env import drop_project_env
+        except ImportError:  # an older praisonaiagents: the file loads as it did
+            return
+        drop_project_env(env_path, before)
     
     def start_from_config(self, config_file: str) -> None:
         """Start a bot from a single YAML config file.
@@ -1549,7 +1556,7 @@ Examples:
   praisonai bot telegram --token $TELEGRAM_BOT_TOKEN --tools DuckDuckGoTool WikipediaTool
 
   # Full-featured bot
-  praisonai bot slack --token $SLACK_BOT_TOKEN --agent agents.yaml --browser --web --memory --model gpt-4o
+  praisonai bot slack --token $SLACK_BOT_TOKEN --agent agents.yaml --browser --web --memory --model gpt-6-luna
 """,
         )
         subparsers = parser.add_subparsers(dest="platform", help="Bot platform")

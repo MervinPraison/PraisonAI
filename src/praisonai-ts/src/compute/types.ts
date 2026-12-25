@@ -20,6 +20,18 @@ export interface ComputeConfig {
   env?: Record<string, string>;
   /** Seconds before a command is killed. Providers MUST enforce this. */
   timeoutSeconds?: number;
+  /** CPU cores. Docker, Daytona and Modal. */
+  cpu?: number;
+  /** Memory in megabytes. Docker, Daytona and Modal. */
+  memoryMb?: number;
+  /** `none` cuts the instance off from the network. */
+  networking?: { type: 'unrestricted' | 'none' };
+  /** Packages to install before the first command. */
+  packages?: { pip?: string[]; apt?: string[]; npm?: string[] };
+  /** Commands to run once, after the packages. */
+  setup?: string[];
+  /** Seconds after which a cloud sandbox ends on its own, so a crash cannot leave one running. Default 300. */
+  idleTimeoutS?: number;
   /** Provider-specific extras, passed through untouched. */
   options?: Record<string, unknown>;
 }
@@ -53,6 +65,8 @@ export interface ExecResult {
  */
 export interface ComputeProvider {
   readonly name: string;
+  /** What `isAvailable()` looks for, in words, so an error can say what is missing. */
+  readonly needs?: string;
   /** Whether this provider can actually be used here -- SDK present, daemon
    *  reachable, credentials set. Callers check this instead of discovering it
    *  through a failure mid-run. */
@@ -62,6 +76,48 @@ export interface ComputeProvider {
   shutdown(instanceId: string): Promise<void>;
   listInstances(): Promise<ComputeInstance[]>;
   getStatus(instanceId: string): Promise<ComputeInstance | null>;
+}
+
+/** Quote a value for `sh`, so a space or a semicolon in it cannot become another word or command. */
+export function shellQuote(value: string): string {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * `command` under the instance's own `timeout`. Stopping only our side would
+ * leave the command running over there. SIGKILL follows 5 s after the deadline.
+ */
+export function withTimeout(command: string, seconds: number): string {
+  return `timeout -k 5 ${seconds} sh -c ${shellQuote(command)}`;
+}
+
+/** Whether `timeout` stopped the command: 124, or 137 after SIGKILL. A command may also exit with these itself, but not that late. */
+export function stoppedByTimeout(exitCode: number | null, durationMs: number, seconds: number): boolean {
+  return (exitCode === 124 || exitCode === 137) && durationMs >= seconds * 1000;
+}
+
+/** Install `packages` and run `setup` on a new instance. A failed step ends the instance and throws. */
+export async function prepareInstance(provider: ComputeProvider, instanceId: string, config: ComputeConfig, workdir?: string): Promise<void> {
+  const { pip, apt, npm } = config.packages ?? {};
+  const list = (names: string[]) => names.map(shellQuote).join(' ');
+  const steps = [
+    ...(apt?.length ? [`apt-get update -qq && apt-get install -y -qq -- ${list(apt)}`] : []),
+    ...(pip?.length ? [`python3 -m pip install -q -- ${list(pip)}`] : []),
+    ...(npm?.length ? [`npm install -g -- ${list(npm)}`] : []),
+    ...(config.setup ?? []),
+  ];
+  try {
+    for (const step of steps) {
+      const result = await provider.execute(instanceId, step, { timeoutSeconds: 300, ...(workdir ? { workdir } : {}) });
+      if (result.exitCode !== 0) {
+        const why = result.timedOut ? 'it took more than 300 s' : result.stderr.trim() || result.stdout.trim() || `exit ${result.exitCode}`;
+        throw new ComputeError(`Could not prepare the ${provider.name} instance: \`${step}\` failed: ${why.slice(-500)}`, provider.name);
+      }
+    }
+  } catch (error) {
+    await provider.shutdown(instanceId).catch(() => undefined);
+    throw error;
+  }
 }
 
 /** Raised when a provider cannot do what was asked. */

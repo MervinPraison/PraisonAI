@@ -3,13 +3,15 @@
  */
 
 import { type LLMProvider, type Message, type ToolCall, type GenerateTextResult } from '../llm/providers';
-import { resolveBackend } from '../llm/backend-resolver';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import { connectionOf } from '../llm/openaiClientOptions';
+import { providerFor, type ConnectionOptions } from '../llm/provider-for';
+import { setHidden } from '../utils/hidden';
 import { Session, Run, Trace, getSessionManager } from '../session';
 import { FunctionTool, ToolRegistry, tool } from '../tools/decorator';
 import { Logger } from '../utils/logger';
 
-export interface EnhancedAgentConfig {
+export interface EnhancedAgentConfig extends ConnectionOptions {
   name?: string;
   instructions: string;
   llm?: string;
@@ -56,6 +58,7 @@ export class EnhancedAgent {
   private provider: LLMProvider | null = null;
   private providerPromise: Promise<LLMProvider> | null = null;
   private llmModel: string;
+  private readonly connection!: ConnectionOptions;
   private session: Session;
   private toolRegistry: ToolRegistry;
   private verbose: boolean;
@@ -77,6 +80,7 @@ export class EnhancedAgent {
 
     // Store model string for lazy provider initialization
     this.llmModel = config.llm || `openai/${FALLBACK_DEFAULT_MODEL}`;
+    setHidden(this, { connection: connectionOf(config) });
 
     // Initialize session
     if (config.session) {
@@ -107,14 +111,8 @@ export class EnhancedAgent {
 
     if (!this.providerPromise) {
       this.providerPromise = (async () => {
-        const result = await resolveBackend(this.llmModel, {
-          attribution: {
-            agentId: this.name,
-            sessionId: this.sessionId,
-          },
-        });
-        this.provider = result.provider;
-        return result.provider;
+        this.provider = await providerFor(this.llmModel, this.connection);
+        return this.provider;
       })();
     }
 

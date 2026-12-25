@@ -170,8 +170,30 @@ export function isTelemetryEnabled(): boolean {
 export async function initOpenTelemetry(options?: {
   tracer?: Tracer;
   serviceName?: string;
+  /**
+   * Send spans to this OpenTelemetry backend by OTLP over HTTP, such as
+   * `http://localhost:4318`. No OpenTelemetry package is needed then. Without a
+   * path, `/v1/traces` is added.
+   */
   endpoint?: string;
+  /** Headers for `endpoint`, such as a key. */
+  headers?: Record<string, string>;
 }): Promise<void> {
+  if (options?.endpoint && !options.tracer) {
+    const [{ OtlpExporter }, { refusedEndpoint }] = await Promise.all([
+      import('../observability/otlp/exporter'),
+      import('../observability/otlp/endpoint'),
+    ]);
+    const refused = refusedEndpoint(options.endpoint);
+    if (refused) throw new Error(`initOpenTelemetry: cannot send traces to "${options.endpoint}": ${refused}.`);
+    const { pathname } = new URL(options.endpoint);
+    const url = pathname === '/' ? new URL('/v1/traces', options.endpoint).href : options.endpoint;
+    otelTracer = new OtlpExporter({ name: new URL(url).origin, url, headers: options.headers, resource: { 'service.name': options.serviceName } });
+    globalTelemetrySettings.tracer = otelTracer;
+    // It finds the parent of a span by itself, not through the API's context.
+    return connectRuns(otelTracer, null);
+  }
+
   if (options?.tracer) {
     otelTracer = options.tracer;
     globalTelemetrySettings.tracer = options.tracer;
@@ -193,11 +215,11 @@ export async function initOpenTelemetry(options?: {
   }
 }
 
-async function connectRuns(tracer: Tracer, api?: OtelApi): Promise<void> {
+async function connectRuns(tracer: Tracer, api?: OtelApi | null): Promise<void> {
   const [{ openTelemetryTarget }, { setTraceTarget }, loaded] = await Promise.all([
     import('../observability/adapters/opentelemetry'),
     import('../observability/tracer'),
-    api ?? import('@opentelemetry/api').catch(() => undefined),
+    api === undefined ? import('@opentelemetry/api').catch(() => undefined) : api ?? undefined,
   ]);
   const target = openTelemetryTarget(tracer, loaded);
   traceRuns = (options) => setTraceTarget('opentelemetry', options && target, options ?? {});

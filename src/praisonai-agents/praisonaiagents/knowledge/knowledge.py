@@ -3,6 +3,7 @@ import tempfile
 import logging
 from praisonaiagents._logging import get_logger
 from datetime import datetime
+from ..errors import PraisonAIError
 from .chunking import Chunking, normalize_chunker_type
 from functools import cached_property
 
@@ -53,8 +54,30 @@ class CustomMemory:
 
 from .cloud import is_cloud_source, fetch_cloud_source  # noqa: E402
 
+DOCUMENT_EXTENSIONS = {
+    'document': ('.pdf', '.ppt', '.pptx', '.doc', '.docx', '.xls', '.xlsx'),
+    'media': ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.mp3', '.wav', '.ogg', '.m4a'),
+    'text': ('.txt', '.csv', '.json', '.xml', '.md', '.html', '.htm'),
+    'archive': ('.zip',),
+}
+# The files that adding a directory picks up
+SUPPORTED_EXTENSIONS = sum(DOCUMENT_EXTENSIONS.values(), ())
+
+
+class EmptySourceError(ValueError, PraisonAIError):
+    """A source was read, but there is no text in it."""
+
 
 class Knowledge:
+    # {agent.agent_id: {"user_id", "agent_id"}}, set by the Agent that owns this
+    # store, so its per-instance id selects the rows it keeps under a stable key.
+    _agent_partitions: dict = {}
+
+    def _stored_ids(self, user_id, agent_id):
+        """The ids the rows of ``agent_id`` are stored under, never another user's."""
+        partition = self._agent_partitions.get(agent_id)
+        return (user_id or partition["user_id"], partition["agent_id"]) if partition else (user_id, agent_id)
+
     def __init__(self, config=None, verbose=None):
         self._config = config
         self._verbose = verbose or 0
@@ -371,6 +394,11 @@ class Knowledge:
                 set this so a chunk ending in ``.txt``/``.pdf``/``.doc``/``.docx``
                 is not mistaken for a path and re-dispatched to ``add()``.
         """
+        user_id, agent_id = self._stored_ids(user_id, agent_id)
+        if agent_id:
+            # A search tells the entries of agents apart by this (_search_visible),
+            # also in a custom store that does not report the id itself.
+            metadata = {**(metadata or {}), "agent_id": agent_id}
         try:
             if isinstance(content, str):
                 if not is_content and any(content.lower().endswith(ext) for ext in ['.pdf', '.doc', '.docx', '.txt']):
@@ -405,13 +433,14 @@ class Knowledge:
 
     def get_all(self, user_id=None, agent_id=None, run_id=None):
         """Retrieve all memories."""
+        user_id, agent_id = self._stored_ids(user_id, agent_id)
         return self.memory.get_all(user_id=user_id, agent_id=agent_id, run_id=run_id)
 
     def get(self, memory_id):
         """Retrieve a specific memory by ID."""
         return self.memory.get(memory_id)
 
-    def search(self, query, user_id=None, agent_id=None, run_id=None, rerank=None, **kwargs):
+    def search(self, query, user_id=None, agent_id=None, run_id=None, rerank=None, visible_to=None, **kwargs):
         """Search for memories related to a query.
         
         Args:
@@ -420,17 +449,24 @@ class Knowledge:
             agent_id: Optional agent ID for agent-specific search  
             run_id: Optional run ID for run-specific search
             rerank: Whether to use Mem0's advanced reranking. If None, uses config default
+            visible_to: Without ``agent_id``: leave out the entries of agents other
+                than this one ("" leaves out those of every agent)
             **kwargs: Additional search parameters to pass to Mem0 (keyword_search, filter_memories, etc.)
         
         Returns:
             List of search results, reranked if rerank=True
         """
+        user_id, agent_id = self._stored_ids(user_id, agent_id)
         # Use config default if rerank not explicitly specified
         if rerank is None:
             rerank = self.config.get("reranker", {}).get("default_rerank", False)
         
         try:
-            results = self.memory.search(query, user_id=user_id, agent_id=agent_id, run_id=run_id, rerank=rerank, **kwargs)
+            if visible_to is None or agent_id is not None:
+                results = self.memory.search(query, user_id=user_id, agent_id=agent_id, run_id=run_id, rerank=rerank, **kwargs)
+            else:
+                results = self._search_visible(
+                    query, visible_to, user_id=user_id, run_id=run_id, rerank=rerank, **kwargs)
         except TypeError as e:
             # Additional safeguard for mem0 MongoDB vector store issues
             error_msg = str(e).lower()
@@ -448,6 +484,29 @@ class Knowledge:
         self._emit_knowledge_event("search", query, results, agent_id)
         
         return results
+
+    def _search_visible(self, query, visible_to, limit=None, **kwargs):
+        """Search, leaving out rows whose ``agent_id`` is not ``visible_to``.
+
+        Stores can only match an id, so the rows are filtered here. When that
+        leaves too few, a wider search looks past the rows of other agents: up to
+        1000 rows for more entries, and through the whole store for a first one.
+        Without ``limit`` (a custom store may not take one) there is one search.
+        """
+        def owner(row):
+            if isinstance(row, dict):
+                return row.get("agent_id") or (row.get("metadata") or {}).get("agent_id")
+            return (getattr(row, "metadata", None) or {}).get("agent_id")
+
+        fetch = limit
+        while True:
+            found = self.memory.search(query, **({} if fetch is None else {"limit": fetch}), **kwargs)
+            rows = (found.get("results") if isinstance(found, dict) else getattr(found, "results", found)) or []
+            visible = [row for row in rows if owner(row) in (None, "", visible_to)]
+            if (fetch is None or len(visible) == len(rows) or len(visible) >= limit or len(rows) < fetch
+                    or fetch >= (1000 if visible else 1_000_000)):
+                return visible[:limit]
+            fetch = min(fetch * 10, 1000) if fetch < 1000 else 1_000_000
 
     def update(self, memory_id, data):
         """Update a memory."""
@@ -467,6 +526,7 @@ class Knowledge:
 
     def delete_all(self, user_id=None, agent_id=None, run_id=None):
         """Delete all memories."""
+        user_id, agent_id = self._stored_ids(user_id, agent_id)
         if hasattr(self.memory, "delete_all"):
             self.memory.delete_all(user_id=user_id, agent_id=agent_id, run_id=run_id)
         else:
@@ -524,23 +584,6 @@ class Knowledge:
     def _process_single_input(self, input_path, user_id=None, agent_id=None, run_id=None, metadata=None):
         """Process a single input which can be a file path, directory, or URL."""
         try:
-            # Define supported file extensions
-            DOCUMENT_EXTENSIONS = {
-                'document': ('.pdf', '.ppt', '.pptx', '.doc', '.docx', '.xls', '.xlsx'),
-                'media': ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.mp3', '.wav', '.ogg', '.m4a'),
-                'text': ('.txt', '.csv', '.json', '.xml', '.md', '.html', '.htm'),
-                'archive': '.zip'
-            }
-            
-            # Get all supported extensions as a flat tuple
-            all_extensions = []
-            for exts in DOCUMENT_EXTENSIONS.values():
-                if isinstance(exts, tuple):
-                    all_extensions.extend(exts)
-                else:
-                    all_extensions.append(exts)
-            all_extensions = tuple(all_extensions)
-
             # Cloud object storage (s3://, gs://, az://, Azure blob URL).
             # Checked BEFORE the http branch, because an Azure blob URL is https
             # and would otherwise be handed to the web fetcher. The object is
@@ -588,7 +631,7 @@ class Knowledge:
                     for filename in files:
                         file_path = os.path.join(root, filename)
                         # Only process files with supported extensions
-                        if filename.lower().endswith(all_extensions):
+                        if filename.lower().endswith(SUPPORTED_EXTENSIONS):
                             try:
                                 result = self._process_single_input(
                                     file_path, user_id, agent_id, run_id, metadata
@@ -633,9 +676,7 @@ class Knowledge:
                         'failed_chunks': dir_failed_chunks}
 
             # Check if input ends with any supported extension
-            is_supported_file = any(input_path.lower().endswith(ext) 
-                                  for exts in DOCUMENT_EXTENSIONS.values()
-                                  for ext in (exts if isinstance(exts, tuple) else (exts,)))
+            is_supported_file = input_path.lower().endswith(SUPPORTED_EXTENSIONS)
             
             if is_supported_file:
                 self._log(f"Processing as file path: {input_path}")
@@ -650,7 +691,7 @@ class Knowledge:
                     with open(input_path, 'r', encoding='utf-8') as file:
                         content = file.read().strip()
                     if not content:
-                        raise ValueError("Empty text file")
+                        raise EmptySourceError("Empty text file")
                     # Chunk like every other branch. This one used to store the
                     # whole file as a single memory and lowercase it, so
                     # chunk_size/chunk_overlap were inert on .md/.txt/.csv/.json
@@ -667,7 +708,7 @@ class Knowledge:
                     result = self.markdown.convert(input_path)
                     content = result.text_content
                     if not content:
-                        raise ValueError("No content could be extracted from file")
+                        raise EmptySourceError("No content could be extracted from file")
                     chunks = self.chunker.chunk(content)
                     memories = [chunk.text.strip() if hasattr(chunk, 'text') else str(chunk).strip() 
                               for chunk in chunks if chunk]
@@ -695,7 +736,7 @@ class Knowledge:
                         f"Cannot read {input_path} as UTF-8 text: {read_error}"
                     ) from read_error
                 if not content:
-                    raise ValueError("Empty text file")
+                    raise EmptySourceError("Empty text file")
                 chunks = self.chunker.chunk(content)
                 memories = [chunk.text.strip() if hasattr(chunk, 'text') else str(chunk).strip()
                             for chunk in chunks if chunk] or [content]
@@ -707,6 +748,10 @@ class Knowledge:
             else:
                 # Genuinely raw text handed in instead of a path.
                 memories = [self.normalize_content(input_path)]
+
+            if metadata and 'source_hash' in metadata:
+                # For index_source: fewer entries than this means it was cut short.
+                metadata['chunks'] = sum(map(bool, memories))
 
             # Create progress display
             from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn

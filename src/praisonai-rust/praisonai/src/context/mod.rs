@@ -228,7 +228,7 @@ pub struct ContextConfig {
     /// Optimization strategy
     pub strategy: OptimizerStrategy,
 
-    /// Enable context monitoring
+    /// Enable context monitoring. Nothing reads this
     pub monitoring: bool,
 
     /// Share of the window kept free for the answer (0.0 up to, not including, 1.0)
@@ -271,7 +271,7 @@ impl ContextConfig {
         self
     }
 
-    /// Enable monitoring
+    /// Enable monitoring. Nothing reads this.
     pub fn with_monitoring(mut self) -> Self {
         self.monitoring = true;
         self
@@ -744,7 +744,8 @@ impl ContextManager {
         self.budgeter.allocate()
     }
 
-    /// Add a segment to the ledger
+    /// Add a segment to the ledger, which is for your own figures:
+    /// [`fit`](Self::fit) does not count it.
     pub fn add_segment(&mut self, segment: ContextSegment) {
         self.ledger.add(segment);
     }
@@ -826,8 +827,8 @@ impl MultiAgentContextManager {
         self.managers.get_mut(agent_id)
     }
 
-    /// Add shared segment. It counts against every agent's budget, including
-    /// agents registered later.
+    /// Add shared segment to the ledger of every agent, including those that are
+    /// registered later. See [`ContextManager::add_segment`].
     pub fn add_shared(&mut self, segment: ContextSegment) {
         for manager in self.managers.values_mut() {
             manager.add_segment(segment.clone());
@@ -995,7 +996,7 @@ impl FastContextResult {
     }
 }
 
-/// Configuration for FastContext.
+/// Configuration for FastContext. For your own use: nothing here reads it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FastContextConfig {
@@ -1221,7 +1222,7 @@ mod tests {
 
     /// Two finished turns, then a turn that is still running tools.
     fn conversation() -> Vec<Message> {
-        let long = "word ".repeat(200);
+        let long = "word ".repeat(50);
         vec![
             Message::system("Be brief."),
             Message::user(format!("first {long}")),

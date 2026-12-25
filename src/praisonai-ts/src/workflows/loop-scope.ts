@@ -6,9 +6,14 @@
  * context when all are done, in item order (Python: `_isolate_scope`).
  */
 
-import { supportsRunScope, withRunScope } from '../agent/run-scope';
+import { runScopeOf, supportsRunScope, withRunScope, withRunStep } from '../agent/run-scope';
+import type { Agent } from '../agent/simple';
+import { startMember } from '../agent/team-run';
+import type { Task as TeamTask } from '../agent/types';
+import { linkAbortSignal } from '../utils/abort-link';
 import { DEFAULT_MAX_PARALLEL_WORKERS } from './patterns';
-import type { WorkflowContext } from './index';
+import type { FlowEvent, FlowWatch, WatchedStep } from './flow-run';
+import type { StepResult, WorkflowContext } from './index';
 
 /** The conversations agents have inside one iteration or branch. */
 interface Fork {
@@ -17,6 +22,8 @@ interface Fork {
   written: Set<string>;
   /** The agents that siblings use too. The others carry on with the conversation outside this fork. Default: every agent. */
   shared?: ReadonlySet<object>;
+  /** The run belongs to one of many callers: see {@link separateRun}. */
+  separate?: boolean;
   parent?: Fork;
 }
 
@@ -24,26 +31,104 @@ interface Fork {
 const forks = new WeakMap<object, Fork>();
 const agentsOfTasks = new WeakMap<object, object>();
 
+/** What watches the run of a context, and the step at work in it. One context works on one step at a time. */
+const watched = new WeakMap<object, { watch: FlowWatch; step?: WatchedStep }>();
+
+export function watchOf(context: object): FlowWatch | undefined {
+  return watched.get(context)?.watch;
+}
+
+export function setWatch(context: object, watch: FlowWatch | undefined): void {
+  if (watch) watched.set(context, { watch });
+}
+
+/** `context` for one attempt at a step, which stops on `signal` instead. */
+export function withStepSignal(context: WorkflowContext, signal: AbortSignal): WorkflowContext {
+  const attempt = { ...context, signal };
+  const entry = watched.get(context);
+  const fork = forks.get(context);
+  if (entry) watched.set(attempt, entry);
+  if (fork) forks.set(attempt, fork);
+  return attempt;
+}
+
+/** Run a step and report it to whoever watches the run. */
+export async function watchedStep(
+  context: WorkflowContext, step: Omit<WatchedStep, 'source' | 'context'>, name: string, agent: object | undefined,
+  run: () => Promise<StepResult>,
+): Promise<StepResult> {
+  const entry = watched.get(context);
+  if (!entry) return run();
+  const agentName = (agent as { name?: string } | undefined)?.name;
+  const source = { step: name, stepId: entry.watch.steps.count++, ...(agentName && { agent: agentName }) };
+  const seen: WatchedStep = { ...step, source, context };
+  for (const observer of entry.watch.observers) await observer.start?.(seen);
+  entry.step = seen;
+  const result = await run();
+  entry.step = undefined;
+  for (const observer of entry.watch.observers) await observer.finish(seen, result);
+  return result;
+}
+
+/** The step at work in `context` is about to run again. */
+export function noteRetry(context: WorkflowContext, attempt: number, reason: string): void {
+  const entry = watched.get(context);
+  if (entry?.step) for (const observer of entry.watch.observers) observer.retry?.(entry.step, attempt, reason);
+}
+
+/** How the step at work in `context` reports what is said in it, when somebody reads the run. */
+export function reporterOf(context: WorkflowContext): ((event: object) => void) | undefined {
+  const entry = watched.get(context);
+  const { emit } = entry?.watch ?? {};
+  const source = entry?.step?.source;
+  return emit && source && ((event) => { if (!context.signal?.aborted) emit({ ...event, ...source } as FlowEvent); });
+}
+
+/** One turn of `agent`: it stops with the run, and what it says goes to the reader of the run. */
+async function ask(agent: any, prompt: string, context: WorkflowContext | undefined, options?: object): Promise<any> {
+  const entry = context && watched.get(context);
+  const signal = context?.signal;
+  if (entry?.watch.emit && entry.step) {
+    const run = { tasks: [], signal, emit: entry.watch.emit as (event: any) => void };
+    // `start()` may take several turns. A step takes one, as `chat()` does without a reader.
+    const turn = runScopeOf(options) ? options : withRunStep(options, { toolRounds: [] });
+    return startMember(agent, run, entry.step.source as any, prompt, undefined, turn);
+  }
+  if (!signal) return options ? agent.chat(prompt, undefined, undefined, options) : agent.chat(prompt);
+  const link = linkAbortSignal(signal, agent.signal);
+  try {
+    return await agent.chat(prompt, undefined, link.signal, options);
+  } finally {
+    link.unlink();
+  }
+}
+
 /**
  * One agent turn of a step. An agent that several items or branches use at the
  * same time continues its fork's conversation, so they do not read each other
  * (Python: `Agent._fork_history`). The turn is still saved with the agent's session.
+ *
+ * @param options - per-call options, for an `Agent`.
  */
-export async function chatInScope(agent: any, prompt: string, context?: WorkflowContext): Promise<any> {
+export async function chatInScope(agent: any, prompt: string, context?: WorkflowContext, options?: object): Promise<any> {
   let fork = context && forks.get(context);
   while (fork?.shared && !fork.shared.has(agent)) fork = fork.parent;
-  if (!fork || !supportsRunScope(agent)) return agent.chat(prompt);
+  if (!supportsRunScope(agent)) return agent.chat(prompt);
+  if (!fork) return ask(agent, prompt, context, options);
+  let root = fork;
+  while (root.parent) root = root.parent;
+  const { separate } = root;
 
   let history = fork.histories.get(agent);
   if (!history) {
     let outer = fork.parent;
     while (outer && !outer.histories.has(agent)) outer = outer.parent;
-    if (!outer) await agent.initDbSession();
-    history = [...(outer?.histories.get(agent) ?? agent.getHistory())];
+    if (!outer && !separate) await (agent as Agent)['initDbSession']();
+    history = [...(outer?.histories.get(agent) ?? (separate ? [] : agent.getHistory()))];
     fork.histories.set(agent, history);
   }
   const toolRounds: any[] = [];
-  const response = await agent.chat(prompt, undefined, undefined, withRunScope(undefined, { history: [...history], branch: true, toolRounds }));
+  const response = await ask(agent, prompt, context, withRunScope(options, { history, branch: !separate, toolRounds }));
   history.push({ role: 'user', content: prompt }, ...toolRounds, { role: 'assistant', content: response });
   return response;
 }
@@ -53,9 +138,16 @@ export function noteStepAgent(step: object, agent: object): void {
   agentsOfTasks.set(step, agent);
 }
 
-/** The agent that is this step, or that `AgentFlow.agent()` made it for. */
+/** The agent that is this step, that `AgentFlow.agent()` made it for, or that a `Task({ description, agent })` names. */
 export function agentOfStep(step: any): object | undefined {
-  return typeof step?.chat === 'function' ? step : agentsOfTasks.get(step);
+  return typeof step?.chat === 'function' ? step
+    : agentsOfTasks.get(step) ?? (typeof step?.agent?.chat === 'function' ? step.agent : undefined);
+}
+
+/** A `Task({ description, agent })`, which an `AgentTeam` runs too. */
+export function isTeamTask(candidate: unknown): candidate is TeamTask {
+  const task = candidate as TeamTask | null;
+  return typeof task?.needsRun === 'function' && Boolean(task.agent || task.handler);
 }
 
 /** Every agent a step runs on, including inside nested patterns (Python: `_step_agents`). */
@@ -83,10 +175,21 @@ export function sharedAgents(branches: readonly unknown[]): Set<object> {
   return shared;
 }
 
-/** Let an included flow, run on `to`, continue the conversations of `from`. What it writes is its own until {@link mergeIncluded}. */
+/** Let an included flow, run on `to`, continue the conversations of `from` and report to the same reader. What it writes is its own until {@link mergeIncluded}. */
 export function shareFork(from: object, to: object): void {
+  setWatch(to, watchOf(from));
   const fork = forks.get(from);
   if (fork) forks.set(to, { ...fork, written: new Set() });
+}
+
+/**
+ * Mark the options of a flow run as one caller's own: its agents start without
+ * an earlier conversation, and what is said stays out of theirs. For servers,
+ * where one flow answers many callers.
+ */
+export function separateRun<T extends object>(options: T): T {
+  forks.set(options, { histories: new Map(), written: new Set(), separate: true });
+  return options;
 }
 
 /** Note that `ctx.set()` wrote `key`. Only counts inside an iteration or branch. */
@@ -99,6 +202,12 @@ export function mergeIncluded(context: WorkflowContext, included: WorkflowContex
   if (!included) return;
   Object.assign(context.metadata, included.metadata);
   for (const key of forks.get(included)?.written ?? []) noteWrite(context, key);
+}
+
+/** `context.get(name)`: the output of the step with that name, else the variable with that name. */
+export function valueOf<T>(context: Pick<WorkflowContext, 'stepResults' | 'metadata'>, name: string): T | undefined {
+  const step = context.stepResults.get(name);
+  return (step ? step.output : context.metadata[name]) as T | undefined;
 }
 
 /**
@@ -115,9 +224,10 @@ export function forkContext(parent: WorkflowContext, shared?: ReadonlySet<object
     ...parent,
     stepResults,
     metadata,
-    get: <T = any>(stepName: string) => stepResults.get(stepName)?.output as T | undefined,
+    get: <T = any>(name: string) => valueOf<T>(fork, name),
     set: (key: string, value: any) => { metadata[key] = value; written.add(key); },
   };
+  setWatch(fork, watchOf(parent));
   forks.set(fork, { histories: new Map(), written, shared, parent: forks.get(parent) });
   return fork;
 }

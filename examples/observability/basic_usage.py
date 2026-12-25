@@ -24,7 +24,7 @@ obs.init()
 # Create an agent
 agent = Agent(
     instructions="You are a helpful assistant.",
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
 )
 
 # Use trace context manager for complete workflow tracing
@@ -36,7 +36,7 @@ with obs.trace("chat-session", session_id="user-123"):
 
 # Log LLM calls manually if needed
 obs.log_llm_call(
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
     input_messages="What is 2+2?",
     output="4",
     input_tokens=10,

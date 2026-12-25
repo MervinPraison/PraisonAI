@@ -56,14 +56,14 @@ def test_recording_mirror_satisfies_protocol():
 
 def test_no_mirror_zero_overhead():
     """Unset mirror → no writer thread, no behaviour change."""
-    before = threading.active_count()
+    before = set(threading.enumerate())  # an earlier test's thread may end meanwhile
     with tempfile.TemporaryDirectory() as d:
         store = DefaultSessionStore(session_dir=d)
         assert store._mirror_writer is None
         assert store.add_message("s1", "user", "hello") is True
         # flush_mirror is a no-op that returns True when unconfigured.
         assert store.flush_mirror() is True
-    assert threading.active_count() == before
+    assert not set(threading.enumerate()) - before
 
 
 def test_mirror_receives_appended_records():
@@ -292,8 +292,8 @@ def test_failed_construction_leaks_no_thread():
             f.write("x")
         bad_dir = os.path.join(bad_parent, "sessions")
 
-        before = threading.active_count()
+        before = set(threading.enumerate())  # an earlier test's thread may end meanwhile
         with pytest.raises(OSError):
             DefaultSessionStore(session_dir=bad_dir, mirror=mirror)
         # No idle daemon thread left behind by the failed construction.
-        assert threading.active_count() == before
+        assert not set(threading.enumerate()) - before

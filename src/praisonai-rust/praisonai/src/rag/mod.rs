@@ -288,7 +288,7 @@ impl RAGConfig {
         self
     }
 
-    /// Enable reranking
+    /// Enable reranking. Has no effect, see [`RAGConfig::rerank`](Self#structfield.rerank).
     pub fn rerank(mut self, enable: bool) -> Self {
         self.rerank = enable;
         self
@@ -305,7 +305,8 @@ impl RAGConfig {
 // RETRIEVAL CONFIG
 // =============================================================================
 
-/// Unified retrieval configuration (Agent-first).
+/// Unified retrieval configuration. For your own use: agents do not read it.
+/// Use [`RAG`] or give the agent a tool that searches.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetrievalConfig {
     /// Enable RAG

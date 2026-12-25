@@ -19,7 +19,7 @@ Read the [Python SDK guide](src/praisonai-agents/AGENTS.md) for Python changes. 
 | MCP server host (`praisonai-mcp`) | [src/praisonai-mcp/](src/praisonai-mcp/) | [C12 manifest](src/praisonai/tests/PRAISONAI_MCP_MANIFEST.md), `pytest tests/unit/ tests/mcp_server/` |
 | Sandbox backends (`praisonai-sandbox`) | [src/praisonai-sandbox/](src/praisonai-sandbox/) | [C13 manifest](src/praisonai/tests/PRAISONAI_SANDBOX_MANIFEST.md), `pytest tests/ -m 'not network and not local_service'` |
 | Deployment (`praisonai-deploy`) | [src/praisonai-deploy/](src/praisonai-deploy/) | [C14 manifest](src/praisonai/tests/PRAISONAI_DEPLOY_MANIFEST.md), `pytest tests/ -m 'not network and not local_service'` |
-| TypeScript and JavaScript SDK (npm `praisonai`) | [src/praisonai-ts/](src/praisonai-ts/) | [TypeScript SDK guide](src/praisonai-ts/AGENTS.md), `npm run build && npm test` |
+| TypeScript and JavaScript SDK (npm `praisonai`) | [src/praisonai-ts/](src/praisonai-ts/) | [TypeScript SDK guide](src/praisonai-ts/AGENTS.md), `npm run build && npx tsc -p tsconfig.test.json && npm test` |
 | Rust SDK and CLI | [src/praisonai-rust/](src/praisonai-rust/) | [Rust SDK guide](src/praisonai-rust/AGENTS.md), `cargo test --workspace` |
 | Desktop app | [src/praisonai-desktop/](src/praisonai-desktop/) | [Desktop CI](.github/workflows/desktop.yml) and [release checks](.github/workflows/desktop-release.yml) |
 | Mobile app | [src/praisonai-mobile/](src/praisonai-mobile/) | [Mobile CI](.github/workflows/mobile.yml), including the TypeScript SDK build used by the app |
@@ -73,6 +73,6 @@ Use the shared helper for each concern; do not write a one-off check:
 | Server bind and token | `require_bind_token`, `token_matches` (`agent/launch_security.py`) |
 | A path from a model, a peer or a project file | `resolve_inside` (`tools/path_safety.py`) |
 | An outbound URL from a model or a peer | `safe_fetch`, `safe_stream` (`tools/url_safety.py`) |
-| Settings read from a project folder | `key_allowed`, `drop_project_trust_keys` (`config/trust.py`) |
+| Project folder settings, `.env` | `key_allowed`, `drop_project_trust_keys` (`config/trust.py`), `drop_project_env` |
 | MCP servers named in a project file | `mcp/trust.py` (`mcp.trusted_servers` in the user's config) |
 | A tool with an outside effect | Declare that it needs approval; `tests/unit/approval/test_side_effect_tools_require_approval.py` lists every such tool |

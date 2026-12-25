@@ -6,6 +6,7 @@
 //   2. dist/esm/package.json repeats `sideEffects` and `browser` from the root.
 //      Bundlers read the package.json nearest to a file, which is this one: on
 //      the root alone, both would do nothing for `import`.
+//   3. native-entry.js writes `praisonai/mobile` for React Native.
 
 const fs = require('fs');
 const path = require('path');
@@ -44,6 +45,12 @@ function main() {
   fs.writeFileSync(path.join(ESM_DIR, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
 }
 
-if (require.main === module) main();
+if (require.main === module) {
+  main();
+  require('./native-entry').buildNativeEntry().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
 
 module.exports = { rewriteDeclaration, esmManifest };

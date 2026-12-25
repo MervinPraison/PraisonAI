@@ -6,23 +6,22 @@
  * - Langfuse   - delivers, via the optional `langfuse` SDK. `isEnabled` is true
  *                only once initialize() has built a client from that SDK.
  * - LangSmith  - delivers over HTTP, once an API key is set.
+ * - LangWatch, Arize, Axiom, Braintrust, Helicone, Laminar, Maxim, Scorecard,
+ *   SigNoz, Traceloop and Weave - deliver over HTTP with OpenTelemetry's
+ *   protocol, once their key is set. No package is needed.
  * - console    - prints traces locally (built-in).
  * - memory     - keeps traces in process (built-in).
  * - noop       - discards everything, and says so (`isEnabled === false`).
  *
- * LangWatch, Arize, Axiom, Braintrust, Helicone, Laminar, Maxim,
- * Patronus, Scorecard, SigNoz, Traceloop and Weave have adapter shells but NO
- * delivery: they record spans in memory and send nothing to the vendor. They
- * report `isEnabled === false`, warn on construction, and warn again on
- * flush(). Do not rely on them to get traces off the machine. See
- * `adapters/external/undelivered.ts`.
+ * Patronus has retired its platform: its adapter keeps spans in memory, reports
+ * `isEnabled === false`, and warns.
  * 
  * @example Basic usage
  * ```typescript
  * import { createObservabilityAdapter, setObservabilityAdapter } from 'praisonai';
  * 
- * // Enable observability. Always check isEnabled: an adapter with no delivery
- * // implementation reports false and will not send your traces anywhere.
+ * // Enable observability. Check isEnabled: an adapter without its key or package
+ * // reports false and will not send your traces anywhere.
  * const adapter = await createObservabilityAdapter('langfuse');
  * if (!adapter.isEnabled) {
  *   console.warn('traces will stay in memory only');

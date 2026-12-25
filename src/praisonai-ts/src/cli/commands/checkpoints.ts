@@ -5,6 +5,7 @@
 
 import { CheckpointManager, createCheckpointManager, createFileCheckpointStorage } from '../features/checkpoints';
 import { cliPath } from '../runtime/local-store';
+import { fail } from '../output/errors';
 import { printPlainHelp } from '../output/help';
 
 let manager: CheckpointManager | null = null;
@@ -96,8 +97,7 @@ async function handleList(isJson: boolean, storagePath?: string): Promise<void> 
 async function handleGet(args: string[], isJson: boolean, storagePath?: string): Promise<void> {
   const id = args[0];
   if (!id) {
-    console.error('Error: Checkpoint ID is required');
-    process.exit(1);
+    fail('Checkpoint ID is required', isJson);
   }
 
   const mgr = getManager(storagePath);
@@ -154,8 +154,7 @@ async function handleRestore(args: string[], isJson: boolean, storagePath?: stri
 async function handleDelete(args: string[], isJson: boolean, storagePath?: string): Promise<void> {
   const id = args[0];
   if (!id) {
-    console.error('Error: Checkpoint ID is required');
-    process.exit(1);
+    fail('Checkpoint ID is required', isJson);
   }
 
   const mgr = getManager(storagePath);
@@ -179,16 +178,14 @@ async function handleDelete(args: string[], isJson: boolean, storagePath?: strin
 async function handleExport(args: string[], isJson: boolean, storagePath?: string): Promise<void> {
   const id = args[0];
   if (!id) {
-    console.error('Error: Checkpoint ID is required');
-    process.exit(1);
+    fail('Checkpoint ID is required', isJson);
   }
 
   const mgr = getManager(storagePath);
   const exported = await mgr.export(id);
 
   if (!exported) {
-    console.error(`Checkpoint ${id} not found`);
-    process.exit(1);
+    fail(`Checkpoint ${id} not found`, isJson);
   }
 
   console.log(exported);
@@ -197,8 +194,7 @@ async function handleExport(args: string[], isJson: boolean, storagePath?: strin
 async function handleImport(args: string[], isJson: boolean, storagePath?: string): Promise<void> {
   const jsonData = args[0];
   if (!jsonData) {
-    console.error('Error: JSON data is required');
-    process.exit(1);
+    fail('JSON data is required', isJson);
   }
 
   const mgr = getManager(storagePath);

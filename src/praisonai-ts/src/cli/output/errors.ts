@@ -123,3 +123,10 @@ export async function exitWithError(
 export function exitMissingArg(outputFormat: string, message: string): Promise<never> {
   return exitWithError(outputFormat, message, { code: ERROR_CODES.MISSING_ARG, exitCode: EXIT_CODES.INVALID_ARGUMENTS });
 }
+
+/** Report a problem and exit, for a command whose JSON is plain `{ success, error }`. */
+export function fail(message: string, isJson: boolean): never {
+  if (isJson) console.log(JSON.stringify({ success: false, error: message }));
+  else console.error(`Error: ${message}`);
+  process.exit(EXIT_CODES.RUNTIME_ERROR);
+}

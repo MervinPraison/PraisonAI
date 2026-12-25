@@ -20,12 +20,13 @@ const json = (body: unknown, status = 200, headers = {}): Handler => (_req, res)
   res.end(typeof body === 'string' ? body : JSON.stringify(body));
 };
 const fail = (status: number, error: unknown, headers = {}) => json({ error }, status, headers);
-/** Sends the parts one by one; a number waits, `null` breaks the connection. */
+/** Sends the parts one by one; a number waits, 0 only until the last part is on its way, `null` breaks the connection. */
 const events = (...parts: Array<string | Buffer | number | null>): Handler => async (_req, res) => {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   for (const part of parts) {
     if (part === null) return res.destroy();
-    if (typeof part === 'number') await sleep(part);
+    if (part === 0) await new Promise(setImmediate);
+    else if (typeof part === 'number') await sleep(part);
     else res.write(part);
   }
   res.end();
@@ -34,14 +35,16 @@ const chunk = (content: string, finish_reason: string | null = null) =>
   `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content }, finish_reason }] })}`;
 const DONE = 'data: [DONE]\n\n';
 const slowly = Array.from({ length: 50 }, (_, i) => [`${chunk(`${i}`)}\n\n`, 10]).flat();
-const inBytes = (text: string) => [...Buffer.from(text)].flatMap((byte) => [Buffer.from([byte]), 1]);
+const inBytes = (text: string) => [...Buffer.from(text)].flatMap((byte) => [Buffer.from([byte]), 0]);
 
 let handler: Handler;
 let last: any;
+let closed: Promise<unknown> | undefined;
 const server = http.createServer(async (req, res) => {
   const seen: any = { method: req.method, url: req.url, headers: req.headers, body: '' };
   last = seen;
   res.on('close', () => { seen.dropped = !res.writableEnded; });
+  closed = new Promise((done) => res.on('close', done));
   for await (const part of req) seen.body += part;
   handler(req, res);
 });
@@ -70,7 +73,7 @@ interface Case {
 }
 
 async function outcome(Client: any, test: Case): Promise<any> {
-  last = undefined;
+  last = closed = undefined;
   handler = test.answer ?? (() => {});
   const controller = new AbortController();
   const result: any = {};
@@ -89,7 +92,7 @@ async function outcome(Client: any, test: Case): Promise<any> {
   } catch (error) {
     result.error = describeError(error);
   }
-  if (test.leave || last?.dropped === undefined) await sleep(40);
+  if (last?.dropped === undefined) await Promise.race([sleep(40), ...(closed ? [closed] : [])]);
   if (last) {
     const headers = Object.entries(last.headers).filter(([name]) => name !== 'user-agent' && !name.startsWith('x-stainless'));
     result.request = { ...last, headers: Object.fromEntries(headers.sort()) };
@@ -191,6 +194,19 @@ it('uses one connection for answers and finished streams, and leaves nothing on 
   expect(ports.size).toBe(1);
   expect(add).toHaveBeenCalledTimes(4);
   expect(remove).toHaveBeenCalledTimes(4);
+});
+
+it('leaves the key out of an error, also when the server quotes it', async () => {
+  const key = 'k-0123456789';
+  for (const answer of [
+    ((req, res) => fail(401, { message: `wrong: ${req.headers.authorization}` })(req, res)) as Handler,
+    ((req, res) => { res.writeHead(400); res.end(`<p>${req.headers.authorization}</p>`); }) as Handler,
+  ]) {
+    handler = answer;
+    const error: any = await createChat(new OpenAIFetchClient({ apiKey: key, baseURL, maxRetries: 0 } as any), { model: 'm', messages: [] } as any).catch((e: Error) => e);
+    expect(error.message).toContain('Bearer [REDACTED]');
+    expect(`${error.message} ${error.stack} ${JSON.stringify(error)}`).not.toContain(key);
+  }
 });
 
 it('BaseLLM sends through a package client that you asked for or supply', async () => {

@@ -5,6 +5,7 @@ import {
   ApprovalManager,
   createCLIApprovalPrompt,
   getApprovalManager,
+  type ToolApprovalDetails,
 } from '../../ai/tool-approval';
 
 /**
@@ -18,8 +19,8 @@ export function createDefaultApprovalManager(): ApprovalManager {
   manager.onApprovalRequest((request, context) => {
     const shared = getApprovalManager();
     if (!shared.hasBackend) return prompt(request, context);
-    const { toolInvocationId, toolName, input, reason } = request;
-    return shared.requestApproval({ toolInvocationId, toolName, input, reason, signal: context?.signal });
+    const { toolInvocationId, toolName, input, reason, agentName, riskLevel } = request;
+    return shared.requestApproval({ toolInvocationId, toolName, input, reason, agentName, riskLevel, ...context });
   });
   return manager;
 }
@@ -44,4 +45,54 @@ export function resolveApprovalOption(approval: unknown): ApprovalManager | unde
     `Invalid approval value (${got}). Use true, false or an ApprovalManager. ` +
     'To use an approval backend, pass approval: true and call setApprovalBackend(backend).'
   );
+}
+
+/** The arguments of calls that an agent's own `approval` let through, so the tool does not ask again. */
+const approvedCalls = new WeakSet<object>();
+export const wasApproved = (args: object): boolean => approvedCalls.has(args);
+
+/**
+ * A tool with `approval` asks in its own `execute()`, which a command of
+ * `toolsRunOn` takes the place of: ask before the place is chosen. Gives the
+ * arguments to run it with.
+ */
+export async function askBeforePlacing(tool: object | undefined, args: Record<string, unknown>, context: object): Promise<Record<string, unknown>> {
+  const { needsApproval, askFirst } = (tool ?? {}) as { needsApproval?: unknown; askFirst?(args: object, context: object): Promise<Record<string, unknown>> };
+  if (!needsApproval || !askFirst || wasApproved(args)) return args;
+  const allowed = await askFirst.call(tool, args, context);
+  approvedCalls.add(allowed);
+  return allowed;
+}
+
+/**
+ * Ask `manager` about one tool call: the arguments to run it with, or the refusal the model is told.
+ * `approved`: the autonomy level of this agent lets the call through. It is said with each call, because
+ * the manager may be shared with agents that have another level.
+ */
+export async function askApproval(
+  manager: ApprovalManager,
+  agent: { name: string },
+  call: { id: string; name: string; args: Record<string, unknown> },
+  signal?: AbortSignal,
+  { approved: autoApprove, owner = agent }: { approved?: boolean; owner?: object } = {},
+): Promise<{ args: Record<string, unknown> } | { refusal: string }> {
+  let details: ToolApprovalDetails = {};
+  const approved = await manager.requestApproval({
+    toolInvocationId: call.id,
+    toolName: call.name,
+    input: call.args,
+    agentName: agent.name,
+    owner,
+    autoApprove,
+    onDetails: (told) => { details = told; },
+    signal,
+  });
+  const { modifiedArgs, feedback } = details;
+  if (approved) {
+    const args = modifiedArgs && Object.keys(modifiedArgs).length > 0 ? modifiedArgs : call.args;
+    approvedCalls.add(args);
+    return { args };
+  }
+  const refusal = `Error: Tool call "${call.name}" was denied by the approval gate.`;
+  return { refusal: feedback ? `${refusal} Do not retry it as it is. Guidance: ${feedback}` : refusal };
 }

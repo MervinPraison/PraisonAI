@@ -84,3 +84,27 @@ def test_gemini_default_helper_model_is_active(method):
 
     assert result == "ok"
     assert mock_client.interactions.create.call_args.kwargs["model"] == "gemini-3.8-flash"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_default_research_request_uses_a_current_model_with_web_search(stream):
+    agent = DeepResearchAgent(api_key="test-key", verbose=False)
+    response = _make_reasoning_then_message_response("report")
+    response.output[1].content[0].annotations = []
+    client = MagicMock()
+    client.responses.create.return_value = (
+        [MagicMock(type="response.completed", response=response)] if stream else response
+    )
+    agent._openai_client = client
+
+    assert agent.research("quantum computing", stream=stream).report == "report"
+
+    sent = client.responses.create.call_args.kwargs
+    assert sent["model"] == "gpt-5.6-sol"
+    assert sent["tools"] == [{"type": "web_search_preview"}]
+    assert sent["reasoning"] == {"summary": "auto"}
+
+
+def test_named_deep_research_model_is_still_sent():
+    agent = DeepResearchAgent(model="o4-mini-deep-research", api_key="test-key")
+    assert agent.model == "o4-mini-deep-research-2025-06-26"

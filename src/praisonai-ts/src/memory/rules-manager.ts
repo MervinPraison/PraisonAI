@@ -18,6 +18,7 @@
  * ```
  */
 
+import { matchesRegex } from '../utils/matches-regex';
 import { randomUUID } from '../utils/uuid';
 
 /**
@@ -207,7 +208,7 @@ export class RulesManager {
             const pattern = typeof rule.pattern === 'string'
                 ? new RegExp(rule.pattern, 'i')
                 : rule.pattern;
-            matched = pattern.test(content);
+            matched = matchesRegex(pattern, content);
         }
 
         if (!matched) {

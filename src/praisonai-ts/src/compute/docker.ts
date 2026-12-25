@@ -13,21 +13,23 @@ import {
   ComputeInstance,
   ComputeProvider,
   ExecResult,
+  prepareInstance,
+  shellQuote,
+  stoppedByTimeout,
+  withTimeout,
 } from './types';
 import { LocalCompute } from './local';
+import { nodeBuiltin } from '../utils/node-builtin';
 
 const DEFAULT_IMAGE = 'python:3.11-slim';
 
-/** Quote an argument for `sh -c`, so a filename with a space cannot become two arguments. */
-function shellQuote(value: string): string {
-  return `'${String(value).replace(/'/g, `'\\''`)}'`;
-}
-
 export class DockerCompute implements ComputeProvider {
   readonly name = 'docker';
+  readonly needs = 'the docker command and a running Docker daemon';
   private host = new LocalCompute();
   private hostInstance: string | null = null;
   private containers = new Map<string, ComputeInstance>();
+  private exitHook = false;
 
   private async runOnHost(command: string, timeoutSeconds = 60): Promise<ExecResult> {
     if (!this.hostInstance) {
@@ -55,8 +57,15 @@ export class DockerCompute implements ComputeProvider {
       .map(([key, value]) => `-e ${shellQuote(`${key}=${value}`)}`)
       .join(' ');
 
+    const limits = [
+      config.cpu ? `--cpus ${Number(config.cpu)}` : '',
+      config.memoryMb ? `--memory ${Number(config.memoryMb)}m` : '',
+      config.networking?.type === 'none' ? '--network none' : '',
+      config.options?.pidsLimit ? `--pids-limit ${Number(config.options.pidsLimit)}` : '',
+    ].filter(Boolean).join(' ');
+
     const command =
-      `docker run -d --rm -w ${shellQuote(workdir)} ${envFlags} ` +
+      `docker run -d --rm -w ${shellQuote(workdir)} ${limits} ${envFlags} ` +
       `${shellQuote(image)} sh -c 'sleep infinity'`;
     const result = await this.runOnHost(command, 300);
 
@@ -77,7 +86,20 @@ export class DockerCompute implements ComputeProvider {
       metadata: { image, workdir },
     };
     this.containers.set(containerId, instance);
+    await this.removeOnExit();
+    await prepareInstance(this, containerId, config);
     return instance;
+  }
+
+  /** A container nobody shut down would sleep forever, and only this object knows its id. */
+  private async removeOnExit(): Promise<void> {
+    if (this.exitHook) return;
+    this.exitHook = true;
+    const { spawn } = await nodeBuiltin('child_process');
+    process.once('exit', () => {
+      if (this.containers.size === 0) return;
+      spawn('docker', ['rm', '-f', ...this.containers.keys()], { detached: true, stdio: 'ignore' }).unref();
+    });
   }
 
   async execute(instanceId: string, command: string, config: ComputeConfig = {}): Promise<ExecResult> {
@@ -97,20 +119,13 @@ export class DockerCompute implements ComputeProvider {
       .join(' ');
     const timeoutSeconds = config.timeoutSeconds ?? 60;
     // Enforce the timeout INSIDE the container, not just on the host-side
-    // `docker exec` client. Killing the client would leave the command still
-    // running in the container -- the public contract says a provider kills the
-    // command at `timeoutSeconds`, so we wrap it in the container's own
-    // `timeout`, which sends SIGKILL 5s after the deadline (`-k 5`). `timeout`
-    // exiting 124 is mapped back to a real timeout outcome below. Give the host
-    // client a small margin so the in-container timeout fires first.
-    const inner = `timeout -k 5 ${timeoutSeconds} sh -c ${shellQuote(command)}`;
+    // `docker exec` client: killing the client would leave the command running.
+    // The host client gets a margin so the in-container timeout fires first.
     const wrapped =
       `docker exec -w ${shellQuote(workdir)} ${envFlags} ${shellQuote(instanceId)} ` +
-      `sh -c ${shellQuote(inner)}`;
+      `sh -c ${shellQuote(withTimeout(command, timeoutSeconds))}`;
     const result = await this.runOnHost(wrapped, timeoutSeconds + 10);
-    // `timeout` reports 124 when it killed the command; surface that as the
-    // provider's timeout outcome rather than a plain non-zero exit.
-    if (!result.timedOut && result.exitCode === 124) {
+    if (!result.timedOut && stoppedByTimeout(result.exitCode, result.durationMs, timeoutSeconds)) {
       return { ...result, exitCode: null, timedOut: true };
     }
     return result;
