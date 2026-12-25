@@ -31,8 +31,9 @@ def show(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("module,mark", [(trace, "✗"), (status, "✗"), (editor, "⚠")], ids=["trace", "status", "editor"])
-@pytest.mark.parametrize("output", ['{"error": "card declined"}', '{"error": "cut off after 200 charac', ""],
-                         ids=["error", "truncated", "empty"])
+@pytest.mark.parametrize("output", ['{"error": "card declined"}', '{"error": {"message": "card declined"}}',
+                                    '{"error": "cut off after 200 charac', ""],
+                         ids=["error", "object", "truncated", "empty"])
 def test_a_failed_tool_is_marked_as_failed(show, module, mark, output):
     text = show(module, output, False)
     assert mark in text and "✓" not in text

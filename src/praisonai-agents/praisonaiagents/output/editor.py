@@ -412,9 +412,9 @@ class EditorOutput:
                     if data.get('success') is True:
                         return f"✓ Created: {data['file_created']}" if data.get('file_created') else "✓ Success"
                     if data.get('success') is False:
-                        return f"⚠ Failed: {data.get('error', 'Unknown')[:80]}"
+                        return f"⚠ Failed: {str(data.get('error') or 'Unknown')[:80]}"
                     if data.get('error'):
-                        return f"⚠ {data['error'][:80]}"
+                        return f"⚠ {str(data['error'])[:80]}"
                     if data.get('stdout'):
                         first_line = data['stdout'].strip().split('\n')[0][:80]
                         return f"✓ {first_line}"
