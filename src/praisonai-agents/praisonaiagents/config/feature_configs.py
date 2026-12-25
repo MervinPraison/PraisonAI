@@ -85,10 +85,10 @@ def available_memory_backends() -> List[str]:
 def validate_memory_backend(backend: Union[str, "MemoryBackend"]) -> str:
     """Normalise a backend name; raise rather than substitute a different store."""
     from .parse_utils import make_preset_error
-    from ..memory.adapters.registry import MEMORY_PROVIDER_ALIASES
+    from ..memory.adapters import registry  # the package first: see _lazy._import_module
 
     name = backend.value if isinstance(backend, MemoryBackend) else str(backend)
-    name = MEMORY_PROVIDER_ALIASES.get(name.strip().lower(), name.strip().lower())
+    name = registry.MEMORY_PROVIDER_ALIASES.get(name.strip().lower(), name.strip().lower())
     valid = available_memory_backends()
     if name in valid:
         return name

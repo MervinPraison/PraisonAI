@@ -1428,7 +1428,7 @@ Provide a JSON with the structure:
         - Guardrails with validation feedback
         - Status tracking
         """
-        from ..utils.deprecation import warn_deprecated_param
+        from ..utils import warn_deprecated_param
         warn_deprecated_param(
             "process='workflow'",
             since="1.0.0",

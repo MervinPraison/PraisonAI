@@ -166,7 +166,7 @@ def get_data_dir() -> Path:
     # Check legacy location (backward compat)
     legacy_path = home / LEGACY_DIR_NAME
     if legacy_path.exists():
-        from .utils.deprecation import warn_deprecated_param
+        from .utils import warn_deprecated_param
         warn_deprecated_param(
             "legacy data directory",
             since="1.0.0",
