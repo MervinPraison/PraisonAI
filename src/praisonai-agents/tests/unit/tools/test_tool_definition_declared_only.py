@@ -14,6 +14,7 @@ import sys
 import pytest
 
 import praisonaiagents
+from tests.source_scan import names_text, parse
 
 PKG = pathlib.Path(praisonaiagents.__file__).parent
 
@@ -85,7 +86,10 @@ def test_no_module_looks_up_names_in_main():
     """Guard: no SDK module resolves a name through ``__main__``."""
     offenders = []
     for path in PKG.rglob("*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        text = path.read_text(encoding="utf-8")
+        if "__main__" not in names_text(text):
+            continue
+        tree = parse(text, filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import) and any(a.name == "__main__" for a in node.names):
                 offenders.append(f"{path.relative_to(PKG)}:{node.lineno}")

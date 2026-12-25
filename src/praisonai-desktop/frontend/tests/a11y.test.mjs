@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname } from 'node:path';
 import { JSDOM } from 'jsdom';
+import { composerReady, pageReady, quiet } from './page.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -29,7 +30,8 @@ const SRV = createServer((req, res) => {
 await new Promise((r) => SRV.listen(0, r));
 SRV.unref();
 const ORIGIN = 'http://127.0.0.1:' + SRV.address().port;
-process.on('exit', () => SRV.close());
+// An idle keep-alive connection would hold the process open for seconds after the last test.
+test.after(() => SRV.closeAllConnections());
 const PORT = 65000;
 
 async function boot() {
@@ -55,11 +57,7 @@ async function boot() {
     },
   });
   const { window } = dom;
-  for (let i = 0; i < 80; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (window.document.getElementById('p') && !window.document.getElementById('p').disabled) break;
-  }
-  await new Promise((r) => setTimeout(r, 120));
+  await pageReady(window, composerReady);
   return { window, doc: window.document };
 }
 
@@ -147,10 +145,10 @@ test('closing the overlay returns focus to whatever opened it', async () => {
   const opener = doc.getElementById('settings');
   opener.focus();
   click(opener);
-  await new Promise((r) => setTimeout(r, 120));
+  await quiet();
   assert.ok(doc.getElementById('overlay').classList.contains('open'));
   doc.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-  await new Promise((r) => setTimeout(r, 60));
+  await quiet();
   assert.equal(doc.activeElement, opener,
     `focus went to ${doc.activeElement?.id || doc.activeElement?.tagName} instead of the opener`);
 });

@@ -20,6 +20,7 @@ import pathlib
 import re
 import secrets
 import signal
+import socketserver
 import stat
 import subprocess
 import sys
@@ -274,6 +275,18 @@ def read_text_file(path) -> str:
     out. A model asked to reason over it will do so confidently.
     """
     return pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+
+
+class EngineServer(ThreadingHTTPServer):
+    """Binds without looking up the name of 127.0.0.1, which http.server does.
+
+    Where reverse DNS is slow that takes 35 seconds, and the shell gives up on
+    an engine that has not announced its port after 30.
+    """
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def allow_address_reuse(platform=None) -> bool:
@@ -4939,8 +4952,8 @@ def main():
     # Port 0: the kernel assigns a free one, so a collision is impossible.
     # Set before construction: the socket is bound inside __init__, so a later
     # assignment would come too late to affect it.
-    ThreadingHTTPServer.allow_reuse_address = allow_address_reuse()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    EngineServer.allow_reuse_address = allow_address_reuse()
+    server = EngineServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
     write_engine_token()
     write_lock(port)

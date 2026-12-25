@@ -181,12 +181,14 @@ fn mock_server_process() {
             // Pages that are fine one by one, but not together.
             Some("tools/list") if mode == "flood" => {
                 let page: usize = params["cursor"].as_str().map_or(0, |c| c.parse().unwrap());
-                let tool = json!({"name": "t", "description": "x".repeat(9 << 20)});
-                let mut result = json!({"tools": [tool]});
-                if page < 4 {
-                    result["nextCursor"] = json!((page + 1).to_string());
-                }
-                answer(id, result);
+                let next = match page {
+                    0..=3 => format!(r#","nextCursor":"{}""#, page + 1),
+                    _ => String::new(),
+                };
+                // Put together by hand: serde_json takes a second in a debug build.
+                let long = "x".repeat(9 << 20);
+                let tool = format!(r#"{{"name":"t","description":"{long}"}}"#);
+                println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{tool}]{next}}}}}"#);
             }
             Some("tools/list") => {
                 let page: usize = params["cursor"].as_str().map_or(0, |c| c.parse().unwrap());
@@ -583,21 +585,21 @@ async fn no_reconnect_when_switched_off() {
 
 #[tokio::test]
 async fn timeouts_end_the_wait_and_cancel_the_request() {
-    let mut mcp = MCP::new()
+    let mut silent = MCP::new()
         .transport(mock_transport("silent").timeout(1))
         .build()
         .unwrap();
-    let error = mcp.connect().await.unwrap_err();
-    assert!(error.to_string().contains("timed out"), "{error}");
-
     // Long enough to start the process on a busy machine.
     let mut mcp = MCP::new()
         .transport(mock_transport("normal").timeout(3))
         .build()
         .unwrap();
     mcp.connect().await.unwrap();
-    let error = call(&mcp, "hang", json!({})).await.unwrap_err();
-    assert!(error.to_string().contains("timed out"), "{error}");
+    // Both only wait, so they do it at the same time.
+    let (connected, hung) = tokio::join!(silent.connect(), call(&mcp, "hang", json!({})));
+    for error in [connected.unwrap_err(), hung.unwrap_err()] {
+        assert!(error.to_string().contains("timed out"), "{error}");
+    }
     // The connection survives, and the server heard about it. The caller
     // giving up counts too.
     let given_up = tokio::time::timeout(Duration::from_millis(50), call(&mcp, "hang", json!({})));
