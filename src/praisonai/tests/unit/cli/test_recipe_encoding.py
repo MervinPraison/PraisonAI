@@ -81,7 +81,7 @@ def test_every_reader_reads_the_recipe(tmp_path, monkeypatch, encoding, newline)
     assert optimizer.apply_improvements(tmp_path, ["x"])
     assert [GOAL in p for p in prompts] == [True, True]
     assert GOAL in recipe.read_bytes().decode("utf-8")
-    assert GOAL in (tmp_path / "agents.yaml.bak").read_bytes().decode("utf-8")
+    assert (tmp_path / "agents.yaml.bak").read_bytes() == RECIPE.replace("\n", newline).encode(encoding)
 
     (tmp_path / "TEMPLATE.yaml").write_bytes(f'name: t{newline}description: "{GOAL}"'.encode(encoding))
     assert loader._parse_template_file(tmp_path).description == GOAL
@@ -153,6 +153,7 @@ READERS = {
 def test_every_command_reads_the_recipe(tmp_path, monkeypatch, cp1252, reader, encoding):
     (tmp_path / "agents.yaml").write_bytes(RECIPE.encode(encoding))
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("praisonai.n8n.client.N8nClient.test_connection", lambda self: False)
     loaded, load = [], yaml.safe_load
     monkeypatch.setattr(yaml, "safe_load", lambda stream: loaded.append(load(stream)) or loaded[-1])
     name, read = READERS[reader]
