@@ -1415,6 +1415,40 @@ def _maybe_autostart_runtime(output_mode: Optional[str], *, json_stdout: bool = 
     return True
 
 
+# Options of ``run`` that the legacy parser spells the same but reads as something
+# else: it accepts three ``--output`` values only, ``-f`` is ``--file`` and ``-s``
+# is ``--save``.
+_LEGACY_ARGV_COLLISIONS = ("--output", "-f", "-s")
+
+
+@contextmanager
+def _legacy_argv():
+    """Hide ``run``'s colliding options while ``PraisonAI.run()`` re-reads argv.
+
+    Their values already reach the legacy path through ``praison.args`` and the
+    constructor, so nothing is lost by hiding them.
+    """
+    import sys
+
+    original = sys.argv
+    kept, tokens = [], iter(original)
+    for token in tokens:
+        if token == "--":
+            kept += [token, *tokens]
+        elif token in _LEGACY_ARGV_COLLISIONS:
+            next(tokens, None)
+        elif not (
+            token.startswith("--output=")
+            or (token[:2] in ("-f", "-s") and len(token) > 2)
+        ):
+            kept.append(token)
+    sys.argv = kept
+    try:
+        yield
+    finally:
+        sys.argv = original
+
+
 @contextmanager
 def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
     """Run the enclosed block inside an isolated git worktree/branch.
@@ -2206,12 +2240,11 @@ def run_main(
     # restore immediately so ``_run_prompt`` owns the mode for the run itself
     # (and its own restore). The guard mirrors ``_run_prompt``'s — only the
     # neutral TEXT controller is upgraded, so an explicit global
-    # quiet/verbose/screen-reader/json keeps winning, and only the direct-prompt
-    # path (which reaches ``_run_prompt``) is affected.
+    # quiet/verbose/screen-reader/json keeps winning. A YAML target does the same
+    # switch in ``_run_yaml_with_output``.
     from ..output.event_bridge import SCHEMA_VERSION
     _frame_start_as_ndjson = (
         output_mode == "stream-json"
-        and not _is_yaml_file(target)
         and not (agent or command)
         and output.mode == OutputMode.TEXT
     )
@@ -2439,12 +2472,26 @@ def _yaml_json_stdout(output_mode, output):
 
 
 def _run_yaml_with_output(runner, file_path: str, *, output_mode: Optional[str], **kwargs):
-    """Reserve stdout for one JSON outcome while the legacy YAML runner prints."""
-    if not _yaml_json_stdout(output_mode, get_output_controller()):
-        return runner(file_path, output_mode=output_mode, **kwargs)
-
+    """Reserve stdout for JSON while the legacy YAML runner prints to stderr."""
     import sys
     from contextlib import redirect_stdout
+
+    output = get_output_controller()
+    previous_mode = getattr(output, "mode", None)
+    if previous_mode == OutputMode.STREAM_JSON or (
+        output_mode == "stream-json" and previous_mode == OutputMode.TEXT
+    ):
+        output.mode = OutputMode.STREAM_JSON
+        output.event_stream = sys.stdout
+        try:
+            with redirect_stdout(sys.stderr):
+                return runner(file_path, output_mode=output_mode, **kwargs)
+        finally:
+            output.event_stream = None
+            output.mode = previous_mode
+
+    if not _yaml_json_stdout(output_mode, output):
+        return runner(file_path, output_mode=output_mode, **kwargs)
 
     try:
         with redirect_stdout(sys.stderr):
@@ -2602,7 +2649,8 @@ def _run_from_file(
             praison.args = args
         
         # Run
-        result = praison.run()
+        with _legacy_argv():
+            result = praison.run()
         
         _record_session_usage(
             session_id or auto_save_name, model, output, agent_saves_totals=False
@@ -3387,7 +3435,8 @@ def _run_from_file_profiled(
     try:
         profiler.mark_exec_start()
         try:
-            result = praison.run()
+            with _legacy_argv():
+                result = praison.run()
         finally:
             profiler.mark_exec_end()
     finally:
