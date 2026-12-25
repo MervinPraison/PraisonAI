@@ -1,0 +1,84 @@
+"""AutoAgents planning: malformed replies are retried, and the configured endpoint is used."""
+import json
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from praisonaiagents.agents.autoagents import AutoAgents, AutoAgentsConfig
+
+VALID = {
+    "main_instruction": "Write about AI",
+    "process_type": "sequential",
+    "agents": [
+        {
+            "name": "Writer",
+            "role": "Writer",
+            "goal": "Write",
+            "backstory": "Writes",
+            "tools": [],
+            "tasks": [
+                {"name": "Write", "description": "Write it", "expected_output": "Text", "tools": []}
+            ],
+        }
+    ],
+}
+STRING_TASKS = json.loads(json.dumps(VALID))
+STRING_TASKS["agents"][0]["tasks"] = ["Write it"]
+TRUNCATED = json.dumps(VALID)[:40]
+
+
+def _build(**kwargs):
+    with patch.object(AutoAgents, "_create_agents_and_tasks", return_value=([], [])), \
+         patch("praisonaiagents.agents.agents.Agents.__init__", return_value=None):
+        return AutoAgents(instructions="Write about AI", max_agents=1, **kwargs)
+
+
+@pytest.mark.parametrize("first", [TRUNCATED, json.dumps(STRING_TASKS)], ids=["truncated", "string_tasks"])
+def test_llm_route_retries_malformed_reply(first):
+    llm = MagicMock()
+    llm.get_response.side_effect = [first, json.dumps(VALID)]
+    with patch("praisonaiagents.llm.supports_structured_outputs", return_value=False), \
+         patch("praisonaiagents.agents.autoagents.LLM", return_value=llm):
+        _build(llm="claude-3")
+    assert llm.get_response.call_count == 2
+    retry_prompt = llm.get_response.call_args_list[1].kwargs["prompt"]
+    assert "PREVIOUS ATTEMPT FAILED!" in retry_prompt
+    assert first in retry_prompt
+
+
+def test_structured_route_retries_parse_error_without_stale_response():
+    client = MagicMock()
+    client.parse_structured_output.side_effect = [
+        json.JSONDecodeError("Unterminated string", TRUNCATED, 10),
+        AutoAgentsConfig(**VALID),
+    ]
+    with patch("praisonaiagents.llm.supports_structured_outputs", return_value=True), \
+         patch("praisonaiagents.agents.autoagents.get_openai_client", return_value=client):
+        _build(llm="gpt-4o")
+    assert client.parse_structured_output.call_count == 2
+    retry_prompt = client.parse_structured_output.call_args_list[1].kwargs["messages"][1]["content"]
+    assert "PREVIOUS ATTEMPT FAILED!" in retry_prompt
+    assert "Unterminated string" in retry_prompt
+    assert "Your previous response was" not in retry_prompt
+
+
+def test_last_attempt_keeps_original_exception_type():
+    llm = MagicMock()
+    llm.get_response.return_value = TRUNCATED
+    with patch("praisonaiagents.llm.supports_structured_outputs", return_value=False), \
+         patch("praisonaiagents.agents.autoagents.LLM", return_value=llm), \
+         pytest.raises(json.JSONDecodeError):
+        _build(llm="claude-3")
+    assert llm.get_response.call_count == 3
+
+
+def test_structured_route_uses_configured_endpoint():
+    private = MagicMock()
+    private.parse_structured_output.return_value = AutoAgentsConfig(**VALID)
+    with patch("praisonaiagents.llm.supports_structured_outputs", return_value=True), \
+         patch("praisonaiagents.agents.autoagents.OpenAIClient", return_value=private) as cls, \
+         patch("praisonaiagents.agents.autoagents.get_openai_client") as shared:
+        _build(llm="gpt-4o", base_url="http://127.0.0.1:9/v1", api_key="custom-key")
+    cls.assert_called_once_with(api_key="custom-key", base_url="http://127.0.0.1:9/v1")
+    shared.assert_not_called()
+    private.parse_structured_output.assert_called_once()

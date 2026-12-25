@@ -28,7 +28,7 @@ def __getattr__(name):
     still allowing these names to be resolved and patched as module-level
     attributes (e.g. ``patch('...autoagents.LLM')``).
     """
-    if name in ("get_openai_client", "LLM"):
+    if name in ("get_openai_client", "LLM", "OpenAIClient"):
         from .. import llm as _llm
         value = getattr(_llm, name)
         setattr(sys.modules[__name__], name, value)
@@ -348,17 +348,16 @@ IMPORTANT: Each task MUST be an object with name, description, expected_output, 
             client = None
             
             # Prepare prompt for this attempt
-            if attempt > 0 and last_response and last_error:
-                # On retry, include the previous response and error
+            if attempt > 0 and last_error:
+                # On retry, include the previous response (when one was received) and error
+                previous = (
+                    f"Your previous response was:\n```json\n{last_response}\n```\n\n"
+                    if last_response else ""
+                )
                 prompt = f"""{base_prompt}
 
 PREVIOUS ATTEMPT FAILED!
-Your previous response was:
-```json
-{last_response}
-```
-
-Error: {last_error}
+{previous}Error: {last_error}
 
 REMEMBER: Tasks MUST be objects with the following structure:
 {{
@@ -371,15 +370,22 @@ REMEMBER: Tasks MUST be objects with the following structure:
 DO NOT use strings for tasks. Each task MUST be a complete object with all four fields."""
             else:
                 prompt = base_prompt
-            
-            # Resolve get_openai_client / LLM via module attributes so they stay
-            # lazily loaded yet remain patchable in tests (see module __getattr__).
+            # A reply that fails to parse must not be paired with an older one.
+            last_response = None
+
+            # Resolve get_openai_client / OpenAIClient / LLM via module attributes so
+            # they stay lazily loaded yet remain patchable in tests (see module __getattr__).
             _module = sys.modules[__name__]
             try:
                 # Check if we have OpenAI API and the model supports structured output
                 from ..llm import supports_structured_outputs
                 if self.llm and supports_structured_outputs(self.llm):
-                    client = _module.get_openai_client()
+                    if self.base_url or self.api_key:
+                        # Private client: honour the configured endpoint without
+                        # replacing the process-wide client.
+                        client = _module.OpenAIClient(api_key=self.api_key, base_url=self.base_url)
+                    else:
+                        client = _module.get_openai_client()
                     use_openai_structured = True
             except Exception as e:
                 # If OpenAI client is not available, we'll use the LLM class
@@ -456,10 +462,9 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
                 
                 return config
                 
-            except ValueError as e:
-                # Re-raise validation errors
-                raise
             except Exception as e:
+                # JSONDecodeError and pydantic ValidationError are ValueErrors too;
+                # retry them, and re-raise the original exception after the last attempt.
                 last_error = str(e)
                 if attempt < max_retries - 1:
                     logger.warning(f"Error generating configuration (attempt {attempt + 1}/{max_retries}): {e}")
