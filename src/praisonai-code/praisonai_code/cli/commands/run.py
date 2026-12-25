@@ -1359,7 +1359,7 @@ def _try_attach_runtime(
 _DAEMON_AUTOSTART_ENV = "PRAISONAI_DAEMON_AUTOSTART"
 
 
-def _maybe_autostart_runtime(output_mode: Optional[str]) -> bool:
+def _maybe_autostart_runtime(output_mode: Optional[str], *, json_stdout: bool = False) -> bool:
     """Spawn a detached loopback warm runtime so *later* runs attach warm.
 
     Opt-in via ``PRAISONAI_DAEMON_AUTOSTART=1``: the runtime keeps the
@@ -1373,8 +1373,10 @@ def _maybe_autostart_runtime(output_mode: Optional[str]) -> bool:
 
     if os.environ.get(_DAEMON_AUTOSTART_ENV, "").strip().lower() not in ("1", "true", "yes", "on"):
         return False
-    if output_mode in ("actions", "json", "stream", "stream-json"):
-        return False  # these modes never attach, so a runtime would be unused
+    if output_mode in _IN_PROCESS_OUTPUT_MODES and not (
+        output_mode == "json" and json_stdout
+    ):
+        return False  # these runs never attach (see _try_attach_runtime)
     try:
         from praisonai_code.runtime import get_runtime_descriptor
         from praisonai_code.runtime.descriptor import get_runtime_lock_path
@@ -2861,7 +2863,7 @@ def _run_prompt(
         if runtime_eligible:
             # Opt-in (PRAISONAI_DAEMON_AUTOSTART): leave a warm runtime ready
             # for the next eligible run; this run continues in-process.
-            _maybe_autostart_runtime(output_mode)
+            _maybe_autostart_runtime(output_mode, json_stdout=_json_stdout)
 
         # An --image attachment is handled by the vision path in
         # handle_direct_prompt (ImageHandler); the in-process path builds a
