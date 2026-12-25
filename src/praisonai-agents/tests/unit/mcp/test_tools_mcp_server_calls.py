@@ -97,6 +97,22 @@ def test_a_tool_that_mcp_cannot_offer_does_not_stop_the_server(monkeypatch):
     assert len(warnings) == 1 and "on_event" in warnings[0]
 
 
+def test_a_server_without_any_offered_tool_is_an_error():
+    with pytest.raises(ValueError, match="no tool to offer"):
+        ToolsMCPServer(tools=[on_event]).get_fastmcp()
+    assert asyncio.run(ToolsMCPServer().get_fastmcp().list_tools()) == []
+
+
+def test_the_stdio_server_leaves_stdout_to_the_protocol(monkeypatch, capsys):
+    server = ToolsMCPServer(tools=[search])
+    monkeypatch.setattr(server.get_fastmcp(), "run", lambda: None)
+
+    server.run_stdio()
+
+    printed = capsys.readouterr()
+    assert printed.out == "" and "search" in printed.err
+
+
 def test_the_built_in_memory_tools_are_offered():
     from praisonaiagents import tools
 

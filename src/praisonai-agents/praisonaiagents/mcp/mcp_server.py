@@ -18,6 +18,7 @@ Usage:
 import asyncio
 import functools
 import inspect
+import sys
 from praisonaiagents._logging import get_logger
 from typing import Any, Callable, Dict, List, Optional
 
@@ -211,16 +212,20 @@ class ToolsMCPServer:
         mcp = FastMCP(self.name)
         
         # Register each tool with FastMCP
+        refused = []
         for func in self.tools:
             try:
                 self._register_tool_with_fastmcp(mcp, func)
             except Exception as e:
                 # FastMCP refuses a parameter that has no JSON form. The other
                 # tools must stay reachable.
+                refused.append(e)
                 logger.warning(
                     "Tool %r is not offered over MCP: %s",
                     getattr(func, "__name__", func), e,
                 )
+        if refused and len(refused) == len(self.tools):
+            raise ValueError(f"MCP server {self.name!r} has no tool to offer: {refused[0]}") from refused[0]
         
         return mcp
     
@@ -259,8 +264,9 @@ class ToolsMCPServer:
         """Run the MCP server using stdio transport."""
         mcp = self.get_fastmcp()
         
-        print(f"🚀 Starting MCP server '{self.name}' with stdio transport")
-        print(f"🛠️  Available tools: {', '.join(self.get_tool_names())}")
+        # stdout carries the protocol
+        print(f"🚀 Starting MCP server '{self.name}' with stdio transport", file=sys.stderr)
+        print(f"🛠️  Available tools: {', '.join(self.get_tool_names())}", file=sys.stderr)
         
         mcp.run()
     

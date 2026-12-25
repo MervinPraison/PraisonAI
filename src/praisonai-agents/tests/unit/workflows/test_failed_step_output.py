@@ -167,3 +167,15 @@ def test_an_included_loop_over_a_failed_step_of_the_parent_runs_no_item():
     assert in_loop.prompts == []
     assert len(after.prompts) == 1
     assert (result["status"], result["error"]) == ("failed", "bad: kaboom")
+
+
+def test_a_nested_loop_over_the_output_of_a_failed_step_runs_no_item():
+    in_loop = fake("in_loop")
+    body = [failing("handler", output_variable="items"), loop(in_loop, over="items")]
+
+    result = run(loop(steps=body, over="xs"))
+
+    assert in_loop.prompts == []
+    assert result["status"] == "failed"
+    assert "no such workflow variable" not in str(result)
+    assert "kaboom" in str(result["error"])

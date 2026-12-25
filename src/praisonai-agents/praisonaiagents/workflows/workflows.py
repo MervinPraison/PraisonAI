@@ -4769,19 +4769,22 @@ CONCISE SUMMARY:"""
         
         # Get items from variable, CSV, or file
         if loop_step.over:
-            if loop_step.over not in all_variables:
+            failed_writer = (
+                all_variables.get(loop_step.over) is None and loop_step.over in self._failed_outputs()
+            )
+            if loop_step.over not in all_variables and not failed_writer:
                 # A typo in over= used to run zero iterations and report success.
                 raise WorkflowStepError(
                     f"loop(over={loop_step.over!r}): no such workflow variable; "
                     f"known: {sorted(all_variables)}"
                 )
-            items = all_variables[loop_step.over]
-            if items is None:
-                if loop_step.over not in self._failed_outputs():
-                    raise WorkflowStepError(
-                        f"loop(over={loop_step.over!r}): the variable is None, expected a list"
-                    )
+            items = all_variables.get(loop_step.over)
+            if failed_writer:
                 items = []  # the step that should have filled it failed
+            elif items is None:
+                raise WorkflowStepError(
+                    f"loop(over={loop_step.over!r}): the variable is None, expected a list"
+                )
             elif isinstance(items, str):
                 # Try to parse as JSON list first (handles agent output like '["a", "b", "c"]')
                 items = self._parse_list_from_string(items)
@@ -5687,7 +5690,8 @@ CONCISE SUMMARY:"""
             return fail(f"Included {recipe_name} returned no result")
         if result.get("status") == "failed":
             steps = result.get("steps") or [{}]
-            detail = result.get("error") or result.get("output") or (steps[-1] or {}).get("output") or ""
+            last = steps[-1] or {}
+            detail = result.get("error") or result.get("output") or last.get("error") or last.get("output") or ""
             return fail(f"Included {recipe_name} failed: {detail}")
         if verbose:
             print(f"✅ Included recipe {recipe_name} completed")
