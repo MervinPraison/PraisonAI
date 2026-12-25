@@ -45,8 +45,10 @@ jobs:
   prepare:
     # Check both identities because a re-run retains the original actor.
     # - First-time external human issues (NONE) stay strictly read-only (triage-issue).
-    # - Established contributor issues (OWNER/MEMBER/COLLABORATOR/CONTRIBUTOR) and
-    #   owner `claude`-labeled open issues run fix-issue into a ready PR (daily-capped).
+    # - Owner `claude`-labeled open issues run fix-issue into a ready PR (daily-capped).
+    # - Established contributor issues (OWNER/MEMBER/COLLABORATOR/CONTRIBUTOR) do the
+    #   same as soon as they are opened only while the repository variable
+    #   CLAUDE_AUTO_FIX_ISSUES is 'true'. Unset means paused.
     # - Same-repo non-draft PRs targeting main automatically run read-only review-pr
     #   using main's trusted policy/scripts (daily-capped).
     # - Owner `@claude` comments on open PRs run fix-pr on the PR branch.
@@ -64,6 +66,11 @@ jobs:
          (
            (github.event_name == 'issues' &&
             github.event.action == 'opened' && github.event.issue.user.type == 'User' &&
+            (vars.CLAUDE_AUTO_FIX_ISSUES == 'true' ||
+             (github.event.issue.author_association != 'OWNER' &&
+              github.event.issue.author_association != 'MEMBER' &&
+              github.event.issue.author_association != 'COLLABORATOR' &&
+              github.event.issue.author_association != 'CONTRIBUTOR')) &&
             !(github.actor == 'MervinPraison' && github.actor_id == '454862' &&
               contains(github.event.issue.labels.*.name, 'claude'))) ||
            (github.event_name == 'workflow_dispatch' &&
