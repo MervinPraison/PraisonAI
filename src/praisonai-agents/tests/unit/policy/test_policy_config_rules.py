@@ -116,3 +116,19 @@ def test_rule_action_may_be_a_string(action, allowed):
 def test_unknown_rule_action_is_rejected():
     with pytest.raises(ValueError, match="dney"):
         PolicyRule(action="dney", resource="tool:read_file")
+
+
+def test_documented_agent_usage_is_enforced():
+    """The example in the PolicyConfig docstring runs as written and denies the tool."""
+    import textwrap
+
+    def delete_note(path: str) -> str:
+        """Delete a note."""
+        return "deleted"
+
+    scope = {}
+    exec(textwrap.dedent(PolicyConfig.__doc__.split("Usage::")[1]), scope)
+    agent = scope["agent"]
+    agent.tools = [delete_note]
+
+    assert agent.execute_tool("delete_note", {"path": "a"}).get("policy_denied") is True

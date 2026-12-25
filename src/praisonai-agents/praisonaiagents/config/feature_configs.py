@@ -604,8 +604,8 @@ class GuardrailConfig:
         # With a preset (sets max_retries only) plus a validator
         Agent(guardrails=["strict", {"validator": my_validator_fn}])
 
-        # For tool policy enforcement, use the dedicated `policy` param instead:
-        Agent(policy=PolicyEngine(...))  # policy strings on guardrails are NOT enforced
+        # For tool policy enforcement, set `agent.policy` instead:
+        agent.policy = PolicyEngine(...)  # policy strings on guardrails are NOT enforced
 
         # With config
         Agent(guardrails=GuardrailConfig(

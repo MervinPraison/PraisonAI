@@ -2,7 +2,7 @@
 Policy Configuration for PraisonAI Agents.
 
 Extends the policy engine with learning capabilities:
-- ``learn=True`` auto-persists "always allow" decisions
+- ``learn=True`` also applies the rules saved with ``save_learned_rule``
 - ``rules=`` inline rules for static policy
 - ``rules_file=`` path to persistent rules file
 """
@@ -24,19 +24,15 @@ DEFAULT_RULES_FILE = os.path.join(DEFAULT_RULES_DIR, "default.rules")
 class PolicyConfig:
     """Configuration for the policy engine.
     
-    Follows PraisonAI's ``False/True/Config`` progressive-disclosure pattern:
-    
-    - ``policy=False`` — disabled (no policy checks)
-    - ``policy=True`` — enabled with defaults
-    - ``policy=PolicyConfig(...)`` — full control
+    Give it to a ``PolicyEngine`` and set that as the ``policy`` of an agent.
     
     Attributes:
         enabled: Whether policy evaluation is enabled.
         default_action: Action when no rule matches ("allow" or "deny").
         log_decisions: Whether to log policy decisions.
         strict_mode: If True, deny when no policy matches.
-        learn: When True, auto-persist user "always allow" decisions to
-            ``rules_file``. Only writes when user explicitly approves.
+        learn: When True, the rules in ``rules_file`` apply too. The program
+            adds one with ``save_learned_rule``; nothing is saved by itself.
         rules: Inline list of rule dicts or PolicyRule objects for static
             policy. Each dict should have at minimum ``resource`` and ``action``.
             Policies added with ``PolicyEngine.add_policy`` are checked first.
@@ -45,15 +41,12 @@ class PolicyConfig:
     
     Usage::
     
-        # Simple — learn from user decisions
-        Agent(policy=PolicyConfig(learn=True))
+        from praisonaiagents import Agent
+        from praisonaiagents.policy import PolicyConfig, PolicyEngine
         
-        # With inline rules
-        Agent(policy=PolicyConfig(
-            rules=[
-                {"resource": "tool:pip *", "action": "allow"},
-                {"resource": "tool:rm *", "action": "deny"},
-            ],
+        agent = Agent(name="Assistant")
+        agent.policy = PolicyEngine(config=PolicyConfig(
+            rules=[{"resource": "tool:delete_*", "action": "deny"}],
         ))
     """
     enabled: bool = True
