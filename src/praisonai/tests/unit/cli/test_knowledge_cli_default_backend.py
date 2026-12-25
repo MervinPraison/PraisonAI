@@ -46,3 +46,29 @@ def test_scope_given_to_add_is_kept(stores):
     assert runner.invoke(cli.app, ["add", "note.txt", "--user-id", "alice"]).exit_code == 0
     result = runner.invoke(cli.app, ["search", "Refunds", "--user-id", "bob"])
     assert "No results found" in result.output, result.output
+
+
+@pytest.mark.parametrize("command", [["index", "note.txt"], ["add", "note.txt"], ["search", "Refunds"]])
+def test_unknown_backend_is_refused(stores, command):
+    result = runner.invoke(cli.app, [*command, "--backend", "sqlite"])
+    assert result.exit_code == 1 and "Unknown backend 'sqlite'" in result.output, result.output
+    assert not stores
+
+
+@pytest.mark.parametrize("installed", [True, False])
+@pytest.mark.parametrize("command", [["index", "note.txt"], ["search", "Refunds"]])
+def test_missing_chroma_names_what_to_install(stores, monkeypatch, command, installed):
+    monkeypatch.setattr("importlib.util.find_spec", lambda name, *a: object() if installed else None)
+    result = runner.invoke(cli.app, command)
+    assert result.exit_code == 0, result.output
+    assert ("pip install 'praisonaiagents[knowledge]'" in result.output) is not installed, result.output
+
+
+def test_a_failure_is_printed_with_its_brackets(stores, monkeypatch):
+    import praisonaiagents.knowledge as core
+
+    def fail(self, *args, **kwargs):
+        raise ImportError("pip install 'praisonaiagents[knowledge]'")
+
+    monkeypatch.setattr(core.Knowledge, "add", fail)
+    assert "praisonaiagents[knowledge]" in runner.invoke(cli.app, ["index", "note.txt"]).output

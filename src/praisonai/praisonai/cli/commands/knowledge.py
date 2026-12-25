@@ -35,9 +35,24 @@ def _backend_config(backend: str, collection: str) -> dict:
     """Knowledge config of a ``--backend`` value."""
     if backend == "mem0":
         return {"vector_store": {"provider": "qdrant", "config": {"collection_name": collection}}}
+    if backend not in ("chroma", "internal"):
+        raise ValueError(f"Unknown backend '{backend}'. Use chroma, internal or mem0; --config takes any other store.")
     from .rag import _chroma_store_config
 
     return {"vector_store": _chroma_store_config(collection)}
+
+
+def _warn_without_chroma(console, knowledge_config: dict) -> None:
+    """Say what to install when the core is about to use its SQLite store instead."""
+    from importlib.util import find_spec
+
+    if (knowledge_config.get("vector_store") or {}).get("provider") != "chroma":
+        return
+    missing = [name for name in ("chromadb", "markitdown") if find_spec(name) is None]
+    if missing:
+        console.print(f"[yellow]Warning:[/yellow] Chroma needs {' and '.join(missing)}. Until installed, "
+                      "a keyword store (./knowledge.db) is used, which Chroma does not read later.")
+        console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
 
 
 @app.command("index")
@@ -66,6 +81,7 @@ def knowledge_index(
         praisonai knowledge index ./data --backend chroma --profile
     """
     from rich.console import Console
+    from rich.markup import escape
     from rich.progress import Progress, SpinnerColumn, TextColumn
     
     console = Console()
@@ -93,6 +109,7 @@ def knowledge_index(
                         knowledge_config.update(file_config["knowledge"])
             
             # Initialize Knowledge
+            _warn_without_chroma(console, knowledge_config)
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
             
             # Index sources with scope identifiers
@@ -114,7 +131,7 @@ def knowledge_index(
                         count = len(result.get("results", [])) if isinstance(result, dict) else 0
                         console.print(f"[green]✓[/green] Indexed {source}: {count} chunks")
                     except Exception as e:
-                        console.print(f"[red]✗[/red] Failed to index {source}: {e}")
+                        console.print(f"[red]✗[/red] Failed to index {source}: {escape(str(e))}")
                     progress.remove_task(task)
             
             console.print(f"\n[bold green]Indexing complete![/bold green] Collection: {collection}")
@@ -128,7 +145,7 @@ def knowledge_index(
             console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
         except Exception as e:
-            console.print(f"[red]Error:[/red] {e}")
+            console.print(f"[red]Error:[/red] {escape(str(e))}")
             raise typer.Exit(1)
 
 
@@ -160,6 +177,7 @@ def knowledge_search(
         praisonai knowledge search "Python tutorial" --hybrid --backend chroma
     """
     from rich.console import Console
+    from rich.markup import escape
     from rich.table import Table
     
     console = Console()
@@ -192,6 +210,7 @@ def knowledge_search(
                         knowledge_config.update(file_config["knowledge"])
             
             # Initialize and search
+            _warn_without_chroma(console, knowledge_config)
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
             
             # Use hybrid search if enabled, pass scope identifiers
@@ -258,7 +277,7 @@ def knowledge_search(
             console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
         except Exception as e:
-            console.print(f"[red]Error:[/red] {e}")
+            console.print(f"[red]Error:[/red] {escape(str(e))}")
             if verbose:
                 import traceback
                 console.print(traceback.format_exc())
