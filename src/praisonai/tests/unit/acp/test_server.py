@@ -13,6 +13,7 @@ from praisonaiagents.approval import ApprovalRequest
 
 from praisonai.acp.config import ACPConfig
 from praisonai.acp.server import ACPServer, _current_turn, _EditorApproval, _Turn
+from praisonai.acp.session import ACPSession, SessionStore
 
 
 class TestACPServer:
@@ -582,6 +583,98 @@ def test_allow_after_cancel_is_denied():
             ApprovalRequest("write_file", {}, "high", agent_name="A"))
 
     assert asyncio.run(ask()).approved is False
+
+
+class _Transcripts:
+    """A chat that answers from the agent's own history, with one tool call per turn."""
+
+    def __init__(self, monkeypatch):
+        from praisonaiagents import Agent
+
+        self.seen = []
+
+        async def achat(agent, message):
+            self.seen.append([m.get("content") for m in agent.chat_history])
+            agent.chat_history += [
+                {"role": "user", "content": message},
+                {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "c1", "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": f"file for {message}"},
+                {"role": "assistant", "content": f"answer to {message}"},
+            ]
+            return f"answer to {message}"
+
+        monkeypatch.setattr(Agent, "achat", achat)
+
+
+def _session_server(tmp_path, monkeypatch):
+    server = ACPServer(config=ACPConfig(workspace=tmp_path))
+    server._session_store = SessionStore(tmp_path / "sessions")
+    server.on_connect(_Client(ALLOW))
+    monkeypatch.setattr(server, "_load_workspace_tools", lambda _workspace: [])
+    return server
+
+
+def _say(server, session_id, text):
+    return server.prompt([{"type": "text", "text": text}], session_id)
+
+
+def test_sessions_in_one_workspace_do_not_share_their_conversation(tmp_path, monkeypatch):
+    chats = _Transcripts(monkeypatch)
+
+    async def run():
+        server = _session_server(tmp_path, monkeypatch)
+        first = (await server.new_session(str(tmp_path)))["sessionId"]
+        second = (await server.new_session(str(tmp_path)))["sessionId"]
+        await _say(server, first, "one")
+        await _say(server, second, "two")
+        await _say(server, first, "three")
+
+    asyncio.run(run())
+
+    assert chats.seen[:2] == [[], []]
+    assert chats.seen[2] == ["one", None, "file for one", "answer to one"]
+
+
+@pytest.mark.parametrize("continue_with", ["load", "fork"])
+def test_agent_remembers_a_continued_session_with_its_tool_calls(tmp_path, monkeypatch, continue_with):
+    chats = _Transcripts(monkeypatch)
+
+    async def run():
+        server = _session_server(tmp_path, monkeypatch)
+        session_id = (await server.new_session(str(tmp_path)))["sessionId"]
+        await _say(server, session_id, "one")
+
+        server = _session_server(tmp_path, monkeypatch)  # the editor was restarted
+        if continue_with == "load":
+            await server.load_session(str(tmp_path), [], session_id)
+        else:
+            session_id = (await server.fork_session(str(tmp_path), session_id))["sessionId"]
+        await _say(server, session_id, "two")
+
+    asyncio.run(run())
+
+    assert chats.seen[-1] == ["one", None, "file for one", "answer to one"]
+
+
+def test_agent_reads_the_texts_of_a_session_saved_without_history(tmp_path, monkeypatch):
+    chats = _Transcripts(monkeypatch)
+    session = ACPSession.create(tmp_path)
+    session.add_message("user", "one")
+    session.add_message("assistant", "answer to one")
+    data = session.to_dict()
+    del data["history"]
+
+    async def run():
+        server = _session_server(tmp_path, monkeypatch)
+        server._session_store.save(ACPSession.from_dict(data))
+        await server.load_session(str(tmp_path), [], session.session_id)
+        await _say(server, session.session_id, "two")
+
+    asyncio.run(run())
+
+    assert chats.seen == [["one", "answer to one"]]
 
 
 # The agent is replaced; the SDK, stdio and the approval registry are real.
