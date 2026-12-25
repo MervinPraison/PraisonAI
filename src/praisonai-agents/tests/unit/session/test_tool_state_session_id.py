@@ -63,3 +63,27 @@ def test_the_agents_own_session_id_wins():
 def test_session_context_round_trips_the_session_id():
     context = SessionContext(platform="slack", session_id="k")
     assert SessionContext.from_dict(context.to_dict()) == context
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_a_sub_agent_sees_the_chat_of_its_turn(background):
+    from praisonaiagents.background.job_manager import get_job_manager
+    from praisonaiagents.tools.subagent_tool import create_subagent_tool
+
+    seen = []
+
+    class Child:
+        def chat(self, prompt):
+            seen.append(_agent().execute_tool("where", {}))
+            return "ok"
+
+    spawn = create_subagent_tool(agent_factory=lambda **kwargs: Child())["function"]
+    for session_id in ("chat-1", ""):
+        token = set_session_context(session_id=session_id)
+        try:
+            job = spawn(task="research", background=background)
+        finally:
+            clear_session_context(token)
+        if background:
+            get_job_manager().get_result(job["job_id"], timeout=5)
+    assert seen == ["chat-1", "default"]
