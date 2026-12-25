@@ -246,7 +246,7 @@ def merge_adjacent_chunks(
     # so they are passed through unmerged rather than pooled together.
     doc_groups: Dict[str, List[RetrievalResult]] = {}
     for result in results:
-        if not result.doc_id:
+        if result.doc_id is None or result.doc_id == "":  # 0 is a valid id
             merged_results.append(result)
             continue
         doc_groups.setdefault(result.doc_id, []).append(result)
