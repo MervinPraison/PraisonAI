@@ -8,6 +8,7 @@ across the approval system.
 import hashlib
 import json
 import os
+from collections.abc import Mapping
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
 
 T = TypeVar('T')
@@ -440,7 +441,9 @@ def action_approval_risk(tool: Any, arguments: Optional[Dict[str, Any]] = None) 
     while True:
         chain.append(tool)
         levels = getattr(tool, "approval_actions", None)
-        if isinstance(levels, (dict, list, tuple, set, frozenset)):
+        if isinstance(levels, str):  # one name
+            levels = (levels,)
+        if isinstance(levels, (Mapping, list, tuple, set, frozenset)):
             break
         inner = (getattr(tool, name, None) for name in ("__wrapped__", "func", "_func", "__self__"))
         tool = next((t for t in inner if t is not None), None)
@@ -450,7 +453,7 @@ def action_approval_risk(tool: Any, arguments: Optional[Dict[str, Any]] = None) 
     def fold(action: Any) -> Any:
         return action.strip().lower().replace("-", "_") if isinstance(action, str) else None
 
-    if not isinstance(levels, dict):  # names without a level
+    if not isinstance(levels, Mapping):  # names without a level
         levels = dict.fromkeys(levels, "high")
     levels = {fold(name): level for name, level in levels.items()}
     given = [v for k, v in (arguments or {}).items() if bare_argument_name(k).lower() == "action"]

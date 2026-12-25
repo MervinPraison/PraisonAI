@@ -1762,9 +1762,9 @@ Respond with ONLY a valid JSON tool call in this format:
 
     @staticmethod
     def _other_provider(model: Any, new_model: Any) -> bool:
-        """True when the two models name different providers; a bare name counts as OpenAI-compatible."""
-        first, second = (name.split("/", 1)[0].lower() if "/" in name else "openai"
-                         for name in (str(model or ""), str(new_model or "")))
+        """True when the two models name different providers; an unknown bare name counts as OpenAI-compatible."""
+        from .model_providers import resolve_provider
+        first, second = (resolve_provider(str(name or "")) or "openai" for name in (model, new_model))
         return first != second
 
     def _serves_shared_model(self, profile: "AuthProfile") -> bool:
@@ -1790,16 +1790,17 @@ Respond with ONLY a valid JSON tool call in this format:
 
     def _next_profile(self) -> Optional["AuthProfile"]:
         """The manager's next profile that can serve this model, or None."""
-        passed_over = []
-        while True:
-            profile = self._failover_manager.get_next_profile()
-            if profile is None or any(profile is seen for seen in passed_over):
-                return None
-            if self._serves_shared_model(profile):
-                return profile
-            passed_over.append(profile)
-            self._failover_manager.mark_failure(
-                profile, f"not used: it is for {profile.provider} and names no model; set model= or base_url= on it")
+        profile = self._failover_manager.get_next_profile()
+        if profile is None or self._serves_shared_model(profile):
+            return profile
+        logger.warning(
+            "Failover profile %r is not used for %s: it is for %s and names no model; set model= or base_url= on it",
+            profile.name, self._shared_route["model"], profile.provider)
+        try:
+            # Not marked as failed: another agent with this manager may be able to use it.
+            return self._failover_manager.get_next_profile(usable=self._serves_shared_model)
+        except TypeError:  # a manager of the caller's own that cannot choose
+            return None
 
     def _leave_profile(self, profile: "AuthProfile", kwargs: dict) -> None:
         """Put the shared values back where ``kwargs`` holds what ``profile`` set for itself."""

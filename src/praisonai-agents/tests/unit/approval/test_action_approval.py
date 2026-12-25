@@ -1,7 +1,7 @@
 """A tool names the actions that ask for approval first (``approval_actions``)."""
 import asyncio
 import functools
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -102,9 +102,10 @@ def test_a_tool_without_the_declaration_never_asks():
     assert action_approval_risk(lambda action: action, {"action": "send"}) is None
 
 
-def test_names_without_a_level_ask_at_high():
+@pytest.mark.parametrize("names", [["send"], "send", MappingProxyType({"send": "high"})])
+def test_other_forms_of_the_declaration_ask_too(names):
     class Names(MailTool):
-        approval_actions = ["send"]
+        approval_actions = names
 
     assert action_approval_risk(Names(), {"action": "send"}) == "high"
     assert action_approval_risk(Names(), {"action": "list"}) == "high"

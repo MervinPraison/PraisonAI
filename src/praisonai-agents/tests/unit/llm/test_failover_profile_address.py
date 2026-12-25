@@ -179,7 +179,25 @@ def test_a_profile_of_another_provider_without_a_model_is_passed_over(servers, m
         with pytest.raises(Exception, match="Rate limit exceeded"):
             _ask(llm, how)
     assert _places(seen) == {("first", "k1")} | ({("first", "k3")} if third else set())
-    assert "names no model" in llm._failover_manager.get_profile("p1").last_error
+    # Another agent with the same manager may be able to use the profile.
+    assert llm._failover_manager.get_profile("p1").is_available
+    claude = LLM(model="claude-3-5-haiku-20241022", failover_manager=llm._failover_manager)
+    assert claude._current_profile.name == "p1"
+
+
+@pytest.mark.parametrize("model, own, keeps_key", [
+    ("claude-3-5-haiku-20241022", "anthropic/claude-3-5-sonnet-20241022", True),
+    ("claude-3-5-haiku-20241022", "gpt-4o-mini", False),
+    ("gpt-4o-mini", "claude-3-5-haiku-20241022", False),
+    ("gpt-4o-mini", "openai/gpt-4o", True),
+    ("my-own-model", "gpt-4o-mini", True),
+])
+def test_the_shared_key_stays_with_its_provider(model, own, keeps_key):
+    llm = _llm({"model": own, "api_key": ""}, model=model, api_key="shared")
+    assert (llm.api_key == "shared") is keeps_key
+    kwargs = llm._apply_profile_to_kwargs(AuthProfile(name="n", provider="openai", api_key="", model=own),
+                                          {"model": model, "api_key": "shared"})
+    assert (kwargs.get("api_key") == "shared") is keeps_key
 
 
 @pytest.mark.parametrize("options, own", [
