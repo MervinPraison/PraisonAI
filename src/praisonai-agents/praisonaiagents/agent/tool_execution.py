@@ -2995,7 +2995,7 @@ class ToolExecutionMixin:
                 diff_preview = build_diff_preview(tool_name, tool_args)
                 request = ApprovalRequest(
                     tool_name=tool_name,
-                    arguments=tool_args,
+                    arguments=self._in_declared_order(tool_name, tool_args),
                     risk_level=(
                         approval_registry.get_risk_level(tool_name, getattr(self, 'name', None))
                         or mcp_risk
@@ -3172,6 +3172,22 @@ class ToolExecutionMixin:
                     **({} if sticky else {"sticky": False}),
                 )
 
+    def _in_declared_order(self, tool_name, arguments):
+        """*arguments* in the order of the tool's parameters: some rules name the first one."""
+        if not isinstance(arguments, dict) or len(arguments) < 2:
+            return arguments
+        names: list = []
+        try:
+            tool = next((t for n, t in self._iter_active_named_tools()
+                         if tool_name in (n, getattr(t, "__name__", None))), None)
+            target = getattr(tool, "_signature_target", None)
+            if tool is not None:
+                names = list(inspect.signature(target() if target else tool).parameters)
+        except Exception:  # noqa: BLE001 - an unreadable signature leaves the order of the names
+            pass
+        return {k: arguments[k] for k in sorted(
+            arguments, key=lambda k: (names.index(k) if k in names else len(names), str(k)))}
+
     def _denied_by_tier(self, tool_name, tool_args) -> bool:
         """Whether the tier set at construction refuses this call.
 
@@ -3196,7 +3212,8 @@ class ToolExecutionMixin:
 
         A rule on the arguments decides before one on the tool's name, which covers
         what no other rule matches: each part of a command, but no secret file and no
-        path outside the workspace. One-time approvals are not used up.
+        path or ``cwd`` outside the workspace. An ``env`` is not covered, see
+        :meth:`PermissionManager.uncovered`. One-time approvals are not used up.
         """
         manager = self._manager_with_user_rules()
         if manager is None or not getattr(self, "_user_rules_approve", True):
@@ -3212,7 +3229,7 @@ class ToolExecutionMixin:
             with manager._lock:
                 everything = copy.copy(manager)
                 everything._approvals = list(manager._approvals)
-                return all(rules.check_call(tool_name, target, agent).action == PermissionAction.ALLOW
+                return all(rules.check_call(tool_name, target, agent, tool_args).action == PermissionAction.ALLOW
                            for rules in (manager.user_rules_only(), everything))
         except Exception as e:  # noqa: BLE001
             logger.warning("Permission check failed for %s, asking for approval: %s", tool_name, e)
